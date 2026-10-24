@@ -39,6 +39,89 @@ inline std::string ApiPurpose(const std::string& dllDotFunc) {
     std::string fn(symbol);
     for (char& c : fn) c = (char)std::tolower((unsigned char)c);
     auto has = [&](const char* k) { return fn.find(k) != std::string::npos; };
+
+    // Resolved CRT and standard-library labels are useful even when they are
+    // not PE imports (for example, an adjacent PDB can name an instantiated
+    // iostream function).  Keep these matches substantially narrower than the
+    // general API hints below: C functions must have an exact basename, while
+    // C++ functions must retain their std:: scope and exact member/operator.
+    auto exactCrtName = [&](std::string_view expected) {
+        std::string_view candidate(fn);
+        constexpr std::string_view thunkPrefix = "import thunk for ";
+        if (candidate.starts_with(thunkPrefix)) candidate.remove_prefix(thunkPrefix.size());
+        if (candidate.starts_with("__imp_")) candidate.remove_prefix(6);
+        if (candidate.size() > 1 && candidate.front() == '_') candidate.remove_prefix(1);
+        return candidate == expected ||
+               (candidate.size() > expected.size() && candidate.starts_with(expected) &&
+                candidate[expected.size()] == '(');
+    };
+    auto qualifiedCallable = [&](std::string_view qualified) {
+        size_t at = fn.find(qualified);
+        while (at != std::string::npos) {
+            const bool cleanStart = at == 0 ||
+                (!std::isalnum((unsigned char)fn[at - 1]) && fn[at - 1] != '_' && fn[at - 1] != ':');
+            const size_t end = at + qualified.size();
+            const bool cleanEnd = end == fn.size() || fn[end] == '<' || fn[end] == '(' ||
+                                  std::isspace((unsigned char)fn[end]);
+            if (cleanStart && cleanEnd) return true;
+            at = fn.find(qualified, at + 1);
+        }
+        return false;
+    };
+    auto qualifiedMember = [&](std::string_view qualifiedType, std::string_view member) {
+        size_t at = fn.find(qualifiedType);
+        while (at != std::string::npos) {
+            const bool cleanStart = at == 0 ||
+                (!std::isalnum((unsigned char)fn[at - 1]) && fn[at - 1] != '_' && fn[at - 1] != ':');
+            size_t memberAt = at + qualifiedType.size();
+            if (cleanStart && memberAt < fn.size() && fn[memberAt] == '<') {
+                size_t depth = 0;
+                for (; memberAt < fn.size(); ++memberAt) {
+                    if (fn[memberAt] == '<') {
+                        ++depth;
+                    } else if (fn[memberAt] == '>' && depth && --depth == 0) {
+                        ++memberAt;
+                        break;
+                    }
+                }
+            }
+            while (memberAt < fn.size() && std::isspace((unsigned char)fn[memberAt]))
+                ++memberAt;
+            const size_t memberEnd = memberAt + member.size();
+            const bool cleanMemberEnd = memberEnd == fn.size() ||
+                (memberEnd < fn.size() &&
+                 (fn[memberEnd] == '<' || fn[memberEnd] == '(' ||
+                  std::isspace((unsigned char)fn[memberEnd])));
+            if (cleanStart && memberEnd <= fn.size() && cleanMemberEnd &&
+                std::string_view(fn).substr(memberAt, member.size()) == member)
+                return true;
+            at = fn.find(qualifiedType, at + 1);
+        }
+        return false;
+    };
+
+    if (exactCrtName("strtod") || exactCrtName("strtof"))
+        return "parse text as a floating-point number";
+    if (exactCrtName("strtol"))  return "parse text as an integer";
+    if (exactCrtName("isspace")) return "test whether a character is whitespace";
+
+    if (qualifiedMember("std::basic_istream", "::operator>>") ||
+        qualifiedCallable("std::operator>>"))
+        return "extract formatted input from a C++ stream";
+    if (qualifiedCallable("std::ios_base::operator!") ||
+        qualifiedMember("std::basic_ios", "::operator!"))
+        return "test whether a C++ stream operation failed";
+    if (qualifiedCallable("std::ws"))
+        return "skip leading whitespace in a C++ input stream";
+    if (qualifiedCallable("std::ios_base::eof"))
+        return "test whether a C++ stream reached end of input";
+    if (qualifiedCallable("std::getline") ||
+        qualifiedMember("std::basic_istream", "::getline"))
+        return "read one line from a C++ input stream";
+    if (qualifiedMember("std::basic_ostream", "::operator<<") ||
+        qualifiedCallable("std::operator<<"))
+        return "write formatted output to a C++ stream";
+
     if (has("createfile"))        return "open / create a file or device";
     if (has("readfile"))          return "read from a file/handle";
     if (has("writefile"))         return "write to a file/handle";

@@ -151,7 +151,7 @@ int main() {
             mk(0x100F, 1, "ret", "", true, true),
         });
         CHECK(has(out, "for (; "));     // while+increment folded into a for
-        CHECK(has(out, "++) {"));
+        CHECK(has(out, "a1 = (uint32_t)")); // retain ECX truncation in the step
         CHECK(!has(out, "while ("));
         if (g_fail) std::printf("--- test6 ---\n%s\n", out.c_str());
     }
@@ -166,17 +166,133 @@ int main() {
         if (g_fail) std::printf("--- test7 ---\n%s\n", out.c_str());
     }
 
-    // 8) One-operand multiply is modeled (not dropped to __asm).
-    //    mov eax, 3 ; mul ecx ; ret  ->  return 3 * <ecx>;
+    // 8) One-operand multiply is modeled as its architectural high:low pair.
+    //    mov eax, 3 ; mul ecx ; ret  ->  EDX:EAX = 3 * <ecx>.
     {
         std::string out = decompile({
             mk(0x1000, 5, "mov", "eax, 3"),
             mk(0x1005, 2, "mul", "ecx"),
             mk(0x1007, 1, "ret", "", true, true),
         });
-        CHECK(has(out, "3 * "));
+        CHECK(has(out, "umulhi32("));
+        CHECK(has(out, "umullo32("));
         CHECK(!has(out, "__asm"));
         if (g_fail) std::printf("--- test8 ---\n%s\n", out.c_str());
+    }
+
+    // Every width and both signednesses publish both halves. Byte products use
+    // AH:AL; word writes preserve the untouched upper register bits; dword writes
+    // retain x64's zero-extension; qword products keep the full RDX:RAX pair.
+    {
+        struct MultiplyCase {
+            uint64_t address;
+            const char* mnemonic;
+            const char* accumulator;
+            const char* source;
+            const char* copyMnemonic;
+            const char* copyOperands;
+            const char* highIntrinsic;
+            const char* lowIntrinsic;
+            const char* highAssignment;
+            const char* lowAssignment;
+        };
+        const MultiplyCase cases[] = {
+            { 0x1800, "mul",  "al",  "cl",  "movzx", "eax, ah", "umulhi8(",  "umullo8(",
+              "BYTE1(v1) = umulhi8(", "LOBYTE(v1) = umullo8(" },
+            { 0x1820, "imul", "al",  "cl",  "movzx", "eax, ah", "smulhi8(",  "smullo8(",
+              "BYTE1(v1) = smulhi8(", "LOBYTE(v1) = smullo8(" },
+            { 0x1840, "mul",  "ax",  "cx",  "movzx", "eax, dx", "umulhi16(", "umullo16(",
+              "LOWORD(v2) = umulhi16(", "LOWORD(v1) = umullo16(" },
+            { 0x1860, "imul", "ax",  "cx",  "movzx", "eax, dx", "smulhi16(", "smullo16(",
+              "LOWORD(v2) = smulhi16(", "LOWORD(v1) = smullo16(" },
+            { 0x1880, "mul",  "eax", "ecx", "mov",   "eax, edx", "umulhi32(", "umullo32(",
+              "v2 = (uint32_t)(umulhi32(", "v1 = (uint32_t)(umullo32(" },
+            { 0x18A0, "imul", "eax", "ecx", "mov",   "eax, edx", "smulhi32(", "smullo32(",
+              "v2 = (uint32_t)(smulhi32(", "v1 = (uint32_t)(smullo32(" },
+            { 0x18C0, "mul",  "rax", "rcx", "mov",   "rax, rdx", "umulhi64(", "umullo64(",
+              "v2 = umulhi64(", "v1 = umullo64(" },
+            { 0x18E0, "imul", "rax", "rcx", "mov",   "rax, rdx", "smulhi64(", "smullo64(",
+              "v2 = smulhi64(", "v1 = smullo64(" },
+        };
+        for (const MultiplyCase& test : cases) {
+            const std::string initialize = std::string(test.accumulator) + ", 3";
+            const std::string out = decompile({
+                mk(test.address, 4, "mov", initialize.c_str()),
+                mk(test.address + 4, 3, test.mnemonic, test.source),
+                mk(test.address + 7, 4, test.copyMnemonic, test.copyOperands),
+                mk(test.address + 11, 1, "ret", "", true, true),
+            });
+            CHECK(has(out, test.highIntrinsic));
+            CHECK(has(out, test.lowIntrinsic));
+            CHECK(has(out, test.highAssignment));
+            CHECK(has(out, test.lowAssignment));
+            CHECK(out.find(test.highAssignment) < out.find(test.lowAssignment));
+            CHECK(!has(out, "__asm { mul") && !has(out, "__asm { imul"));
+            if (g_fail) std::printf("--- multiply %s %s ---\n%s\n",
+                                    test.mnemonic, test.source, out.c_str());
+        }
+
+        // The explicit source can alias the high destination; snapshots must
+        // preserve its pre-instruction value before RDX is replaced.
+        const std::string aliasesHigh = decompile({
+            mk(0x1900, 5, "mov", "rax, 3"),
+            mk(0x1905, 5, "mov", "rdx, 4"),
+            mk(0x190A, 3, "mul", "rdx"),
+            mk(0x190D, 3, "mov", "rax, rdx"),
+            mk(0x1910, 1, "ret", "", true, true),
+        });
+        CHECK(has(aliasesHigh, "local_mul_src_190A = 4;"));
+        CHECK(has(aliasesHigh, "umulhi64(local_mul_acc_190A, local_mul_src_190A)"));
+        CHECK(has(aliasesHigh, "umullo64(local_mul_acc_190A, local_mul_src_190A)"));
+
+        // AH and DX are themselves high destinations in the byte/word forms;
+        // their pre-instruction source values must be captured before output.
+        const std::string aliasesAh = decompile({
+            mk(0x1920, 4, "mov", "ax, 0x403"),
+            mk(0x1924, 3, "mul", "ah"),
+            mk(0x1927, 4, "movzx", "eax, ah"),
+            mk(0x192B, 1, "ret", "", true, true),
+        });
+        const size_t ahSnapshot = aliasesAh.find("local_mul_src_1924 =");
+        const size_t ahOutput = aliasesAh.find("BYTE1(v1) = umulhi8(");
+        CHECK(ahSnapshot != std::string::npos && ahOutput != std::string::npos &&
+              ahSnapshot < ahOutput);
+        CHECK(has(aliasesAh, "umulhi8(local_mul_acc_1924, local_mul_src_1924)"));
+        CHECK(has(aliasesAh, "umullo8(local_mul_acc_1924, local_mul_src_1924)"));
+
+        const std::string aliasesDx = decompile({
+            mk(0x1940, 4, "mov", "ax, 3"),
+            mk(0x1944, 4, "mov", "dx, 4"),
+            mk(0x1948, 3, "mul", "dx"),
+            mk(0x194B, 4, "movzx", "eax, dx"),
+            mk(0x194F, 1, "ret", "", true, true),
+        });
+        const size_t dxSnapshot = aliasesDx.find("local_mul_src_1948 =");
+        const size_t dxOutput = aliasesDx.find("LOWORD(v2) = umulhi16(");
+        CHECK(dxSnapshot != std::string::npos && dxOutput != std::string::npos &&
+              dxSnapshot < dxOutput);
+        CHECK(has(aliasesDx, "umulhi16(local_mul_acc_1948, local_mul_src_1948)"));
+        CHECK(has(aliasesDx, "umullo16(local_mul_acc_1948, local_mul_src_1948)"));
+
+        // Typed decoder operands, not formatted text, select the exact width.
+        Instruction typedMul = mk(0x1964, 3, "mul", "opaque-display-text");
+        typedMul.typedOperands = { regOp("cx", 16, OperandAccess::Read) };
+        typedMul.registersRead = { "ax", "cx" };
+        typedMul.registersWritten = { "ax", "dx" };
+        const std::string typed = decompile({
+            mk(0x1960, 4, "mov", "ax, 3"), typedMul,
+            mk(0x1967, 4, "movzx", "eax, dx"),
+            mk(0x196B, 1, "ret", "", true, true),
+        });
+        CHECK(has(typed, "LOWORD(v2) = umulhi16("));
+        CHECK(has(typed, "LOWORD(v1) = umullo16("));
+
+        // Unknown source widths remain opaque instead of being guessed as qword.
+        const std::string unknownWidth = decompile({
+            mk(0x1980, 3, "mul", "[rcx]"),
+            mk(0x1983, 1, "ret", "", true, true),
+        });
+        CHECK(has(unknownWidth, "__asm { mul [rcx] };"));
     }
 
     // 9) One-operand divide keeps native unsigned width and the high:low
@@ -405,7 +521,7 @@ int main() {
             mk(0x1000, 4, "imul", "eax, ecx, 3"),
             mk(0x1004, 1, "ret", "", true, true),
         }, opt);
-        CHECK(has(out, "a1 * 3"));
+        CHECK(has(out, "(uint32_t)(a1)") && has(out, "* 3"));
         CHECK(!has(out, "__asm { imul"));
     }
 
@@ -490,7 +606,7 @@ int main() {
             immOp(3, 32)
         };
         std::string out = decompile({ mov, imul, mk(0x1009, 1, "ret", "", true, true) }, opt);
-        CHECK(has(out, "a1 * 3"));
+        CHECK(has(out, "(uint32_t)(a1)") && has(out, "* 3"));
         CHECK(!has(out, "99"));
         CHECK(!has(out, "123"));
         CHECK(!has(out, "__asm { imul"));
@@ -555,7 +671,7 @@ int main() {
             mk(0x1002, 2, "cdqe", ""),
             mk(0x1004, 1, "ret", "", true, true),
         }, opt);
-        CHECK(has(out, "(int64_t)(int32_t)(a1)"));
+        CHECK(has(out, "(int64_t)(int32_t)") && has(out, "(uint32_t)(a1)"));
 
         out = decompile({
             mk(0x2000, 2, "mov", "eax, ecx"),
@@ -563,7 +679,7 @@ int main() {
             mk(0x2004, 3, "mov", "rax, rdx"),
             mk(0x2007, 1, "ret", "", true, true),
         }, opt);
-        CHECK(has(out, "(int64_t)(a1) >> 63"));
+        CHECK(has(out, "(int64_t)((uint32_t)(a1)) >> 63"));
     }
 
     // 29) An unmodelled instruction kills decoder-reported outputs only. An
@@ -766,7 +882,7 @@ int main() {
             { "imul", "rcx, rdx", "a1 = a1 * a2;" },
             { "imul", "rcx, rcx, 3", "a1 = a1 * 3;" },
             // ECX/CL share the RCX dependency despite different operand widths.
-            { "movsx", "ecx, cl", "a1 = (__int8)a1;" },
+            { "movsx", "ecx, cl", "a1 = (uint32_t)((__int8)(uint8_t)(a1));" },
         };
         for (const SelfUpdate& test : cases) {
             const std::string out = decompile({
@@ -837,7 +953,8 @@ int main() {
             mk(0x3E09, 3, "imul", "eax, eax, 3"),
             mk(0x3E0C, 1, "ret", "", true, true),
         }, opt);
-        CHECK(has(constants, "return ~(-(7)) * 3;"));
+        CHECK(has(constants, "return (uint32_t)(") && has(constants, "~") &&
+              has(constants, "* 3"));
         CHECK(has(constants, "/* = 0x12 */"));
         CHECK(!has(constants, " = ~"));
     }
@@ -881,8 +998,9 @@ int main() {
         const std::string wordRight = shiftResult("sar", "ax", 16, 31);
         const std::string highByte = shiftResult("shr", "ah", 8, 1);
         CHECK(has(byteLeft, "LOBYTE(") && has(byteLeft, "(uint64_t)((uint8_t)(a1)) << 31"));
-        CHECK(has(wordRight, "LOWORD(") && has(wordRight, "(int64_t)((int16_t)(a1)) >> 31"));
-        CHECK(has(highByte, "BYTE1(") && has(highByte, "(uint8_t)(a1 >> 8)"));
+        CHECK(has(wordRight, "LOWORD(") && has(wordRight, "(int64_t)") &&
+              has(wordRight, "(int16_t)") && has(wordRight, ">> 31"));
+        CHECK(has(highByte, "BYTE1(") && has(highByte, ">> 8") && has(highByte, ">> 1"));
 
         Instruction variable = mk(0x4103, 2, "shr", "rax, cl");
         variable.typedOperands = { regOp("rax", 64, OperandAccess::ReadWrite),
@@ -1028,6 +1146,652 @@ int main() {
         call.flow = { FlowKind::DirectCall, true, 0x1234 };
         opt.nameFor = [](uint64_t address) { return address == 0x1234 ? "semantic_callee" : "wrong_target"; };
         CHECK(has(decompile({ call, mk(5, 1, "ret", "", true, true) }, opt), "semantic_callee("));
+    }
+
+    // Register aliases are slices of one architectural storage value. Reads
+    // select the requested bits, partial writes preserve the others, and an
+    // x64 dword destination clears the upper half of its parent register.
+    {
+        DecompileOptions opt; opt.target = { Arch::X64, DecompileABI::Win64 };
+        Instruction extractHigh = mk(0x5003, 3, "movzx", "display text ignored");
+        extractHigh.typedOperands = {
+            regOp("eax", 32, OperandAccess::Write),
+            regOp("ah", 8, OperandAccess::Read)
+        };
+        const std::string highByte = decompile({
+            mk(0x5000, 3, "mov", "rax, rcx"),
+            extractHigh,
+            mk(0x5006, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(highByte, ">> 8"));
+        CHECK(has(highByte, "uint8_t"));
+        CHECK(has(highByte, "uint32_t"));
+
+        Instruction addDword = mk(0x5023, 3, "add", "display text ignored");
+        addDword.typedOperands = {
+            regOp("eax", 32, OperandAccess::ReadWrite), immOp(1, 8)
+        };
+        const std::string dwordAdd = decompile({
+            mk(0x5020, 3, "mov", "rax, rcx"),
+            addDword,
+            mk(0x5026, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(dwordAdd, "(uint32_t)(a1)"));
+        CHECK(has(dwordAdd, "+ 1"));
+        CHECK(!has(dwordAdd, "a1 += 1"));
+
+        const std::string negativeDword = decompile({
+            mk(0x5040, 5, "mov", "eax, -1"),
+            mk(0x5045, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(negativeDword, "return 0xFFFFFFFF;"));
+        CHECK(!has(negativeDword, "return -0x1;"));
+    }
+
+    // CMOV is a predicated definition: the old destination reaches the false
+    // arm. A word form preserves upper bits; an x64 dword form clears them
+    // even when the condition is false.
+    {
+        DecompileOptions opt; opt.target = { Arch::X64, DecompileABI::Win64 };
+        const std::string full = decompile({
+            mk(0x5080, 3, "mov", "r10, rcx"),
+            mk(0x5083, 3, "cmp", "r8, r9"),
+            mk(0x5086, 4, "cmovne", "r10, rdx"),
+            mk(0x508A, 3, "mov", "rax, r10"),
+            mk(0x508D, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(full, " ? "));
+        CHECK(has(full, "a1"));
+        CHECK(has(full, "a2"));
+
+        const std::string dword = decompile({
+            mk(0x50A0, 3, "mov", "rax, rcx"),
+            mk(0x50A3, 3, "cmp", "r8, r9"),
+            mk(0x50A6, 3, "cmovne", "eax, edx"),
+            mk(0x50A9, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(dword, " ? "));
+        CHECK(has(dword, "(uint32_t)(a2)"));
+        CHECK(has(dword, ": ((uint32_t)(a1))"));
+
+        const std::string word = decompile({
+            mk(0x50C0, 3, "mov", "rax, rcx"),
+            mk(0x50C3, 3, "cmp", "r8, r9"),
+            mk(0x50C6, 4, "cmovne", "ax, dx"),
+            mk(0x50CA, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(word, "~0xFFFF"));
+        CHECK(has(word, ": (a1)"));
+    }
+
+    // Stack facts use an entry-stack-relative address, an exact byte range,
+    // and a memory generation. Known RSP/RBP adjustments alias the same bytes;
+    // overlapping writes and uncertain pivots cannot reuse an older value.
+    {
+        DecompileOptions opt; opt.target = { Arch::X64, DecompileABI::Win64 };
+        const std::string adjustedAlias = decompile({
+            mk(0x5100, 4, "sub", "rsp, 0x20"),
+            mk(0x5104, 8, "mov", "qword ptr [rsp + 8], 0x11"),
+            mk(0x510C, 4, "add", "rsp, 0x20"),
+            mk(0x5110, 5, "mov", "rax, qword ptr [rsp - 0x18]"),
+            mk(0x5115, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(adjustedAlias, "return 0x11;"));
+
+        const std::string frameAlias = decompile({
+            mk(0x5120, 1, "push", "rbp"),
+            mk(0x5121, 3, "mov", "rbp, rsp"),
+            mk(0x5124, 4, "sub", "rsp, 0x20"),
+            mk(0x5128, 8, "mov", "qword ptr [rbp - 8], 7"),
+            mk(0x5130, 5, "mov", "rax, qword ptr [rsp + 0x18]"),
+            mk(0x5135, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(frameAlias, "return 7;"));
+
+        const std::string overlap = decompile({
+            mk(0x5140, 8, "mov", "qword ptr [rsp + 8], 0x1122"),
+            mk(0x5148, 5, "mov", "byte ptr [rsp + 9], 0xFF"),
+            mk(0x514D, 5, "mov", "rax, qword ptr [rsp + 8]"),
+            mk(0x5152, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(!has(overlap, "return 0x1122;"));
+        CHECK(has(overlap, "return local_"));
+
+        const std::string disjoint = decompile({
+            mk(0x5160, 8, "mov", "qword ptr [rsp + 8], 0x1122"),
+            mk(0x5168, 5, "mov", "byte ptr [rsp + 0x20], 0xFF"),
+            mk(0x516D, 5, "mov", "rax, qword ptr [rsp + 8]"),
+            mk(0x5172, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(disjoint, "return 0x1122;"));
+
+        const std::string pivot = decompile({
+            mk(0x5180, 8, "mov", "qword ptr [rsp + 8], 7"),
+            mk(0x5188, 3, "mov", "rsp, rax"),
+            mk(0x518B, 5, "mov", "rax, qword ptr [rsp + 8]"),
+            mk(0x5190, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(!has(pivot, "return 7;"));
+
+        const std::string stackCompare = decompile({
+            mk(0x5194, 8, "mov", "qword ptr [rsp + 8], 9"),
+            mk(0x519C, 3, "cmp", "rsp, rax"),
+            mk(0x519F, 5, "mov", "rax, qword ptr [rsp + 8]"),
+            mk(0x51A4, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(stackCompare, "return 9;"));
+
+        const std::string exchanged = decompile({
+            mk(0x51B4, 8, "mov", "qword ptr [rsp + 8], 9"),
+            mk(0x51BC, 3, "xchg", "rax, rsp"),
+            mk(0x51BF, 5, "mov", "rax, qword ptr [rsp + 8]"),
+            mk(0x51C4, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(!has(exchanged, "return 9;"));
+
+        const std::string extendedIntoStackPointer = decompile({
+            mk(0x51C8, 8, "mov", "qword ptr [rsp + 8], 9"),
+            mk(0x51D0, 4, "movzx", "rsp, ax"),
+            mk(0x51D4, 5, "mov", "rax, qword ptr [rsp + 8]"),
+            mk(0x51D9, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(!has(extendedIntoStackPointer, "return 9;"));
+
+        const std::string setStackPointerByte = decompile({
+            mk(0x51E0, 8, "mov", "qword ptr [rsp + 8], 9"),
+            mk(0x51E8, 2, "test", "eax, eax"),
+            mk(0x51EA, 4, "setne", "spl"),
+            mk(0x51EE, 5, "mov", "rax, qword ptr [rsp + 8]"),
+            mk(0x51F3, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(!has(setStackPointerByte, "return 9;"));
+
+        // POP computes an RSP-based memory destination after incrementing RSP,
+        // and must invalidate every fact overlapping that exact destination.
+        const std::string popMemory = decompile({
+            mk(0x5200, 8, "mov", "qword ptr [rsp + 8], 7"),
+            mk(0x5208, 3, "pop", "qword ptr [rsp]"),
+            mk(0x520B, 4, "mov", "rax, qword ptr [rsp]"),
+            mk(0x520F, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(!has(popMemory, "return 7;"));
+
+        // Operand-size-override PUSH/POP move the stack by two bytes, not by
+        // the mode's native pointer width.
+        const std::string pushWord = decompile({
+            mk(0x5210, 6, "mov", "word ptr [rsp], 7"),
+            mk(0x5216, 2, "push", "ax"),
+            mk(0x5218, 5, "movzx", "eax, word ptr [rsp + 2]"),
+            mk(0x521D, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(pushWord, "return (uint32_t)((unsigned __int16)7);"));
+
+        const std::string popWord = decompile({
+            mk(0x5220, 6, "mov", "word ptr [rsp + 2], 7"),
+            mk(0x5226, 2, "pop", "ax"),
+            mk(0x5228, 4, "movzx", "eax, word ptr [rsp]"),
+            mk(0x522C, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(popWord, "return (uint32_t)((unsigned __int16)7);"));
+
+        const std::string partialPop = decompile({
+            mk(0x5270, 10, "mov", "rax, 0x123456789ABCDEF0"),
+            mk(0x527A, 2, "pop", "ax"),
+            mk(0x527C, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(partialPop, " = 0x123456789ABCDEF0;"));
+        CHECK(has(partialPop, "__asm { pop ax };"));
+
+        Instruction pushImm8 = mk(0x5238, 2, "push", "display text ignored");
+        pushImm8.typedOperands = { immOp(~uint64_t{0}, 8, true) };
+        const std::string pushImmediateWidth = decompile({
+            mk(0x5230, 8, "mov", "qword ptr [rsp], 7"),
+            pushImm8,
+            mk(0x523A, 5, "mov", "rax, qword ptr [rsp + 8]"),
+            mk(0x523F, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(pushImmediateWidth, "return 7;"));
+
+        Instruction pushNegative = mk(0x5240, 2, "push", "display text ignored");
+        // PUSH's sign extension is architectural; it must not depend on an
+        // optional decoder signedness annotation.
+        pushNegative.typedOperands = { immOp(0xFF, 8, false) };
+        const std::string pushImmediateSign = decompile({
+            pushNegative,
+            mk(0x5242, 5, "mov", "rax, qword ptr [rsp]"),
+            mk(0x5247, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(pushImmediateSign, "return -0x1;"));
+
+        const std::string popKeepsSourceStore = decompile({
+            mk(0x5248, 8, "mov", "qword ptr [rsp], 5"),
+            mk(0x5250, 1, "pop", "rax"),
+            mk(0x5251, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(popKeepsSourceStore, "= 5;"));
+
+        const std::string popKeepsOverlappingStores = decompile({
+            mk(0x5258, 8, "mov", "qword ptr [rsp], 0x1122"),
+            mk(0x5260, 5, "mov", "byte ptr [rsp], 0x33"),
+            mk(0x5265, 1, "pop", "rax"),
+            mk(0x5266, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(popKeepsOverlappingStores, "= 0x1122;"));
+        CHECK(has(popKeepsOverlappingStores, "= 0x33;"));
+
+        const std::string leaveKeepsOverlappingStore = decompile({
+            mk(0x5270, 6, "mov", "dword ptr [rbp], 5"),
+            mk(0x5276, 1, "leave", ""),
+            mk(0x5277, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(leaveKeepsOverlappingStore, "= 5;"));
+
+        // A stack-reading pivot consumes the old address before installing its
+        // new, unknown RSP root.
+        const std::string pivotSource = decompile({
+            mk(0x51A0, 8, "mov", "qword ptr [rsp + 8], 0x33"),
+            mk(0x51A8, 5, "mov", "rsp, qword ptr [rsp + 8]"),
+            mk(0x51AD, 3, "mov", "rax, rsp"),
+            mk(0x51B0, 1, "ret", "", true, true),
+        }, opt);
+        CHECK(has(pivotSource, "return 0x33;"));
+    }
+
+    // Calls consume contiguous ABI outgoing slots after the register window.
+    // Those reads keep the stack definitions available to argument recovery.
+    {
+        auto namedCall = [](uint64_t address) {
+            return address == 0x7000 ? std::string("callee") : std::string();
+        };
+        DecompileOptions win; win.target = { Arch::X64, DecompileABI::Win64 };
+        win.nameFor = namedCall;
+        const std::string winArgs = decompile({
+            mk(0x5200, 5, "mov", "rcx, 1"), mk(0x5205, 5, "mov", "rdx, 2"),
+            mk(0x520A, 5, "mov", "r8, 3"),  mk(0x520F, 5, "mov", "r9, 4"),
+            mk(0x5214, 8, "mov", "qword ptr [rsp + 0x20], 5"),
+            mk(0x521C, 8, "mov", "qword ptr [rsp + 0x28], 6"),
+            mk(0x5224, 5, "call", "", true, false, 0x7000),
+            mk(0x5229, 1, "ret", "", true, true),
+        }, win);
+        CHECK(has(winArgs, "callee(1, 2, 3, 4, 5, 6)"));
+        CHECK(has(winArgs, " = 5;"));
+        CHECK(has(winArgs, " = 6;"));
+
+        DecompileOptions sysv; sysv.target = { Arch::X64, DecompileABI::SysV64 };
+        sysv.nameFor = namedCall;
+        const std::string sysvArgs = decompile({
+            mk(0x5240, 5, "mov", "rdi, 1"), mk(0x5245, 5, "mov", "rsi, 2"),
+            mk(0x524A, 5, "mov", "rdx, 3"), mk(0x524F, 5, "mov", "rcx, 4"),
+            mk(0x5254, 5, "mov", "r8, 5"),  mk(0x5259, 5, "mov", "r9, 6"),
+            mk(0x525E, 2, "push", "8"), mk(0x5260, 2, "push", "7"),
+            mk(0x5262, 5, "call", "", true, false, 0x7000),
+            mk(0x5267, 1, "ret", "", true, true),
+        }, sysv);
+        CHECK(has(sysvArgs, "callee(1, 2, 3, 4, 5, 6, 7, 8)"));
+
+        const std::string sysvStoredArgs = decompile({
+            mk(0x5270, 5, "mov", "rdi, 1"), mk(0x5275, 5, "mov", "rsi, 2"),
+            mk(0x527A, 5, "mov", "rdx, 3"), mk(0x527F, 5, "mov", "rcx, 4"),
+            mk(0x5284, 5, "mov", "r8, 5"),  mk(0x5289, 5, "mov", "r9, 6"),
+            mk(0x528E, 8, "mov", "qword ptr [rsp], 7"),
+            mk(0x5296, 8, "mov", "qword ptr [rsp + 8], 8"),
+            mk(0x529E, 5, "call", "", true, false, 0x7000),
+            mk(0x52A3, 1, "ret", "", true, true),
+        }, sysv);
+        CHECK(has(sysvStoredArgs, "callee(1, 2, 3, 4, 5, 6, 7, 8)"));
+        CHECK(has(sysvStoredArgs, " = 7;"));
+        CHECK(has(sysvStoredArgs, " = 8;"));
+
+        // A memory-derived stack argument remains a named snapshot across a
+        // basic-block boundary. Re-reading the source expression at the call
+        // would be unsafe, while dropping the slot would let its store die.
+        const std::string predecessorStackArg = decompile({
+            mk(0x52B0, 5, "mov", "rcx, 1"), mk(0x52B5, 5, "mov", "rdx, 2"),
+            mk(0x52BA, 5, "mov", "r8, 3"),  mk(0x52BF, 5, "mov", "r9, 4"),
+            mk(0x52C4, 4, "mov", "rax, qword ptr [rbx]"),
+            mk(0x52C8, 5, "mov", "qword ptr [rsp + 0x20], rax"),
+            mk(0x52CD, 2, "jmp", "0x52CF", true, false, 0x52CF),
+            mk(0x52CF, 5, "call", "", true, false, 0x7000),
+            mk(0x52D4, 1, "ret", "", true, true),
+        }, win);
+        CHECK(has(predecessorStackArg, "callee(1, 2, 3, 4, local_"));
+        CHECK(has(predecessorStackArg, " = *("));
+
+        // Different values on both arms are a must-defined physical slot even
+        // though neither expression is a must-value. Use one named snapshot at
+        // the join so both definitions stay live and the fifth argument remains.
+        const std::string joinedStackArg = decompile({
+            mk(0x52E0, 5, "mov", "rcx, 1"), mk(0x52E5, 5, "mov", "rdx, 2"),
+            mk(0x52EA, 5, "mov", "r8, 3"),  mk(0x52EF, 5, "mov", "r9, 4"),
+            mk(0x52F4, 3, "cmp", "eax, 0"),
+            mk(0x52F7, 2, "jne", "0x5303", true, false, 0x5303),
+            mk(0x52F9, 8, "mov", "qword ptr [rsp + 0x20], 5"),
+            mk(0x5301, 2, "jmp", "0x530B", true, false, 0x530B),
+            mk(0x5303, 8, "mov", "qword ptr [rsp + 0x20], 6"),
+            mk(0x530B, 5, "call", "", true, false, 0x7000),
+            mk(0x5310, 1, "ret", "", true, true),
+        }, win);
+        CHECK(has(joinedStackArg, "callee(1, 2, 3, 4, local_"));
+        CHECK(has(joinedStackArg, " = 5;"));
+        CHECK(has(joinedStackArg, " = 6;"));
+    }
+
+    // A prologue push changes stack-memory generation but not the physical
+    // identity of disjoint incoming cdecl arguments.
+    {
+        DecompileOptions x86; x86.target = { Arch::X86, DecompileABI::X86Cdecl };
+        const std::string incoming = decompile({
+            mk(0x5280, 1, "push", "ebp"),
+            mk(0x5281, 2, "mov", "ebp, esp"),
+            mk(0x5283, 3, "mov", "eax, dword ptr [ebp + 8]"),
+            mk(0x5286, 1, "ret", "", true, true),
+        }, x86);
+        CHECK(has(incoming, "sub_5280(a1)"));
+        CHECK(has(incoming, "return a1;"));
+
+        const std::string wordPushIncoming = decompile({
+            mk(0x5290, 2, "push", "ax"),
+            mk(0x5292, 4, "mov", "eax, dword ptr [esp + 6]"),
+            mk(0x5296, 1, "ret", "", true, true),
+        }, x86);
+        CHECK(has(wordPushIncoming, "sub_5290(a1)"));
+        CHECK(has(wordPushIncoming, "return a1;"));
+    }
+
+    // A secondary authoritative CFG root remains an unknown entry even when a
+    // hot block also branches to it; predecessor constants cannot leak in.
+    {
+        ControlFlowGraph graph;
+        graph.roots = { 0x5300, 0x5310 };
+        graph.blocks.resize(2);
+        graph.blocks[0].start = 0x5300;
+        graph.blocks[0].insns = {
+            mk(0x5300, 5, "mov", "eax, 7"),
+            mk(0x5305, 5, "jmp", "0x5310", true, false, 0x5310),
+        };
+        graph.blocks[0].transferIndex = 1;
+        graph.blocks[0].succ = { 1 };
+        graph.blocks[1].start = 0x5310;
+        graph.blocks[1].insns = {
+            mk(0x5310, 3, "mov", "ecx, eax"),
+            mk(0x5313, 3, "mov", "eax, ecx"),
+            mk(0x5316, 1, "ret", "", true, true),
+        };
+        graph.blocks[1].transferIndex = 2;
+        graph.blocks[1].isReturn = true;
+        const DataFlowResult result = AnalyzeDataFlow(
+            graph, {}, {}, true, Arch::X64, DecompileABI::Win64);
+        CHECK(result.ok && result.retExpr.size() == 2);
+        CHECK(result.retExpr[1] != "7");
+    }
+
+    // Incoming register discovery is a read-before-MUST-write CFG analysis.
+    // A write on only one arm cannot hide the incoming RCX value used at the
+    // join, while writes on every arm do suppress the argument.
+    {
+        auto branchedArgumentGraph = [](bool writeBothArms, bool partialSecondWrite) {
+            ControlFlowGraph graph;
+            graph.roots = { 0x5400 };
+            graph.blocks.resize(4);
+            graph.blocks[0].start = 0x5400;
+            graph.blocks[0].insns = {
+                mk(0x5400, 2, "test", "eax, eax"),
+                mk(0x5402, 2, "jne", "0x5420", true, false, 0x5420),
+            };
+            graph.blocks[0].transferIndex = 1;
+            graph.blocks[0].succ = { 1, 2 };
+
+            // This block deliberately precedes the no-write arm in storage
+            // order; the former linear scan therefore used to mark RCX written
+            // before it encountered the eventual join read.
+            graph.blocks[1].start = 0x5410;
+            graph.blocks[1].insns = {
+                mk(0x5410, 5, "mov", "rcx, 1"),
+                mk(0x5415, 2, "jmp", "0x5430", true, false, 0x5430),
+            };
+            graph.blocks[1].transferIndex = 1;
+            graph.blocks[1].succ = { 3 };
+
+            graph.blocks[2].start = 0x5420;
+            graph.blocks[2].insns = writeBothArms
+                ? std::vector<Instruction>{
+                    mk(0x5420, 3, "mov", partialSecondWrite ? "cl, 2" : "rcx, 2"),
+                    mk(0x5423, 2, "jmp", "0x5430", true, false, 0x5430),
+                  }
+                : std::vector<Instruction>{
+                    mk(0x5420, 1, "nop", ""),
+                    mk(0x5421, 2, "jmp", "0x5430", true, false, 0x5430),
+                  };
+            graph.blocks[2].transferIndex = 1;
+            graph.blocks[2].succ = { 3 };
+
+            graph.blocks[3].start = 0x5430;
+            graph.blocks[3].insns = {
+                mk(0x5430, 3, "mov", "rax, rcx"),
+                mk(0x5433, 1, "ret", "", true, true),
+            };
+            graph.blocks[3].transferIndex = 1;
+            graph.blocks[3].isReturn = true;
+            return graph;
+        };
+
+        const DataFlowResult oneArm = AnalyzeDataFlow(
+            branchedArgumentGraph(false, false), {}, {}, true,
+            Arch::X64, DecompileABI::Win64);
+        CHECK(oneArm.ok && oneArm.args.size() == 1 && oneArm.args[0] == "a1");
+
+        const DataFlowResult bothArms = AnalyzeDataFlow(
+            branchedArgumentGraph(true, false), {}, {}, true,
+            Arch::X64, DecompileABI::Win64);
+        CHECK(bothArms.ok && bothArms.args.empty());
+
+        const DataFlowResult partialArm = AnalyzeDataFlow(
+            branchedArgumentGraph(true, true), {}, {}, true,
+            Arch::X64, DecompileABI::Win64);
+        CHECK(partialArm.ok && partialArm.args.size() == 1 && partialArm.args[0] == "a1");
+
+        // An authoritative entry need not be blocks[0]. A write in the real
+        // entry dominates the later read even when storage order is reversed.
+        ControlFlowGraph reversed;
+        reversed.funcStart = 0x5470;
+        reversed.roots = { 0x5470 };
+        reversed.blocks.resize(2);
+        reversed.blocks[0].start = 0x5480;
+        reversed.blocks[0].insns = {
+            mk(0x5480, 3, "mov", "rax, rcx"),
+            mk(0x5483, 1, "ret", "", true, true),
+        };
+        reversed.blocks[0].transferIndex = 1;
+        reversed.blocks[0].isReturn = true;
+        reversed.blocks[1].start = 0x5470;
+        reversed.blocks[1].insns = {
+            mk(0x5470, 5, "mov", "rcx, 9"),
+            mk(0x5475, 2, "jmp", "0x5480", true, false, 0x5480),
+        };
+        reversed.blocks[1].transferIndex = 1;
+        reversed.blocks[1].succ = { 0 };
+        const DataFlowResult reversedOrder = AnalyzeDataFlow(
+            reversed, {}, {}, true, Arch::X64, DecompileABI::Win64);
+        CHECK(reversedOrder.ok && reversedOrder.args.empty());
+
+        // A detached closed component in a malformed/legacy synthetic graph
+        // still has an unknown entry; its incoming reads must not be discarded.
+        ControlFlowGraph detachedCycle;
+        detachedCycle.funcStart = 0x54A0;
+        detachedCycle.roots = { 0x54A0 };
+        detachedCycle.blocks.resize(3);
+        detachedCycle.blocks[0].start = 0x54A0;
+        detachedCycle.blocks[0].insns = { mk(0x54A0, 1, "ret", "", true, true) };
+        detachedCycle.blocks[0].transferIndex = 0;
+        detachedCycle.blocks[0].isReturn = true;
+        detachedCycle.blocks[1].start = 0x54B0;
+        detachedCycle.blocks[1].insns = {
+            mk(0x54B0, 5, "mov", "rcx, 5"),
+            mk(0x54B5, 2, "jmp", "0x54C0", true, false, 0x54C0),
+        };
+        detachedCycle.blocks[1].transferIndex = 1;
+        detachedCycle.blocks[1].succ = { 2 };
+        detachedCycle.blocks[2].start = 0x54C0;
+        detachedCycle.blocks[2].insns = {
+            mk(0x54C0, 3, "mov", "rax, rcx"),
+            mk(0x54C3, 2, "jmp", "0x54B0", true, false, 0x54B0),
+        };
+        detachedCycle.blocks[2].transferIndex = 1;
+        detachedCycle.blocks[2].succ = { 1 };
+        const DataFlowResult detached = AnalyzeDataFlow(
+            detachedCycle, {}, {}, true, Arch::X64, DecompileABI::Win64);
+        CHECK(detached.ok && detached.args.size() == 1 && detached.args[0] == "a1");
+    }
+
+    // The cdecl stack-argument form uses the same CFG must-write rule. A store
+    // on one arm is insufficient; matching stores on both arms make the later
+    // load a local overwrite rather than an incoming parameter read.
+    {
+        auto x86StackArgumentGraph = [](bool writeBothArms, bool partialWrites) {
+            ControlFlowGraph graph;
+            graph.roots = { 0x5800 };
+            graph.blocks.resize(4);
+            graph.blocks[0].start = 0x5800;
+            graph.blocks[0].insns = {
+                mk(0x5800, 2, "test", "eax, eax"),
+                mk(0x5802, 2, "jne", "0x5820", true, false, 0x5820),
+            };
+            graph.blocks[0].transferIndex = 1;
+            graph.blocks[0].succ = { 1, 2 };
+            graph.blocks[1].start = 0x5810;
+            graph.blocks[1].insns = {
+                mk(0x5810, 5, "mov", partialWrites
+                    ? "byte ptr [esp + 4], 1" : "dword ptr [esp + 4], 1"),
+                mk(0x5815, 2, "jmp", "0x5830", true, false, 0x5830),
+            };
+            graph.blocks[1].transferIndex = 1;
+            graph.blocks[1].succ = { 3 };
+            graph.blocks[2].start = 0x5820;
+            graph.blocks[2].insns = writeBothArms
+                ? std::vector<Instruction>{
+                    mk(0x5820, 5, "mov", partialWrites
+                        ? "byte ptr [esp + 4], 2" : "dword ptr [esp + 4], 2"),
+                    mk(0x5825, 2, "jmp", "0x5830", true, false, 0x5830),
+                  }
+                : std::vector<Instruction>{
+                    mk(0x5820, 1, "nop", ""),
+                    mk(0x5821, 2, "jmp", "0x5830", true, false, 0x5830),
+                  };
+            graph.blocks[2].transferIndex = 1;
+            graph.blocks[2].succ = { 3 };
+            graph.blocks[3].start = 0x5830;
+            graph.blocks[3].insns = {
+                mk(0x5830, 4, "mov", "eax, dword ptr [esp + 4]"),
+                mk(0x5834, 1, "ret", "", true, true),
+            };
+            graph.blocks[3].transferIndex = 1;
+            graph.blocks[3].isReturn = true;
+            return graph;
+        };
+        const DataFlowResult oneArm = AnalyzeDataFlow(
+            x86StackArgumentGraph(false, false), {}, {}, true,
+            Arch::X86, DecompileABI::X86Cdecl);
+        CHECK(oneArm.ok && oneArm.args.size() == 1 && oneArm.args[0] == "a1");
+        const DataFlowResult bothArms = AnalyzeDataFlow(
+            x86StackArgumentGraph(true, false), {}, {}, true,
+            Arch::X86, DecompileABI::X86Cdecl);
+        CHECK(bothArms.ok && bothArms.args.empty());
+        const DataFlowResult partialArms = AnalyzeDataFlow(
+            x86StackArgumentGraph(true, true), {}, {}, true,
+            Arch::X86, DecompileABI::X86Cdecl);
+        CHECK(partialArms.ok && partialArms.args.size() == 1 &&
+              partialArms.args[0] == "a1");
+
+        // Must-write joins compare byte coverage, not store shape. One arm's
+        // dword store and the other's four byte stores both fully overwrite a1.
+        ControlFlowGraph mixedStores = x86StackArgumentGraph(true, false);
+        mixedStores.blocks[2].insns = {
+            mk(0x5820, 4, "mov", "byte ptr [esp + 4], 2"),
+            mk(0x5824, 4, "mov", "byte ptr [esp + 5], 3"),
+            mk(0x5828, 4, "mov", "byte ptr [esp + 6], 4"),
+            mk(0x582C, 3, "mov", "byte ptr [esp + 7], 5"),
+            mk(0x582F, 1, "jmp", "0x5830", true, false, 0x5830),
+        };
+        mixedStores.blocks[2].transferIndex = 4;
+        const DataFlowResult mixedCoverage = AnalyzeDataFlow(
+            mixedStores, {}, {}, true, Arch::X86, DecompileABI::X86Cdecl);
+        CHECK(mixedCoverage.ok && mixedCoverage.args.empty());
+    }
+
+    // Reaching definitions use an edge worklist rather than a fixed 16-pass
+    // sweep. The block vector is intentionally reverse-topological after the
+    // entry, so the constant needs more than sixteen old-style global rounds.
+    {
+        constexpr int kBlocks = 26;
+        ControlFlowGraph graph;
+        graph.roots = { 0x6000 };
+        graph.blocks.resize(kBlocks);
+        graph.blocks[0].start = 0x6000;
+        graph.blocks[0].insns = {
+            mk(0x6000, 5, "mov", "eax, 7"),
+            mk(0x6005, 2, "jmp", "0x6190", true, false, 0x6190),
+        };
+        graph.blocks[0].transferIndex = 1;
+        graph.blocks[0].succ = { kBlocks - 1 };
+        for (int block = kBlocks - 1; block > 1; --block) {
+            const uint64_t address = 0x6000 + static_cast<uint64_t>(block) * 0x10;
+            const uint64_t next = 0x6000 + static_cast<uint64_t>(block - 1) * 0x10;
+            graph.blocks[block].start = address;
+            graph.blocks[block].insns = {
+                mk(address, 1, "nop", ""),
+                mk(address + 1, 2, "jmp", "", true, false, next),
+            };
+            graph.blocks[block].transferIndex = 1;
+            graph.blocks[block].succ = { static_cast<size_t>(block - 1) };
+        }
+        graph.blocks[1].start = 0x6010;
+        graph.blocks[1].insns = { mk(0x6010, 1, "ret", "", true, true) };
+        graph.blocks[1].transferIndex = 0;
+        graph.blocks[1].isReturn = true;
+
+        const DataFlowResult result = AnalyzeDataFlow(
+            graph, {}, {}, true, Arch::X64, DecompileABI::Win64);
+        CHECK(result.ok && result.retExpr.size() == kBlocks);
+        CHECK(result.retExpr[1] == "7");
+    }
+
+    // Stack/memory widening also makes cyclic propagation terminate without a
+    // round cap. The backedge changes RSP, RBP and unknown-memory generation.
+    {
+        ControlFlowGraph graph;
+        graph.funcStart = 0x6200;
+        graph.roots = { 0x6200 };
+        graph.blocks.resize(4);
+        graph.blocks[0].start = 0x6200;
+        graph.blocks[0].insns = {
+            mk(0x6200, 2, "jmp", "0x6210", true, false, 0x6210),
+        };
+        graph.blocks[0].transferIndex = 0;
+        graph.blocks[0].succ = { 1 };
+        graph.blocks[1].start = 0x6210;
+        graph.blocks[1].insns = {
+            mk(0x6210, 2, "test", "eax, eax"),
+            mk(0x6212, 2, "je", "0x6230", true, false, 0x6230),
+        };
+        graph.blocks[1].transferIndex = 1;
+        graph.blocks[1].succ = { 3, 2 };
+        graph.blocks[2].start = 0x6220;
+        graph.blocks[2].insns = {
+            mk(0x6220, 4, "sub", "rsp, 8"),
+            mk(0x6224, 3, "mov", "rbp, rsp"),
+            mk(0x6227, 5, "mov", "qword ptr [rax], 1"),
+            mk(0x622C, 2, "jmp", "0x6210", true, false, 0x6210),
+        };
+        graph.blocks[2].transferIndex = 3;
+        graph.blocks[2].succ = { 1 };
+        graph.blocks[3].start = 0x6230;
+        graph.blocks[3].insns = { mk(0x6230, 1, "ret", "", true, true) };
+        graph.blocks[3].transferIndex = 0;
+        graph.blocks[3].isReturn = true;
+
+        const DataFlowResult result = AnalyzeDataFlow(
+            graph, {}, {}, true, Arch::X64, DecompileABI::Win64);
+        CHECK(result.ok && result.blockStmts.size() == 4 && result.termFlag.size() == 4);
     }
 
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }

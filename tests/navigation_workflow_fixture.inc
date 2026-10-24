@@ -32,7 +32,9 @@ private:
     std::shared_ptr<NavigationSymbolGate> gate_;
 };
 
-static void checkLiveGotoWorkflow(Fixture& f) {
+static void checkLiveGotoWorkflow(Fixture& f) { return ds::NavigationUiFixtureAccess::checkLiveGotoWorkflow(f); }
+
+void ds::NavigationUiFixtureAccess::checkLiveGotoWorkflow(Fixture& f) {
     // A paused snapshot is sufficient for navigation: no game process, debugger
     // attachment, or preferred-base translation participates in these checks.
     DbgSnapshot live;
@@ -54,11 +56,11 @@ static void checkLiveGotoWorkflow(Fixture& f) {
             CHECK(f.tab->mainView_ == 4);
             CHECK(f.tab->cursorValid_ && f.tab->cursorLive_ && f.tab->cursorVA_ == address);
             const auto& location = f.tab->navigation_->current();
-            CHECK(location.valid && location.va == address);
-            CHECK(location.addressSpace == DocumentAddressSpace::Live);
+            CHECK(location.valid() && location.va() == address);
+            CHECK(location.addressSpace() == DocumentAddressSpace::Live);
             CHECK(location.view == DocumentView::LiveAssembly);
-            CHECK(location.target.pid == live.pid &&
-                  location.target.sessionGeneration == live.sessionGeneration);
+            CHECK(location.target().pid == live.pid &&
+                  location.target().sessionGeneration == live.sessionGeneration);
         };
         const auto expectRejected = [&](const char* query, bool popup = false) {
             const auto current = f.tab->navigation_->current();
@@ -161,29 +163,177 @@ static void checkLiveGotoWorkflow(Fixture& f) {
     f.tab->frameSnap_ = &f.detached;
 }
 
-static void checkNavigationWorkflow(const std::string& path) {
+static void checkFollowInstructionPointerWorkflow(const std::string& path) { return ds::NavigationUiFixtureAccess::checkFollowInstructionPointerWorkflow(path); }
+
+void ds::NavigationUiFixtureAccess::checkFollowInstructionPointerWorkflow(const std::string& path) {
+    Fixture f(path);
+    ImGui::ClosePopupsOverWindow(nullptr, false);
+    ImGui::ClearActiveID();
+    ImGui::GetIO().ClearInputKeys(); ImGui::GetIO().ClearInputMouse();
+    DbgSnapshot stopped;
+    stopped.state = DbgState::Paused;
+    stopped.registersValid = true;
+    stopped.controlEpoch = 3;
+    stopped.pid = 0xFFFFFFF0;
+    stopped.sessionGeneration = 41;
+    stopped.stopGeneration = 9;
+    stopped.activeTid = stopped.tid = 42;
+    stopped.regs.rip = 0x140001040; // deliberately outside the loaded FILE
+    auto paint = [&](const DbgSnapshot& snapshot) {
+        f.ctx.frameDebugSnapshot = &snapshot;
+        frame([&] { f.tab->render(f.ctx); }, "Follow instruction pointer integration");
+        f.tab->frameSnap_ = &snapshot;
+        CHECK(GImGui->ErrorCountCurrentFrame == 0);
+    };
+    auto expectLiveStop = [&] {
+        const DocumentLocation current = f.ctx.staticNavigation().current();
+        CHECK(f.tab->mainView_ == 4 && f.tab->liveMode_ == 0);
+        CHECK(f.tab->cursorLive_ && f.tab->cursorValid_ &&
+              f.tab->cursorVA_ == stopped.regs.rip && f.tab->followLiveRip_);
+        CHECK(current.valid() && current.va() == stopped.regs.rip &&
+              current.view == DocumentView::LiveAssembly &&
+              current.addressSpace() == DocumentAddressSpace::Live);
+        CHECK(DebugTargetIdentityMatches(current.target(),
+              {stopped.pid, stopped.sessionGeneration}));
+        CHECK(!f.ctx.requestedGoto.valid() && !f.ctx.requestedFollowRip);
+    };
+    paint(stopped); // establish session ownership before selecting a FILE source
+    f.tab->navigateToStaticView(ds::ImageVA{0}, DocumentView::Graph);
+    const DocumentLocation fileSource = f.ctx.staticNavigation().current();
+    f.tab->liveMode_ = 1;
+    f.ctx.followInstructionPointer(stopped);
+    paint(stopped);
+    expectLiveStop();
+    CHECK(f.ctx.staticNavigation().backStack().back() == fileSource);
+    f.tab->navBack();
+    CHECK(f.tab->mainView_ == 3 && !f.tab->cursorLive_ &&
+          f.tab->cursorValid_ && f.tab->cursorVA_ == 0);
+    f.tab->navForward();
+    CHECK(f.tab->mainView_ == 4 && f.tab->cursorVA_ == stopped.regs.rip);
+
+    // A manual LIVE jump stops following. Returning to RIP must retire the
+    // retained scroll anchor even when the CPU has not advanced to a new stop.
+    const uint64_t browsed = stopped.regs.rip + 0x8000;
+    f.tab->liveNavigate(ds::RuntimeVA{browsed}, f.tab->frameLiveTarget());
+    f.tab->liveBrowseValid_ = true; f.tab->liveBrowseVA_ = browsed;
+    f.tab->liveBrowseRefillDirection_ = 1;
+    f.tab->liveWindowPanScrollValid_ = true;
+    f.tab->liveWindowScrollSampleValid_ = true;
+    f.tab->lastScrolledRip_ = stopped.regs.rip;
+    f.tab->lastScrolledRipValid_ = true;
+    f.tab->liveWindowScrollSettleFrames_ = 3;
+    CHECK(!f.tab->followLiveRip_);
+    f.tab->resumeLiveFollow(stopped);
+    CHECK(f.tab->followLiveRip_ && f.tab->cursorVA_ == stopped.regs.rip);
+    CHECK(!f.tab->liveBrowseValid_ && !f.tab->liveBrowseRefillDirection_ &&
+          !f.tab->liveWindowPanScrollValid_ && !f.tab->liveWindowScrollSampleValid_ &&
+          !f.tab->liveWindowScrollSettleFrames_ && !f.tab->lastScrolledRipValid_);
+    f.tab->liveNavigate(ds::RuntimeVA{browsed}, f.tab->frameLiveTarget());
+    f.tab->liveBrowseValid_ = true; f.tab->liveBrowseVA_ = browsed;
+    f.tab->liveBrowseRefillDirection_ = 1;
+    f.tab->liveWindowPanScrollValid_ = true;
+    f.ctx.followInstructionPointer(stopped);
+    paint(stopped);
+    expectLiveStop();
+    CHECK(!f.tab->liveBrowseValid_ && !f.tab->liveBrowseRefillDirection_ &&
+          !f.tab->liveWindowPanScrollValid_);
+    CHECK(f.ctx.staticNavigation().backStack().back().va() == browsed);
+    const auto history = f.ctx.staticNavigation().backStack();
+    f.ctx.followInstructionPointer(stopped);
+    paint(stopped);
+    expectLiveStop();
+    CHECK(f.ctx.staticNavigation().backStack() == history); // repeated centering is not a new jump
+
+    // A queued Follow RIP is tied to one pause, thread and register value.
+    // Establish the new observation before submitting the old request so that
+    // ordinary session-retirement behavior is separate from request rejection.
+    for (int variation = 0; variation < 9; ++variation) {
+        DbgSnapshot changed = stopped;
+        if (variation == 0) changed.state = DbgState::Running;
+        if (variation == 1) changed.cleanupOnly = true;
+        if (variation == 2) ++changed.pid;
+        if (variation == 3) ++changed.sessionGeneration;
+        if (variation == 4) ++changed.activeTid;
+        if (variation == 5) ++changed.stopGeneration;
+        if (variation == 6) changed.regs.rip += 2;
+        if (variation == 7) changed.state = DbgState::Detached;
+        if (variation == 8) changed.registersValid = false;
+        paint(changed);
+        f.tab->navigateToStaticView(ds::ImageVA{kTarget + 2}, DocumentView::Assembly);
+        f.tab->followLiveRip_ = false;
+        const auto current = f.ctx.staticNavigation().current();
+        const auto back = f.ctx.staticNavigation().backStack();
+        f.ctx.followInstructionPointer(stopped);
+        CHECK(f.ctx.requestedGoto.valid() && f.ctx.requestedFollowRip);
+        paint(changed);
+        CHECK(f.tab->mainView_ == 0 && f.tab->cursorVA_ == kTarget + 2 &&
+              !f.tab->cursorLive_ && !f.tab->followLiveRip_);
+        CHECK(f.ctx.staticNavigation().current() == current);
+        CHECK(f.ctx.staticNavigation().backStack() == back);
+        CHECK(!f.ctx.requestedGoto.valid() && !f.ctx.requestedFollowRip);
+    }
+    paint(stopped);
+    f.ctx.followInstructionPointer(stopped);
+    f.ctx.gotoAddress(ds::ImageVA{0});
+    CHECK(!f.ctx.requestedFollowRip);
+    paint(stopped);
+    CHECK(f.tab->mainView_ == 0 && !f.tab->cursorLive_ &&
+          f.tab->cursorValid_ && f.tab->cursorVA_ == 0);
+    f.ctx.followInstructionPointer(stopped);
+    f.ctx.gotoAddressLive(ds::RuntimeVA{browsed}, {stopped.pid, stopped.sessionGeneration});
+    CHECK(!f.ctx.requestedFollowRip);
+    paint(stopped);
+    CHECK(f.tab->mainView_ == 4 && f.tab->cursorVA_ == browsed &&
+          f.tab->cursorLive_ && !f.tab->followLiveRip_);
+    f.ctx.openCrackmeTriageAtFileOffset(FileOffset{0});
+    paint(stopped);
+    CHECK(f.tab->mainView_ == 2 && f.tab->hexCursorOff_ == 0);
+    CHECK(f.ctx.staticNavigation().current().addressSpace() == DocumentAddressSpace::FileOffset);
+    const auto offsetHistory = f.ctx.staticNavigation().backStack();
+    f.ctx.openCrackmeAuthorizationAtFileOffset(FileOffset{UINT64_MAX});
+    paint(stopped);
+    CHECK(f.tab->mainView_ == 2 && f.tab->hexCursorOff_ == 0);
+    CHECK(f.ctx.staticNavigation().backStack() == offsetHistory);
+    CHECK(!f.ctx.requestedGoto.valid());
+    DbgSnapshot nullExecute = stopped;
+    nullExecute.regs.rip = 0;
+    ++nullExecute.stopGeneration;
+    f.ctx.followInstructionPointer(nullExecute);
+    paint(nullExecute);
+    CHECK(f.tab->mainView_ == 4 && f.tab->cursorLive_ && f.tab->cursorValid_);
+    CHECK(f.tab->cursorVA_ == 0 && f.tab->followLiveRip_);
+    CHECK(f.ctx.staticNavigation().current().valid() &&
+          f.ctx.staticNavigation().current().addressSpace() == DocumentAddressSpace::Live);
+    CHECK(!f.ctx.debug.snapshot().attached());
+    f.ctx.frameDebugSnapshot = nullptr;
+    f.tab->frameSnap_ = &f.detached;
+}
+
+static void checkNavigationWorkflow(const std::string& path) { return ds::NavigationUiFixtureAccess::checkNavigationWorkflow(path); }
+
+void ds::NavigationUiFixtureAccess::checkNavigationWorkflow(const std::string& path) {
     Fixture f(path);
     CHECK(f.tab->navigation_ == &f.ctx.staticNavigation());
     CHECK(!f.tab->canNavigateBack());
     frame([&] {
         f.tab->mainView_ = 3;
-        f.tab->setStaticCursor(kTarget + 2);
-        f.tab->navigateToStaticView(kTarget + 8, DocumentView::Pseudocode);
+        f.tab->setStaticCursor(ds::ImageVA{kTarget + 2});
+        f.tab->navigateToStaticView(ds::ImageVA{kTarget + 8}, DocumentView::Pseudocode);
         CHECK(f.tab->mainView_ == 1 && f.tab->cursorVA_ == kTarget + 8);
         f.tab->navBack();
         CHECK(f.tab->mainView_ == 3 && f.tab->cursorVA_ == kTarget + 2);
         f.tab->navForward();
         CHECK(f.tab->mainView_ == 1 && f.tab->cursorVA_ == kTarget + 8);
-        f.tab->navigateToFileOffset(f.ctx, 0);
+        f.tab->navigateToFileOffset(f.ctx, ds::FileOffset{0});
         CHECK(f.tab->mainView_ == 2 && f.tab->hexCursorOff_ == 0);
-        CHECK(f.tab->navigation_->current().addressSpace == DocumentAddressSpace::FileOffset);
-        f.tab->navigateToStaticView(kTarget + 12);
+        CHECK(f.tab->navigation_->current().addressSpace() == DocumentAddressSpace::FileOffset);
+        f.tab->navigateToStaticView(ds::ImageVA{kTarget + 12});
         f.tab->navBack();
         CHECK(f.tab->mainView_ == 2 && f.tab->hexCursorOff_ == 0);
         CHECK(!f.tab->cursorValid_); // restored offset has not been mistaken for a VA
         f.tab->navBack();
         CHECK(f.tab->mainView_ == 1 && f.tab->cursorVA_ == kTarget + 8);
-        f.tab->navigateToStaticView(kTarget + 4);
+        f.tab->navigateToStaticView(ds::ImageVA{kTarget + 4});
         CHECK(!f.tab->canNavigateForward());
 
         const uint64_t before = f.tab->cursorVA_;
@@ -226,7 +376,7 @@ static void checkNavigationWorkflow(const std::string& path) {
     gate->entered = false; gate->release = false;
     frame([&] { CHECK(!f.tab->submitGoto(f.ctx, "async_late", false)); });
     CHECK(f.tab->pendingGoto_.active);
-    f.tab->setStaticCursor(kTarget + 32);
+    f.tab->setStaticCursor(ds::ImageVA{kTarget + 32});
     frame([&] { f.tab->pollPendingGoto(f.ctx); });
     CHECK(!f.tab->pendingGoto_.active);
     gate->release = true;
@@ -234,4 +384,5 @@ static void checkNavigationWorkflow(const std::string& path) {
     frame([&] { f.tab->pollPendingGoto(f.ctx); });
     CHECK(f.tab->cursorVA_ == kTarget + 32);
     checkLiveGotoWorkflow(f);
+    checkFollowInstructionPointerWorkflow(path);
 }

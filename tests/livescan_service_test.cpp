@@ -40,8 +40,14 @@ struct StubDisasm : IDisassembler {
         if (!data || size == 0) return false;
         out = Instruction{};
         out.address = va;
-        if (data[0] == 0xE8 && size >= 5) { out.length = 5; out.mnemonic = "call"; out.branchTarget = kCallTarget; }
-        else                              { out.length = 1; out.mnemonic = "nop"; }
+        if (data[0] == 0xE8 && size >= 5) {
+            out.length = 5; out.mnemonic = "call"; out.isBranch = out.isCall = true;
+            out.branchTarget = kCallTarget; out.branchTargetValid = true;
+        } else if (data[0] == 0xC3) {
+            out.length = 1; out.mnemonic = "ret"; out.isBranch = out.isRet = true;
+        } else {
+            out.length = 1; out.mnemonic = "nop";
+        }
         return true;
     }
     std::vector<Instruction> disassemble(const uint8_t*, size_t, uint64_t, size_t) override { return {}; }
@@ -63,6 +69,7 @@ int main() {
     const char* str2 = "SecondLiveString";
     std::memcpy(mem.data() + 0x70, str2, std::strlen(str2));
     mem[0x70 + (int)std::strlen(str2)] = 0x00;
+    mem[0x91] = 0xC3; // finite nop;ret fixture for live decompilation
 
     // Stub MemReader over the fake image.
     MemReader reader = [imgBase, &mem](uint64_t va, void* out, size_t n) -> size_t {
@@ -213,7 +220,10 @@ int main() {
     // ordinary shared completions arrive to exercise the 256-result eviction
     // bound. The ordinary queue remains bounded independently.
     {
-        LiveScanService retentionSvc(LiveScanService::DecoderFactory{});
+        LiveScanService retentionSvc([](Engine, Arch)
+                                     -> std::unique_ptr<IDisassembler> {
+            return std::make_unique<StubDisasm>();
+        });
         SigPattern pattern;
         CHECK(ParseSignature("90", pattern),
               "retained live pattern parses");
@@ -226,6 +236,25 @@ int main() {
             std::this_thread::yield();
         CHECK(!retentionSvc.busy(),
               "retained Pattern completion reached the result queue");
+
+        DecoderConfig decompileConfig;
+        decompileConfig.engine = Engine::Zydis;
+        decompileConfig.arch = Arch::X64;
+        LiveDecompileIdentity retainedIdentity;
+        retainedIdentity.pid = 41;
+        retainedIdentity.sessionGeneration = 2;
+        retainedIdentity.stopEpoch = 3;
+        retainedIdentity.requestGeneration = 4;
+        retainedIdentity.functionVA = imgBase;
+        const uint64_t decompileToken = retentionSvc.requestDecompile(
+            imgBase, 1, true, decompileConfig, reader, retentionSvc.epoch(),
+            retainedIdentity);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (retentionSvc.busy() &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(!retentionSvc.busy(),
+              "retained Decompile completion reached the result queue");
 
         constexpr size_t kOrdinaryCompletions = 300;
         for (size_t index = 0; index < kOrdinaryCompletions; ++index) {
@@ -244,6 +273,8 @@ int main() {
         CHECK(retentionSvc.tryTakePattern(patternToken, got) && got.complete &&
               got.hits == std::vector<uint64_t>{imgBase},
               "ordinary result eviction cannot discard a token-owned Pattern completion");
+        CHECK(retentionSvc.tryTakeDecompile(decompileToken, got) && got.complete,
+              "ordinary result eviction cannot discard token-owned live pseudocode");
         size_t ordinaryRetained = 0;
         while (retentionSvc.tryTakeNonPattern(got)) ++ordinaryRetained;
         CHECK(ordinaryRetained == 256,
@@ -592,6 +623,108 @@ int main() {
               got.attemptedBytes == mem.size(), "xref reports complete byte coverage separately from job completion");
         CHECK(FormatLiveXrefStatus(got).find("partial") == std::string::npos,
               "complete xref scope does not show a partial warning");
+    }
+
+    // ---- Live decompilation ----
+    // The worker owns the target-memory read, byte hash, CFG, and decompiler.
+    // Its result is routed by token and retains the exact session/stop/request
+    // identity supplied by the UI. An unknown-size window is explicitly partial.
+    {
+        DecoderConfig config;
+        config.engine = Engine::Zydis;
+        config.arch = Arch::X64;
+        LiveDecompileIdentity identity;
+        identity.pid = 77;
+        identity.sessionGeneration = 9;
+        identity.stopEpoch = 11;
+        identity.requestGeneration = 13;
+        identity.functionVA = imgBase + 0x90;
+        auto liveNames = std::make_shared<DecompileNameMap>();
+        (*liveNames)[identity.functionVA] = "renamed_live";
+        const uint64_t token = svc.requestDecompile(
+            identity.functionVA, 2, false, config, reader, svc.epoch(), identity,
+            liveNames, "void analyst_root(void)");
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (svc.busy() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(!svc.busy(), "live decompile reached the completed queue");
+
+        LiveScanResult got;
+        CHECK(!svc.tryTakeDecompile(token + 1, got),
+              "wrong token cannot consume a live decompile result");
+        CHECK(!svc.tryTakeNonPattern(got),
+              "shared result drain cannot steal token-owned live pseudocode");
+        CHECK(svc.tryTakeDecompile(token, got),
+              "matching token receives the live decompile result");
+        CHECK(got.complete && got.error.empty() && !got.decompile.text.empty(),
+              "live decompile completed on the worker");
+        CHECK(got.decompile.text.find("void renamed_live(void)") != std::string::npos &&
+              got.decompile.text.find("analyst_rootrenamed_live") == std::string::npos,
+              "live worker structurally normalizes a complete persisted prototype");
+        CHECK(got.decompileIdentity.pid == identity.pid &&
+              got.decompileIdentity.sessionGeneration == identity.sessionGeneration &&
+              got.decompileIdentity.stopEpoch == identity.stopEpoch &&
+              got.decompileIdentity.requestGeneration == identity.requestGeneration &&
+              got.decompileIdentity.functionVA == identity.functionVA,
+              "live decompile echoes exact session, stop, request, and VA identity");
+        CHECK(got.decompileByteHash != 0 && got.decompileBytesRead == 2,
+              "live decompile hashes the exact bytes read by its worker");
+        CHECK(!got.decompile.complete && std::any_of(
+                  got.decompile.diagnostics.begin(), got.decompile.diagnostics.end(),
+                  [](const DecompileDiagnostic& diagnostic) {
+                      return diagnostic.kind == DecompileDiagnosticKind::ClippedInput;
+                  }),
+              "unknown live extent remains explicitly incomplete");
+
+        const uint64_t firstHash = got.decompileByteHash;
+        const auto firstCapture = got.decompileCapture;
+        ++identity.requestGeneration;
+        const uint64_t unchangedToken = svc.requestDecompile(
+            identity.functionVA, 2, false, config, reader, svc.epoch(), identity,
+            liveNames, "void analyst_root(void)", false, firstHash, firstCapture->compatibilityPrototype, firstCapture);
+        got = {};
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!svc.tryTakeDecompile(unchangedToken, got) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(got.complete && got.decompileBytesUnchanged &&
+              got.decompileByteHash == firstHash && got.decompile.text.empty(),
+              "live byte revalidation skips decompilation when the hash is unchanged");
+
+        mem[0x90] = 0xCC;
+        ++identity.requestGeneration;
+        const uint64_t changedToken = svc.requestDecompile(
+            identity.functionVA, 2, true, config, reader, svc.epoch(), identity,
+            {}, {}, true, firstHash);
+        got = {};
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!svc.tryTakeDecompile(changedToken, got) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(got.decompileByteHash != 0 && got.decompileByteHash != firstHash,
+              "same live VA with changed bytes receives a distinct byte identity");
+        CHECK(!got.decompileBytesUnchanged && !got.decompile.text.empty() &&
+              got.decompile.incompleteReason.find("16 KiB") != std::string::npos &&
+              got.decompile.incompleteReason.find("unknown") == std::string::npos,
+              "changed or clipped known extents rerun decompilation with an exact limitation");
+        mem[0x90] = 0x90;
+
+        MemReader throwingDecompileReader = [](uint64_t, void*, size_t) -> size_t {
+            throw std::runtime_error("decompile read failure");
+        };
+        ++identity.requestGeneration;
+        const uint64_t failedToken = svc.requestDecompile(
+            identity.functionVA, 2, true, config, throwingDecompileReader,
+            svc.epoch(), identity);
+        got = {};
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!svc.tryTakeDecompile(failedToken, got) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(!got.complete && got.error.find("decompile read failure") != std::string::npos &&
+              got.decompileIdentity.requestGeneration == identity.requestGeneration &&
+              got.decompileIdentity.functionVA == identity.functionVA,
+              "live decompile worker exceptions retain token identity for terminal UI handling");
     }
 
     // Keep the complete range inventory until the worker applies its byte

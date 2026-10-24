@@ -10,7 +10,7 @@
 //
 
 #include "AttachImagePolicy.h"
-#include "DebugTargetIdentity.h"
+#include "DebuggerCommand.h"
 
 #include <cstdint>
 #include <optional>
@@ -72,6 +72,8 @@ enum class AuthorizationExperimentIssue : uint8_t {
     WriteVerificationFailed,
     RunToArmFailed,
     RunToCancelled,
+    InvalidPauseIdentity,
+    PauseChanged,
 };
 
 const char* AuthorizationExperimentIssueText(
@@ -117,6 +119,7 @@ struct AuthorizationExperimentBreakTarget {
 // machine checks overlapping aliases for consistency when more than one was
 // supplied.
 struct AuthorizationExperimentPauseObservation {
+    DebugPauseIdentity pause;
     DebugTargetIdentity target{};
     AttachedModuleIdentity module;
     uint32_t threadId = 0;
@@ -144,6 +147,7 @@ enum class AuthorizationExperimentWriteKind : uint8_t {
 // For an EAX contract, value is already zero-extended exactly as an x64 EAX
 // write would be.  No memory address or replacement-byte field is exposed.
 struct AuthorizationExperimentRegisterWrite {
+    DebugPauseIdentity pause;
     uint64_t experimentGeneration = 0;
     uint64_t writeId = 0;
     AuthorizationExperimentWriteKind kind =
@@ -256,6 +260,7 @@ private:
     AuthorizationExperimentRequest request_;
     AuthorizationExperimentBreakTarget breakTarget_;
     AuthorizationExperimentPauseObservation lastObservation_;
+    DebugPauseIdentity returnPause_;
     bool pausedAtContinuation_ = false;
     bool originalAccumulatorValid_ = false;
     uint64_t originalAccumulator_ = 0;

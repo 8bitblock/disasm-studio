@@ -7,9 +7,13 @@ statement, and — when enabled — runs a **data-flow pre-pass** that names loc
 propagates copies and constants, eliminates dead assignments, infers types, and
 recovers return expressions. The result reads much closer to real C than a raw
 instruction-by-instruction transliteration. This is deliberately *not* a
-full-blown decompiler (no SSA, no global type lattice, no inter-procedural type
-recovery) — it is a "good enough to read" structurer, and every heuristic edge is
-labelled as such in the UI.
+full-blown decompiler: it does not recover every source variable or provide a
+global inter-procedural type lattice. It now retains a normalized typed IR with
+register slices, SSA-style reaching values and merge inputs, memory/flag
+versions, exact callee links and token/multi-instruction provenance. Low, Mid and
+High select register, typed and readable presentations. Optional Guided mode
+exposes evidence and names for proved value lifetimes; see
+[Guided decompiler](../GUIDED_DECOMPILER.md).
 
 The subsystem lives in two pure-logic, UI-free Core modules (so they are
 unit-testable in the sandbox):
@@ -17,7 +21,9 @@ unit-testable in the sandbox):
 - `src/Core/Decompiler.{h,cpp}` — the **structurer** plus the legacy per-instruction operand lifter.
 - `src/Core/DataFlow.{h,cpp}` — the optional **data-flow pre-pass** (`AnalyzeDataFlow`).
 
-The single public entry point is `ds::Decompile(const ControlFlowGraph&, const DecompileOptions&)`.
+`ds::DecompileWithMap` returns the text and its full semantic/source model;
+`ds::Decompile` is the text-only convenience entry point. Python remains a
+display-side transform of the C result and preserves those identities.
 
 ### Inputs and options — `DecompileOptions`
 
@@ -33,9 +39,12 @@ The single public entry point is `ds::Decompile(const ControlFlowGraph&, const D
   binds this to `BinaryViewTab::dataRefToken`, which checks the IAT/import map,
   user renames/symbols, and finally attempts to read a printable ASCII/UTF string
   at the address.
-- `signature` — an optional inferred `"<rettype> (args)"` header (e.g.
-  `"__int64 (a1, a2)"`). When present, the function name is spliced in at the
-  `(`; otherwise the header falls back to `__int64 <name>()`.
+- `prototype` — a structural function prototype whose supported parameter
+  names bind to the corresponding entry values under the known ABI. The legacy
+  `signature` string is parsed only for callers that do not supply a prototype.
+- `bindings` — an immutable snapshot of analyst value aliases, confirmed types
+  and scoped symbol-local evidence. Names apply through proved token identities,
+  never by replacing all occurrences of a register or printed identifier.
 - `deepDataFlow` (default **true**) — the **A/B kill-switch**. With it on,
   `Decompile` runs `AnalyzeDataFlow` and emits named/propagated/DCE'd statements;
   with it off (or if the data-flow pass returns `ok == false`), it falls back to

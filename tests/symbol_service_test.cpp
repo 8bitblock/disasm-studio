@@ -5,11 +5,13 @@
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace ds;
 
@@ -30,6 +32,15 @@ struct FakeState {
     bool moduleEntered = false;
     bool releaseModule = false;
     size_t modulesVisited = 0;
+    bool blockEnumeration = false;
+    bool enumerationEntered = false;
+    bool releaseEnumeration = false;
+    size_t enumerations = 0;
+    size_t enumerationMaxCount = 0;
+    size_t enumerationMaxBytes = 0;
+    std::thread::id enumerationThread;
+    bool enumerationTruncated = false;
+    std::vector<SymbolFunctionRecord> enumeratedFunctions;
 };
 
 class FakeBackend final : public ISymbolServiceBackend {
@@ -76,6 +87,12 @@ public:
                     local.name.assign(4096, 'n');
                     local.type.assign(8192, 't');
                     local.location.assign(1024, 'l');
+                    local.storage = static_cast<SymbolLocalStorage>(255);
+                    local.widthBits = 32; // unavailable width must not become a guess
+                    local.widthValid = false;
+                    local.scope = SymbolLocalScope::Range;
+                    local.scopeStart = 5;
+                    local.scopeEnd = 4;
                 }
                 return true;
             }
@@ -88,6 +105,14 @@ public:
         result.source.line = 42;
         result.prototype = "int32_t (uint64_t)";
         result.locals.push_back({"arg", "uint64_t", "register 1", true});
+        auto& local = result.locals.back();
+        local.storage = SymbolLocalStorage::RegisterRelative;
+        local.registerId = 335; // CodeView id retained exactly, not reinterpreted
+        local.displacement = -32;
+        local.widthBits = 64;
+        local.widthValid = true;
+        local.scope = SymbolLocalScope::QueryPoint;
+        local.scopeStart = address;
         return true;
     }
     bool addressOf(const std::string& name, uint64_t& address) override {
@@ -95,6 +120,27 @@ public:
         if (name != "known") return false;
         address = 0x4444;
         return true;
+    }
+    bool enumerateStaticFunctions(size_t maxCount, size_t maxBytes,
+                                  const std::function<bool()>& cancelled,
+                                  SymbolFunctionCatalog& result) override {
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        ++state_->enumerations;
+        state_->enumerationMaxCount = maxCount;
+        state_->enumerationMaxBytes = maxBytes;
+        state_->enumerationThread = std::this_thread::get_id();
+        state_->enumerationEntered = true;
+        state_->wake.notify_all();
+        while (state_->blockEnumeration && !state_->releaseEnumeration) {
+            lock.unlock();
+            if (cancelled && cancelled()) return false;
+            lock.lock();
+            state_->wake.wait_for(lock, std::chrono::milliseconds(1));
+        }
+        result.functions = state_->enumeratedFunctions;
+        result.truncated = state_->enumerationTruncated;
+        lock.unlock();
+        return !cancelled || !cancelled();
     }
 
 private:
@@ -164,8 +210,13 @@ int main() {
 
     SymbolRecord record;
     assert(service.lookupAddress(0x1000, record) == SymbolLookupState::Pending);
-    assert(service.lookupAddress(0x1000, record) == SymbolLookupState::Pending);
-    assert(service.stats().coalesced >= 1);
+    // UI-facing requests use try_lock: Pending may mean lock contention rather
+    // than a queued/coalesced request. Keep the backend blocked until the
+    // coalescing observation itself is available.
+    assert(waitUntil([&] {
+        assert(service.lookupAddress(0x1000, record) == SymbolLookupState::Pending);
+        return service.stats().coalesced >= 1;
+    }));
     {
         std::lock_guard<std::mutex> lock(shared->mutex);
         shared->release = true;
@@ -182,6 +233,19 @@ int main() {
     assert(service.lookupAddress(0x1000, record, true) == SymbolLookupState::Found);
     assert(record.source.line == 42);
     assert(!record.prototype.empty() && record.locals.size() == 1);
+    assert(record.locals[0].storage == SymbolLocalStorage::RegisterRelative);
+    assert(record.locals[0].registerId == 335 && record.locals[0].displacement == -32);
+    assert(record.locals[0].widthValid && record.locals[0].widthBits == 64);
+    assert(SymbolLocalInScope(record.locals[0], 0x1000));
+    assert(!SymbolLocalInScope(record.locals[0], 0x1001));
+    SymbolLocal unknownLocal;
+    assert(!SymbolLocalInScope(unknownLocal, 0));
+    unknownLocal.scope = SymbolLocalScope::QueryPoint;
+    assert(SymbolLocalInScope(unknownLocal, 0));
+    unknownLocal.scope = SymbolLocalScope::Range;
+    unknownLocal.scopeEnd = 4;
+    assert(SymbolLocalInScope(unknownLocal, 0) && SymbolLocalInScope(unknownLocal, 3));
+    assert(!SymbolLocalInScope(unknownLocal, 4));
     assert(service.lookupAddress(0x1000, record) == SymbolLookupState::Found);
     assert(record.source.line == 0 && record.prototype.empty() && record.locals.empty());
 
@@ -266,6 +330,10 @@ int main() {
     for (const auto& local : record.locals) {
         assert(local.name.size() <= 1024 && local.type.size() <= 4096);
         assert(local.location.size() <= 256);
+        assert(local.storage == SymbolLocalStorage::Unknown);
+        assert(!local.widthValid && local.widthBits == 0);
+        assert(local.scope == SymbolLocalScope::Unknown);
+        assert(!SymbolLocalInScope(local, 5));
     }
     assert(hostileService.stats().retainedBytes <= hostileLimits.maxRetainedBytes);
     const uint64_t beforeOverlong = hostileService.stats().requested;
@@ -305,6 +373,150 @@ int main() {
     queueState->wake.notify_all();
     queueService.cancelAndWaitIdle();
     assert(queueService.stats().pendingBytes == 0);
+
+    // Static PDB functions are an explicit worker request. The service
+    // sanitizes hostile backend output, chooses typed functions over public
+    // aliases at the same address, and publishes one immutable generation.
+    auto catalogState = std::make_shared<FakeState>();
+    catalogState->enumeratedFunctions = {
+        {0x7000, 0, "public_alias", true},
+        {0x7000, 0x40, "typed\nfunction", false},
+        {0x7100, (std::numeric_limits<uint64_t>::max)(), "overflow", true},
+        {0x7200, 4, "past_count_limit", false},
+    };
+    catalogState->blockEnumeration = true;
+    SymbolServiceLimits catalogLimits = limits;
+    catalogLimits.maxStaticFunctions = 2;
+    catalogLimits.maxStaticFunctionBytes = 4096;
+    SymbolService catalogService(catalogLimits, [catalogState] {
+        return std::make_unique<FakeBackend>(catalogState);
+    });
+    const std::thread::id callerThread = std::this_thread::get_id();
+    catalogService.useBinary("catalog.exe", 0x7000);
+    std::shared_ptr<const SymbolFunctionCatalog> catalog;
+    assert(waitUntil([&] {
+        return catalogService.staticFunctionCatalog(catalog) ==
+               SymbolCatalogState::NotRequested;
+    }));
+    assert(!catalog);
+    assert(catalogService.requestStaticFunctionCatalog() ==
+           SymbolCatalogState::Pending);
+    assert(waitUntil([&] {
+        assert(catalogService.requestStaticFunctionCatalog() == SymbolCatalogState::Pending);
+        std::lock_guard<std::mutex> lock(catalogState->mutex);
+        return catalogState->enumerationEntered;
+    }));
+    assert(waitUntil([&] {
+        assert(catalogService.requestStaticFunctionCatalog() == SymbolCatalogState::Pending);
+        return catalogService.stats().coalesced >= 1;
+    }));
+    {
+        std::lock_guard<std::mutex> lock(catalogState->mutex);
+        catalogState->releaseEnumeration = true;
+    }
+    catalogState->wake.notify_all();
+    assert(waitUntil([&] {
+        return catalogService.staticFunctionCatalog(catalog) ==
+               SymbolCatalogState::Ready;
+    }));
+    assert(catalog && catalog->generation == catalogService.stats().generation);
+    assert(catalog->functions.size() == 2 && catalog->truncated);
+    assert(catalog->functions[0].address == 0x7000);
+    assert(catalog->functions[0].name == "typed?function");
+    assert(!catalog->functions[0].publicSymbol && catalog->functions[0].size == 0x40);
+    assert(catalog->functions[1].address == 0x7100);
+    assert(catalog->functions[1].size == 0); // overflowing ranges are not trusted
+    {
+        std::lock_guard<std::mutex> lock(catalogState->mutex);
+        assert(catalogState->enumerations == 1);
+        assert(catalogState->enumerationMaxCount == catalogLimits.maxStaticFunctions);
+        assert(catalogState->enumerationMaxBytes ==
+               catalogLimits.maxStaticFunctionBytes);
+        assert(catalogState->enumerationThread != callerThread);
+    }
+    SymbolServiceStats catalogStats;
+    assert(waitUntil([&] {
+        catalogStats = catalogService.stats();
+        return catalogStats.coalesced >= 1 && catalogStats.cachedStaticFunctions == 2;
+    }));
+    assert(catalogStats.cachedStaticFunctions == 2);
+    assert(catalogStats.staticFunctionsTruncated);
+    assert(catalogStats.staticFunctionBytes <= catalogLimits.maxStaticFunctionBytes);
+    assert(catalogStats.retainedBytes <= catalogLimits.maxRetainedBytes);
+    std::string liveError;
+    assert(catalogService.useLive(GetCurrentProcess(), {}, &liveError));
+    assert(waitUntil([&] {
+        return catalogService.requestStaticFunctionCatalog() ==
+               SymbolCatalogState::Unavailable;
+    }));
+
+    // A backend cannot bypass the catalog byte limit by returning many large
+    // names at once; an empty-but-truncated catalog is still a completed result.
+    auto byteState = std::make_shared<FakeState>();
+    for (uint64_t i = 0; i < 32; ++i)
+        byteState->enumeratedFunctions.push_back(
+            {0x8000 + i * 0x10, 0x10, std::string(4096, 'F'), false});
+    SymbolServiceLimits byteLimits = limits;
+    byteLimits.maxStaticFunctions = 100;
+    byteLimits.maxStaticFunctionBytes = 384;
+    SymbolService byteService(byteLimits, [byteState] {
+        return std::make_unique<FakeBackend>(byteState);
+    });
+    byteService.useBinary("byte-catalog.exe", 0x8000);
+    assert(byteService.requestStaticFunctionCatalog() == SymbolCatalogState::Pending);
+    std::shared_ptr<const SymbolFunctionCatalog> byteCatalog;
+    assert(waitUntil([&] {
+        return byteService.staticFunctionCatalog(byteCatalog) ==
+               SymbolCatalogState::Ready;
+    }));
+    assert(byteCatalog && byteCatalog->functions.empty() && byteCatalog->truncated);
+    assert(byteService.stats().staticFunctionBytes <=
+           byteLimits.maxStaticFunctionBytes);
+
+    // A target switch cancels an in-flight enumeration by generation. Its
+    // result never enters the replacement binary's catalog.
+    auto staleCatalogState = std::make_shared<FakeState>();
+    staleCatalogState->blockEnumeration = true;
+    staleCatalogState->enumeratedFunctions = {
+        {0x9000, 0x20, "old_target", false},
+    };
+    SymbolService staleCatalogService(limits, [staleCatalogState] {
+        return std::make_unique<FakeBackend>(staleCatalogState);
+    });
+    staleCatalogService.useBinary("old-catalog.exe", 0x9000);
+    assert(staleCatalogService.requestStaticFunctionCatalog() ==
+           SymbolCatalogState::Pending);
+    assert(waitUntil([&] {
+        std::lock_guard<std::mutex> lock(staleCatalogState->mutex);
+        return staleCatalogState->enumerationEntered;
+    }));
+    const uint64_t oldCatalogGeneration = staleCatalogService.stats().generation;
+    staleCatalogService.useBinary("new-catalog.exe", 0xA000);
+    assert(waitUntil([&] { return staleCatalogService.stats().staleResults >= 1; }));
+    std::shared_ptr<const SymbolFunctionCatalog> staleCatalog;
+    assert(waitUntil([&] {
+        return staleCatalogService.staticFunctionCatalog(staleCatalog) ==
+               SymbolCatalogState::NotRequested;
+    }));
+    assert(!staleCatalog);
+    {
+        std::lock_guard<std::mutex> lock(staleCatalogState->mutex);
+        staleCatalogState->blockEnumeration = false;
+        staleCatalogState->releaseEnumeration = true;
+        staleCatalogState->enumeratedFunctions = {
+            {0xA000, 0x30, "new_target", false},
+        };
+    }
+    staleCatalogState->wake.notify_all();
+    assert(staleCatalogService.requestStaticFunctionCatalog() ==
+           SymbolCatalogState::Pending);
+    assert(waitUntil([&] {
+        return staleCatalogService.staticFunctionCatalog(staleCatalog) ==
+               SymbolCatalogState::Ready;
+    }));
+    assert(staleCatalog && staleCatalog->generation != oldCatalogGeneration);
+    assert(staleCatalog->functions.size() == 1);
+    assert(staleCatalog->functions[0].name == "new_target");
 
     // A generation change interrupts a long live-module bind between bounded
     // module calls instead of walking the rest of a detached process's list.

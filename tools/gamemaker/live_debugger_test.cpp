@@ -115,7 +115,7 @@ int main(int argc,char** argv) {
     std::vector<GmlSavedBreakpoint> breakpoints={{{binary.contentHash(),code->index,code->entryOffset,code->parentIndex},true}};
     // A single intent file is reused unchanged by every restart acceptance run.
     // It is isolated from the user's actual project sidecars and game saves.
-    const std::filesystem::path intentPath="build/gamemaker-live-test/restart-intent.json";
+    const std::filesystem::path intentPath="build/Tests/gamemaker-live-test/restart-intent.json";
     ProjectState intent;
     if(std::filesystem::exists(intentPath)) {
         std::ifstream in(intentPath);const std::string text((std::istreambuf_iterator<char>(in)),{});

@@ -13,6 +13,7 @@
 //
 #include "CFG.h"
 #include "InstructionSemantics.h"
+#include "FunctionPrototype.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -58,6 +59,10 @@ struct FlagProvenance {
     // printable expression cannot outlive a mutation of one of these inputs.
     std::vector<std::string> dependencies;
     bool valid = false;
+    uint64_t sourceVA = 0;
+    bool sourceValid = false;
+    // Shadow producer identity. Legacy rendering never interprets this ID.
+    uint32_t typedProducer = 0;
 
     bool sameOrigin(const FlagProvenance& other) const {
         return valid && other.valid && kind == other.kind && lhs == other.lhs &&
@@ -67,8 +72,11 @@ struct FlagProvenance {
 
 struct FlagState {
     std::array<FlagProvenance, static_cast<size_t>(X86Flag::Count)> flags{};
+    uint64_t currentSourceVA = 0;
+    bool currentSourceValid = false;
 
     FlagState() = default;
+    void setSource(uint64_t address) { currentSourceVA = address; currentSourceValid = true; }
 
     const FlagProvenance& get(X86Flag flag) const {
         return flags[static_cast<size_t>(flag)];
@@ -90,6 +98,8 @@ struct FlagState {
         value.reads = dependencies;
         value.dependencies = expressionDependencies;
         value.valid = kind != CmpKind::None;
+        value.sourceVA = currentSourceVA;
+        value.sourceValid = currentSourceValid;
         for (size_t i = 0; i < flags.size(); ++i)
             if (mask & static_cast<uint8_t>(1u << i)) flags[i] = value;
     }
@@ -128,6 +138,26 @@ std::string RenderX86Condition(const std::string& mnemonic,
                                const FlagState& flags,
                                bool negate = false);
 
+// Facts about the flags actually consumed by a branch. A resolved static
+// condition describes both possible paths; it does not predict a live outcome.
+struct BranchConditionExplanation {
+    uint64_t branchVA = 0, producerVA = 0;
+    bool producerValid = false;
+    uint64_t takenTarget = 0, fallthroughTarget = 0;
+    bool takenTargetValid = false, fallthroughTargetValid = false;
+    std::string condition, summary;
+    uint16_t widthBits = 0;
+    IntermediateSignedness signedness = IntermediateSignedness::Unspecified;
+    uint8_t requiredFlags = 0;
+    bool resolved = false;
+    std::vector<uint64_t> contributingSources;
+};
+
+BranchConditionExplanation ExplainX86Condition(const std::string& mnemonic,
+                                               const FlagState& flags,
+                                               uint64_t branchVA,
+                                               bool negate = false);
+
 struct DataFlowStatement {
     std::string text;
     // The instruction that produced this statement. Propagation and DCE may
@@ -136,6 +166,24 @@ struct DataFlowStatement {
     uint64_t sourceVA = 0;
     bool     sourceValid = false;
 };
+
+// Exact physical stack coordinates from the same entry-ESP analysis used by
+// x86 argument recovery. These are machine facts, not rendered argument names.
+// A pivot, inconsistent join, or missing frame setup leaves validity false.
+struct X86StackOperandCoordinate {
+    size_t operandIndex = 0;
+    int64_t entryEspOffset = 0;
+    uint16_t widthBits = 0;
+    bool incomingValue = false; // no possible preceding write/call aliases this slot
+};
+struct X86StackInstructionCoordinate {
+    uint64_t instructionVA = 0;
+    bool stackValid = false;
+    int64_t entryEspOffset = 0;
+    std::vector<X86StackOperandCoordinate> operands;
+};
+std::vector<X86StackInstructionCoordinate> AnalyzeX86StackCoordinates(
+    const ControlFlowGraph& graph, const std::function<bool()>& cancelled = {});
 
 // A reconstructed for-loop triple for a loop header block (Stage 4). When set,
 // the emitter prints `for (init; cond; step)` and suppresses the duplicated
@@ -157,6 +205,10 @@ struct DataFlowResult {
     std::vector<std::string>              retComment;     // per block: trailing "/* = 0x.. */" when retExpr folds to a constant ("" => none)
     std::unordered_map<int, DfForLoop>    forLoops;       // header block index -> for-loop triple
     std::vector<std::string>              args;           // detected parameter names a1..aN (for the function header)
+    // Generated identifier -> canonical architectural storage. This is only a
+    // presentation lookup; exact lifetime identity comes from normalized IR.
+    std::unordered_map<std::string, std::string> registerNames;
+    std::vector<BranchConditionExplanation> branchExplanations;
 };
 
 // Analyze a function CFG and produce named, propagated, type-annotated pseudo-C
@@ -177,6 +229,9 @@ DataFlowResult AnalyzeDataFlow(const ControlFlowGraph& g,
                                const std::function<std::string(uint64_t)>& dataRefFor,
                                bool recoverCallArgs,
                                Arch targetArch,
-                               DecompileABI targetABI = DecompileABI::Auto);
+                               DecompileABI targetABI = DecompileABI::Auto,
+                               const FunctionPrototype* prototype = nullptr,
+                               const std::function<bool()>& cancelled = {},
+                               const std::function<std::string(uint64_t, uint16_t)>& typedDataNameFor = {});
 
 } // namespace ds

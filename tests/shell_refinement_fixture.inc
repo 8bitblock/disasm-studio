@@ -32,7 +32,9 @@ private:
     size_t hitCount_;
 };
 
-static void checkPaletteActionRetention() {
+static void checkPaletteActionRetention() { return ds::WorkbenchUiFixtureAccess::checkPaletteActionRetention(); }
+
+void ds::WorkbenchUiFixtureAccess::checkPaletteActionRetention() {
     ImGuiIO& io = ImGui::GetIO();
     for (size_t hitCount : {size_t(3), size_t(64)}) {
         for (bool refreshSession : {false, true}) {
@@ -88,7 +90,9 @@ static void checkPaletteActionRetention() {
     io.ClearInputKeys(); io.ClearInputMouse();
 }
 
-static void checkShellKeyboardNavigation() {
+static void checkShellKeyboardNavigation() { return ds::WorkbenchUiFixtureAccess::checkShellKeyboardNavigation(); }
+
+void ds::WorkbenchUiFixtureAccess::checkShellKeyboardNavigation() {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGuiIO& io = ImGui::GetIO();

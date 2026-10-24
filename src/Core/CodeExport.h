@@ -1,18 +1,20 @@
 #pragma once
 //
 // CodeExport.h
-// Whole-program / per-function assembly and C export.  The generator and its
-// small background service are deliberately ImGui- and Win32-free: callers pass
+// Whole-program / per-function assembly and pseudocode/C export. The generator
+// and public service contract are ImGui- and platform-neutral: callers pass
 // immutable function/name/comment snapshots and the worker builds its own
-// decoder through an injected factory.
+// decoder through an injected factory. The service implementation uses the
+// native atomic file-replacement primitive only for final installation.
 //
-// Lifetime contract: CodeExportRequest::binary is read on the worker.  It must
-// outlive the request, and the owner MUST call cancelAndWaitIdle() before a load,
-// clear, patch, or destruction which can mutate/reallocate that BinaryFile.
-// expectedImageRevision detects a stale request at safe checkpoints; it is not a
-// substitute for the lifetime contract.
+// Submit from the image owner's thread, serialized with mutations. The service
+// captures bytes and loader/mapping metadata before returning; the source image
+// may then change or be destroyed. expectedImageRevision validates the requested
+// revision at submission. Direct GenerateCodeExport calls remain synchronous and
+// require their supplied BinaryFile to stay unchanged for the duration.
 
 #include "AnalysisJobs.h"              // DecompileNameMap
+#include "Report.h"                    // ReportInput
 #include "../Disasm/IDisassembler.h"   // Engine, Arch, IDisassembler
 
 #include <cstdint>
@@ -30,7 +32,10 @@ class BinaryFile;
 enum class CodeExportFormat : uint8_t {
     Asm = 0,
     Assembly = Asm, // readable alias for call sites
-    C
+    C,
+    Pseudocode = C, // C-like/Python-style readable source, or compilable C
+    MarkdownReport,
+    HtmlReport
 };
 
 enum class CodeExportScope : uint8_t {
@@ -41,14 +46,19 @@ enum class CodeExportScope : uint8_t {
 
 enum class CodeExportCStyle : uint8_t {
     Readable = 0,   // the decompiler's display pseudo-C, unchanged
-    Compilable      // normalized, self-contained portable C11 translation unit
+    Compilable = 1, // normalized, self-contained portable C11 translation unit
+    Python = 2      // readable source-oriented Python pseudocode
 };
 
 struct CodeExportFunction {
     uint64_t    address = 0;
     uint32_t    size = 0;
     std::string name;
-    std::string signature; // optional inferred "<return-type> (args)" snapshot
+    std::string signature;
+    // Immutable parsed prototype shared with decompile/report generation. The
+    // raw string remains only for older callers/tests and is parsed once at the
+    // worker boundary when `prototype` is absent.
+    std::shared_ptr<const FunctionPrototype> prototype;
     std::string callingConvention; // analyst ABI override for Raw images
     std::vector<FunctionChunk> chunks;
     bool ownershipTruncated = false;
@@ -84,8 +94,14 @@ struct CodeExportRequest {
     DecompileNameMap                names;
     CodeExportCommentMap            comments;
 
+    // Immutable non-code analysis snapshot for Markdown/HTML report exports.
+    // The worker replaces `functions` with pseudocode generated from the exact
+    // CodeExportFunction snapshots above, so UI-owned data is never revisited.
+    ReportInput report;
+
     // Zero means "capture binary->imageRevision() when the service accepts the
-    // request".  A non-zero mismatch fails before the worker reads image bytes.
+    // request". A non-zero mismatch fails against the captured revision. Exports
+    // describe that immutable revision even if the source is subsequently edited.
     uint64_t expectedImageRevision = 0;
 };
 
@@ -110,6 +126,7 @@ struct CodeExportProgress {
 struct CodeExportResult {
     bool        success = false;
     bool        cancelled = false;
+    bool        imageInvalidated = false;
     std::string path;
     std::string message;
     uint64_t    bytesWritten = 0;
@@ -127,6 +144,20 @@ CodeExportResult GenerateCodeExport(const CodeExportRequest& request,
                                     const CodeExportCancelFn& cancelled = {},
                                     const CodeExportProgressFn& progress = {});
 
+#ifdef DS_CODE_EXPORT_TEST_HOOKS
+// Focused lexer/normalization hooks. They are absent from production builds and
+// let the standalone test exercise source fragments that the normal decompiler
+// does not currently emit (notably cross-line block comments).
+std::vector<std::string> NormalizeCodeExportCallsForTest(
+    const std::vector<std::string>& lines,
+    const std::string& calleeName,
+    const FunctionPrototype& prototype);
+std::vector<std::string> NormalizeCodeExportFunctionForTest(
+    const std::string& pseudocode,
+    const std::string& functionName,
+    const FunctionPrototype& prototype);
+#endif
+
 class CodeExportService {
 public:
     using DecoderFactory = std::function<std::unique_ptr<IDisassembler>(const DecoderConfig&)>;
@@ -140,8 +171,9 @@ public:
     CodeExportService& operator=(const CodeExportService&) = delete;
 
     // Accept one export at a time.  Returns false while another request is queued
-    // or running, or when the request is structurally invalid.  A completed,
-    // unpicked result does not prevent a new request.
+    // or running, while its completed result is still unpicked, or when the
+    // request is structurally invalid. Draining the result releases the service
+    // for another request without allowing UI metadata to be misattributed.
     bool request(CodeExportRequest request);
 
     bool pending() const;
@@ -149,11 +181,19 @@ public:
     bool tryTakeResult(CodeExportResult& out);
 
     // Non-blocking cancel: queued work is dropped and active generation stops at
-    // its next checkpoint.  Active cancellation still yields a cancelled result.
+    // its next checkpoint. Active cancellation still yields a cancelled result.
+    // Once progress reaches Finalizing, the same-volume atomic installation is a
+    // deliberately non-cancellable single operation and its result is reported.
     void cancel();
 
+    // Retire document-owned work without blocking: discard queued/unpicked
+    // results and suppress any later completion from the old request. A commit
+    // already in Finalizing still finishes atomically from its captured image.
+    void cancelPending();
+
     // Supersede queued/running work, remove unpicked results, and wait until the
-    // worker is no longer reading the BinaryFile.  Required before image mutation.
+    // worker is idle. Image mutation only needs non-blocking cancellation when
+    // the owner wants to retire the export, since its image is already immutable.
     void cancelAndWaitIdle();
 
 private:

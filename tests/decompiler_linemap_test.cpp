@@ -303,6 +303,13 @@ int main() {
         const BasicBlock* first = nullptr;
         for (const BasicBlock& block : noFall.blocks) if (block.start == 0x8000) first = &block;
         CHECK(first && first->succ.empty());
+        CHECK(first && first->fallthroughTargetValid && first->fallthroughTarget == 0x8001);
+        CHECK(!noFall.complete);
+        DecompResult noFallResult = DecompileWithMap(noFall);
+        CHECK(noFallResult.text.find("goto ext_8001; /* external fallthrough */") != std::string::npos);
+        CHECK(noFallResult.text.find("loc_8001:") != std::string::npos); // second owned root is emitted too
+        CHECK(!noFallResult.diagnostics.empty() &&
+              noFallResult.diagnostics[0].kind == DecompileDiagnosticKind::TruncatedOwnership);
 
         // The first supplied chunk is the logical entry even when a cold chunk
         // has a numerically lower address.
@@ -312,13 +319,20 @@ int main() {
         ControlFlowGraph entryFirst = BuildCFG(std::vector<CFGCodeChunk>{
             { d, sizeof(d), 0x7000 }, { c, sizeof(c), 0x1000 } }, reordered, 20);
         CHECK(!entryFirst.blocks.empty() && entryFirst.blocks[0].start == 0x7000);
+        CHECK(entryFirst.roots.size() == 2 && entryFirst.roots[0] == 0x7000 &&
+              entryFirst.roots[1] == 0x1000);
+        const DecompResult everyRoot = DecompileWithMap(entryFirst);
+        CHECK(everyRoot.text.find("loc_1000:") != std::string::npos);
 
         adjacent.at[0x8000] = mk(0x8000, 1, "jmp", "0x9000", true, false, 0x9000);
         ControlFlowGraph missing = BuildCFG(std::vector<CFGCodeChunk>{ { c, sizeof(c), 0x8000 } }, adjacent, 20);
         CHECK(!missing.complete && !missing.incompleteReason.empty());
         DecompResult missingResult = DecompileWithMap(missing);
         CHECK(!missingResult.diagnostics.empty() &&
-              missingResult.diagnostics[0].kind == DecompileDiagnosticKind::MissingChunk);
+              missingResult.diagnostics[0].kind == DecompileDiagnosticKind::ExternalTarget);
+        CHECK(!missingResult.diagnostics.empty() &&
+              missingResult.diagnostics[0].addressValid &&
+              missingResult.diagnostics[0].address == 0x9000);
     }
 
     // Unsupported execution prefixes retain complete operations and exact
@@ -361,6 +375,20 @@ int main() {
                 for (const auto& origin : python.lineOrigins) found |= origin.valid && origin.va == source;
                 CHECK(found);
             }
+        }
+    }
+
+    // An authoritative entry without decodable storage is incomplete, even
+    // when no basic block can be built to carry the missing boundary.
+    {
+        MockDisassembler dis;
+        const uint8_t byte = 0;
+        for (const auto& graph : { BuildCFG(nullptr, 1, 0x9000, dis),
+                                   BuildCFG(&byte, 0, 0x9000, dis) }) {
+            CHECK(!graph.complete);
+            CHECK(!graph.incompleteReason.empty());
+            CHECK(graph.roots.size() == 1 && graph.roots[0] == 0x9000);
+            CHECK(!DecompileWithMap(graph).diagnostics.empty());
         }
     }
 

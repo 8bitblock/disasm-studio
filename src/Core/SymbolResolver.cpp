@@ -8,9 +8,11 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
 #pragma comment(lib, "dbghelp.lib")
@@ -39,6 +41,8 @@ constexpr DWORD kSymTagArrayType = 15;
 constexpr DWORD kSymTagBaseType = 16;
 constexpr DWORD kSymTagTypedef = 17;
 constexpr DWORD kSymTagFunctionArgType = 20;
+constexpr DWORD kSymTagFunction = 5;
+constexpr DWORD kSymTagPublicSymbol = 10;
 
 bool sameOptions(const SymbolResolverOptions& a, const SymbolResolverOptions& b) {
     return a.networkEnabled == b.networkEnabled &&
@@ -279,23 +283,160 @@ BOOL CALLBACK collectLocal(PSYMBOL_INFO symbol, ULONG, PVOID opaque) {
     if (symbol->TypeIndex && symbol->ModBase && context->typeBudget)
         value.type = pdbTypeName(context->process, symbol->ModBase,
                                  symbol->TypeIndex, *context->typeBudget);
+    // Size and TI_GET_LENGTH are byte lengths supplied by DbgHelp. A missing
+    // or excessive length stays unavailable instead of guessing from a name.
+    ULONG64 length = symbol->Size;
+    if (!length && symbol->TypeIndex && symbol->ModBase && context->typeBudget &&
+        context->typeBudget->remaining) {
+        --context->typeBudget->remaining;
+        if (!SymGetTypeInfo(context->process, symbol->ModBase, symbol->TypeIndex,
+                            TI_GET_LENGTH, &length)) length = 0;
+    }
+    if (length && length <= UINT32_MAX / 8u) {
+        value.widthBits = static_cast<uint32_t>(length * 8u);
+        value.widthValid = true;
+    }
+    value.scope = SymbolLocalScope::QueryPoint;
+    value.scopeStart = context->record->queryAddress;
 
     char location[96] = {};
-    if (symbol->Flags & SYMFLAG_REGISTER) {
+    if (symbol->Flags & SYMFLAG_NULL) {
+        // Optimized-away/unavailable local: even a stale Address field cannot
+        // authorize a storage name. Its type/name remain useful inspection data.
+    } else if (symbol->Flags & SYMFLAG_VALUEPRESENT) {
+        value.storage = SymbolLocalStorage::Constant;
+        value.constantValue = symbol->Value;
+        std::snprintf(location, sizeof(location), "constant 0x%llX",
+                      static_cast<unsigned long long>(symbol->Value));
+    } else if (symbol->Flags & SYMFLAG_REGISTER) {
+        value.storage = SymbolLocalStorage::Register;
+        value.registerId = symbol->Register;
         std::snprintf(location, sizeof(location), "register %lu", symbol->Register);
     } else if (symbol->Flags & SYMFLAG_REGREL) {
+        value.storage = SymbolLocalStorage::RegisterRelative;
+        value.registerId = symbol->Register;
+        value.displacement = static_cast<int64_t>(symbol->Address);
         std::snprintf(location, sizeof(location), "register %lu %+lld", symbol->Register,
                       static_cast<long long>(static_cast<int64_t>(symbol->Address)));
     } else if (symbol->Flags & SYMFLAG_FRAMEREL) {
+        value.storage = SymbolLocalStorage::FrameRelative;
+        value.displacement = static_cast<int64_t>(symbol->Address);
         std::snprintf(location, sizeof(location), "frame %+lld",
                       static_cast<long long>(static_cast<int64_t>(symbol->Address)));
-    } else if (symbol->Address) {
+    } else if (symbol->Address && !(symbol->Flags & SYMFLAG_TLSREL)) {
+        value.storage = SymbolLocalStorage::Address;
+        value.address = symbol->Address;
         std::snprintf(location, sizeof(location), "0x%llX",
                       static_cast<unsigned long long>(symbol->Address));
     }
     value.location = location;
     context->record->locals.push_back(std::move(value));
     return TRUE;
+}
+
+struct FunctionEnumContext {
+    uint64_t moduleBase = 0;
+    size_t maxCount = 0;
+    size_t maxBytes = 0;
+    size_t retainedBytes = sizeof(SymbolFunctionCatalog);
+    const std::function<bool()>* cancelled = nullptr;
+    SymbolFunctionCatalog* catalog = nullptr;
+    std::unordered_map<uint64_t, size_t> byAddress;
+    std::exception_ptr failure;
+    bool cancelledObserved = false;
+};
+
+void sanitizeFunctionName(std::string& value) {
+    // Rebuild into exact bounded storage: resize() alone can retain a very
+    // large demangler allocation and silently defeat the catalog byte budget.
+    std::string compact(value.data(), (std::min)(value.size(), kMaxPdbText));
+    value.swap(compact);
+    for (char& ch : value) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20 || byte == 0x7f) ch = '?';
+    }
+}
+
+size_t functionRecordCost(const SymbolFunctionRecord& value) {
+    return sizeof(SymbolFunctionRecord) + value.name.size();
+}
+
+bool preferFunctionRecord(const SymbolFunctionRecord& candidate,
+                          const SymbolFunctionRecord& current) {
+    if (candidate.publicSymbol != current.publicSymbol)
+        return !candidate.publicSymbol;
+    if ((candidate.size != 0) != (current.size != 0)) return candidate.size != 0;
+    if (candidate.name.size() != current.name.size())
+        return candidate.name.size() < current.name.size();
+    return candidate.name < current.name;
+}
+
+BOOL CALLBACK collectFunctionSymbol(PSYMBOL_INFO symbol, ULONG, PVOID opaque) {
+    auto* context = static_cast<FunctionEnumContext*>(opaque);
+    if (!context || !context->catalog || !symbol) return FALSE;
+    try {
+        if (context->cancelled && *context->cancelled && (*context->cancelled)()) {
+            context->cancelledObserved = true;
+            return FALSE;
+        }
+        const bool function = symbol->Tag == kSymTagFunction;
+        const bool publicSymbol = symbol->Tag == kSymTagPublicSymbol &&
+                                  (symbol->Flags & SYMFLAG_FUNCTION) != 0;
+        if (!function && !publicSymbol) return TRUE;
+        if (symbol->ModBase && context->moduleBase &&
+            symbol->ModBase != context->moduleBase)
+            return TRUE;
+        if (!symbol->NameLen) return TRUE;
+
+        const size_t rawLength = (std::min<size_t>)(symbol->NameLen, kMaxPdbText);
+        std::string raw(symbol->Name, rawLength);
+        if (raw.find('\0') != std::string::npos) return TRUE;
+        SymbolFunctionRecord candidate;
+        candidate.address = symbol->Address;
+        candidate.size = symbol->Size;
+        if (candidate.size && candidate.address >
+            (std::numeric_limits<uint64_t>::max)() - candidate.size)
+            candidate.size = 0;
+        candidate.name = DemangleForLabel(raw);
+        sanitizeFunctionName(candidate.name);
+        if (candidate.name.empty()) return TRUE;
+        candidate.publicSymbol = publicSymbol;
+
+        auto existing = context->byAddress.find(candidate.address);
+        if (existing != context->byAddress.end()) {
+            SymbolFunctionRecord& current =
+                context->catalog->functions[existing->second];
+            if (!preferFunctionRecord(candidate, current)) return TRUE;
+            const size_t oldCost = functionRecordCost(current);
+            const size_t newCost = functionRecordCost(candidate);
+            if (newCost > oldCost && newCost - oldCost >
+                context->maxBytes - (std::min)(context->retainedBytes,
+                                                context->maxBytes)) {
+                context->catalog->truncated = true;
+                return TRUE;
+            }
+            context->retainedBytes -= (std::min)(context->retainedBytes, oldCost);
+            context->retainedBytes += newCost;
+            current = std::move(candidate);
+            return TRUE;
+        }
+
+        const size_t cost = functionRecordCost(candidate);
+        if (context->catalog->functions.size() >= context->maxCount ||
+            cost > context->maxBytes - (std::min)(context->retainedBytes,
+                                                   context->maxBytes)) {
+            context->catalog->truncated = true;
+            return FALSE;
+        }
+        const size_t index = context->catalog->functions.size();
+        context->catalog->functions.push_back(std::move(candidate));
+        context->byAddress.emplace(context->catalog->functions.back().address, index);
+        context->retainedBytes += cost;
+        return TRUE;
+    } catch (...) {
+        context->failure = std::current_exception();
+        return FALSE;
+    }
 }
 
 } // namespace
@@ -319,6 +460,7 @@ void SymbolResolver::reset() {
     if (inited_ && h_) SymCleanup((HANDLE)h_);
     inited_ = false; h_ = nullptr; live_ = false;
     loaded_.clear(); binaryPath_.clear(); binaryImageBase_ = 0;
+    binaryModuleBase_ = 0;
 }
 
 bool SymbolResolver::useLive(void* hProcess) {
@@ -353,9 +495,12 @@ bool SymbolResolver::useBinary(const std::string& path, uint64_t imageBase) {
         binaryPath_ = path; binaryImageBase_ = imageBase;
         // size 0 asks DbgHelp to read the on-disk image headers. A successful
         // SymInitialize without a loaded image is not a usable symbol session.
-        if (SymLoadModuleEx(fake, nullptr, path.c_str(), nullptr,
-                            imageBase, 0, nullptr, 0))
+        const DWORD64 moduleBase = SymLoadModuleEx(fake, nullptr, path.c_str(), nullptr,
+                                                   imageBase, 0, nullptr, 0);
+        if (moduleBase) {
+            binaryModuleBase_ = moduleBase;
             return true;
+        }
         reset();
     }
     return false;
@@ -459,6 +604,44 @@ bool SymbolResolver::addressOf(const std::string& name, uint64_t& addrOut) {
         return true;
     }
     return false;
+}
+
+bool SymbolResolver::enumerateStaticFunctions(
+    size_t maxCount, size_t maxBytes,
+    const std::function<bool()>& cancelled,
+    SymbolFunctionCatalog& catalogOut) {
+    std::lock_guard<std::recursive_mutex> lk(DbgHelpMutex());
+    catalogOut = {};
+    if (!inited_ || !h_ || live_ || !binaryModuleBase_ || !maxCount ||
+        maxBytes <= sizeof(SymbolFunctionCatalog))
+        return false;
+    if (cancelled && cancelled()) return false;
+    ScopedResolverOptions scopedOptions(options_);
+
+    FunctionEnumContext context;
+    context.moduleBase = binaryModuleBase_;
+    context.maxCount = maxCount;
+    context.maxBytes = maxBytes;
+    context.cancelled = &cancelled;
+    context.catalog = &catalogOut;
+    const size_t maxByBytes = (maxBytes - sizeof(SymbolFunctionCatalog)) /
+                              sizeof(SymbolFunctionRecord);
+    context.catalog->functions.reserve((std::min)(maxCount, maxByBytes));
+    context.byAddress.reserve((std::min)(maxCount, maxByBytes));
+
+    SymEnumSymbols(static_cast<HANDLE>(h_), binaryModuleBase_, nullptr,
+                   collectFunctionSymbol, &context);
+    if (context.failure) std::rethrow_exception(context.failure);
+    if (context.cancelledObserved || (cancelled && cancelled())) {
+        catalogOut = {};
+        return false;
+    }
+    std::sort(catalogOut.functions.begin(), catalogOut.functions.end(),
+              [](const SymbolFunctionRecord& a, const SymbolFunctionRecord& b) {
+                  if (a.address != b.address) return a.address < b.address;
+                  return a.name < b.name;
+              });
+    return true;
 }
 
 } // namespace ds

@@ -1,6 +1,8 @@
 // Real production history presentation with synthetic, immutable snapshots.
 // No process attachment or mutable debugger seam is involved in inspection.
-static void checkExecutionHistoryView() {
+static void checkExecutionHistoryView() { return ds::DebuggerViewUiFixtureAccess::checkExecutionHistoryView(); }
+
+void ds::DebuggerViewUiFixtureAccess::checkExecutionHistoryView() {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGui::GetIO().ClearInputKeys();
@@ -51,6 +53,7 @@ static void checkExecutionHistoryView() {
         history.entries.push_back(entry);
     }
     live.state = DbgState::Paused; live.pid = 81; live.sessionGeneration = 9;
+    live.registersValid = true;
     live.tid = 82; live.regs.rip = 0x5000;
     live.regs.rax = 0xFEEDFACE;
     view.sync(history);

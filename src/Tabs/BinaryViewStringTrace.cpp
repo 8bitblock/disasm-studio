@@ -109,13 +109,14 @@ void BinaryViewTab::advanceStringActionTrace(AppContext& ctx) {
 }
 
 void BinaryViewTab::adoptStringActionTraceResult(AppContext& ctx, const AnalysisResult& result) {
+    const auto retained = result.has<StringActionAnalysisOutput>() ? result.as<StringActionAnalysisOutput>().stringActionTrace : nullptr;
     if (!(result.kinds & K_StringActionTrace) || !stringTrace_.pending ||
-        result.stringActionTraceRequestId != stringTrace_.requestId ||
+        result.requestId != stringTrace_.requestId ||
         result.epoch != stringTrace_.epoch || !stringTraceCurrent(ctx)) return;
     stringTrace_.pending = false;
-    stringTrace_.result = result.stringActionTrace;
-    stringTrace_.status = result.failureValid ? result.failure : result.stringActionTrace
-        ? result.stringActionTrace->status : "No trace result was produced. Retry to refresh.";
+    stringTrace_.result = retained;
+    stringTrace_.status = result.has<AnalysisFailure>() ? result.as<AnalysisFailure>().failure : retained
+        ? retained->status : "No trace result was produced. Retry to refresh.";
 }
 
 void BinaryViewTab::renderStringActionTrace(AppContext& ctx) {
@@ -181,13 +182,15 @@ void BinaryViewTab::renderStringActionTrace(AppContext& ctx) {
                 ImGui::TextWrapped("%s", candidate.evidence.c_str());
                 if (!candidate.suggestedName.empty())
                     ImGui::TextColored(theme::col::warn(), "Name hint: %s", candidate.suggestedName.c_str());
-                if (ImGui::Button("Show instruction")) navigateToStaticView(candidate.instructionVA, DocumentView::Assembly);
+                if (ImGui::Button("Show instruction")) navigateToStaticView(ds::ImageVA{candidate.instructionVA}, DocumentView::Assembly);
                 ImGui::SameLine();
-                if (ImGui::Button("Show function")) navigateToStaticView(candidate.functionVA, DocumentView::Pseudocode);
+                if (ImGui::Button("Show function")) navigateToStaticView(ds::ImageVA{candidate.functionVA}, DocumentView::Pseudocode);
+                ui::SameLineIfFits(160 * scale);
+                if (ImGui::Button("Investigate behavior")) ctx.discoverBehavior(candidate.functionVA, true, stringTrace_.text);
                 uint64_t runtime = 0;
                 const bool liveReady = frameSnap_ && ctx.debuggerStaticRuntimeVA(*frameSnap_, candidate.instructionVA, runtime);
                 ImGui::SameLine(); ImGui::BeginDisabled(!liveReady);
-                if (ImGui::Button("Open Live Assembly")) { mainView_ = 4; liveNavigate(runtime); }
+                if (ImGui::Button("Open Live Assembly")) liveNavigate(RuntimeVA{runtime}, frameLiveTarget());
                 ImGui::EndDisabled();
                 if (!liveReady && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                     ImGui::SetTooltip("Requires a verified matching module in the attached process.");
@@ -196,7 +199,7 @@ void BinaryViewTab::renderStringActionTrace(AppContext& ctx) {
                     const auto& step = candidate.path[i];
                     ImGui::PushID(static_cast<int>(i));
                     char address[40]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(step.va));
-                    if (ImGui::SmallButton(address)) navigateToStaticView(step.va, DocumentView::Assembly);
+                    if (ImGui::SmallButton(address)) navigateToStaticView(ds::ImageVA{step.va}, DocumentView::Assembly);
                     ImGui::SameLine(); ImGui::TextWrapped("%s", step.label.c_str()); ImGui::PopID();
                 }
             }

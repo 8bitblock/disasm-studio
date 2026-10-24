@@ -28,14 +28,32 @@ void storeOperand(zen::Range& range, size_t offset, uint32_t value) {
             "Invalid test operand location.");
     std::memcpy(range.bytes.data()+offset, &value, sizeof(value));
 }
+constexpr uint32_t kZenName = 0x5d25c4, kFireName = 0x5d2588;
+// The powerup signature wildcards both counter displacements and both name pointers.
 std::vector<zen::Range> signatures(uint32_t imageBase = 0x400000,
-                                   uint32_t appGlobal = 0x600100) {
+                                   uint32_t appGlobal = 0x600100,
+                                   uint32_t zenName = kZenName,
+                                   uint32_t fireName = kFireName) {
     std::vector<zen::Range> result{
         code(imageBase+0x1000, zen::kBoardAob),
         code(imageBase+0x2000, zen::kLayoutAob),
-        code(imageBase+0x3000, zen::kZenAob)};
+        code(imageBase+0x3000, zen::kZenAob),
+        code(imageBase+0x4000, zen::kPowerupAob)};
     storeOperand(result[0], 1, appGlobal);
+    storeOperand(result[3], 9, 0x20c);
+    storeOperand(result[3], 19, zenName);
+    storeOperand(result[3], 33, 0x234);
+    storeOperand(result[3], 43, fireName);
     return result;
+}
+// A reader that only knows the two name literals, for signature-name checks.
+zen::Reader nameReader(const char* zenText = "ZenBall", const char* fireText = "Fireball") {
+    return [zenText, fireText](uint32_t address, void* output, size_t size) {
+        const char* text = address == kZenName ? zenText : address == kFireName ? fireText : nullptr;
+        if (!text || std::strlen(text)+1 < size) return false;
+        std::memcpy(output, text, size);
+        return true;
+    };
 }
 
 struct Game {
@@ -47,7 +65,8 @@ struct Game {
     bool partialRead = false;
     uint32_t failedAddress = 0;
 
-    explicit Game(uint32_t player = 0, int32_t charges = 0, uint32_t phase = 1) {
+    explicit Game(uint32_t player = 0, int32_t charges = 0, uint32_t phase = 1,
+                  int32_t fireCharges = 0) {
         put(layout.appGlobal, app);
         put(app, imageBase+0x1d7cbc);
         put(app+layout.boardOffset, board);
@@ -60,6 +79,8 @@ struct Game {
         put(logic+4, phase);
         put(logic+layout.countOffset, static_cast<uint32_t>(charges));
         put(logic+layout.countOffset+4, static_cast<uint32_t>(charges));
+        put(logic+layout.fireOffset, static_cast<uint32_t>(fireCharges));
+        put(logic+layout.fireOffset+4, static_cast<uint32_t>(fireCharges));
     }
     void put(uint32_t address, uint32_t value) {
         for (uint32_t i = 0; i != 4; ++i)
@@ -102,20 +123,23 @@ int main() {
         {"unique signatures resolve real operand widths", [] {
             const auto layout = zen::resolve(signatures());
             require(layout.boardSite == 0x401000 && layout.layoutSite == 0x402000 &&
-                    layout.zenSite == 0x403000, "Wrong signature sites.");
+                    layout.zenSite == 0x403000 && layout.powerupSite == 0x404000,
+                    "Wrong signature sites.");
             require(layout.appGlobal == 0x600100 && layout.boardOffset == 0x7b8 &&
                     layout.logicOffset == 0x154 && layout.playerOffset == 0x128 &&
                     layout.countOffset == 0x20c, "Wrong decoded object layout.");
+            require(layout.fireOffset == 0x234 && layout.zenNameAddress == kZenName &&
+                    layout.fireNameAddress == kFireName, "Wrong decoded powerup layout.");
         }},
         {"every absent signature refuses", [] {
-            for (size_t absent = 0; absent < 3; ++absent) {
+            for (size_t absent = 0; absent < 4; ++absent) {
                 auto ranges = signatures();
                 ranges.erase(ranges.begin()+absent);
                 rejects([&] { zen::resolve(ranges); }, "AOB not found");
             }
         }},
         {"every duplicate signature refuses", [] {
-            for (size_t duplicate = 0; duplicate < 3; ++duplicate) {
+            for (size_t duplicate = 0; duplicate < 4; ++duplicate) {
                 auto ranges = signatures();
                 auto extra = ranges[duplicate];
                 extra.address += 0x10000;
@@ -141,7 +165,7 @@ int main() {
         }},
         {"bad encoded layout offsets refuse", [] {
             for (const auto& entry : std::vector<std::pair<size_t, size_t>>{
-                     {0, 7}, {1, 2}, {1, 12}, {2, 2}, {2, 15}}) {
+                     {0, 7}, {1, 2}, {1, 12}, {2, 2}, {2, 15}, {3, 1}, {3, 8}, {3, 32}}) {
                 auto ranges = signatures();
                 ranges[entry.first].bytes[entry.second] ^= 1;
                 rejects([&] { zen::resolve(ranges); }, "AOB not found");
@@ -160,12 +184,31 @@ int main() {
             rejects([&] { zen::operand(ranges, 0x401004); }, "Incomplete");
         }},
         {"both player counts use distinct addresses", [] {
-            Game first(0, 2), second(1, 7);
+            Game first(0, 2, 1, 3), second(1, 7, 1, 9);
             const auto a = first.inspect(), b = second.inspect();
-            require(a.player == 0 && a.countAddress == first.logic+0x20c && a.charges == 2,
-                    "Player zero count is wrong.");
-            require(b.player == 1 && b.countAddress == second.logic+0x210 && b.charges == 7,
-                    "Player one count is wrong.");
+            require(a.player == 0 && a.zenAddress == first.logic+0x20c && a.zenCharges == 2 &&
+                    a.fireAddress == first.logic+0x234 && a.fireCharges == 3,
+                    "Player zero counts are wrong.");
+            require(b.player == 1 && b.zenAddress == second.logic+0x210 && b.zenCharges == 7 &&
+                    b.fireAddress == second.logic+0x238 && b.fireCharges == 9,
+                    "Player one counts are wrong.");
+        }},
+        {"the signature literals must spell both powerup names", [] {
+            const auto layout = zen::resolve(signatures());
+            zen::validatePowerupNames(nameReader(), layout);
+            rejects([&] { zen::validatePowerupNames(nameReader("ZenBalx"), layout); }, "does not name ZenBall");
+            rejects([&] { zen::validatePowerupNames(nameReader("ZenBall", "Fireba"), layout); },
+                    "name table");
+            rejects([&] { zen::validatePowerupNames(nameReader("ZenBall", "Firebalx"), layout); },
+                    "does not name Fireball");
+        }},
+        {"wildcarded counter displacements must match the supported layout", [] {
+            for (const auto& entry : std::vector<std::pair<size_t, uint32_t>>{
+                     {9, 0x210}, {33, 0x238}}) {
+                auto ranges = signatures();
+                storeOperand(ranges[3], entry.first, entry.second);
+                rejects([&] { zen::resolve(ranges); }, "disagree with the supported object layout");
+            }
         }},
         {"object vtables must all match", [] {
             for (int object = 0; object < 3; ++object) {
@@ -202,7 +245,7 @@ int main() {
                 locations.layout.appGlobal, locations.app, locations.app+0x7b8,
                 locations.board, locations.board+0xb0, locations.board+0x154,
                 locations.logic, locations.logic+0x104, locations.logic+0x128,
-                locations.logic+4, locations.logic+0x20c};
+                locations.logic+4, locations.logic+0x20c, locations.logic+0x234};
             for (const auto address : addresses) {
                 for (bool partial : {false, true}) {
                     Game game;
@@ -218,45 +261,59 @@ int main() {
                 rejects([&] { game.inspect(); }, "current-player index");
             }
         }},
-        {"invalid signed and excessive counts refuse", [] {
+        {"invalid signed and excessive counts refuse for either powerup", [] {
             for (int32_t charges : {-1, -2147483647, 1000, 2147483647}) {
-                Game game(0, charges);
-                rejects([&] { game.inspect(); }, "Unexpected Zen count");
+                Game zen(0, charges);
+                rejects([&] { zen.inspect(); }, "Unexpected ZenBall count");
+                Game fire(0, 0, 1, charges);
+                rejects([&] { fire.inspect(); }, "Unexpected Fireball count");
             }
         }},
         {"non-ready game phases cannot produce a grant", [] {
             for (uint32_t phase : {0u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 0xffffffffu}) {
                 Game game(0, 0, phase);
                 const auto state = game.inspect();
-                rejects([&] { zen::planGrant(state); }, "ready to fire");
+                for (const auto powerup : zen::kPowerups)
+                    rejects([&] { zen::planGrant(state, powerup); }, "ready to fire");
             }
         }},
-        {"one-charge plan targets selected player and does not mutate memory", [] {
+        {"one-charge plan targets selected player and powerup without mutation", [] {
             for (uint32_t player : {0u, 1u}) {
-                Game game(player, 12);
+                Game game(player, 12, 1, 4);
                 const auto before = game.memory;
-                const auto plan = zen::planGrant(game.inspect());
-                require(plan.address == game.logic+0x20c+4*player && plan.before == 12 && plan.after == 13,
-                        "Grant did not add exactly one to the selected count.");
+                const auto state = game.inspect();
+                const auto zenPlan = zen::planGrant(state, zen::Powerup::Zen);
+                require(zenPlan.address == game.logic+0x20c+4*player && zenPlan.before == 12 &&
+                        zenPlan.after == 13 && zenPlan.powerup == zen::Powerup::Zen,
+                        "Grant did not add exactly one to the selected ZenBall count.");
+                const auto firePlan = zen::planGrant(state, zen::Powerup::Fire);
+                require(firePlan.address == game.logic+0x234+4*player && firePlan.before == 4 &&
+                        firePlan.after == 5 && firePlan.powerup == zen::Powerup::Fire,
+                        "Grant did not add exactly one to the selected Fireball count.");
+                require(zenPlan.address != firePlan.address, "Both powerups share one counter.");
                 require(game.memory == before, "Planning a grant mutated memory.");
             }
         }},
         {"count limit and invalid grant addresses refuse", [] {
-            Game game(0, 999);
-            auto state = game.inspect();
-            rejects([&] { zen::planGrant(state); }, "supported range");
-            state.charges = 0;
-            state.countAddress = 0;
-            rejects([&] { zen::planGrant(state); }, "supported range");
-            state.countAddress = game.logic+0x20d;
-            rejects([&] { zen::planGrant(state); }, "supported range");
+            Game full(0, 999, 1, 999);
+            auto state = full.inspect();
+            rejects([&] { zen::planGrant(state, zen::Powerup::Zen); }, "ZenBall count is outside");
+            rejects([&] { zen::planGrant(state, zen::Powerup::Fire); }, "Fireball count is outside");
+            state.zenCharges = 0;
+            state.fireCharges = 0;
+            state.zenAddress = 0;
+            state.fireAddress = full.logic+0x235;
+            rejects([&] { zen::planGrant(state, zen::Powerup::Zen); }, "ZenBall count is outside");
+            rejects([&] { zen::planGrant(state, zen::Powerup::Fire); }, "Fireball count is outside");
         }},
         {"zero and highest supported grants preserve exact counts", [] {
             for (int32_t charges : {0, 998}) {
-                Game game(0, charges);
-                const auto plan = zen::planGrant(game.inspect());
-                require(plan.before == charges && plan.after == charges+1,
-                        "Grant changed count by something other than one.");
+                Game game(0, charges, 1, charges);
+                for (const auto powerup : zen::kPowerups) {
+                    const auto plan = zen::planGrant(game.inspect(), powerup);
+                    require(plan.before == charges && plan.after == charges+1,
+                            "Grant changed count by something other than one.");
+                }
             }
         }},
         {"loaded gun and held ball validate without mutation", [] {

@@ -1,6 +1,8 @@
 // Actual Binary View methods, linked from the Release application objects.
 // The frame identity is synthetic; the real debugger remains detached.
-static void checkTraceWorkflow(const std::string& path) {
+static void checkTraceWorkflow(const std::string& path) { return ds::DebuggerViewUiFixtureAccess::checkTraceWorkflow(path); }
+
+void ds::DebuggerViewUiFixtureAccess::checkTraceWorkflow(const std::string& path) {
     Fixture f(path);
     f.detached.state = DbgState::Paused;
     f.detached.pid = 77; f.detached.sessionGeneration = 123;
@@ -26,7 +28,7 @@ static void checkTraceWorkflow(const std::string& path) {
         f.tab->traceSeedStreamExact_ = false;
         f.tab->tracePlanImageRevision_ = f.ctx.staticBinary().imageRevision();
         f.tab->tracePlanListingSig_ = f.tab->listingSig(f.ctx);
-        f.tab->tracePlanTopology_ = f.tab->listingTopologyGeneration_;
+        f.tab->tracePlanTopology_ = f.tab->listingTopology_.generation();
         f.tab->tracePlanDecoder_ = AnalysisIsaSignature(f.ctx.staticDecoderConfig());
         f.tab->tracePlanModuleBase_ = module.base;
         f.tab->tracePlanModuleSize_ = module.size;
@@ -34,8 +36,9 @@ static void checkTraceWorkflow(const std::string& path) {
     };
     // Neither a million data descriptors nor a large root list can be scanned
     // in a single frame. The first test previously ran the whole descriptor list.
-    f.tab->listRows_.assign(8192, BinaryViewTab::ListRow{});
-    for (auto& row : f.tab->listRows_) row.type = ListingRowType::DataDirective;
+    std::vector<ListRowR> traceRows(8192);
+    for (auto& row : traceRows) row.type = ListingRowType::DataDirective;
+    CHECK(f.tab->listingTopology_.publish(f.tab->listingSig(f.ctx), f.tab->listingSig(f.ctx), traceRows, {}));
     initializePlan();
     frame([&] { f.tab->advanceTraceSeedPlan(f.ctx); });
     CHECK(f.tab->traceSeedPlanning_);
@@ -50,7 +53,10 @@ static void checkTraceWorkflow(const std::string& path) {
     // An exact page may contain decoder fallback bytes. Neither those bytes
     // nor a root pointing at them is sufficient authority for a trace site.
     f.layout();
-    auto* page = f.tab->ensureListingCodePage(f.ctx, 0);
+    const auto* observedPage = f.tab->ensureListingCodePage(f.ctx, 0);
+    // Deliberately malformed page fixture for the existing UI trace consumer.
+    // Core ownership tests use the controller's public decoder/provider contract.
+    auto* page = observedPage ? &f.tab->listingTopology_.codePageCache_.find(0)->second : nullptr;
     CHECK(page != nullptr);
     if (page) {
         page->boundaryExact = true;
@@ -86,7 +92,7 @@ static void checkTraceWorkflow(const std::string& path) {
         CHECK(!f.tab->traceSeedDedup_.count(4096));
         // A separate trusted root can recover authority, without blessing the
         // malformed prefix in the preceding page or its candidate addresses.
-        f.tab->codePageRootCheckpoints_.insert(1);
+        f.tab->listingTopology_.codePageRootCheckpoints_.insert(1);
         initializePlan();
         f.tab->traceSeedRow_ = 1;
         frame([&] { f.tab->advanceTraceSeedPlan(f.ctx); });
@@ -97,7 +103,7 @@ static void checkTraceWorkflow(const std::string& path) {
     // Index replacement or decoder/module changes invalidate the entire plan
     // before a previously captured descriptor index can be dereferenced.
     initializePlan();
-    ++f.tab->listingTopologyGeneration_;
+    f.tab->listingTopology_.advanceLayout();
     frame([&] { f.tab->advanceTraceSeedPlan(f.ctx); });
     CHECK(!f.tab->traceSeedPlanning_);
     initializePlan();

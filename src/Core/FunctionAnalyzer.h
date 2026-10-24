@@ -2,7 +2,7 @@
 //
 // FunctionAnalyzer.h
 // Discovers function boundaries in a loaded binary using a combination of:
-//   - the entry point and PE export table as seeds,
+//   - the entry point, loader symbols, unwind metadata, and PE TLS callbacks as seeds,
 //   - recursive-descent following of direct CALLs,
 //   - a prologue heuristic scan over executable sections,
 // then owns the basic blocks reachable from each start. Engine-agnostic: works
@@ -57,6 +57,7 @@ enum class FunctionSeedKind : uint8_t {
     LegacyRawBase,
     Analyst,
     GameMakerCode,
+    TlsCallback,
 };
 
 enum class FunctionBoundaryConfidence : uint8_t {
@@ -79,6 +80,7 @@ inline const char* FunctionSeedKindName(FunctionSeedKind kind) {
         case FunctionSeedKind::LegacyRawBase: return "legacy Raw base";
         case FunctionSeedKind::Analyst:       return "analyst";
         case FunctionSeedKind::GameMakerCode: return "GameMaker code entry";
+        case FunctionSeedKind::TlsCallback:   return "TLS callback";
     }
     return "unknown";
 }

@@ -796,6 +796,26 @@ FunctionAnalyzer::analyze(const BinaryFile& bin, IDisassembler& dis, Arch arch,
     for (size_t i = exportSeedBegin; i < seeds.size(); ++i)
         loaderSeedKinds.try_emplace(seeds[i], FunctionSeedKind::Symbol);
 
+    // TLS callbacks execute before the ordinary PE entry point and often have
+    // neither direct callers nor a distinctive prologue. The loader has already
+    // bounded/validated the callback table; retain each usable prefix entry even
+    // if a later slot is malformed, and never promote mapped data into code.
+    size_t tlsCallbackCount = 0;
+    const auto& tls = bin.peTls();
+    if (tls.directoryValid && tls.callbackTableMapped) {
+        std::unordered_set<uint64_t> callbacks;
+        for (uint64_t callback : tls.callbacks) {
+            callback = canonicalCodeTarget(arch, callback);
+            if (!codeTargetAligned(targetAlignment, callback) ||
+                !executableBytesAvailable(bin, callback) ||
+                !callbacks.insert(callback).second)
+                continue;
+            seeds.push_back(callback);
+            loaderSeedKinds.try_emplace(callback, FunctionSeedKind::TlsCallback);
+            ++tlsCallbackCount;
+        }
+    }
+
     // Firmware/header-external landmarks are authoritative named roots. They
     // participate in recursive descent exactly like exports while retaining the
     // detector's stable symbol names in every listing/decompiler consumer.
@@ -896,16 +916,19 @@ FunctionAnalyzer::analyze(const BinaryFile& bin, IDisassembler& dis, Arch arch,
         if (IsKnownNoreturnApi(im.name)) noretIat.insert(im.iatVA);
     }
 
-    // Admit authoritative seeds first, then heuristic prologues. This preserves
-    // entry/export/unwind roots when an adversarial prologue flood reaches the
-    // maxFunctions cap. Provisional starts remain candidates, not hard
-    // ownership boundaries, until an exact call stream reconciles them.
+    // Admit authoritative seeds and traverse their calls before admitting
+    // heuristic candidates. Reserving slots for all prologue guesses up front
+    // can crowd exact callees out of maxFunctions, and visiting those guesses
+    // first can exhaust the global instruction budget before the entry runs.
+    // Provisional starts remain candidates, not hard ownership boundaries,
+    // until an exact call stream reconciles them.
     std::set<uint64_t> starts;
     std::set<uint64_t> exactBoundaries;
     std::unordered_set<uint64_t> skippedInterworkingTargets;
     std::unordered_map<uint64_t, FunctionBoundaryConfidence> boundaryConfidence;
     std::unordered_map<uint64_t, FunctionSeedKind> seedKinds;
     std::vector<uint64_t> work;
+    bool functionLimitReached = false;
     work.reserve(std::min(seeds.size(), maxFunctions));
     auto confidenceRank = [](FunctionBoundaryConfidence value) {
         return static_cast<unsigned>(value);
@@ -936,7 +959,7 @@ FunctionAnalyzer::analyze(const BinaryFile& bin, IDisassembler& dis, Arch arch,
             if (upgraded) work.push_back(seed);
             return;
         }
-        if (starts.size() >= maxFunctions) return;
+        if (starts.size() >= maxFunctions) { functionLimitReached = true; return; }
         starts.insert(seed);
         work.push_back(seed);
     };
@@ -956,12 +979,7 @@ FunctionAnalyzer::analyze(const BinaryFile& bin, IDisassembler& dis, Arch arch,
         admitStart(seeds[i], FunctionSeedKind::Analyst,
                    FunctionBoundaryConfidence::Authoritative);
     const size_t classifierLimit = std::min(classifierSeedEnd, seeds.size());
-    for (size_t i = analystLimit; i < classifierLimit; ++i)
-        admitStart(seeds[i], FunctionSeedKind::Classifier,
-                   FunctionBoundaryConfidence::Heuristic);
-    for (size_t i = classifierLimit; i < seeds.size(); ++i)
-        admitStart(seeds[i], FunctionSeedKind::Prologue,
-                   FunctionBoundaryConfidence::Heuristic);
+    size_t nextHeuristicSeed = analystLimit;
 
     // Prove noreturn wrappers by a bounded recursive walk. The proof bottoms out
     // only at the exact exit-family IAT set above. Conditional/indirect flow and
@@ -1079,8 +1097,23 @@ FunctionAnalyzer::analyze(const BinaryFile& bin, IDisassembler& dis, Arch arch,
     size_t discoveryBudget = makePassBudget();
     bool discoveryTruncated = false;
     std::unordered_map<uint64_t, FunctionBoundaryConfidence> scanned;
-    while (!work.empty() && !cancelled_) {
+    while (!cancelled_) {
         if (cancelled && cancelled()) { cancelled_ = true; break; }
+        // Drain each exact call chain before spending any capacity on guesses.
+        // Classifier candidates precede raw prologue patterns, as before; their
+        // directly reached callees also precede the next unrelated candidate.
+        while (work.empty() && nextHeuristicSeed < seeds.size()) {
+            if (starts.size() >= maxFunctions) { functionLimitReached = true; break; }
+            if (cancelled && ((nextHeuristicSeed & 0xFFu) == 0) && cancelled()) {
+                cancelled_ = true;
+                break;
+            }
+            const size_t index = nextHeuristicSeed++;
+            admitStart(seeds[index], index < classifierLimit ? FunctionSeedKind::Classifier
+                                                           : FunctionSeedKind::Prologue,
+                       FunctionBoundaryConfidence::Heuristic);
+        }
+        if (work.empty() || cancelled_) break;
         const uint64_t fn = work.back();
         work.pop_back();
         const FunctionBoundaryConfidence callerConfidence =
@@ -1103,7 +1136,10 @@ FunctionAnalyzer::analyze(const BinaryFile& bin, IDisassembler& dis, Arch arch,
             &skippedInterworkingTargets);
         discoveryTruncated = discoveryTruncated || body.truncated;
         if (body.cancelled) { cancelled_ = true; break; }
-        if (!discoveryBudget && !work.empty()) { discoveryTruncated = true; break; }
+        if (!discoveryBudget && (!work.empty() || nextHeuristicSeed < seeds.size())) {
+            discoveryTruncated = true;
+            break;
+        }
     }
 
     // Second pass computes final ownership against the complete start set.
@@ -1203,6 +1239,11 @@ FunctionAnalyzer::analyze(const BinaryFile& bin, IDisassembler& dis, Arch arch,
                   out.size(), loaderSeedCount, pdataCount, elfSizeHints, seeds.size(),
                   nonContiguousFunctions, dis.engineName());
     summary_ = sum;
+    if (tlsCallbackCount)
+        summary_ += "; " + std::to_string(tlsCallbackCount) + " executable TLS callback root(s)";
+    if (functionLimitReached)
+        summary_ += "; function discovery reached its " + std::to_string(maxFunctions) +
+                    "-function limit";
     if (discoveryTruncated) summary_ += "; reachable-call discovery truncated at its instruction cap";
     if (truncatedOwnerships)
         summary_ += "; " + std::to_string(truncatedOwnerships) +

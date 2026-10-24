@@ -1,5 +1,6 @@
 #include "BinaryViewTab.h"
 #include "../Core/FunctionFilter.h"
+#include "../Core/FunctionNamePresentation.h"
 #include "../Ui/Theme.h"
 #include "../Ui/Widgets.h"
 #include "../Ui/Fonts.h"
@@ -9,10 +10,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace ds {
 
 void BinaryViewTab::refreshFunctionFilter(bool lower) {
+    rebuildPdbOnlyFunctionRows();
     const char* query = lower ? funcTabFilter_ : fnFilter_;
     char* previous = lower ? funcTabFilterLast_ : fnFilterLast_;
     const size_t capacity = lower ? sizeof(funcTabFilterLast_) : sizeof(fnFilterLast_);
@@ -24,40 +27,83 @@ void BinaryViewTab::refreshFunctionFilter(bool lower) {
     if (generation == functionsGen_ && renameGeneration == namesGen_ &&
         std::strcmp(query, previous) == 0) return;
     const FunctionFilter filter(query);
+    // PDB catalogs can contain tens of thousands of functions. Build the
+    // presentation-alias cache only when the analyst actually searches, then
+    // reuse it across keystrokes until names or function membership change.
+    if (!filter.empty() &&
+        (functionSearchAliasesFunctionsGen_ != functionsGen_ ||
+         functionSearchAliasesNamesGen_ != namesGen_)) {
+        functionSearchAliases_.clear();
+        functionSearchAliases_.reserve(functionInventorySize());
+        auto cacheAlias = [&](int encoded) {
+            FunctionListItem item;
+            if (!decodeFunctionListRow(encoded, item)) return;
+            functionSearchAliases_.insert_or_assign(item.address,
+                FunctionNameSearchAlias(functionDisplayNameView(item.address,
+                                                                item.rawName)));
+        };
+        for (size_t i = 0; i < functions_.size() &&
+                           i <= static_cast<size_t>((std::numeric_limits<int>::max)()); ++i)
+            cacheAlias(static_cast<int>(i));
+        for (size_t i = 0; i < pdbOnlyFunctionSymbols_.size() &&
+                           i < static_cast<size_t>((std::numeric_limits<int>::max)()); ++i)
+            cacheAlias(-1 - static_cast<int>(i));
+        functionSearchAliasesFunctionsGen_ = functionsGen_;
+        functionSearchAliasesNamesGen_ = namesGen_;
+    }
     visible.clear();
-    visible.reserve(functions_.size());
-    for (size_t i = 0; i < functions_.size(); ++i) {
-        const Func& function = functions_[i];
+    visible.reserve(functionInventorySize());
+    auto include = [&](int encoded) {
+        FunctionListItem item;
+        if (!decodeFunctionListRow(encoded, item)) return;
+        const auto named = names_.find(item.address);
+        const bool user = named != names_.end() && !named->second.empty();
+        const bool pdb = staticFunctionNames_.contains(item.address);
+        const bool guessed = item.analyzed && item.analyzed->guessed && !user && !pdb;
+        const bool generic = !user && !pdb && !guessed &&
+            item.rawName.rfind("sub_", 0) == 0;
         if (!lower && fnCategory_) {
-            const auto named = names_.find(function.address);
-            const bool user = named != names_.end() && !named->second.empty();
-            const bool guessed = function.guessed && !user;
-            const bool generic = !user && !guessed && function.name.rfind("sub_", 0) == 0;
             const int category = user ? 1 : guessed ? 3 : generic ? 4 : 2;
-            if (category != fnCategory_) continue;
+            if (category != fnCategory_) return;
         }
         if (!filter.empty()) {
-            const auto renamed = names_.find(function.address);
-            const std::string_view displayName = renamed != names_.end() && !renamed->second.empty()
-                ? std::string_view(renamed->second) : std::string_view(function.name);
-            if (!filter.matches(displayName, function.name, function.address)) continue;
+            const std::string_view displayName =
+                functionDisplayNameView(item.address, item.rawName);
+            const auto alias = functionSearchAliases_.find(item.address);
+            const std::string_view searchAlias = alias == functionSearchAliases_.end()
+                ? std::string_view{} : std::string_view(alias->second);
+            if (!filter.matches(displayName, item.rawName, searchAlias, item.address)) return;
         }
-        visible.push_back(static_cast<int>(i));
+        visible.push_back(encoded);
+    };
+    for (size_t i = 0; i < functions_.size() &&
+                       i <= static_cast<size_t>((std::numeric_limits<int>::max)()); ++i) {
+        include(static_cast<int>(i));
     }
+    for (size_t i = 0; i < pdbOnlyFunctionSymbols_.size() &&
+                       i < static_cast<size_t>((std::numeric_limits<int>::max)()); ++i)
+        include(-1 - static_cast<int>(i));
     std::snprintf(previous, capacity, "%s", query);
     generation = functionsGen_;
     renameGeneration = namesGen_;
 }
 
-void BinaryViewTab::renderFunctionDestinations(AppContext& ctx, uint64_t address) {
+void BinaryViewTab::renderFunctionDestinations(AppContext& ctx, uint64_t address,
+                                               bool analyzed) {
     if (ImGui::MenuItem("Open in Assembly"))
-        navigateToStaticView(address, DocumentView::Assembly);
+        navigateToStaticView(ds::ImageVA{address}, DocumentView::Assembly);
+    ImGui::BeginDisabled(!analyzed);
     if (ImGui::MenuItem("Open in Pseudocode", nullptr, false,
-                        ArchSupportsDecompiler(ctx.staticArch())))
-        navigateToStaticView(address, DocumentView::Pseudocode);
+                        analyzed && ArchSupportsDecompiler(ctx.staticArch())))
+        navigateToStaticView(ds::ImageVA{address}, DocumentView::Pseudocode);
     if (ImGui::MenuItem("Open in Control-flow graph"))
-        navigateToStaticView(address, DocumentView::Graph);
+        navigateToStaticView(ds::ImageVA{address}, DocumentView::Graph);
+    ImGui::EndDisabled();
     if (ImGui::MenuItem("References to function")) startXrefSearch(ctx, address, false);
+    if (ImGui::MenuItem("Investigate behavior / Why this name", nullptr, false, analyzed))
+        ctx.discoverBehavior(address, true);
+    if (ImGui::MenuItem("Trace function / Discover behavior", nullptr, false, analyzed))
+        ctx.discoverBehavior(address, true);
     ImGui::Separator();
 }
 
@@ -70,21 +116,21 @@ void BinaryViewTab::selectRepresentation(AppContext& ctx, int view) {
         lowerAdvancedMode_ = false;
         lowerDockCollapsed_ = false;
     }
-    if (mainView_ >= 0 && mainView_ < 8 && viewPins_[mainView_].valid && navigation_)
+    if (mainView_ >= 0 && mainView_ < 8 && viewPins_[mainView_].valid() && navigation_)
         viewPins_[mainView_] = navigation_->current();
     mainView_ = view;
     const DocumentLocation pin = viewPins_[view];
-    if (pin.valid && pin.addressSpace == DocumentAddressSpace::Live && frameSnap_) {
+    if (pin.valid() && pin.addressSpace() == DocumentAddressSpace::Live && frameSnap_) {
         const DebugTargetIdentity current{frameSnap_->pid, frameSnap_->sessionGeneration};
-        if (DebugTargetIdentityMatches(current, pin.target)) {
+        if (DebugTargetIdentityMatches(current, pin.target())) {
             restoreNavigationLocation(pin);
             if (navigation_) navigation_->replaceCurrent(pin);
         }
         else viewPins_[view] = {};
-    } else if (pin.valid && pin.addressSpace == DocumentAddressSpace::File) {
+    } else if (pin.valid() && pin.addressSpace() == DocumentAddressSpace::File) {
         restoreNavigationLocation(pin);
         if (navigation_) navigation_->replaceCurrent(pin);
-    } else if (pin.valid && pin.addressSpace == DocumentAddressSpace::FileOffset) {
+    } else if (pin.valid() && pin.addressSpace() == DocumentAddressSpace::FileOffset) {
         restoreNavigationLocation(pin);
         if (navigation_) navigation_->replaceCurrent(pin);
     }
@@ -170,10 +216,10 @@ void BinaryViewTab::renderWorkflowContext(AppContext& ctx, bool compactMenu) {
         const ImVec4 accent = theme::col::accent();
         if (ui::Pill(labels[i], labels[i], i == workflowPreset_ ? &accent : nullptr, hints[i])) applyWorkflow(ctx, i);
     }
-    const bool canPin = navigation_ && navigation_->current().valid && mainView_ >= 0 && mainView_ <= 5;
-    const bool pinned = mainView_ >= 0 && mainView_ < 8 && viewPins_[mainView_].valid;
-    nextSmallButton("Workspace");
-    if (ImGui::SmallButton("Workspace")) ImGui::OpenPopup("workflow_tools");
+    const bool canPin = navigation_ && navigation_->current().valid() && mainView_ >= 0 && mainView_ <= 5;
+    const bool pinned = mainView_ >= 0 && mainView_ < 8 && viewPins_[mainView_].valid();
+    nextSmallButton("Destinations");
+    if (ImGui::SmallButton("Destinations")) ImGui::OpenPopup("workflow_tools");
     ui::ItemTooltip("Analysis destinations and per-view location pinning.");
     if (ImGui::BeginPopup("workflow_tools")) {
         if (ImGui::MenuItem("Activation trail")) {
@@ -212,10 +258,10 @@ void BinaryViewTab::renderWorkflowContext(AppContext& ctx, bool compactMenu) {
     if (slash != std::string::npos) path.erase(0, slash + 1);
     if (path.empty()) path = "Untitled";
     const DocumentLocation location = navigation_ ? navigation_->current() : DocumentLocation{};
-    const bool live = location.valid ? location.addressSpace == DocumentAddressSpace::Live : cursorLive_;
-    const bool offset = location.valid && location.addressSpace == DocumentAddressSpace::FileOffset;
-    const uint64_t address = location.valid ? location.va : cursorVA_;
-    const bool valid = location.valid || cursorValid_;
+    const bool live = location.valid() ? location.addressSpace() == DocumentAddressSpace::Live : cursorLive_;
+    const bool offset = location.valid() && location.addressSpace() == DocumentAddressSpace::FileOffset;
+    const uint64_t address = location.valid() ? location.va() : cursorVA_;
+    const bool valid = location.valid() || cursorValid_;
     const char* source = live ? "LIVE" : offset ? "FILE offset" : "FILE";
     std::string detail = path;
     uint64_t fileVA = address;

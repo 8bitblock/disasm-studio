@@ -1,11 +1,11 @@
 param([string]$Configuration='Release',[ValidateSet('live_debugger_test','live_lifecycle_test','live_call_step_test')][string]$Test='live_debugger_test')
 $ErrorActionPreference='Stop'
 $projectRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$testOutput=Join-Path $projectRoot 'build\gamemaker-live-test'
+$testOutput=Join-Path $projectRoot 'build\Tests\gamemaker-live-test'
 $null=New-Item -ItemType Directory -Path $testOutput -Force
 $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $studio=& $vswhere -latest -version '[17.0,18.0)' -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-$helper=Join-Path $projectRoot "build\x64\$Configuration\GameMakerHelper.dll"
+$helper=Join-Path $projectRoot "build\$Configuration\GameMakerHelper.dll"
 if(!(Test-Path -LiteralPath $helper)){throw 'Build the embedded helper before this acceptance harness.'}
 $resource=Join-Path $testOutput 'GameMakerLiveTest.rc'
 $rcPath=$helper.Replace('\','/')

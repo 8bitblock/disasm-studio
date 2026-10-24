@@ -3,6 +3,7 @@
 #include "../Disasm/IDisassembler.h"
 #include "InstructionReference.h"   // instrDataRef/instrImmRef: referenced data addresses
 #include "StringActionEvidence.h"
+#include "BehaviorEvidence.h"
 
 #include <algorithm>
 #include <cctype>
@@ -195,6 +196,72 @@ bool hasTransportOrPayloadApi(const std::vector<std::string>& apis) {
 bool hasOnlyConnectivityPredicateApis(const std::vector<std::string>& apis) {
     return !apis.empty() &&
            std::all_of(apis.begin(), apis.end(), isConnectivityPredicateApi);
+}
+
+bool isNumericTextParserApi(const std::string& api) {
+    const std::string key = compactApiKey(api);
+    static constexpr const char* kParsers[] = {
+        "strtod", "strtof", "strtold", "strtol", "strtoul", "strtoll", "strtoull",
+        "strtoimax", "strtoumax",
+        // Decoration compaction removes the underscore from locale variants.
+        "strtodl", "strtofl", "strtoldl", "strtoll", "strtoull",
+    };
+    for (const char* candidate : kParsers)
+        if (key == candidate) return true;
+    return false;
+}
+
+bool isWhitespaceClassifierApi(const std::string& api) {
+    const std::string key = compactApiKey(api);
+    return key == "isspace" || key == "isspacel";
+}
+
+GuessedName numericTextValidatorGuess(const FuncEvidence& e) {
+    GuessedName guess;
+    constexpr int kMaxInstructions = 128;
+    constexpr int kMaxCalls = 12; // Debug CRT checks add local calls around the two imports.
+    if (e.bodySampled || e.instrCount <= 0 || e.instrCount > kMaxInstructions ||
+        e.callCount < 2 || e.callCount > kMaxCalls ||
+        e.numericTextPredicates.size() != 1)
+        return guess;
+
+    // Any unrelated imported behavior makes the function too broad for the
+    // specific predicate name. Compiler/runtime helpers are filtered before
+    // they reach this evidence list.
+    for (const std::string& api : e.apis)
+        if (!isNumericTextParserApi(api) && !isWhitespaceClassifierApi(api))
+            return guess;
+
+    const NumericTextPredicateEvidence& proof = e.numericTextPredicates.front();
+    if (!proof.complete || !proof.rejectsNoConversion ||
+        !proof.whitespaceConsumesParsedTail || !proof.advancesParsedTail ||
+        !proof.validatesTerminator || !proof.materializesBooleanResult ||
+        !isNumericTextParserApi(proof.parserApi) ||
+        !isWhitespaceClassifierApi(proof.whitespaceApi))
+        return guess;
+
+    size_t parserCalls = 0, whitespaceCalls = 0;
+    size_t parserAt = e.apiCallSequence.size(), whitespaceAt = e.apiCallSequence.size();
+    for (size_t i = 0; i < e.apiCallSequence.size(); ++i) {
+        if (isNumericTextParserApi(e.apiCallSequence[i])) {
+            if (parserAt == e.apiCallSequence.size()) parserAt = i;
+            ++parserCalls;
+        }
+        if (isWhitespaceClassifierApi(e.apiCallSequence[i])) {
+            if (whitespaceAt == e.apiCallSequence.size()) whitespaceAt = i;
+            ++whitespaceCalls;
+        }
+    }
+    if (parserCalls != 1 || whitespaceCalls != 1 || parserAt >= whitespaceAt)
+        return guess;
+
+    guess.name = "is_number";
+    guess.reason = "exact " + undecoratedImportName(proof.parserApi) +
+        " end-pointer flow rejects no conversion, accepts only " +
+        undecoratedImportName(proof.whitespaceApi) +
+        " trailing bytes, requires NUL termination, and forms a Boolean result";
+    guess.guessed = true;
+    return guess;
 }
 
 // Contextual names deliberately require two independent signals: a strong
@@ -872,6 +939,18 @@ bool isConditionalBranch(const Instruction& in) {
            m == "cbz" || m == "cbnz";
 }
 
+// A tail transfer is not tied to x86's JMP spelling. Decoder flow takes
+// precedence over legacy flags, and computed switches / delay-slot transfers
+// cannot establish a simple import thunk or a complete terminal API operation.
+bool isSimpleTailTransfer(const Instruction& in) {
+    if (in.flow.delaySlots || !in.extraTargets.empty() ||
+        in.switchInfo.defaultTargetValid || !in.switchInfo.cases.empty()) return false;
+    if (in.flow.kind != FlowKind::None)
+        return in.flow.kind == FlowKind::UnconditionalBranch ||
+               in.flow.kind == FlowKind::IndirectBranch;
+    return in.isBranch && !in.isCall && !in.isRet && nameKey(in.mnemonic) == "jmp";
+}
+
 // Only equality/inequality branches consume the Boolean zero test. TEST also
 // clears CF/OF and computes parity/sign, so accepting JC/JO/JP would turn a
 // constant or unrelated flag decision into false online-state evidence.
@@ -1047,6 +1126,532 @@ bool writesAccumulator(const Instruction& in) {
            m.rfind("lods", 0) == 0;
 }
 
+// MOV-class instructions do not disturb the flags established by TEST/CMP.
+// Decoder flag metadata is authoritative when it reports a write; the mnemonic
+// allow-list keeps scripted/legacy decoders conservative when that metadata is
+// absent. This is intentionally narrower than "flagsWritten == 0" because an
+// old decoder may leave the mask empty for ADD/SUB too.
+bool preservesEqualityFlags(const Instruction& in) {
+    if (in.flagsWritten != 0) return false;
+    const std::string m = nameKey(in.mnemonic);
+    return m == "mov" || m == "movzx" || m == "movsx" || m == "movsxd" ||
+           m == "movsd" || m == "lea" || m == "nop" || m == "endbr64" ||
+           m == "endbr32" || m == "push" || m == "pop";
+}
+
+std::string x86RegisterFamily(std::string reg) {
+    reg = nameKey(reg);
+    static const std::pair<const char*, const char*> kAliases[] = {
+        {"rax", "rax"}, {"eax", "rax"}, {"ax", "rax"}, {"al", "rax"}, {"ah", "rax"},
+        {"rbx", "rbx"}, {"ebx", "rbx"}, {"bx", "rbx"}, {"bl", "rbx"}, {"bh", "rbx"},
+        {"rcx", "rcx"}, {"ecx", "rcx"}, {"cx", "rcx"}, {"cl", "rcx"}, {"ch", "rcx"},
+        {"rdx", "rdx"}, {"edx", "rdx"}, {"dx", "rdx"}, {"dl", "rdx"}, {"dh", "rdx"},
+        {"rsi", "rsi"}, {"esi", "rsi"}, {"si", "rsi"}, {"sil", "rsi"},
+        {"rdi", "rdi"}, {"edi", "rdi"}, {"di", "rdi"}, {"dil", "rdi"},
+        {"rbp", "rbp"}, {"ebp", "rbp"}, {"bp", "rbp"}, {"bpl", "rbp"},
+        {"rsp", "rsp"}, {"esp", "rsp"}, {"sp", "rsp"}, {"spl", "rsp"},
+    };
+    for (const auto& [alias, family] : kAliases)
+        if (reg == alias) return family;
+    if (reg.size() >= 2 && reg[0] == 'r' && std::isdigit((unsigned char)reg[1])) {
+        size_t digits = 1;
+        while (digits < reg.size() && std::isdigit((unsigned char)reg[digits])) ++digits;
+        if (digits > 1 && digits <= 3 &&
+            (digits == reg.size() || (digits + 1 == reg.size() &&
+             (reg.back() == 'd' || reg.back() == 'w' || reg.back() == 'b'))))
+            return reg.substr(0, digits);
+    }
+    return {};
+}
+
+std::string memoryKey(const std::string& operand) {
+    const std::string value = compactLower(operand);
+    const size_t open = value.find('[');
+    const size_t close = open == std::string::npos ? std::string::npos : value.find(']', open + 1);
+    if (open == std::string::npos || close == std::string::npos) return {};
+    return value.substr(open, close - open + 1);
+}
+
+std::string memoryBaseFamily(const std::string& operand) {
+    const std::string key = memoryKey(operand);
+    if (key.size() < 3) return {};
+    size_t at = 1;
+    while (at + 2 < key.size() && key[at] == '_') ++at;
+    size_t end = at;
+    while (end + 1 < key.size() && std::isalnum((unsigned char)key[end])) ++end;
+    return x86RegisterFamily(key.substr(at, end - at));
+}
+
+std::string memoryBaseRegister(const std::string& operand) {
+    const std::string key = memoryKey(operand);
+    if (key.size() < 3) return {};
+    size_t at = 1, end = at;
+    while (end + 1 < key.size() && std::isalnum((unsigned char)key[end])) ++end;
+    return key.substr(at, end - at);
+}
+
+bool isStackMemory(const std::string& operand) {
+    const std::string base = memoryBaseFamily(operand);
+    return base == "rsp" || base == "rbp";
+}
+
+bool isWin64StackMemory(const std::string& operand) {
+    const std::string base = memoryBaseRegister(operand);
+    return base == "rsp" || base == "rbp";
+}
+
+bool instructionWritesX86Family(const Instruction& in, const std::string& family) {
+    for (const TypedOperand& operand : in.typedOperands)
+        if (operand.kind == OperandKind::Register && OperandWrites(operand.access) &&
+            x86RegisterFamily(operand.registerName) == family)
+            return true;
+    for (const std::string& reg : in.registersWritten)
+        if (x86RegisterFamily(reg) == family) return true;
+
+    const auto operands = compactOperands(in);
+    if (operands.empty() || x86RegisterFamily(operands[0]) != family) return false;
+    const std::string m = nameKey(in.mnemonic);
+    return m != "cmp" && m != "test" && m != "bt" && m != "push";
+}
+
+bool isByteMemory(const std::string& operand) {
+    const std::string value = compactLower(operand);
+    return value.find("byteptr[") != std::string::npos;
+}
+
+bool oneLiteral(std::string value) {
+    value = compactLower(value);
+    while (!value.empty() && (value.front() == '#' || value.front() == '$')) value.erase(value.begin());
+    if (value.size() >= 2 && value[0] == '0' && value[1] == 'x') value.erase(0, 2);
+    if (!value.empty() && value.back() == 'h') value.pop_back();
+    while (value.size() > 1 && value.front() == '0') value.erase(value.begin());
+    return value == "1";
+}
+
+int booleanLiteral(const std::string& value) {
+    if (zeroLiteral(compactLower(value))) return 0;
+    if (oneLiteral(value)) return 1;
+    return -1;
+}
+
+bool writesBooleanToReturn(const Instruction& in, int expected) {
+    const std::string m = nameKey(in.mnemonic);
+    const auto operands = compactOperands(in);
+    if ((m == "xor" || m == "sub") && expected == 0 && operands.size() == 2 &&
+        operands[0] == operands[1] && x86RegisterFamily(operands[0]) == "rax")
+        return true;
+    return m == "mov" && operands.size() == 2 &&
+           x86RegisterFamily(operands[0]) == "rax" &&
+           booleanLiteral(operands[1]) == expected;
+}
+
+bool writesBooleanToStack(const Instruction& in, std::string& slot, int& value) {
+    if (nameKey(in.mnemonic) != "mov") return false;
+    const auto operands = compactOperands(in);
+    if (operands.size() != 2 || !isStackMemory(operands[0])) return false;
+    value = booleanLiteral(operands[1]);
+    if (value < 0) return false;
+    slot = memoryKey(operands[0]);
+    return !slot.empty();
+}
+
+bool loadsBooleanStackToReturn(const Instruction& in, const std::string& slot) {
+    const std::string m = nameKey(in.mnemonic);
+    if (m != "mov" && m != "movzx" && m != "movsx" && m != "movsxd") return false;
+    const auto operands = compactOperands(in);
+    return operands.size() == 2 && x86RegisterFamily(operands[0]) == "rax" &&
+           memoryKey(operands[1]) == slot;
+}
+
+bool setsEqualityIntoCppBool(const Instruction& in) {
+    const std::string m = nameKey(in.mnemonic);
+    return (m == "sete" || m == "setz") && compactLower(in.operands) == "al";
+}
+
+enum class NumericValue : uint8_t { Unknown, Input, EndPointer, TailByte, AdvancedEnd };
+
+using NumericValues = std::unordered_map<std::string, NumericValue>;
+
+NumericValue numericOperandValue(const std::string& operand,
+                                 const NumericValues& values,
+                                 const std::string& endSlot,
+                                 const std::string& inputIdentity) {
+    const std::string mem = memoryKey(operand);
+    if (!mem.empty()) {
+        if (mem == endSlot) return NumericValue::EndPointer;
+        if (inputIdentity.rfind("mem:", 0) == 0 && mem == inputIdentity.substr(4))
+            return NumericValue::Input;
+        if (isByteMemory(operand)) {
+            const auto found = values.find(memoryBaseFamily(operand));
+            if (found != values.end() &&
+                (found->second == NumericValue::EndPointer ||
+                 found->second == NumericValue::AdvancedEnd))
+                return NumericValue::TailByte;
+        }
+        return NumericValue::Unknown;
+    }
+    const std::string family = x86RegisterFamily(operand);
+    if (family.empty()) return NumericValue::Unknown;
+    if (inputIdentity.rfind("reg:", 0) == 0 && family == inputIdentity.substr(4))
+        return NumericValue::Input;
+    const auto found = values.find(family);
+    return found == values.end() ? NumericValue::Unknown : found->second;
+}
+
+void clearWin64VolatileNumericValues(NumericValues& values) {
+    for (const char* reg : {"rax", "rcx", "rdx", "r8", "r9", "r10", "r11"})
+        values.erase(reg);
+}
+
+void updateNumericValues(const Instruction& in, NumericValues& values,
+                         const std::string& endSlot,
+                         const std::string& inputIdentity) {
+    const std::string m = nameKey(in.mnemonic);
+    const auto operands = compactOperands(in);
+    if (operands.empty()) return;
+    const std::string dst = x86RegisterFamily(operands[0]);
+    if (dst.empty()) return;
+
+    if ((m == "mov" || m == "movzx" || m == "movsx" || m == "movsxd") &&
+        operands.size() == 2) {
+        values[dst] = numericOperandValue(operands[1], values, endSlot, inputIdentity);
+        return;
+    }
+    if (m == "inc") {
+        const auto found = values.find(dst);
+        values[dst] = found != values.end() && found->second == NumericValue::EndPointer
+            ? NumericValue::AdvancedEnd : NumericValue::Unknown;
+        return;
+    }
+    if (m == "add" && operands.size() == 2 && oneLiteral(operands[1])) {
+        const auto found = values.find(dst);
+        values[dst] = found != values.end() && found->second == NumericValue::EndPointer
+            ? NumericValue::AdvancedEnd : NumericValue::Unknown;
+        return;
+    }
+
+    // Instructions whose first operand is read-only do not invalidate it.
+    if (m == "cmp" || m == "test" || m == "bt" || m == "push" ||
+        m == "call" || m == "jmp" || isConditionalBranch(in))
+        return;
+    values.erase(dst);
+}
+
+bool equalityBranch(const Instruction& in, bool& equalityTakesTarget) {
+    if (!isZeroEqualityBranch(in)) return false;
+    const std::string m = nameKey(in.mnemonic);
+    equalityTakesTarget = m == "je" || m == "jz" || m == "beq" || m == "b.eq";
+    return true;
+}
+
+size_t instructionIndexAt(const std::unordered_map<uint64_t, size_t>& indices,
+                          uint64_t address, size_t missing) {
+    const auto found = indices.find(address);
+    return found == indices.end() ? missing : found->second;
+}
+
+size_t branchPathIndex(const std::vector<Instruction>& insns,
+                       const std::unordered_map<uint64_t, size_t>& indices,
+                       size_t branchIndex, bool takeTarget) {
+    if (branchIndex >= insns.size()) return insns.size();
+    const Instruction& branch = insns[branchIndex];
+    uint64_t address = 0;
+    if (takeTarget) {
+        if (!TryGetDirectTarget(branch, address)) return insns.size();
+    } else {
+        if (branch.address > (std::numeric_limits<uint64_t>::max)() - branch.length)
+            return insns.size();
+        address = branch.address + branch.length;
+    }
+    return instructionIndexAt(indices, address, insns.size());
+}
+
+bool pathStartsWithReturnBoolean(const std::vector<Instruction>& insns,
+                                 size_t start, int expected) {
+    for (size_t i = start, budget = 0; i < insns.size() && budget < 5; ++i, ++budget) {
+        if (writesBooleanToReturn(insns[i], expected)) return true;
+        const std::string m = nameKey(insns[i].mnemonic);
+        if (m == "nop" || m == "endbr64" || m == "endbr32") continue;
+        break;
+    }
+    return false;
+}
+
+bool findStackBooleanOnPath(const std::vector<Instruction>& insns, size_t start,
+                            int expected, size_t& storeAt, std::string& slot) {
+    for (size_t i = start, budget = 0; i < insns.size() && budget < 5; ++i, ++budget) {
+        int value = -1;
+        std::string candidate;
+        if (writesBooleanToStack(insns[i], candidate, value)) {
+            if (value != expected) return false;
+            storeAt = i;
+            slot = std::move(candidate);
+            return true;
+        }
+        const std::string m = nameKey(insns[i].mnemonic);
+        if (m == "nop" || m == "endbr64" || m == "endbr32") continue;
+        break;
+    }
+    return false;
+}
+
+bool canonicalBooleanFromZeroTest(const std::vector<Instruction>& insns,
+                                  const std::unordered_map<uint64_t, size_t>& indices,
+                                  size_t zeroTestAt) {
+    size_t consumer = zeroTestAt + 1;
+    for (; consumer < insns.size() && consumer <= zeroTestAt + 4; ++consumer) {
+        if (setsEqualityIntoCppBool(insns[consumer])) return true;
+        if (!preservesEqualityFlags(insns[consumer])) break;
+    }
+    if (consumer >= insns.size()) return false;
+    bool equalityTakesTarget = false;
+    if (!equalityBranch(insns[consumer], equalityTakesTarget)) return false;
+    const size_t zeroPath = branchPathIndex(insns, indices, consumer, equalityTakesTarget);
+    const size_t nonzeroPath = branchPathIndex(insns, indices, consumer, !equalityTakesTarget);
+    if (zeroPath == insns.size() || nonzeroPath == insns.size()) return false;
+
+    size_t oneAt = 0, zeroAt = 0;
+    std::string oneSlot, zeroSlot;
+    if (!findStackBooleanOnPath(insns, zeroPath, 1, oneAt, oneSlot) ||
+        !findStackBooleanOnPath(insns, nonzeroPath, 0, zeroAt, zeroSlot) ||
+        oneSlot.empty() || oneSlot != zeroSlot)
+        return false;
+    const size_t afterStores = (std::max)(oneAt, zeroAt) + 1;
+    for (size_t i = afterStores; i < insns.size() && i <= afterStores + 10; ++i)
+        if (loadsBooleanStackToReturn(insns[i], oneSlot)) return true;
+    return false;
+}
+
+bool terminatorZeroTest(const Instruction& in, const NumericValues& values,
+                        const std::string& endSlot, const std::string& inputIdentity) {
+    const std::string m = nameKey(in.mnemonic);
+    const auto operands = compactOperands(in);
+    if (operands.size() != 2) return false;
+    if (m == "test") {
+        const std::string a = x86RegisterFamily(operands[0]);
+        const std::string b = x86RegisterFamily(operands[1]);
+        if (a.empty() || a != b) return false;
+        const auto found = values.find(a);
+        return found != values.end() && found->second == NumericValue::TailByte;
+    }
+    if (m != "cmp") return false;
+    if (zeroLiteral(operands[0]))
+        return numericOperandValue(operands[1], values, endSlot, inputIdentity) ==
+               NumericValue::TailByte;
+    if (zeroLiteral(operands[1]))
+        return numericOperandValue(operands[0], values, endSlot, inputIdentity) ==
+               NumericValue::TailByte;
+    return false;
+}
+
+// Conservative Win64 matcher for a complete strto* predicate. It deliberately
+// proves the parser's end pointer, the exact tail byte consumed by isspace, the
+// pointer advance/loop, the final NUL requirement, and C++ bool materialization
+// as one record. API co-occurrence alone never creates this evidence.
+std::vector<NumericTextPredicateEvidence> collectNumericTextPredicates(
+    const std::vector<Instruction>& insns,
+    const std::function<std::string(const Instruction&)>& apiForCall) {
+    std::vector<NumericTextPredicateEvidence> out;
+    if (insns.empty()) return out;
+    std::unordered_map<uint64_t, size_t> indices;
+    indices.reserve(insns.size());
+    for (size_t i = 0; i < insns.size(); ++i) indices.emplace(insns[i].address, i);
+
+    for (size_t parserAt = 0; parserAt < insns.size(); ++parserAt) {
+        if (!InstructionIsCall(insns[parserAt])) continue;
+        const std::string parserApi = apiForCall(insns[parserAt]);
+        if (!isNumericTextParserApi(parserApi)) continue;
+        NumericTextPredicateEvidence proof;
+        proof.parserApi = parserApi;
+
+        std::string endSlot, inputIdentity;
+        bool endArgumentDefined = false, inputArgumentDefined = false;
+        for (size_t steps = 0, i = parserAt; i > 0 && steps < 20; ++steps) {
+            --i;
+            if (InstructionIsCall(insns[i]) || InstructionEndsBlock(insns[i])) break;
+            const std::string m = nameKey(insns[i].mnemonic);
+            const auto operands = compactOperands(insns[i]);
+            if (!endArgumentDefined && instructionWritesX86Family(insns[i], "rdx")) {
+                endArgumentDefined = true;
+                if (operands.size() == 2 && m == "lea" && operands[0] == "rdx" &&
+                    isWin64StackMemory(operands[1]))
+                    endSlot = memoryKey(operands[1]);
+            }
+            if (!inputArgumentDefined && instructionWritesX86Family(insns[i], "rcx")) {
+                inputArgumentDefined = true;
+                if (operands.size() == 2 && m == "mov" && operands[0] == "rcx") {
+                    const std::string srcReg = x86RegisterFamily(operands[1]);
+                    const std::string srcMem = memoryKey(operands[1]);
+                    if (!srcReg.empty()) inputIdentity = "reg:" + srcReg;
+                    else if (isWin64StackMemory(operands[1]) && !srcMem.empty())
+                        inputIdentity = "mem:" + srcMem;
+                }
+            }
+            if (endArgumentDefined && inputArgumentDefined) break;
+        }
+
+        if (!endSlot.empty() && !inputIdentity.empty()) {
+            NumericValues values;
+            if (inputIdentity.rfind("reg:", 0) == 0)
+                values[inputIdentity.substr(4)] = NumericValue::Input;
+            bool endInputCompare = false;
+            size_t convertedPath = insns.size();
+            NumericValues convertedValues;
+            for (size_t i = parserAt + 1; i < insns.size() && i <= parserAt + 24; ++i) {
+                if (InstructionIsCall(insns[i])) {
+                    const std::string api = apiForCall(insns[i]);
+                    if (isWhitespaceClassifierApi(api) || isNumericTextParserApi(api)) break;
+                    clearWin64VolatileNumericValues(values);
+                    continue;
+                }
+                const std::string m = nameKey(insns[i].mnemonic);
+                const auto operands = compactOperands(insns[i]);
+                if (m == "cmp" && operands.size() == 2) {
+                    const NumericValue a = numericOperandValue(
+                        operands[0], values, endSlot, inputIdentity);
+                    const NumericValue b = numericOperandValue(
+                        operands[1], values, endSlot, inputIdentity);
+                    endInputCompare = (a == NumericValue::EndPointer && b == NumericValue::Input) ||
+                                      (a == NumericValue::Input && b == NumericValue::EndPointer);
+                    if (endInputCompare) {
+                        size_t branchAt = i + 1;
+                        while (branchAt < insns.size() && branchAt <= i + 3 &&
+                               preservesEqualityFlags(insns[branchAt])) ++branchAt;
+                        if (branchAt < insns.size()) {
+                            bool equalityTakesTarget = false;
+                            if (equalityBranch(insns[branchAt], equalityTakesTarget)) {
+                                const size_t equalityPath = branchPathIndex(
+                                    insns, indices, branchAt, equalityTakesTarget);
+                                convertedPath = branchPathIndex(
+                                    insns, indices, branchAt, !equalityTakesTarget);
+                                convertedValues = values;
+                                proof.rejectsNoConversion =
+                                    equalityPath != insns.size() &&
+                                    pathStartsWithReturnBoolean(insns, equalityPath, 0);
+                            }
+                        }
+                        break;
+                    }
+                }
+                updateNumericValues(insns[i], values, endSlot, inputIdentity);
+            }
+
+            // The successful conversion arm must first test *end for NUL. Its
+            // zero arm is the one and only terminator block; its nonzero arm
+            // must own the isspace call. This control-flow binding prevents
+            // address-sorted blocks from donating unrelated checks.
+            NumericValues tailValues = convertedValues;
+            size_t terminatorEntry = insns.size(), loopBody = insns.size();
+            const size_t tailStart = convertedPath == insns.size() ? parserAt + 1 : convertedPath;
+            for (size_t i = tailStart; i < insns.size() && i <= tailStart + 12; ++i) {
+                if (InstructionIsCall(insns[i]) || InstructionIsReturn(insns[i])) break;
+                if (terminatorZeroTest(insns[i], tailValues, endSlot, inputIdentity)) {
+                    size_t branchAt = i + 1;
+                    while (branchAt < insns.size() && branchAt <= i + 3 &&
+                           preservesEqualityFlags(insns[branchAt])) ++branchAt;
+                    bool zeroTakesTarget = false;
+                    if (branchAt < insns.size() &&
+                        equalityBranch(insns[branchAt], zeroTakesTarget)) {
+                        terminatorEntry = branchPathIndex(
+                            insns, indices, branchAt, zeroTakesTarget);
+                        loopBody = branchPathIndex(
+                            insns, indices, branchAt, !zeroTakesTarget);
+                    }
+                    break;
+                }
+                if (isConditionalBranch(insns[i])) break;
+                updateNumericValues(insns[i], tailValues, endSlot, inputIdentity);
+            }
+
+            size_t whitespaceAt = insns.size(), whitespaceBranchAt = insns.size();
+            bool equalityTakesTarget = false;
+            if (terminatorEntry != insns.size() && loopBody != insns.size()) {
+                for (size_t i = loopBody; i < insns.size() && i <= loopBody + 12; ++i) {
+                    if (InstructionIsCall(insns[i])) {
+                        const std::string api = apiForCall(insns[i]);
+                        if (!isWhitespaceClassifierApi(api)) break;
+                        whitespaceAt = i;
+                        proof.whitespaceApi = api;
+                        const auto arg = tailValues.find("rcx");
+                        proof.whitespaceConsumesParsedTail =
+                            arg != tailValues.end() && arg->second == NumericValue::TailByte;
+                        clearWin64VolatileNumericValues(tailValues);
+
+                        bool compared = false;
+                        for (size_t j = i + 1; j < insns.size() && j <= i + 6; ++j) {
+                            if (!compared && testsAccumulatorForZero(insns[j])) {
+                                compared = true;
+                                continue;
+                            }
+                            if (compared && equalityBranch(insns[j], equalityTakesTarget)) {
+                                whitespaceBranchAt = j;
+                                break;
+                            }
+                            if (compared && !preservesEqualityFlags(insns[j])) break;
+                            updateNumericValues(insns[j], tailValues, endSlot, inputIdentity);
+                        }
+                        break;
+                    }
+                    if (InstructionIsReturn(insns[i]) || isConditionalBranch(insns[i])) break;
+                    updateNumericValues(insns[i], tailValues, endSlot, inputIdentity);
+                }
+            }
+
+            if (whitespaceAt != insns.size() && whitespaceBranchAt != insns.size() &&
+                branchPathIndex(insns, indices, whitespaceBranchAt, equalityTakesTarget) ==
+                    terminatorEntry) {
+                const size_t truePath = branchPathIndex(
+                    insns, indices, whitespaceBranchAt, !equalityTakesTarget);
+                bool storedAdvance = false, loopsBack = false;
+                NumericValues advanceValues = tailValues;
+                for (size_t i = truePath, budget = 0;
+                     i < insns.size() && budget < 16; ++i, ++budget) {
+                    const auto operands = compactOperands(insns[i]);
+                    if (nameKey(insns[i].mnemonic) == "mov" && operands.size() == 2 &&
+                        memoryKey(operands[0]) == endSlot &&
+                        numericOperandValue(operands[1], advanceValues, endSlot, inputIdentity) ==
+                            NumericValue::AdvancedEnd)
+                        storedAdvance = true;
+                    uint64_t target = 0;
+                    if (storedAdvance && insns[i].isBranch && !InstructionIsCall(insns[i]) &&
+                        TryGetDirectTarget(insns[i], target) && target >= insns[tailStart].address &&
+                        target <= insns[whitespaceAt].address)
+                        loopsBack = true;
+                    updateNumericValues(insns[i], advanceValues, endSlot, inputIdentity);
+                    if (loopsBack || InstructionIsReturn(insns[i]) || InstructionIsCall(insns[i])) break;
+                }
+                proof.advancesParsedTail = storedAdvance && loopsBack;
+
+                NumericValues finalValues = tailValues;
+                for (size_t i = terminatorEntry;
+                     i < insns.size() && i <= terminatorEntry + 12; ++i) {
+                    if (InstructionIsCall(insns[i]) || InstructionIsReturn(insns[i])) break;
+                    if (terminatorZeroTest(insns[i], finalValues, endSlot, inputIdentity) &&
+                        canonicalBooleanFromZeroTest(insns, indices, i)) {
+                        proof.validatesTerminator = true;
+                        proof.materializesBooleanResult = true;
+                        break;
+                    }
+                    if (isConditionalBranch(insns[i])) break;
+                    updateNumericValues(insns[i], finalValues, endSlot, inputIdentity);
+                }
+            }
+        }
+
+        proof.complete = proof.rejectsNoConversion && proof.whitespaceConsumesParsedTail &&
+                         proof.advancesParsedTail && proof.validatesTerminator &&
+                         proof.materializesBooleanResult;
+        if (out.size() < 8) out.push_back(std::move(proof));
+        else {
+            // An overflow is a synthesis veto: a sentinel makes the record
+            // count differ from the exactly-one policy.
+            out.push_back({});
+            break;
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 std::string ToSnakeIdentifier(const std::string& api) {
@@ -1101,13 +1706,30 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
     if (!e.bodySampled && e.retOnly && e.callCount == 0) { set("nullsub", "empty stub (returns immediately)"); return g; }
     if (!e.bodySampled && e.retZero && e.callCount == 0) { set("ret_zero", "returns 0"); return g; }
 
-    // 4) Subject + operation synthesis.  This is more specific than the generic
+    if (!e.bodySampled && !e.behaviors.empty()) {
+        std::string name, reason;
+        bool conflict = false;
+        for (const auto& behavior : e.behaviors) {
+            if (!behavior.exactOperation || !behavior.complete || behavior.name.empty()) continue;
+            if (!name.empty() && name != behavior.name) { conflict = true; break; }
+            name = behavior.name; reason = behavior.reason;
+        }
+        if (!conflict && !name.empty()) { set(std::move(name), std::move(reason)); return g; }
+    }
+
+    // 4) Dedicated numeric-text predicate. This deliberately does not treat
+    // strtod's floating-point return as an integer status: the evidence is the
+    // subsequent checked whitespace classifier plus a canonical Boolean result.
+    if (GuessedName numeric = numericTextValidatorGuess(e); numeric.guessed)
+        return numeric;
+
+    // 5) Subject + operation synthesis.  This is more specific than the generic
     // API-set verbs below, but it is allowed only when two independent evidence
     // kinds agree and the function remains within conservative complexity bounds.
     if (GuessedName contextual = contextualSemanticGuess(e); contextual.guessed)
         return contextual;
 
-    // 5) A dedicated connectivity predicate whose Boolean result is itself
+    // 6) A dedicated connectivity predicate whose Boolean result is itself
     // checked/returned.  The API alone is insufficient: it may be one small
     // part of a larger worker.  A dedicated check may combine multiple exact
     // connectivity predicates, but any other imported behavior is a veto.
@@ -1133,7 +1755,7 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
             return g;
         }
 
-        // 6) Semantic name from the set of imported APIs it calls.
+        // 7) Semantic name from the set of imported APIs it calls.
         std::string s = semanticName(e.apis);
         if (!s.empty()) {
             std::string r = "calls " + joinApis(e.apis);
@@ -1141,7 +1763,7 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
             set(std::move(s), std::move(r));
             return g;
         }
-        // 7) Thin wrapper around exactly one notable API.
+        // 8) Thin wrapper around exactly one notable API.
         if (!e.bodySampled && e.apis.size() == 1 && e.callCount <= 2 && e.instrCount <= 24) {
             if (std::string name = ToSnakeIdentifier(e.apis[0]); !name.empty()) {
                 set(std::move(name), "wrapper around " + e.apis[0]);
@@ -1150,13 +1772,13 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
         }
     }
 
-    // 8) A distinctive identifier-like referenced string (embedded symbol name).
+    // 9) A distinctive identifier-like referenced string (embedded symbol name).
     if (std::string id = identifierString(e.strings); !id.empty()) {
         set(id, "references \"" + id + "\"");
         return g;
     }
 
-    // 9) An affirmative action message corroborated by a typed, non-stack
+    // 10) An affirmative action message corroborated by a typed, non-stack
     // stored operation in the same short basic block. Keep all stronger naming
     // evidence above; message semantics remain explicitly a candidate.
     if (!e.bodySampled && e.instrCount > 0 && e.instrCount <= 192 && e.callCount <= 8) {
@@ -1274,7 +1896,7 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
             offset += in.length;
             if (in.mnemonic == "endbr64" || in.mnemonic == "endbr32" || in.mnemonic == "nop")
                 continue;                                        // skip CET/padding prologue
-            if (in.mnemonic == "jmp") {                          // unconditional -> tail call
+            if (isSimpleTailTransfer(in)) {
                 t.isThunk = true;
                 t.api    = bareApi(resolveTargetApi(in));
                 t.targetValid = TryGetDirectTarget(in, t.target);
@@ -1311,10 +1933,23 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         }
     }
 
+    const auto resolvedTransferApi = [&](const Instruction& in) {
+        std::string api = resolveTargetApi(in);
+        uint64_t target = 0;
+        if (api.empty() && TryGetDirectTarget(in, target)) {
+            const auto thunk = thunks.find(target);
+            if (thunk != thunks.end()) api = thunk->second.api;
+        }
+        return bareApi(api);
+    };
+
     // ---- Pass 2: full evidence + synthesis. ----
     // Keep synthesis separate from allocation so we know exactly which anonymous
     // originals will remain occupied before assigning any guessed names.
     std::vector<GuessedName> synthesized(funcs.size());
+    // Richer IR work is optional, locally grounded and bounded across the whole
+    // naming pass. Ordinary functions keep the existing cheap streaming path.
+    size_t behaviorFunctions = 0;
 
     for (size_t i = 0; i < funcs.size(); ++i) {
         if (stopped()) return {};
@@ -1350,6 +1985,18 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         // invent their own fallthrough edge into the skipped block.
         std::unordered_map<uint64_t, size_t> instructionAt;
         for (size_t j = 0; j < insns.size(); ++j) instructionAt.emplace(insns[j].address, j);
+        // Optimized wrappers commonly prepare arguments and then jump through
+        // an IAT slot or an already-resolved import thunk. That is real API
+        // evidence even though the body contains no CALL instruction. Never
+        // turn a branch to another block in this body into an imported call.
+        std::unordered_map<uint64_t, std::string> importedTails;
+        for (const auto& in : insns) {
+            if (!isSimpleTailTransfer(in)) continue;
+            uint64_t target = 0;
+            if (TryGetDirectTarget(in, target) && instructionAt.count(target)) continue;
+            if (std::string api = resolvedTransferApi(in); !api.empty())
+                importedTails.emplace(in.address, std::move(api));
+        }
         std::vector<bool> reachable(insns.size());
         std::vector<size_t> pending;
         std::unordered_set<uint64_t> leaders;
@@ -1383,6 +2030,7 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                 next += insns[found->second].length;
             }
             if (InstructionIsReturn(in) || InstructionIsSubroutineReturn(in)) continue;
+            if (importedTails.count(in.address)) continue;
             if (!InstructionIsCall(in) && InstructionEndsBlock(in)) {
                 uint64_t target = 0;
                 bool hasSuccessor = false;
@@ -1410,6 +2058,17 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                 ++retained;
             }
         insns.resize(retained);
+        const auto evidenceApiForCall = [&](const Instruction& in) -> std::string {
+            std::string nm = resolveTargetApi(in);
+            uint64_t target = 0;
+            if (nm.empty() && TryGetDirectTarget(in, target)) {
+                if (auto it = thunks.find(target); it != thunks.end() && !it->second.api.empty())
+                    nm = it->second.api;
+            }
+            std::string bare = bareApi(nm);
+            return bare.empty() || isNoiseApi(bare) ? std::string() : bare;
+        };
+        e.numericTextPredicates = collectNumericTextPredicates(insns, evidenceApiForCall);
         int meaningful = 0;     // instrs that aren't padding/frame noise
         int retCount = 0;
         bool accKnownZero = false, allReturnsZero = true, hasControlBranch = false;
@@ -1466,6 +2125,8 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
             bool noise = isFrameNoise(in, retCount != 0);
             if (!noise) ++meaningful;
             const bool instructionCall = InstructionIsCall(in);
+            const auto importedTail = importedTails.find(in.address);
+            const bool hasImportedTail = importedTail != importedTails.end();
             const bool instructionReturn = InstructionIsReturn(in);
             if (instructionReturn) {
                 if (!resultNormalizedAccumulatorApi.empty())
@@ -1481,11 +2142,11 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                 (in.flow.kind != FlowKind::None && InstructionEndsBlock(in)))
                 hasControlBranch = true;
 
-            if (instructionCall) {
+            if (instructionCall || hasImportedTail) {
                 ++e.callCount;
                 accKnownZero = false;                                // x86 calls return through eax/rax
                 clearResultFlow();
-                std::string nm = resolveTargetApi(in);
+                std::string nm = hasImportedTail ? importedTail->second : resolveTargetApi(in);
                 uint64_t target = 0;
                 if (nm.empty() && TryGetDirectTarget(in, target)) {   // call to another local fn?
                     if (target == f.address) e.selfRecursive = true;
@@ -1494,7 +2155,10 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                 }
                 std::string bare = bareApi(nm);
                 if (!bare.empty() && !isNoiseApi(bare)) {
-                    resultAccumulatorApi = bare;
+                    // A tail transfer has no local result-use instruction.
+                    // Do not let its return donate predicate evidence to a
+                    // later block reached through a different predecessor.
+                    if (!hasImportedTail) resultAccumulatorApi = bare;
                     if (e.apiCallSequence.size() < 64) e.apiCallSequence.push_back(bare);
                     if (apiSeen.insert(norm(bare)).second) e.apis.push_back(bare);
                 }
@@ -1539,6 +2203,13 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                     resultCompareApi.clear();
                     resultX86CompareApi.clear();
                     resultNormalizedAccumulatorApi = resultSetccAlApi;
+                    resultSetccAlApi.clear();
+                } else if (!resultCompareApi.empty() && preservesEqualityFlags(in)) {
+                    // The branch consumes flags, not the accumulator. Preserve
+                    // the exact TEST/CMP provenance across a flag-neutral MOV
+                    // (MSVC reloads strtod's end pointer here) while retiring
+                    // any value provenance that the instruction may overwrite.
+                    resultAccumulatorApi.clear();
                     resultSetccAlApi.clear();
                 } else if (isReturnValueTransparentFrameOp(in)) {
                     // Preserve EAX across ABI teardown. Only true frame-noise
@@ -1616,6 +2287,29 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                 if (InstructionEndsBlock(in)) { collect(); block.clear(); }
             }
             collect();
+        }
+
+        if (behaviorFunctions < 8 && !e.bodySampled && p && stringRefFor && hasControlBranch &&
+            e.instrCount <= 192 && e.callCount <= 2 &&
+            (bin.machine() == MachineArch::X86 || bin.machine() == MachineArch::X64) &&
+            std::any_of(e.strings.begin(), e.strings.end(), BehaviorEntityText) &&
+            std::any_of(insns.begin(), insns.end(), [](const Instruction& instruction) {
+                return std::any_of(instruction.typedOperands.begin(), instruction.typedOperands.end(), [](const TypedOperand& operand) {
+                    return operand.kind == OperandKind::Memory && OperandWrites(operand.access);
+                });
+            })) {
+            ++behaviorFunctions;
+            BehaviorAnalysisOptions options;
+            options.stringFor = stringRefFor; options.cancelled = cancelled;
+            options.limits.maxFunctions = 1; options.limits.maxTotalInstructions = 192;
+            options.limits.maxInstructionsPerFunction = 192;
+            auto graph = BuildCFG(p, win, f.address, dis, 192);
+            auto report = AnalyzeBehaviorEvidence({{std::move(graph)}},
+                bin.machine() == MachineArch::X86 ? Arch::X86 : Arch::X64, options);
+            if (stopped()) return {};
+            for (const auto& candidate : report.candidates)
+                e.behaviors.push_back({candidate.suggestedName, candidate.evidence,
+                    candidate.exactOperation, candidate.complete});
         }
 
         GuessedName g = GuessFromEvidence(e);

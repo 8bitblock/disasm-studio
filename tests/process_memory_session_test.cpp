@@ -1,4 +1,5 @@
 #include "Core/ProcessMemorySession.h"
+#include "Core/ProcessMemoryOwnership.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -6,6 +7,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <future>
+#include <optional>
+#include <chrono>
 
 using namespace ds;
 
@@ -80,6 +84,53 @@ int main() {
     CHECK(write.bytesWritten == sizeof(replacement));
     CHECK(!write.protectionChanged);
     CHECK(target == replacement);
+
+    const NativeProcessMemoryIdentity nativeIdentity{pid,first.identity.creationTime100ns};
+    {
+        auto owner = NativeDebugMemoryOwner::acquire(nativeIdentity);
+        CHECK(owner.established());
+        const uint32_t other = 0x12345678;
+        write = session.write(first.identity,targetAddress,&other,sizeof(other));
+        CHECK(write.code == ProcessMemoryWriteCode::DebuggerOwned && write.bytesWritten == 0 && target == replacement);
+        CHECK(session.read(first.identity,targetAddress,&observed,sizeof(observed),&error) == sizeof(observed));
+        CHECK(observed == replacement); // passive reads remain available
+        auto retained = std::move(owner); // lifecycle retains the same lease across a failed cleanup attempt
+        write = session.write(first.identity,targetAddress,&other,sizeof(other));
+        CHECK(write.code == ProcessMemoryWriteCode::DebuggerOwned && retained.established());
+        PassiveMemoryWriteScope reusedPid({pid,nativeIdentity.creationTime+1});
+        CHECK(bool(reusedPid)); // another process incarnation never borrows or inherits this lease
+    }
+    {
+        std::optional<PassiveMemoryWriteScope> inFlight;
+        inFlight.emplace(nativeIdentity); CHECK(bool(*inFlight));
+        std::promise<void> starting;
+        auto future = std::async(std::launch::async,[&] {
+            starting.set_value(); return NativeDebugMemoryOwner::acquire(nativeIdentity);
+        });
+        starting.get_future().wait();
+        bool registered = false;
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now()<deadline) {
+            PassiveMemoryWriteScope later(nativeIdentity);
+            if (later.refusal() == PassiveMemoryWriteScope::Refusal::DebuggerOwned) { registered=true; break; }
+            std::this_thread::yield();
+        }
+        CHECK(registered && future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready);
+        { PassiveMemoryWriteScope unrelated({pid+1,nativeIdentity.creationTime}); CHECK(bool(unrelated)); }
+        inFlight.reset();
+        auto owner = future.get(); CHECK(owner.established());
+        CHECK(session.write(first.identity,targetAddress,&replacement,sizeof(replacement)).code == ProcessMemoryWriteCode::DebuggerOwned);
+    }
+    CHECK(session.write(first.identity,targetAddress,&replacement,sizeof(replacement)).ok());
+    {
+        auto unknown = NativeDebugMemoryOwner::acquire({pid,0});
+        CHECK(!unknown.established());
+        CHECK(session.write(first.identity,targetAddress,&replacement,sizeof(replacement)).code == ProcessMemoryWriteCode::MutationBusy);
+    }
+    // Idle slots are reclaimed instead of accumulating every prior PID identity.
+    for (uint64_t incarnation=1;incarnation<300;++incarnation) {
+        auto owner = NativeDebugMemoryOwner::acquire({pid,incarnation}); CHECK(owner.established());
+    }
 
     ProcessMemoryRegionResult regions = session.committedRegions(first.identity);
     CHECK(regions.complete);

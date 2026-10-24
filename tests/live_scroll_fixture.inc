@@ -1,8 +1,11 @@
+#include "fixtures/native_allocation_fixture.h"
 // Production LIVE listing and xref navigation against memory allocated only in
 // a contained copy of this harness. The child never executes the scratch bytes.
 #include "Core/XrefIndex.h"
 
-static ImGuiTable* liveScrollTable() {
+static ImGuiTable* liveScrollTable() { return ds::ListingUiFixtureAccess::liveScrollTable(); }
+
+ImGuiTable* ds::ListingUiFixtureAccess::liveScrollTable() {
     for (int index = 0; index < GImGui->Tables.GetMapSize(); ++index) {
         ImGuiTable* table = GImGui->Tables.TryGetMapData(index);
         if (table && table->LastFrameActive == ImGui::GetFrameCount() &&
@@ -12,7 +15,9 @@ static ImGuiTable* liveScrollTable() {
     return nullptr;
 }
 
-static void checkLiveAssemblyScrolling(const std::string& path) {
+static void checkLiveAssemblyScrolling(const std::string& path) { return ds::ListingUiFixtureAccess::checkLiveAssemblyScrolling(path); }
+
+void ds::ListingUiFixtureAccess::checkLiveAssemblyScrolling(const std::string& path) {
     char enabled[8]{};
     char focused[8]{};
     char diagnostics[8]{};
@@ -58,7 +63,7 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     const uint64_t originalRip = f.detached.regs.rip;
     const uint32_t originalTid = f.detached.activeTid;
     constexpr size_t imageSize = 128 * 4096;
-    const uint64_t scratch = f.ctx.debug.allocRemote(imageSize);
+    const uint64_t scratch = ds::test::AllocateFixtureMemory(f.ctx.debug, imageSize);
     CHECK(scratch != 0);
     if (!scratch) return;
     const uint64_t source = scratch + kTarget + 16;
@@ -78,13 +83,13 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     const uint64_t prefixBoundary = scratch + 0x30000;
     std::fill(image.begin() + 0x2FE00, image.begin() + 0x30000, 0x66);
     std::fill(image.begin() + 0x30000, image.begin() + 0x30200, 0x90);
-    CHECK(f.ctx.debug.writeMemoryForSession(owner.pid, owner.sessionGeneration,
-        scratch, image.data(), image.size()) == image.size());
+    CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(f.ctx.debug, ds::test::MemoryAuthority(f.ctx.debug.snapshot(), {owner.pid, owner.sessionGeneration}), RuntimeVA{scratch}, image.data(), image.size())));
 
     DbgModule module;
     module.base = scratch; module.size = imageSize;
     module.name = "live-scroll-scratch"; module.path = path; module.loadGeneration = 1;
-    f.detached.modules.push_back(module);
+    installFixtureDebugModule(f.ctx.debug,module);
+    f.detached=f.ctx.debug.snapshot();
     DocumentRuntimeMetadata::LiveImageIdentity identity;
     identity.valid = true; identity.pid = owner.pid;
     identity.sessionGeneration = owner.sessionGeneration;
@@ -101,8 +106,7 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     // Run the actual targeted-xref decoder over checked child memory, then use
     // the production retained-result handoff that the Strings panel invokes.
     std::vector<uint8_t> referenceBytes(96);
-    CHECK(f.ctx.debug.readMemoryMaskedForSession(owner.pid, owner.sessionGeneration,
-        source - 32, referenceBytes.data(), referenceBytes.size()) == referenceBytes.size());
+    CHECK(f.ctx.debug.readMemoryMasked(DebugTargetIdentity{owner.pid, owner.sessionGeneration}, RuntimeVA{source - 32}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(referenceBytes.data()), referenceBytes.size()}) == referenceBytes.size());
     f.tab->xrefHits_.clear();
     CHECK(FindRefsInBuffer(referenceBytes.data(), referenceBytes.size(), source - 32,
         stringAddress, *f.tab->liveDecoder(f.ctx, false), f.tab->xrefHits_));
@@ -125,6 +129,21 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     auto render = [&] {
         frame([&] { f.tab->renderLiveAssembly(f.ctx); }, "Live scrolling integration",
               ImVec2(1180, 720));
+        // Wait only for this frame's actual owned job. Input remains one event
+        // per rendered frame; a worker's wall-clock scheduling is not geometry.
+        const auto token=f.tab->liveListing_.token();
+        const auto deadline=GetTickCount64()+5000;
+        while(token && f.tab->liveListing_.token()==token &&
+              f.tab->liveListing_.state()!=LiveListingState::Preparing &&
+              f.ctx.livescan.busy() && GetTickCount64()<deadline)Sleep(1);
+        CHECK(!token || GetTickCount64()<deadline);
+    };
+    auto settleListing=[&] {
+        const auto deadline=GetTickCount64()+5000;
+        do {render();}while((f.tab->liveListing_.busy() || !f.tab->liveListing_.current() ||
+            f.tab->liveBrowseRefillDirection_) && GetTickCount64()<deadline);
+        CHECK(f.tab->liveListing_.current() && !f.tab->liveListing_.busy());
+        for(int quiet=0;quiet<4;++quiet)render();
     };
     auto retained = [&] {
         CHECK(f.tab->cursorVA_ == source && f.tab->cursorValid_ && f.tab->cursorLive_);
@@ -135,11 +154,11 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
         CHECK(f.tab->navigation_->forwardStack() == forward);
         CHECK(!f.tab->followLiveRip_);
     };
-    for (int i = 0; i < 4; ++i) render();
-    CHECK(!f.tab->liveInsns_.empty());
+    settleListing();
+    CHECK(!f.tab->liveListing_.rows().empty());
     ImGuiTable* table = liveScrollTable();
     CHECK(table && table->InnerWindow);
-    if (!table || !table->InnerWindow || f.tab->liveInsns_.empty()) return;
+    if (!table || !table->InnerWindow || f.tab->liveListing_.rows().empty()) return;
     ImGui::GetIO().AddMousePosEvent(table->InnerWindow->InnerClipRect.Min.x + 220,
                                   table->InnerWindow->InnerClipRect.Min.y + 180);
     ImGui::FocusWindow(table->InnerWindow);
@@ -151,7 +170,7 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     // This uses normal draw output and does not depend on the private pan state.
     auto rowY = [&](uint64_t address) {
         const ImGuiTable* current = liveScrollTable();
-        if (!current || !f.tab->liveIdxOf_.count(address)) return -1000000.0f;
+        if (!current || !f.tab->liveListing_.index().count(address)) return -1000000.0f;
         char needle[40];
         std::snprintf(needle, sizeof(needle), "0x%llX", address);
         const size_t length = std::strlen(needle);
@@ -185,11 +204,11 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     auto finishInput = [&] {
         uint64_t anchor = 0;
         float beforeY = 0;
-        const uint64_t beforeStart = f.tab->liveCacheStart_;
+        const uint64_t beforeStart = f.tab->liveListing_.start();
         const float beforeScroll = liveScrollTable()->InnerWindow->Scroll.y;
         if (f.tab->liveBrowseRefillDirection_ && f.tab->functions_.empty()) {
             const ImGuiTable* current = liveScrollTable();
-            for (const Instruction& instruction : f.tab->liveInsns_) {
+            for (const Instruction& instruction : f.tab->liveListing_.rows()) {
                 const float y = rowY(instruction.address);
                 if (y >= current->InnerWindow->InnerClipRect.Min.y +
                          current->InstanceDataFirst.LastTopHeadersRowHeight &&
@@ -201,14 +220,14 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
         // ImGui applies scroll targets on the next frame, and freezing the
         // header can reflow visible cells. Allow the bounded correction to
         // settle, then require the same actual glyph position and retired pan.
-        for (int i = 0; i < 4; ++i) render();
+        settleListing();
         if (anchor) {
-            CHECK(f.tab->liveIdxOf_.count(anchor) != 0);
+            CHECK(f.tab->liveListing_.index().count(anchor) != 0);
             if (std::fabs(rowY(anchor) - beforeY) > 2.0f && refillDiagnostics++ < 2) {
                 const auto* current = liveScrollTable();
                 std::printf("[live scroll] anchor=%llX y %.2f -> %.2f, scroll %.2f -> %.2f, start=%llX -> %llX\n",
                     anchor, beforeY, rowY(anchor), beforeScroll,
-                    current->InnerWindow->Scroll.y, beforeStart, f.tab->liveCacheStart_);
+                    current->InnerWindow->Scroll.y, beforeStart, f.tab->liveListing_.start());
             }
             CHECK(std::fabs(rowY(anchor) - beforeY) <= 2.0f);
             CHECK(!f.tab->liveWindowPanScrollValid_);
@@ -223,26 +242,26 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     // A short scroll leaves the source decoded in the very same window. The
     // repeat xref handoff must still center it, not treat the old focus as done.
     const float originalSourceY = rowY(source);
-    const uint64_t sameWindowStart = f.tab->liveCacheStart_;
+    const uint64_t sameWindowStart = f.tab->liveListing_.start();
     wheel(-3);
-    CHECK(f.tab->liveCacheStart_ == sameWindowStart);
+    CHECK(f.tab->liveListing_.start() == sameWindowStart);
     CHECK(std::fabs(rowY(source) - originalSourceY) > 20.0f);
     frame([&] { CHECK(f.tab->followXrefSource(f.ctx, 0)); });
-    for (int i = 0; i < 4; ++i) render();
+    settleListing();
     if (std::fabs(rowY(source) - originalSourceY) > 2.0f)
         std::printf("[live scroll] repeat xref Y %.2f -> %.2f, rowheight=%.2f, scroll=%.2f\n",
             originalSourceY, rowY(source), liveScrollTable()->RowPosY2 - liveScrollTable()->RowPosY1,
             liveScrollTable()->InnerWindow->Scroll.y);
     CHECK(std::fabs(rowY(source) - originalSourceY) <= 2.0f);
 
-    const uint64_t initialStart = f.tab->liveCacheStart_;
-    for (int i = 0; i < 100 && initialStart - f.tab->liveCacheStart_ < 2048; ++i)
+    const uint64_t initialStart = f.tab->liveListing_.start();
+    for (int i = 0; i < 100 && initialStart - f.tab->liveListing_.start() < 2048; ++i)
         wheel(8);
-    CHECK(f.tab->liveCacheStart_ + 2048 <= initialStart);
-    const uint64_t upperStart = f.tab->liveCacheStart_;
-    for (int i = 0; i < 100 && f.tab->liveCacheStart_ < upperStart + 4096; ++i)
+    CHECK(f.tab->liveListing_.start() + 2048 <= initialStart);
+    const uint64_t upperStart = f.tab->liveListing_.start();
+    for (int i = 0; i < 100 && f.tab->liveListing_.start() < upperStart + 4096; ++i)
         wheel(-8);
-    CHECK(f.tab->liveCacheStart_ >= upperStart + 4096);
+    CHECK(f.tab->liveListing_.start() >= upperStart + 4096);
     CHECK(stableRefills >= 8);
 
     auto page = [&](ImGuiKey key) {
@@ -252,32 +271,32 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
         ImGui::GetIO().AddKeyEvent(key, false);
         finishInput();
     };
-    const uint64_t pageDownStart = f.tab->liveCacheStart_;
-    for (int i = 0; i < 60 && f.tab->liveCacheStart_ < pageDownStart + 1024; ++i)
+    const uint64_t pageDownStart = f.tab->liveListing_.start();
+    for (int i = 0; i < 60 && f.tab->liveListing_.start() < pageDownStart + 1024; ++i)
         page(ImGuiKey_PageDown);
-    CHECK(f.tab->liveCacheStart_ >= pageDownStart + 1024);
-    const uint64_t pageUpStart = f.tab->liveCacheStart_;
-    for (int i = 0; i < 80 && f.tab->liveCacheStart_ + 1024 > pageUpStart; ++i)
+    CHECK(f.tab->liveListing_.start() >= pageDownStart + 1024);
+    const uint64_t pageUpStart = f.tab->liveListing_.start();
+    for (int i = 0; i < 80 && f.tab->liveListing_.start() + 1024 > pageUpStart; ++i)
         page(ImGuiKey_PageUp);
-    CHECK(f.tab->liveCacheStart_ + 1024 <= pageUpStart);
+    CHECK(f.tab->liveListing_.start() + 1024 <= pageUpStart);
 
     // Real wheel streams do not insert four quiet frames between events.
     // Refill/correction frames must continue accepting the same gesture, with
     // a bounded cache even after browsing far beyond its original extent.
     auto continuousWheel = [&](float amount) {
-        const uint64_t before = f.tab->liveCacheStart_;
+        const uint64_t before = f.tab->liveListing_.start();
         uint64_t previous = before;
         for (int i = 0; i < 96; ++i) {
             ImGui::GetIO().AddMouseWheelEvent(0, amount);
             render();
-            CHECK(f.tab->liveInsns_.size() <= 256);
-            CHECK(amount > 0 ? f.tab->liveCacheStart_ <= previous
-                             : f.tab->liveCacheStart_ >= previous);
-            previous = f.tab->liveCacheStart_;
+            CHECK(f.tab->liveListing_.rows().size() <= 256);
+            CHECK(amount > 0 ? f.tab->liveListing_.start() <= previous
+                             : f.tab->liveListing_.start() >= previous);
+            previous = f.tab->liveListing_.start();
         }
-        for (int i = 0; i < 4; ++i) render();
-        CHECK(amount > 0 ? f.tab->liveCacheStart_ + 4096 <= before
-                         : f.tab->liveCacheStart_ >= before + 4096);
+        settleListing();
+        CHECK(amount > 0 ? f.tab->liveListing_.start() + 4096 <= before
+                         : f.tab->liveListing_.start() >= before + 4096);
         retained();
     };
     continuousWheel(20);
@@ -300,7 +319,7 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
             window->Scroll.y, window->ScrollMax.y,
             window->ScrollTarget.y == FLT_MAX ? -1.0f : window->ScrollTarget.y,
             static_cast<int>(f.tab->liveBrowseRefillDirection_),
-            static_cast<unsigned long long>(f.tab->liveCacheStart_),
+            static_cast<unsigned long long>(f.tab->liveListing_.start()),
             static_cast<unsigned long long>(f.tab->liveBrowseVA_),
             f.tab->liveBrowseValid_, f.tab->followLiveRip_, f.tab->liveWindowPanScrollValid_,
             static_cast<unsigned>(f.tab->liveWindowScrollSettleFrames_),
@@ -316,7 +335,7 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
         // Establish an edge without generating the separate scrollbar-delta
         // gesture under test below. Otherwise these setup frames can themselves
         // refill and anchor the old edge midway through a replacement window.
-        const uint64_t setupStart = f.tab->liveCacheStart_;
+        const uint64_t setupStart = f.tab->liveListing_.start();
         int settledEdgeFrames = 0;
         for (int i = 0; i < 8; ++i) {
             // Admitting newly visible cells changes ImGui's measured content
@@ -329,7 +348,7 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
             ImGui::SetScrollY(window, upward ? 0.0f : window->ScrollMax.y);
             render();
             inputDiagnostic("arrow setup", upward, i);
-            CHECK(f.tab->liveCacheStart_ == setupStart);
+            CHECK(f.tab->liveListing_.start() == setupStart);
             window = liveScrollTable()->InnerWindow;
             const bool reachedEdge = upward ? window->Scroll.y <= 1.0f
                 : window->Scroll.y >= window->ScrollMax.y - 1.0f;
@@ -339,11 +358,11 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
         window = liveScrollTable()->InnerWindow;
         CHECK(upward ? window->Scroll.y <= 1.0f
                      : window->Scroll.y >= window->ScrollMax.y - 1.0f);
-        const uint64_t before = f.tab->liveCacheStart_;
+        const uint64_t before = f.tab->liveListing_.start();
         page(key);
         inputDiagnostic("arrow result", upward, 0);
-        CHECK(upward ? f.tab->liveCacheStart_ < before
-                     : f.tab->liveCacheStart_ > before);
+        CHECK(upward ? f.tab->liveListing_.start() < before
+                     : f.tab->liveListing_.start() > before);
     };
     arrowAtEdge(ImGuiKey_UpArrow, true);
     arrowAtEdge(ImGuiKey_DownArrow, false);
@@ -354,7 +373,7 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     auto holdScrollbarAtEdge = [&](bool upward) {
         ImGuiWindow* window = liveScrollTable()->InnerWindow;
         ImGui::SetScrollY(window, window->ScrollMax.y * 0.5f);
-        for (int i = 0; i < 4; ++i) render();
+        settleListing();
         window = liveScrollTable()->InnerWindow;
         const ImRect track = ImGui::GetWindowScrollbarRect(window, ImGuiAxis_Y);
         ImGui::GetIO().AddMousePosEvent(track.GetCenter().x, track.GetCenter().y);
@@ -363,7 +382,7 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
         render();
         CHECK(ImGui::GetActiveID() == ImGui::GetWindowScrollbarID(
             liveScrollTable()->InnerWindow, ImGuiAxis_Y));
-        const uint64_t before = f.tab->liveCacheStart_;
+        const uint64_t before = f.tab->liveListing_.start();
         inputDiagnostic("thumb grabbed", upward, -1);
         ImGui::GetIO().AddMousePosEvent(track.GetCenter().x,
             upward ? track.Min.y + 1.0f : track.Max.y - 1.0f);
@@ -371,20 +390,20 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
         for (int i = 0; i < 1024; ++i) {
             render();
             if (i < 8 || i == 20) inputDiagnostic("thumb held", upward, i);
-            CHECK(f.tab->liveInsns_.size() <= 256);
-            CHECK(f.tab->liveDecodeBoundaries_.size() <= 256);
-            const uint64_t current = f.tab->liveCacheStart_;
+            CHECK(f.tab->liveListing_.rows().size() <= 256);
+            CHECK(f.tab->liveListing_.boundaries().size() <= 256);
+            const uint64_t current = f.tab->liveListing_.start();
             if (upward ? current < before && before - current >= traversalBytes
                        : current > before && current - before >= traversalBytes)
                 break;
         }
         ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
-        for (int i = 0; i < 4; ++i) render();
-        CHECK(upward ? f.tab->liveCacheStart_ + traversalBytes <= before
-                     : f.tab->liveCacheStart_ >= before + traversalBytes);
+        settleListing();
+        CHECK(upward ? f.tab->liveListing_.start() + traversalBytes <= before
+                     : f.tab->liveListing_.start() >= before + traversalBytes);
         std::printf("[live scroll] held scrollbar %s: %llu bytes\n",
             upward ? "up" : "down", static_cast<unsigned long long>(
-                upward ? before - f.tab->liveCacheStart_ : f.tab->liveCacheStart_ - before));
+                upward ? before - f.tab->liveListing_.start() : f.tab->liveListing_.start() - before));
         retained();
         window = liveScrollTable()->InnerWindow;
         ImGui::GetIO().AddMousePosEvent(window->InnerClipRect.Min.x + 220,
@@ -396,9 +415,9 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
 
     // Explicitly navigating to the same selected xref must reveal it again,
     // even though ordinary scrolling deliberately keeps that cursor selected.
-    frame([&] { f.tab->liveNavigate(source); });
-    for (int i = 0; i < 4; ++i) render();
-    CHECK(f.tab->liveIdxOf_.count(source) != 0);
+    frame([&] { f.tab->liveNavigate(ds::RuntimeVA{source}, f.tab->frameLiveTarget()); });
+    settleListing();
+    CHECK(f.tab->liveListing_.index().count(source) != 0);
     table = liveScrollTable();
     CHECK(rowY(source) >= table->InnerWindow->InnerClipRect.Min.y);
     CHECK(rowY(source) < table->InnerWindow->InnerClipRect.Max.y);
@@ -412,16 +431,16 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     f.tab->funcIndex_.clear();
     f.tab->funcIndexDirty_ = true;
     ++f.tab->functionsGen_;
-    frame([&] { f.tab->liveNavigate(source); });
-    for (int i = 0; i < 4; ++i) render();
-    CHECK(f.tab->liveCacheStart_ == scratch + kTarget);
-    for (int i = 0; i < 20 && f.tab->liveCacheStart_ >= scratch + kTarget; ++i) wheel(8);
-    CHECK(f.tab->liveCacheStart_ < scratch + kTarget);
-    const uint64_t committedStart = f.tab->liveCacheStart_;
+    frame([&] { f.tab->liveNavigate(ds::RuntimeVA{source}, f.tab->frameLiveTarget()); });
+    settleListing();
+    CHECK(f.tab->liveListing_.start() == scratch + kTarget);
+    for (int i = 0; i < 20 && f.tab->liveListing_.start() >= scratch + kTarget; ++i) wheel(8);
+    CHECK(f.tab->liveListing_.start() < scratch + kTarget);
+    const uint64_t committedStart = f.tab->liveListing_.start();
     const float committedScroll = liveScrollTable()->InnerWindow->Scroll.y;
     for (int i = 0; i < 8; ++i) {
         render();
-        CHECK(f.tab->liveCacheStart_ == committedStart);
+        CHECK(f.tab->liveListing_.start() == committedStart);
         CHECK(std::fabs(liveScrollTable()->InnerWindow->Scroll.y - committedScroll) <= 0.5f);
     }
 
@@ -432,18 +451,18 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     f.tab->followLiveRip_ = true;
     f.tab->liveBrowseValid_ = false;
     f.tab->lastScrolledRipValid_ = false;
-    for (int i = 0; i < 4; ++i) render();
-    const uint64_t ripWindowStart = f.tab->liveCacheStart_;
+    settleListing();
+    const uint64_t ripWindowStart = f.tab->liveListing_.start();
     const float ripScroll = liveScrollTable()->InnerWindow->Scroll.y;
     ImGui::GetIO().AddMouseWheelEvent(0, -1);
     render(); render(); render();
     CHECK(!f.tab->followLiveRip_);
-    CHECK(f.tab->liveCacheStart_ == ripWindowStart);
+    CHECK(f.tab->liveListing_.start() == ripWindowStart);
     const float manualRipScroll = liveScrollTable()->InnerWindow->Scroll.y;
     CHECK(manualRipScroll > ripScroll + 1.0f);
     ++f.tab->liveGen_;
-    for (int i = 0; i < 4; ++i) render();
-    CHECK(f.tab->liveCacheStart_ == ripWindowStart);
+    settleListing();
+    CHECK(f.tab->liveListing_.start() == ripWindowStart);
     CHECK(std::fabs(liveScrollTable()->InnerWindow->Scroll.y - manualRipScroll) <= 0.5f);
 
     // Every normal backward trial before this NOP consumes it as part of a
@@ -451,34 +470,34 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     // absolute wall despite fully readable memory. Preserve the committed NOP
     // boundary, represent its incomplete preceding prefixes as db, and browse
     // across both the ambiguous bytes and the earlier ordinary instructions.
-    frame([&] { f.tab->liveNavigate(prefixBoundary); });
-    for (int i = 0; i < 4; ++i) render();
-    CHECK(f.tab->liveCacheStart_ == prefixBoundary);
+    frame([&] { f.tab->liveNavigate(ds::RuntimeVA{prefixBoundary}, f.tab->frameLiveTarget()); });
+    settleListing();
+    CHECK(f.tab->liveListing_.start() == prefixBoundary);
     ImGui::GetIO().AddMouseWheelEvent(0, 20);
     render();
-    for (int i = 0; i < 4; ++i) render();
-    CHECK(f.tab->liveCacheStart_ < prefixBoundary);
-    CHECK(f.tab->liveIdxOf_.count(prefixBoundary) != 0);
-    if (const auto found = f.tab->liveIdxOf_.find(prefixBoundary);
-        found != f.tab->liveIdxOf_.end()) {
-        const Instruction& committed = f.tab->liveInsns_[found->second];
+    settleListing();
+    CHECK(f.tab->liveListing_.start() < prefixBoundary);
+    CHECK(f.tab->liveListing_.index().count(prefixBoundary) != 0);
+    if (const auto found = f.tab->liveListing_.index().find(prefixBoundary);
+        found != f.tab->liveListing_.index().end()) {
+        const Instruction& committed = f.tab->liveListing_.rows()[found->second];
         CHECK(committed.mnemonic == "nop" && committed.length == 1);
     }
-    CHECK(std::any_of(f.tab->liveInsns_.begin(), f.tab->liveInsns_.end(),
+    CHECK(std::any_of(f.tab->liveListing_.rows().begin(), f.tab->liveListing_.rows().end(),
         [&](const Instruction& in) { return in.address < prefixBoundary && in.mnemonic == "db"; }));
     ++f.tab->liveGen_;
-    for (int i = 0; i < 4; ++i) render();
-    CHECK(f.tab->liveIdxOf_.count(prefixBoundary) != 0);
-    if (const auto found = f.tab->liveIdxOf_.find(prefixBoundary);
-        found != f.tab->liveIdxOf_.end())
-        CHECK(f.tab->liveInsns_[found->second].mnemonic == "nop" &&
-              f.tab->liveInsns_[found->second].length == 1);
+    settleListing();
+    CHECK(f.tab->liveListing_.index().count(prefixBoundary) != 0);
+    if (const auto found = f.tab->liveListing_.index().find(prefixBoundary);
+        found != f.tab->liveListing_.index().end())
+        CHECK(f.tab->liveListing_.rows()[found->second].mnemonic == "nop" &&
+              f.tab->liveListing_.rows()[found->second].length == 1);
     for (int i = 0; i < 48; ++i) {
         ImGui::GetIO().AddMouseWheelEvent(0, 20);
         render();
     }
-    for (int i = 0; i < 4; ++i) render();
-    CHECK(f.tab->liveCacheStart_ + 1024 < prefixBoundary);
+    settleListing();
+    CHECK(f.tab->liveListing_.start() + 1024 < prefixBoundary);
     CHECK(f.tab->cursorVA_ == prefixBoundary && !f.tab->followLiveRip_);
 
     // Give the child an explicit unreadable page, so downward refill cannot
@@ -493,12 +512,12 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
             reinterpret_cast<void*>(guard), 4096, PAGE_NOACCESS, &oldProtection);
         CHECK(protectedPage != FALSE);
         if (protectedPage) {
-            frame([&] { f.tab->liveNavigate(guard - 32); });
-            for (int i = 0; i < 4; ++i) render();
-            CHECK(!f.tab->liveInsns_.empty());
-            const uint64_t boundaryStart = f.tab->liveCacheStart_;
-            const uint64_t boundaryLast = f.tab->liveInsns_.back().address;
-            const size_t boundaryCount = f.tab->liveInsns_.size();
+            frame([&] { f.tab->liveNavigate(ds::RuntimeVA{guard - 32}, f.tab->frameLiveTarget()); });
+            settleListing();
+            CHECK(!f.tab->liveListing_.rows().empty());
+            const uint64_t boundaryStart = f.tab->liveListing_.start();
+            const uint64_t boundaryLast = f.tab->liveListing_.rows().back().address;
+            const size_t boundaryCount = f.tab->liveListing_.rows().size();
             int blockedRefills = 0;
             for (int i = 0; i < 8; ++i) {
                 ImGui::GetIO().AddMouseWheelEvent(0, -20);
@@ -506,9 +525,9 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
                 if (f.tab->liveBrowseRefillDirection_) ++blockedRefills;
                 render(); render();
                 CHECK(liveScrollTable() != nullptr);
-                CHECK(f.tab->liveCacheStart_ == boundaryStart);
-                CHECK(f.tab->liveInsns_.size() == boundaryCount);
-                CHECK(f.tab->liveInsns_.back().address == boundaryLast);
+                CHECK(f.tab->liveListing_.start() == boundaryStart);
+                CHECK(f.tab->liveListing_.rows().size() == boundaryCount);
+                CHECK(f.tab->liveListing_.rows().back().address == boundaryLast);
             }
             CHECK(blockedRefills >= 2);
             DWORD ignored = 0;
@@ -524,9 +543,9 @@ static void checkLiveAssemblyScrolling(const std::string& path) {
     CHECK(after.breakpoints.empty() && after.hwBreakpoints.empty());
     CHECK(f.ctx.staticProject().patches.empty());
     std::vector<uint8_t> afterBytes(image.size());
-    CHECK(f.ctx.debug.readMemoryMaskedForSession(owner.pid, owner.sessionGeneration,
-        scratch, afterBytes.data(), afterBytes.size()) == afterBytes.size());
+    CHECK(f.ctx.debug.readMemoryMasked(DebugTargetIdentity{owner.pid, owner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(afterBytes.data()), afterBytes.size()}) == afterBytes.size());
     CHECK(afterBytes == image);
+    ds::DebuggerViewUiFixtureAccess::checkLivePseudocodeOwner(f);
     f.ctx.debug.detach();
     CHECK(!f.ctx.debug.memorySessionMatches(owner));
     std::printf("Live assembly scrolling: %s (%d new failure(s), %d stable refills)\n",

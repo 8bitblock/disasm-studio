@@ -59,30 +59,30 @@ int main() {
     // App-global AnalysisService results route only to the exact base + epoch.
     ntdll->analyzing = true;
     ntdll->analysisEpoch = 7;
-    AnalysisResult strings;
+    AnalysisResult strings; strings.set<StringsAnalysisOutput>();
     strings.moduleBase = ntdll->base;
     strings.epoch = 7;
     strings.kinds = K_Funcs | K_Strings | K_Listing | K_Xref;
-    strings.stringsValid = true;
-    strings.strings.push_back({ntdll->base + 0x100, "hello", false});
+    
+    strings.as<StringsAnalysisOutput>().strings.push_back({ntdll->base + 0x100, "hello", false});
     CHECK(reg.applyAnalysisResult(std::move(strings)) == ModuleAnalysisRoute::Applied,
           "incremental module result applied");
     CHECK(ntdll->cache.stringsValid && ntdll->analyzing && !ntdll->analyzed(),
           "incremental result stays pending until terminal xref");
 
-    AnalysisResult stale;
+    AnalysisResult stale; stale.set<FunctionsAnalysisOutput>();
     stale.moduleBase = ntdll->base;
     stale.epoch = 6;
-    stale.funcsValid = true;
+    
     CHECK(reg.applyAnalysisResult(std::move(stale)) == ModuleAnalysisRoute::Ignored,
           "stale module epoch rejected");
     CHECK(!ntdll->cache.funcsValid, "stale result did not mutate cache");
 
-    AnalysisResult terminal;
+    AnalysisResult terminal; terminal.set<XrefAnalysisOutput>();
     terminal.moduleBase = ntdll->base;
     terminal.epoch = 7;
     terminal.kinds = K_Funcs | K_Strings | K_Listing | K_Xref;
-    terminal.xref = std::make_shared<XrefIndex>();
+    terminal.as<XrefAnalysisOutput>().xref = std::make_shared<XrefIndex>();
     CHECK(reg.applyAnalysisResult(std::move(terminal)) == ModuleAnalysisRoute::Completed,
           "xref terminal result completes module analysis");
     CHECK(ntdll->analyzed() && !ntdll->analyzing && ntdll->cache.xref,
@@ -91,21 +91,21 @@ int main() {
     ntdll->analyzing = true;
     ntdll->analysisComplete = false;
     ntdll->analysisEpoch = 8;
-    AnalysisResult failure;
+    AnalysisResult failure; failure.set<AnalysisFailure>();
     failure.moduleBase = ntdll->base;
     failure.epoch = 8;
-    failure.failureValid = true;
-    failure.failure = "decoder failed";
+    
+    failure.as<AnalysisFailure>().failure = "decoder failed";
     CHECK(reg.applyAnalysisResult(std::move(failure)) == ModuleAnalysisRoute::Failed,
           "structured module failure routed");
     CHECK(!ntdll->analyzing && !ntdll->analyzed() &&
           ntdll->analysisError == "decoder failed",
           "structured failure is retained and retryable");
 
-    AnalysisResult unknown;
+    AnalysisResult unknown; unknown.set<AnalysisFailure>();
     unknown.moduleBase = 0x12340000;
     unknown.epoch = 8;
-    unknown.failureValid = true;
+    
     CHECK(reg.applyAnalysisResult(std::move(unknown)) == ModuleAnalysisRoute::Ignored,
           "result for unloaded module ignored");
 

@@ -828,7 +828,7 @@ PeUnpackResult RebuildMappedPe(const std::vector<uint8_t>& mappedImage,
     if (!parseHeader(mappedImage, h, r)) { r.report = makeReport(r); return r; }
     r.is64 = h.is64;
     r.preferredImageBase = h.preferredBase;
-    if ((!h.is64 && options.runtimeImageBase > UINT32_MAX) || !options.runtimeImageBase) {
+    if (!h.is64 && options.runtimeImageBase > UINT32_MAX) {
         issue(r, PeUnpackSeverity::Error, "runtime-base", "The runtime image base is invalid for this PE architecture.");
         r.report = makeReport(r); return r;
     }

@@ -72,54 +72,12 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $solution = Join-Path $root 'DisasmStudio.sln'
 if (-not (Test-Path $solution)) { Write-Error "Solution not found: $solution"; exit 1 }
 
-# --- Resolve one VS instance for both MSBuild and vcpkg ------------------------
-$selectedVisualStudio = $VisualStudioPath
-if (-not $selectedVisualStudio) {
-    $selectedVisualStudio = $env:VCPKG_VISUAL_STUDIO_PATH
-}
-if (-not $selectedVisualStudio) {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (-not (Test-Path -LiteralPath $vswhere)) {
-        Write-Error "vswhere.exe not found. Install Visual Studio 2022 with the C++ workload or pass -VisualStudioPath."
-        exit 1
-    }
-    $selectedVisualStudio = & $vswhere `
-        -latest `
-        -version '[17.0,18.0)' `
-        -products * `
-        -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-        -property installationPath | Select-Object -First 1
-}
-if (-not $selectedVisualStudio) {
-    Write-Error "A complete VS2022 C++ installation was not found. Install the Desktop development with C++ workload."
-    exit 1
-}
-$selectedVisualStudio = [IO.Path]::GetFullPath($selectedVisualStudio).TrimEnd([char[]]'\/')
-$msbuild = Join-Path $selectedVisualStudio 'MSBuild\Current\Bin\MSBuild.exe'
-if (-not (Test-Path -LiteralPath $msbuild)) {
-    Write-Error "MSBuild was not found in the selected Visual Studio instance: $selectedVisualStudio"
-    exit 1
-}
-
-$toolsetVersion = $env:DS_VCPKG_PLATFORM_TOOLSET_VERSION
-if (-not $toolsetVersion) {
-    $toolsetMarker = Join-Path $selectedVisualStudio 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.v143.default.txt'
-    if (-not (Test-Path -LiteralPath $toolsetMarker)) {
-        Write-Error "The selected Visual Studio instance does not provide the v143 default-toolset marker: $toolsetMarker"
-        exit 1
-    }
-    $toolsetVersion = (Get-Content -LiteralPath $toolsetMarker -TotalCount 1).Trim()
-}
-if ($toolsetVersion -notmatch '^14\.[0-9]+(\.[0-9]+)?$') {
-    Write-Error "Invalid v143 toolset version: '$toolsetVersion'"
-    exit 1
-}
-$compiler = Join-Path $selectedVisualStudio "VC\Tools\MSVC\$toolsetVersion\bin\Hostx64\x64\cl.exe"
-if (-not (Test-Path -LiteralPath $compiler)) {
-    Write-Error "The selected Visual Studio instance does not contain v143 ${toolsetVersion}: $selectedVisualStudio"
-    exit 1
-}
-
+# One toolchain selection is shared with all test entry points.
+. (Join-Path $root 'tools\BuildToolchain.ps1')
+$toolchain = Get-DsBuildToolchain -VisualStudioPath $VisualStudioPath
+$selectedVisualStudio = $toolchain.VisualStudio
+$toolsetVersion = $toolchain.Version
+$msbuild = $toolchain.MSBuild
 $resolvedVcpkgRoot = $null
 if ($VcpkgRoot) {
     $candidateVcpkgRoot = if ([IO.Path]::IsPathRooted($VcpkgRoot)) {
@@ -183,7 +141,7 @@ try {
 
 if ($code -eq 0) {
     if ($target -ne 'Clean') {
-        $exe = Join-Path $root "build\$Platform\$Configuration\DisasmStudio.exe"
+        $exe = Join-Path $root "build\$Configuration\DisasmStudio.exe"
         Write-Host "`nBuild succeeded -> $exe"
     } else {
         Write-Host "`nClean succeeded."

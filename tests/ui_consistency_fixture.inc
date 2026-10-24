@@ -1,6 +1,8 @@
 // Independent integration review: every shipped palette and density must keep
 // the same destinations, shell bounds, and usable palette at both zoom sizes.
-static void checkUiConsistencyMatrix() {
+static void checkUiConsistencyMatrix() { return ds::WorkbenchUiFixtureAccess::checkUiConsistencyMatrix(); }
+
+void ds::WorkbenchUiFixtureAccess::checkUiConsistencyMatrix() {
     ImGuiIO& io = ImGui::GetIO();
     const auto priorTheme = theme::CurrentTheme();
     const auto priorDensity = theme::CurrentDensity();

@@ -360,31 +360,6 @@ bool regionIntersection(const MemoryToolsTab::TargetRegion& region,
     return begin < endExclusive;
 }
 
-bool rangeWritableWithoutProtection(
-    const std::vector<MemoryToolsTab::TargetRegion>& regions,
-    uint64_t address, size_t size, bool& touchesExecutable) {
-    touchesExecutable = false;
-    if (!size || address > UINT64_MAX - static_cast<uint64_t>(size)) return false;
-    const uint64_t end = address + static_cast<uint64_t>(size);
-    uint64_t cursor = address;
-    while (cursor < end) {
-        const auto found = std::find_if(regions.begin(), regions.end(),
-            [cursor](const MemoryToolsTab::TargetRegion& region) {
-                return region.size && cursor >= region.base &&
-                       cursor - region.base < region.size;
-            });
-        if (found == regions.end()) return false;
-        touchesExecutable = touchesExecutable || found->executable;
-        if (!found->readable || !found->writable || found->executable ||
-            found->guarded || found->noAccess) return false;
-        const uint64_t regionEnd = found->size > UINT64_MAX - found->base
-            ? UINT64_MAX : found->base + found->size;
-        if (regionEnd <= cursor) return false;
-        cursor = (std::min)(regionEnd, end);
-    }
-    return true;
-}
-
 } // namespace
 
 bool MemoryToolsTab::TargetToken::valid() const noexcept {
@@ -397,11 +372,17 @@ bool MemoryToolsTab::TargetToken::sameSession(const TargetToken& other) const no
            generation == other.generation && creationTime == other.creationTime;
 }
 
+bool MemoryToolsTab::TargetToken::sameWriteAuthority(const TargetToken& other) const noexcept {
+    return sameSession(other) && is32 == other.is32 && canWrite == other.canWrite &&
+        (source != TargetSource::Debugger || (controlEpoch == other.controlEpoch && pause == other.pause));
+}
+
 MemoryToolsTab::MemoryToolsTab() {
     freezeThread_ = std::thread([this] { freezeWorkerLoop(); });
 }
 
 MemoryToolsTab::~MemoryToolsTab() {
+    retireMemoryWrites();
     scanCancel_.store(true, std::memory_order_release);
     pointerCancel_.store(true, std::memory_order_release);
     freezeStop_.store(true, std::memory_order_release);
@@ -430,6 +411,8 @@ MemoryToolsTab::TargetToken MemoryToolsTab::currentTarget(AppContext& ctx) {
         result.source = TargetSource::Debugger;
         result.pid = debug->pid;
         result.generation = debug->sessionGeneration;
+        result.controlEpoch = debug->controlEpoch;
+        result.pause = debug->pauseIdentity();
         result.is32 = debug->is32;
         result.canWrite = true;
         result.paused = debug->state == DbgState::Paused;
@@ -462,8 +445,8 @@ size_t MemoryToolsTab::readTarget(Debugger* debugger,
         return 0;
     }
     if (target.source == TargetSource::Debugger && debugger) {
-        const size_t got = debugger->readMemoryMaskedForSession(
-            target.pid, target.generation, address, output, size);
+        const size_t got = debugger->readMemoryMasked(DebugTargetIdentity{target.pid, target.generation}, RuntimeVA{address},
+            std::span<uint8_t>{reinterpret_cast<uint8_t*>(output), size});
         if (got != size && error) *error = got ? "partial debugger read" : "debugger read failed";
         return got;
     }
@@ -475,8 +458,7 @@ size_t MemoryToolsTab::readTarget(Debugger* debugger,
     return 0;
 }
 
-bool MemoryToolsTab::writeTarget(Debugger* debugger,
-                                 ProcessMemorySession* passive,
+bool MemoryToolsTab::writePassiveTarget(ProcessMemorySession* passive,
                                  const TargetToken& target, uint64_t address,
                                  const std::vector<uint8_t>& bytes,
                                  bool allowProtectionChange, std::string& error) {
@@ -484,44 +466,6 @@ bool MemoryToolsTab::writeTarget(Debugger* debugger,
     if (!target.valid() || bytes.empty() ||
         address > UINT64_MAX - static_cast<uint64_t>(bytes.size())) {
         error = "invalid memory write";
-        return false;
-    }
-    if (target.source == TargetSource::Debugger && debugger) {
-        if (!allowProtectionChange) {
-            std::string mapError;
-            const auto regions = collectRegions(debugger, passive, target, mapError);
-            bool executable = false;
-            if (!rangeWritableWithoutProtection(regions, address, bytes.size(), executable)) {
-                error = executable
-                    ? "executable-page writes require explicit per-record authority and a debugger pause"
-                    : "read-only/unmapped memory requires explicit protection-change authority";
-                return false;
-            }
-        }
-        if (allowProtectionChange && !target.paused) {
-            const auto regions = debugger->regionsForSession(target.pid, target.generation);
-            bool touchesExecutable = false;
-            const uint64_t writeEnd = address + static_cast<uint64_t>(bytes.size());
-            for (const MemRegion& region : regions) {
-                const uint64_t regionEnd = region.size > UINT64_MAX - region.base
-                    ? UINT64_MAX : region.base + region.size;
-                if (region.exec && address < regionEnd && region.base < writeEnd) {
-                    touchesExecutable = true;
-                    break;
-                }
-            }
-            if (touchesExecutable) {
-                error = "executable-page writes require a visible debugger pause";
-                return false;
-            }
-        }
-        const size_t put = debugger->writeMemoryForSession(
-            target.pid, target.generation, address, bytes.data(), bytes.size(),
-            allowProtectionChange);
-        if (put == bytes.size()) return true;
-        error = target.paused
-            ? "debugger rejected or could not verify the write"
-            : "write failed; executable memory requires a debugger pause";
         return false;
     }
     if (target.source == TargetSource::Passive && passive) {
@@ -536,6 +480,129 @@ bool MemoryToolsTab::writeTarget(Debugger* debugger,
     return false;
 }
 
+namespace {
+struct MemoryToolsCommandScope {
+    Debugger& debugger;
+    DebugCommandId id;
+    void (*release)(void*,DebugCommandId) = nullptr;
+    void* owner = nullptr;
+    ~MemoryToolsCommandScope() { (void)debugger.cancel(id); if (release) release(owner,id); }
+}; // worker exceptions/retirement cannot abandon an untracked native write
+DebugMemoryAuthority memoryToolsWriteAuthority(DebugTargetIdentity target, uint64_t epoch, DebugPauseIdentity pause) {
+    if (pause.valid()) return pause;
+    return DebugSessionAuthority{target,epoch};
+}
+std::string memoryToolsWriteStatus(const DebugCommandObservation& receipt, size_t row = 0) {
+    if (receipt.phase == DebugCommandPhase::Expired) return "Write result expired; reread the current value.";
+    if (!receipt.terminal()) {
+        if (receipt.phase == DebugCommandPhase::Recovering) return "Native write requires verified recovery.";
+        if (receipt.phase == DebugCommandPhase::RollingBack) return "Restoring original bytes.";
+        return receipt.phase == DebugCommandPhase::Queued ? "Write queued." : "Verifying native write.";
+    }
+    if (!receipt.memoryResult || row >= receipt.memoryResult->rowCount) return "Write completion has no byte evidence.";
+    const auto& result = receipt.memoryResult->rows[row];
+    switch (result.effect) {
+    case DebugMemoryRowEffect::VerifiedCommitted: return "Verified write applied.";
+    case DebugMemoryRowEffect::VerifiedRestored: return "Write did not commit; original bytes verified restored.";
+    case DebugMemoryRowEffect::ChangedOrUnknown: return "Write did not commit; final bytes changed or unknown.";
+    case DebugMemoryRowEffect::TargetExited: return "Target exited before write completion.";
+    case DebugMemoryRowEffect::NotAttempted:
+        return result.error != DebugCommandError::None ? DebugCommandErrorText(result.error) :
+            receipt.error != DebugCommandError::None ? DebugCommandErrorText(receipt.error) : "Write cancelled before mutation.";
+    default: return "Native write requires verified recovery.";
+    }
+}
+bool memoryToolsWriteCommitted(const DebugCommandObservation& receipt, size_t row = 0) {
+    return receipt.terminal() && receipt.memoryResult && row < receipt.memoryResult->rowCount &&
+        receipt.memoryResult->rows[row].effect == DebugMemoryRowEffect::VerifiedCommitted;
+}
+bool memoryToolsModulesCurrent(AppContext& ctx, const std::optional<DebugMemoryModuleIdentity>& destination,
+    const std::optional<DebugMemoryModuleIdentity>& resolution) {
+    if (!destination && !resolution) return true;
+    DbgSnapshot fallback;
+    const auto* frame = ctx.frameDebugSnapshot;
+    if (!frame) { fallback = ctx.debug.snapshot(); frame = &fallback; }
+    for (const auto* claim : {&destination,&resolution}) {
+        if (*claim && std::none_of(frame->modules.begin(),frame->modules.end(),[&](const DbgModule& module) {
+            return module.base == (*claim)->base.value() && module.size == (*claim)->size &&
+                module.loadGeneration == (*claim)->loadGeneration;
+        })) return false;
+    }
+    return true;
+}
+}
+
+bool MemoryToolsTab::queueDebuggerWrite(AppContext& ctx, const TargetToken& target, uint64_t address,
+    const std::vector<uint8_t>& bytes, bool allowProtectionChange, uint64_t rowId,
+    uint64_t attempt, std::string& error) {
+    error.clear();
+    const auto free = std::find_if(pendingMemoryWrites_.begin(),pendingMemoryWrites_.end(),[](const auto& slot) { return !slot; });
+    if (free == pendingMemoryWrites_.end()) { error = "Too many memory writes are still pending."; return false; }
+    if (!target.valid() || target.source != TargetSource::Debugger || !target.controlEpoch) {
+        error = "The captured debugger memory target is unavailable."; return false;
+    }
+    try {
+        PendingMemoryWrite pending{&ctx.debug,0,target,rowId,attempt}; // allocate UI ownership before native admission
+        DebugMemoryWriteRequest request;
+        request.authority = memoryToolsWriteAuthority({target.pid,target.generation},target.controlEpoch,target.pause);
+        request.spans.push_back({RuntimeVA{address},bytes,allowProtectionChange});
+        if (rowId) {
+            const auto row = std::find_if(table_.begin(),table_.end(),[&](const auto& value) { return value.id == rowId && value.writeAttempt == attempt; });
+            if (row == table_.end() || (row->record.address.kind == MemoryTableBaseKind::ModuleRelative && !row->resolutionModule)) {
+                error = "The module-relative write resolution is no longer current."; return false;
+            }
+            request.spans.front().resolutionModule = row->resolutionModule;
+        }
+        if (const auto* frame = ctx.frameDebugSnapshot; frame &&
+            DebugTargetIdentityMatches({target.pid,target.generation},{frame->pid,frame->sessionGeneration})) {
+            for (const auto& module : frame->modules)
+                if (address >= module.base && address-module.base < module.size && bytes.size() <= module.size-(address-module.base)) {
+                    request.spans.front().module = DebugMemoryModuleIdentity{RuntimeVA{module.base},module.size,module.loadGeneration}; break;
+                }
+        }
+        pending.module = request.spans.front().module;
+        pending.resolutionModule = request.spans.front().resolutionModule;
+        const auto admission = ctx.debug.submit(std::move(request));
+        if (!admission) { error = DebugCommandErrorText(admission.error); return false; }
+        pending.command = admission.id;
+        free->emplace(std::move(pending)); // move-only publication does not allocate after admission
+        return true;
+    } catch (const std::bad_alloc&) { error = "Not enough memory to prepare the write."; return false; }
+}
+
+void MemoryToolsTab::retireMemoryWrites(uint64_t rowId) {
+    for (auto& pending : pendingMemoryWrites_) if (pending && (!rowId || pending->rowId == rowId)) {
+        (void)pending->debugger->cancel(pending->command);
+        pending.reset(); // owner retains any dispatched rollback/recovery independently
+    }
+}
+
+void MemoryToolsTab::pumpMemoryWrites(AppContext& ctx, const TargetToken& target) {
+    for (auto& pending : pendingMemoryWrites_) if (pending) {
+        auto row = table_.end();
+        if (pending->rowId) row = std::find_if(table_.begin(),table_.end(),[&](const auto& value) { return value.id == pending->rowId; });
+        if (!pending->owner.sameWriteAuthority(target) ||
+            !memoryToolsModulesCurrent(ctx,pending->module,pending->resolutionModule) ||
+            (pending->rowId && (row == table_.end() || row->writeAttempt != pending->attempt))) {
+            if (row != table_.end() && row->writeAttempt == pending->attempt) {
+                row->writeOk = false; row->status = "Write observation retired after owner change.";
+            } else if (!pending->rowId) manualWriteStatus_ = "Write observation retired after owner change.";
+            (void)pending->debugger->cancel(pending->command); pending.reset(); continue;
+        }
+        const auto receipt = pending->debugger->observe(pending->command);
+        const auto status = memoryToolsWriteStatus(receipt);
+        if (row != table_.end()) {
+            row->status = status; row->writeOk = memoryToolsWriteCommitted(receipt);
+            if (receipt.terminal()) row->lastReadAt = 0.0;
+        } else manualWriteStatus_ = status;
+        if (receipt.terminal() || receipt.phase == DebugCommandPhase::Expired) {
+            viewNeedsRefresh_ = true;
+            if (!pending->rowId) ui::Toast(memoryToolsWriteCommitted(receipt) ? ui::ToastKind::Success : ui::ToastKind::Warn,status);
+            pending.reset();
+        }
+    }
+}
+
 std::vector<MemoryToolsTab::TargetRegion> MemoryToolsTab::collectRegions(
     Debugger* debugger, ProcessMemorySession* passive,
     const TargetToken& target, std::string& error) {
@@ -546,7 +613,7 @@ std::vector<MemoryToolsTab::TargetRegion> MemoryToolsTab::collectRegions(
         return output;
     }
     if (target.source == TargetSource::Debugger && debugger) {
-        const auto result = debugger->queryRegionsForSession(target.pid, target.generation);
+        const auto result = debugger->queryRegions(DebugTargetIdentity{target.pid, target.generation});
         output.reserve(result.regions.size());
         for (const MemRegion& region : result.regions) {
             output.push_back({ region.base, region.size, region.allocationBase,
@@ -583,11 +650,10 @@ std::vector<MemoryTableModuleView> MemoryToolsTab::modulesFor(
     std::vector<MemoryTableModuleView> modules;
     if (!target.valid()) return modules;
     if (target.source == TargetSource::Debugger) {
-        const auto liveModules = ctx.debug.modulesForSession(
-            target.pid, target.generation);
+        const auto liveModules = ctx.debug.modules({target.pid, target.generation});
         modules.reserve(liveModules.size());
         for (const DbgModule& module : liveModules)
-            modules.push_back({ module.name, module.path, module.base, module.size });
+            modules.push_back({ module.name, module.path, module.base, module.size, module.loadGeneration });
     } else {
         modules.reserve(passiveModules_.size());
         for (const ModuleInfo& module : passiveModules_)
@@ -599,7 +665,17 @@ std::vector<MemoryTableModuleView> MemoryToolsTab::modulesFor(
 void MemoryToolsTab::handleTargetTransition(const TargetToken& target) {
     const bool unchanged = (!target.valid() && !lastTarget_.valid()) ||
                            target.sameSession(lastTarget_);
-    if (unchanged) return;
+    if (unchanged) {
+        if (!target.sameWriteAuthority(lastTarget_)) {
+            retireMemoryWrites();
+            FreezePlan retired; retired.target = target; publishFreezePlan(std::move(retired),0);
+        }
+        lastTarget_ = target; // scan/history owners remain session-bound across execution
+        return;
+    }
+
+    retireMemoryWrites();
+    manualWriteStatus_.clear();
 
     scanCancel_.store(true, std::memory_order_release);
     pointerCancel_.store(true, std::memory_order_release);
@@ -1446,7 +1522,12 @@ void MemoryToolsTab::renderScanner(AppContext& ctx, const TargetToken& target) {
                     if (ImGui::MenuItem("Open in Live Assembly", nullptr, false,
                                         debuggerOwned))
                         ctx.gotoAddressLive(
-                            match.address, { target.pid, target.generation });
+                            ds::RuntimeVA{match.address}, { target.pid, target.generation });
+                    if (ImGui::MenuItem("Discover behavior / Trace value writers", nullptr, false,
+                        debuggerOwned && (match.bytes.size() == 1 || match.bytes.size() == 2 ||
+                                          match.bytes.size() == 4 || match.bytes.size() == 8)))
+                        ctx.discoverBehaviorValue(match.address, static_cast<uint8_t>(match.bytes.size()),
+                            {target.pid, target.generation});
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                         ImGui::SetTooltip("Decodes the bytes stored at this address. To inspect code that accesses the value, navigate to the accessing instruction's address.");
                     if (ImGui::MenuItem("Copy address"))
@@ -1855,6 +1936,13 @@ void MemoryToolsTab::renderHexViewer(AppContext& ctx, const TargetToken& target)
     }
     ImGui::EndDisabled();
     ui::SameLineIfFits(115.0f * scale);
+    ImGui::BeginDisabled(!validSelection || target.source != TargetSource::Debugger ||
+        (selectionSize != 1 && selectionSize != 2 && selectionSize != 4 && selectionSize != 8));
+    if (ImGui::Button("Discover behavior"))
+        ctx.discoverBehaviorValue(viewBase_ + selectionLo, static_cast<uint8_t>(selectionSize),
+            {target.pid, target.generation});
+    ImGui::EndDisabled();
+    ui::SameLineIfFits(115.0f * scale);
     ImGui::BeginDisabled(!validSelection);
     if (ImGui::Button("Add address")) {
         std::vector<uint8_t> captured(viewBytes_.begin() + selectionLo,
@@ -1930,7 +2018,11 @@ void MemoryToolsTab::renderHexViewer(AppContext& ctx, const TargetToken& target)
             } else if (value.bytes.size() != selectionSize) {
                 ui::Toast(ui::ToastKind::Error,
                           "Write length must exactly match the selected byte span.");
-            } else if (writeTarget(&ctx.debug, &passive_, target,
+            } else if (target.source == TargetSource::Debugger) {
+                if (queueDebuggerWrite(ctx,target,viewBase_ + static_cast<uint64_t>(selectionLo),
+                        value.bytes,false,0,0,error)) manualWriteStatus_ = "Write queued.";
+                else ui::Toast(ui::ToastKind::Error,error);
+            } else if (writePassiveTarget(&passive_, target,
                                    viewBase_ + static_cast<uint64_t>(selectionLo),
                                    value.bytes, false, error)) {
                 ui::Toast(ui::ToastKind::Success, "Verified memory write applied.");
@@ -1940,6 +2032,7 @@ void MemoryToolsTab::renderHexViewer(AppContext& ctx, const TargetToken& target)
             }
         }
         ImGui::EndDisabled();
+        if (!manualWriteStatus_.empty()) ImGui::TextWrapped("%s",manualWriteStatus_.c_str());
         ImGui::PopTextWrapPos();
     }
     if (ImGui::CollapsingHeader("Viewer controls")) {
@@ -2485,6 +2578,7 @@ bool MemoryToolsTab::resolveRow(AppContext& ctx, const TargetToken& target,
                                 std::string& error) {
     error.clear();
     address = 0;
+    row.resolutionModule.reset();
     if (!target.valid()) { error = "no memory target"; return false; }
     if (!row.record.enabled) { error = "disabled"; return false; }
     if (row.record.address.kind == MemoryTableBaseKind::Absolute &&
@@ -2509,6 +2603,13 @@ bool MemoryToolsTab::resolveRow(AppContext& ctx, const TargetToken& target,
             default: error = "address expression is invalid"; break;
         }
         return false;
+    }
+    if (target.source == TargetSource::Debugger && row.record.address.kind == MemoryTableBaseKind::ModuleRelative) {
+        if (resolved.moduleIndex >= modules.size() || !modules[resolved.moduleIndex].loadGeneration) {
+            error = "module incarnation is unavailable"; return false;
+        }
+        const auto& module = modules[resolved.moduleIndex];
+        row.resolutionModule = DebugMemoryModuleIdentity{RuntimeVA{module.base},module.size,module.loadGeneration};
     }
     address = resolved.address;
     return true;
@@ -2619,6 +2720,10 @@ void MemoryToolsTab::publishFreezePlan(AppContext& ctx,
     fingerprint = hashBytes(fingerprint, &target.pid, sizeof(target.pid));
     fingerprint = hashBytes(fingerprint, &target.generation, sizeof(target.generation));
     fingerprint = hashBytes(fingerprint, &target.creationTime, sizeof(target.creationTime));
+    fingerprint = hashBytes(fingerprint, &target.controlEpoch, sizeof(target.controlEpoch));
+    fingerprint = hashBytes(fingerprint, &target.pause.stopGeneration, sizeof(target.pause.stopGeneration));
+    fingerprint = hashBytes(fingerprint, &target.pause.tid, sizeof(target.pause.tid));
+    fingerprint = hashBytes(fingerprint, &target.pause.rip, sizeof(target.pause.rip));
     fingerprint = hashBytes(fingerprint, &plan.intervalMs, sizeof(plan.intervalMs));
     for (const FreezeRowPlan& row : plan.rows) {
         fingerprint = hashBytes(fingerprint, &row.id, sizeof(row.id));
@@ -2647,13 +2752,41 @@ void MemoryToolsTab::publishFreezePlan(AppContext& ctx,
         fingerprint = hashBytes(fingerprint, &row.absoluteOwner.generation,
                                 sizeof(row.absoluteOwner.generation));
     }
-    if (fingerprint == freezePlanFingerprint_) return;
-    freezePlanFingerprint_ = fingerprint;
+    publishFreezePlan(std::move(plan),fingerprint);
+}
+
+bool MemoryToolsTab::sameFreezePlan(const FreezePlan& a, const FreezePlan& b) noexcept {
+    const auto sameOwner = [](const TargetToken& left, const TargetToken& right) {
+        return (!left.valid() && !right.valid()) || left.sameWriteAuthority(right);
+    };
+    if (a.debugger != b.debugger || a.passive != b.passive || a.processManager != b.processManager ||
+        !sameOwner(a.target,b.target) || a.intervalMs != b.intervalMs || a.rows.size() != b.rows.size()) return false;
+    for (size_t i = 0; i < a.rows.size(); ++i) {
+        const auto& left = a.rows[i]; const auto& right = b.rows[i];
+        const auto& x = left.record; const auto& y = right.record;
+        if (left.id != right.id || !sameOwner(left.absoluteOwner,right.absoluteOwner) ||
+            x.type != y.type || x.displayHex != y.displayHex || x.nullTerminateText != y.nullTerminateText ||
+            x.freezeMode != y.freezeMode || x.allowProtectionChange != y.allowProtectionChange ||
+            x.enabled != y.enabled || x.freezeActive != y.freezeActive || x.desiredValueText != y.desiredValueText ||
+            x.address.kind != y.address.kind || x.address.absoluteAddress != y.address.absoluteAddress ||
+            x.address.moduleName != y.address.moduleName || x.address.modulePath != y.address.modulePath ||
+            x.address.moduleOffset != y.address.moduleOffset || x.address.pointerOffsets != y.address.pointerOffsets) return false;
+    }
+    return true;
+}
+
+void MemoryToolsTab::publishFreezePlan(FreezePlan plan, uint64_t fingerprint) {
+    Debugger* retiringDebugger = nullptr;
+    DebugCommandId retiringCommand = 0;
     {
         std::lock_guard lock(freezeMutex_);
+        if (fingerprint == freezePlanFingerprint_ && sameFreezePlan(plan,freezePlan_)) return;
+        freezePlanFingerprint_ = fingerprint; // hash is only a fast precheck; exact intent retains authority
+        retiringDebugger = freezeCommandDebugger_; retiringCommand = freezeCommand_;
         plan.revision = ++freezePlanRevision_;
         freezePlan_ = std::move(plan);
     }
+    if (retiringDebugger && retiringCommand) (void)retiringDebugger->cancel(retiringCommand);
     freezeCv_.notify_all();
 }
 
@@ -2684,23 +2817,23 @@ void MemoryToolsTab::freezeWorkerLoop() {
             completion.rows.reserve(plan.rows.size());
             struct PendingDebuggerWrite {
                 size_t resultIndex = 0;
-                MemoryWriteSpan span;
+                DebugMemoryWriteSpan span;
             };
             std::vector<PendingDebuggerWrite> pending;
 
             std::vector<MemoryTableModuleView> liveModules;
-            const bool needsModules = std::any_of(plan.rows.begin(), plan.rows.end(),
+            const bool needsModules = plan.target.source == TargetSource::Debugger || std::any_of(plan.rows.begin(), plan.rows.end(),
                 [](const FreezeRowPlan& row) {
                     return row.record.address.kind == MemoryTableBaseKind::ModuleRelative;
                 });
             if (needsModules && plan.target.source == TargetSource::Debugger &&
                 plan.debugger) {
-                const auto modules = plan.debugger->modulesForSession(
-                    plan.target.pid, plan.target.generation);
+                const auto modules = plan.debugger->modules(
+                    {plan.target.pid, plan.target.generation});
                 liveModules.reserve(modules.size());
                 for (const DbgModule& module : modules)
                     liveModules.push_back({ module.name, module.path,
-                                            module.base, module.size });
+                                            module.base, module.size, module.loadGeneration });
             } else if (needsModules && plan.target.source == TargetSource::Passive &&
                        plan.passive && plan.processManager) {
                 const ProcessMemorySessionSnapshot before = plan.passive->snapshot();
@@ -2749,6 +2882,10 @@ void MemoryToolsTab::freezeWorkerLoop() {
                 }
                 rowResult.address = resolved.address;
                 rowResult.resolved = true;
+                if (plan.target.source == TargetSource::Debugger && resolved.moduleIndex < liveModules.size()) {
+                    const auto& module = liveModules[resolved.moduleIndex];
+                    rowResult.resolutionModule = DebugMemoryModuleIdentity{RuntimeVA{module.base},module.size,module.loadGeneration};
+                }
                 size_t width = MemoryValueTypeFixedSize(item.record.type);
                 if (!width) {
                     MemoryScanValue desired;
@@ -2786,15 +2923,28 @@ void MemoryToolsTab::freezeWorkerLoop() {
                 }
 
                 if (plan.target.source == TargetSource::Debugger) {
+                    DebugMemoryWriteSpan span{RuntimeVA{resolved.address},decision.bytes,item.record.allowProtectionChange};
+                    for (const auto& module : liveModules)
+                        if (resolved.address >= module.base && resolved.address-module.base < module.size &&
+                            decision.bytes.size() <= module.size-(resolved.address-module.base)) {
+                            span.module = DebugMemoryModuleIdentity{RuntimeVA{module.base},module.size,module.loadGeneration}; break;
+                        }
+                    if (item.record.address.kind == MemoryTableBaseKind::ModuleRelative) {
+                        if (resolved.moduleIndex >= liveModules.size() || !liveModules[resolved.moduleIndex].loadGeneration) {
+                            rowResult.status = "module incarnation unavailable";
+                            completion.rows.push_back(std::move(rowResult)); continue;
+                        }
+                        const auto& module = liveModules[resolved.moduleIndex];
+                        span.resolutionModule = DebugMemoryModuleIdentity{RuntimeVA{module.base},module.size,module.loadGeneration};
+                    }
                     const size_t resultIndex = completion.rows.size();
+                    rowResult.module = span.module; rowResult.resolutionModule = span.resolutionModule;
                     rowResult.status = "write queued";
                     completion.rows.push_back(std::move(rowResult));
-                    pending.push_back({ resultIndex,
-                                        { resolved.address, decision.bytes,
-                                          item.record.allowProtectionChange } });
+                    pending.push_back({ resultIndex,std::move(span) });
                 } else {
                     std::string error;
-                    const bool wrote = writeTarget(plan.debugger, plan.passive,
+                    const bool wrote = writePassiveTarget(plan.passive,
                         plan.target, resolved.address, decision.bytes,
                         item.record.allowProtectionChange, error);
                     rowResult.ok = wrote;
@@ -2812,21 +2962,62 @@ void MemoryToolsTab::freezeWorkerLoop() {
                 for (size_t begin = 0; begin < pending.size(); begin += kFreezeBatchRows) {
                     if (planObsolete()) break;
                     const size_t end = (std::min)(pending.size(), begin + kFreezeBatchRows);
-                    std::vector<MemoryWriteSpan> spans;
-                    spans.reserve(end - begin);
-                    for (size_t i = begin; i < end; ++i) spans.push_back(pending[i].span);
-                    const std::vector<size_t> results =
-                        plan.debugger->writeMemoryBatchForSession(
-                            plan.target.pid, plan.target.generation, spans);
-                    for (size_t i = begin; i < end; ++i) {
-                        FreezeRowResult& result = completion.rows[pending[i].resultIndex];
-                        const size_t local = i - begin;
-                        const bool ok = local < results.size() &&
-                            results[local] == pending[i].span.bytes.size();
-                        result.ok = ok;
-                        result.wrote = ok;
-                        result.status = ok ? "restored" :
-                            "debugger write rejected, timed out, or could not verify";
+                    try {
+                    DebugMemoryWriteRequest request;
+                    request.authority = memoryToolsWriteAuthority({plan.target.pid,plan.target.generation},
+                        plan.target.controlEpoch,plan.target.pause);
+                    request.spans.reserve(end - begin);
+                    for (size_t i = begin; i < end; ++i) request.spans.push_back(pending[i].span);
+                    const auto admission = plan.debugger->submit(std::move(request));
+                    if (!admission) {
+                        for (size_t i = begin; i < end; ++i)
+                            completion.rows[pending[i].resultIndex].status = DebugCommandErrorText(admission.error);
+                        continue;
+                    }
+                    MemoryToolsCommandScope commandOwner{*plan.debugger,admission.id,
+                        [](void* context,DebugCommandId id) {
+                            auto& tab = *static_cast<MemoryToolsTab*>(context);
+                            std::lock_guard lock(tab.freezeMutex_);
+                            if (tab.freezeCommand_ == id) { tab.freezeCommand_ = 0; tab.freezeCommandDebugger_ = nullptr; }
+                        },this};
+                    {
+                        std::lock_guard lock(freezeMutex_);
+                        if (freezePlan_.revision == plan.revision && !freezeStop_.load(std::memory_order_acquire)) {
+                            freezeCommandDebugger_ = plan.debugger; freezeCommand_ = admission.id;
+                        }
+                    }
+                    // The worker owns one bounded command at a time. A retired
+                    // plan cancels without waiting for native rollback/repair;
+                    // the debugger retains that physical obligation itself.
+                    uint64_t observedRevision = 0;
+                    for (;;) {
+                        if (planObsolete()) { (void)plan.debugger->cancel(admission.id); break; }
+                        const auto receipt = plan.debugger->observe(admission.id);
+                        for (size_t i = begin; i < end; ++i) {
+                            auto& result = completion.rows[pending[i].resultIndex];
+                            result.ok = result.wrote = memoryToolsWriteCommitted(receipt,i-begin);
+                            result.status = memoryToolsWriteStatus(receipt,i-begin);
+                        }
+                        if (receipt.revision != observedRevision) {
+                            observedRevision = receipt.revision;
+                            std::lock_guard lock(freezeMutex_);
+                            if (freezePlan_.revision == plan.revision) {
+                                freezeCompletion_ = completion;
+                                freezeCompletionReady_ = true;
+                            }
+                        }
+                        if (receipt.terminal() || receipt.phase == DebugCommandPhase::Expired) break;
+                        std::unique_lock lock(freezeMutex_);
+                        freezeCv_.wait_for(lock,std::chrono::milliseconds(10),[&] {
+                            return freezeStop_.load(std::memory_order_acquire) || freezePlan_.revision != activeRevision;
+                        });
+                    }
+                    } catch (const std::bad_alloc&) {
+                        for (size_t i = begin; i < end; ++i) {
+                            auto& result = completion.rows[pending[i].resultIndex];
+                            result.ok = result.wrote = false; result.status = "job failed";
+                        }
+                        break; // owner cancellation is pending, never a claim of unchanged bytes
                     }
                 }
             }
@@ -2852,7 +3043,7 @@ void MemoryToolsTab::freezeWorkerLoop() {
     }
 }
 
-void MemoryToolsTab::pumpFreezeCompletion() {
+void MemoryToolsTab::pumpFreezeCompletion(AppContext& ctx) {
     FreezeCompletion completion;
     {
         std::lock_guard lock(freezeMutex_);
@@ -2861,11 +3052,14 @@ void MemoryToolsTab::pumpFreezeCompletion() {
         freezeCompletionReady_ = false;
     }
     if (completion.revision != freezePlanRevision_ ||
-        !completion.owner.sameSession(lastTarget_)) return;
+        !completion.owner.sameWriteAuthority(lastTarget_)) return;
     for (const FreezeRowResult& result : completion.rows) {
         const auto found = std::find_if(table_.begin(), table_.end(),
             [&result](const TableRow& row) { return row.id == result.id; });
         if (found == table_.end()) continue;
+        if (!memoryToolsModulesCurrent(ctx,result.module,result.resolutionModule)) {
+            found->writeOk = false; found->status = "Write observation retired after module replacement."; continue;
+        }
         found->resolvedAddress = result.address;
         found->resolved = result.resolved;
         found->writeOk = result.ok;
@@ -2876,7 +3070,7 @@ void MemoryToolsTab::pumpFreezeCompletion() {
 void MemoryToolsTab::renderAddressTable(AppContext& ctx,
                                         const TargetToken& target) {
     const float scale = theme::UiScale();
-    pumpFreezeCompletion();
+    pumpFreezeCompletion(ctx);
     const std::string tableCount = std::to_string(table_.size()) +
         (table_.size() == 1 ? " record" : " records");
     ui::PanelHeader("Address table", tableCount.c_str());
@@ -2945,7 +3139,9 @@ void MemoryToolsTab::renderAddressTable(AppContext& ctx,
         while (clipper.Step()) {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
                 TableRow& row = table_[static_cast<size_t>(i)];
-                auto disarmAfterEdit = [&row] {
+                auto disarmAfterEdit = [this,&row] {
+                    retireMemoryWrites(row.id);
+                    ++row.writeAttempt;
                     row.writeOk = false;
                     row.lastReadAt = 0.0;
                     if (row.record.freezeActive) {
@@ -2961,6 +3157,8 @@ void MemoryToolsTab::renderAddressTable(AppContext& ctx,
                 bool enabled = row.record.enabled;
                 ImGui::BeginDisabled(!target.valid());
                 if (ImGui::Checkbox("##enabled", &enabled)) {
+                    retireMemoryWrites(row.id);
+                    ++row.writeAttempt;
                     row.record.enabled = enabled;
                     if (!enabled) {
                         row.record.freezeActive = false;
@@ -3051,7 +3249,10 @@ void MemoryToolsTab::renderAddressTable(AppContext& ctx,
                 uint64_t address = 0;
                 std::string resolveError;
                 const double now = ImGui::GetTime();
-                if (row.record.enabled && target.valid() &&
+                const bool rowWritePending = std::any_of(pendingMemoryWrites_.begin(),pendingMemoryWrites_.end(),
+                    [&](const auto& pending) { return pending && pending->rowId == row.id && pending->attempt == row.writeAttempt; });
+                if (rowWritePending) row.currentText = "write pending";
+                if (!rowWritePending && row.record.enabled && target.valid() &&
                     (row.lastReadAt == 0.0 || now - row.lastReadAt >= 0.25)) {
                     row.lastReadAt = now;
                     row.resolved = resolveRow(ctx, target, row, address, resolveError);
@@ -3105,6 +3306,8 @@ void MemoryToolsTab::renderAddressTable(AppContext& ctx,
                                      !target.valid() || !target.canWrite);
                 bool freezeActive = row.record.freezeActive;
                 if (ImGui::Checkbox("##freeze", &freezeActive)) {
+                    retireMemoryWrites(row.id);
+                    ++row.writeAttempt;
                     row.record.freezeActive = freezeActive;
                     row.writeOk = false;
                     row.status = freezeActive ? "freeze armed; pending first evaluation"
@@ -3147,10 +3350,19 @@ void MemoryToolsTab::renderAddressTable(AppContext& ctx,
                         } else {
                             row.resolved = true;
                             row.resolvedAddress = freshAddress;
-                            row.writeOk = writeTarget(&ctx.debug, &passive_, target,
-                                freshAddress, desired.bytes,
-                                row.record.allowProtectionChange, error);
-                            row.status = row.writeOk ? "verified write applied" : error;
+                            retireMemoryWrites(row.id);
+                            ++row.writeAttempt;
+                            row.record.freezeActive = false;
+                            publishFreezePlan(ctx,target);
+                            if (target.source == TargetSource::Debugger) {
+                                row.writeOk = false;
+                                row.status = queueDebuggerWrite(ctx,target,freshAddress,desired.bytes,
+                                    row.record.allowProtectionChange,row.id,row.writeAttempt,error) ? "Write queued." : error;
+                            } else {
+                                row.writeOk = writePassiveTarget(&passive_, target,freshAddress,desired.bytes,
+                                    row.record.allowProtectionChange,error);
+                                row.status = row.writeOk ? "verified write applied" : error;
+                            }
                         }
                         row.lastReadAt = 0.0;
                     }
@@ -3173,7 +3385,7 @@ void MemoryToolsTab::renderAddressTable(AppContext& ctx,
                     if (ImGui::MenuItem("Open in Live Assembly", nullptr,
                                         false, debuggerOwned))
                         ctx.gotoAddressLive(
-                            row.resolvedAddress, { target.pid, target.generation });
+                            ds::RuntimeVA{row.resolvedAddress}, { target.pid, target.generation });
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                         ImGui::SetTooltip("Decodes the bytes stored at this address. To inspect code that accesses the value, navigate to the accessing instruction's address.");
                     ImGui::EndPopup();
@@ -3195,21 +3407,13 @@ void MemoryToolsTab::consumeMemoryRequest(AppContext& ctx,
     MemoryToolsRequest request = std::move(ctx.requestedMemory);
     ctx.requestedMemory = {};
 
-    const bool ownerRequested = request.target.pid != 0 ||
-                                request.target.sessionGeneration != 0;
-    const bool identityMatches = target.valid() &&
-        (!ownerRequested ||
-         (request.target.valid() && target.source == TargetSource::Debugger &&
-          DebugTargetIdentityMatches(
-              { target.pid, target.generation }, request.target)));
-    // A scan preset is never accepted without an exact debugger owner, even if
-    // a malformed caller constructs the request fields directly.
-    const bool scanOwnerMatches = !request.prepareScan ||
-        (request.target.valid() && target.source == TargetSource::Debugger &&
-         DebugTargetIdentityMatches(
-             { target.pid, target.generation }, request.target));
-    if (identityMatches && scanOwnerMatches) {
-        navigateViewer(request.address, true, request.selectionBytes);
+    // Revalidate all requests, including callers constructing the record
+    // directly. A numeric address alone must never adopt the current target.
+    const bool identityMatches = target.valid() && request.target.valid() &&
+        target.source == TargetSource::Debugger && DebugTargetIdentityMatches(
+            { target.pid, target.generation }, request.target);
+    if (identityMatches) {
+        navigateViewer(request.address.value(), true, request.selectionBytes);
         inspectorSelectRequest_ = 0;
         if (request.prepareScan) applyScanPreset(request.scanValue);
     } else {
@@ -3220,7 +3424,6 @@ void MemoryToolsTab::consumeMemoryRequest(AppContext& ctx,
 void MemoryToolsTab::render(AppContext& ctx) {
     pumpScanCompletion();
     pumpPointerCompletion();
-    pumpFreezeCompletion();
 
     if (ctx.requestedMemory.pending && ctx.requestedMemory.target.pid) {
         DbgSnapshot fallback;
@@ -3240,6 +3443,7 @@ void MemoryToolsTab::render(AppContext& ctx) {
     // visible results and freeze authority before rendering further actions.
     target = currentTarget(ctx);
     handleTargetTransition(target);
+    pumpMemoryWrites(ctx,target);
 
     if (!target.valid()) {
         publishFreezePlan(ctx, target);

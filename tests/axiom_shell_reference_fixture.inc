@@ -7,8 +7,7 @@ struct AxiomShellTestAccess {
     static AppContext& context(App& app) { return app.ctx_; }
     static void prime(App& app, const DbgSnapshot& snap, bool paused = true) {
         app.toolbarThreadPopupTarget_ = {snap.pid, snap.sessionGeneration};
-        app.toolbarThreadPopupTid_ = snap.activeTid;
-        app.toolbarThreadPopupRip_ = snap.regs.rip;
+        app.toolbarThreadPopupStop_ = snap.heldStopIdentity();
         app.toolbarThreadPopupPaused_ = paused;
     }
     static bool select(App& app, const DbgSnapshot& snap, uint32_t tid) {
@@ -30,19 +29,116 @@ struct AxiomShellTestAccess {
 };
 }
 
-static DbgSnapshot authoredShellPause() {
+static DbgSnapshot authoredShellPause() { return ds::WorkbenchUiFixtureAccess::authoredShellPause(); }
+
+DbgSnapshot ds::WorkbenchUiFixtureAccess::authoredShellPause() {
     DbgSnapshot snapshot;
     snapshot.state = DbgState::Paused;
+    snapshot.registersValid = true;
+    snapshot.controlEpoch = 3;
     snapshot.pid = 900042;
     snapshot.sessionGeneration = 71;
+    snapshot.stopGeneration = 12;
     snapshot.tid = snapshot.activeTid = 6240;
     snapshot.regs.rip = 0x140001040;
     snapshot.lastEvent = "Authored breakpoint at 0x140001040";
-    snapshot.threads = {{6240, 0x140001040, false}, {6241, 0x140002040, true}};
+    snapshot.threads = {{6240, 0x140001040, false,1,0,true}, {6241, 0x140002040, true,2,3,true}};
     return snapshot;
 }
 
-static void checkAxiomShellReference() {
+static void checkShellFollowInstructionPointer(App& app, const DbgSnapshot& paused) { return ds::WorkbenchUiFixtureAccess::checkShellFollowInstructionPointer(app, paused); }
+
+void ds::WorkbenchUiFixtureAccess::checkShellFollowInstructionPointer(App& app, const DbgSnapshot& paused) {
+    auto& ctx = AxiomShellTestAccess::context(app);
+    ImGuiIO& io = ImGui::GetIO();
+    const auto priorDensity = theme::CurrentDensity();
+    theme::SetDensity(theme::Density::Compact);
+    ImGui::ClosePopupsOverWindow(nullptr, false);
+    ImGui::ClearActiveID(); io.ClearInputKeys(); io.ClearInputMouse();
+    auto paint = [&](const DbgSnapshot& snapshot, ImGuiID activate = 0) {
+        ImGui::NewFrame();
+        if (activate) {
+            GImGui->NavActivateId = activate;
+            GImGui->NavActivateDownId = activate;
+            GImGui->NavActivatePressedId = activate;
+        }
+        AxiomShellTestAccess::shell(app, snapshot);
+        ImGui::Render();
+        CHECK(GImGui->ErrorCountCurrentFrame == 0);
+    };
+    auto clearRequest = [&] {
+        ctx.gotoAddress(ds::ImageVA{0}); // a later ordinary navigation must retire Follow RIP
+        CHECK(!ctx.requestedFollowRip);
+        ctx.requestedGoto = {};
+        ctx.requestedTab.clear();
+    };
+    for (float width : {640.0f, 820.0f, 1440.0f}) for (bool wow64 : {false, true}) {
+        io.DisplaySize = ImVec2(width, 560);
+        DbgSnapshot snapshot = paused;
+        snapshot.is32 = wow64;
+        if (wow64) snapshot.regs.rip = 0x401040;
+        paint(snapshot); paint(snapshot);
+        ImGuiWindow* toolbar = ImGui::FindWindowByName("##debugbar");
+        CHECK(toolbar != nullptr);
+        if (!toolbar) continue;
+        const ImGuiID follow = toolbar->GetID("##cmd_follow_rip");
+        // Focusing the submitted native button publishes its exact bounds; the
+        // control must stay visible even when secondary commands move to More.
+        ImGui::FocusWindow(toolbar);
+        ImGui::SetNavID(follow, ImGuiNavLayer_Main, toolbar->NavRootFocusScopeId,
+                       ImRect(ImVec2(0, 0), ImVec2(1, 1)));
+        paint(snapshot);
+        ImRect bounds = toolbar->NavRectRel[ImGuiNavLayer_Main];
+        bounds.Translate(toolbar->Pos);
+        CHECK(bounds.GetWidth() > 20.0f && bounds.GetHeight() > 10.0f);
+        CHECK(bounds.Min.x >= toolbar->Pos.x &&
+              bounds.Max.x <= toolbar->Pos.x + toolbar->Size.x);
+        clearRequest();
+        const ImVec2 click = bounds.GetCenter();
+        io.AddMousePosEvent(click.x, click.y); paint(snapshot); paint(snapshot);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true); paint(snapshot);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false); paint(snapshot);
+        CHECK(ctx.requestedGoto.valid() && (ctx.requestedGoto.addressSpace() == DocumentAddressSpace::Live) && ctx.requestedFollowRip);
+        CHECK(ctx.requestedGoto.va() == snapshot.regs.rip && ctx.requestedTab == "Binary View");
+        CHECK(DebugTargetIdentityMatches(ctx.requestedGoto.target(),
+              {snapshot.pid, snapshot.sessionGeneration}));
+        CHECK(ctx.requestedFollowRipTid == snapshot.activeTid &&
+              ctx.requestedFollowRipStop == snapshot.stopGeneration);
+        clearRequest();
+        // Native CPU navigation remains available while GML stepping is chosen.
+        ctx.gmlExecutionMode = true;
+        paint(snapshot, follow);
+        CHECK(ctx.requestedGoto.valid() && ctx.requestedFollowRip &&
+              ctx.requestedGoto.va() == snapshot.regs.rip);
+        ctx.gmlExecutionMode = false;
+        clearRequest();
+        DbgSnapshot zero = snapshot;
+        zero.regs.rip = 0; // a known paused null-execute fault is still a location
+        paint(zero, follow);
+        CHECK(ctx.requestedGoto.valid() && ctx.requestedGoto.va() == 0 && ctx.requestedFollowRip);
+        CHECK(ctx.requestedGoto.addressSpace() == DocumentAddressSpace::Live);
+        clearRequest();
+        for (int variation = 0; variation < 6; ++variation) {
+            DbgSnapshot unavailable = snapshot;
+            if (variation == 0) unavailable.state = DbgState::Running;
+            if (variation == 1) unavailable.state = DbgState::Detached;
+            if (variation == 2) unavailable.cleanupOnly = true;
+            if (variation == 3) unavailable.activeTid = 0;
+            if (variation == 4) unavailable.sessionGeneration = 0;
+            if (variation == 5) { unavailable.registersValid = false; unavailable.regs.rip = 0; }
+            paint(unavailable, follow);
+            CHECK(!ctx.requestedGoto.valid() && !ctx.requestedFollowRip);
+        }
+    }
+    CHECK(ctx.debug.snapshot().state == DbgState::Detached);
+    clearRequest();
+    ImGui::ClearActiveID(); io.ClearInputKeys(); io.ClearInputMouse();
+    theme::SetDensity(priorDensity);
+}
+
+static void checkAxiomShellReference() { return ds::WorkbenchUiFixtureAccess::checkAxiomShellReference(); }
+
+void ds::WorkbenchUiFixtureAccess::checkAxiomShellReference() {
     ImGuiIO& io = ImGui::GetIO();
     const auto priorTheme = theme::CurrentTheme();
     const auto priorDensity = theme::CurrentDensity();
@@ -52,12 +148,14 @@ static void checkAxiomShellReference() {
     theme::ApplyTheme(theme::ThemeId::Axiom);
     const DbgSnapshot paused = authoredShellPause();
     auto& ctx = AxiomShellTestAccess::context(app);
+    checkShellFollowInstructionPointer(app, paused);
 
     // A plausible retained UI snapshot is never target authority. The real
     // detached debugger must refuse even a matching popup and listed thread.
     AxiomShellTestAccess::prime(app, paused);
     CHECK(!AxiomShellTestAccess::select(app, paused, 6241));
-    CHECK(!ctx.debug.setActiveThreadForSession({paused.pid, paused.sessionGeneration}, 6241));
+    CHECK(!ctx.debug.submit(DebugThreadRequest{{{paused.pid,paused.sessionGeneration},paused.controlEpoch},
+        {{paused.pid,paused.sessionGeneration},6241,1},DebugThreadOperation::Select,paused.heldStopIdentity()}));
     CHECK(ctx.debug.snapshot().state == DbgState::Detached);
     for (int variation = 0; variation < 7; ++variation) {
         DbgSnapshot changed = paused;
@@ -67,7 +165,7 @@ static void checkAxiomShellReference() {
         if (variation == 2) ++changed.sessionGeneration;
         if (variation == 3) ++changed.pid;
         if (variation == 4) ++changed.activeTid;
-        if (variation == 5) ++changed.regs.rip;
+        if (variation == 5) ++changed.stopGeneration;
         if (variation == 6) changed.threads.clear();
         CHECK(!AxiomShellTestAccess::select(app, changed, 6241));
     }
@@ -195,7 +293,9 @@ static void checkAxiomShellReference() {
     theme::SetDensity(priorDensity); theme::ApplyTheme(priorTheme);
 }
 
-static void captureAxiomShellReference(const std::string& outputDirectory) {
+static void captureAxiomShellReference(const std::string& outputDirectory) { return ds::WorkbenchUiFixtureAccess::captureAxiomShellReference(outputDirectory); }
+
+void ds::WorkbenchUiFixtureAccess::captureAxiomShellReference(const std::string& outputDirectory) {
     const auto priorTheme = theme::CurrentTheme();
     const auto priorDensity = theme::CurrentDensity();
     const std::filesystem::path directory(outputDirectory);

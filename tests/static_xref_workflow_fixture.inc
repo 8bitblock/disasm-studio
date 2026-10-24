@@ -2,20 +2,24 @@
 // existing fixture supplies a bounded raw image and headless ImGui frame.
 static AnalysisResult referenceResult(Fixture& f);
 
-static void checkStaticXrefWorkflow(const std::string& path) {
+static void checkStaticXrefWorkflow(const std::string& path) { return ds::NavigationUiFixtureAccess::checkStaticXrefWorkflow(path); }
+
+void ds::NavigationUiFixtureAccess::checkStaticXrefWorkflow(const std::string& path) {
     Fixture f(path);
     auto result = referenceResult(f);
-    result.xref->clear();
-    result.xref->classificationApplied = true;
-    result.xref->classificationScopeDigest = result.codeData->scopeDigest;
-    result.xref->toTarget[0] = {kTarget, kTarget + 2, kTarget + 4, kTarget + 6};
-    result.xref->accessOf[kTarget] = 1;     // writer
-    result.xref->accessOf[kTarget + 2] = 0; // reader
-    result.xref->accessOf[kTarget + 4] = 2; // address taken
-    result.xref->toTarget[16] = {kTarget + 8}; // branch-only target
-    result.xref->acceptedEdges = 5;
+    auto resultXref = std::make_shared<XrefIndex>(*result.as<XrefAnalysisOutput>().xref);
+    result.as<XrefAnalysisOutput>().xref = resultXref;
+    resultXref->clear();
+    resultXref->classificationApplied = true;
+    resultXref->classificationScopeDigest = result.as<XrefAnalysisOutput>().codeData->scopeDigest;
+    resultXref->toTarget[0] = {kTarget, kTarget + 2, kTarget + 4, kTarget + 6};
+    resultXref->accessOf[kTarget] = 1;     // writer
+    resultXref->accessOf[kTarget + 2] = 0; // reader
+    resultXref->accessOf[kTarget + 4] = 2; // address taken
+    resultXref->toTarget[16] = {kTarget + 8}; // branch-only target
+    resultXref->acceptedEdges = 5;
     CHECK(f.tab->adoptStaticXrefResult(f.ctx, result));
-    f.tab->setStaticCursor(0);
+    f.tab->setStaticCursor(ds::ImageVA{0});
 
     std::string text;
     auto render = [&] {
@@ -36,11 +40,11 @@ static void checkStaticXrefWorkflow(const std::string& path) {
 
     // A different cursor has different groups; an empty target must not show
     // the previous target's rows, and a branch-only target remains a flat list.
-    f.tab->setStaticCursor(24);
+    f.tab->setStaticCursor(ds::ImageVA{24});
     frame(render);
     CHECK(text.find("no references found") != std::string::npos);
     CHECK(text.find("Writers") == std::string::npos);
-    f.tab->setStaticCursor(16);
+    f.tab->setStaticCursor(ds::ImageVA{16});
     frame(render);
     CHECK(text.find("1 reference(s)") != std::string::npos);
     CHECK(text.find("Writers") == std::string::npos);
@@ -66,21 +70,23 @@ static void checkStaticXrefWorkflow(const std::string& path) {
     // their enclosing-function references through an arbitrary distance cap.
     f.tab->functions_[0].chunks = {{0, 32}, {0x200000, 16}};
     f.tab->funcIndexDirty_ = true;
-    f.tab->setStaticCursor(0x200000);
+    f.tab->setStaticCursor(ds::ImageVA{0x200000});
     frame(render);
     CHECK(text.find("References to enclosing function to 0x0") != std::string::npos);
-    f.tab->setStaticCursor(16);
+    f.tab->setStaticCursor(ds::ImageVA{16});
 
     // An explicit rebuild can publish different references at exactly the same
     // image/epoch/decoder signature. Adoption, not target/signature alone, must
     // retire both cached groups and the total count, including partial evidence.
     const uint64_t oldSignature = f.tab->xrefIndexSig_;
     auto replacement = referenceResult(f);
-    replacement.xref->toTarget[0] = {kTarget + 10};
-    replacement.xref->accessOf[kTarget + 10] = 0;
-    replacement.xref->acceptedEdges = 1;
-    replacement.xref->complete = false;
-    replacement.xref->stopReason = XrefStopReason::EdgeBudget;
+    auto replacementXref = std::make_shared<XrefIndex>(*replacement.as<XrefAnalysisOutput>().xref);
+    replacement.as<XrefAnalysisOutput>().xref = replacementXref;
+    replacementXref->toTarget[0] = {kTarget + 10};
+    replacementXref->accessOf[kTarget + 10] = 0;
+    replacementXref->acceptedEdges = 1;
+    replacementXref->complete = false;
+    replacementXref->stopReason = XrefStopReason::EdgeBudget;
     CHECK(f.tab->adoptStaticXrefResult(f.ctx, replacement));
     CHECK(f.tab->xrefIndexSig_ == oldSignature);
     frame(render);
@@ -94,20 +100,22 @@ static void checkStaticXrefWorkflow(const std::string& path) {
     // Exercise a hub and many unrelated indexed targets without logging all
     // clipped source rows. Normal repeated frames retain the built partitions.
     auto large = referenceResult(f);
-    large.xref->toTarget.clear(); large.xref->accessOf.clear();
+    auto largeXref = std::make_shared<XrefIndex>(*large.as<XrefAnalysisOutput>().xref);
+    large.as<XrefAnalysisOutput>().xref = largeXref;
+    largeXref->toTarget.clear(); largeXref->accessOf.clear();
     constexpr size_t hubSources = 32768;
-    auto& sources = large.xref->toTarget[0];
+    auto& sources = largeXref->toTarget[0];
     sources.reserve(hubSources);
     for (size_t i = 0; i < hubSources; ++i) {
         const uint64_t address = kTarget + i * 2;
         sources.push_back(address);
-        large.xref->accessOf[address] = static_cast<uint8_t>(i % 3);
+        largeXref->accessOf[address] = static_cast<uint8_t>(i % 3);
     }
     for (uint64_t target = 0x100000; target < 0x102000; ++target)
-        large.xref->toTarget[target] = {kTarget};
-    large.xref->acceptedEdges = hubSources + 8192;
+        largeXref->toTarget[target] = {kTarget};
+    largeXref->acceptedEdges = hubSources + 8192;
     CHECK(f.tab->adoptStaticXrefResult(f.ctx, large));
-    f.tab->setStaticCursor(0);
+    f.tab->setStaticCursor(ds::ImageVA{0});
     frame([&] { f.tab->renderXrefsTab(f.ctx); });
     CHECK(f.tab->xrefPanelEdgeCount_ == hubSources + 8192);
     CHECK(f.tab->xrefPanelGroups_[0].writers.size() == 10923);
@@ -149,7 +157,9 @@ static void checkStaticXrefWorkflow(const std::string& path) {
     CHECK(f.tab->xrefRequestedSig_ == f.tab->xrefSig(f.ctx));
     f.ctx.staticAnalysis().cancelAndWaitIdle();
     auto empty = referenceResult(f);
-    empty.xref->toTarget.clear(); empty.xref->acceptedEdges = 0;
+    auto emptyXref = std::make_shared<XrefIndex>(*empty.as<XrefAnalysisOutput>().xref);
+    empty.as<XrefAnalysisOutput>().xref = emptyXref;
+    emptyXref->toTarget.clear(); emptyXref->acceptedEdges = 0;
     CHECK(f.tab->adoptStaticXrefResult(f.ctx, empty));
     frame(render);
     CHECK(text.find("0 reference edge(s) indexed") != std::string::npos);

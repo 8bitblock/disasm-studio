@@ -3,6 +3,7 @@
 #include "../Core/BinaryFile.h"
 #include "../Core/DocumentResultIdentity.h"
 #include "../Core/SemanticDiff.h"
+#include "../Core/DocumentSemanticTransfer.h"
 #include "../Disasm/IDisassembler.h"
 #include <atomic>
 #include <condition_variable>
@@ -19,6 +20,8 @@ namespace ds {
 
 // Binary diff: load two binaries and review byte/section differences.
 class BinaryDiffTab final : public ITab {
+    friend struct ComparisonUiFixtureAccess;
+    friend struct AnalysisCaptureUiFixtureAccess;
 public:
     BinaryDiffTab();
     ~BinaryDiffTab() override;
@@ -92,6 +95,8 @@ private:
             std::vector<std::pair<uint64_t, std::string>> prototypes;
             std::vector<uint64_t> bookmarks;
         } activeMetadata;
+        SemanticTransferImageSnapshot activeImage;
+        int transferTargetSide = 0; // 0: disk review, 1: left, 2: right
         uint64_t epoch = 0;
         std::string leftPath;
         std::string rightPath;
@@ -115,6 +120,7 @@ private:
         BinaryFile rightBinary;
         std::optional<SemanticImage> semanticLeft;
         std::optional<SemanticImage> semanticRight;
+        SemanticTransferImageSnapshot leftImage, rightImage;
         SemanticDiffResult semanticDiff;
         bool semanticRequested = false;
         std::string semanticError;
@@ -139,6 +145,7 @@ private:
     // section into a false "all-different".
     bool                    sectionAware_ = false;
     bool                    semanticMode_ = false;
+    int                     semanticTransferTargetSide_ = 0;
     std::vector<SecDiff>    secDiffs_;
     size_t                  secTotalDiff_ = 0;
     size_t                  secUnmatched_ = 0;   // sections present on only one side
@@ -162,8 +169,10 @@ private:
     MachineArch                    rightDisArch_ = MachineArch::Unknown;
     std::string                    leftDisError_, rightDisError_;
 
-    std::optional<SemanticImage>   semanticLeft_;
-    std::optional<SemanticImage>   semanticRight_;
+    std::shared_ptr<const SemanticImage> semanticLeft_, semanticRight_;
+    SemanticTransferSource         semanticTransferSource_;
+    SemanticTransferTicket         semanticTransferSourceTicket_;
+    DocumentEditTicket             semanticTransferEditTicket_;
     SemanticDiffResult             semanticDiff_;
     bool                           semanticComputed_ = false;
     std::string                    semanticError_;

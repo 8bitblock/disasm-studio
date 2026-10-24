@@ -1,6 +1,8 @@
 // Production tab rendering with immutable synthetic findings/results. No process
-// is attached and the Binary Diff worker receives no comparison request here.
-static void checkTechDiffProductionUi(const std::string& path) {
+// is attached; the final ownership case also exercises the actual diff worker.
+static void checkTechDiffProductionUi(const std::string& path) { ds::ComparisonUiFixtureAccess::checkTechDiffProductionUi(path); }
+
+void ds::ComparisonUiFixtureAccess::checkTechDiffProductionUi(const std::string& path) {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGui::GetIO().ClearInputKeys();
@@ -115,8 +117,8 @@ static void checkTechDiffProductionUi(const std::string& path) {
     diff.computed_ = true;
     diff.semanticMode_ = true;
     diff.semanticComputed_ = true;
-    diff.semanticLeft_.emplace();
-    diff.semanticRight_.emplace();
+    auto semanticLeft = std::make_shared<SemanticImage>();
+    auto semanticRight = std::make_shared<SemanticImage>();
     diff.semanticDiff_.complete = true;
     for (int i = 0; i < 3; ++i) {
         SemanticFunction function;
@@ -128,8 +130,8 @@ static void checkTechDiffProductionUi(const std::string& path) {
         instruction.mnemonic = "ret";
         instruction.display = "ret";
         function.instructions.push_back(instruction);
-        diff.semanticLeft_->functions.push_back(function);
-        diff.semanticRight_->functions.push_back(function);
+        semanticLeft->functions.push_back(function);
+        semanticRight->functions.push_back(function);
         SemanticFunctionMatch match;
         match.leftIndex = match.rightIndex = static_cast<size_t>(i);
         match.leftAddress = match.rightAddress = function.address;
@@ -143,6 +145,8 @@ static void checkTechDiffProductionUi(const std::string& path) {
         diff.semanticDiff_.matched.push_back(match);
     }
     diff.semanticDiff_.added.push_back({0, 0x100, "NewRequest"});
+    diff.semanticTransferSource_.install(*semanticLeft, *semanticRight, {});
+    diff.semanticLeft_ = diff.semanticTransferSource_.left(); diff.semanticRight_ = diff.semanticTransferSource_.right();
     diff.semanticDiff_.removed.push_back({0, 0x200, "OldRequest"});
     diff.semanticSelectedMatch_ = 0;
     size = ImVec2(1200.0f * scale, 850.0f * scale);
@@ -229,6 +233,59 @@ static void checkTechDiffProductionUi(const std::string& path) {
     CHECK(logged.find("Baseline instructions") != std::string::npos);
     auto* instructions = activeWindow("/SemanticInstructions_");
     CHECK(instructions && instructions->ScrollMax.x > 0);
+
+    // The production Apply-selected entrypoint commits all accepted metadata
+    // together, keeps invalid rows selected, and uses document-owned history.
+    auto transferLeft = std::make_shared<SemanticImage>(*semanticLeft);
+    auto transferRight = std::make_shared<SemanticImage>(*semanticRight);
+    transferLeft->arch = transferRight->arch = ctx.staticArch();
+    transferLeft->contentIdentity = 0x7755;
+    transferRight->contentIdentity = ctx.staticBinary().contentHash();
+    auto& transferFunction = transferLeft->functions[0];
+    transferFunction.name = "transferred_ui_name"; transferFunction.nameTransferable = true;
+    transferFunction.prototype = "uint64_t transferred_ui(uint64_t input)";
+    transferFunction.comments = {{0, "transferred UI comment"}};
+    transferFunction.bookmarkInstructions = {0};
+    std::vector<MetadataTransferProposal> proposals;
+    for (auto kind : {MetadataTransferKind::Name, MetadataTransferKind::Comment, MetadataTransferKind::Prototype, MetadataTransferKind::Bookmark}) {
+        MetadataTransferProposal proposal; proposal.kind = kind;
+        if (kind == MetadataTransferKind::Name) proposal.value = transferFunction.name;
+        if (kind == MetadataTransferKind::Prototype) proposal.value = transferFunction.prototype;
+        if (kind == MetadataTransferKind::Comment || kind == MetadataTransferKind::Bookmark) {
+            proposal.sourceInstructionValid = proposal.targetInstructionValid = true;
+            if (kind == MetadataTransferKind::Comment) proposal.value = transferFunction.comments[0].text;
+        }
+        proposals.push_back(std::move(proposal));
+    }
+    proposals.push_back(proposals[1]); proposals.back().targetInstructionValid = false;
+    diff.semanticTransferSource_.install(*transferLeft, *transferRight, proposals, {}, ctx.captureStaticSemanticTransferImage());
+    diff.semanticLeft_ = diff.semanticTransferSource_.left(); diff.semanticRight_ = diff.semanticTransferSource_.right();
+    const auto selectTransfers = [&] {
+        diff.semanticProposalSelected_.assign(proposals.size(), true);
+        diff.semanticProposalSelectionCount_ = proposals.size();
+        diff.semanticTransferTarget_ = identity();
+        diff.semanticTransferEditTicket_ = ctx.staticDocumentEditTicket();
+        diff.semanticTransferSourceTicket_ = diff.semanticTransferSource_.ticket(MetadataTransferDirection::LeftToRight);
+    };
+    const auto beforeTransfer = SerializeProject(ctx.staticProject());
+    const auto transferRevision = ctx.staticDocumentEditTicket().revision;
+    selectTransfers(); diff.applySelectedSemanticTransfers(ctx);
+    CHECK(ctx.staticDocumentEditTicket().revision == transferRevision + 1);
+    CHECK(ctx.staticProject().names.at(0) == transferFunction.name && ctx.staticProject().comments.at(0) == transferFunction.comments[0].text);
+    CHECK(ctx.nextStaticProjectEdit(false) && ctx.nextStaticProjectEdit(false)->semanticTransferTransaction);
+    CHECK(diff.semanticProposalSelectionCount_ == 1 && diff.semanticProposalSelected_.back());
+    CHECK(diff.semanticTransferStatus_.find("4 applied") != std::string::npos && diff.semanticTransferStatus_.find("1 rejected") != std::string::npos);
+    CHECK(ctx.replayStaticProjectEdit(ctx.staticDocumentEditTicket(), false).applied());
+    CHECK(SerializeProject(ctx.staticProject()) == beforeTransfer);
+    selectTransfers();
+    CHECK(ctx.editStaticAnnotations(ctx.staticDocumentEditTicket(), SetDocumentComment{ImageVA{80}, "newer UI edit"}, "newer").applied());
+    diff.applySelectedSemanticTransfers(ctx);
+    CHECK(diff.semanticProposalSelectionCount_ == proposals.size());
+    CHECK(diff.semanticTransferStatus_.find("revision changed") != std::string::npos);
+    CHECK(ctx.replayStaticProjectEdit(ctx.staticDocumentEditTicket(), false).applied());
+    selectTransfers(); diff.semanticTransferSource_.retire(); diff.applySelectedSemanticTransfers(ctx);
+    CHECK(diff.semanticProposalSelectionCount_ == proposals.size() && diff.semanticTransferStatus_.find("retired") != std::string::npos);
+    CHECK(SerializeProject(ctx.staticProject()) == beforeTransfer);
     diff.invalidateComparison();
     CHECK(diff.semanticFilterDirty_ && !diff.computed_ && !diff.semanticComputed_);
 
@@ -258,6 +315,63 @@ static void checkTechDiffProductionUi(const std::string& path) {
     rightPane = activeWindow("/Rcont_");
     CHECK(leftPane && rightPane);
     if (leftPane && rightPane) CHECK(rightPane->Pos.x >= leftPane->Pos.x + leftPane->Size.x);
+    {
+        // Matching pristine hashes must not substitute both sides: retain the
+        // original disk baseline and only capture the explicit FILE candidate.
+        BinaryDiffTab ownedDiff;
+        ownedDiff.selectedLeftPath_ = ownedDiff.selectedRightPath_ = path;
+        // Capture real fixture-file metadata independently. Calling the tab's
+        // private static helper through the legacy private/public harness would
+        // require another access-mangled linker alias unrelated to this behavior.
+        const auto nativePath = std::filesystem::u8path(path);
+        HANDLE fixtureFile = CreateFileW(nativePath.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(fixtureFile != INVALID_HANDLE_VALUE);
+        BY_HANDLE_FILE_INFORMATION fileInfo{};
+        bool fileKnown = false;
+        if (fixtureFile != INVALID_HANDLE_VALUE) {
+            fileKnown = GetFileInformationByHandle(fixtureFile, &fileInfo) != FALSE;
+            CHECK(CloseHandle(fixtureFile) != FALSE);
+        }
+        CHECK(fileKnown);
+        ownedDiff.leftIdentity_ = {
+            (uint64_t{fileInfo.nFileSizeHigh} << 32) | fileInfo.nFileSizeLow,
+            (uint64_t{fileInfo.ftLastWriteTime.dwHighDateTime} << 32) | fileInfo.ftLastWriteTime.dwLowDateTime,
+            (uint64_t{fileInfo.nFileIndexHigh} << 32) | fileInfo.nFileIndexLow,
+            fileInfo.dwVolumeSerialNumber, fileKnown};
+        ownedDiff.rightIdentity_ = ownedDiff.leftIdentity_;
+        ownedDiff.semanticMode_ = true; ownedDiff.semanticTransferTargetSide_ = 2;
+        const uint8_t activePatch = 0x90;
+        CHECK(ctx.writeStaticImage(0, &activePatch, 1) == 1);
+        const auto captured = ctx.staticDocumentEditTicket();
+        const auto capturedConfig = ctx.staticDecoderConfig();
+        const auto capturedBytes = ctx.staticBinary().ownedBytes();
+        ownedDiff.computeDiff(&ctx);
+        const uint8_t changedAgain = static_cast<uint8_t>((*capturedBytes)[1] ^ 0xFF);
+        CHECK(ctx.writeStaticImage(1, &changedAgain, 1) == 1);
+        bool completed = false;
+        for (int attempt = 0; attempt < 2000; ++attempt) {
+            {
+                std::lock_guard lock(ownedDiff.workerMutex_);
+                if (ownedDiff.readyResult_) {
+                    const auto& ready = *ownedDiff.readyResult_;
+                    CHECK(ready.error.empty());
+                    CHECK(ready.leftBinary.bytes() == diff.left_.bytes());
+                    CHECK(ready.rightBinary.bytes() == *capturedBytes);
+                    CHECK(ready.leftBinary.bytes() != ready.rightBinary.bytes());
+                    CHECK(!ready.leftImage.image());
+                    CHECK(ready.rightImage.matches(captured, capturedConfig));
+                    CHECK(!ready.rightImage.matches(ctx.staticDocumentEditTicket(), ctx.staticDecoderConfig()));
+                    CHECK(ready.semanticWarning.find("Candidate uses the captured active FILE") != std::string::npos);
+                    completed = true;
+                }
+            }
+            if (completed) break;
+            Sleep(2);
+        }
+        CHECK(completed);
+    }
     ImGui::ClearActiveID();
     ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
 }

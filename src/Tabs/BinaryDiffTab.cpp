@@ -38,6 +38,7 @@ BinaryDiffTab::BinaryDiffTab() {
 }
 
 BinaryDiffTab::~BinaryDiffTab() {
+    semanticTransferSource_.retire();
     desiredEpoch_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard lock(workerMutex_);
@@ -256,6 +257,7 @@ void BinaryDiffTab::computeDiff(const AppContext* ctx) {
     }
 
     DiffJob job;
+    semanticTransferSource_.retire();
     job.epoch = desiredEpoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
     job.leftPath = selectedLeftPath_;
     job.rightPath = selectedRightPath_;
@@ -263,7 +265,9 @@ void BinaryDiffTab::computeDiff(const AppContext* ctx) {
     job.rightIdentity = rightIdentity_;
     job.sectionAware = sectionAware_ && !semanticMode_;
     job.semantic = semanticMode_;
+    job.transferTargetSide = semanticTransferTargetSide_;
     if (ctx && job.semantic && ctx->staticProject().hash) {
+        if (job.transferTargetSide) job.activeImage = ctx->captureStaticSemanticTransferImage();
         const ProjectState& project = ctx->staticProject();
         job.activeMetadata.hash = project.hash;
         job.activeMetadata.names.reserve(project.names.size());
@@ -301,6 +305,7 @@ void BinaryDiffTab::computeDiff(const AppContext* ctx) {
 }
 
 void BinaryDiffTab::cancelDiff() {
+    semanticTransferSource_.retire();
     desiredEpoch_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard lock(workerMutex_);
@@ -314,6 +319,7 @@ void BinaryDiffTab::cancelDiff() {
 }
 
 void BinaryDiffTab::invalidateComparison() {
+    semanticTransferSource_.retire();
     computed_ = false;
     semanticComputed_ = false;
     curRegion_ = -1;
@@ -443,6 +449,20 @@ void BinaryDiffTab::workerLoop(std::stop_token stop) {
         }
         if (stale()) continue;
 
+        // Only the explicitly chosen target side uses the captured document.
+        // Equal pristine hashes must not replace both sides of a disk-vs-FILE
+        // comparison and erase the very patch differences being reviewed.
+        if (job.semantic && job.transferTargetSide) {
+            BinaryFile& target = job.transferTargetSide == 1 ? left : right;
+            if (job.activeImage.image() && target.contentHash() == job.activeImage.image()->contentHash()) {
+                target = *job.activeImage.image();
+                (job.transferTargetSide == 1 ? result.leftImage : result.rightImage) = job.activeImage;
+                result.semanticWarning = job.transferTargetSide == 1 ? "Baseline" : "Candidate";
+                result.semanticWarning += " uses the captured active FILE image, including its current edits, mapping and decoder. The other side uses its selected disk file.";
+            } else {
+                result.semanticWarning = "The chosen transfer target does not match the captured active document. Disk comparison remains available; activate the intended target and recompute to transfer metadata.";
+            }
+        }
         const auto& a = left.bytes();
         const auto& b = right.bytes();
         if (!job.semantic) {
@@ -543,8 +563,8 @@ void BinaryDiffTab::workerLoop(std::stop_token stop) {
         if (job.semantic) {
             result.semanticRequested = true;
             Arch leftArch = Arch::X64, rightArch = Arch::X64;
-            const bool leftArchValid = archOf(left, leftArch);
-            const bool rightArchValid = archOf(right, rightArch);
+            const bool leftArchValid = result.leftImage.image() ? (leftArch = result.leftImage.decoder().arch, true) : archOf(left, leftArch);
+            const bool rightArchValid = result.rightImage.image() ? (rightArch = result.rightImage.decoder().arch, true) : archOf(right, rightArch);
             if (!leftArchValid || !rightArchValid) {
                 result.semanticError =
                     "Semantic comparison is unavailable for Raw/unknown inputs because Binary Diff has no explicit per-side decoder selection. Flat byte comparison remains available.";
@@ -563,7 +583,7 @@ void BinaryDiffTab::workerLoop(std::stop_token stop) {
                 SemanticDiffLimits semanticLimits;
                 setProgress(DiffPhase::BuildingSemanticLeft, 0, a.size());
                 SemanticImageBuildResult leftSemantic = BuildSemanticImage(
-                    left, decoderFor(left, leftArch), makeFactory(left),
+                    left, result.leftImage.image() ? result.leftImage.decoder() : decoderFor(left, leftArch), makeFactory(left),
                     semanticLimits, stale);
                 if (stale() || leftSemantic.cancelled) continue;
                 setProgress(DiffPhase::BuildingSemanticLeft, a.size(), a.size());
@@ -573,7 +593,7 @@ void BinaryDiffTab::workerLoop(std::stop_token stop) {
                 } else {
                     setProgress(DiffPhase::BuildingSemanticRight, 0, b.size());
                 SemanticImageBuildResult rightSemantic = BuildSemanticImage(
-                    right, decoderFor(right, rightArch), makeFactory(right),
+                    right, result.rightImage.image() ? result.rightImage.decoder() : decoderFor(right, rightArch), makeFactory(right),
                     semanticLimits, stale);
                     if (stale() || rightSemantic.cancelled) continue;
                     setProgress(DiffPhase::BuildingSemanticRight, b.size(), b.size());
@@ -753,16 +773,19 @@ void BinaryDiffTab::pumpDiffResult() {
     secTotalDiff_ = static_cast<size_t>(std::min<uint64_t>(
         ready->sectionTotalDiff, std::numeric_limits<size_t>::max()));
     secUnmatched_ = ready->sectionUnmatched;
-    semanticLeft_ = std::move(ready->semanticLeft);
-    semanticRight_ = std::move(ready->semanticRight);
     semanticDiff_ = std::move(ready->semanticDiff);
+    if (ready->semanticLeft && ready->semanticRight) {
+        semanticTransferSource_.install(std::move(*ready->semanticLeft), std::move(*ready->semanticRight),
+            std::move(semanticDiff_.transferProposals), std::move(ready->leftImage), std::move(ready->rightImage));
+    } else semanticTransferSource_.retire();
+    semanticLeft_ = semanticTransferSource_.left(); semanticRight_ = semanticTransferSource_.right();
     semanticComputed_ = ready->semanticRequested;
     semanticError_ = std::move(ready->semanticError);
     semanticWarning_ = std::move(ready->semanticWarning);
     semanticSelectedMatch_ = semanticDiff_.matched.empty() ? -1 : 0;
     semanticFilterDirty_ = true;
     semanticSelectedHunk_ = -1;
-    semanticProposalSelected_.assign(semanticDiff_.transferProposals.size(), false);
+    semanticProposalSelected_.assign(semanticTransferSource_.proposals().size(), false);
     semanticProposalSelectionCount_ = 0;
     semanticTransferTarget_ = {};
     semanticTransferStatus_.clear();
@@ -828,6 +851,11 @@ void BinaryDiffTab::render(AppContext& ctx) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Match functions by symbols, normalized instruction semantics, CFG shape, and calls.\n"
                           "Analysis runs on the Binary Diff worker; metadata is never transferred automatically.");
+    if (semanticMode_) {
+        ImGui::SetNextItemWidth(260.0f * scale);
+        if (ImGui::Combo("Transfer target", &semanticTransferTargetSide_,
+            "Disk files (review only)\0Baseline: active FILE\0Candidate: active FILE\0")) computeDiff(&ctx);
+    }
     // A mode change enqueues a fresh worker result. Hide the old totals and
     // metadata proposals immediately, including the frame that enqueued it.
     if (!computed_) {
@@ -1145,6 +1173,11 @@ void BinaryDiffTab::renderLoadZone(AppContext& ctx) {
         if (ImGui::Checkbox("Semantic function comparison", &semanticMode_)) {
             semanticTransferStatus_.clear();
         }
+        if (semanticMode_) {
+            ImGui::SetNextItemWidth(260.0f * scale);
+            ImGui::Combo("Transfer target", &semanticTransferTargetSide_,
+                "Disk files (review only)\0Baseline: active FILE\0Candidate: active FILE\0");
+        }
         ui::SameLineIfFits(ImGui::CalcTextSize("Section-aware").x + ImGui::GetFrameHeight() + 12.0f * scale);
         ImGui::BeginDisabled(semanticMode_);
         ImGui::Checkbox("Section-aware", &sectionAware_);
@@ -1176,74 +1209,36 @@ void BinaryDiffTab::renderLoadZone(AppContext& ctx) {
 }
 
 void BinaryDiffTab::applySelectedSemanticTransfers(AppContext& ctx) {
-    size_t requested = 0;
-    for (bool selected : semanticProposalSelected_) if (selected) ++requested;
-    if (!requested) {
+    DocumentSemanticTransferSelection selection;
+    selection.source = semanticTransferSourceTicket_;
+    for (size_t i = 0; i < semanticProposalSelected_.size(); ++i)
+        if (semanticProposalSelected_[i]) selection.indices.push_back(i);
+    if (selection.indices.empty()) {
         semanticTransferStatus_ = "Select one or more metadata proposals first.";
         return;
     }
-    if (!ctx.staticBinary().loaded() || ctx.staticBinary().isMappedImage()) {
-        semanticTransferStatus_ = "Metadata can only be transferred into an open static binary project.";
-        return;
-    }
-    const DocumentResultIdentity activeIdentity =
-        currentDiffTargetIdentity(ctx);
-    if (!SameDocumentResultImage(semanticTransferTarget_, activeIdentity)) {
-        semanticTransferStatus_ =
-            "The selected transfer belongs to a different document or image revision.";
-        return;
-    }
-
-    const uint64_t activeHash = ctx.staticBinary().contentHash();
-    if (!activeHash || ctx.staticProject().hash != activeHash) {
-        semanticTransferStatus_ = "The active project identity does not match its binary.";
-        return;
-    }
-
+    const auto result = ctx.transferStaticSemanticMetadata(semanticTransferEditTicket_, selection, "semantic metadata transfer");
+    if (!result.edit.accepted()) { semanticTransferStatus_ = result.edit.error; return; }
     size_t applied = 0, unchanged = 0, rejected = 0;
-    const size_t count = (std::min)(semanticProposalSelected_.size(),
-                                    semanticDiff_.transferProposals.size());
-    for (size_t index = 0; index < count; ++index) {
-        if (!semanticProposalSelected_[index]) continue;
-        const MetadataTransferProposal& proposal = semanticDiff_.transferProposals[index];
-        const std::optional<SemanticImage>& target =
-            proposal.direction == MetadataTransferDirection::LeftToRight
-                ? semanticRight_ : semanticLeft_;
-        if (!target || target->contentIdentity != activeHash) {
-            ++rejected;
-            continue;
-        }
-
-        SemanticTransferApplyResult result = ApplySemanticTransferProposal(
-            ctx.staticProject(), activeHash, *target, proposal,
-            [&](uint64_t address) {
-                uint64_t fileOffset = 0;
-                return ctx.staticBinary().vaToOffset(address, fileOffset);
-            });
-        if (result.status == SemanticTransferStatus::Applied) {
-            ++applied;
-            semanticProposalSelected_[index] = false;
-        } else if (result.status == SemanticTransferStatus::Unchanged) {
-            ++unchanged;
-            semanticProposalSelected_[index] = false;
+    std::string firstRejection;
+    for (const auto& row : result.rows) {
+        if (row.result.status == SemanticTransferStatus::Applied || row.result.status == SemanticTransferStatus::Unchanged) {
+            if (row.result.status == SemanticTransferStatus::Applied) ++applied; else ++unchanged;
+            semanticProposalSelected_[row.index] = false;
         } else {
             ++rejected;
+            if (firstRejection.empty()) firstRejection = row.result.message;
         }
     }
-
-    if (applied) {
-        // Binary View mirrors these channels in tab-local maps. Signal it before
-        // marking the shared ProjectState dirty so a later tab switch cannot
-        // overwrite this user-approved transfer with stale local annotations.
-        ctx.projectAnnotationsExternallyChanged = true;
-        ctx.markProjectDirty();
-    }
+    if (result.edit.applied()) ctx.notifyDocumentProjectEdited();
+    semanticTransferEditTicket_ = ctx.staticDocumentEditTicket();
     semanticProposalSelectionCount_ = static_cast<size_t>(std::count(
         semanticProposalSelected_.begin(), semanticProposalSelected_.end(), true));
-    if (!semanticProposalSelectionCount_) semanticTransferTarget_ = {};
+    if (!semanticProposalSelectionCount_) { semanticTransferTarget_ = {}; semanticTransferSourceTicket_ = {}; }
     semanticTransferStatus_ = std::to_string(applied) + " applied, " +
-                              std::to_string(unchanged) + " already present, " +
-                              std::to_string(rejected) + " rejected.";
+        std::to_string(unchanged) + " already present, " + std::to_string(rejected) + " rejected.";
+    if (!firstRejection.empty()) semanticTransferStatus_ += " " + firstRejection;
+    if (result.edit.historyBarrier) semanticTransferStatus_ += " Undo history was cleared because this transfer exceeds its 8 MiB budget.";
 }
 
 void BinaryDiffTab::renderSemantic(AppContext& ctx) {
@@ -1273,8 +1268,8 @@ void BinaryDiffTab::renderSemantic(AppContext& ctx) {
                                                        : semanticDiff_.error.c_str());
         return;
     }
-    if (semanticProposalSelected_.size() != semanticDiff_.transferProposals.size()) {
-        semanticProposalSelected_.assign(semanticDiff_.transferProposals.size(), false);
+    if (semanticProposalSelected_.size() != semanticTransferSource_.proposals().size()) {
+        semanticProposalSelected_.assign(semanticTransferSource_.proposals().size(), false);
         semanticProposalSelectionCount_ = 0;
         semanticTransferTarget_ = {};
     }
@@ -1282,14 +1277,15 @@ void BinaryDiffTab::renderSemantic(AppContext& ctx) {
     const DocumentResultIdentity activeTransferIdentity =
         currentDiffTargetIdentity(ctx);
     if (semanticProposalSelectionCount_ &&
-        !SameDocumentResultImage(semanticTransferTarget_,
-                                 activeTransferIdentity)) {
+        (!SameDocumentResultImage(semanticTransferTarget_, activeTransferIdentity) ||
+         semanticTransferEditTicket_.revision != ctx.staticDocumentEditTicket().revision ||
+         !semanticTransferSourceTicket_.current())) {
         std::fill(semanticProposalSelected_.begin(),
                   semanticProposalSelected_.end(), false);
         semanticProposalSelectionCount_ = 0;
         semanticTransferTarget_ = {};
         semanticTransferStatus_ =
-            "Selection cleared because the active document or image changed.";
+            "Selection cleared because the document edit revision or source comparison changed.";
     }
 
     char semanticCounts[128]{};
@@ -1474,7 +1470,7 @@ void BinaryDiffTab::renderSemantic(AppContext& ctx) {
         }
 
         const std::string transferTitle = "Transfer metadata (" +
-                                          std::to_string(semanticDiff_.transferProposals.size()) + ")";
+                                          std::to_string(semanticTransferSource_.proposals().size()) + ")";
         if (ImGui::BeginTabItem(transferTitle.c_str())) {
             const uint64_t activeHash = ctx.staticBinary().loaded()
                                       ? ctx.staticBinary().contentHash() : 0;
@@ -1482,35 +1478,42 @@ void BinaryDiffTab::renderSemantic(AppContext& ctx) {
                                             ctx.staticProject().hash == activeHash &&
                                             !ctx.staticBinary().isMappedImage();
             ImGui::TextWrapped("Choose the metadata proposals to transfer into the active project, then apply the selection.");
-            if (semanticDiff_.transferProposals.empty())
+            ImGui::TextWrapped("Proposals show metadata captured when the comparison ran. Selected names and comments replace current target values; other function settings and existing bookmarks are preserved.");
+            if (semanticTransferSource_.proposals().empty())
                 ImGui::TextDisabled("No metadata transfer proposals are available for these files.");
             ImGui::BeginChild("SemanticTransfers", ImVec2(0, std::max(1.0f,
                                 ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 3)),
                               ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
             ImGuiListClipper transferClipper;
-            transferClipper.Begin(static_cast<int>(semanticDiff_.transferProposals.size()));
+            transferClipper.Begin(static_cast<int>(semanticTransferSource_.proposals().size()));
             while (transferClipper.Step()) for (int clippedIndex = transferClipper.DisplayStart;
                                                  clippedIndex < transferClipper.DisplayEnd;
                                                  ++clippedIndex) {
                 const size_t index = static_cast<size_t>(clippedIndex);
-                const MetadataTransferProposal& proposal = semanticDiff_.transferProposals[index];
-                const std::optional<SemanticImage>& target =
+                const MetadataTransferProposal& proposal = semanticTransferSource_.proposals()[index];
+                const auto& target =
                     proposal.direction == MetadataTransferDirection::LeftToRight
                         ? semanticRight_ : semanticLeft_;
                 const bool instructionMapped =
                     (proposal.kind != MetadataTransferKind::Comment &&
                      proposal.kind != MetadataTransferKind::Bookmark) ||
                     proposal.targetInstructionValid;
-                const bool eligible = activeProjectValid && target &&
-                                      target->contentIdentity == activeHash && instructionMapped;
+                const bool selectedSide = !semanticProposalSelectionCount_ || proposal.direction == semanticTransferSourceTicket_.direction();
+                const bool eligible = activeProjectValid && target && selectedSide &&
+                                      target->contentIdentity == activeHash && instructionMapped &&
+                                      semanticTransferSource_.ticket(proposal.direction).matchesTarget(
+                                          ctx.staticDocumentEditTicket(), ctx.staticDecoderConfig());
                 ImGui::PushID(static_cast<int>(index));
                 bool selected = semanticProposalSelected_[index];
                 ImGui::BeginDisabled(!eligible);
                 if (ImGui::Checkbox("##selected", &selected)) {
                     semanticProposalSelected_[index] = selected;
                     if (selected) {
-                        if (!semanticProposalSelectionCount_)
+                        if (!semanticProposalSelectionCount_) {
                             semanticTransferTarget_ = activeTransferIdentity;
+                            semanticTransferEditTicket_ = ctx.staticDocumentEditTicket();
+                            semanticTransferSourceTicket_ = semanticTransferSource_.ticket(proposal.direction);
+                        }
                         ++semanticProposalSelectionCount_;
                     } else if (semanticProposalSelectionCount_) {
                         --semanticProposalSelectionCount_;
@@ -1529,7 +1532,8 @@ void BinaryDiffTab::renderSemantic(AppContext& ctx) {
                     ImGui::SameLine();
                     ImGui::TextColored(theme::col::warn(), "%s",
                         !instructionMapped ? "(no matched target instruction)"
-                                           : "(target is not the active project)");
+                        : !selectedSide ? "(selection is bound to the other target side)"
+                                        : "(choose this transfer target and recompute with its document active)");
                 }
                 if (ImGui::IsItemHovered() && !proposal.value.empty())
                     ImGui::SetTooltip("%s", proposal.value.c_str());

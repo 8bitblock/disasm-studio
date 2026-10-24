@@ -65,6 +65,22 @@ public:
 
     bool empty() const { return items_.empty() || totalRows() == 0; }
     size_t itemCount() const { return items_.size(); }
+    size_t retainedStorageBytes() const {
+        size_t bytes = sizeof(*this);
+        const auto add = [&](size_t capacity, size_t element) {
+            constexpr size_t maximum = (std::numeric_limits<size_t>::max)();
+            if (!capacity || bytes == maximum) return;
+            constexpr size_t allocationAllowance = 2 * sizeof(void*);
+            if (capacity > (maximum - allocationAllowance) / element) { bytes = maximum; return; }
+            const size_t buffer = capacity * element + allocationAllowance;
+            bytes = buffer > maximum - bytes ? maximum : bytes + buffer;
+        };
+        add(items_.capacity(), sizeof(VirtualListingItem));
+        add(bit_.capacity(), sizeof(uint64_t));
+        add(addressOrder_.capacity(), sizeof(size_t));
+        add(addressPrefixMaxEnd_.capacity(), sizeof(uint64_t));
+        return bytes;
+    }
     uint64_t totalRows() const { return prefixRows(items_.size()); }
     uint64_t rows(size_t item) const { return item < items_.size() ? items_[item].rows : 0; }
     uint64_t rowOfItem(size_t item) const { return prefixRows(std::min(item, items_.size())); }

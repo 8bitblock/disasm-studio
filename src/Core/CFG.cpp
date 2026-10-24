@@ -133,17 +133,28 @@ ControlFlowGraph BuildCFG(const uint8_t* code, size_t size, uint64_t va,
                           const DirectTargetResolver& resolveDirectTarget) {
     ControlFlowGraph g;
     g.funcStart = va;
-    if (!code || !size) return g;
+    g.roots = { va };
+    auto incomplete = [&](CFGDiagnosticKind kind, std::string reason,
+                          uint64_t address = 0, bool addressValid = false) {
+        if (g.complete) g.incompleteReason = reason;
+        g.complete = false;
+        g.diagnostics.push_back({kind, std::move(reason), address, addressValid});
+    };
+    if (!code || !size) {
+        incomplete(CFGDiagnosticKind::MissingChunk,
+                   "owned entry has no readable instruction bytes", va, true);
+        return g;
+    }
     const size_t requestedSize = size;
     size = ClampAddressableBytes(va, size);
     if (!size) {
-        g.complete = false;
-        g.incompleteReason = "address range is not representable";
+        incomplete(CFGDiagnosticKind::ClippedInput,
+                   "address range is not representable", va, true);
         return g;
     }
     if (size != requestedSize) {
-        g.complete = false;
-        g.incompleteReason = "address range was clamped";
+        incomplete(CFGDiagnosticKind::ClippedInput,
+                   "address range was clamped", va, true);
     }
 
     // 1. Linear decode of the window.
@@ -152,14 +163,20 @@ ControlFlowGraph BuildCFG(const uint8_t* code, size_t size, uint64_t va,
     while (off < size && lin.size() < maxInsns) {
         uint64_t atVA = 0;
         if (!CheckedAddressAdd(va, static_cast<uint64_t>(off), atVA)) {
-            g.complete = false; g.incompleteReason = "instruction address overflow"; break;
+            incomplete(CFGDiagnosticKind::AddressOverflow,
+                       "instruction address overflow", va, true);
+            break;
         }
         Instruction in;
         if (!dis.decodeOne(code + off, size - off, atVA, in)) {
-            g.complete = false; g.incompleteReason = "decoder stopped before the end of the window"; break;
+            incomplete(CFGDiagnosticKind::DecodeFailure,
+                       "decoder stopped before the end of the window", atVA, true);
+            break;
         }
         if (!in.length || in.length > size - off) {
-            g.complete = false; g.incompleteReason = "decoder returned an invalid instruction length"; break;
+            incomplete(CFGDiagnosticKind::InvalidInstruction,
+                       "decoder returned an invalid instruction length", atVA, true);
+            break;
         }
         // A decoder is required to describe the address it was asked to decode.
         // Normalize here as a final containment boundary for custom/test engines.
@@ -170,8 +187,9 @@ ControlFlowGraph BuildCFG(const uint8_t* code, size_t size, uint64_t va,
         // still continue (functions have multiple rets); the maxInsns/size caps.
     }
     if (off < size && lin.size() >= maxInsns) {
-        g.complete = false;
-        g.incompleteReason = "instruction budget exhausted";
+        incomplete(CFGDiagnosticKind::InstructionLimit,
+                   "instruction budget exhausted",
+                   SaturatingAddressAdd(va, off), true);
     }
     g.decodedBytes = off;
     g.decodedInstructions = lin.size();
@@ -206,8 +224,9 @@ ControlFlowGraph BuildCFG(const uint8_t* code, size_t size, uint64_t va,
             --remaining;
         }
         if (remaining) {
-            g.complete = false;
-            g.incompleteReason = "a control-transfer delay slot is missing from the decode window";
+            incomplete(CFGDiagnosticKind::MissingDelaySlot,
+                       "a control-transfer delay slot is missing from the decode window",
+                       lin[transferIndex].address, true);
             return false;
         }
         return CheckedAddressAdd(lin[finalIndex].address, lin[finalIndex].length, address);
@@ -228,16 +247,17 @@ ControlFlowGraph BuildCFG(const uint8_t* code, size_t size, uint64_t va,
             if (directTargetOf(in, directTarget)) continue;             // direct jmp: handled normally
             ResolvedJumpTable resolved = resolveTable(in);
             if (resolved.truncated) {
-                if (g.complete) {
-                    g.incompleteReason = "jump-table recovery reached its entry cap";
-                    if (!resolved.evidence.empty())
-                        g.incompleteReason += " (" + resolved.evidence + ")";
-                }
-                g.complete = false;
+                std::string reason = "jump-table recovery reached its entry cap";
+                if (!resolved.evidence.empty()) reason += " (" + resolved.evidence + ")";
+                incomplete(CFGDiagnosticKind::JumpTableLimit, std::move(reason),
+                           in.address, true);
             }
-            std::vector<uint64_t> kept;
-            for (uint64_t t : resolved.targets) if (idx.count(t)) kept.push_back(t);
-            if (!kept.empty()) tables[in.address] = std::move(kept);
+            for (uint64_t target : resolved.targets)
+                if (!idx.count(target))
+                    incomplete(CFGDiagnosticKind::ExternalTarget,
+                               "a resolved switch target is outside the supplied decode window",
+                               target, true);
+            if (!resolved.targets.empty()) tables[in.address] = std::move(resolved.targets);
         }
     }
 
@@ -257,17 +277,36 @@ ControlFlowGraph BuildCFG(const uint8_t* code, size_t size, uint64_t va,
             AddressInSpan(va, decodedBytes, directTarget))
             leaders.insert(directTarget);
         if (!in.switchInfo.cases.empty() || in.switchInfo.defaultTargetValid) {
-            for (const auto& c : in.switchInfo.cases)
-                if (c.targetValid && AddressInSpan(va, decodedBytes, c.target)) leaders.insert(c.target);
-            if (in.switchInfo.defaultTargetValid &&
-                AddressInSpan(va, decodedBytes, in.switchInfo.defaultTarget))
-                leaders.insert(in.switchInfo.defaultTarget);
+            for (const auto& c : in.switchInfo.cases) {
+                if (!c.targetValid) {
+                    incomplete(CFGDiagnosticKind::MissingTarget,
+                               "a switch case has no valid target", in.address, true);
+                } else if (idx.count(c.target)) {
+                    leaders.insert(c.target);
+                } else {
+                    incomplete(CFGDiagnosticKind::ExternalTarget,
+                               "a switch case target is outside the supplied decode window",
+                               c.target, true);
+                }
+            }
+            if (in.switchInfo.defaultTargetValid) {
+                if (idx.count(in.switchInfo.defaultTarget)) leaders.insert(in.switchInfo.defaultTarget);
+                else incomplete(CFGDiagnosticKind::ExternalTarget,
+                                "a switch default target is outside the supplied decode window",
+                                in.switchInfo.defaultTarget, true);
+            }
         } else {
-            for (uint64_t t : in.extraTargets)                  // legacy encoded switch cases
-                if (AddressInSpan(va, decodedBytes, t)) leaders.insert(t);
+            for (uint64_t t : in.extraTargets) {                // legacy encoded switch cases
+                if (idx.count(t)) leaders.insert(t);
+                else incomplete(CFGDiagnosticKind::ExternalTarget,
+                                "an encoded switch target is outside the supplied decode window",
+                                t, true);
+            }
         }
     }
-    for (const auto& t : tables) for (uint64_t tgt : t.second) leaders.insert(tgt);
+    for (const auto& t : tables)
+        for (uint64_t tgt : t.second)
+            if (idx.count(tgt)) leaders.insert(tgt);
 
     // 3. Build blocks spanning [leader, nextLeader) until a block-ender.
     std::vector<uint64_t> ls(leaders.begin(), leaders.end()); // sorted ascending
@@ -294,8 +333,9 @@ ControlFlowGraph BuildCFG(const uint8_t* code, size_t size, uint64_t va,
                     --remaining;
                 }
                 if (remaining) {
-                    g.complete = false;
-                    g.incompleteReason = "a control-transfer delay slot is missing from the decode window";
+                    incomplete(CFGDiagnosticKind::MissingDelaySlot,
+                               "a control-transfer delay slot is missing from the decode window",
+                               b.insns[b.transferIndex].address, true);
                 }
                 ++k;
                 break;
@@ -314,13 +354,25 @@ ControlFlowGraph BuildCFG(const uint8_t* code, size_t size, uint64_t va,
     for (auto& b : g.blocks) {
         if (b.insns.empty()) continue;
         const Instruction& transfer = BlockTransferInstruction(b);
+        auto fallthrough = [&]() {
+            uint64_t target = 0;
+            const Instruction& last = b.insns.back();
+            if (!CheckedAddressAdd(last.address, last.length, target)) {
+                incomplete(CFGDiagnosticKind::AddressOverflow,
+                           "a fallthrough address is not representable", last.address, true);
+                return;
+            }
+            b.fallthroughTarget = target;
+            b.fallthroughTargetValid = true;
+            auto f = blockOf.find(target);
+            if (f != blockOf.end()) b.succ.push_back(f->second);
+            else incomplete(CFGDiagnosticKind::TruncatedOwnership,
+                            "an ordinary fallthrough leaves the supplied decode window",
+                            target, true);
+        };
         if (b.transferIndex >= b.insns.size()) {
             // Straight-line fallthrough into the next block.
-            uint64_t fall = 0;
-            if (CheckedAddressAdd(b.insns.back().address, b.insns.back().length, fall)) {
-                auto f = blockOf.find(fall);
-                if (f != blockOf.end()) b.succ.push_back(f->second);
-            }
+            fallthrough();
             continue;
         }
         b.isReturn = isRet(transfer);
@@ -381,11 +433,13 @@ ControlFlowGraph BuildCFG(const uint8_t* code, size_t size, uint64_t va,
         if (directTargetOf(transfer, directTarget)) {
             auto t = blockOf.find(directTarget);
             if (t != blockOf.end()) b.succ.push_back(t->second);
+            else if (InstructionEndsBlock(transfer) && !InstructionIsReturn(transfer) &&
+                     !InstructionIsSubroutineReturn(transfer))
+                incomplete(CFGDiagnosticKind::ExternalTarget,
+                           "an explicit branch target is outside the supplied decode window",
+                           directTarget, true);
         }
-        if (!b.isUncond) { // conditional branch also falls through
-            auto f = blockOf.find(b.end);
-            if (f != blockOf.end()) b.succ.push_back(f->second);
-        }
+        if (!b.isUncond) fallthrough(); // conditional branch also falls through
     }
     pruneUnreachableBlocks(g, {va});
     return g;
@@ -397,16 +451,18 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
                           const NoreturnCallResolver& resolveNoreturnCall,
                           const DirectTargetResolver& resolveDirectTarget) {
     ControlFlowGraph g;
-    if (chunks.empty()) {
+    auto incomplete = [&](CFGDiagnosticKind kind, std::string reason,
+                          uint64_t address = 0, bool addressValid = false) {
+        if (g.complete) g.incompleteReason = reason;
         g.complete = false;
-        g.incompleteReason = "no function chunks were supplied";
+        g.diagnostics.push_back({kind, std::move(reason), address, addressValid});
+    };
+    if (chunks.empty()) {
+        incomplete(CFGDiagnosticKind::MissingChunk,
+                   "no function chunks were supplied");
         return g;
     }
     g.funcStart = chunks.front().va;
-    auto incomplete = [&](const char* reason) {
-        if (g.complete) g.incompleteReason = reason;
-        g.complete = false;
-    };
 
     struct Node { Instruction in; size_t chunk = 0; };
     std::vector<Node> nodes;
@@ -417,15 +473,26 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
     std::vector<ChunkRange> ranges(chunks.size());
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
         const CFGCodeChunk& chunk = chunks[ci];
-        if (!chunk.data || !chunk.size) { incomplete("an empty or unmapped function chunk was supplied"); continue; }
+        if (!chunk.data || !chunk.size) {
+            incomplete(CFGDiagnosticKind::MissingChunk,
+                       "an empty or unmapped function chunk was supplied", chunk.va, true);
+            continue;
+        }
         const size_t addressable = ClampAddressableBytes(chunk.va, chunk.size);
-        if (!addressable) { incomplete("a function chunk has no representable address range"); continue; }
-        if (addressable != chunk.size) incomplete("a function chunk address range was clamped");
+        if (!addressable) {
+            incomplete(CFGDiagnosticKind::ClippedInput,
+                       "a function chunk has no representable address range", chunk.va, true);
+            continue;
+        }
+        if (addressable != chunk.size)
+            incomplete(CFGDiagnosticKind::ClippedInput,
+                       "a function chunk address range was clamped", chunk.va, true);
         ranges[ci] = { chunk.va, SaturatingAddressAdd(chunk.va, addressable) };
         for (size_t prior = 0; prior < ci; ++prior) {
             if (ranges[prior].begin == ranges[prior].end) continue;
             if (ranges[ci].begin < ranges[prior].end && ranges[prior].begin < ranges[ci].end)
-                incomplete("function chunks have overlapping address ranges");
+                incomplete(CFGDiagnosticKind::OverlappingChunk,
+                           "function chunks have overlapping address ranges", chunk.va, true);
         }
         if (nodes.size() >= maxInsns) { budgetExhausted = true; break; }
 
@@ -433,14 +500,21 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
         while (off < addressable && nodes.size() < maxInsns) {
             uint64_t atVA = 0;
             if (!CheckedAddressAdd(chunk.va, static_cast<uint64_t>(off), atVA)) {
-                incomplete("instruction address overflow in a function chunk"); break;
+                incomplete(CFGDiagnosticKind::AddressOverflow,
+                           "instruction address overflow in a function chunk", chunk.va, true);
+                break;
             }
             Instruction in;
             if (!dis.decodeOne(chunk.data + off, addressable - off, atVA, in)) {
-                incomplete("decoder stopped before the end of a function chunk"); break;
+                incomplete(CFGDiagnosticKind::DecodeFailure,
+                           "decoder stopped before the end of a function chunk", atVA, true);
+                break;
             }
             if (!in.length || in.length > addressable - off) {
-                incomplete("decoder returned an invalid instruction length in a function chunk"); break;
+                incomplete(CFGDiagnosticKind::InvalidInstruction,
+                           "decoder returned an invalid instruction length in a function chunk",
+                           atVA, true);
+                break;
             }
             in.address = atVA;
             if (!chunkHasInstruction[ci]) { chunkFirst[ci] = atVA; chunkHasInstruction[ci] = 1; }
@@ -450,7 +524,9 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
         g.decodedBytes += off;
         if (off < addressable && nodes.size() >= maxInsns) { budgetExhausted = true; break; }
     }
-    if (budgetExhausted) incomplete("instruction budget exhausted while decoding function chunks");
+    if (budgetExhausted)
+        incomplete(CFGDiagnosticKind::InstructionLimit,
+                   "instruction budget exhausted while decoding function chunks");
     g.decodedInstructions = nodes.size();
     if (nodes.empty()) return g;
 
@@ -463,7 +539,9 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
     unique.reserve(nodes.size());
     for (Node& node : nodes) {
         if (!unique.empty() && unique.back().in.address == node.in.address) {
-            incomplete("function chunks overlap at an instruction address");
+            incomplete(CFGDiagnosticKind::OverlappingChunk,
+                       "function chunks overlap at an instruction address",
+                       node.in.address, true);
             continue;
         }
         unique.push_back(std::move(node));
@@ -498,7 +576,9 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
         while (remaining) {
             uint64_t expected = 0;
             if (!contiguousNext(finalIndex, expected)) {
-                incomplete("a control-transfer delay slot is missing from its function chunk");
+                incomplete(CFGDiagnosticKind::MissingDelaySlot,
+                           "a control-transfer delay slot is missing from its function chunk",
+                           nodes[transferIndex].in.address, true);
                 return false;
             }
             ++finalIndex; --remaining;
@@ -517,14 +597,16 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
             if (resolved.truncated) {
                 std::string reason = "jump-table recovery reached its entry cap";
                 if (!resolved.evidence.empty()) reason += " (" + resolved.evidence + ")";
-                incomplete(reason.c_str());
+                incomplete(CFGDiagnosticKind::JumpTableLimit, std::move(reason),
+                           in.address, true);
             }
-            std::vector<uint64_t> kept;
             for (uint64_t target : resolved.targets) {
-                if (idx.count(target)) kept.push_back(target);
-                else incomplete("a resolved switch target is outside the supplied function chunks");
+                if (!idx.count(target))
+                    incomplete(CFGDiagnosticKind::ExternalTarget,
+                               "a resolved switch target is outside the supplied function chunks",
+                               target, true);
             }
-            if (!kept.empty()) tables[in.address] = std::move(kept);
+            if (!resolved.targets.empty()) tables[in.address] = std::move(resolved.targets);
         }
     }
 
@@ -545,25 +627,41 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
             if (idx.count(target)) leaders.insert(target);
             else if (InstructionEndsBlock(in) && !InstructionIsReturn(in) &&
                      !InstructionIsSubroutineReturn(in))
-                incomplete("an explicit branch target is outside the supplied function chunks");
+                incomplete(CFGDiagnosticKind::ExternalTarget,
+                           "an explicit branch target is outside the supplied function chunks",
+                           target, true);
         }
         if (!in.switchInfo.cases.empty() || in.switchInfo.defaultTargetValid) {
             for (const auto& c : in.switchInfo.cases) {
-                if (!c.targetValid || !idx.count(c.target)) incomplete("a switch case target is missing from the supplied function chunks");
-                else leaders.insert(c.target);
+                if (!c.targetValid)
+                    incomplete(CFGDiagnosticKind::MissingTarget,
+                               "a switch case target is missing from the supplied function chunks",
+                               in.address, true);
+                else if (!idx.count(c.target))
+                    incomplete(CFGDiagnosticKind::ExternalTarget,
+                               "a switch case target is outside the supplied function chunks",
+                               c.target, true);
+                else
+                    leaders.insert(c.target);
             }
             if (in.switchInfo.defaultTargetValid) {
                 if (idx.count(in.switchInfo.defaultTarget)) leaders.insert(in.switchInfo.defaultTarget);
-                else incomplete("a switch default target is outside the supplied function chunks");
+                else incomplete(CFGDiagnosticKind::ExternalTarget,
+                                "a switch default target is outside the supplied function chunks",
+                                in.switchInfo.defaultTarget, true);
             }
         } else {
             for (uint64_t t : in.extraTargets) {
                 if (idx.count(t)) leaders.insert(t);
-                else incomplete("an encoded switch target is outside the supplied function chunks");
+                else incomplete(CFGDiagnosticKind::ExternalTarget,
+                                "an encoded switch target is outside the supplied function chunks",
+                                t, true);
             }
         }
     }
-    for (const auto& table : tables) for (uint64_t target : table.second) leaders.insert(target);
+    for (const auto& table : tables)
+        for (uint64_t target : table.second)
+            if (idx.count(target)) leaders.insert(target);
 
     for (uint64_t leader : leaders) {
         auto found = idx.find(leader);
@@ -603,7 +701,10 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
     auto entryBlock = std::find_if(g.blocks.begin(), g.blocks.end(), [&](const BasicBlock& block) {
         return block.start == g.funcStart;
     });
-    if (entryBlock == g.blocks.end()) incomplete("the function entry is not decoded in the supplied chunks");
+    if (entryBlock == g.blocks.end())
+        incomplete(CFGDiagnosticKind::MissingChunk,
+                   "the function entry is not decoded in the supplied chunks",
+                   g.funcStart, true);
     else if (entryBlock != g.blocks.begin()) std::rotate(g.blocks.begin(), entryBlock, entryBlock + 1);
 
     std::unordered_map<uint64_t, size_t> blockOf;
@@ -620,8 +721,25 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
                 block.succ.push_back(it->second);
         };
         auto fallthrough = [&]() {
-            auto it = blockOf.find(block.end);
-            if (it != blockOf.end() && chunkOf[block.end] == ownerChunk) block.succ.push_back(it->second);
+            uint64_t target = 0;
+            const Instruction& last = block.insns.back();
+            if (!CheckedAddressAdd(last.address, last.length, target)) {
+                incomplete(CFGDiagnosticKind::AddressOverflow,
+                           "a function-chunk fallthrough address is not representable",
+                           last.address, true);
+                return;
+            }
+            block.fallthroughTarget = target;
+            block.fallthroughTargetValid = true;
+            auto it = blockOf.find(target);
+            if (it != blockOf.end() && chunkOf[target] == ownerChunk) {
+                if (std::find(block.succ.begin(), block.succ.end(), it->second) == block.succ.end())
+                    block.succ.push_back(it->second);
+            } else {
+                incomplete(CFGDiagnosticKind::TruncatedOwnership,
+                           "an ordinary fallthrough leaves its supplied function chunk",
+                           target, true);
+            }
         };
         if (block.transferIndex >= block.insns.size()) { fallthrough(); continue; }
         block.isReturn = isRet(transfer);
@@ -669,6 +787,7 @@ ControlFlowGraph BuildCFG(const std::vector<CFGCodeChunk>& chunks,
     roots.reserve(chunks.size());
     for (size_t ci = 0; ci < chunks.size(); ++ci)
         if (chunkHasInstruction[ci]) roots.push_back(chunkFirst[ci]);
+    g.roots = roots;
     pruneUnreachableBlocks(g, roots);
     return g;
 }

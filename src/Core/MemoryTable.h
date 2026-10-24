@@ -93,6 +93,7 @@ struct MemoryTableModuleView {
     std::string path;
     uint64_t base = 0;
     uint64_t size = 0; // zero means unknown
+    uint64_t loadGeneration = 0; // native write consumers retain this captured mapping incarnation
 };
 
 using MemoryTableReader =

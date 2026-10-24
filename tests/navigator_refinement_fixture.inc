@@ -1,6 +1,8 @@
 // Exercise actual navigator rendering, selection fills, scroll geometry and
 // keyboard input. Synthetic LIVE ownership never attaches to a real process.
-static void checkNavigatorRefinement(const std::string& path) {
+static void checkNavigatorRefinement(const std::string& path) { return ds::NavigationUiFixtureAccess::checkNavigatorRefinement(path); }
+
+void ds::NavigationUiFixtureAccess::checkNavigatorRefinement(const std::string& path) {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
@@ -47,36 +49,38 @@ static void checkNavigatorRefinement(const std::string& path) {
         return top == FLT_MAX ? -1.0f : (top + bottom) * 0.5f;
     };
 
-    f.tab->setStaticCursor(4); // internal instruction, not the entry address
+    f.tab->setStaticCursor(ds::ImageVA{4}); // internal instruction, not the entry address
     settle();
     const float entryY = selectedRowY();
     CHECK(entryY >= 0.0f);
-    f.tab->setStaticCursor(18);
+    f.tab->setStaticCursor(ds::ImageVA{18});
     settle();
     CHECK(selectedRowY() > entryY);
     for (uint64_t outside : {uint64_t{8}, uint64_t{24}, uint64_t{0x200010}}) {
-        f.tab->setStaticCursor(outside);
+        f.tab->setStaticCursor(ds::ImageVA{outside});
         settle();
         CHECK(selectedRowY() < 0.0f);
     }
-    f.tab->setStaticCursor(0x200008); // owned chunk far beyond intervening entries
+    f.tab->setStaticCursor(ds::ImageVA{0x200008}); // owned chunk far beyond intervening entries
     settle();
     CHECK(std::fabs(selectedRowY() - entryY) <= 1.0f);
     f.tab->cursorValid_ = false;
     settle();
     CHECK(selectedRowY() < 0.0f);
-    f.tab->setStaticCursor(0); // VA zero remains a valid function entry
+    f.tab->setStaticCursor(ds::ImageVA{0}); // VA zero remains a valid function entry
     settle();
     CHECK(std::fabs(selectedRowY() - entryY) <= 1.0f);
     f.tab->restoreNavigationLocation(
-        {16, true, DocumentView::Hex, DocumentAddressSpace::FileOffset});
+        DocumentLocation{FileOffset{16}});
     settle(); // an offset restored from history has no mapped VA yet
     CHECK(selectedRowY() < 0.0f);
-    f.tab->selectFileOffset(f.ctx, 4);
+    f.tab->selectFileOffset(f.ctx, ds::FileOffset{4});
     settle(); // selection resolves the file-backed VA before highlighting
     CHECK(std::fabs(selectedRowY() - entryY) <= 1.0f);
 
-    f.tab->setLiveCursor(16); // equal numeric addresses do not prove FILE ownership
+    f.detached.state = DbgState::Paused;
+    f.detached.pid = 77; f.detached.sessionGeneration = 123;
+    f.tab->setLiveCursor(ds::RuntimeVA{16}, f.tab->frameLiveTarget()); // equal numeric addresses do not prove FILE ownership
     settle();
     CHECK(selectedRowY() < 0.0f);
     f.detached.state = DbgState::Paused;
@@ -95,7 +99,7 @@ static void checkNavigatorRefinement(const std::string& path) {
     // Suppress first-attach auto-scan: this test renders an already chosen FILE source.
     f.tab->stringsAutoPid_ = f.detached.pid;
     f.tab->stringsAutoSessionGeneration_ = f.detached.sessionGeneration;
-    f.tab->setLiveCursor(module.base + 4);
+    f.tab->setLiveCursor(ds::RuntimeVA{module.base + 4}, f.tab->frameLiveTarget());
     settle();
     CHECK(std::fabs(selectedRowY() - entryY) <= 1.0f);
     ++f.detached.modules[0].loadGeneration;
@@ -103,7 +107,7 @@ static void checkNavigatorRefinement(const std::string& path) {
     CHECK(selectedRowY() < 0.0f);
     f.detached = DbgSnapshot{};
     f.ctx.invalidateStaticDebugImageIdentity();
-    f.tab->setStaticCursor(4);
+    f.tab->setStaticCursor(ds::ImageVA{4});
 
     // The visible category chips filter actual function provenance without
     // changing the selected FILE location or losing the unfiltered inventory.

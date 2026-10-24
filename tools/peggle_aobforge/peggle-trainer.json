@@ -1,0 +1,843 @@
+{
+  "version": 4,
+  "name": "Peggle Deluxe",
+  "target": "popcapgame1.exe",
+  "features": [
+    {
+      "name": "Infinite balls",
+      "category": "Balls & shots",
+      "description": "Firing no longer uses a ball. Skips the IncNumBalls(-1) call at the start of each shot; balls you win are still added.",
+      "kind": "toggle",
+      "hotkey": 1,
+      "patches": [
+        {
+          "pattern": "6A 00 83 CF FF 57 8B CE E8 EF 2A FF FF C7 86 3C",
+          "module": "popcapgame1.exe",
+          "offset": 8,
+          "replacement": "83 C4 0C 66 90",
+          "expectedOriginal": "E8 EF 2A FF FF",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        }
+      ]
+    },
+    {
+      "name": "Free ball every shot",
+      "category": "Balls & shots",
+      "description": "The 25,000-point free ball threshold becomes 1 point, so your first scoring hit of every shot awards a free ball.",
+      "kind": "toggle",
+      "hotkey": 2,
+      "patches": [
+        {
+          "pattern": "C7 45 F0 A8 61 00 00 C7 45 F4 F8 24 01 00 C7 45",
+          "module": "popcapgame1.exe",
+          "offset": 3,
+          "replacement": "01 00 00 00",
+          "expectedOriginal": "A8 61 00 00",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        }
+      ]
+    },
+    {
+      "name": "Add balls",
+      "category": "Balls & shots",
+      "description": "Adds balls to the current player right now.",
+      "kind": "action",
+      "hotkey": 3,
+      "patches": [
+        {
+          "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+          "module": "popcapgame1.exe",
+          "offset": 1,
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false,
+          "pointerWidth": 4,
+          "allowOutsideModule": true,
+          "pointerOffsets": [
+            0,
+            1976,
+            340,
+            380
+          ],
+          "valueType": "int32",
+          "indexOffset": 296,
+          "indexScale": 4,
+          "indexMax": 1,
+          "operation": "add",
+          "valueText": "{amount}"
+        }
+      ],
+      "parameters": [
+        {
+          "id": "amount",
+          "label": "Balls",
+          "type": "integer",
+          "default": "5",
+          "min": "1",
+          "max": "99"
+        }
+      ]
+    },
+    {
+      "name": "Powerups never run out",
+      "category": "Powerups",
+      "description": "Master powers (Super Guide, Flippers, Pyramid, Zen Ball, Fireball, Spooky Ball...) and Lucky Spin's Triple Score and Magic Hat keep all their remaining turns.",
+      "kind": "toggle",
+      "hotkey": 4,
+      "patches": [
+        {
+          "pattern": "8C 8E D4 01 00 00 7E 03 83 01 FF 8B 96 28 01 00",
+          "module": "popcapgame1.exe",
+          "offset": 8,
+          "replacement": "0F 1F 00",
+          "expectedOriginal": "83 01 FF",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        },
+        {
+          "pattern": "58 5F 74 07 C6 46 68 01 83 00 FF 8B 96 28 01 00",
+          "module": "popcapgame1.exe",
+          "offset": 8,
+          "replacement": "0F 1F 00",
+          "expectedOriginal": "83 00 FF",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        },
+        {
+          "pattern": "96 60 74 07 C6 46 69 01 83 00 FF 5E C3 CC CC CC",
+          "module": "popcapgame1.exe",
+          "offset": 8,
+          "replacement": "0F 1F 00",
+          "expectedOriginal": "83 00 FF",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        }
+      ]
+    },
+    {
+      "name": "Always-on powerup",
+      "category": "Powerups",
+      "description": "The chosen power is active on every turn, starting next turn. Uses the game's built-in permanent-powerup slot; switching off lets it expire after the current turn.",
+      "kind": "toggle",
+      "hotkey": 5,
+      "patches": [
+        {
+          "pattern": "8B F1 8B 86 28 01 00 00 8B 8C 86 CC 01 00 00 85 C9 74 0E 8D 04 48 C7 84 86 D4 01 00 00 E8 03 00 00",
+          "module": "popcapgame1.exe",
+          "offset": 8,
+          "replacement": "B9 {power:u32} 66 90 85 C9 74 0E 8D 04 48 C7 84 86 D4 01 00 00 02 00 00 00",
+          "expectedOriginal": "8B 8C 86 CC 01 00 00 85 C9 74 0E 8D 04 48 C7 84 86 D4 01 00 00 E8 03 00 00",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        }
+      ],
+      "parameters": [
+        {
+          "id": "power",
+          "label": "Power",
+          "type": "choice",
+          "default": "7",
+          "choices": [
+            {
+              "label": "Super Guide",
+              "value": "1"
+            },
+            {
+              "label": "Flippers",
+              "value": "2"
+            },
+            {
+              "label": "Pyramid (bonus bucket)",
+              "value": "4"
+            },
+            {
+              "label": "Spooky Ball",
+              "value": "6"
+            },
+            {
+              "label": "Zen Ball",
+              "value": "7"
+            },
+            {
+              "label": "Fireball",
+              "value": "12"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Green pegs give",
+      "category": "Powerups",
+      "description": "Green pegs award the chosen power instead of your master's. Lucky Spin's Random Powerup is unaffected.",
+      "kind": "toggle",
+      "hotkey": 6,
+      "patches": [
+        {
+          "pattern": "75 10 8B 87 28 01 00 00 8B 8C 87 C4 01 00 00 89",
+          "module": "popcapgame1.exe",
+          "offset": 8,
+          "replacement": "B9 {power:u32} 66 90",
+          "expectedOriginal": "8B 8C 87 C4 01 00 00",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        }
+      ],
+      "parameters": [
+        {
+          "id": "power",
+          "label": "Power",
+          "type": "choice",
+          "default": "12",
+          "choices": [
+            {
+              "label": "Super Guide",
+              "value": "1"
+            },
+            {
+              "label": "Flippers",
+              "value": "2"
+            },
+            {
+              "label": "Multiball",
+              "value": "3"
+            },
+            {
+              "label": "Pyramid (bonus bucket)",
+              "value": "4"
+            },
+            {
+              "label": "Space Blast",
+              "value": "5"
+            },
+            {
+              "label": "Spooky Ball",
+              "value": "6"
+            },
+            {
+              "label": "Zen Ball",
+              "value": "7"
+            },
+            {
+              "label": "Shot Extender",
+              "value": "8"
+            },
+            {
+              "label": "Flower Power",
+              "value": "9"
+            },
+            {
+              "label": "Fireball",
+              "value": "12"
+            },
+            {
+              "label": "Lucky Spin",
+              "value": "13"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Lucky Spin always lands on",
+      "category": "Powerups",
+      "description": "Every Lucky Spin result becomes the chosen prize. The wheel animation is unchanged, so the pointer may stop elsewhere.",
+      "kind": "toggle",
+      "hotkey": 7,
+      "patches": [
+        {
+          "pattern": "CC CC CC CC CC 55 8B EC 8B 45 08 83 F8 03 56 8B F1 0F 87 BD 00 00 00",
+          "module": "popcapgame1.exe",
+          "offset": 8,
+          "replacement": "B8 {result:u32} 89 45 08 56 8B F1 0F 1F 40 00",
+          "expectedOriginal": "8B 45 08 83 F8 03 56 8B F1 0F 87 BD 00 00 00",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        }
+      ],
+      "parameters": [
+        {
+          "id": "result",
+          "label": "Prize",
+          "type": "choice",
+          "default": "3",
+          "choices": [
+            {
+              "label": "Extra Ball",
+              "value": "3"
+            },
+            {
+              "label": "Score Tripler",
+              "value": "2"
+            },
+            {
+              "label": "Magic Hat",
+              "value": "1"
+            },
+            {
+              "label": "Random Powerup",
+              "value": "0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Add Zen Ball charges",
+      "category": "Powerups",
+      "description": "Adds Zen Ball charges now. A charge makes your next shot a Zen shot; one charge is used per turn.",
+      "kind": "action",
+      "hotkey": 8,
+      "patches": [
+        {
+          "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+          "module": "popcapgame1.exe",
+          "offset": 1,
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false,
+          "pointerWidth": 4,
+          "allowOutsideModule": true,
+          "pointerOffsets": [
+            0,
+            1976,
+            340,
+            524
+          ],
+          "valueType": "int32",
+          "indexOffset": 296,
+          "indexScale": 4,
+          "indexMax": 1,
+          "operation": "add",
+          "valueText": "{amount}"
+        }
+      ],
+      "parameters": [
+        {
+          "id": "amount",
+          "label": "Charges",
+          "type": "integer",
+          "default": "1",
+          "min": "1",
+          "max": "20"
+        }
+      ]
+    },
+    {
+      "name": "Add Fireball charges",
+      "category": "Powerups",
+      "description": "Adds Fireball charges now. The ball burns through pegs while a charge remains; one charge is used per turn.",
+      "kind": "action",
+      "hotkey": 9,
+      "patches": [
+        {
+          "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+          "module": "popcapgame1.exe",
+          "offset": 1,
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false,
+          "pointerWidth": 4,
+          "allowOutsideModule": true,
+          "pointerOffsets": [
+            0,
+            1976,
+            340,
+            564
+          ],
+          "valueType": "int32",
+          "indexOffset": 296,
+          "indexScale": 4,
+          "indexMax": 1,
+          "operation": "add",
+          "valueText": "{amount}"
+        }
+      ],
+      "parameters": [
+        {
+          "id": "amount",
+          "label": "Charges",
+          "type": "integer",
+          "default": "1",
+          "min": "1",
+          "max": "20"
+        }
+      ]
+    },
+    {
+      "name": "Add Super Guide turns",
+      "category": "Powerups",
+      "description": "Adds Super Guide turns; the long aim guide appears from the next turn.",
+      "kind": "action",
+      "hotkey": 0,
+      "patches": [
+        {
+          "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+          "module": "popcapgame1.exe",
+          "offset": 1,
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false,
+          "pointerWidth": 4,
+          "allowOutsideModule": true,
+          "pointerOffsets": [
+            0,
+            1976,
+            340,
+            476
+          ],
+          "valueType": "int32",
+          "indexOffset": 296,
+          "indexScale": 4,
+          "indexMax": 1,
+          "operation": "add",
+          "valueText": "{amount}"
+        }
+      ],
+      "parameters": [
+        {
+          "id": "amount",
+          "label": "Turns",
+          "type": "integer",
+          "default": "3",
+          "min": "1",
+          "max": "50"
+        }
+      ]
+    },
+    {
+      "name": "Add Flippers turns",
+      "category": "Powerups",
+      "description": "Adds Flippers turns; the flippers appear from the next turn.",
+      "kind": "action",
+      "hotkey": 0,
+      "patches": [
+        {
+          "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+          "module": "popcapgame1.exe",
+          "offset": 1,
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false,
+          "pointerWidth": 4,
+          "allowOutsideModule": true,
+          "pointerOffsets": [
+            0,
+            1976,
+            340,
+            484
+          ],
+          "valueType": "int32",
+          "indexOffset": 296,
+          "indexScale": 4,
+          "indexMax": 1,
+          "operation": "add",
+          "valueText": "{amount}"
+        }
+      ],
+      "parameters": [
+        {
+          "id": "amount",
+          "label": "Turns",
+          "type": "integer",
+          "default": "3",
+          "min": "1",
+          "max": "50"
+        }
+      ]
+    },
+    {
+      "name": "Add Pyramid turns",
+      "category": "Powerups",
+      "description": "Adds Pyramid (bonus bucket) turns; it appears from the next turn.",
+      "kind": "action",
+      "hotkey": 0,
+      "patches": [
+        {
+          "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+          "module": "popcapgame1.exe",
+          "offset": 1,
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false,
+          "pointerWidth": 4,
+          "allowOutsideModule": true,
+          "pointerOffsets": [
+            0,
+            1976,
+            340,
+            500
+          ],
+          "valueType": "int32",
+          "indexOffset": 296,
+          "indexScale": 4,
+          "indexMax": 1,
+          "operation": "add",
+          "valueText": "{amount}"
+        }
+      ],
+      "parameters": [
+        {
+          "id": "amount",
+          "label": "Turns",
+          "type": "integer",
+          "default": "3",
+          "min": "1",
+          "max": "50"
+        }
+      ]
+    },
+    {
+      "name": "Always Triple Score",
+      "category": "Powerups",
+      "description": "Keeps Lucky Spin's Triple Score active on every turn, starting next turn.",
+      "kind": "toggle",
+      "hotkey": 0,
+      "patches": [
+        {
+          "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+          "module": "popcapgame1.exe",
+          "offset": 1,
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false,
+          "pointerWidth": 4,
+          "allowOutsideModule": true,
+          "pointerOffsets": [
+            0,
+            1976,
+            340,
+            88
+          ],
+          "valueType": "int32",
+          "indexOffset": 296,
+          "indexScale": 4,
+          "indexMax": 1,
+          "operation": "freeze",
+          "valueText": "2",
+          "freezeIntervalMs": 100
+        }
+      ]
+    },
+    {
+      "name": "Always Magic Hat",
+      "category": "Powerups",
+      "description": "Keeps Lucky Spin's Magic Hat active on every turn, starting next turn.",
+      "kind": "toggle",
+      "hotkey": 0,
+      "patches": [
+        {
+          "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+          "module": "popcapgame1.exe",
+          "offset": 1,
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false,
+          "pointerWidth": 4,
+          "allowOutsideModule": true,
+          "pointerOffsets": [
+            0,
+            1976,
+            340,
+            96
+          ],
+          "valueType": "int32",
+          "indexOffset": 296,
+          "indexScale": 4,
+          "indexMax": 1,
+          "operation": "freeze",
+          "valueText": "2",
+          "freezeIntervalMs": 100
+        }
+      ]
+    },
+    {
+      "name": "Score multiplier",
+      "category": "Score & fever",
+      "description": "Replaces the normal x1 to x10 orange-peg multiplier with the chosen value on every peg hit. Very large multipliers use Peggle's own 100-point base cap for big pegs.",
+      "kind": "toggle",
+      "hotkey": 10,
+      "patches": [
+        {
+          "pattern": "64 00 00 00 5D C2 04 00 83 F8 03 7F 09 B8 0A 00 00 00",
+          "module": "popcapgame1.exe",
+          "offset": 8,
+          "replacement": "0F 1F 44 00 00 B8 {multiplier:u32}",
+          "expectedOriginal": "83 F8 03 7F 09 B8 0A 00 00 00",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        }
+      ],
+      "parameters": [
+        {
+          "id": "multiplier",
+          "label": "Multiplier",
+          "type": "choice",
+          "default": "10",
+          "choices": [
+            {
+              "label": "x10",
+              "value": "10"
+            },
+            {
+              "label": "x25",
+              "value": "25"
+            },
+            {
+              "label": "x50",
+              "value": "50"
+            },
+            {
+              "label": "x100",
+              "value": "100"
+            },
+            {
+              "label": "x500",
+              "value": "500"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Add score",
+      "category": "Score & fever",
+      "description": "Adds points to the current player's score.",
+      "kind": "action",
+      "hotkey": 11,
+      "patches": [
+        {
+          "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+          "module": "popcapgame1.exe",
+          "offset": 1,
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false,
+          "pointerWidth": 4,
+          "allowOutsideModule": true,
+          "pointerOffsets": [
+            0,
+            1976,
+            340,
+            372
+          ],
+          "valueType": "int32",
+          "indexOffset": 296,
+          "indexScale": 4,
+          "indexMax": 1,
+          "operation": "add",
+          "valueText": "{amount}"
+        }
+      ],
+      "parameters": [
+        {
+          "id": "amount",
+          "label": "Points",
+          "type": "integer",
+          "default": "100000",
+          "min": "1",
+          "max": "100000000"
+        }
+      ]
+    },
+    {
+      "name": "Next peg hit wins the level",
+      "category": "Level & progress",
+      "description": "BeatLevel always reports that every orange peg is cleared, so the next peg you hit starts the Extreme Fever finish and the level counts as won. Switch it off after the level ends.",
+      "kind": "toggle",
+      "hotkey": 12,
+      "patches": [
+        {
+          "pattern": "C3 CC CC CC 80 B9 FB 00 00 00 00 74 1B 83 B9 60",
+          "module": "popcapgame1.exe",
+          "offset": 4,
+          "replacement": "B0 01 C3",
+          "expectedOriginal": "80 B9 FB",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        }
+      ]
+    },
+    {
+      "name": "Unlock all Quick Play levels",
+      "category": "Level & progress",
+      "description": "Every stage and level is selectable in Quick Play while this is on. Your saved adventure progress is not changed.",
+      "kind": "toggle",
+      "hotkey": 0,
+      "patches": [
+        {
+          "pattern": "55 8B EC 8B 41 28 8B 55 08 3B C2 7D 06 32 C0 5D",
+          "module": "popcapgame1.exe",
+          "offset": 3,
+          "replacement": "B0 01 5D C2 08 00",
+          "expectedOriginal": "8B 41 28 8B 55 08",
+          "executableOnly": true,
+          "includePrivate": false,
+          "includeMapped": false
+        }
+      ]
+    }
+  ],
+  "watches": [
+    {
+      "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+      "module": "popcapgame1.exe",
+      "offset": 1,
+      "executableOnly": true,
+      "includePrivate": false,
+      "includeMapped": false,
+      "pointerWidth": 4,
+      "allowOutsideModule": true,
+      "pointerOffsets": [
+        0,
+        1976,
+        340,
+        380
+      ],
+      "valueType": "int32",
+      "indexOffset": 296,
+      "indexScale": 4,
+      "indexMax": 1,
+      "name": "Balls",
+      "category": "Status"
+    },
+    {
+      "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+      "module": "popcapgame1.exe",
+      "offset": 1,
+      "executableOnly": true,
+      "includePrivate": false,
+      "includeMapped": false,
+      "pointerWidth": 4,
+      "allowOutsideModule": true,
+      "pointerOffsets": [
+        0,
+        1976,
+        340,
+        372
+      ],
+      "valueType": "int32",
+      "indexOffset": 296,
+      "indexScale": 4,
+      "indexMax": 1,
+      "name": "Score",
+      "category": "Status"
+    },
+    {
+      "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+      "module": "popcapgame1.exe",
+      "offset": 1,
+      "executableOnly": true,
+      "includePrivate": false,
+      "includeMapped": false,
+      "pointerWidth": 4,
+      "allowOutsideModule": true,
+      "pointerOffsets": [
+        0,
+        1976,
+        340,
+        864
+      ],
+      "valueType": "int32",
+      "name": "Orange left",
+      "category": "Status"
+    },
+    {
+      "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+      "module": "popcapgame1.exe",
+      "offset": 1,
+      "executableOnly": true,
+      "includePrivate": false,
+      "includeMapped": false,
+      "pointerWidth": 4,
+      "allowOutsideModule": true,
+      "pointerOffsets": [
+        0,
+        1976,
+        340,
+        276
+      ],
+      "valueType": "int32",
+      "name": "Multiplier",
+      "category": "Status"
+    },
+    {
+      "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+      "module": "popcapgame1.exe",
+      "offset": 1,
+      "executableOnly": true,
+      "includePrivate": false,
+      "includeMapped": false,
+      "pointerWidth": 4,
+      "allowOutsideModule": true,
+      "pointerOffsets": [
+        0,
+        1976,
+        340,
+        524
+      ],
+      "valueType": "int32",
+      "indexOffset": 296,
+      "indexScale": 4,
+      "indexMax": 1,
+      "name": "Zen charges",
+      "category": "Status"
+    },
+    {
+      "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+      "module": "popcapgame1.exe",
+      "offset": 1,
+      "executableOnly": true,
+      "includePrivate": false,
+      "includeMapped": false,
+      "pointerWidth": 4,
+      "allowOutsideModule": true,
+      "pointerOffsets": [
+        0,
+        1976,
+        340,
+        564
+      ],
+      "valueType": "int32",
+      "indexOffset": 296,
+      "indexScale": 4,
+      "indexMax": 1,
+      "name": "Fireball charges",
+      "category": "Status"
+    },
+    {
+      "pattern": "A1 ?? ?? ?? ?? 8B 80 B8 07 00 00 C3",
+      "module": "popcapgame1.exe",
+      "offset": 1,
+      "executableOnly": true,
+      "includePrivate": false,
+      "includeMapped": false,
+      "pointerWidth": 4,
+      "allowOutsideModule": true,
+      "pointerOffsets": [
+        0,
+        1976,
+        340,
+        476
+      ],
+      "valueType": "int32",
+      "indexOffset": 296,
+      "indexScale": 4,
+      "indexMax": 1,
+      "name": "Super Guide turns",
+      "category": "Status"
+    }
+  ]
+}

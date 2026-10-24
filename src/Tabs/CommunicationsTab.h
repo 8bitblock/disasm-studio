@@ -24,6 +24,7 @@ namespace ds {
 // connections/channels model used to talk to external agents/drivers, and the
 // Java debug (JDWP) console for bytecode-level JVM debugging.
 class CommunicationsTab final : public ITab {
+    friend struct CommunicationsUiFixtureAccess;
 public:
     CommunicationsTab();
     ~CommunicationsTab() override;
@@ -93,6 +94,7 @@ private:
     int                      workspaceView_ = 0; // 0 native, 1 network, 2 Java/JDWP, 3 GameMaker
     float                    processPaneWidth_ = 0.0f;
     std::string              gmlStatus_;
+    bool                     gmlAllowUnverified_ = false; // explicit opt-in for a discovered adapter
     ConnectionsTab           systemConnections_;
 
     // IP Helper table enumeration can allocate/touch tens of MiB and is never

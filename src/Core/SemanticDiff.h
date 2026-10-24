@@ -43,6 +43,7 @@ struct SemanticOperand {
     bool     displacementValid = false;
     bool     pcRelative = false;
     bool     valueIsRelocation = false;
+    uint16_t addressWidthBits = 0;
 };
 
 struct SemanticInstruction {

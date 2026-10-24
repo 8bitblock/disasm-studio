@@ -9,6 +9,7 @@
 //   .\function_namer_test.exe
 //
 #include "Core/FunctionNamer.h"
+#include "Core/FunctionNamePresentation.h"
 
 #include <cstdio>
 #include <string>
@@ -28,6 +29,22 @@ static FuncEvidence apis(std::vector<std::string> a, int instr = 30, int calls =
     FuncEvidence e; e.apis = std::move(a); e.instrCount = instr; e.callCount = calls; return e;
 }
 
+static FuncEvidence numericTextPredicate() {
+    FuncEvidence e = apis({"strtod", "isspace"}, /*instr*/42, /*calls*/2);
+    e.apiCallSequence = {"strtod", "isspace"};
+    NumericTextPredicateEvidence proof;
+    proof.parserApi = "strtod";
+    proof.whitespaceApi = "isspace";
+    proof.rejectsNoConversion = true;
+    proof.whitespaceConsumesParsedTail = true;
+    proof.advancesParsedTail = true;
+    proof.validatesTerminator = true;
+    proof.materializesBooleanResult = true;
+    proof.complete = true;
+    e.numericTextPredicates.push_back(std::move(proof));
+    return e;
+}
+
 int main() {
     // ---- ToSnakeIdentifier ------------------------------------------------
     CHECK_EQ(ToSnakeIdentifier("CreateFileW"),  "create_file");
@@ -45,6 +62,66 @@ int main() {
     CHECK_EQ(ToSnakeIdentifier("operator new"), "operator_new");
     CHECK_EQ(ToSnakeIdentifier("123Api"), "fn_123_api");
     CHECK(ToSnakeIdentifier("#12").empty());
+
+    // ---- analyst-facing function-name presentation -----------------------
+    // The prose is name-derived only; ambiguous/non-predicate names remain
+    // silent rather than claiming decoded behavior that was not proved.
+    {
+        auto p = PresentFunctionName("isNumber");
+        CHECK_EQ(p.searchAlias, "is_number");
+        CHECK_EQ(p.intent, "checks whether input is a number");
+    }
+    CHECK_EQ(FunctionNameSearchAlias("demo::isNumber(std::string_view)"), "is_number");
+    CHECK_EQ(FunctionNameIntent("demo::is_number"), "checks whether input is a number");
+    CHECK_EQ(FunctionNameSearchAlias("bool demo::Parser<unsigned int>::isNumber(char)"),
+             "is_number");
+    CHECK_EQ(FunctionNameSearchAlias("tester.exe!demo::isNumber+0x2a"), "is_number");
+    CHECK_EQ(FunctionNameSearchAlias("isNumber<int>"), "is_number");
+    CHECK_EQ(FunctionNameIntent("isValid"), "checks whether input is valid");
+    CHECK_EQ(FunctionNameIntent("isValidNumber"), "checks whether input is a valid number");
+    CHECK_EQ(FunctionNameIntent("isNotNumber"), "checks whether input is not a number");
+    CHECK_EQ(FunctionNameIntent("hasDigit"), "checks whether input has a digit");
+    CHECK_EQ(FunctionNameIntent("canRetry"), "checks whether input can retry");
+    CHECK_EQ(FunctionNameIntent("startsWithDigit"), "checks whether input starts with a digit");
+    CHECK(FunctionNameIntent("is_number_1").empty());
+    CHECK_EQ(FunctionNameSearchAlias("parseURLValue"), "parse_url_value");
+    CHECK(FunctionNameIntent("parseNumber").empty());
+
+    // Generated names, imported-library spellings, C++ operators and compiler
+    // artifacts must not become searchable semantic aliases or intent claims.
+    for (const char* refused : {
+             "sub_140001000", "loc_401000", "FUN_00401000", "nullsub_3",
+             "j_IsDebuggerPresent", "__imp_isNumber", "KERNEL32.dll!IsDebuggerPresent",
+             "demo::operator bool()", "demo::operator==(int)",
+             "std::is_integral<int>", "`anonymous namespace'::isNumber",
+             "demo::isNumber+worker", "??_C@_0M@compiler" }) {
+        auto p = PresentFunctionName(refused);
+        CHECK(p.searchAlias.empty());
+        CHECK(p.intent.empty());
+    }
+
+    // A snake_case query can be handed to an exact symbol lookup without a
+    // whole-function scan. Candidate count is fixed and duplicates are removed.
+    CHECK_EQ(CamelFunctionNameAlias("is_number"), "isNumber");
+    CHECK_EQ(CamelFunctionNameAlias("is_number", true), "IsNumber");
+    {
+        const auto aliases = FunctionNameLookupAliases("is_number");
+        CHECK(aliases.size() == 3);
+        CHECK_EQ(aliases[0], "is_number");
+        CHECK_EQ(aliases[1], "isNumber");
+        CHECK_EQ(aliases[2], "IsNumber");
+    }
+    {
+        const auto aliases = FunctionNameLookupAliases("number");
+        CHECK(aliases.size() == 2);
+        CHECK_EQ(aliases[0], "number");
+        CHECK_EQ(aliases[1], "Number");
+    }
+    for (const char* refused : {
+             "isNumber", "_is_number", "is__number", "is-number", "sub_140001000" }) {
+        CHECK(CamelFunctionNameAlias(refused).empty());
+        CHECK(FunctionNameLookupAliases(refused).empty());
+    }
 
     // ---- entry / thunk / stubs (highest priority) -------------------------
     { FuncEvidence e; e.isEntry = true; e.apis = {"ExitProcess"};
@@ -66,6 +143,73 @@ int main() {
       CHECK_EQ(GuessFromEvidence(e).name, "nullsub"); }
     { FuncEvidence e; e.retZero = true; e.callCount = 0; e.instrCount = 2;
       CHECK_EQ(GuessFromEvidence(e).name, "ret_zero"); }
+
+    // ---- numeric-text predicates -----------------------------------------
+    // API names alone are not enough: all proof belongs to one exact parser
+    // call, including the end-pointer checks, whitespace loop, terminator test,
+    // and canonical Boolean return.
+    {
+        FuncEvidence e = numericTextPredicate();
+        auto g = GuessFromEvidence(e);
+        CHECK(g.guessed);
+        CHECK_EQ(g.name, "is_number");
+        CHECK(g.reason.find("strtod") != std::string::npos);
+        CHECK(g.reason.find("isspace") != std::string::npos);
+    }
+    {
+        FuncEvidence e = numericTextPredicate();
+        e.bodySampled = true;
+        CHECK(GuessFromEvidence(e).name != "is_number");
+    }
+    {
+        using ProofFlag = bool NumericTextPredicateEvidence::*;
+        const ProofFlag required[] = {
+            &NumericTextPredicateEvidence::rejectsNoConversion,
+            &NumericTextPredicateEvidence::whitespaceConsumesParsedTail,
+            &NumericTextPredicateEvidence::advancesParsedTail,
+            &NumericTextPredicateEvidence::validatesTerminator,
+            &NumericTextPredicateEvidence::materializesBooleanResult,
+            &NumericTextPredicateEvidence::complete,
+        };
+        for (ProofFlag missing : required) {
+            FuncEvidence e = numericTextPredicate();
+            e.numericTextPredicates.front().*missing = false;
+            CHECK(GuessFromEvidence(e).name != "is_number");
+        }
+    }
+    {
+        FuncEvidence e = numericTextPredicate();
+        e.numericTextPredicates.front().parserApi.clear();
+        CHECK(GuessFromEvidence(e).name != "is_number");
+        e = numericTextPredicate();
+        e.numericTextPredicates.front().whitespaceApi.clear();
+        CHECK(GuessFromEvidence(e).name != "is_number");
+    }
+    {
+        FuncEvidence e = numericTextPredicate();
+        e.apis = {"VendorStrtodFake", "VendorIsspaceFake"};
+        e.apiCallSequence = e.apis;
+        e.numericTextPredicates.front().parserApi = e.apis[0];
+        e.numericTextPredicates.front().whitespaceApi = e.apis[1];
+        CHECK(GuessFromEvidence(e).name != "is_number");
+    }
+    {
+        FuncEvidence e = numericTextPredicate();
+        e.apis.push_back("puts");
+        e.apiCallSequence.push_back("puts");
+        ++e.callCount;
+        CHECK(GuessFromEvidence(e).name != "is_number");
+    }
+    {
+        FuncEvidence e = numericTextPredicate();
+        NumericTextPredicateEvidence second = e.numericTextPredicates.front();
+        second.parserApi = "strtol";
+        e.numericTextPredicates.push_back(std::move(second));
+        e.apis.push_back("strtol");
+        e.apiCallSequence.push_back("strtol");
+        ++e.callCount;
+        CHECK(GuessFromEvidence(e).name != "is_number");
+    }
 
     // ---- semantic names from API sets -------------------------------------
     CHECK_EQ(GuessFromEvidence(apis({"CreateFileW","ReadFile","CloseHandle"})).name,  "read_file");

@@ -12,6 +12,7 @@ namespace ds {
 // and WHY (CPU-bound vs blocked waiting vs lock contention vs allocation vs I/O), with a
 // hot-function table, a thread-state breakdown, and the hottest call paths.
 class PrismTab final : public ITab {
+    friend struct RuntimeLayoutUiFixtureAccess;
 public:
     const char* name() const override { return "Prism"; }
     void render(AppContext& ctx) override;

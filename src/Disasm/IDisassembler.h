@@ -81,6 +81,9 @@ struct TypedOperand {
     int64_t     displacement = 0;
     bool        displacementValid = false;
     bool        pcRelative = false;
+    // Decoder-proven effective-address width, independent of operand width.
+    // Zero means unavailable; register spelling alone does not establish it.
+    uint16_t    addressWidthBits = 0;
 };
 
 // Common flag identities, deliberately independent of the layout of x86

@@ -69,6 +69,11 @@ uint64_t TraceCoverage::begin(const std::vector<uint64_t>& basicBlockStarts,
         starts.assign(selected.begin(), selected.end());
     }
 
+    // Build the replacement before touching the published generation or plan.
+    // A refused allocation leaves existing native ownership and counters intact.
+    std::unordered_map<uint64_t,SiteState> prepared;
+    prepared.reserve(starts.size());
+    for(uint64_t va:starts)prepared.emplace(va,SiteState::Pending);
     std::lock_guard<std::mutex> lock(mtx_);
     ++generation_;
     if (generation_ == 0) ++generation_; // reserve zero as "no session"
@@ -76,11 +81,9 @@ uint64_t TraceCoverage::begin(const std::vector<uint64_t>& basicBlockStarts,
     ++revision_;
     requestedSites_ = basicBlockStarts.size();
     planTruncated_ = truncated;
-    sites_.clear();
+    sites_.swap(prepared);
     instructionHits_.clear();
     blockHits_.clear();
-    sites_.reserve(starts.size());
-    for (uint64_t va : starts) sites_.emplace(va, SiteState::Pending);
     return generation_;
 }
 

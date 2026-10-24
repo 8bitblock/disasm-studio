@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Import the same compile settings and canonical inventory as the app. -->
+  <PropertyGroup>
+    <DsRuntimeBuild>true</DsRuntimeBuild>
+    <DsRuntimeComponent>Runtime</DsRuntimeComponent>
+    <ProjectGuid>{F215ED62-7258-4C0F-B330-A8A2C9B6A610}</ProjectGuid>
+    <TargetName>DisasmStudioRuntime</TargetName>
+  </PropertyGroup>
+  <Import Project="DisasmStudio.vcxproj" />
+</Project>

@@ -5,6 +5,43 @@
 
 namespace ds::debugger_detail {
 
+// EFLAGS bit 1 is architecturally fixed at one (Intel SDM, EFLAGS figure).
+// Windows can omit it from a post-SetThreadContext CONTEXT. Canonicalize only
+// that constant; every mutable flag still participates in exact verification.
+inline constexpr uint64_t CanonicalContextFlags(uint64_t flags) noexcept {
+    return flags | UINT64_C(2);
+}
+
+enum class ThreadSuspendState { Acquired, Terminating, Failed };
+struct ThreadSuspendAttempt {
+    ThreadSuspendState state = ThreadSuspendState::Failed;
+    uint32_t previousCount = 0;
+    uint32_t nativeStatus = 0;
+    uint32_t error = 0;
+    bool nativeStatusValid = false;
+};
+
+// Only the status returned by this exact suspend operation can prove that a
+// peer has begun termination. Generic access denial (including Win32 error 5)
+// and unavailable native status remain failures. Terminating acquires no count;
+// it does not mean the thread object is signaled or its exit event was consumed.
+template<class NativeSuspend, class Win32Suspend>
+ThreadSuspendAttempt TrySuspendThread(bool nativeAvailable,
+    NativeSuspend&& native, Win32Suspend&& win32) {
+    ThreadSuspendAttempt result;
+    if (nativeAvailable) {
+        const int32_t status = native(result.previousCount);
+        result.nativeStatus = static_cast<uint32_t>(status);
+        result.nativeStatusValid = true;
+        if (status >= 0) result.state = ThreadSuspendState::Acquired;
+        else if (result.nativeStatus == UINT32_C(0xC000004B))
+            result.state = ThreadSuspendState::Terminating;
+    } else if (win32(result.previousCount, result.error)) {
+        result.state = ThreadSuspendState::Acquired;
+    }
+    return result;
+}
+
 enum class ControlMutationResult { Applied, ReadFailed, WriteFailed, VerifyFailed, RollbackFailed };
 
 template<class Read, class Write>

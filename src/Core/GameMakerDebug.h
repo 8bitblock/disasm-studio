@@ -52,6 +52,7 @@ struct GmlVariableTarget {
     GmlPauseIdentity owner;
     uint64_t instanceId = 0;
     uint64_t frameId = 0;
+    bool operator==(const GmlVariableTarget&) const = default;
 };
 inline bool GmlVariableTargetPersistent(const GmlVariableTarget& target) noexcept {
     return target.archiveHash && !target.variableName.empty() &&
@@ -64,8 +65,9 @@ inline bool GmlVariableTargetPersistent(const GmlVariableTarget& target) noexcep
 struct GmlSavedBreakpoint {
     GmlCodeLocation location;
     bool enabled = true; // saved intent only; does not grant attachment/arming authority
+    bool operator==(const GmlSavedBreakpoint&) const = default;
 };
-struct GmlSavedWatch { GmlVariableTarget target; std::string label; };
+struct GmlSavedWatch { GmlVariableTarget target; std::string label; bool operator==(const GmlSavedWatch&) const = default; };
 
 struct GmlVariableCandidate {
     GmlVariableScope scope = GmlVariableScope::Global;
@@ -126,7 +128,6 @@ bool MakeGmlStepPlan(GmlControlCommand command, const GmlExecutionPoint& anchor,
 GmlStepDecision EvaluateGmlStep(const GmlStepPlan& plan,
                                const GmlExecutionPoint& point) noexcept;
 
-enum class GmlBooleanEncoding : uint32_t { Unknown = 0, Float64, Int32, Int64 };
 struct GmlNumericLayout {
     uint32_t realTag = 0, int32Tag = 7, int64Tag = 10, booleanTag = 13;
     bool validated = false; // set only by a completely matched built-in adapter

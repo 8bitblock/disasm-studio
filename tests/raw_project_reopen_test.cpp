@@ -3,6 +3,7 @@
 
 #include "Core/BinaryFile.h"
 #include "Core/Project.h"
+#include "Core/PatchedOutputProject.h"
 #include "Disasm/IDisassembler.h"
 
 #include <cstdio>
@@ -91,6 +92,38 @@ int main() {
     CHECK(staged.vaToOffset(0, off) && off == 0);
     size_t avail = 0;
     CHECK(staged.ptrFromVA(0, avail) && avail == bytes.size());
+
+    // Copy metadata onto patched bytes as a new baseline, retaining legitimate
+    // VA-zero annotations and Raw decoder choices without replayable patches.
+    {
+        const char* outputPath = "raw_patched_output.bin";
+        auto outputBytes = bytes;
+        outputBytes[0] = 0x90;
+        { std::ofstream out(outputPath, std::ios::binary);
+          out.write(reinterpret_cast<const char*>(outputBytes.data()), outputBytes.size()); }
+        BinaryFile output;
+        CHECK(output.loadRaw(outputPath, 0));
+        CHECK(output.setRawEntryPointVA(0));
+        CHECK(PatchedOutputMappingMatches(staged, output));
+        saved.comments[0] = "entry comment";
+        saved.names[0] = "reset_handler";
+        saved.bookmarks.push_back({0, "reset"});
+        saved.patches.push_back({0, {0x00}, {0x90}, 7});
+        saved.patchSets.push_back({7, "experiment", true});
+        saved.patchRecoveryPending = true;
+        const ProjectState copy = ProjectForPatchedOutput(saved, output);
+        CHECK(copy.hash == output.contentHash() && copy.hash != staged.contentHash());
+        CHECK(copy.binaryPath == output.path());
+        CHECK(copy.comments.at(0) == "entry comment" && copy.names.at(0) == "reset_handler");
+        CHECK(copy.bookmarks.size() == 1 && copy.bookmarks.front().address == 0);
+        CHECK(copy.rawDecoderFeatureBits == saved.rawDecoderFeatureBits);
+        CHECK(copy.rawEntryExplicit && copy.rawEntry == 0 && copy.rawImageBase == 0);
+        CHECK(copy.patches.empty() && copy.patchSets.empty() && !copy.patchRecoveryPending);
+        CHECK(saved.patches.size() == 1 && saved.patchSets.size() == 1);
+        CHECK(output.remapRaw(0x1000, 0x1000, true, {}));
+        CHECK(!PatchedOutputMappingMatches(staged, output));
+        std::remove(outputPath);
+    }
 
     // A stale/corrupt optional mapping is rejectable without making the file
     // itself unopenable: the initially staged raw fallback remains valid and the

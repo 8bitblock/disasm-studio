@@ -30,11 +30,36 @@ std::string foldName(std::string_view value) {
     for (char& c : out) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     return out;
 }
-void syncBreakpoints(AppContext& ctx) {
-    const auto current=ctx.debug.gameMakerSnapshot();
-    if(current.archiveHash!=ctx.staticBinary().contentHash() || current.state==GameMakerSessionState::Disconnected || current.state==GameMakerSessionState::Inert)return;
+void gmlNotice(ui::ToastKind kind, std::string_view text) noexcept {
+    // Diagnostics are optional after irrevocable document publication. A
+    // second allocation failure must not escape or misreport the saved result.
+    try {ui::Toast(kind,std::string(text));} catch(const std::bad_alloc&) {}
+}
+void syncBreakpoints(AppContext& ctx, const GameMakerSessionSnapshot& current) {
+    if(current.archiveHash!=ctx.staticBinary().contentHash() || current.state==GameMakerSessionState::Disconnected || current.state==GameMakerSessionState::Inert) {
+        gmlNotice(ui::ToastKind::Info,"Saved GML intent is unbound; no matching live connection."); return;
+    }
     std::string error;
-    if(!ctx.debug.setGameMakerBreakpoints(ctx.staticBinary().contentHash(),ctx.staticProject().gmlBreakpoints,error))ui::Toast(ui::ToastKind::Warn,error);
+    if(!ctx.debug.setGameMakerBreakpoints(current.target,current.generation,current.archiveHash,ctx.staticProject().gmlBreakpoints,error))
+        gmlNotice(ui::ToastKind::Warn,error);
+}
+template<class MakeCommand> bool applySavedGmlEdit(AppContext& ctx, const DocumentEditTicket& ticket,
+    MakeCommand&& make, const char* label, bool nativeBreakpoints = false) {
+    bool saved = false;
+    try {
+        // Capture native authority before the document transaction. Replay is
+        // metadata only; explicit synchronization always supplies this owner.
+        const auto session = nativeBreakpoints ? ctx.debug.gameMakerSnapshot() : GameMakerSessionSnapshot{};
+        const auto result = ctx.editStaticGameMaker(ticket, make(), label);
+        saved = result.applied();
+        if(saved) ctx.notifyDocumentProjectEdited();
+        if(!result.error.empty()) gmlNotice(ui::ToastKind::Warn,result.error);
+        if(saved && nativeBreakpoints) syncBreakpoints(ctx,session);
+        return result.accepted();
+    } catch(const std::bad_alloc&) {
+        gmlNotice(ui::ToastKind::Warn,saved ? "GML intent was saved; live synchronization needs retry." : "Saved GML intent unchanged: insufficient memory to prepare the edit.");
+        return saved;
+    }
 }
 std::string numericText(const GmlHelperNumericSlot& slot) {
     if(slot.availability!=GmlValueAvailability::Available)return "unavailable";
@@ -83,43 +108,35 @@ bool BinaryViewTab::hasGmlBreakpoint(const AppContext& ctx, uint64_t fileOffset)
     });
 }
 
-void BinaryViewTab::addGmlBreakpoints(AppContext& ctx,const std::vector<uint64_t>& fileOffsets){
-    auto& rows=ctx.staticProject().gmlBreakpoints;bool changed=false;
-    for(uint64_t offset:fileOffsets){GmlCodeLocation location;if(!locationForOffset(ctx.staticBinary(),offset,location))continue;
-        auto existing=std::find_if(rows.begin(),rows.end(),[&](const auto& row){return row.location==location;});
-        if(existing!=rows.end()){if(!existing->enabled){existing->enabled=true;changed=true;}}
-        else if(rows.size()<kGmlMaxBreakpoints){rows.push_back({location,true});changed=true;}
-        else{ui::Toast(ui::ToastKind::Warn,"The GML breakpoint limit has been reached.");break;}
-    }
-    if(changed){ctx.markProjectDirty();syncBreakpoints(ctx);}
+void BinaryViewTab::addGmlBreakpoints(AppContext& ctx,const std::vector<uint64_t>& fileOffsets) {
+    if(!documentMatches(ctx))return;
+    applySavedGmlEdit(ctx,ctx.staticDocumentEditTicket(),[&] {
+        AddDocumentGmlBreakpoints command;
+        command.locations.reserve((std::min)(fileOffsets.size(),size_t(kGmlMaxBreakpoints)));
+        for(uint64_t offset:fileOffsets) {
+            GmlCodeLocation location;if(!locationForOffset(ctx.staticBinary(),offset,location))continue;
+            if(std::find(command.locations.begin(),command.locations.end(),location)!=command.locations.end())continue;
+            if(command.locations.size()==kGmlMaxBreakpoints) {gmlNotice(ui::ToastKind::Warn,"The GML breakpoint batch is limited to 4096 locations.");break;}
+            command.locations.push_back(location);
+        }
+        return command;
+    },"Add GML breakpoints",true);
 }
 
 void BinaryViewTab::toggleGmlBreakpoint(AppContext& ctx, uint64_t fileOffset) {
+    if(!documentMatches(ctx))return;
     GmlCodeLocation location;
-    if (!locationForOffset(ctx.staticBinary(), fileOffset, location)) {
-        ui::Toast(ui::ToastKind::Warn, "GML breakpoints require a validated bytecode instruction.");
-        return;
+    if(!locationForOffset(ctx.staticBinary(),fileOffset,location)) {
+        gmlNotice(ui::ToastKind::Warn,"GML breakpoints require a validated bytecode instruction.");return;
     }
-    auto& rows = ctx.staticProject().gmlBreakpoints;
-    const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
-        return row.location == location;
-    });
-    if (found != rows.end()) rows.erase(found);
-    else {
-        if (rows.size() >= kGmlMaxBreakpoints) {
-            ui::Toast(ui::ToastKind::Warn, "The GML breakpoint limit has been reached.");
-            return;
-        }
-        rows.push_back({location, true});
-    }
-    ctx.markProjectDirty();
-    syncBreakpoints(ctx);
+    applySavedGmlEdit(ctx,ctx.staticDocumentEditTicket(),[&]{return ToggleDocumentGmlBreakpoint{location};},"Toggle GML breakpoint",true);
 }
 
 void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
     const auto archive = ctx.staticBinary().gameMakerArchive();
     if (!archive || !ImGui::BeginTabItem("GML")) return;
     const auto session=ctx.debug.gameMakerSnapshot();
+    const auto savedTicket=ctx.staticDocumentEditTicket();
     const auto* native=ctx.frameDebugSnapshot;
     const bool paused=session.state==GameMakerSessionState::Paused && session.stop && native &&
         native->state==DbgState::Paused && native->activeTid==session.stop->identity.tid &&
@@ -130,12 +147,18 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
     auto editSlot=[&](uint32_t index){if(!stop || index>=stop->numericSlotCount)return;gmlEditOwner_=stop->identity;gmlEditRevision_=session.revision;gmlEditSlot_=index;std::snprintf(gmlEditText_,sizeof(gmlEditText_),"%s",numericText(stop->numericSlots[index]).c_str());openEdit=true;};
     auto addWatch=[&](const GmlHelperNumericSlot& slot,bool persistent){
         if(!stop || !exactSlotName(slot))return;
+        try {
         GmlVariableTarget target;target.archiveHash=ctx.staticBinary().contentHash();target.variableName.assign(slot.name,slot.nameLength);target.scope=slot.scope;
         if(slot.scope==GmlVariableScope::SessionInstance){target.objectIndex=slot.objectIndex;if(persistent)target.scope=GmlVariableScope::UniqueObject;else{target.owner=stop->identity;target.instanceId=slot.instanceId;}}
         else if(slot.scope==GmlVariableScope::FrameLocal){target.owner=stop->identity;target.frameId=slot.frameId;}
-        auto& watches=GmlVariableTargetPersistent(target)?ctx.staticProject().gmlWatches:gmlTransientWatches_;
-        const bool duplicate=std::any_of(watches.begin(),watches.end(),[&](const auto& w){const auto& t=w.target;return t.archiveHash==target.archiveHash && t.variableName==target.variableName && t.scope==target.scope && t.objectIndex==target.objectIndex && t.instanceId==target.instanceId && t.frameId==target.frameId && t.owner==target.owner;});
-        if(!duplicate && watches.size()<kGmlMaxWatches){bool save=GmlVariableTargetPersistent(target);std::string label=std::string(scopeText(target.scope))+"."+target.variableName;watches.push_back({std::move(target),std::move(label)});if(save)ctx.markProjectDirty();}
+        if(GmlVariableTargetPersistent(target)) {
+            applySavedGmlEdit(ctx,savedTicket,[&] { return AppendDocumentGmlWatch{{target,std::string(scopeText(target.scope))+"."+target.variableName}}; },"Add saved GML watch");
+        } else {
+            auto& watches=gmlTransientWatches_;
+            const bool duplicate=std::any_of(watches.begin(),watches.end(),[&](const auto& w){return w.target==target;});
+            if(!duplicate && watches.size()<kGmlMaxWatches){std::string label=std::string(scopeText(target.scope))+"."+target.variableName;watches.push_back({std::move(target),std::move(label)});}
+        }
+        } catch(const std::bad_alloc&) {gmlNotice(ui::ToastKind::Warn,"GML watch unchanged: insufficient memory to prepare its symbolic target.");}
     };
     auto editable=[&](const GmlHelperNumericSlot& slot){return paused && slot.writable==1 && slot.storage==GmlSlotStorage::Canonical && slot.availability==GmlValueAvailability::Available && slot.kind!=GmlNumericKind::None;};
     const float scale = theme::UiScale();
@@ -209,7 +232,7 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
                 ImGui::TableSetColumnIndex(1);
                 if (ImGui::Selectable(code.name.c_str())) {
                     mainView_ = 0;
-                    navigateTo(code.entryFileOffset());
+                    navigateTo(ds::ImageVA{code.entryFileOffset()});
                 }
                 ImGui::EndDisabled();
                 ImGui::TableSetColumnIndex(2);
@@ -221,19 +244,10 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
                 const auto& variable = archive->variables[index];
                 ImGui::BeginDisabled(variable.instanceType != -5);
                 if (ImGui::SmallButton("Watch")) {
-                    auto& watches = ctx.staticProject().gmlWatches;
-                    GmlVariableTarget target;
-                    target.archiveHash = ctx.staticBinary().contentHash();
-                    target.variableName = variable.name;
-                    const bool duplicate = std::any_of(watches.begin(), watches.end(), [&](const auto& row) {
-                        return row.target.scope == GmlVariableScope::Global &&
-                               row.target.archiveHash == target.archiveHash &&
-                               row.target.variableName == target.variableName;
-                    });
-                    if (!duplicate && watches.size() < kGmlMaxWatches) {
-                        watches.push_back({std::move(target), variable.name});
-                        ctx.markProjectDirty();
-                    }
+                    applySavedGmlEdit(ctx,savedTicket,[&] {
+                        GmlVariableTarget target;target.archiveHash=ctx.staticBinary().contentHash();target.variableName=variable.name;
+                        return AppendDocumentGmlWatch{{std::move(target),variable.name}};
+                    },"Watch global GML variable");
                 }
                 ImGui::EndDisabled();
                 ImGui::TableSetColumnIndex(1);
@@ -241,7 +255,7 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
                     const auto ref = std::find_if(archive->references.begin(), archive->references.end(), [&](const auto& row) {
                         return row.kind == GmlReferenceKind::Variable && row.symbolIndex == index;
                     });
-                    if (ref != archive->references.end()) { mainView_ = 0; navigateTo(ref->instructionOffset); }
+                    if (ref != archive->references.end()) { mainView_ = 0; navigateTo(ds::ImageVA{ref->instructionOffset}); }
                 }
                 ImGui::TableSetColumnIndex(2);
                 ImGui::TextUnformatted(GmlScopeName(variable.instanceType));
@@ -267,7 +281,7 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
                             const auto& code = archive->code[event.codeIndex];
                             const std::string label = std::string(GmlEventName(event.type)) + " / " +
                                 std::to_string(event.subtype) + " : " + code.name;
-                            if (ImGui::Selectable(label.c_str())) { mainView_ = 0; navigateTo(code.entryFileOffset()); }
+                            if (ImGui::Selectable(label.c_str())) { mainView_ = 0; navigateTo(ds::ImageVA{code.entryFileOffset()}); }
                         }
                         ImGui::PopID();
                     }
@@ -283,16 +297,22 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
         }
         ui::EndDataTable();
     } else if (gmlBrowseKind_ == 3) {
-        auto& rows = ctx.staticProject().gmlBreakpoints;
+        const auto& rows = ctx.staticProject().gmlBreakpoints;
         if(session.archiveHash==ctx.staticBinary().contentHash())ImGui::TextDisabled("%u requested / %u bound | %s",session.requestedBreakpoints,session.boundBreakpoints,session.status.c_str());
         else ImGui::TextDisabled("Saved symbolic intent; no matching GameMaker connection.");
+        ImGui::TextDisabled("Saved edits and history do not prove current native bindings.");
+        if(ImGui::SmallButton("Sync saved breakpoints")) {
+            try {syncBreakpoints(ctx,session);} catch(const std::bad_alloc&) {gmlNotice(ui::ToastKind::Warn,"Saved GML intent is unchanged; insufficient memory to synchronize live bindings.");}
+        }
         ImGui::BeginChild("gml_breakpoints");
         ImGuiListClipper clip; clip.Begin(static_cast<int>(rows.size()));
         int remove = -1;
+        std::optional<SetDocumentGmlBreakpointEnabled> enabledChange;
         while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
-            auto& row = rows[i];
+            const auto& row = rows[i];
             ImGui::PushID(i);
-            if (ImGui::Checkbox("##enabled", &row.enabled)) {ctx.markProjectDirty();syncBreakpoints(ctx);}
+            bool enabled=row.enabled;
+            if (ImGui::Checkbox("##enabled", &enabled)) enabledChange=SetDocumentGmlBreakpointEnabled{static_cast<size_t>(i),row,enabled};
             ImGui::SameLine();
             const bool mapped = row.location.archiveHash == ctx.staticBinary().contentHash() &&
                 row.location.codeIndex < archive->code.size();
@@ -301,7 +321,7 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
             label += " + " + std::to_string(row.location.byteOffset);
             if(!row.enabled)label+=" (disabled)";
             if (ImGui::Selectable(label.c_str(), false, 0, ImVec2(0, 0)) && code) {
-                mainView_ = 0; navigateTo(code->bytecodeOffset + row.location.byteOffset);
+                mainView_ = 0; navigateTo(ds::ImageVA{code->bytecodeOffset + row.location.byteOffset});
             }
             if (ImGui::BeginPopupContextItem()) {
                 if (ImGui::MenuItem("Remove")) remove = i;
@@ -309,10 +329,11 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
             }
             ImGui::PopID();
         }
-        if (remove >= 0) { rows.erase(rows.begin() + remove); ctx.markProjectDirty();syncBreakpoints(ctx); }
+        if (remove >= 0) applySavedGmlEdit(ctx,savedTicket,[&]{return RemoveDocumentGmlBreakpoint{static_cast<size_t>(remove),rows[remove]};},"Remove GML breakpoint",true);
+        else if(enabledChange) applySavedGmlEdit(ctx,savedTicket,[&]{return *enabledChange;},"Enable/disable GML breakpoint",true);
         ImGui::EndChild();
     } else if (gmlBrowseKind_ == 4) {
-        auto& saved=ctx.staticProject().gmlWatches;
+        const auto& saved=ctx.staticProject().gmlWatches;
         // Request one frozen object projection at a time. The host retains
         // previously inspected domains and publishes a new immutable revision.
         if(stop && gmlWatchInspectionOwner_!=stop->identity){gmlWatchInspectionOwner_=stop->identity;gmlWatchInspectedObjects_.clear();gmlWatchInspectionRevision_=0;}
@@ -353,8 +374,8 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
                         if(slot && slot->storage==GmlSlotStorage::Canonical){
                             MemoryScanValue scan;uint32_t width=1;
                             const bool numeric=BuildGmlMemoryScanPreset(*slot,scan,width);
-                            if(ImGui::MenuItem("Inspect resolved address in Memory Tools (session)"))ctx.openMemoryToolsAt(slot->address,stop->identity.pid,stop->identity.sessionGeneration,width);
-                            if(slot->availability==GmlValueAvailability::Available && numeric && ImGui::MenuItem("Prepare typed scan in Memory Tools (session)"))ctx.prepareMemoryToolsScanAt(slot->address,{stop->identity.pid,stop->identity.sessionGeneration},scan,width);
+                            if(ImGui::MenuItem("Inspect resolved address in Memory Tools (session)"))ctx.openMemoryToolsAt(RuntimeVA{slot->address},{stop->identity.pid,stop->identity.sessionGeneration},width);
+                            if(slot->availability==GmlValueAvailability::Available && numeric && ImGui::MenuItem("Prepare typed scan in Memory Tools (session)"))ctx.prepareMemoryToolsScanAt(RuntimeVA{slot->address},{stop->identity.pid,stop->identity.sessionGeneration},scan,width);
                         }
                     if(inspectable && watch.target.scope==GmlVariableScope::UniqueObject && ImGui::BeginMenu("Select instance from registry")){
                         for(uint32_t n=0;n<stop->instanceCount;++n){const auto& instance=stop->instances[n];if(instance.objectIndex!=watch.target.objectIndex)continue;
@@ -371,11 +392,14 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
                 ImGui::TableSetColumnIndex(3);
                 if(!slot && inspectable){
                     if(ImGui::SmallButton("Inspect")){std::string error;if(!ctx.debug.inspectGameMakerInstance(stop->identity,watch.target.scope==GmlVariableScope::UniqueObject?watch.target.objectIndex:kGmlNoCodeIndex,watch.target.scope==GmlVariableScope::SessionInstance?watch.target.instanceId:0,error))ui::Toast(ui::ToastKind::Warn,error);}
-                }else{ImGui::BeginDisabled(!slot || !editable(*slot));if(ImGui::SmallButton("Edit"))editSlot(static_cast<uint32_t>(resolution.slotIndex));ImGui::EndDisabled();}ImGui::PopID();
+                }else{ImGui::BeginDisabled(gmlCommandReceipt_.pending(ctx.debug) || !slot || !editable(*slot));if(ImGui::SmallButton("Edit"))editSlot(static_cast<uint32_t>(resolution.slotIndex));ImGui::EndDisabled();}ImGui::PopID();
             }
             ui::EndDataTable();
         }
-        if(remove!=SIZE_MAX){if(remove<savedCount){saved.erase(saved.begin()+remove);ctx.markProjectDirty();}else gmlTransientWatches_.erase(gmlTransientWatches_.begin()+(remove-savedCount));}
+        if(remove!=SIZE_MAX){
+            if(remove<savedCount) applySavedGmlEdit(ctx,savedTicket,[&]{return RemoveDocumentGmlWatch{remove,saved[remove]};},"Remove saved GML watch");
+            else gmlTransientWatches_.erase(gmlTransientWatches_.begin()+(remove-savedCount));
+        }
     } else if(gmlBrowseKind_==5){
         if(!stop)ImGui::TextDisabled("Frames are available while paused at a verified GML instruction.");
         else{
@@ -388,7 +412,7 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
                     ImGui::TableSetColumnIndex(1);ImGui::Text("%s + %u%s",code?code->name.c_str():"Unresolved code",frame.location.byteOffset,(frame.flags&kGmlFrameLocationIsContinuation)?" (return continuation)":"");
                     ImGui::TableSetColumnIndex(2);ImGui::Text("locals %s | self %s",availabilityText(frame.localsAvailability),availabilityText(frame.selfAvailability));
                     ImGui::TableSetColumnIndex(3);if(ImGui::SmallButton("Values")){gmlSelectedFrameId_=frame.frameId;gmlSelectedInstanceId_=0;gmlBrowseKind_=6;}ImGui::SameLine();
-                    const uint64_t offset=code?code->bytecodeOffset+frame.location.byteOffset:0;ImGui::BeginDisabled(!code || !archive->isInstructionOffset(offset));if(ImGui::SmallButton("Code")){mainView_=0;navigateTo(offset);}ImGui::EndDisabled();ImGui::PopID();
+                    const uint64_t offset=code?code->bytecodeOffset+frame.location.byteOffset:0;ImGui::BeginDisabled(!code || !archive->isInstructionOffset(offset));if(ImGui::SmallButton("Code")){mainView_=0;navigateTo(ds::ImageVA{offset});}ImGui::EndDisabled();ImGui::PopID();
                 }
                 ui::EndDataTable();
             }
@@ -417,8 +441,8 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
                         if(slot.storage==GmlSlotStorage::Canonical){
                             MemoryScanValue scan;uint32_t width=1;
                             const bool numeric=BuildGmlMemoryScanPreset(slot,scan,width);
-                            if(ImGui::MenuItem("Inspect address in Memory Tools (session)"))ctx.openMemoryToolsAt(slot.address,stop->identity.pid,stop->identity.sessionGeneration,width);
-                            if(slot.availability==GmlValueAvailability::Available && numeric && ImGui::MenuItem("Prepare typed scan in Memory Tools (session)"))ctx.prepareMemoryToolsScanAt(slot.address,{stop->identity.pid,stop->identity.sessionGeneration},scan,width);
+                            if(ImGui::MenuItem("Inspect address in Memory Tools (session)"))ctx.openMemoryToolsAt(RuntimeVA{slot.address},{stop->identity.pid,stop->identity.sessionGeneration},width);
+                            if(slot.availability==GmlValueAvailability::Available && numeric && ImGui::MenuItem("Prepare typed scan in Memory Tools (session)"))ctx.prepareMemoryToolsScanAt(RuntimeVA{slot.address},{stop->identity.pid,stop->identity.sessionGeneration},scan,width);
                         }
                         ImGui::EndPopup();
                     }
@@ -444,17 +468,24 @@ void BinaryViewTab::renderGameMakerTab(AppContext& ctx) {
             }
         }
     }
-    if(openEdit)ImGui::OpenPopup("Edit GML numeric value");
+    if(openEdit){if(!gmlCommandReceipt_.pending(ctx.debug))gmlCommandReceipt_={};ImGui::OpenPopup("Edit GML numeric value");}
     if(ImGui::BeginPopupModal("Edit GML numeric value",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+        if(gmlCommandReceipt_.id) {
+            const auto receipt=ctx.debug.observe(gmlCommandReceipt_.id);
+            if(receipt.terminal() && receipt.outcome==DebugCommandOutcome::Succeeded) {gmlCommandReceipt_={};ImGui::CloseCurrentPopup();}
+            else if(receipt.terminal() && stop && GmlPauseIdentityMatches(gmlEditOwner_,stop->identity))gmlEditRevision_=session.revision;
+        }
+        const bool pending=gmlCommandReceipt_.pending(ctx.debug);
+        gmlCommandReceipt_.render(ctx.debug,"Numeric edit");
         const bool current=stop && GmlPauseIdentityMatches(gmlEditOwner_,stop->identity) && gmlEditRevision_==session.revision && gmlEditSlot_<stop->numericSlotCount;
         const auto* slot=current?&stop->numericSlots[gmlEditSlot_]:nullptr;
         if(slot){ImGui::Text("%s (%s)",exactSlotName(*slot)?slot->name:"Numeric value",numericType(slot->kind));ImGui::TextDisabled("Current value: %s",numericText(*slot).c_str());}
         else ImGui::TextColored(theme::col::warn(),"The captured GML pause has expired.");
         ImGui::SetNextItemWidth(340*scale);ImGui::InputText("Value",gmlEditText_,sizeof(gmlEditText_));
         ImGui::TextDisabled("The debugger revalidates the storage and preserves its numeric type.");
-        ImGui::BeginDisabled(!slot || !editable(*slot));
-        if(ImGui::Button("Apply")){std::string error;if(ctx.debug.editGameMakerNumeric(gmlEditOwner_,gmlEditRevision_,gmlEditSlot_,gmlEditText_,error))ImGui::CloseCurrentPopup();else ui::Toast(ui::ToastKind::Error,error);}
-        ImGui::EndDisabled();ImGui::SameLine();if(ImGui::Button("Cancel"))ImGui::CloseCurrentPopup();ImGui::EndPopup();
+        ImGui::BeginDisabled(pending || !slot || !editable(*slot));
+        if(ImGui::Button("Apply"))gmlCommandReceipt_.accept(ctx.debug.submitGameMakerNumeric(gmlEditOwner_,gmlEditRevision_,gmlEditSlot_,gmlEditText_));
+        ImGui::EndDisabled();ImGui::SameLine();if(ImGui::Button(pending?"Cancel edit request":"Close")){if(pending)(void)ctx.debug.cancel(gmlCommandReceipt_.id);else ImGui::CloseCurrentPopup();}ImGui::EndPopup();
     }
     ImGui::EndTabItem();
 }

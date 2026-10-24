@@ -1,5 +1,7 @@
 // Production UI lifecycle/navigation checks. Synthetic reports do not attach a target.
-static void checkStringTraceWorkbench(const std::string& path) {
+static void checkStringTraceWorkbench(const std::string& path) { return ds::DecompilerUiFixtureAccess::checkStringTraceWorkbench(path); }
+
+void ds::DecompilerUiFixtureAccess::checkStringTraceWorkbench(const std::string& path) {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     Fixture f(path);
@@ -36,11 +38,11 @@ static void checkStringTraceWorkbench(const std::string& path) {
     candidate.path = {{64, 0, "String"}, {kTarget, 0, "String reference"}, {0, 0, "Candidate update"}};
     report->candidates.push_back(candidate);
     report->limitations.push_back("Static evidence does not establish runtime execution.");
-    AnalysisResult delivery;
+    AnalysisResult delivery; delivery.set<StringActionAnalysisOutput>();
     delivery.kinds = K_StringActionTrace; delivery.epoch = f.ctx.staticAnalysis().epoch();
-    delivery.stringActionTraceRequestId = 81; delivery.stringActionTrace = report;
+    delivery.requestId = 81; delivery.as<StringActionAnalysisOutput>().stringActionTrace = report;
     arm();
-    auto wrong = delivery; wrong.stringActionTraceRequestId = 80;
+    auto wrong = delivery; wrong.requestId = 80;
     f.tab->adoptStringActionTraceResult(f.ctx, wrong);
     CHECK(f.tab->stringTrace_.pending && !f.tab->stringTrace_.result);
     wrong = delivery; ++wrong.epoch;

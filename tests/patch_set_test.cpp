@@ -168,6 +168,35 @@ int main() {
     CHECK(baseline.success && baseline.image == pristine &&
           baseline.changedByteCount == 1);
 
+    // A complete record-table transition compares current -> desired exactly
+    // once, retaining disjoint mapped spans and counting removed bytes too.
+    auto desiredPatches = patches;
+    desiredPatches[0].bytes = {0xC1};
+    desiredPatches.push_back({0x1005, {0x15}, {0xE5}, 1});
+    bool currentValidated = false;
+    auto transition = BuildPatchSetTransitionImage(binary, patches, sets,
+        desiredPatches, sets, &currentValidated);
+    CHECK(transition.success && currentValidated && transition.changedByteCount == 2);
+    CHECK(transition.changes.size() == 2 && transition.changes[0].address == 0x1001 &&
+          transition.changes[0].before == std::vector<uint8_t>{0xA1} &&
+          transition.changes[0].after == std::vector<uint8_t>{0xC1} &&
+          transition.changes[1].address == 0x1005);
+    CHECK(binary.bytes()[1] == 0xA1 && binary.bytes()[5] == 0x15); // preparation is inert
+    auto unchanged = BuildPatchSetTransitionImage(binary, patches, sets, patches, sets);
+    CHECK(unchanged.success && unchanged.changedByteCount == 0 && unchanged.changes.empty());
+    auto removed = BuildPatchSetTransitionImage(binary, patches, sets, {}, sets);
+    CHECK(removed.success && removed.image == pristine && removed.changedByteCount == 1);
+    auto disabledSets = sets;
+    disabledSets[0].enabled = false;
+    auto disabled = BuildPatchSetTransitionImage(binary, patches, sets, desiredPatches, disabledSets);
+    CHECK(disabled.success && disabled.image == pristine && disabled.changedByteCount == 1);
+    desiredPatches.back().orig = {0xFF};
+    auto invalidBatch = BuildPatchSetTransitionImage(binary, patches, sets,
+        desiredPatches, sets, &currentValidated);
+    CHECK(!invalidBatch.success && currentValidated && invalidBatch.image.empty() &&
+          invalidBatch.error == PatchSetImageError::OriginalBytesMismatch &&
+          invalidBatch.failedPatch == 2 && binary.bytes()[1] == 0xA1);
+
     // If the live image no longer contains the advertised current selection,
     // recomposition fails without publishing a partial candidate.
     const uint8_t tampered = 0xFE;
@@ -176,6 +205,10 @@ int main() {
         binary, patches, sets, { { 2, true } });
     CHECK(!stale.success && stale.image.empty() &&
           stale.error == PatchSetImageError::CurrentStateMismatch);
+    auto staleTransition = BuildPatchSetTransitionImage(binary, patches, sets,
+        {}, sets, &currentValidated);
+    CHECK(!staleTransition.success && !currentValidated && staleTransition.image.empty() &&
+          staleTransition.error == PatchSetImageError::CurrentStateMismatch);
 
     std::remove(path.c_str());
     if (failures) {

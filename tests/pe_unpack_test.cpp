@@ -224,6 +224,18 @@ static bool hasIssue(const PeUnpackResult& result, const char* code) {
 }
 
 int main() {
+    // Runtime base zero is explicit captured address evidence, not an absent
+    // value. Normal PE shape/coverage/architecture checks still apply.
+    {
+        auto fixture = buildMappedPe64();
+        PeUnpackOptions options;
+        options.runtimeImageBase = 0;
+        options.normalizeRelocations = false;
+        options.hasOep = true;
+        options.oepVA = 0x1000;
+        const auto result = RebuildMappedPe(fixture.mapped, options);
+        CHECK(result.success && result.outputImageBase == 0 && result.entryRVA == 0x1000);
+    }
     const Fixture fixture = buildMappedPe64();
     const auto pristine = fixture.mapped;
 

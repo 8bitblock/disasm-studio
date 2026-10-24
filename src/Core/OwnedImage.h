@@ -10,6 +10,7 @@ namespace ds {
 class OwnedImage {
     std::shared_ptr<std::vector<uint8_t>> storage_;
 public:
+    void swap(OwnedImage& other) noexcept { storage_.swap(other.storage_); }
     const std::vector<uint8_t>& bytes() const {
         static const std::vector<uint8_t> empty;
         return storage_ ? *storage_ : empty;

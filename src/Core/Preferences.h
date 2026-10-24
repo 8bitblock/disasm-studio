@@ -30,6 +30,7 @@ struct PreferencesData {
     int uiZoomPercent = kDefaultUiZoomPercent;
     int navigatorOptionalMask = 0;
     bool analysisQueueCollapsed = false;
+    bool decompilerGuided = false;
     bool symbolNetwork = false;
     std::string symbolCache;
     std::string symbolServer = "https://msdl.microsoft.com/download/symbols";

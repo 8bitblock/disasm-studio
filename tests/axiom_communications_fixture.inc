@@ -23,7 +23,9 @@ static std::string axiomCommunicationsText(const std::function<void()>& render, 
     return text;
 }
 
-static void checkAxiomCommunicationsUi() {
+static void checkAxiomCommunicationsUi() { ds::CommunicationsUiFixtureAccess::checkAxiomCommunicationsUi(); }
+
+void ds::CommunicationsUiFixtureAccess::checkAxiomCommunicationsUi() {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGui::GetIO().ClearInputKeys();
@@ -277,7 +279,9 @@ static void checkAxiomCommunicationsUi() {
 // Call after the real UI fonts are loaded, at UiScale 1 for the 820-pixel
 // compact captures. Every process, endpoint, instruction and runtime state
 // below is authored fixture data; only the production presentation is rendered.
-static void captureAxiomCommunicationsPages(const std::filesystem::path& captureDirectory) {
+static void captureAxiomCommunicationsPages(const std::filesystem::path& captureDirectory) { ds::CommunicationsUiFixtureAccess::captureAxiomCommunicationsPages(captureDirectory); }
+
+void ds::CommunicationsUiFixtureAccess::captureAxiomCommunicationsPages(const std::filesystem::path& captureDirectory) {
     const auto priorTheme = theme::CurrentTheme();
     theme::ApplyTheme(theme::ThemeId::Axiom);
     ImGui::ClosePopupsOverWindow(nullptr, false);

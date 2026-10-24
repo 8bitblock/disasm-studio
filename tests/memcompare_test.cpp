@@ -18,13 +18,53 @@
 
 using namespace ds;
 
+template<class T> concept HasAmbientRegisterSet = requires { &T::setRegister; };
+template<class T> concept HasWholeRegisterSet = requires { &T::setRegisters; };
+template<class T> concept HasSessionRegisterSet = requires { &T::setRegisterForSession; };
+template<class T> concept HasSessionRegisterRead = requires { &T::readPausedRegistersForSession; };
+template<class T> concept HasBorrowedProcessHandle = requires { &T::processHandle; };
+static_assert(!HasAmbientRegisterSet<Debugger> && !HasWholeRegisterSet<Debugger> &&
+              !HasSessionRegisterSet<Debugger> && !HasSessionRegisterRead<Debugger> &&
+              !HasBorrowedProcessHandle<Debugger>);
+
 static_assert(std::is_same_v<
     decltype(&Debugger::duplicateProcessHandleForSession),
     void* (Debugger::*)(DebugTargetIdentity)>);
-static_assert(std::is_same_v<
-    decltype(&Debugger::setRegisterForSession),
-    bool (Debugger::*)(uint32_t, uint64_t, const std::string&, uint64_t,
-                      uint32_t, const uint64_t*)>);
+template<class T> concept HasPauseRegisterSet = requires { &T::setRegisterForPause; };
+template<class T> concept HasAccumulatorSet = requires { &T::setAccumulatorForPauseVerified; };
+template<class T> concept HasRegisterBufferSet = requires { &T::setRegisterToBufferForSession; };
+static_assert(!HasPauseRegisterSet<Debugger> && !HasAccumulatorSet<Debugger> && !HasRegisterBufferSet<Debugger>);
+static_assert(std::is_same_v<decltype(&Debugger::submit), DebugAdmission (Debugger::*)(DebugCommand)>);
+
+// Public memory observation always names its captured target and LIVE address.
+// These requires-expressions inspect accessibility from ordinary product code;
+// overload ambiguity cannot make an accidentally public legacy call pass.
+template<class T, class... Args> concept PublicReadAccepts = requires(T& debugger, Args... args) {
+    debugger.readMemory(args...);
+};
+template<class T, class... Args> concept PublicMaskedReadAccepts = requires(T& debugger, Args... args) {
+    debugger.readMemoryMasked(args...);
+};
+template<class T> concept PublicSessionRead = requires(T& debugger, uint32_t pid, uint64_t generation, uint64_t address, void* bytes, size_t size) {
+    debugger.readMemoryForSession(pid,generation,address,bytes,size);
+};
+template<class T> concept PublicSessionMaskedRead = requires(T& debugger, uint32_t pid, uint64_t generation, uint64_t address, void* bytes, size_t size) {
+    debugger.readMemoryMaskedForSession(pid,generation,address,bytes,size);
+};
+static_assert(PublicReadAccepts<Debugger,DebugTargetIdentity,RuntimeVA,std::span<uint8_t>>);
+static_assert(PublicMaskedReadAccepts<Debugger,DebugTargetIdentity,RuntimeVA,std::span<uint8_t>>);
+static_assert(!PublicReadAccepts<Debugger,uint64_t,void*,size_t>);
+static_assert(!PublicMaskedReadAccepts<Debugger,uint64_t,void*,size_t>);
+static_assert(!PublicSessionRead<Debugger>);
+static_assert(!PublicSessionMaskedRead<Debugger>);
+static_assert(!PublicReadAccepts<Debugger,RuntimeVA,std::span<uint8_t>>);
+static_assert(!PublicMaskedReadAccepts<Debugger,RuntimeVA,std::span<uint8_t>>);
+static_assert(!PublicReadAccepts<Debugger,DebugTargetIdentity,uint64_t,std::span<uint8_t>>);
+static_assert(!PublicMaskedReadAccepts<Debugger,DebugTargetIdentity,uint64_t,std::span<uint8_t>>);
+static_assert(!PublicReadAccepts<Debugger,DebugTargetIdentity,ImageVA,std::span<uint8_t>>);
+static_assert(!PublicMaskedReadAccepts<Debugger,DebugTargetIdentity,ImageVA,std::span<uint8_t>>);
+static_assert(!PublicReadAccepts<Debugger,DebugTargetIdentity,FileOffset,std::span<uint8_t>>);
+static_assert(!PublicMaskedReadAccepts<Debugger,DebugTargetIdentity,FileOffset,std::span<uint8_t>>);
 
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { \
@@ -158,9 +198,8 @@ int main() {
     CHECK(!MemAddressTableShouldWrite(true, true, true, 0, 1234, 0, 1234));
     CHECK(!MemAddressTableShouldWrite(true, true, true, 7, 0, 7, 0));
 
-    // The same pure predicate is used inside Debugger::readMemoryForSession and
-    // writeMemoryForSession while hProcMtx_ remains held through the actual OS
-    // operation. Exercise detach/reattach ABA cases without a live debuggee.
+    // The same pure predicate binds session reads and canonical memory-command
+    // admission/consumption. Exercise detach/reattach ABA cases without a live debuggee.
     constexpr DebugTargetIdentity firstAttach{ 4242, 10 };
     constexpr DebugTargetIdentity sameSession{ 4242, 10 };
     constexpr DebugTargetIdentity samePidReattached{ 4242, 11 };

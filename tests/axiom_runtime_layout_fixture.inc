@@ -48,7 +48,9 @@ static ImGuiTable* axiomRuntimeActiveTable(const char* childName) {
     return nullptr;
 }
 
-static void checkAxiomMemoryTableViewport() {
+static void checkAxiomMemoryTableViewport() { ds::RuntimeLayoutUiFixtureAccess::checkAxiomMemoryTableViewport(); }
+
+void ds::RuntimeLayoutUiFixtureAccess::checkAxiomMemoryTableViewport() {
     ImGuiTable* table = axiomRuntimeActiveTable("/##memory_address_table_");
     CHECK(table && table->InnerWindow);
     if (!table || !table->InnerWindow) return;
@@ -62,7 +64,9 @@ static void checkAxiomMemoryTableViewport() {
     CHECK(window->Size.y + 1.0f >= header + editableRow + window->ScrollbarSizes.y);
 }
 
-static void checkAxiomCompactMemoryLayouts() {
+static void checkAxiomCompactMemoryLayouts() { ds::RuntimeLayoutUiFixtureAccess::checkAxiomCompactMemoryLayouts(); }
+
+void ds::RuntimeLayoutUiFixtureAccess::checkAxiomCompactMemoryLayouts() {
     AppContext ctx;
     MemoryToolsTab memory;
     alignas(16) std::array<uint32_t, 64> values{};
@@ -108,7 +112,9 @@ static void checkAxiomCompactMemoryLayouts() {
     memory.passive_.close();
 }
 
-static void checkAxiomRuntimeLayouts() {
+static void checkAxiomRuntimeLayouts() { ds::RuntimeLayoutUiFixtureAccess::checkAxiomRuntimeLayouts(); }
+
+void ds::RuntimeLayoutUiFixtureAccess::checkAxiomRuntimeLayouts() {
     AppContext ctx;
     PrismTab prism;
     const PrismReport report = axiomRuntimeReport();
@@ -202,6 +208,9 @@ static void checkAxiomRuntimeLayouts() {
 // Authored data rendered by production objects at fixed physical viewport
 // sizes. Only this fixture process is opened, with a read-only passive handle.
 static void captureAxiomRuntimePages(const std::string& path,
+                                     const std::filesystem::path& outputDirectory) { ds::RuntimeLayoutUiFixtureAccess::captureAxiomRuntimePages(path, outputDirectory); }
+
+void ds::RuntimeLayoutUiFixtureAccess::captureAxiomRuntimePages(const std::string& path,
                                      const std::filesystem::path& outputDirectory) {
     (void)path;
     const auto priorTheme = theme::CurrentTheme();
@@ -304,7 +313,7 @@ static void captureAxiomRuntimePages(const std::string& path,
                     CHECK(text.find("Authored visual fixture: 40 observations") != std::string::npos);
                     CHECK(text.find("Authored fallback fixture") != std::string::npos);
                     CHECK(text.find("2 lost events, 1 lost buffer") != std::string::npos);
-                    CHECK(!prism.sampler_.running() && !ctx.hasGotoRequest);
+                    CHECK(!prism.sampler_.running() && !ctx.requestedGoto.valid());
                 }, size);
             }
             memory.compactUpperView_ = 0;

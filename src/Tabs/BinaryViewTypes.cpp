@@ -48,11 +48,10 @@ void BinaryViewTab::renderTypedLocation(AppContext& ctx, uint64_t va) {
         ui::SameLineIfFits(115.0f * theme::UiScale());
         ImGui::BeginDisabled(typeDraftDirty_);
         if (ImGui::SmallButton("Open definition")) {
-            typeDraft_ = *type;
-            typeDraftDirty_ = false;
-            typeDraftImage_ = investigationImageSerial_;
-            focusTypesTab_ = lowerAdvancedMode_ = true;
-            lowerDockCollapsed_ = false;
+            if (openTypeDraft(ctx, type->id)) {
+                focusTypesTab_ = lowerAdvancedMode_ = true;
+                lowerDockCollapsed_ = false;
+            }
         }
         ImGui::EndDisabled();
         ui::ItemTooltip("Open the shared definition. Save or discard an existing draft first.");
@@ -78,13 +77,75 @@ void BinaryViewTab::renderTypedLocation(AppContext& ctx, uint64_t va) {
 
 bool BinaryViewTab::saveTypeDraft(AppContext& ctx, bool persist, std::string& error) {
     if (!typeDraftDirty_) return true;
-    if (!ctx.commitTypeDefinition(documentId_, typeDraftGeneration_, typeDraft_, persist, error)) return false;
+    try {
+        if (!ctx.commitTypeDefinition(typeDraftSource_, typeDraft_, persist, error)) return false;
+    } catch (const std::exception& failure) { error = failure.what(); return false; }
     typeDraftDirty_ = false;
+    // Optional refresh may allocate. It cannot reverse a committed definition
+    // or make a successful durable close-save appear rejected to the host.
+    typeGeneration_ = ~uint64_t{0};
+    try { openTypeDraft(ctx, typeDraft_.id); } catch (...) {}
+    return true;
+}
+
+bool BinaryViewTab::retryTypeDraft(AppContext& ctx, bool persist, std::string& error) {
+    try {
+        if (!ctx.retryTypeDraftSource(typeDraftSource_, error)) return false;
+    } catch (const std::exception& failure) { error = failure.what(); return false; }
+    return saveTypeDraft(ctx, persist, error);
+}
+
+bool BinaryViewTab::openTypeDraft(AppContext& ctx, TypeId type, bool create) {
+    try {
+        DocumentTypeDraftSource source;
+        if (!ctx.captureTypeDraftSource(documentId_, type, source, typeStatus_)) return false;
+        if (!source.original && !create) { typeStatus_ = "The selected definition no longer exists."; return false; }
+        if (source.original && create) { typeStatus_ = "The new type identity was used elsewhere; create the definition again."; return false; }
+        TypeDefinition draft;
+        if (source.original) draft = *source.original;
+        else { draft.id = type; draft.name = "type_" + std::to_string(type); }
+        typeDraft_ = std::move(draft); typeDraftSource_ = std::move(source);
+        typeDraftDirty_ = create; typeDraftGeneration_ = typeDraftSource_.ticket.imageGeneration;
+        typeDraftImage_ = investigationImageSerial_; typeStatus_.clear();
+        if (ctx.staticDocumentId() == documentId_) typeGeneration_ = ctx.staticTypeGeneration();
+        ctx.setTypeDraftPending(documentId_, typeDraftDirty_);
+        return true;
+    } catch (const std::bad_alloc&) { typeStatus_ = "Insufficient memory to open the definition; the previous draft was kept."; return false; }
+}
+
+bool BinaryViewTab::syncTypeDraft(AppContext& ctx) {
+    if (typeDraftDirty_) return true;
+    if (ctx.staticDocumentId() != documentId_) return false;
+    const auto ticket = ctx.staticDocumentEditTicket();
+    if (!typeDraft_.id) {
+        typeDraftSource_ = {}; typeDraftSource_.ticket = ticket;
+        typeGeneration_ = ctx.staticTypeGeneration(); return true;
+    }
+    if (ticket.imageGeneration != typeDraftSource_.ticket.imageGeneration ||
+        ticket.imageRevision != typeDraftSource_.ticket.imageRevision || typeGeneration_ != ctx.staticTypeGeneration()) {
+        if (!FindType(ctx.staticProject().typeRegistry, typeDraft_.id)) {
+            typeDraft_ = {}; typeDraftSource_ = {}; typeGeneration_ = ctx.staticTypeGeneration(); return true;
+        }
+        return openTypeDraft(ctx, typeDraft_.id);
+    }
+    typeDraftSource_.ticket = ticket; return true;
+}
+
+bool BinaryViewTab::applyTypeCommand(AppContext& ctx, const DocumentEditTicket& ticket,
+    const DocumentTypesCommand& command, const char* label) {
+    DocumentEditResult result;
+    try { result = ctx.editStaticTypes(ticket, command, label); }
+    catch (const std::exception& failure) { typeStatus_ = failure.what(); return false; }
+    if (!result.accepted()) { typeStatus_ = std::move(result.error); return false; }
+    if (result.applied()) ctx.notifyDocumentProjectEdited();
+    typeGeneration_ = ~uint64_t{0};
+    try { syncTypeDraft(ctx); } catch (...) {}
     return true;
 }
 
 void BinaryViewTab::discardTypeDraft(AppContext& ctx) {
     typeDraft_ = {};
+    typeDraftSource_ = {};
     typeDraftDirty_ = false;
     typeStatus_.clear();
     ctx.setTypeDraftPending(documentId_, false);
@@ -105,7 +166,8 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
         typeDraftImage_ = investigationImageSerial_;
     }
     if (!typeDraftDirty_) typeDraftGeneration_ = ctx.staticImageGeneration();
-    auto& registry = ctx.staticProject().typeRegistry;
+    const bool draftCurrent = syncTypeDraft(ctx);
+    const auto& registry = ctx.staticProject().typeRegistry;
     const float scale = theme::UiScale();
     ImGui::BeginChild("##type_workbench", ImVec2(0, 0));
     ImGui::TextDisabled("Shared definitions / FILE memory  |  %zu types, %zu applications", registry.types.size(), registry.applications.size());
@@ -116,11 +178,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
         if (!nextId) {
             typeStatus_ = "No more type identities are available in this document.";
         } else {
-            typeDraft_ = {};
-            typeDraft_.id = nextId;
-            typeDraft_.name = "type_" + std::to_string(nextId);
-            typeDraftDirty_ = true;
-            typeStatus_.clear();
+            openTypeDraft(ctx, nextId, true);
         }
     }
     ImGui::EndDisabled();
@@ -128,18 +186,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
     ui::SameLineIfFits(130.0f * scale);
     ImGui::BeginDisabled(dirty);
     if (ImGui::Button("Add scalar types")) {
-        TypeRegistry proposed = registry;
-        const char* names[] = {"uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "float32", "float64"};
-        for (int i = 0; i < 10; ++i) {
-            if (std::any_of(proposed.types.begin(), proposed.types.end(), [&](const auto& t) { return t.name == names[i]; })) continue;
-            TypeDefinition type;
-            type.id = NextTypeId(proposed); type.name = names[i];
-            type.kind = i < 8 ? TypeKind::Integer : TypeKind::Float;
-            type.sizeBytes = i < 8 ? uint64_t{1} << (i % 4) : i == 8 ? 4 : 8;
-            type.signedValue = i >= 4 && i < 8;
-            proposed.types.push_back(std::move(type));
-        }
-        if (ValidateTypeRegistry(proposed, &typeStatus_)) { registry = std::move(proposed); ctx.markProjectDirty(); }
+        applyTypeCommand(ctx, ctx.staticDocumentEditTicket(), AddDocumentScalarTypes{}, "add scalar types");
     }
     ImGui::EndDisabled();
     ui::SameLineIfFits(220.0f * scale);
@@ -152,13 +199,14 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
         for (const auto& type : registry.types) {
             if (typeFilter_[0] && type.name.find(typeFilter_) == std::string::npos) continue;
             if (ImGui::Selectable(type.name.c_str(), type.id == typeDraft_.id)) {
-                typeDraft_ = type; typeDraftDirty_ = false; typeStatus_.clear();
+                openTypeDraft(ctx, type.id);
             }
         }
         ImGui::EndCombo();
     }
     ImGui::EndDisabled();
     if (typeDraft_.id) {
+        ImGui::BeginDisabled(!draftCurrent);
         ImGui::Separator();
         ImGui::SetNextItemWidth(240.0f * scale);
         typeDraftDirty_ |= editTypeText("Name", typeDraft_.name);
@@ -262,13 +310,19 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
         ImGui::BeginDisabled(!typeDraftDirty_);
         if (ui::AccentButton("Save definition", theme::col::accent())) {
             if (saveTypeDraft(ctx, false, typeStatus_))
-                typeStatus_ = "Definition saved. Applied locations use this definition immediately.";
+                try { typeStatus_ = "Definition saved. Applied locations use this definition immediately."; } catch (...) {}
         }
         ImGui::EndDisabled(); ImGui::SameLine();
         if (ImGui::Button("Discard draft")) {
             discardTypeDraft(ctx);
         }
         if (typeDraftDirty_) { ui::SameLineIfFits(130.0f * scale); ImGui::TextColored(theme::col::warn(), "Unsaved definition"); }
+        if (typeDraftDirty_ && !typeStatus_.empty()) {
+            if (ImGui::Button("Review and retry save")) {
+                if (retryTypeDraft(ctx, false, typeStatus_)) try { typeStatus_ = "Definition saved."; } catch (...) {}
+            }
+            ui::ItemTooltip("Retry only when the document image and the original definition are unchanged. The complete current registry is checked again.");
+        }
         ImGui::SeparatorText("Apply to FILE memory");
         ImGui::SetNextItemWidth(230.0f * scale);
         ImGui::InputTextWithHint("Global name", "e.g. player", typeApplicationName_, sizeof(typeApplicationName_));
@@ -276,24 +330,17 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
             typeDraft_.kind != TypeKind::Function && cursorValid_ && !cursorLive_;
         ImGui::BeginDisabled(!canApply);
         if (ImGui::Button("Apply at selected address")) {
-            size_t available = 0;
-            if (!ctx.staticBinary().ptrFromVA(cursorVA_, available) || typeDraft_.sizeBytes > available)
-                typeStatus_ = "The complete type must fit in backed FILE memory at the selected address.";
-            else {
-                TypeRegistry proposed = registry;
-                auto found = std::find_if(proposed.applications.begin(), proposed.applications.end(), [&](const auto& a) { return a.address == cursorVA_; });
-                TypeApplication application{cursorVA_, typeDraft_.id, typeApplicationName_};
-                if (found == proposed.applications.end()) proposed.applications.push_back(application);
-                else *found = application;
-                if (ValidateTypeRegistry(proposed, &typeStatus_)) {
-                    registry = std::move(proposed); ctx.markProjectDirty();
-                    typeStatus_ = "Applied to FILE memory. Hex and Address Inspector share this definition.";
-                }
-            }
+            bool accepted = false;
+            try {
+                accepted = applyTypeCommand(ctx, typeDraftSource_.ticket,
+                    ApplyDocumentType{ImageVA{cursorVA_}, typeDraft_.id, typeApplicationName_}, "apply type to FILE memory");
+            } catch (const std::bad_alloc&) { typeStatus_ = "Insufficient memory to prepare the type application; previous values were kept."; }
+            if (accepted) try { typeStatus_ = "Applied to FILE memory. Hex and Address Inspector share this definition."; } catch (...) {}
         }
         ImGui::EndDisabled();
         ui::ItemTooltip("Select a backed FILE address, save the definition, and enter a unique global name. This adds analyst metadata without changing bytes or code classification.");
         if (function) ImGui::TextDisabled("Signature definitions are reusable metadata; assigning arguments and locals is not yet supported.");
+        ImGui::EndDisabled();
     }
     if (!typeStatus_.empty()) ImGui::TextWrapped("%s", typeStatus_.c_str());
     if (!registry.applications.empty() && ImGui::CollapsingHeader("Applied locations", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -303,15 +350,22 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
             const auto& a = registry.applications[i]; const auto* type = FindType(registry, a.typeId);
             char label[300]; std::snprintf(label, sizeof(label), "%s : %s  @ 0x%llX", a.name.c_str(),
                 type ? type->name.c_str() : "Missing type", static_cast<unsigned long long>(a.address));
-            if (ImGui::Selectable(label)) navigateToStaticView(a.address, DocumentView::Hex);
+            if (ImGui::Selectable(label)) navigateToStaticView(ds::ImageVA{a.address}, DocumentView::Hex);
             if (ImGui::BeginPopupContextItem()) {
+                if (ImGui::IsWindowAppearing()) {
+                    try { typeRemoval_ = a; typeRemovalTicket_ = ctx.staticDocumentEditTicket(); }
+                    catch (const std::bad_alloc&) { typeRemoval_.reset(); }
+                }
                 if (ImGui::MenuItem("Remove type application")) removeApplication = i;
                 ImGui::EndPopup();
             }
         }
         if (removeApplication >= 0) {
-            registry.applications.erase(registry.applications.begin() + removeApplication);
-            ctx.markProjectDirty();
+            try {
+                if (typeRemoval_) applyTypeCommand(ctx, typeRemovalTicket_, RemoveDocumentTypeApplication{*typeRemoval_}, "remove type application");
+                else typeStatus_ = "The type application could not be captured; reopen its menu.";
+            } catch (const std::bad_alloc&) { typeStatus_ = "Insufficient memory to prepare type removal; previous values were kept."; }
+            typeRemoval_.reset();
         }
     }
     ctx.setTypeDraftPending(documentId_, typeDraftDirty_);

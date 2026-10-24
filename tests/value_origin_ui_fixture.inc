@@ -1,5 +1,7 @@
 // Production-object value-origin UI contracts; synthetic reports never execute a target.
-static void checkValueOriginWorkbench(const std::string& path) {
+static void checkValueOriginWorkbench(const std::string& path) { return ds::AnnotationUiFixtureAccess::checkValueOriginWorkbench(path); }
+
+void ds::AnnotationUiFixtureAccess::checkValueOriginWorkbench(const std::string& path) {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     Fixture f(path);
@@ -24,11 +26,11 @@ static void checkValueOriginWorkbench(const std::string& path) {
     value->sources = {{0, "mov eax, 1", "definition at address zero"},
                       {kTarget, "add eax, 2", "possible transformation"}};
     value->boundaries = {{ValueOriginBoundaryKind::Join, kTarget + 2, "Alternative predecessor paths."}};
-    AnalysisResult delivery;
+    AnalysisResult delivery; delivery.set<ValueOriginAnalysisOutput>();
     delivery.kinds = K_ValueOrigin; delivery.epoch = f.ctx.staticAnalysis().epoch();
-    delivery.valueOriginRequestId = 71; delivery.valueOrigin = value;
+    delivery.requestId = 71; delivery.as<ValueOriginAnalysisOutput>().valueOrigin = value;
     arm();
-    auto wrong = delivery; wrong.valueOriginRequestId = 70;
+    auto wrong = delivery; wrong.requestId = 70;
     f.tab->adoptValueOriginResult(f.ctx, wrong);
     CHECK(f.tab->valueOrigin_.pending && !f.tab->valueOrigin_.result);
     wrong = delivery; wrong.epoch = delivery.epoch - 1;
@@ -94,7 +96,7 @@ static void checkValueOriginWorkbench(const std::string& path) {
     CHECK(!f.tab->valueOrigin_.result && f.tab->valueOrigin_.cancellation->load());
 
     // The real Assembly row menu exposes the register-value action.
-    f.tab->setStaticCursor(kTarget);
+    f.tab->setStaticCursor(ds::ImageVA{kTarget});
     CHECK(f.clickRow(kTarget, false, ImGuiMouseButton_Right));
     f.assemblyFrame();
     CHECK(!GImGui->OpenPopupStack.empty());

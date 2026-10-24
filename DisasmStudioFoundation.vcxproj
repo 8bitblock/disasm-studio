@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <DsRuntimeBuild>true</DsRuntimeBuild>
+    <DsRuntimeComponent>Foundation</DsRuntimeComponent>
+    <ProjectGuid>{DCE11F4D-45A4-4F0D-B4CA-FF4614E8B743}</ProjectGuid>
+    <TargetName>DisasmStudioFoundation</TargetName>
+  </PropertyGroup>
+  <Import Project="DisasmStudio.vcxproj" />
+</Project>

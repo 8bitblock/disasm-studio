@@ -14,8 +14,8 @@ namespace ds {
 using TypeId = uint64_t;
 using FieldId = uint64_t;
 enum class TypeKind : uint8_t { Integer, Float, Pointer, Array, Structure, Union, Enum, Function };
-struct TypeField { FieldId id = 0; std::string name; TypeId typeId = 0; uint64_t offsetBytes = 0; };
-struct TypeEnumValue { std::string name; int64_t value = 0; };
+struct TypeField { FieldId id = 0; std::string name; TypeId typeId = 0; uint64_t offsetBytes = 0; bool operator==(const TypeField&) const = default; };
+struct TypeEnumValue { std::string name; int64_t value = 0; bool operator==(const TypeEnumValue&) const = default; };
 struct TypeDefinition {
     TypeId id = 0;
     std::string name;
@@ -29,12 +29,14 @@ struct TypeDefinition {
     std::vector<TypeField> parameters; // offsetBytes must be zero
     TypeId returnType = 0; // zero is void
     std::string callingConvention;
+    bool operator==(const TypeDefinition&) const = default;
 };
-struct TypeApplication { uint64_t address = 0; TypeId typeId = 0; std::string name; };
+struct TypeApplication { uint64_t address = 0; TypeId typeId = 0; std::string name; bool operator==(const TypeApplication&) const = default; };
 struct TypeRegistry {
     std::vector<TypeDefinition> types;
     std::vector<TypeApplication> applications;
     bool empty() const { return types.empty() && applications.empty(); }
+    bool operator==(const TypeRegistry&) const = default;
 };
 inline constexpr size_t kMaxTypeDefinitions = 4096;
 inline constexpr size_t kMaxTypeMembers = 1024;

@@ -43,6 +43,12 @@ struct BasicBlock {
     bool                  isReturn   = false;
     bool                  isNoReturnCall = false; // analyst-authoritative direct call has no fallthrough
     bool                  isUncond   = false; // ends in unconditional jmp
+    // Architectural fallthrough is validity-bearing even when its destination
+    // is outside this graph. `succ` contains only owned block indices; these
+    // fields keep the exact next VA so a clipped function tail cannot silently
+    // turn into an apparent exit.
+    uint64_t              fallthroughTarget = 0;
+    bool                  fallthroughTargetValid = false;
     bool                  isSwitch   = false; // ends in an indirect jmp resolved to a jump table
     std::vector<uint64_t> caseTargets;       // resolved case target VAs, in table order (switch only)
     // Validity-bearing switch metadata. `caseTargets` remains for source
@@ -88,14 +94,47 @@ struct CFGCodeChunk {
     uint64_t       va = 0;
 };
 
+// Machine-readable reasons that a useful partial CFG could not be completed.
+// Keep these independent of the human-readable message: downstream consumers
+// must not infer semantics by searching incompleteReason text.
+enum class CFGDiagnosticKind : uint8_t {
+    ClippedInput,
+    InstructionLimit,
+    DecodeFailure,
+    InvalidInstruction,
+    MissingDelaySlot,
+    JumpTableLimit,
+    MissingTarget,
+    ExternalTarget,
+    MissingChunk,
+    OverlappingChunk,
+    TruncatedOwnership,
+    AddressOverflow,
+    Other,
+};
+
+struct CFGDiagnostic {
+    CFGDiagnosticKind kind = CFGDiagnosticKind::Other;
+    std::string       message;
+    // The instruction, target, or chunk start most directly associated with
+    // this diagnostic. `addressValid` preserves VA zero as an exact location.
+    uint64_t          address = 0;
+    bool              addressValid = false;
+};
+
 struct ControlFlowGraph {
     uint64_t                 funcStart = 0;
     std::vector<BasicBlock>  blocks;
+    // Caller-authoritative entry VAs. A contiguous function has one; a chunked
+    // function can have several independently owned hot/cold roots. Consumers
+    // must structure every root rather than assuming blocks[0] owns all scope.
+    std::vector<uint64_t>    roots;
     // A graph can be useful while still incomplete (decoder failure, address
     // clamp, or instruction budget). Consumers must not silently treat such a
     // graph as proof that an omitted edge/function tail does not exist.
     bool                     complete = true;
     std::string              incompleteReason;
+    std::vector<CFGDiagnostic> diagnostics;
     size_t                   decodedBytes = 0;
     size_t                   decodedInstructions = 0;
 };

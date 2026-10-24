@@ -95,7 +95,7 @@ std::unique_ptr<GmlHelperStop> initialStop() {
     return stop;
 }
 bool inspect(Memory& memory, GmlHelperStop& stop, uint32_t object, uint64_t instance = 0) {
-    return InspectGmlFrozenInstances(memory.reader(), base, table, 8, object, instance, stop);
+    return InspectGmlFrozenInstances(memory.reader(), base, NubbyGameMakerRunner(), table, 8, object, instance, stop);
 }
 const GmlHelperInstance& instance(const GmlHelperStop& stop, uint64_t token) {
     for (uint32_t i = 0; i < stop.instanceCount; ++i) if (stop.instances[i].instanceId == token) return stop.instances[i];
@@ -120,7 +120,7 @@ int main() {
     assert(instance(*stop, 1002).variablesAvailability == GmlValueAvailability::Unavailable);
     assert(std::strcmp(slot(*stop, 1001).name, "score") == 0 && slot(*stop, 1001).nameLength == 5);
     assert(slot(*stop, 1001, 100001).kind == GmlNumericKind::Boolean);
-    assert(ValidateGmlFrozenInstanceSlotOwnership(m.reader(), base, table, 8, *stop, slot(*stop, 1001)));
+    assert(ValidateGmlFrozenInstanceSlotOwnership(m.reader(), base, NubbyGameMakerRunner(), table, 8, *stop, slot(*stop, 1001)));
 
     // Selecting another domain retains and recertifies prior domains, allowing
     // several persistent object watches in one frozen snapshot.
@@ -136,7 +136,7 @@ int main() {
     m.put<GmlHelperInstanceLifetime>(table, {objects[0], 2001, 4});
     const auto oldCount = stop->numericSlotCount;
     assert(!inspect(m, *stop, 203) && stop->numericSlotCount == oldCount);
-    assert(!ValidateGmlFrozenInstanceSlotOwnership(m.reader(), base, table, 8, *stop, slot(*stop, 1001)));
+    assert(!ValidateGmlFrozenInstanceSlotOwnership(m.reader(), base, NubbyGameMakerRunner(), table, 8, *stop, slot(*stop, 1001)));
     auto fresh = initialStop(); fresh->identity.stopSequence = 4;
     assert(inspect(m, *fresh, 203) && slot(*fresh, 2001).ownerObject == objects[0]);
 
@@ -144,7 +144,7 @@ int main() {
     const auto oldSlot = slot(*fresh, 2001);
     m.put<uint64_t>(Memory::entries(0), Memory::value(0, 2));
     m.put<GmlRValue>(Memory::value(0, 2), oldSlot.value);
-    assert(!ValidateGmlFrozenInstanceSlotOwnership(m.reader(), base, table, 8, *fresh, oldSlot));
+    assert(!ValidateGmlFrozenInstanceSlotOwnership(m.reader(), base, NubbyGameMakerRunner(), table, 8, *fresh, oldSlot));
     assert(inspect(m, *fresh, 204)); // retained object 203 is refreshed as well
     assert(slot(*fresh, 2001).address == Memory::value(0, 2));
 

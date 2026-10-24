@@ -6,6 +6,7 @@
 #include "../Core/MemoryTable.h"
 #include "../Core/ProcessManager.h"
 #include "../Core/ProcessMemorySession.h"
+#include "../Core/DebuggerCommands.h"
 
 #include <array>
 #include <atomic>
@@ -13,17 +14,22 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace ds {
+namespace debugger_detail { struct LifecycleTestAccess; }
 
 // A live-memory workbench with a non-invasive process connection as its normal
 // path and an identity-checked Debugger bridge when a debug session is active.
 // Expensive scans and pointer searches own immutable inputs on worker threads;
 // the render path only consumes completed snapshots and small visible pages.
 class MemoryToolsTab final : public ITab {
+    friend struct MemoryToolsUiFixtureAccess;
+    friend struct RuntimeLayoutUiFixtureAccess;
+    friend struct debugger_detail::LifecycleTestAccess;
 public:
     MemoryToolsTab();
     ~MemoryToolsTab() override;
@@ -38,6 +44,8 @@ private:
         uint32_t pid = 0;
         uint64_t generation = 0;
         uint64_t creationTime = 0;
+        uint64_t controlEpoch = 0;
+        DebugPauseIdentity pause;
         bool is32 = false;
         bool canWrite = false;
         bool paused = false;
@@ -46,6 +54,7 @@ private:
 
         bool valid() const noexcept;
         bool sameSession(const TargetToken& other) const noexcept;
+        bool sameWriteAuthority(const TargetToken& other) const noexcept;
     };
 
 public:
@@ -122,6 +131,8 @@ private:
         uint64_t resolvedAddress = 0;
         bool resolved = false;
         bool writeOk = false;
+        uint64_t writeAttempt = 0;
+        std::optional<DebugMemoryModuleIdentity> resolutionModule;
         double lastReadAt = 0.0;
     };
 
@@ -146,6 +157,7 @@ private:
         bool resolved = false;
         uint64_t address = 0;
         std::string status;
+        std::optional<DebugMemoryModuleIdentity> module, resolutionModule;
     };
     struct FreezeCompletion {
         uint64_t revision = 0;
@@ -166,10 +178,24 @@ private:
     static size_t readTarget(Debugger* debugger, ProcessMemorySession* passive,
                              const TargetToken& target, uint64_t address,
                              void* output, size_t size, std::string* error = nullptr);
-    static bool writeTarget(Debugger* debugger, ProcessMemorySession* passive,
+    static bool writePassiveTarget(ProcessMemorySession* passive,
                             const TargetToken& target, uint64_t address,
                             const std::vector<uint8_t>& bytes,
                             bool allowProtectionChange, std::string& error);
+    struct PendingMemoryWrite {
+        Debugger* debugger = nullptr;
+        DebugCommandId command = 0;
+        TargetToken owner;
+        uint64_t rowId = 0, attempt = 0;
+        std::optional<DebugMemoryModuleIdentity> module, resolutionModule;
+    };
+    std::array<std::optional<PendingMemoryWrite>, 32> pendingMemoryWrites_;
+    std::string manualWriteStatus_;
+    bool queueDebuggerWrite(AppContext& ctx, const TargetToken& target, uint64_t address,
+        const std::vector<uint8_t>& bytes, bool allowProtectionChange,
+        uint64_t rowId, uint64_t attempt, std::string& error);
+    void pumpMemoryWrites(AppContext& ctx, const TargetToken& target);
+    void retireMemoryWrites(uint64_t rowId = 0);
     static std::vector<TargetRegion> collectRegions(
         Debugger* debugger, ProcessMemorySession* passive,
         const TargetToken& target, std::string& error);
@@ -214,8 +240,10 @@ private:
     bool resolveRow(AppContext& ctx, const TargetToken& target,
                     TableRow& row, uint64_t& address, std::string& error);
     void publishFreezePlan(AppContext& ctx, const TargetToken& target);
+    void publishFreezePlan(FreezePlan plan, uint64_t fingerprint);
+    static bool sameFreezePlan(const FreezePlan& a, const FreezePlan& b) noexcept;
     void freezeWorkerLoop();
-    void pumpFreezeCompletion();
+    void pumpFreezeCompletion(AppContext& ctx);
     bool saveTableDialog(const TargetToken& target);
     bool loadTableDialog();
 
@@ -351,6 +379,8 @@ private:
     std::mutex freezeMutex_;
     std::condition_variable freezeCv_;
     FreezePlan freezePlan_;
+    Debugger* freezeCommandDebugger_ = nullptr; // guarded by freezeMutex_; command owner outlives this tab
+    DebugCommandId freezeCommand_ = 0;
     uint64_t freezePlanRevision_ = 0;
     uint64_t freezePlanFingerprint_ = 0;
     FreezeCompletion freezeCompletion_;

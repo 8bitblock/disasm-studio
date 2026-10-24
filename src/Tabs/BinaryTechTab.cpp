@@ -322,7 +322,7 @@ void BinaryTechTab::render(AppContext& ctx) {
                 selected_ = i;
             ui::ItemTooltip(c.name.c_str());
             if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && c.addressValid)
-                ctx.gotoAddress(c.address);
+                ctx.gotoAddress(ds::ImageVA{c.address});
             ImGui::TableSetColumnIndex(1); ImGui::TextDisabled("%s", c.category.c_str());
             ui::ItemTooltip(c.category.c_str());
             ImGui::TableSetColumnIndex(2);
@@ -354,7 +354,7 @@ void BinaryTechTab::render(AppContext& ctx) {
         else
             ui::KeyValueRow("Address", "%s", "unavailable");
         if (c.addressValid) {
-            if (ImGui::SmallButton("Open in Binary View")) ctx.gotoAddress(c.address);
+            if (ImGui::SmallButton("Open in Binary View")) ctx.gotoAddress(ds::ImageVA{c.address});
             ui::SameLineIfFits(ImGui::CalcTextSize("Copy address").x + ImGui::GetStyle().FramePadding.x * 2);
             if (ImGui::SmallButton("Copy address")) {
                 char address[40]{};
@@ -387,7 +387,7 @@ void BinaryTechTab::render(AppContext& ctx) {
                 char address[40]{};
                 std::snprintf(address, sizeof(address), "FILE:0x%llX", (unsigned long long)c.addresses[i]);
                 ImGui::PushID(i);
-                if (ImGui::Selectable(address)) ctx.gotoAddress(c.addresses[i]);
+                if (ImGui::Selectable(address)) ctx.gotoAddress(ds::ImageVA{c.addresses[i]});
                 ImGui::PopID();
             }
             ImGui::EndChild();

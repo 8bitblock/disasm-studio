@@ -26,6 +26,8 @@
 // ImGui-free / Win32-free, so the mechanics are unit-testable with a stub reader +
 // stub disassembler (see tests/livescan_service_test.cpp).
 //
+#include "LiveDecompileStorage.h"
+#include "LiveListingBuild.h"
 #include "AnalysisJobs.h"                // StrResult, ScanStringsBuffer
 #include "SigMatch.h"                    // SigPattern, masked byte search
 #include "../Disasm/IDisassembler.h"     // Engine, Arch, IDisassembler
@@ -44,12 +46,37 @@
 
 namespace ds {
 
-enum class LiveKind : uint32_t { Strings, Xref, ReadImage, Pattern };
+enum class LiveKind : uint32_t { Strings, Xref, ReadImage, Pattern, Decompile, Listing };
 
 // One [base, base+size) span of debuggee memory to scan/read.
 struct LiveRange { uint64_t base = 0; uint64_t size = 0; };
 
 using MemReader = std::function<size_t(uint64_t va, void* out, size_t n)>;
+
+struct OwnedLiveDecompileRequest {
+    std::shared_ptr<const LiveDecompileTicket> ticket;
+    uint64_t epoch=0;
+    MemReader reader;
+    std::function<LiveCodeObservationState(const LiveCodeReadOwner&)> current;
+    std::shared_ptr<const LiveDecompileCapture> previous;
+};
+
+// Exact provenance for live pseudocode. `stopEpoch` is supplied by the UI's
+// paused-context generation/key; `requestGeneration` advances for Refresh and
+// scope changes. The worker fills byteHash from the bytes it actually read, so a
+// result is never cached as merely "the function at this VA".
+struct LiveDecompileIdentity {
+    uint32_t pid = 0;
+    uint64_t sessionGeneration = 0;
+    uint64_t stopEpoch = 0;
+    uint64_t requestGeneration = 0;
+    uint64_t functionVA = 0;
+
+    bool valid() const {
+        return pid != 0 && sessionGeneration != 0 && stopEpoch != 0 &&
+               requestGeneration != 0;
+    }
+};
 
 struct LiveScanResult {
     LiveKind kind  = LiveKind::Strings;
@@ -68,6 +95,18 @@ struct LiveScanResult {
     bool complete = false;            // false means error describes a failed job
     std::string error;
     std::string scopeWarning;         // Xref: incomplete source memory-region inventory
+    LiveDecompileIdentity decompileIdentity;
+    uint64_t decompileByteHash = 0;
+    size_t decompileBytesRead = 0;
+    // Exact scope/read-validity/byte equality can skip CFG/decompiler work.
+    // A hash alone is never evidence that displayed text remains current.
+    bool decompileBytesUnchanged = false;
+    DecompResult decompile; // compatibility requests only; product uses the immutable observation
+    std::shared_ptr<LiveDecompileLease> decompileLease;
+    std::shared_ptr<const LiveDecompileTicket> decompileTicket;
+    std::shared_ptr<const LiveDecompileCapture> decompileCapture;
+    std::shared_ptr<const LiveDecompileObservation> decompileObservation;
+    std::optional<LiveListingDelivery> listing;
 
     // Job completion does not prove an exhaustive search. Partial results stay
     // useful, but omitted ranges or unreadable bytes cannot prove no references.
@@ -96,7 +135,7 @@ public:
     using LegacyDecoderFactory =
         std::function<std::unique_ptr<IDisassembler>(Engine, Arch)>;
 
-    explicit LiveScanService(DecoderFactory factory);
+    explicit LiveScanService(DecoderFactory factory, LiveDecompileLimits limits = {}, LiveListingLimits listingLimits = {});
     explicit LiveScanService(LegacyDecoderFactory factory);
     ~LiveScanService();
 
@@ -131,6 +170,27 @@ public:
                             MemReader reader, uint64_t epoch,
                             size_t hitCap = 4096, uint64_t byteCap = 0,
                             size_t chunkBytes = 1u << 20);
+    // Read, hash, build a CFG, and decompile one live-memory function entirely
+    // on the worker. `extentKnown` distinguishes a proven function extent from
+    // the capped 4 KiB fallback, which must remain visibly incomplete.
+    uint64_t requestDecompile(uint64_t functionVA, size_t bytes,
+                              bool extentKnown, const DecoderConfig& decoder,
+                              MemReader reader, uint64_t epoch,
+                              LiveDecompileIdentity identity,
+                              std::shared_ptr<const DecompileNameMap> names = {},
+                              std::string signature = {},
+                              bool extentClipped = false,
+                              uint64_t knownByteHash = 0,
+                              std::shared_ptr<const FunctionPrototype> prototype = {},
+                              std::shared_ptr<const LiveDecompileCapture> previous = {});
+    LiveDecompileAdmission requestOwnedDecompile(OwnedLiveDecompileRequest request) noexcept;
+    LiveListingAdmission requestOwnedListing(OwnedLiveListingRequest) noexcept;
+    bool tryTakeListing(uint64_t token, LiveListingDelivery& out);
+    void cancelListing(uint64_t token) noexcept;
+    size_t retainedListingBytes() const noexcept { return listingBudget_->bytes.load(); }
+    size_t retainedListingJobs() const noexcept { return listingBudget_->jobs.load(); }
+    size_t retainedDecompileBytes() const noexcept { return decompileBudget_->bytes.load(); }
+    size_t retainedDecompileJobs() const noexcept { return decompileBudget_->jobs.load(); }
 
     // Non-blocking: move the next finished result out, if any (drain in a loop; still
     // check out.epoch == epoch() before applying).
@@ -138,11 +198,13 @@ public:
     // Pattern results are document-owned UI requests. Select them by token so an
     // active sibling document cannot consume another document's completion.
     bool tryTakePattern(uint64_t token, LiveScanResult& out);
+    bool tryTakeDecompile(uint64_t token, LiveScanResult& out);
     // Drain ordinary shared live work without removing retained Pattern results.
     bool tryTakeNonPattern(LiveScanResult& out);
     // Retire one queued/running/completed Pattern request without advancing the
     // global live epoch or canceling another document's work.
     void cancelPattern(uint64_t token);
+    void cancelDecompile(uint64_t token) noexcept;
 
     bool         busy() const { return pending_.load(std::memory_order_acquire); }
     LiveProgress progress() const;
@@ -172,12 +234,34 @@ private:
         MemReader reader;
         SigPattern pattern;
         std::string scopeWarning;
+        bool extentKnown = false;
+        bool extentClipped = false;
+        uint64_t knownByteHash = 0;
+        LiveDecompileIdentity decompileIdentity;
+        std::shared_ptr<const DecompileNameMap> decompileNames;
+        std::string decompileSignature;
+        std::shared_ptr<const FunctionPrototype> decompilePrototype;
+        std::shared_ptr<const LiveDecompileTicket> decompileTicket;
+        std::shared_ptr<LiveDecompileLease> decompileLease;
+        std::shared_ptr<const LiveDecompileCapture> previousCapture;
+        std::function<LiveCodeObservationState(const LiveCodeReadOwner&)> decompileCurrent;
+        std::optional<OwnedLiveListingRequest> listingRequest;
+        std::shared_ptr<LiveListingLease> listingLease;
     };
 
+    struct ListingSlot { uint64_t token=0; std::weak_ptr<LiveListingLease> lease; };
+    std::array<ListingSlot,16> listingSlots_{};
+    std::shared_ptr<LiveListingBudget> listingBudget_;
+    void runOwnedListing(const Job&);
     uint64_t enqueue(Job&& j);
-    // Caller holds mtx_. Pattern completions are retained until their exact
-    // token owner consumes/cancels them; only ordinary shared results take
-    // part in the bounded eviction policy.
+    LiveDecompileAdmission enqueueDecompile(Job&& j) noexcept;
+    void reapCancelledDecompilesLocked() noexcept;
+    struct DecompileSlot { uint64_t token=0; std::weak_ptr<LiveDecompileLease> lease; };
+    std::array<DecompileSlot,16> decompileSlots_{};
+    std::shared_ptr<LiveDecompileBudget> decompileBudget_;
+    // Caller holds mtx_. Pattern/decompile completions are retained until their
+    // exact token owner consumes/cancels them; only ordinary shared results
+    // take part in the bounded eviction policy.
     void     publishResultLocked(LiveScanResult&& result);
     void     threadMain();
     void     runJob(const Job& j);

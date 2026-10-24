@@ -3,7 +3,9 @@
 // touched. Optional capture uses the production DX11 renderer offscreen.
 #include "ui_capture.h"
 
-static void checkBacktraceWorkbench(const std::string& path) {
+static void checkBacktraceWorkbench(const std::string& path) { return ds::DebuggerViewUiFixtureAccess::checkBacktraceWorkbench(path); }
+
+void ds::DebuggerViewUiFixtureAccess::checkBacktraceWorkbench(const std::string& path) {
     Fixture f(path, false);
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
@@ -13,6 +15,7 @@ static void checkBacktraceWorkbench(const std::string& path) {
 
     DbgSnapshot paused;
     paused.state = DbgState::Paused;
+    paused.registersValid = true;
     paused.pid = 0xfffffff0; paused.sessionGeneration = 701;
     paused.activeTid = 41; paused.tid = 99;
     paused.regs.rip = 0x140001130;

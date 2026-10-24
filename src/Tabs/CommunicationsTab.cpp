@@ -1189,7 +1189,7 @@ void CommunicationsTab::renderGameMakerSession(AppContext& ctx,
     if (ui::AccentButton("Start GML debugging", theme::col::accent())) {
         gmlStatus_.clear();
         if (ctx.debug.connectGameMaker(archive, ctx.staticBinary().path(), ctx.staticBinary().contentHash(),
-                                      ctx.staticProject().gmlBreakpoints, gmlStatus_))
+                                      ctx.staticProject().gmlBreakpoints, gmlStatus_, gmlAllowUnverified_))
             ctx.gmlExecutionMode = true;
     }
     ImGui::EndDisabled();
@@ -1197,6 +1197,14 @@ void CommunicationsTab::renderGameMakerSession(AppContext& ctx,
     ImGui::BeginDisabled(session.state == GameMakerSessionState::Disconnected || session.state == GameMakerSessionState::Inert);
     if (ImGui::Button("Stop GML debugging")) ctx.debug.disconnectGameMaker();
     ImGui::EndDisabled();
+    // Opt-in for runners with no exact built-in adapter: a signature-discovered
+    // adapter can debug an unrecognized GameMaker build, but the executable and
+    // archive are unverified and value editing stays disabled.
+    ImGui::BeginDisabled(session.state != GameMakerSessionState::Disconnected);
+    ImGui::Checkbox("Authorize unverified adapter (discovered build; read/step only)", &gmlAllowUnverified_);
+    ImGui::EndDisabled();
+    if (matching && session.unverified)
+        ui::StatePill("UNVERIFIED ADAPTER \xE2\x80\x94 values cannot be edited", theme::col::warn());
     if (!(matching && session.ready()) && (!native.attached() || !archive))
         ImGui::TextWrapped("Open the game's data.win as a document, attach its running process in Processes & Attach, then start GML debugging here.");
 
@@ -1254,7 +1262,7 @@ void CommunicationsTab::renderGameMakerSession(AppContext& ctx,
             ImGui::TextWrapped("Stopped in %s + %u", code.name.c_str(), session.stop->location.byteOffset);
             const bool sameArchive = archive && ctx.staticBinary().contentHash() == session.archiveHash;
             ImGui::BeginDisabled(!sameArchive);
-            if (ImGui::Button("Show GML instruction")) ctx.gotoAddress(code.bytecodeOffset + session.stop->location.byteOffset);
+            if (ImGui::Button("Show GML instruction")) ctx.gotoAddress(ds::ImageVA{code.bytecodeOffset + session.stop->location.byteOffset});
             ImGui::EndDisabled();
             if (!sameArchive) ImGui::TextWrapped("Activate the connected archive document to navigate this stop.");
         }

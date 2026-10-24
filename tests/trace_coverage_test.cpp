@@ -11,6 +11,21 @@
 
 using namespace ds;
 
+#include <cstdlib>
+#include <new>
+static thread_local long preparationAllocation=-1;
+void* operator new(std::size_t count) {
+    if(preparationAllocation==0){preparationAllocation=-1;throw std::bad_alloc();}
+    if(preparationAllocation>0)--preparationAllocation;
+    if(void* value=std::malloc(count?count:1))return value;throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept {std::free(value);}
+void operator delete(void* value,std::size_t) noexcept {std::free(value);}
+void* operator new[](std::size_t count) {return ::operator new(count);}
+void operator delete[](void* value) noexcept {std::free(value);}
+void operator delete[](void* value,std::size_t) noexcept {std::free(value);}
+
+
 static void testBoundedAdmission() {
     TraceCoverage trace;
 
@@ -154,7 +169,24 @@ static void testConcurrentSnapshotCoherence() {
     assert(retained.blockHitTotal == 10000 && retained.blocks.size() == 2);
 }
 
+
+static void testAtomicReplacement() {
+    const std::vector<uint64_t> replacement{20,24,28,32,36,40,44,48};
+    size_t failures=0;bool completed=false;
+    for(long point=0;point<64;++point) {
+        TraceCoverage trace;const auto generation=trace.begin({4,8});trace.markArmed(generation,4);trace.recordInstructionHit(generation,8);
+        const auto before=trace.snapshot();
+        preparationAllocation=point;
+        try {trace.begin(replacement);preparationAllocation=-1;completed=true;break;}
+        catch(const std::bad_alloc&) {preparationAllocation=-1;++failures;}
+        const auto after=trace.snapshot();
+        assert(after.generation==before.generation && after.revision==before.revision && after.active==before.active &&
+            after.requestedSites==before.requestedSites && after.plannedSites==before.plannedSites && after.armed==before.armed && after.instructionHitTotal==before.instructionHitTotal);
+    }
+    assert(completed && failures>=4);
+}
 int main() {
+    testAtomicReplacement();
     testBoundedAdmission();
     testRetainedSnapshots();
     testConcurrentSnapshotCoherence();

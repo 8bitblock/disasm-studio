@@ -21,10 +21,13 @@
 //
 #include "Core/CFG.h"
 #include "Core/Decompiler.h"
+#include "Core/DecompileOutputWriter.h"
 #include "Disasm/IDisassembler.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -101,8 +104,15 @@ static std::string trimmed(const std::string& l) {
     return a == std::string::npos ? std::string() : l.substr(a, b - a + 1);
 }
 
+static bool containsOrigin(const std::vector<SourceOrigin>& origins, uint64_t va) {
+    for (const SourceOrigin& origin : origins)
+        if (origin.valid && origin.va == va) return true;
+    return false;
+}
+
 int main(int argc, char** argv) {
     std::string logicalFixture;
+    std::string typedMemoryFixture;
     // ---- (1)+(2) exact translation of a synthetic pseudo-C result ----------
     {
         DecompResult c;
@@ -280,13 +290,20 @@ int main(int argc, char** argv) {
         };
         DecompileOptions opt;
         opt.deepDataFlow = false; // keep the architectural EAX spelling requested by the analyst
-        DecompResult py = DecompileToPython(DecompileWithMap(buildG(ins), opt));
+        ControlFlowGraph externalGraph = buildG(ins);
+        const BasicBlock* tail = nullptr;
+        for (const BasicBlock& block : externalGraph.blocks)
+            if (block.start == kCallVA) tail = &block;
+        CHECK(!externalGraph.complete);
+        CHECK(tail && tail->fallthroughTargetValid && tail->fallthroughTarget == kBase + 13);
+        DecompResult py = DecompileToPython(DecompileWithMap(externalGraph, opt));
         const std::string expected =
             "def sub_4000():\n"
             "    if eax != 0:\n"
             "        goto_label(\"loc_123456\")\n"
             "    else:\n"
-            "        sub_6543321()\n";
+            "        sub_6543321()\n"
+            "        goto_label(\"ext_400D\")  # external fallthrough\n";
         if (py.text != expected)
             std::printf("--- external-branch Python ---\n%s--- expected ---\n%s", py.text.c_str(), expected.c_str());
         CHECK(py.text == expected);
@@ -294,10 +311,10 @@ int main(int argc, char** argv) {
         const std::vector<std::string> lines = splitLines(py.text);
         CHECK(py.lineVA.size() == lines.size());
         CHECK(py.lineOrigins.size() == lines.size());
-        CHECK(lines.size() == 5);
-        if (lines.size() == 5 && py.lineOrigins.size() == 5) {
-            const uint64_t expectedVA[] = { 0, kBranchVA, kBranchVA, kBranchVA, kCallVA };
-            for (size_t i = 0; i < 5; ++i) {
+        CHECK(lines.size() == 6);
+        if (lines.size() == 6 && py.lineOrigins.size() == 6) {
+            const uint64_t expectedVA[] = { 0, kBranchVA, kBranchVA, kBranchVA, kCallVA, kCallVA };
+            for (size_t i = 0; i < 6; ++i) {
                 CHECK(py.lineVA[i] == expectedVA[i]);
                 CHECK(py.lineOrigins[i].valid == (i != 0));
                 if (i != 0) {
@@ -755,8 +772,8 @@ int main(int argc, char** argv) {
             { 0x4320, "al",  "dl",  8,  "je",
               "(uint8_t)(a1) == (uint8_t)(a2)", "u8(a1) == u8(a2)" },
             { 0x4340, "ah",  "dh",  8,  "jne",
-              "(uint8_t)(a1 >> 8) != (uint8_t)(a2 >> 8)",
-              "u8(a1 >> 8) != u8(a2 >> 8)" },
+              "(uint8_t)((a1) >> 8) != (uint8_t)((a2) >> 8)",
+              "u8((a1) >> 8) != u8((a2) >> 8)" },
             { 0x4360, "ax",  "dx",  16, "je",
               "(uint16_t)(a1) == (uint16_t)(a2)", "u16(a1) == u16(a2)" },
             { 0x4380, "eax", "edx", 32, "jne",
@@ -1385,16 +1402,38 @@ int main(int argc, char** argv) {
             "        }\n"
             "    }\n"
             "}\n";
-        c.lineVA = { 0, 0, 0x6000, 0x6004, 0x6000, 0x6000, 0x6010,
+        c.lineVA = { 0, 0, 0x6000, 0x6004, 0x6000, 0x6008, 0x6010,
                      0x6014, 0x6010, 0x6010, 0x6018, 0x6010, 0x6000, 0 };
+        c.lineOrigins.resize(c.lineVA.size());
+        for (size_t line = 0; line < c.lineVA.size(); ++line)
+            if (c.lineVA[line])
+                c.lineOrigins[line] = {c.lineVA[line], true,
+                                       SourceOriginGranularity::Instruction};
+        c.lineOriginSets.resize(c.lineVA.size());
+        c.lineOriginSets[5] = {
+            {0x6008, true, SourceOriginGranularity::Instruction},
+            {0x600C, true, SourceOriginGranularity::Instruction},
+        };
+        c.lineOriginSets[6] = {
+            {0x6010, true, SourceOriginGranularity::Instruction},
+            {0x6012, true, SourceOriginGranularity::Instruction},
+        };
         DecompResult py = DecompileToPython(c);
         std::vector<std::string> L = splitLines(py.text);
         CHECK(py.lineVA.size() == L.size());
+        CHECK(py.lineOrigins.size() == L.size());
+        CHECK(py.lineOriginSets.size() == L.size());
         int ei = lineWith(L, "elif b:");
         CHECK(ei >= 0);
         if (ei >= 0) {
             CHECK(L[(size_t)ei].find_first_not_of(' ') == 4);
             CHECK(py.lineVA[(size_t)ei] == 0x6010);
+            CHECK(py.lineOrigins[(size_t)ei].valid &&
+                  py.lineOrigins[(size_t)ei].va == 0x6010);
+            CHECK(containsOrigin(py.lineOriginSets[(size_t)ei], 0x6008));
+            CHECK(containsOrigin(py.lineOriginSets[(size_t)ei], 0x600C));
+            CHECK(containsOrigin(py.lineOriginSets[(size_t)ei], 0x6010));
+            CHECK(containsOrigin(py.lineOriginSets[(size_t)ei], 0x6012));
         }
         CHECK(lineWith(L, "        if b:") < 0);
         CHECK(lineWith(L, "    else:") >= 0); // nested conditional's final else is retained
@@ -1671,6 +1710,20 @@ int main(int argc, char** argv) {
             "    }\n"
             "}\n";
         c.lineVA.resize(splitLines(c.text).size(), 0);
+        c.lineVA[3] = 0x8800;
+        c.lineVA[5] = 0x8810;
+        c.lineOrigins.resize(c.lineVA.size());
+        c.lineOrigins[3] = {0x8800, true, SourceOriginGranularity::Instruction};
+        c.lineOrigins[5] = {0x8810, true, SourceOriginGranularity::Instruction};
+        c.lineOriginSets.resize(c.lineVA.size());
+        c.lineOriginSets[3] = {
+            {0x8800, true, SourceOriginGranularity::Instruction},
+            {0x8804, true, SourceOriginGranularity::Instruction},
+        };
+        c.lineOriginSets[5] = {
+            {0x8810, true, SourceOriginGranularity::Instruction},
+            {0x8814, true, SourceOriginGranularity::Instruction},
+        };
         DecompResult py = DecompileToPython(c);
         std::vector<std::string> L = splitLines(py.text);
         int grouped = lineWith(L, "case 0 | 1:");
@@ -1680,6 +1733,17 @@ int main(int argc, char** argv) {
         if (body < L.size()) CHECK(trimmed(L[body]) == "use(x)");
         CHECK(lineWith(L, "case 0:") < 0);
         CHECK(py.lineVA.size() == L.size());
+        CHECK(py.lineOrigins.size() == L.size());
+        CHECK(py.lineOriginSets.size() == L.size());
+        if (grouped >= 0) {
+            const size_t line = static_cast<size_t>(grouped);
+            CHECK(py.lineVA[line] == 0x8800);
+            CHECK(py.lineOrigins[line].valid && py.lineOrigins[line].va == 0x8800);
+            CHECK(containsOrigin(py.lineOriginSets[line], 0x8800));
+            CHECK(containsOrigin(py.lineOriginSets[line], 0x8804));
+            CHECK(containsOrigin(py.lineOriginSets[line], 0x8810));
+            CHECK(containsOrigin(py.lineOriginSets[line], 0x8814));
+        }
     }
 
     // Representative "closest to source" golden. This deliberately combines
@@ -1757,8 +1821,15 @@ int main(int argc, char** argv) {
             DecompileDiagnosticKind::ClippedInput,
             DecompileDiagnosticKind::InstructionLimit,
             DecompileDiagnosticKind::DecodeFailure,
+            DecompileDiagnosticKind::InvalidInstruction,
+            DecompileDiagnosticKind::MissingDelaySlot,
+            DecompileDiagnosticKind::JumpTableLimit,
+            DecompileDiagnosticKind::MissingTarget,
+            DecompileDiagnosticKind::ExternalTarget,
             DecompileDiagnosticKind::MissingChunk,
+            DecompileDiagnosticKind::OverlappingChunk,
             DecompileDiagnosticKind::TruncatedOwnership,
+            DecompileDiagnosticKind::AddressOverflow,
             DecompileDiagnosticKind::Other,
         };
         for (DecompileDiagnosticKind kind : kinds) {
@@ -2202,11 +2273,227 @@ int main(int argc, char** argv) {
         CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
     }
 
+    // CMOV r32 clears the upper half on both paths. Keep both narrowings
+    // when translating the lifter's predicated storage assignment to Python.
+    {
+        DecompileOptions opt;
+        opt.target = { Arch::X64, DecompileABI::Win64 };
+        const auto c = DecompileWithMap(buildG({
+            mk(0x9000, 3, "mov", "rax, rcx"),
+            mk(0x9003, 3, "cmp", "r8, r9"),
+            mk(0x9006, 3, "cmovne", "eax, edx"),
+            mk(0x9009, 1, "ret", "", true, true),
+        }), opt);
+        const auto py = DecompileToPython(c);
+        CHECK(py.text.find("u32(a2)") != std::string::npos);
+        CHECK(py.text.find("u32(a1)") != std::string::npos);
+        if (py.text.find(" else ") == std::string::npos)
+            std::printf("--- CMOV C ---\n%s--- CMOV Python ---\n%s", c.text.c_str(), py.text.c_str());
+        CHECK(py.text.find(" else ") != std::string::npos);
+        CHECK(py.text.find('?') == std::string::npos);
+        logicalFixture += py.text;
+
+        DecompResult nested;
+        nested.text = "int conditional_values(a, b, c)\n{\n"
+                      "    result = (a) ? ((b) ? (3) : (4)) : (5);\n"
+                      "    return result;\n}\n";
+        const auto nestedPy = DecompileToPython(nested);
+        CHECK(nestedPy.text.find('?') == std::string::npos);
+        CHECK(nestedPy.text.find("(3) if (b) else (4)") != std::string::npos);
+        logicalFixture += nestedPy.text;
+    }
+
+    // The normal explicit High route adopts memory producers that the strict
+    // scalar presenter cannot own. Language/alias changes must use that shared
+    // model, including a caller's synthetic warning and exact byte/line spans.
+    {
+        auto memory = [](const char* base, OperandAccess access) {
+            TypedOperand out;
+            out.kind = OperandKind::Memory; out.baseRegister = base;
+            out.widthBits = 32; out.access = access;
+            out.addressWidthBits = 64; // Matches the exact x64 load/store bytes below.
+            return out;
+        };
+        auto load = mk(0xA000, 2, "mov", "eax, dword ptr [rcx]");
+        load.bytes = "8B 01";
+        load.typedOperands = {regOp("eax", 32, OperandAccess::Write), memory("rcx", OperandAccess::Read)};
+        auto add = mk(0xA002, 3, "add", "eax, 100");
+        add.bytes = "83 C0 64";
+        TypedOperand amount;
+        amount.kind = OperandKind::Immediate; amount.immediate = 100;
+        amount.widthBits = 32; amount.access = OperandAccess::Read;
+        add.typedOperands = {regOp("eax", 32, OperandAccess::ReadWrite), amount};
+        auto store = mk(0xA005, 2, "mov", "dword ptr [rdx], eax");
+        store.bytes = "89 02";
+        store.typedOperands = {memory("rdx", OperandAccess::Write), regOp("eax", 32, OperandAccess::Read)};
+        auto ret = mk(0xA007, 1, "ret", "", true, true);
+        ret.bytes = "C3"; ret.flow.kind = FlowKind::Return;
+        ret.registersRead = {"rsp"}; ret.registersWritten = {"rsp"};
+        MockDisassembler exactDecoder;
+        for (const auto& item : {load, add, store, ret}) exactDecoder.at.emplace(item.address, item);
+        const uint8_t exactBytes[] = {0x8B, 0x01, 0x83, 0xC0, 0x64, 0x89, 0x02, 0xC3};
+        const auto graph = BuildCFG(exactBytes, sizeof(exactBytes), load.address, exactDecoder, 2000);
+        CHECK(graph.complete);
+        DecompileOptions options;
+        options.target = {Arch::X64, DecompileABI::Win64};
+        options.representation = DecompileRepresentationLevel::High;
+        FunctionPrototype prototype;
+        CHECK(ParseFunctionPrototype("uint32_t typed_memory_roundtrip(uint32_t *source, uint32_t *destination)", prototype));
+        options.prototype = std::make_shared<const FunctionPrototype>(prototype);
+        const auto original = DecompileWithMap(graph, options);
+        if (!original.complete)
+            std::printf("Typed memory fixture: graph complete=%d IR complete=%d reason=%s\n%s\n",
+                graph.complete, original.normalizedIR && original.normalizedIR->complete,
+                original.incompleteReason.c_str(), original.text.c_str());
+        CHECK(original.generalPresentation && !original.presentation && original.outputTokensOwned);
+        CHECK(original.normalizedIR && original.presentationBindings && original.complete);
+        auto spansIntact = [](const DecompResult& result) {
+            const auto lines = splitLines(result.text);
+            if (result.lineVA.size() != lines.size() || result.lineOrigins.size() != lines.size() ||
+                result.lineOriginSets.size() != lines.size() || result.tokenRanges.empty()) return false;
+            bool hasValue = false;
+            for (const auto& token : result.tokenRanges) {
+                if (!token.byteLength || token.byteOffset > result.text.size() ||
+                    token.byteLength > result.text.size() - token.byteOffset) return false;
+                const size_t line = static_cast<size_t>(std::count(result.text.begin(), result.text.begin() + token.byteOffset, '\n'));
+                const size_t newline = token.byteOffset ? result.text.rfind('\n', token.byteOffset - 1) : std::string::npos;
+                const size_t column = newline == std::string::npos ? token.byteOffset : token.byteOffset - newline - 1;
+                if (token.line != line || token.column != column) return false;
+                for (const auto& binding : token.values) {
+                    if (!binding.irValue) continue;
+                    hasValue = true;
+                    const auto value = std::find_if(result.values.begin(), result.values.end(), [&](const auto& item) {
+                        return item.id == binding.valueId;
+                    });
+                    if (value == result.values.end() ||
+                        std::find(value->irValues.begin(), value->irValues.end(), binding.irValue) == value->irValues.end()) return false;
+                }
+            }
+            return hasValue;
+        };
+        const auto python = DecompileToPython(original);
+        CHECK(python.language == DecompileLanguage::Python && python.outputTokensOwned);
+        CHECK(python.generalPresentation == original.generalPresentation && python.normalizedIR == original.normalizedIR);
+        CHECK(spansIntact(original) && spansIntact(python));
+        CHECK(python.text.find("def typed_memory_roundtrip(source, destination):") != std::string::npos);
+        auto damagedText = original;
+        damagedText.text = "this is deliberately not C or Python";
+        damagedText.tokenRanges.clear(); damagedText.lineOrigins.clear();
+        CHECK(DecompileToPython(damagedText).text == python.text);
+        logicalFixture += python.text;
+        typedMemoryFixture = python.text;
+
+        auto unknownAddressWidth = graph;
+        for (auto& block : unknownAddressWidth.blocks)
+            for (auto& instruction : block.insns)
+                for (auto& operand : instruction.typedOperands)
+                    if (operand.kind == OperandKind::Memory) operand.addressWidthBits = 0;
+        const auto unknownWidth = DecompileWithMap(unknownAddressWidth, options);
+        CHECK(unknownWidth.generalPresentation && !unknownWidth.complete);
+        CHECK(unknownWidth.text.find("unknown_load32(") != std::string::npos &&
+              unknownWidth.text.find("unknown_store32(") != std::string::npos);
+        CHECK(DecompileToPython(unknownWidth).text.find("unknown_load32(") != std::string::npos);
+
+        const auto eligible = std::find_if(original.values.begin(), original.values.end(), [](const auto& value) {
+            return value.aliasEligible && value.anchor.kind == ValueAnchorKind::Definition && value.storage.storage == "rax";
+        });
+        CHECK(eligible != original.values.end());
+        if (eligible != original.values.end()) {
+            const std::vector<ValueAnnotation> aliases{{eligible->anchor, "memory_result"}};
+            auto named = original;
+            CHECK(ApplyDecompileValueAnnotations(named, aliases));
+            // A caller may add display diagnostics after obtaining a model.
+            // Rerendering must preserve this decoration, never infer it from text.
+            named.complete = false;
+            named.incompleteReason = "caller retained only the selected source range";
+            named.diagnostics.push_back({DecompileDiagnosticKind::ClippedInput, named.incompleteReason});
+            PrependDecompileWarning(named);
+            const auto warnedText = named.text;
+            PrependDecompileWarning(named);
+            CHECK(named.text == warnedText && named.incompleteWarningPresent);
+            auto warnedPython = DecompileToPython(named);
+            CHECK(warnedPython.text.starts_with("# WARNING: incomplete decompilation: " + named.incompleteReason + "\n"));
+            CHECK(warnedPython.incompleteWarningPresent && warnedPython.generalPresentation == original.generalPresentation);
+            CHECK(spansIntact(named) && spansIntact(warnedPython));
+            CHECK(named.lineOriginSets.front().empty() && warnedPython.lineOriginSets.front().empty());
+            CHECK(ApplyDecompileValueAnnotations(warnedPython, {}));
+            CHECK(warnedPython.text.find("memory_result") == std::string::npos && warnedPython.incompleteWarningPresent);
+            CHECK(warnedPython.text.starts_with("# WARNING: incomplete decompilation: " + named.incompleteReason + "\n"));
+            CHECK(spansIntact(warnedPython));
+            CHECK(ApplyDecompileValueAnnotations(warnedPython, aliases));
+            CHECK(warnedPython.text == DecompileToPython(named).text && spansIntact(warnedPython));
+            CHECK(ApplyDecompileValueAnnotations(named, {}));
+            CHECK(named.text.starts_with("// WARNING: incomplete decompilation: ") && spansIntact(named));
+            CHECK(DecompileToPython(named).text != python.text);
+            CHECK(original.text.find("WARNING") == std::string::npos && original.complete);
+        }
+
+        auto compatibility = options;
+        compatibility.representation = DecompileRepresentationLevel::LegacyOptions;
+        const auto legacy = DecompileWithMap(graph, compatibility);
+        CHECK(!legacy.generalPresentation && DecompileToPython(legacy).generalPresentation == nullptr);
+        CHECK(Decompile(graph, compatibility) == legacy.text);
+        compatibility.representation = DecompileRepresentationLevel::Low;
+        compatibility.deepDataFlow = false;
+        const auto low = DecompileWithMap(graph, compatibility);
+        compatibility.deepDataFlow = true;
+        CHECK(!low.generalPresentation && DecompileWithMap(graph, compatibility).text == low.text);
+        CHECK(DecompileToPython(low).generalPresentation == nullptr);
+
+        auto incomplete = graph;
+        incomplete.complete = false;
+        incomplete.incompleteReason = "the producer retained only a prefix";
+        auto oversized = graph;
+        oversized.blocks.resize(4097); // Admission caps the graph before normalizing it.
+        size_t admissionResolverCalls = 0;
+        auto bounded = options;
+        bounded.nameFor = [&](uint64_t) {
+            ++admissionResolverCalls;
+            return std::string("must_not_resolve_over_budget_input");
+        };
+        bool modelLimit = false;
+        try {
+            (void)DecompileWithMap(oversized, bounded);
+        } catch (const DecompileOutputRefusal& error) {
+            modelLimit = error.status == DecompileOutputStatus::ModelLimit;
+        } catch (...) {
+            CHECK(false);
+        }
+        CHECK(modelLimit && admissionResolverCalls == 0);
+        for (const bool allocationFailure : {false, true}) {
+            size_t resolverCalls = 0;
+            auto failing = options;
+            failing.nameFor = [&](uint64_t) -> std::string {
+                ++resolverCalls;
+                if (allocationFailure) throw std::bad_alloc{};
+                throw std::runtime_error("injected typed producer failure");
+            };
+            bool refused = false;
+            try {
+                (void)DecompileWithMap(incomplete, failing);
+            } catch (const DecompileOutputRefusal& error) {
+                refused = error.status == (allocationFailure ? DecompileOutputStatus::AllocationFailure
+                                                            : DecompileOutputStatus::Failed);
+            } catch (...) {
+                CHECK(false);
+            }
+            CHECK(refused && resolverCalls == 1); // No second, unbounded compatibility attempt.
+        }
+        auto cancelled = options;
+        cancelled.cancelled = [] { return true; };
+        const auto stopped = DecompileWithMap(graph, cancelled);
+        CHECK(!stopped.complete && !stopped.generalPresentation && !stopped.presentation);
+    }
+
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }
     // Optional output lets the behavior check execute the actual transformed
     // fixture under Python; the ordinary Core runner continues to use no args.
     if (argc == 2 && std::string(argv[1]) == "--emit-logical-fixture") {
         std::printf("%s", logicalFixture.c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--emit-typed-memory-fixture") {
+        std::printf("%s", typedMemoryFixture.c_str());
         return 0;
     }
     std::printf("decompiler_python_test: all checks passed\n");

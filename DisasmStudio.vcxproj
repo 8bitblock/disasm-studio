@@ -12,7 +12,7 @@
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>17.0</VCProjectVersion>
-    <ProjectGuid>{B3F1A8C2-1D4E-4A7B-9C2E-5F6A7B8C9D01}</ProjectGuid>
+    <ProjectGuid Condition="'$(DsRuntimeBuild)' != 'true'">{B3F1A8C2-1D4E-4A7B-9C2E-5F6A7B8C9D01}</ProjectGuid>
     <RootNamespace>DisasmStudio</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <!-- vcpkg manifest mode: deps are read from vcpkg.json -->
@@ -24,13 +24,13 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
-    <ConfigurationType>Application</ConfigurationType>
+    <ConfigurationType Condition="'$(DsRuntimeBuild)' != 'true'">Application</ConfigurationType><ConfigurationType Condition="'$(DsRuntimeBuild)' == 'true'">StaticLibrary</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
     <PlatformToolset>v143</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='Release'" Label="Configuration">
-    <ConfigurationType>Application</ConfigurationType>
+    <ConfigurationType Condition="'$(DsRuntimeBuild)' != 'true'">Application</ConfigurationType><ConfigurationType Condition="'$(DsRuntimeBuild)' == 'true'">StaticLibrary</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
     <PlatformToolset>v143</PlatformToolset>
     <WholeProgramOptimization>true</WholeProgramOptimization>
@@ -38,8 +38,8 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
-    <OutDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</OutDir>
-    <IntDir>$(SolutionDir)build\int\$(Platform)\$(Configuration)\</IntDir>
+    <OutDir>$(ProjectDir)build\$(Configuration)\</OutDir>
+    <IntDir Condition="'$(DsRuntimeBuild)' != 'true'">$(ProjectDir)build\int\$(Platform)\$(Configuration)\</IntDir><IntDir Condition="'$(DsRuntimeBuild)' == 'true'">$(ProjectDir)build\int\$(DsRuntimeComponent)\$(Platform)\$(Configuration)\</IntDir>
   </PropertyGroup>
   <!-- Opt-in symbolic-execution engines (Triton + Z3) for F1 clean-room synthesis and
        F3 path exploration. Build with /p:DsEngines=true to pull the 'engines' vcpkg
@@ -72,6 +72,7 @@
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(ProjectDir)src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <ProgramDataBaseFileName>$(IntDir)compiler.pdb</ProgramDataBaseFileName>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <ConformanceMode>true</ConformanceMode>
@@ -83,7 +84,7 @@
     </Link>
     <ResourceCompile>
       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <AdditionalInputs>$(ProjectDir)build\$(Platform)\$(Configuration)\GameMakerHelper.dll;%(AdditionalInputs)</AdditionalInputs>
+      <AdditionalInputs>$(ProjectDir)build\$(Configuration)\GameMakerHelper.dll;%(AdditionalInputs)</AdditionalInputs>
     </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -99,152 +100,28 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <!-- A copied archive must not depend on a mutable compiler PDB. The final
+           application link still emits its complete distributable PDB. -->
+      <DebugInformationFormat Condition="'$(DsRuntimeBuild)' == 'true'">OldStyle</DebugInformationFormat>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
+      <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <ProgramDatabaseFile>$(OutDir)$(TargetName).pdb</ProgramDatabaseFile>
     </Link>
   </ItemDefinitionGroup>
+  <!-- One source inventory feeds the runtime archive used by app and tests. -->
+  <Import Project="DisasmStudio.sources.props" />
   <ItemGroup>
-    <ClCompile Include="src\main.cpp" />
-    <ClCompile Include="src\App.cpp" />
-    <ClCompile Include="src\Ui\Theme.cpp" />
-    <ClCompile Include="src\Ui\Fonts.cpp" />
-    <ClCompile Include="src\Ui\Widgets.cpp" />
-    <ClCompile Include="src\Ui\ExecutionHistoryView.cpp" />
-    <ClCompile Include="src\Ui\CommandPalette.cpp" />
-    <ClCompile Include="src\Core\BinaryFile.cpp" />
-    <ClCompile Include="src\Core\AddressInspector.cpp" />
-    <ClCompile Include="src\Core\ProcessManager.cpp" />
-    <ClCompile Include="src\Core\ProcessMemorySession.cpp" />
-    <ClCompile Include="src\Core\FunctionAnalyzer.cpp" />
-    <ClCompile Include="src\Core\CodeDataClassifier.cpp" />
-    <ClCompile Include="src\Core\BinaryOverview.cpp" />
-    <ClCompile Include="src\Core\JumpTableResolver.cpp" />
-    <ClCompile Include="src\Core\FunctionNamer.cpp" />
-    <ClCompile Include="src\Core\Debugger.cpp" />
-    <ClCompile Include="src\Core\DebuggerBreakpointMemory.cpp" />
-    <ClCompile Include="src\Core\DebuggerBreakpoints.cpp" />
-    <ClCompile Include="src\Core\DebuggerExecution.cpp" />
-    <ClCompile Include="src\Core\DebuggerObservers.cpp" />
-    <ClCompile Include="src\Core\ArtifactWrite.cpp" />
-    <ClCompile Include="src\Core\DebuggerGameMaker.cpp" />
-    <ClCompile Include="src\Core\SymbolResolver.cpp" />
-    <ClCompile Include="src\Core\SymbolService.cpp" />
-    <ClCompile Include="src\Core\CFG.cpp" />
-    <ClCompile Include="src\Core\Cond.cpp" />
-    <ClCompile Include="src\Core\ConnectionSchema.cpp" />
-    <ClCompile Include="src\Core\Demangle.cpp" />
-    <ClCompile Include="src\Core\NetworkEndpoint.cpp" />
-    <ClCompile Include="src\Core\NetworkApiCatalog.cpp" />
-    <ClCompile Include="src\Core\ValidationApiCatalog.cpp" />
-    <ClCompile Include="src\Core\VerificationApiCatalog.cpp" />
-    <ClCompile Include="src\Core\MachineIdentityApiCatalog.cpp" />
-    <ClCompile Include="src\Core\AuthorizationTrail.cpp" />
-    <ClCompile Include="src\Core\AuthorizationPatchAdvisor.cpp" />
-    <ClCompile Include="src\Core\AuthorizationExperiment.cpp" />
-    <ClCompile Include="src\Core\AuthorizationFieldAlias.cpp" />
-    <ClCompile Include="src\Core\CrackmeTriage.cpp" />
-    <ClCompile Include="src\Core\PersistentStateCatalog.cpp" />
-    <ClCompile Include="src\Core\AuthorizationAnalysis.cpp" />
-    <ClCompile Include="src\Core\AuthorizationWatch.cpp" />
-    <ClCompile Include="src\Core\Json.cpp" />
-    <ClCompile Include="src\Core\AtomicFile.cpp" />
-    <ClCompile Include="src\Core\Preferences.cpp" />
-    <ClCompile Include="src\Core\Project.cpp" />
-    <ClCompile Include="src\Core\Decompiler.cpp" />
-    <ClCompile Include="src\Core\DataFlow.cpp" />
-    <ClCompile Include="src\Core\ValueOrigin.cpp" />
-    <ClCompile Include="src\Core\StringActionTrace.cpp" />
-    <ClCompile Include="src\Core\SignatureLibrary.cpp" />
-    <ClCompile Include="src\Core\TechScan.cpp" />
-    <ClCompile Include="src\Core\ResourceDecode.cpp" />
-    <ClCompile Include="src\Core\JavaScan.cpp" />
-    <ClCompile Include="src\Core\Inflate.cpp" />
-    <ClCompile Include="src\Core\RuntimeScan.cpp" />
-    <ClCompile Include="src\Core\JvmClass.cpp" />
-    <ClCompile Include="src\Core\GameMakerArchive.cpp" />
-    <ClCompile Include="src\Core\GameMakerDebug.cpp" />
-    <ClCompile Include="src\Core\GameMakerHelperImage.cpp" />
-    <ClCompile Include="src\Core\GameMakerInspection.cpp" />
-    <ClCompile Include="src\Core\GameMakerRunner.cpp" />
-    <ClCompile Include="src\Core\Jdwp.cpp" />
-    <ClCompile Include="src\Core\JdwpClient.cpp" />
-    <ClCompile Include="src\Core\JvmAttach.cpp" />
-    <ClCompile Include="src\Core\XrefIndex.cpp" />
-    <ClCompile Include="src\Core\AnalysisJobs.cpp" />
-    <ClCompile Include="src\Core\AnalysisService.cpp" />
-    <ClCompile Include="src\Core\AnalysisCache.cpp" />
-    <ClCompile Include="src\Core\DocumentContext.cpp" />
-    <ClCompile Include="src\Core\ModuleRegistry.cpp" />
-    <ClCompile Include="src\Core\InvestigationIndex.cpp" />
-    <ClCompile Include="src\Core\InvestigationService.cpp" />
-    <ClCompile Include="src\Core\CodeExport.cpp" />
-    <ClCompile Include="src\Core\FirmwareSniffer.cpp" />
-    <ClCompile Include="src\Core\TraceCoverage.cpp" />
-    <ClCompile Include="src\Core\DllDebugPlan.cpp" />
-    <ClCompile Include="src\Core\UnpackEngine.cpp" />
-    <ClCompile Include="src\Core\PeUnpack.cpp" />
-    <ClCompile Include="src\Core\StaticUnpack.cpp" />
-    <ClCompile Include="src\Core\PassiveDump.cpp" />
-    <ClCompile Include="src\Core\AntiDebug.cpp" />
-    <ClCompile Include="src\Core\LiveScanService.cpp" />
-    <ClCompile Include="src\Core\MemoryScan.cpp" />
-    <ClCompile Include="src\Core\MemoryPointer.cpp" />
-    <ClCompile Include="src\Core\MemoryTable.cpp" />
-    <ClCompile Include="src\Core\AlgoScan.cpp" />
-    <ClCompile Include="src\Core\FuncAnnotate.cpp" />
-    <ClCompile Include="src\Core\GameContext.cpp" />
-    <ClCompile Include="src\Core\JvmAnnotate.cpp" />
-    <ClCompile Include="src\Core\SigMatch.cpp" />
-    <ClCompile Include="src\Core\PatchPlacer.cpp" />
-    <ClCompile Include="src\Core\ExprAst.cpp" />
-    <ClCompile Include="src\Core\Simplify.cpp" />
-    <ClCompile Include="src\Core\Synthesis.cpp" />
-    <ClCompile Include="src\Core\PathExplore.cpp" />
-    <ClCompile Include="src\Core\SymEngine.cpp" />
-    <ClCompile Include="src\Core\SynthesisJob.cpp" />
-    <ClCompile Include="src\Core\PathExploreJob.cpp" />
-    <ClCompile Include="src\Core\PatchCompiler.cpp" />
-    <ClCompile Include="src\Core\Report.cpp" />
-    <ClCompile Include="src\Core\Cortex.cpp" />
-    <ClCompile Include="src\Core\Prism.cpp" />
-    <ClCompile Include="src\Core\PrismSampler.cpp" />
-    <ClCompile Include="src\Core\SemanticDiff.cpp" />
-    <ClCompile Include="src\Core\SemanticDiffBinary.cpp" />
-    <ClCompile Include="src\Core\SemanticTransfer.cpp" />
-    <ClCompile Include="src\Disasm\ZydisDisassembler.cpp" />
-    <ClCompile Include="src\Disasm\CapstoneDisassembler.cpp" />
-    <ClCompile Include="src\Disasm\DisassemblerFactory.cpp" />
-    <ClCompile Include="src\Disasm\JvmDisassembler.cpp" />
-    <ClCompile Include="src\Disasm\GmlDisassembler.cpp" />
-    <ClCompile Include="src\Disasm\Assembler.cpp" />
-    <ClCompile Include="src\Tabs\ProjectsTab.cpp" />
-    <ClCompile Include="src\Tabs\CommunicationsTab.cpp" />
-    <ClCompile Include="src\Tabs\ConnectionsTab.cpp" />
-    <ClCompile Include="src\Tabs\SigScannerTab.cpp" />
-    <ClCompile Include="src\Tabs\BinaryViewTab.cpp">
-      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
-    </ClCompile>
-    <ClCompile Include="src\Tabs\BinaryViewHostTab.cpp" />
-    <ClCompile Include="src\Tabs\BinaryViewOverview.cpp" />
-    <ClCompile Include="src\Tabs\BinaryViewWorkflow.cpp" />
-    <ClCompile Include="src\Tabs\BinaryViewTypes.cpp" />
-    <ClCompile Include="src\Tabs\BinaryViewValueOrigin.cpp" />
-    <ClCompile Include="src\Tabs\BinaryViewStringTrace.cpp" />
-    <ClCompile Include="src\Tabs\BinaryViewGml.cpp" />
-    <ClCompile Include="src\Tabs\MemoryToolsTab.cpp" />
-    <ClCompile Include="src\Tabs\BinaryDiffTab.cpp" />
-    <ClCompile Include="src\Tabs\BinaryTechTab.cpp" />
-    <ClCompile Include="src\Tabs\CortexTab.cpp" />
-    <ClCompile Include="src\Tabs\PrismTab.cpp" />
+    <ClCompile Include="src\main.cpp" Condition="'$(DsRuntimeBuild)' != 'true'" />
+    <ClCompile Include="@(DsRuntimeSource->WithMetadataValue('Component', '$(DsRuntimeComponent)'))" Condition="'$(DsRuntimeBuild)' == 'true' and '$(DsRuntimeComponent)' != 'Runtime'" />
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="src\app.rc" />
+    <ResourceCompile Include="src\app.rc" Condition="'$(DsRuntimeBuild)' != 'true'" />
   </ItemGroup>
   <ItemGroup>
     <None Include="vcpkg-configuration.json" />
@@ -267,17 +144,36 @@
     <ClInclude Include="src\Ui\Splitter.h" />
     <ClInclude Include="src\Core\Fuzzy.h" />
     <ClInclude Include="src\Core\AddressSpan.h" />
+    <ClInclude Include="src\Core\AddressTypes.h" />
+    <ClInclude Include="src\Core\PatchTarget.h" />
     <ClInclude Include="src\Core\AttachImagePolicy.h" />
     <ClInclude Include="src\Core\AddressInspector.h" />
     <ClInclude Include="src\Core\MemoryValueHint.h" />
     <ClInclude Include="src\Core\InstructionBytePattern.h" />
     <ClInclude Include="src\Core\BinaryFile.h" />
+    <ClInclude Include="src\Core\BinaryMetadataTypes.h" />
+    <ClInclude Include="src\Core\BinaryImageMetadata.h" />
+    <ClInclude Include="src\Core\BinaryImageMapping.h" />
+    <ClInclude Include="src\Core\BinaryFormatParsers.h" />
+    <ClInclude Include="src\Core\BinaryFormatBuilder.h" />
     <ClInclude Include="src\Core\ResourceDecode.h" />
     <ClInclude Include="src\Core\RegisterEdit.h" />
     <ClInclude Include="src\Core\Debugger.h" />
+    <ClInclude Include="src\Core\DebuggerCommand.h" />
+    <ClInclude Include="src\Core\DebuggerCommands.h" />
+    <ClInclude Include="src\Core\DebuggerSoftwareBreakpointCommands.h" />
+    <ClInclude Include="src\Core\DebuggerMemoryCommands.h" />
+    <ClInclude Include="src\Core\DebuggerThreadCommands.h" />
+    <ClInclude Include="src\Core\DebuggerRegisterCommands.h" />
+    <ClInclude Include="src\Core\DebuggerHardwareCommands.h" />
+    <ClInclude Include="src\Core\DebuggerHardwareMutation.h" />
+    <ClInclude Include="src\Core\DebuggerRegisterMutation.h" />
+    <ClInclude Include="src\Core\DebuggerWakePolicy.h" />
+    <ClInclude Include="src\Core\DebuggerMemoryCommandPolicy.h" />
     <ClInclude Include="src\Core\DebugTargetIdentity.h" />
     <ClInclude Include="src\Core\SymbolResolver.h" />
     <ClInclude Include="src\Core\SymbolService.h" />
+    <ClInclude Include="src\Core\LiveExportCatalog.h" />
     <ClInclude Include="src\Core\CFG.h" />
     <ClInclude Include="src\Core\Cond.h" />
     <ClInclude Include="src\Core\ConnectionSchema.h" />
@@ -303,23 +199,36 @@
     <ClInclude Include="src\Core\AtomicFile.h" />
     <ClInclude Include="src\Core\Preferences.h" />
     <ClInclude Include="src\Core\Project.h" />
+    <ClInclude Include="src\Core\ProjectCodec.h" />
+    <ClInclude Include="src\Core\ProjectCodecCommon.h" />
     <ClInclude Include="src\Core\TypeSystem.h" />
     <ClInclude Include="src\Core\InstructionSemantics.h" />
     <ClInclude Include="src\Core\PatchedImage.h" />
+    <ClInclude Include="src\Core\PatchedOutputProject.h" />
     <ClInclude Include="src\Core\DebuggerInternal.h" />
     <ClInclude Include="src\Core\DebuggerMemoryMutation.h" />
     <ClInclude Include="src\Core\DebuggerExecutionPolicy.h" />
     <ClInclude Include="src\Core\ArtifactWrite.h" />
+    <ClInclude Include="src\Core\OwnedTask.h" />
+    <ClInclude Include="src\Core\OwnedModuleRead.h" />
     <ClInclude Include="src\Core\OwnedImage.h" />
     <ClInclude Include="src\Core\PatchRecovery.h" />
     <ClInclude Include="src\Core\PatchRefresh.h" />
     <ClInclude Include="src\Core\LivePatchOriginal.h" />
+    <ClInclude Include="src\Core\LivePatchWorkflow.h" />
     <ClInclude Include="src\Core\Decompiler.h" />
+    <ClInclude Include="src\Core\DecompilePresentation.h" />
+    <ClInclude Include="src\Core\DecompileOutput.h" />
+    <ClInclude Include="src\Core\DecompileOutputWriter.h" />
+    <ClInclude Include="src\Core\InstructionExplanation.h" />
+    <ClInclude Include="src\Core\ValueAnnotation.h" />
     <ClInclude Include="src\Core\DataFlow.h" />
+    <ClInclude Include="src\Core\DataFlowTyped.h" />
     <ClInclude Include="src\Core\ValueOrigin.h" />
     <ClInclude Include="src\Core\StringActionTrace.h" />
     <ClInclude Include="src\Core\StringActionEvidence.h" />
     <ClInclude Include="src\Core\SignatureLibrary.h" />
+    <ClInclude Include="src\Core\SignatureScanService.h" />
     <ClInclude Include="src\Tabs\BinaryViewValueOrigin.h" />
     <ClInclude Include="src\Tabs\BinaryViewStringTrace.h" />
     <ClInclude Include="src\Core\TechScan.h" />
@@ -336,33 +245,64 @@
     <ClInclude Include="src\Core\GameMakerHookMutation.h" />
     <ClInclude Include="src\Core\GameMakerInspection.h" />
     <ClInclude Include="src\Core\GameMakerRunner.h" />
+    <ClInclude Include="src\Core\GameMakerRunnerDiscovery.h" />
+    <ClInclude Include="src\Core\GameMakerRunnerLayout.h" />
     <ClInclude Include="src\Core\GameMakerSession.h" />
     <ClInclude Include="src\Core\Jdwp.h" />
     <ClInclude Include="src\Core\JdwpClient.h" />
     <ClInclude Include="src\Core\JvmAttach.h" />
     <ClInclude Include="src\Core\XrefIndex.h" />
     <ClInclude Include="src\Core\AnalysisJobs.h" />
+    <ClInclude Include="src\Core\ListingInstruction.h" />
+    <ClInclude Include="src\Core\ListingInstructionController.h" />
+    <ClInclude Include="src\Core\ListingPage.h" />
+    <ClInclude Include="src\Core\ListingTopologyController.h" />
+    <ClInclude Include="src\Core\RegisterState.h" />
+    <ClInclude Include="src\Core\RegisterInspectionController.h" />
+    <ClInclude Include="src\Core\LiveTextInspection.h" />
+    <ClInclude Include="src\Core\NativeWatchObservation.h" />
+    <ClInclude Include="src\Core\NativeStackObservation.h" />
+    <ClInclude Include="src\Core\ProcessMemoryOwnership.h" />
     <ClInclude Include="src\Core\CodeDataClassifier.h" />
     <ClInclude Include="src\Core\InstructionReference.h" />
     <ClInclude Include="src\Core\BinaryOverview.h" />
     <ClInclude Include="src\Core\JumpTableResolver.h" />
     <ClInclude Include="src\Core\ListingVirtualIndex.h" />
     <ClInclude Include="src\Core\AnalysisService.h" />
+    <ClInclude Include="src\Core\StaticDecompileController.h" />
+    <ClInclude Include="src\Core\AnalysisPass.h" />
+    <ClInclude Include="src\Core\AnalysisRequests.h" />
     <ClInclude Include="src\Core\AnalysisCache.h" />
     <ClInclude Include="src\Core\DocumentContext.h" />
+    <ClInclude Include="src\Core\DocumentOverride.h" />
+    <ClInclude Include="src\Core\DocumentEditPreparation.h" />
+    <ClInclude Include="src\Core\DocumentSemanticTransfer.h" />
+    <ClInclude Include="src\Core\DocumentAnalystMetadata.h" />
+    <ClInclude Include="src\Core\DocumentBreakpoint.h" />
+    <ClInclude Include="src\Core\DocumentTypes.h" />
+    <ClInclude Include="src\Core\DocumentGameMaker.h" />
+    <ClInclude Include="src\Core\DocumentConnections.h" />
+    <ClInclude Include="src\Core\DocumentEdit.h" />
+    <ClInclude Include="src\Core\DocumentNavigation.h" />
     <ClInclude Include="src\Core\DocumentResultIdentity.h" />
     <ClInclude Include="src\Core\InvestigationIndex.h" />
     <ClInclude Include="src\Core\InvestigationService.h" />
     <ClInclude Include="src\Core\CodeExport.h" />
+    <ClInclude Include="src\Core\FunctionPrototype.h" />
+    <ClInclude Include="src\Core\FunctionOwnershipIndex.h" />
     <ClInclude Include="src\Core\FirmwareSniffer.h" />
     <ClInclude Include="src\Core\TraceCoverage.h" />
     <ClInclude Include="src\Core\TracePlan.h" />
     <ClInclude Include="src\Core\DllDebugPlan.h" />
     <ClInclude Include="src\Core\UnpackEngine.h" />
     <ClInclude Include="src\Core\PeUnpack.h" />
+    <ClInclude Include="src\Core\AdaptiveUnpack.h" />
     <ClInclude Include="src\Core\StaticUnpack.h" />
     <ClInclude Include="src\Core\PassiveDump.h" />
     <ClInclude Include="src\Core\AntiDebug.h" />
+    <ClInclude Include="src\Core\LiveCodeObservation.h" />
+    <ClInclude Include="src\Core\LiveDecompileStorage.h" />
+    <ClInclude Include="src\Core\LivePseudocodeController.h" />
     <ClInclude Include="src\Core\LiveScanService.h" />
     <ClInclude Include="src\Core\MemoryScan.h" />
     <ClInclude Include="src\Core\MemoryPointer.h" />
@@ -395,8 +335,13 @@
     <ClInclude Include="src\Core\ProcessMemorySession.h" />
     <ClInclude Include="src\Core\FunctionAnalyzer.h" />
     <ClInclude Include="src\Core\FunctionNamer.h" />
+    <ClInclude Include="src\Core\BehaviorEvidence.h" />
+    <ClInclude Include="src\Core\BehaviorDiscovery.h" />
+    <ClInclude Include="src\Core\BehaviorDiscoverySession.h" />
+    <ClInclude Include="src\Core\ActionCapture.h" />
     <ClInclude Include="src\Core\Backtrace.h" />
     <ClInclude Include="src\Core\FunctionFilter.h" />
+    <ClInclude Include="src\Core\FunctionNamePresentation.h" />
     <ClInclude Include="src\Disasm\IDisassembler.h" />
     <ClInclude Include="src\Disasm\JvmDisassembler.h" />
     <ClInclude Include="src\Disasm\GmlDisassembler.h" />
@@ -410,6 +355,7 @@
     <ClInclude Include="src\Tabs\ConnectionsTab.h" />
     <ClInclude Include="src\Tabs\SigScannerTab.h" />
     <ClInclude Include="src\Tabs\BinaryViewTab.h" />
+    <ClInclude Include="src\Tabs\BinaryViewBehavior.h" />
     <ClInclude Include="src\Tabs\BinaryViewHostTab.h" />
     <ClInclude Include="src\Tabs\MemoryToolsTab.h" />
     <ClInclude Include="src\Tabs\BinaryDiffTab.h" />
@@ -424,20 +370,55 @@
     <ClInclude Include="src\Core\SemanticTransfer.h" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="GameMakerHelper.vcxproj">
+    <ProjectReference Include="GameMakerHelper.vcxproj" Condition="'$(DsRuntimeBuild)' != 'true'">
       <Project>{5A12C234-21E8-42BF-94C6-7AE91D047EF2}</Project>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
       <Private>false</Private>
     </ProjectReference>
   </ItemGroup>
+  <ItemGroup Condition="'$(DsRuntimeBuild)' != 'true'">
+    <ProjectReference Include="DisasmStudioRuntime.vcxproj">
+      <Project>{F215ED62-7258-4C0F-B330-A8A2C9B6A610}</Project>
+      <LinkLibraryDependencies>true</LinkLibraryDependencies>
+    </ProjectReference>
+  </ItemGroup>
+  <!-- Components contain only their own objects; the runtime combines them once. -->
+  <ItemGroup Condition="'$(DsRuntimeBuild)' == 'true'">
+    <ProjectReference Include="DisasmStudioFoundation.vcxproj" Condition="'$(DsRuntimeComponent)' == 'Runtime' or '$(DsRuntimeComponent)' == 'WindowsServices' or '$(DsRuntimeComponent)' == 'Ui'">
+      <Project>{DCE11F4D-45A4-4F0D-B4CA-FF4614E8B743}</Project>
+      <LinkLibraryDependencies Condition="'$(DsRuntimeComponent)' == 'Runtime'">true</LinkLibraryDependencies>
+      <LinkLibraryDependencies Condition="'$(DsRuntimeComponent)' != 'Runtime'">false</LinkLibraryDependencies>
+      <UseLibraryDependencyInputs>false</UseLibraryDependencyInputs>
+    </ProjectReference>
+    <ProjectReference Include="DisasmStudioWindowsServices.vcxproj" Condition="'$(DsRuntimeComponent)' == 'Runtime' or '$(DsRuntimeComponent)' == 'Ui'">
+      <Project>{7E4CB9CA-8329-4BC5-9C39-C09503742D24}</Project>
+      <LinkLibraryDependencies Condition="'$(DsRuntimeComponent)' == 'Runtime'">true</LinkLibraryDependencies>
+      <LinkLibraryDependencies Condition="'$(DsRuntimeComponent)' != 'Runtime'">false</LinkLibraryDependencies>
+      <UseLibraryDependencyInputs>false</UseLibraryDependencyInputs>
+    </ProjectReference>
+    <ProjectReference Include="DisasmStudioUi.vcxproj" Condition="'$(DsRuntimeComponent)' == 'Runtime'">
+      <Project>{16D6F89A-130A-4AD9-9E9A-38C0693CE858}</Project>
+      <LinkLibraryDependencies Condition="'$(DsRuntimeComponent)' == 'Runtime'">true</LinkLibraryDependencies>
+      <LinkLibraryDependencies Condition="'$(DsRuntimeComponent)' != 'Runtime'">false</LinkLibraryDependencies>
+      <UseLibraryDependencyInputs>false</UseLibraryDependencyInputs>
+    </ProjectReference>
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 
+  <!-- Foundation is built before all dependent archives, including when a
+       component project is built directly from Visual Studio. -->
+  <Target Name="DsValidateSourceBoundaries" BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(DsRuntimeComponent)' == 'Foundation'">
+    <PropertyGroup><DsPowerShell Condition="'$(DsPowerShell)' == ''">powershell</DsPowerShell></PropertyGroup>
+    <Exec Command="&quot;$(DsPowerShell)&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tools\validate_build_sources.ps1&quot;" />
+  </Target>
+
   <PropertyGroup>
-    <_DsGameMakerHelperPath>$(ProjectDir)build\$(Platform)\$(Configuration)\GameMakerHelper.dll</_DsGameMakerHelperPath>
+    <_DsGameMakerHelperPath>$(ProjectDir)build\$(Configuration)\GameMakerHelper.dll</_DsGameMakerHelperPath>
     <_DsGameMakerResourcePath>$([System.String]::Copy('$(_DsGameMakerHelperPath)').Replace('\','/'))</_DsGameMakerResourcePath>
   </PropertyGroup>
-  <Target Name="DsPrepareGameMakerHelperResource" BeforeTargets="ResourceCompile" DependsOnTargets="ResolveProjectReferences">
+  <Target Name="DsPrepareGameMakerHelperResource" BeforeTargets="ResourceCompile" DependsOnTargets="ResolveProjectReferences" Condition="'$(DsRuntimeBuild)' != 'true'">
     <Error Condition="!Exists('$(_DsGameMakerHelperPath)')" Text="The built-in GameMaker helper must be built before application resources." />
     <GetFileHash Files="$(_DsGameMakerHelperPath)" Algorithm="SHA256">
       <Output TaskParameter="Items" ItemName="_DsGameMakerHelperHash" />
@@ -449,7 +430,7 @@
                       Encoding="UTF-8" Overwrite="true" WriteOnlyWhenDifferent="true" />
     <ItemGroup><FileWrites Include="$(IntDir)GameMakerHelperResource.rc" /></ItemGroup>
   </Target>
-  <Target Name="DsVerifyGameMakerHelperResource" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+  <Target Name="DsVerifyGameMakerHelperResource" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true' and '$(DsRuntimeBuild)' != 'true'">
     <PropertyGroup><DsPowerShell Condition="'$(DsPowerShell)' == ''">powershell</DsPowerShell></PropertyGroup>
     <Exec Command="&quot;$(DsPowerShell)&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tests\verify_gamemaker_helper_resource.ps1&quot; -Executable &quot;$(TargetPath)&quot; -HelperDll &quot;$(_DsGameMakerHelperPath)&quot;" />
   </Target>
@@ -491,4 +472,35 @@
     <Message Text="Binding vcpkg to VS '$(_DsVcpkgVisualStudioPath)', v143 $(VCToolsVersion)."
              Importance="High" />
   </Target>
+  <ItemGroup>
+    <ClInclude Include="src\Core\DataFlowControl.h" />
+    <ClInclude Include="src\Core\DebuggerObserverCommands.h" />
+    <ClInclude Include="src\Ui\DebuggerCommandReceipt.h" />
+    <ClInclude Include="src\Core\LiveListingBuild.h" />
+    <ClInclude Include="src\Core\LiveListingController.h" />
+    <ClInclude Include="src\Core\LiveListingObservation.h" />
+    <ClInclude Include="src\Core\LiveListingStorage.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Core\DebuggerHeldEvent.h" />
+    <ClInclude Include="src\Core\DebuggerStepOff.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Core\DebuggerParkedBreakpoint.h" />
+    <ClInclude Include="src\Core\DebuggerStepExecution.h" />
+    <ClInclude Include="src\Core\DebuggerStepSuspension.h" />
+    <ClInclude Include="src\Core\DebuggerTemporaryBreakpoint.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Core\TriageAuthorizationEvidence.h" />
+    <ClInclude Include="src\Core\TriageEvidenceBudget.h" />
+    <ClInclude Include="src\Core\TriageEvidenceStorage.h" />
+    <ClInclude Include="src\Core\TriageInstructionFacts.h" />
+    <ClInclude Include="src\Core\TriageLineageEvidence.h" />
+    <ClInclude Include="src\Core\TriageLocalEvidence.h" />
+    <ClInclude Include="src\Core\TriagePathEvidence.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Core\DataFlowPresentation.h" />
+  </ItemGroup>
 </Project>

@@ -29,6 +29,7 @@ bool checkedAdd(uint64_t left, uint64_t right, uint64_t& result) noexcept {
 bool sameWritePlan(const AuthorizationExperimentRegisterWrite& left,
                    const AuthorizationExperimentRegisterWrite& right) {
     return left.experimentGeneration == right.experimentGeneration &&
+           left.pause == right.pause &&
            left.writeId == right.writeId && left.kind == right.kind &&
            DebugTargetIdentityMatches(left.target, right.target) &&
            ExactAuthorizationExperimentModuleMatch(left.module, right.module) &&
@@ -49,6 +50,10 @@ const char* AuthorizationExperimentIssueText(
     switch (issue) {
     case AuthorizationExperimentIssue::None:
         return "ready";
+    case AuthorizationExperimentIssue::InvalidPauseIdentity:
+        return "the captured native pause identity is incomplete or inconsistent";
+    case AuthorizationExperimentIssue::PauseChanged:
+        return "the return pause was resumed or replaced";
     case AuthorizationExperimentIssue::NoActiveExperiment:
         return "no live authorization experiment is active";
     case AuthorizationExperimentIssue::InvalidTargetIdentity:
@@ -158,6 +163,7 @@ AuthorizationExperimentIssue AuthorizationExperiment::request(
     request_ = request;
     breakTarget_ = {};
     lastObservation_ = {};
+    returnPause_ = {};
     pausedAtContinuation_ = false;
     originalAccumulatorValid_ = false;
     originalAccumulator_ = 0;
@@ -295,6 +301,17 @@ AuthorizationExperimentIssue AuthorizationExperiment::observePause(
         return issue_;
     }
 
+    if (!observation.pause.valid() ||
+        !DebugTargetIdentityMatches(observation.pause.target, observation.target) ||
+        observation.pause.tid != observation.threadId ||
+        (observation.ripValid && observation.pause.rip != observation.rip)) {
+        invalidate(AuthorizationExperimentIssue::InvalidPauseIdentity);
+        return issue_;
+    }
+    if (returnPause_.valid() && observation.pause != returnPause_) {
+        invalidate(AuthorizationExperimentIssue::PauseChanged);
+        return issue_;
+    }
     lastObservation_ = observation;
     if (!observation.ripValid) {
         pausedAtContinuation_ = false;
@@ -312,6 +329,7 @@ AuthorizationExperimentIssue AuthorizationExperiment::observePause(
     }
 
     pausedAtContinuation_ = true;
+    returnPause_ = observation.pause;
     uint64_t accumulator = 0;
     AuthorizationExperimentIssue accumulatorIssue =
         AuthorizationExperimentIssue::None;
@@ -352,6 +370,7 @@ AuthorizationExperimentRegisterWrite AuthorizationExperiment::makeWrite(
     uint64_t value) {
     if (++writeSequence_ == 0) ++writeSequence_;
     AuthorizationExperimentRegisterWrite write;
+    write.pause = returnPause_;
     write.experimentGeneration = generation_;
     write.writeId = writeSequence_;
     write.kind = kind;
@@ -442,6 +461,14 @@ bool AuthorizationExperiment::confirmWrite(
     }
     if (!afterWrite.paused) {
         invalidate(AuthorizationExperimentIssue::Resumed);
+        return false;
+    }
+    if (!afterWrite.pause.valid() || afterWrite.pause != plan.pause ||
+        afterWrite.pause != returnPause_ ||
+        !DebugTargetIdentityMatches(afterWrite.pause.target, afterWrite.target) ||
+        afterWrite.pause.tid != afterWrite.threadId ||
+        (afterWrite.ripValid && afterWrite.pause.rip != afterWrite.rip)) {
+        invalidate(AuthorizationExperimentIssue::PauseChanged);
         return false;
     }
     if (!afterWrite.ripValid ||
@@ -536,6 +563,7 @@ void AuthorizationExperiment::reset() {
     request_ = {};
     breakTarget_ = {};
     lastObservation_ = {};
+    returnPause_ = {};
     pausedAtContinuation_ = false;
     originalAccumulatorValid_ = false;
     originalAccumulator_ = 0;

@@ -10,14 +10,18 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <thread>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "Core/AnalysisService.h"
+#include "Core/LivePatchWorkflow.h"
 #include "Core/BinaryFile.h"
+#include "Core/BehaviorDiscoverySession.h"
 #include "Core/ArtifactWrite.h"
+#include "Core/OwnedTask.h"
 #include "Core/CodeExport.h"
 #include "Core/Debugger.h"
 #include "Core/DocumentContext.h"
@@ -38,6 +42,7 @@
 #include "Core/StaticUnpack.h"
 #include "Core/SymbolResolver.h"
 #include "Core/UnpackEngine.h"
+#include "Core/AdaptiveUnpack.h"
 #include "Disasm/DisassemblerFactory.h"
 #include "Disasm/JvmDisassembler.h"   // AttachJvmClass (JavaClass symbolication)
 #include "Ui/CommandPalette.h"
@@ -77,11 +82,20 @@ enum class LiveDocumentOpenOrigin : uint8_t {
 // same debugger PID/session has been revalidated and never starts a scan itself.
 struct MemoryToolsRequest {
     bool                pending = false;
-    uint64_t            address = 0;
+    RuntimeVA           address{};
     DebugTargetIdentity target{};
     uint32_t            selectionBytes = 1;
     bool                prepareScan = false;
     MemoryScanValue     scanValue;
+};
+
+struct BehaviorDiscoveryRequest {
+    bool pending = false, functionVAValid = false, valueValid = false;
+    DocumentId document{};
+    uint64_t imageGeneration = 0, imageRevision = 0, functionVA = 0, valueAddress = 0;
+    uint8_t valueBytes = 0;
+    DebugTargetIdentity target{};
+    std::string query;
 };
 
 // Convert a captured canonical GML numeric payload into the exact value type
@@ -100,6 +114,33 @@ struct AppContext {
     AppContext& operator=(const AppContext&) = delete;
 
     Debugger                       debug;
+    BehaviorDiscoverySession       behaviorDiscovery;
+    BehaviorDiscoveryRequest       requestedBehaviorDiscovery;
+    PrismSampler*                  activePrismSampler = nullptr; // owned by app-lifetime Prism tab
+    DocumentId                     behaviorDocument{};
+    uint64_t                       behaviorImageGeneration = 0, behaviorImageRevision = 0;
+    AttachedModuleIdentity         behaviorModule{};
+    ActionCaptureReport            behaviorCaptureReport;
+    std::string                    behaviorActionDescription;
+    void discoverBehavior(uint64_t functionVA = 0, bool functionValid = false,
+                          const std::string& query = {}) {
+        requestedBehaviorDiscovery = {};
+        requestedBehaviorDiscovery.pending = true;
+        requestedBehaviorDiscovery.document = staticDocumentId();
+        requestedBehaviorDiscovery.imageGeneration = staticImageGeneration();
+        requestedBehaviorDiscovery.imageRevision = staticBinary().imageRevision();
+        requestedBehaviorDiscovery.functionVA = functionVA;
+        requestedBehaviorDiscovery.functionVAValid = functionValid;
+        requestedBehaviorDiscovery.query = query;
+        requestedTab = "Binary View";
+    }
+    void discoverBehaviorValue(uint64_t address, uint8_t bytes, DebugTargetIdentity target) {
+        discoverBehavior();
+        requestedBehaviorDiscovery.valueValid = true;
+        requestedBehaviorDiscovery.valueAddress = address;
+        requestedBehaviorDiscovery.valueBytes = bytes;
+        requestedBehaviorDiscovery.target = target;
+    }
     bool                           gmlExecutionMode = false;
     bool                           gmlAutoFollow = true;
     GmlPauseIdentity               gmlFollowedStop{};
@@ -123,6 +164,7 @@ struct AppContext {
     int                            requestedWorkflow = -1; // Analyze / Debug / Memory / Compare
     uint32_t                       navigatorOptionalMask = 0;
     bool                           analysisQueueCollapsed = false;
+    bool                           decompilerGuided = false;
     bool                           workbenchPrefsDirty = false;
     bool                           requestedTypeWorkbench = false;
     bool                           requestedLiveAssembly = false;
@@ -134,8 +176,6 @@ struct AppContext {
     // chain after a Ctrl+K handoff. Empty opens the view without selection.
     std::string                    requestedTriageAuthorizationFlow;
     bool                           requestedTriageStartupEntitlementLead = false;
-    uint64_t                       requestedTriageFileOffset = 0;
-    bool                           requestedTriageFileOffsetValid = false;
     bool                           requestedLiveObservation = false;
     // Identity captured when Triage/Ctrl+K hands the analyst to Server Watch.
     // Communications must not silently observe an unrelated attached process.
@@ -143,7 +183,7 @@ struct AppContext {
     uint64_t                       requestedLiveObservationImageGeneration = 0;
     bool                           requestResetDockLayout = false; // View > Reset Layout, consumed by Binary View's dockspace
     bool                           requestedExportAnalysis = false; // File > Export Analysis, consumed by Binary View
-    bool                           requestedCodeExport    = false; // File > Save ASM/C, consumed by Binary View
+    bool                           requestedCodeExport    = false; // File > Save ASM/Pseudocode, consumed by Binary View
     CodeExportFormat               requestedCodeExportFormat = CodeExportFormat::Assembly;
     bool                           requestedTraceToggle   = false; // toolbar/menu/palette -> Binary View seed planner
     DebugTargetIdentity            requestedTraceTarget{};         // debugger owner captured with trace request
@@ -167,10 +207,10 @@ struct AppContext {
     size_t                         traceSeedTotal         = 0;
     size_t                         traceSeedFound         = 0;
     bool                           binaryJustLoaded      = false; // set on load, consumed by Binary View
-    uint64_t                       requestedGotoVA       = 0;     // cross-tab "view this address" request
-    bool                           hasGotoRequest        = false; // distinguishes "go to VA 0" from "no request"
-    bool                           requestedGotoLive     = false; // goto target is a runtime VA -> open the live view (no file-VA translation)
-    DebugTargetIdentity            requestedGotoTarget{};         // owner of a LIVE goto; empty for FILE requests
+    DocumentLocation               requestedGoto;                // typed cross-tab address, validity and LIVE owner
+    bool                           requestedFollowRip = false;
+    uint32_t                       requestedFollowRipTid = 0;
+    uint64_t                       requestedFollowRipStop = 0;
     MemoryToolsRequest             requestedMemory;              // one-shot live viewer / explicit scan-preparation handoff
     std::string                    pendingSignature;             // Binary View -> Sig Scanner pattern handoff
     bool                           pendingSignatureLive  = false; // pendingSignature was built from live process memory -> scan live, not the file
@@ -224,11 +264,9 @@ struct AppContext {
 
     // Ask the Binary View to focus an address (from another tab). Also switches
     // to the Binary View tab.
-    void gotoAddress(uint64_t va) {
-        requestedGotoVA = va;
-        hasGotoRequest = true;
-        requestedGotoLive = false;
-        requestedGotoTarget = {};
+    void gotoAddress(ImageVA va) {
+        requestedFollowRip = false;
+        requestedGoto = DocumentLocation{va};
         requestedTab = "Binary View";
     }
 
@@ -236,40 +274,52 @@ struct AppContext {
     // live-mode Sig Scanner hit. The Binary View opens the live view at it instead of
     // feeding the runtime VA into the file-VA static listing (which would land on the
     // wrong bytes for a relocated process).
-    void gotoAddressLive(uint64_t va, DebugTargetIdentity target) {
-        requestedGotoVA = va;
-        hasGotoRequest = true;
-        requestedGotoLive = true;
-        requestedGotoTarget = target;
+    void gotoAddressLive(RuntimeVA va, DebugTargetIdentity target) {
+        if (!target.valid()) return;
+        requestedFollowRip = false;
+        requestedGoto = DocumentLocation{va, target};
         requestedTab = "Binary View";
     }
-    void gotoAddressLive(uint64_t va) {
-        const DbgSnapshot* snap = frameDebugSnapshot;
-        gotoAddressLive(va, snap && snap->attached()
-                              ? DebugTargetIdentity{snap->pid, snap->sessionGeneration}
-                              : DebugTargetIdentity{});
+
+    void gotoFileOffset(FileOffset offset) {
+        requestedFollowRip = false;
+        requestedGoto = DocumentLocation{offset};
+        requestedTab = "Binary View";
     }
 
-    // Send a runtime address to Memory Tools. Supplying the debugger identity
-    // prevents a delayed UI request from being applied after detach/reattach.
-    void openMemoryToolsAt(uint64_t va, uint32_t pid = 0,
-                           uint64_t sessionGeneration = 0,
+    // Explicitly return to this stopped native instruction and resume following.
+    // The consumer rechecks the complete stop before using a delayed request.
+    void followInstructionPointer(const DbgSnapshot& snap) {
+        const DebugTargetIdentity target{snap.pid, snap.sessionGeneration};
+        if (snap.state != DbgState::Paused || snap.cleanupOnly || !snap.registersValid ||
+            !target.valid() || !snap.activeTid) return;
+        gotoAddressLive(RuntimeVA{snap.regs.rip}, target);
+        requestedFollowRip = true;
+        requestedFollowRipTid = snap.activeTid;
+        requestedFollowRipStop = snap.stopGeneration;
+    }
+
+    // Runtime navigation always carries its captured debugger owner. Opening
+    // the tools without a destination only requires selecting requestedTab.
+    bool openMemoryToolsAt(RuntimeVA va, DebugTargetIdentity target,
                            uint32_t selectionBytes = 1) {
+        if (!target.valid()) return false;
         requestedMemory = {};
         requestedMemory.pending = true;
         requestedMemory.address = va;
-        requestedMemory.target = { pid, sessionGeneration };
+        requestedMemory.target = target;
         requestedMemory.selectionBytes = selectionBytes ? selectionBytes : 1;
         requestedTab = "Memory Tools";
+        return true;
     }
 
     // Unlike openMemoryToolsAt, this explicitly replaces the scanner inputs.
     // Requiring a complete debugger identity prevents a delayed GML value from
     // being prepared against a different attachment.
-    void prepareMemoryToolsScanAt(uint64_t va, DebugTargetIdentity target,
+    bool prepareMemoryToolsScanAt(RuntimeVA va, DebugTargetIdentity target,
                                   MemoryScanValue value,
                                   uint32_t selectionBytes = 1) {
-        if (!target.valid() || !value.valid()) return;
+        if (!target.valid() || !value.valid()) return false;
         requestedMemory = {};
         requestedMemory.pending = true;
         requestedMemory.address = va;
@@ -278,12 +328,11 @@ struct AppContext {
         requestedMemory.prepareScan = true;
         requestedMemory.scanValue = std::move(value);
         requestedTab = "Memory Tools";
+        return true;
     }
 
-    // A non-Binary-View workflow (currently explicit semantic-diff metadata
-    // transfer) edited annotation maps directly in ProjectState. Binary View
-    // consumes this edge before its next mirror-back so stale tab-local maps
-    // cannot overwrite the accepted transfer.
+    // A document transaction outside Binary View accepted annotation changes.
+    // Binary View consumes this edge to refresh its read-only annotation mirror.
     bool                           projectAnnotationsExternallyChanged = false;
 
     enum class ProjectSaveState : uint8_t { Clean, Dirty, Saving, Failed };
@@ -294,16 +343,21 @@ struct AppContext {
     uint64_t                       projectSavedRevision = 0;
     std::chrono::steady_clock::time_point projectDirtySince{};
     std::future<ProjectSaveResult> projectSaveFuture;
+    std::thread projectSaveWorker;
     uint64_t                       projectSaveInFlightRevision = 0;
     DocumentSaveTicket             projectSaveInFlightTicket;
     uint64_t                       projectSaveInFlightSequence = 0;
     uint64_t                       projectSaveNextSequence = 1;
     uint64_t                       projectSaveCompletedSequence = 0;
 
-    // Mutation sites call this after mirroring their state into `project`.
-    // App::render debounces the actual flushed/atomic write so rapid edits do
-    // not turn into one filesystem transaction per frame.
-    void markProjectDirty();
+    // Preserve pending view intent until the document accepts the exact saved
+    // layout/cursor checkpoint; it is separate from analyst edit history.
+    bool markStaticViewCheckpointPending(const DocumentEditTicket& ticket);
+    DocumentViewCheckpointResult checkpointStaticView(const DocumentEditTicket& ticket,
+        ImageVA cursor, bool cursorValid, const ListingLayout* layout = nullptr);
+    // The document already committed its revision; update only the async-save
+    // scheduler/mirror, without turning one transaction into two edits.
+    void notifyDocumentProjectEdited();
     bool projectDirty() const;
 
     // All modules of the attached process (the whole app: EXE + DLLs), each loadable
@@ -332,12 +386,91 @@ private:
     const DocumentContext& activeStaticDocument() const;
 
 public:
+    // Narrow metadata command/history boundary; UI code cannot acquire the
+    // mutable document owner merely to submit an edit or read its generation.
+    DocumentEditTicket staticDocumentEditTicket() const { return activeStaticDocument().editTicket(); }
+    uint64_t staticAnnotationGeneration() const { return activeStaticDocument().annotationGeneration(); }
+    uint64_t staticOverrideGeneration() const { return activeStaticDocument().overrideGeneration(); }
+    uint64_t staticAnalystMetadataGeneration() const { return activeStaticDocument().analystMetadataGeneration(); }
+    uint64_t staticWatchGeneration() const { return activeStaticDocument().watchGeneration(); }
+    DocumentEditResult editStaticGameMaker(const DocumentEditTicket& ticket, const DocumentGameMakerCommand& command, std::string label) {
+        return activeStaticDocument().editGameMaker(ticket, command, std::move(label));
+    }
+    uint64_t staticBreakpointGeneration() const { return activeStaticDocument().breakpointGeneration(); }
+    uint64_t staticViewLayoutGeneration() const { return activeStaticDocument().viewLayoutGeneration(); }
+    PreparedDocumentBreakpoint prepareStaticBreakpointEdit(const DocumentEditTicket& ticket,
+        const DocumentBreakpointCommand& command, std::string label) {
+        return activeStaticDocument().prepareBreakpointEdit(ticket, command, std::move(label));
+    }
+    PreparedDocumentBreakpoint prepareStaticBreakpointReplay(const DocumentEditTicket& ticket, bool redo) {
+        return activeStaticDocument().prepareBreakpointReplay(ticket, redo);
+    }
+    DocumentEditResult commitStaticBreakpointEdit(PreparedDocumentBreakpoint&& prepared) {
+        return activeStaticDocument().commitBreakpointEdit(std::move(prepared));
+    }
+    DocumentNotesSession beginStaticNotesSession() { return activeStaticDocument().beginNotesSession(); }
+    DocumentSynthesisWitness beginStaticSynthesisRequest(ImageVA begin, ImageVA end) {
+        return activeStaticDocument().beginSynthesisRequest(begin, end);
+    }
+    bool validStaticSynthesisWitness(const DocumentSynthesisWitness& witness) const {
+        return activeStaticDocument().validSynthesisWitness(witness);
+    }
+    DocumentConnectionsDraft beginStaticConnectionsDraft() const { return activeStaticDocument().beginConnectionsDraft(); }
+    DocumentConnectionsDraft retryStaticConnectionsDraft(const DocumentConnectionsDraft& draft) const {
+        return activeStaticDocument().retryConnectionsDraft(draft);
+    }
+    bool validStaticConnectionsDraft(const DocumentConnectionsDraft& draft) const {
+        return activeStaticDocument().validConnectionsDraft(draft);
+    }
+    PreparedDocumentConnections prepareStaticConnectionsEdit(const DocumentConnectionsDraft& draft,
+        const DocumentConnectionsCommand& command, std::string label) {
+        return activeStaticDocument().prepareConnectionsEdit(draft, command, std::move(label));
+    }
+    DocumentEditResult commitStaticConnectionsEdit(PreparedDocumentConnections&& prepared) {
+        return activeStaticDocument().commitConnectionsEdit(std::move(prepared));
+    }
+    DocumentEditResult editStaticAnalystMetadata(const DocumentEditTicket& ticket,
+        const DocumentAnalystMetadataCommand& command, std::string label) {
+        return activeStaticDocument().editAnalystMetadata(ticket, command, std::move(label));
+    }
+    SemanticTransferImageSnapshot captureStaticSemanticTransferImage() const {
+        return activeStaticDocument().captureSemanticTransferImage();
+    }
+    DocumentSemanticTransferResult transferStaticSemanticMetadata(const DocumentEditTicket& ticket,
+        const DocumentSemanticTransferSelection& selection, std::string label) {
+        return activeStaticDocument().transferSemanticMetadata(ticket, selection, std::move(label));
+    }
+    DocumentEditResult editStaticOverrides(const DocumentEditTicket& ticket,
+        const DocumentOverrideCommand& command, std::string label) {
+        return activeStaticDocument().editOverrides(ticket, command, std::move(label));
+    }
+    DocumentEditResult editStaticAnnotations(const DocumentEditTicket& ticket,
+        const DocumentEditCommand& command, std::string label) {
+        return activeStaticDocument().editAnnotations(ticket, command, std::move(label));
+    }
+    PreparedDocumentPatch prepareStaticPatchEdit(const DocumentPatchCommand& command, std::string label) {
+        return activeStaticDocument().preparePatchEdit(staticDocumentEditTicket(), command, std::move(label));
+    }
+    void pollStaticLivePatch(LivePatchWorkflow& workflow) { workflow.poll(&activeStaticDocument()); }
+    DocumentEditResult commitStaticPatchEdit(PreparedDocumentPatch&& prepared,
+        DocumentLiveImageCommit policy = DocumentLiveImageCommit::InvalidateMappedIdentity) {
+        return activeStaticDocument().commitPatchEdit(std::move(prepared), policy);
+    }
+    DocumentPatchRecoveryResult recoverStaticSavedPatches(
+        const DocumentPatchRecoveryCommand& command = RetrySavedDocumentPatches{}) {
+        return activeStaticDocument().recoverSavedPatches(staticDocumentEditTicket(), command);
+    }
+    DocumentEditResult replayStaticProjectEdit(const DocumentEditTicket& ticket, bool redo) {
+        return activeStaticDocument().replayProjectEdit(ticket, redo);
+    }
+    const DocumentProjectEdit* nextStaticProjectEdit(bool redo) const { return activeStaticDocument().nextProjectEdit(redo); }
+    void clearStaticProjectHistory() { activeStaticDocument().clearProjectHistory(); }
+
     // Active-document compatibility boundary used by existing tabs. The fixed
     // single-window shell switches this facade only at a frame boundary; each
     // owner and its workers remain in DocumentManager. Live services stay global.
     const BinaryFile& staticBinary() const { return activeStaticDocument().binary(); }
     const BinaryFile& staticBinary() { return activeStaticDocument().binary(); }
-    ProjectState& staticProject() { return activeStaticDocument().projectForMirroring(); }
     const ProjectState& staticProject() const { return activeStaticDocument().project(); }
     AnalysisService& staticAnalysis() { return activeStaticDocument().analysis(); }
     const AnalysisService& staticAnalysis() const { return activeStaticDocument().analysis(); }
@@ -395,6 +528,8 @@ public:
         uint64_t    liveBase = 0;
         std::string error;
         std::string warning;
+        uint64_t    liveModuleGeneration = 0;
+        bool        refreshIncomplete = false; // document committed; optional view metadata needs refresh
     };
 
     struct BinaryLoadPoll {
@@ -404,6 +539,7 @@ public:
         bool offerRaw = false;
         std::string path;
         std::string error;
+        DocumentCommandOutcome liveOutcome; // originating live handoff, including worker failure
     };
 
     using PrepareDocumentUi =
@@ -415,8 +551,16 @@ public:
     std::vector<StaticDocumentSummary> staticDocuments() const;
     size_t staticDocumentCount() const { return documents_.size(); }
     void setTypeDraftPending(DocumentId id, bool pending);
-    bool commitTypeDefinition(DocumentId id, uint64_t imageGeneration,
+    bool captureTypeDraftSource(DocumentId id, TypeId type,
+        DocumentTypeDraftSource& source, std::string& error) const;
+    bool retryTypeDraftSource(DocumentTypeDraftSource& source, std::string& error) const;
+    bool commitTypeDefinition(const DocumentTypeDraftSource& source,
         const TypeDefinition& definition, bool persist, std::string& error);
+    uint64_t staticTypeGeneration() const { return activeStaticDocument().typeGeneration(); }
+    DocumentEditResult editStaticTypes(const DocumentEditTicket& ticket,
+        const DocumentTypesCommand& command, std::string label) {
+        return activeStaticDocument().editTypes(ticket, command, std::move(label));
+    }
     bool queueActivateStaticDocument(DocumentId id);
     bool queueCloseStaticDocument(DocumentId id);
     bool documentCommandPending() const;
@@ -462,7 +606,8 @@ public:
         requestedTriageAuthorizationFlow.clear();
         requestedTriageStartupEntitlementLead = false;
         requestedCrackmeTriage = true;
-        requestedTriageFileOffsetValid = false;
+        if (requestedGoto.addressSpace() == DocumentAddressSpace::FileOffset)
+            requestedGoto = {};
         requestedTab = "Binary View";
     }
 
@@ -476,17 +621,15 @@ public:
         requestedTriageStartupEntitlementLead = true;
     }
 
-    void openCrackmeAuthorizationAtFileOffset(uint64_t fileOffset,
+    void openCrackmeAuthorizationAtFileOffset(FileOffset fileOffset,
                                               std::string flowId = {}) {
         openCrackmeAuthorization(std::move(flowId));
-        requestedTriageFileOffset = fileOffset;
-        requestedTriageFileOffsetValid = true;
+        gotoFileOffset(fileOffset);
     }
 
-    void openCrackmeTriageAtFileOffset(uint64_t fileOffset) {
+    void openCrackmeTriageAtFileOffset(FileOffset fileOffset) {
         openCrackmeTriage(TriageWorkspaceView::NetworkTrail);
-        requestedTriageFileOffset = fileOffset;
-        requestedTriageFileOffsetValid = true;
+        gotoFileOffset(fileOffset);
     }
 
     void openLiveObservation() {
@@ -610,13 +753,10 @@ public:
                      bool entryExplicit = true,
                      ByteOrder byteOrder = ByteOrder::Little,
                      bool riscvCompressed = true);
-    // Load one module of the attached process into the disassembler by reading its
-    // mapped image straight from live memory (BinaryFile::loadFromMemory). Picks the
-    // arch from the PE machine field, makes the module the active registry entry, and
-    // triggers the normal load-time analysis. Not sidecar-persisted (live image).
-    // Returns false if not attached or the image can't be read.
-    bool loadLiveModule(uint64_t base, uint64_t size, const std::string& name,
-                        const std::string& path = {},
+    // Queue an ephemeral capture of the exact module selected by the caller.
+    // Current target/incarnation must match; same-base replacements cannot inherit
+    // the selection. True means admitted, not completed or installed.
+    bool loadLiveModule(DebugTargetIdentity expected, const DbgModule& selected,
                         LiveDocumentOpenOrigin origin =
                             LiveDocumentOpenOrigin::Manual);
     // Kick off background analysis of a registry module whose image is already loaded
@@ -660,7 +800,14 @@ public:
                              const std::string& markdown, const std::string& html,
                              std::string& msg);
 
-    // Pick the destination for a background ASM/C export. This only runs the native
+    // Pick a Markdown/HTML destination for the per-document report worker.
+    // This performs only the native dialog; generation and atomic installation
+    // are owned by CodeExportService after an immutable request is admitted.
+    bool selectAnalysisExportPath(const std::string& defaultBaseName,
+                                  std::string& pathOut, bool& htmlOut,
+                                  std::string& msg);
+
+    // Pick the destination for a background ASM/pseudocode export. This only runs the native
     // save dialog; CodeExportService performs generation and file I/O afterward.
     bool selectCodeExportPath(const std::string& defaultName, CodeExportFormat format,
                               std::string& pathOut, std::string& err);
@@ -678,6 +825,18 @@ public:
                        std::string reportSuffix = {}, std::string report = {});
 
 private:
+    struct LiveModuleLoadSelection {
+        DebugTargetIdentity target;
+        AttachedModuleIdentity module;
+        uint64_t captureSize = 0;
+        LiveDocumentOpenOrigin origin = LiveDocumentOpenOrigin::Manual;
+        DocumentId sourceDocument;
+        uint64_t sourceGeneration = 0, sourceRevision = 0;
+        bool sourceLoaded = false;
+        DecoderConfig sourceDecoder;
+        DocumentRuntimeMetadata::LiveImageIdentity imageIdentity;
+    };
+    bool liveModuleLoadSourceCurrent(const LiveModuleLoadSelection&) const;
     enum class PendingDocumentKind : uint8_t { Open, Activate, Close };
     struct PendingDocumentCommand {
         PendingDocumentKind kind = PendingDocumentKind::Activate;
@@ -692,6 +851,7 @@ private:
         bool browseArchive = false;
         bool ignoredInvalidRawProject = false;
         std::string projectLoadWarning;
+        std::shared_ptr<const LiveModuleLoadSelection> liveLoadOwner;
         bool liveModule = false;
         uint32_t livePid = 0;
         uint64_t liveSessionGeneration = 0;
@@ -726,6 +886,7 @@ private:
         bool ignoredInvalidRawProject = false;
         std::string projectLoadWarning;
         std::optional<RawLoadSelection> rawSelection;
+        std::shared_ptr<const LiveModuleLoadSelection> liveLoadOwner;
     };
 
     bool queueDocumentOpen(PendingDocumentCommand command);
@@ -735,11 +896,14 @@ private:
     static BinaryLoadCandidate buildRawLoadCandidate(
         const std::string& path, uint64_t base, RawLoadSelection selection,
         const std::shared_ptr<std::atomic_bool>& cancelled = {});
+    static BinaryLoadCandidate buildLiveModuleLoadCandidate(Debugger& debugger,
+        std::shared_ptr<const LiveModuleLoadSelection> selection,
+        const std::shared_ptr<std::atomic_bool>& cancelled);
     bool stageBinaryLoadCandidate(BinaryLoadCandidate candidate);
-    void prepareProjectSaveSnapshot();
     bool finishProjectSave(bool wait);
     bool prepareStaticDocumentTransition(std::string* error = nullptr);
     void resetProjectSaveMirrorFromActive();
+    bool tryResetProjectSaveMirrorFromActive() noexcept;
     // After binary is loaded: hash it, pull any saved sidecar into `project`,
     // and stamp fresh metadata. Resets `project` when there is no sidecar. When
     // `applySavedArchEngine` is true, a saved engine/arch choice is reapplied to
@@ -752,14 +916,18 @@ private:
 
     std::optional<PendingDocumentCommand> pendingDocumentCommand_;
     std::string documentCommandError_;
-    std::future<BinaryLoadCandidate> binaryLoadFuture_;
+    detail::OwnedTask<BinaryLoadCandidate> binaryLoadFuture_;
+    friend struct AppOwnedTaskTestAccess;
     std::shared_ptr<std::atomic_bool> binaryLoadCancelled_;
     std::string binaryLoadPath_;
+    std::shared_ptr<const LiveModuleLoadSelection> binaryLiveLoadOwner_;
 };
 
 class App {
+    friend struct AdaptiveUnpackUiTestAccess;
     friend struct AppExitTestAccess;
     friend struct AxiomShellTestAccess;
+    friend struct FileWorkflowTestAccess;
 public:
     // `startupPath` is the optional file supplied as the first command-line
     // argument (`DisasmStudio <path>`). It is loaded through the same path as
@@ -767,6 +935,10 @@ public:
     // stay identical regardless of how the file was opened.
     explicit App(std::string startupPath = {});
     ~App();
+
+    // Native drops and startup arguments share the existing asynchronous loader
+    // and frame-boundary document transaction. The retained queue is bounded.
+    void queueOpenFiles(std::vector<std::string> paths, size_t omitted = 0);
 
     void render();              // called once per frame
     bool wantsExit() const { return exit_; }
@@ -796,6 +968,7 @@ public:
 private:
     void renderDocumentStrip(float width = 240.0f, float height = 24.0f);
     void applyPendingDocumentCommand();
+    void recordLiveDocumentOutcome(const AppContext::DocumentCommandOutcome& outcome);
     void retireActiveDocumentRequests();
     void renderMenuBar();
     void renderDebugToolbar(const DbgSnapshot& snap);
@@ -815,6 +988,8 @@ private:
     bool startExecutionHistory(const DbgSnapshot& captured);
     void refreshExecutionHistory(const DbgSnapshot& live);
     void openFileDialog();
+    void advanceOpenFiles();
+    void renderRecentFilesMenu();
     void openRawFileDialog();   // pick a file, then prompt for base + arch
     bool prepareRawLoadPath(const std::string& path);
     void renderRawLoadPopup();
@@ -824,6 +999,12 @@ private:
     void sampleUnpackObservation();
     void rebuildUnpackImage(uint64_t oep, bool hasOep);
     bool saveUnpackArtifacts(bool loadAfterSave);
+    bool queueUnpackArtifacts(const std::wstring& destination, bool loadAfterSave,
+        std::shared_ptr<const UnpackArtifact>, std::shared_ptr<const UnpackObservationResult>);
+    bool unpackSourceCurrent() const;
+    bool resumeUnpackObservation(DebugPauseIdentity expected);
+    void retireUnpackObservation(const char* status) noexcept;
+    void pumpRetiredUnpackContinue() noexcept;
     void renderStaticUnpackPopup();
     bool saveStaticUnpackArtifact(int artifactKind, bool loadAfterSave);
     void renderPassiveDumpPopup();
@@ -843,6 +1024,9 @@ private:
     void closeBinary();         // flush + unload the current binary (menu / file tab / palette)
 
     AppContext                          ctx_;
+    std::vector<std::string>             queuedOpenFiles_;
+    std::vector<RecentEntry>             recentFilesMenu_;
+    bool                                recentFilesMenuOpen_ = false;
     TraceCoverageSnapshot               traceSnapshot_; // retained across unchanged frames
     ExecutionHistorySnapshot            executionHistory_;
     ui::ExecutionHistoryView             executionHistoryView_;
@@ -886,8 +1070,8 @@ private:
     DebugTargetIdentity                 toolbarAddressMirrorTarget_{};
     bool                                toolbarAddressEditing_ = false;
     DebugTargetIdentity                 toolbarThreadPopupTarget_{};
-    uint32_t                            toolbarThreadPopupTid_ = 0;
-    uint64_t                            toolbarThreadPopupRip_ = 0;
+    DebugHeldStopIdentity               toolbarThreadPopupStop_{};
+    DebugCommandId                      toolbarThreadCommand_ = 0;
     bool                                toolbarThreadPopupPaused_ = false;
 
     // Raw-load prompt state.
@@ -925,18 +1109,20 @@ private:
         uint64_t sessionGeneration = 0;
         uint64_t base = 0;
         uint64_t retryRevision = 0;
+        uint64_t moduleGeneration = 0;
 
         bool matches(uint32_t wantedPid, uint64_t wantedGeneration,
-                     uint64_t wantedBase = 0) const {
-            return valid && pid == wantedPid &&
-                   sessionGeneration == wantedGeneration &&
-                   (!wantedBase || base == wantedBase);
+                     uint64_t wantedBase, uint64_t wantedModuleGeneration) const {
+            return valid && wantedPid && wantedGeneration && wantedModuleGeneration &&
+                   pid == wantedPid && sessionGeneration == wantedGeneration &&
+                   base == wantedBase && moduleGeneration == wantedModuleGeneration;
         }
         void clear() { *this = {}; }
     };
     uint32_t                            dllRetargetPid_ = 0;
     uint64_t                            dllRetargetGeneration_ = 0;
     uint64_t                            dllRetargetBase_ = 0;
+    uint64_t                            dllRetargetModuleGeneration_ = 0;
     LiveDocumentAttempt                 dllRetargetPending_;
     LiveDocumentAttempt                 dllRetargetFailure_;
     // The main-image/document reconciliation is app-global. Binary View children
@@ -945,6 +1131,8 @@ private:
     bool                                attachMainDocumentSessionValid_ = false;
     uint32_t                            attachMainDocumentPid_ = 0;
     uint64_t                            attachMainDocumentGeneration_ = 0;
+    uint64_t                            attachMainDocumentBase_ = 0;
+    uint64_t                            attachMainDocumentModuleGeneration_ = 0;
     LiveDocumentAttempt                 attachMainDocumentPending_;
     LiveDocumentAttempt                 attachMainDocumentFailure_;
 
@@ -956,8 +1144,15 @@ private:
         bool observing = false;
         bool waitingForInitialBreak = false;
         uint64_t launchRequestId = 0;
+        DebugCommandId continueRequest = 0;
         DocumentId sourceDocument{};
         uint64_t sourceImageGeneration = 0;
+        uint64_t sourceImageRevision = 0;
+        DecoderConfig sourceDecoder;
+        std::shared_ptr<const UnpackFileMetadata> sourceImage;
+        uint64_t request = 0;
+        bool initialCapturePending = false;
+        DebugPauseIdentity initialPause;
         DebugTargetIdentity target{};
         bool pauseRequested = false;
         bool containedLaunch = true;
@@ -973,22 +1168,15 @@ private:
         uint64_t lastProbeTick = 0;
         uint64_t runStartedTick = 0;
         uint64_t accumulatedRunMs = 0;
-        uint64_t previousRip = 0;
-        uint64_t baselineRsp = 0;
-        bool hasPreviousRip = false;
-        uint64_t lastExceptionSequence = 0;
-        std::vector<uint8_t> previousImage;
-        // One bit per 4-KiB probe page. Unreadable pages are never treated as
-        // zero-filled writes and a partial final capture is never called runnable.
-        std::vector<uint8_t> previousValidPages;
-        std::vector<uint8_t> writtenPages;
-        std::vector<uint8_t> executablePages;
-        PeUnpackResult result;
         char manualOep[32] = {};
         std::string error;
+        const char* status = "";
     };
     UnpackPopupState                   unpackPopup_;
-    UnpackEngine                       unpackEngine_;
+    AdaptiveUnpackService              unpackService_;
+    uint64_t                           nextUnpackRequest_ = 1;
+    DebugTargetIdentity                retiringUnpackTarget_{};
+    DebugCommandId                     retiringUnpackContinue_ = 0;
 
     // Dependency-free static packed-PE recovery runs on its own worker. The
     // UI keeps both reconstructed and mapped artifacts available so a partial

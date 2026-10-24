@@ -1,4 +1,33 @@
-static void checkSigScannerLivePatternCore() {
+static void checkSigScannerLivePatternCore() { ds::SignatureUiFixtureAccess::checkSigScannerLivePatternCore(); }
+
+void ds::SignatureUiFixtureAccess::checkSigScannerLivePatternCore() {
+    // Inclusive spans: the final representable VA owns one byte, never two.
+    {
+        SigPattern pattern;
+        CHECK(ParseSignature("00", pattern));
+        SigScannerTab::WorkerResult result;
+        int reads = 0;
+        auto reader = [&](uint64_t address, void* output, size_t count) {
+            ++reads;
+            CHECK(address == UINT64_MAX && count == 1);
+            static_cast<uint8_t*>(output)[0] = 0;
+            return size_t{1};
+        };
+        CHECK(SigScannerTab::scanLivePatternRanges(
+            {{UINT64_MAX, 1, "final byte"}}, pattern, "00", reader,
+            [] { return true; }, {}, {}, result, 16, 4));
+        CHECK(reads == 1 && result.error.empty() && result.results.size() == 1);
+        CHECK(!result.results.empty() && result.results.front().address == UINT64_MAX && result.results.front().live);
+        CHECK(result.scopeBytes == 1 && result.attemptedBytes == 1 && result.scannedBytes == 1);
+        CHECK(result.partialChunks == 0 && result.unreadableChunks == 0);
+        reads = 0;
+        CHECK(SigScannerTab::scanLivePatternRanges(
+            {{UINT64_MAX, 2, "overflow"}}, pattern, "00", reader,
+            [] { return true; }, {}, {}, result, 16, 4));
+        CHECK(reads == 0 && result.results.empty());
+        CHECK(result.error.find("overflows") != std::string::npos);
+    }
+
     constexpr uint64_t base = 0x10000000ull;
     SigPattern boundaryPattern;
     CHECK(ParseSignature("DE AD ? EF", boundaryPattern));
@@ -162,8 +191,12 @@ static void checkSigScannerLivePatternCore() {
 
 // Actual signature-tab rendering, immutable scan details, cached search and
 // FILE handoffs. Library I/O is disabled; the one scan owns authored raw bytes.
-static void checkSigScannerProductionUi(const std::string& path) {
+static void checkSigScannerProductionUi(const std::string& path) { ds::SignatureUiFixtureAccess::checkSigScannerProductionUi(path); }
+
+void ds::SignatureUiFixtureAccess::checkSigScannerProductionUi(const std::string& path) {
     checkSigScannerLivePatternCore();
+    checkSigScannerOwnedImage();
+    checkSigScannerValidationFailure();
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGui::GetIO().ClearInputKeys();
@@ -240,6 +273,7 @@ static void checkSigScannerProductionUi(const std::string& path) {
                     {16, "48 89 ?? 24", "MODULE-A skip", false},
                     {UINT64_MAX, "AA BB", "MODULE-B", false}};
     tab.staticResultsOwner_ = owner;
+    tab.staticResultsDecoder_ = ctx.staticDecoderConfig();
     tab.resultsFilterDirty_ = true;
     tab.scanCompleted_ = true;
     std::snprintf(tab.resultFilter_, sizeof(tab.resultFilter_), "module-a -SKIP");
@@ -270,7 +304,7 @@ static void checkSigScannerProductionUi(const std::string& path) {
             ImGui::FocusWindow(resultWindow);
             ImGui::ActivateItemByID(ImHashStr("0x0", 0, rowScope));
             paint();
-            CHECK(ctx.hasGotoRequest && ctx.requestedGotoVA == 0 && !ctx.requestedGotoLive);
+            CHECK(ctx.requestedGoto.valid() && ctx.requestedGoto.va() == 0 && !(ctx.requestedGoto.addressSpace() == DocumentAddressSpace::Live));
             CHECK(ctx.requestedTab == "Binary View");
         }
     }
@@ -346,6 +380,36 @@ static void checkSigScannerProductionUi(const std::string& path) {
     CHECK(text.find("No functions match this filter") != std::string::npos);
     CHECK(activeWindow("/fns_") == nullptr);
 
+    // Actual tab ownership: replacing or cancelling held work never joins the
+    // render thread. The retained pending request owns its own pattern/progress.
+    {
+        SigScannerTab owned; owned.libraryStarted_=owned.libraryReady_=true;
+        test::OwnedTaskGate gate;
+        detail::OwnedTaskTestAccess::hooks(owned.scanner_.task_,gate.hooks());
+        std::snprintf(owned.patternInput_,sizeof(owned.patternInput_),"C3");
+        owned.scan(ctx); CHECK(gate.waitEntered()&&owned.workerPending_);
+        const auto first=owned.requestSerial_.load();
+        owned.cancelWorker(); CHECK(!owned.workerPending_&&owned.scanner_.working());
+        std::snprintf(owned.patternInput_,sizeof(owned.patternInput_),"AA");
+        owned.scan(ctx); CHECK(owned.workerPending_&&owned.scanner_.pending_);
+        std::snprintf(owned.patternInput_,sizeof(owned.patternInput_),"C3");
+        owned.scan(ctx); CHECK(owned.workerPending_&&owned.requestSerial_.load()>first);
+        CHECK(owned.scanner_.pending_&&owned.scanner_.progress().first==0);
+        gate.release();
+        for(int i=0;i<1000&&owned.workerPending_;++i) {
+            owned.pollWorker(ctx,owner,ctx.debug.snapshot()); Sleep(2);
+        }
+        CHECK(!owned.workerPending_&&owned.scanCompleted_&&owned.workerStatus_.empty());
+        CHECK(owned.results_.size()==ctx.staticBinary().bytes().size()&&owned.scanPattern_=="C3");
+        // A refused thread launch produces a terminal UI failure, never an
+        // indefinitely busy progress bar or an empty successful publication.
+        test::OwnedTaskGate refused; refused.failLaunch=1;
+        detail::OwnedTaskTestAccess::hooks(owned.scanner_.task_,refused.hooks(false));
+        owned.scan(ctx); owned.pollWorker(ctx,owner,ctx.debug.snapshot());
+        CHECK(!owned.workerPending_&&!owned.scanCompleted_&&owned.workerFailure_);
+        CHECK(owned.workerStatus_.find("could not start")!=std::string::npos);
+    }
+
     // Offline library access is intentional: no image or debugger is needed
     // to inspect, copy, import, export or name a saved signature.
     AppContext offline;
@@ -384,5 +448,280 @@ static void checkSigScannerProductionUi(const std::string& path) {
     theme::SetUiScale(1.0f);
     theme::ApplyTheme(theme::ThemeId::Midnight);
     ctx.staticAnalysis().cancelAndWaitIdle();
-    ctx.staticProject().hash = 0;
+    
+}
+
+
+void ds::SignatureUiFixtureAccess::checkSigScannerOwnedImage() {
+    AppContext ctx;
+    std::vector<uint8_t> native(64, 0);
+    const OwnedModuleReadIdentity module{{GetCurrentProcessId(), 71},
+        RuntimeVA{reinterpret_cast<uint64_t>(native.data())}, native.size(), 13};
+    setScannerFixtureTarget(ctx.debug, module);
+    struct Reset {
+        Debugger& debugger;
+        ~Reset() { setScannerFixtureTarget(debugger, std::nullopt); }
+    } reset{ctx.debug};
+    auto& document = AppContextFixtureAccess::active(ctx);
+    auto install = [&] {
+        BinaryFile binary;
+        CHECK(binary.loadFromMemory(native, module.base.value(), "scanner-owned-fixture"));
+        CHECK(document.replaceImage(std::move(binary), ProjectState{},
+            ctx.staticDecoderConfig(), DocumentInstallPersistence::Ephemeral));
+    };
+    install();
+    const auto identity = [&] {
+        return MakeDocumentResultIdentity(ctx.staticDocumentId(), ctx.staticImageGeneration(),
+            true, ctx.staticBinary().contentHash(), ctx.staticBinary().imageRevision());
+    };
+    auto record = [&](const OwnedModuleReadIdentity& value) {
+        DocumentRuntimeMetadata::LiveImageIdentity live;
+        live.valid = true; live.pid = value.target.pid; live.sessionGeneration = value.target.sessionGeneration;
+        live.moduleBase = value.base.value(); live.moduleSize = value.size;
+        live.moduleLoadGeneration = value.loadGeneration;
+        ctx.setStaticDebugImageIdentity(std::move(live));
+    };
+    SigScannerTab tab;
+    tab.libraryStarted_ = tab.libraryReady_ = true;
+    std::snprintf(tab.patternInput_, sizeof(tab.patternInput_), "00");
+    // Previously a mapped FILE image without native provenance silently captured
+    // the current session. It must refuse before starting any read worker.
+    tab.scan(ctx);
+    CHECK(!tab.workerPending_ && !tab.scanner_.working() && tab.results_.empty());
+    CHECK(tab.workerStatus_.find("captured module incarnation") != std::string::npos);
+    auto stale = module; ++stale.loadGeneration; record(stale);
+    tab.scan(ctx);
+    CHECK(!tab.workerPending_ && !tab.scanner_.working());
+    auto unknown = module; unknown.size = 0; record(unknown);
+    tab.scan(ctx);
+    CHECK(!tab.workerPending_ && !tab.scanner_.working());
+    record(module);
+    CHECK(SigScannerTab::staticSourceCurrent(ctx, identity(), ctx.staticDecoderConfig(), module));
+    tab.scan(ctx);
+    for (int i = 0; i != 1000 && tab.workerPending_; ++i) {
+        tab.pollWorker(ctx, identity(), ctx.debug.snapshot()); Sleep(2);
+    }
+    CHECK(!tab.workerPending_ && tab.workerStatus_.empty() && tab.scanCompleted_);
+    CHECK(tab.results_.size() == native.size() && tab.results_.front().address == module.base.value());
+    CHECK(tab.resultsMappedOwner_ && OwnedModuleReadMatches(*tab.resultsMappedOwner_, module));
+    const auto publication = tab.resultsPublication_;
+    CHECK(tab.navigateResult(ctx, 0, publication));
+    CHECK(ctx.requestedGoto.valid() && ctx.requestedGoto.va() == module.base.value());
+    CHECK(!tab.navigateResult(ctx, 0, publication + 1));
+    // Same-base, same bytes, same PID/session, newer module incarnation: neither
+    // pending adoption nor an already-retained action may borrow the new mapping.
+    setScannerFixtureTarget(ctx.debug, stale);
+    CHECK(!tab.navigateResult(ctx, 0, publication));
+    auto ready = [&] {
+        SigScannerTab::WorkerResult result;
+        result.request = tab.requestSerial_.load(); result.kind = SigScannerTab::WorkerKind::StaticScan;
+        result.owner = identity(); result.decoder = ctx.staticDecoderConfig(); result.mappedOwner = module;
+        result.results.push_back({module.base.value(), "00", "captured", false});
+        return result;
+    };
+    const auto request = tab.requestSerial_.load();
+    tab.ready_ = ready(); tab.pollWorker(ctx, identity(), ctx.debug.snapshot());
+    CHECK(tab.requestSerial_.load() != request && tab.workerStatus_.find("discarded") != std::string::npos);
+    featureFrame([&] { tab.render(ctx); });
+    CHECK(tab.results_.empty() && !tab.scanCompleted_);
+    setScannerFixtureTarget(ctx.debug, module);
+    // Exact decoder features (not just engine/architecture), image revision,
+    // document/image replacement and request retirement all refuse publication.
+    auto old = ready(); old.decoder.features.armV8 = !old.decoder.features.armV8;
+    tab.ready_ = std::move(old); tab.pollWorker(ctx, identity(), ctx.debug.snapshot());
+    CHECK(tab.results_.empty());
+    old = ready(); ++old.owner.imageRevision;
+    tab.ready_ = std::move(old); tab.pollWorker(ctx, identity(), ctx.debug.snapshot());
+    CHECK(tab.results_.empty());
+    old = ready(); --old.request;
+    tab.ready_ = std::move(old); tab.pollWorker(ctx, identity(), ctx.debug.snapshot());
+    CHECK(tab.results_.empty());
+    old = ready(); install(); record(module);
+    tab.ready_ = std::move(old); tab.pollWorker(ctx, identity(), ctx.debug.snapshot());
+    CHECK(tab.results_.empty());
+    auto cancelled = ready();
+    tab.cancelWorker(); tab.ready_ = std::move(cancelled);
+    tab.pollWorker(ctx, identity(), ctx.debug.snapshot());
+    CHECK(tab.results_.empty());
+    // Full decoder and native witness also gate the function navigation path.
+    tab.functionsOwner_ = identity(); tab.functionsDecoder_ = ctx.staticDecoderConfig();
+    tab.functionsMappedOwner_ = module; tab.functionsPublication_ = 19;
+    tab.functions_.push_back({module.base.value(), "owned function", 1});
+    CHECK(tab.navigateFunction(ctx, 0, 19));
+    CHECK(!tab.navigateFunction(ctx, 0, 18));
+    setScannerFixtureTarget(ctx.debug, stale);
+    CHECK(!tab.navigateFunction(ctx, 0, 19));
+    featureFrame([&] { tab.render(ctx); });
+    CHECK(tab.functions_.empty());
+}
+
+void ds::SignatureUiFixtureAccess::checkSigScannerValidationFailure() {
+    AppContext ctx;
+    std::vector<uint8_t> native(64, 0);
+    const OwnedModuleReadIdentity module{{GetCurrentProcessId(), 72},
+        RuntimeVA{reinterpret_cast<uint64_t>(native.data())}, native.size(), 21};
+    setScannerFixtureTarget(ctx.debug, module);
+    struct Reset {
+        Debugger& debugger;
+        ~Reset() { setScannerFixtureTarget(debugger, std::nullopt); }
+    } reset{ctx.debug};
+    BinaryFile binary;
+    CHECK(binary.loadFromMemory(native, module.base.value(), "scanner-validation-fixture"));
+    CHECK(AppContextFixtureAccess::active(ctx).replaceImage(std::move(binary), ProjectState{},
+        ctx.staticDecoderConfig(), DocumentInstallPersistence::Ephemeral));
+    DocumentRuntimeMetadata::LiveImageIdentity live;
+    live.valid = true; live.pid = module.target.pid; live.sessionGeneration = module.target.sessionGeneration;
+    live.moduleBase = module.base.value(); live.moduleSize = module.size;
+    live.moduleLoadGeneration = module.loadGeneration;
+    ctx.setStaticDebugImageIdentity(std::move(live));
+    const auto identity = [&] {
+        return MakeDocumentResultIdentity(ctx.staticDocumentId(), ctx.staticImageGeneration(),
+            true, ctx.staticBinary().contentHash(), ctx.staticBinary().imageRevision());
+    };
+    SigScannerTab tab;
+    tab.libraryStarted_ = tab.libraryReady_ = true;
+    auto finish = [&] {
+        for (int i = 0; i != 1000 && tab.workerPending_; ++i) {
+            tab.pollWorker(ctx, identity(), ctx.debug.snapshot()); Sleep(2);
+        }
+        CHECK(!tab.workerPending_);
+    };
+    auto warm = [&](const char* pattern = "00") {
+        std::snprintf(tab.patternInput_, sizeof(tab.patternInput_), "%s", pattern);
+        tab.scan(ctx); finish();
+        CHECK(tab.scanCompleted_ && !tab.moduleValidationUnavailable_);
+    };
+    auto ancillary = [&] {
+        tab.functionsOwner_ = identity(); tab.functionsDecoder_ = ctx.staticDecoderConfig();
+        tab.functionsMappedOwner_ = module; tab.functionsPublication_ = 29;
+        tab.functions_.push_back({module.base.value(), "owned function", 1});
+        tab.healthOwner_ = identity(); tab.healthDecoder_ = ctx.staticDecoderConfig();
+        tab.healthMappedOwner_ = module;
+        tab.sigs_.resize(1); tab.sigs_[0].count = 64; tab.sigs_[0].health = "known";
+    };
+    auto retired = [&] {
+        CHECK(tab.moduleValidationUnavailable_ && !tab.scanCompleted_ && tab.results_.empty());
+        CHECK(!tab.staticResultsOwner_ && !tab.resultsMappedOwner_ && tab.resultsPublication_ == 0);
+        CHECK(tab.functions_.empty() && !tab.functionsOwner_ && !tab.functionsMappedOwner_);
+        CHECK(!tab.healthOwner_ && !tab.healthMappedOwner_ && tab.sigs_[0].count == -1);
+        CHECK(!ctx.requestedGoto.valid());
+    };
+    warm(); CHECK(tab.results_.size() == 64); ancillary();
+    ctx.requestedGoto = {};
+    const auto faults = scannerModuleCopyFaults;
+    scannerModuleCopyFailure = 0;
+    CHECK(!tab.navigateResult(ctx, 0, tab.resultsPublication_));
+    CHECK(scannerModuleCopyFaults == faults + 1 && scannerModuleCopyFailure == -1);
+    retired();
+    // The other retained action must revoke the same cached authority.
+    warm(); ancillary(); scannerModuleCopyFailure = 0;
+    CHECK(!tab.navigateFunction(ctx, 0, 29));
+    CHECK(scannerModuleCopyFaults == faults + 2); retired();
+    // Actual warm render: its ordinary snapshot copies the module once, then
+    // the validating modulesForSession copy fails. No exception escapes render.
+    warm(); ancillary();
+    featureFrame([&] { scannerModuleCopyFailure = 1; tab.render(ctx); });
+    CHECK(scannerModuleCopyFaults == faults + 3 && scannerModuleCopyFailure == -1);
+    retired();
+    // A successful empty scan is a known result; failed validation is not empty.
+    warm("FF"); CHECK(tab.results_.empty() && tab.scanCompleted_);
+    ancillary(); scannerModuleCopyFailure = 0;
+    CHECK(!tab.validateStaticSource(ctx, tab.staticResultsOwner_, tab.staticResultsDecoder_, tab.resultsMappedOwner_));
+    CHECK(scannerModuleCopyFaults == faults + 4); retired();
+    // The native read worker's first exact module-copy allocation fails after
+    // synchronous admission succeeds. Inspect its real prepared result before
+    // owner consumption: no bytes/matches or fabricated empty success publish.
+    std::snprintf(tab.patternInput_, sizeof(tab.patternInput_), "00");
+    scannerModuleFaultIssuer = GetCurrentThreadId();
+    scannerWorkerModuleCopyFailure.store(true, std::memory_order_release);
+    tab.scan(ctx);
+    CHECK(tab.workerPending_);
+    bool ready = false;
+    for (int i = 0; i != 1000 && !ready; ++i) {
+        { tab.stageWorkerResult(); ready = tab.ready_.has_value(); }
+        if (!ready) Sleep(2);
+    }
+    scannerWorkerModuleCopyFailure.store(false, std::memory_order_release);
+    CHECK(ready && scannerWorkerModuleCopyFaults.load() == 1);
+    {
+        CHECK(tab.ready_ && tab.ready_->moduleValidationUnavailable && tab.ready_->error.empty());
+        CHECK(tab.ready_ && tab.ready_->results.empty() && tab.ready_->scannedBytes == 0);
+    }
+    finish();
+    CHECK(tab.moduleValidationUnavailable_ && !tab.scanCompleted_ && tab.results_.empty());
+    // Explicit retry remains available and uses the same genuine known-zero bytes.
+    warm(); CHECK(tab.results_.size() == 64);
+    // Activate the actual table widgets, not just their navigation helpers.
+    // Retirement destroys each borrowed row; no later column/clip iteration may
+    // touch it, and every native ImGui scope must still balance.
+    for (bool functionTable : {false, true}) for (bool contextMenu : {false, true}) {
+        ImGui::ClosePopupsOverWindow(nullptr, false);
+        ImGui::ClearActiveID();
+        ImGui::GetIO().ClearInputKeys(); ImGui::GetIO().ClearInputMouse();
+        warm();
+        if (functionTable) {
+            tab.functionsOwner_ = identity(); tab.functionsDecoder_ = ctx.staticDecoderConfig();
+            tab.functionsMappedOwner_ = module; tab.functionsPublication_ = 39;
+            for (size_t i = 0; i != 64; ++i)
+                tab.functions_.push_back({module.base.value() + i, std::string(128, 'F'), 1});
+            tab.functionsFilterDirty_ = true;
+        }
+        tab.requestedSub_ = functionTable ? 3 : 0;
+        auto paint = [&] { featureFrame([&] { tab.render(ctx); }); };
+        paint(); paint(); paint();
+        ImGuiTable* table = nullptr;
+        for (int i = 0; i < GImGui->Tables.GetMapSize(); ++i) {
+            auto* candidate = GImGui->Tables.TryGetMapData(i);
+            if (candidate && candidate->InnerWindow && candidate->LastFrameActive == ImGui::GetFrameCount() &&
+                std::strstr(candidate->InnerWindow->Name, functionTable ? "/fns_" : "/res_")) table = candidate;
+        }
+        CHECK(table && table->InnerWindow && table->CurrentRow > 1);
+        if (!table || !table->InnerWindow) continue;
+        auto* rowWindow = table->InnerWindow;
+        // BeginTable pushes its instance ID over the child window's ID seed.
+        const ImGuiID tableSeed = ImGui::TableGetInstanceID(table, table->InstanceCurrent);
+        const int resultIndex = 0;
+        const auto functionAddress = static_cast<uintptr_t>(module.base.value());
+        const ImGuiID rowSeed = functionTable ? ImHashData(&functionAddress, sizeof(functionAddress), tableSeed)
+                                             : ImHashData(&resultIndex, sizeof(resultIndex), tableSeed);
+        char address[24]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(module.base.value()));
+        ImGuiID action = ImHashStr(address, 0, rowSeed);
+        ImGuiWindow* actionWindow = rowWindow;
+        if (contextMenu) {
+            char label[64]; std::snprintf(label, sizeof(label), functionTable ? "##function_actions_%llu" : "##result_actions_%llu",
+                static_cast<unsigned long long>(functionTable ? tab.functionsPublication_ : tab.resultsPublication_));
+            const ImGuiID popupId = ImHashStr(label, 0, rowSeed);
+            featureFrame([&] { ImGui::OpenPopupEx(popupId, ImGuiPopupFlags_None); tab.render(ctx); });
+            paint();
+            actionWindow = nullptr;
+            for (const auto& popup : GImGui->OpenPopupStack)
+                if (popup.PopupId == popupId) actionWindow = popup.Window;
+            CHECK(actionWindow && actionWindow->Active);
+            if (!actionWindow) continue;
+            action = actionWindow->GetID("Open in Binary View");
+        }
+        ctx.requestedGoto = {};
+        const auto beforeFault = scannerModuleCopyFaults;
+        ImGui::FocusWindow(actionWindow);
+        ImGui::ActivateItemByID(action);
+        featureFrame([&] {
+            // Ordinary snapshot + each warm owner succeeds; the action's fresh
+            // module inventory copy is the allocation that must fail.
+            scannerModuleCopyFailure = functionTable ? 3 : 2;
+            tab.render(ctx);
+        });
+        CHECK(scannerModuleCopyFaults == beforeFault + 1 && scannerModuleCopyFailure == -1);
+        CHECK(tab.moduleValidationUnavailable_ && !ctx.requestedGoto.valid());
+        CHECK(tab.results_.empty() && tab.functions_.empty() && tab.visibleResults_.empty() && tab.visibleFunctions_.empty());
+        CHECK(table->CurrentRow == 1); // the first row ended traversal immediately
+        CHECK(GImGui->CurrentTable == nullptr && GImGui->BeginPopupStack.empty());
+        CHECK(GImGui->ErrorCountCurrentFrame == 0);
+        std::printf("scanner retired %s %s traversal: %s\n", functionTable ? "function" : "result",
+            contextMenu ? "context action" : "selectable", scannerModuleCopyFaults == beforeFault + 1 ? "checked" : "NOT ACTIVATED");
+        ImGui::ClosePopupsOverWindow(nullptr, false); ImGui::ClearActiveID();
+        scannerModuleCopyFailure = -1;
+        paint(); // also exercise the next frame after all rows were retired
+    }
+    std::printf("scanner module validation allocation refusals: %u UI, %u worker\n",
+        scannerModuleCopyFaults - faults, scannerWorkerModuleCopyFaults.load());
 }

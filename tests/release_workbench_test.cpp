@@ -9,7 +9,7 @@
 int main() {
     char temporary[MAX_PATH]{};
     if (!GetEnvironmentVariableA("DS_STATIC_LISTING_TEST_ROOT", temporary, MAX_PATH)) return 2;
-    const std::string path = std::string(temporary) + "\\listing.raw";
+    const std::string path = ds::test::CanonicalFixtureRoot(temporary) + "\\listing.raw";
     {
         std::ofstream output(path, std::ios::binary);
         for (size_t i = 0; i < 128 * 4096 / 2; ++i) { output.put('\xFF'); output.put('\xC0'); }

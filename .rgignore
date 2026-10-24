@@ -1,0 +1,7 @@
+# Match basenames at any search root: literal multi-root rg may rebase ignore paths.
+# Generated navigation caches and historical documents remain deliberate reads.
+graphify-out/
+history/
+PROJECT_OVERVIEW.md
+# Append-only session history; target explicitly with rg --no-ignore when needed.
+additions.md

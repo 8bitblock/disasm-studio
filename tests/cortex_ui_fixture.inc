@@ -1,6 +1,141 @@
 // Actual Cortex rendering over a retained synthetic report. No target executes
 // and no worker is started; result identity still follows the production path.
-static void checkCortexProductionUi(const std::string& path) {
+static void checkCortexDocumentReuse(const std::string& basePath) { ds::CortexUiFixtureAccess::checkCortexDocumentReuse(basePath); }
+
+void ds::CortexUiFixtureAccess::checkCortexDocumentReuse(const std::string& basePath) {
+    const int failuresBefore = failures;
+    const std::string path = basePath + ".cortex-snapshot";
+    std::vector<uint8_t> image(256, 0);
+    image[0] = 0xC3; // one RET keeps worker annotation and CFG work bounded
+    const char diskText[] = "original disk phrase";
+    std::copy_n(diskText, sizeof(diskText), image.begin() + 64);
+    { std::ofstream file(path, std::ios::binary);
+      file.write(reinterpret_cast<const char*>(image.data()), image.size()); }
+    AppContext ctx;
+    featureLoadRaw(ctx, path);
+    auto installCache = [&] {
+        auto& cache = ctx.staticAnalysisCache();
+        cache.clear();
+        cache.imageRevision = ctx.staticBinary().imageRevision();
+        cache.analysisEpoch = ctx.staticAnalysis().epoch();
+        cache.strings = std::make_shared<const std::vector<StrResult>>(
+            std::vector<StrResult>{{64, "CACHE_ONLY_STRING", false, false}});
+        cache.functions = std::make_shared<const std::vector<FuncResult>>(
+            std::vector<FuncResult>{{0, 1, "CACHE_ONLY_FUNCTION", false, {}, false}});
+        auto map = std::make_shared<CodeDataMap>();
+        map->imageRevision = cache.imageRevision;
+        map->spans.push_back({0, 1, CodeDataKind::Code});
+        map->spans.push_back({1, 255, CodeDataKind::Data});
+        map->scopeDigest = DigestCodeDataScope(map.get());
+        cache.codeData = map;
+        auto xrefs = std::make_shared<XrefIndex>();
+        const auto plan = PlanXrefRanges(ctx.staticBinary(), map.get());
+        xrefs->classificationApplied = plan.classificationApplied;
+        xrefs->classificationScopeDigest = plan.scopeDigest;
+        xrefs->classificationDataBytes = plan.classifiedDataBytes;
+        xrefs->toTarget[0x123456] = {0}; // unique marker proves immutable reuse
+        xrefs->complete = false;
+        xrefs->stopReason = XrefStopReason::ByteBudget;
+        cache.xrefs = xrefs;
+        cache.crackmeTriage = std::make_shared<const CrackmeTriageReport>();
+        const auto overrides = ctx.staticProject().analysisOverrides();
+        const DocumentAnalysisProvenance provenance{
+            AnalysisIsaSignature(ctx.staticDecoderConfig()), DigestAnalysisOverrides(&overrides), true};
+        cache.functionProvenance = cache.codeDataProvenance = provenance;
+        cache.xrefProvenance = cache.triageProvenance = provenance;
+    };
+    auto wait = [&](CortexTab& tab) {
+        const ULONGLONG deadline = GetTickCount64() + 20000;
+        do {
+            tab.pumpAnalysis(ctx);
+            if (!tab.analysisRunning()) break;
+            Sleep(2);
+        } while (GetTickCount64() < deadline);
+        tab.pumpAnalysis(ctx);
+        CHECK(!tab.analysisRunning());
+    };
+    auto run = [&](CortexTab& tab) { tab.analyze(ctx); wait(tab); CHECK(tab.analyzed_); };
+    installCache();
+    CHECK(std::remove(path.c_str()) == 0); // disk reload would now fail
+    {
+        CortexTab tab; run(tab);
+        CHECK(tab.strings_.size() == 1 && tab.strings_[0].text == "CACHE_ONLY_STRING");
+        CHECK(tab.funcs_.size() == 1 && tab.funcs_[0].name == "CACHE_ONLY_FUNCTION");
+        CHECK(tab.xref_.toTarget.count(0x123456) == 1);
+        CHECK(!tab.xref_.complete && tab.xref_.stopReason == XrefStopReason::ByteBudget);
+    }
+    {
+        // An available empty immutable result differs from a missing pass.
+        ctx.staticAnalysisCache().strings = std::make_shared<const std::vector<StrResult>>();
+        ctx.staticAnalysisCache().functions = std::make_shared<const std::vector<FuncResult>>();
+        CortexTab tab; run(tab);
+        CHECK(tab.strings_.empty() && tab.funcs_.empty());
+    }
+    {
+        installCache();
+        ++ctx.staticAnalysisCache().functionProvenance.decoderSignature;
+        ++ctx.staticAnalysisCache().codeDataProvenance.decoderSignature;
+        ++ctx.staticAnalysisCache().xrefProvenance.decoderSignature;
+        CortexTab tab; run(tab);
+        CHECK(std::none_of(tab.funcs_.begin(), tab.funcs_.end(),
+            [](const FuncResult& f) { return f.name == "CACHE_ONLY_FUNCTION"; }));
+        CHECK(tab.xref_.toTarget.count(0x123456) == 0);
+    }
+    {
+        installCache();
+        const auto priorKnowledge = ctx.staticAnalysisCache();
+        PjFunctionOverride decision;
+        decision.address = 32;
+        decision.action = PjFunctionAction::Define;
+        CHECK(ctx.editStaticOverrides(ctx.staticDocumentEditTicket(),SetDocumentFunctionOverride{ImageVA{decision.address},decision},"fixture override").applied());
+        // Typed edits retire the cache. Restore the immutable old results with
+        // only the current owned epoch, so refusal must check the old knowledge
+        // digest rather than succeed merely because no cache remains available.
+        ctx.staticAnalysisCache() = priorKnowledge;
+        ctx.staticAnalysisCache().analysisEpoch = ctx.staticAnalysis().epoch();
+        const auto currentOverrides = ctx.staticProject().analysisOverrides();
+        CHECK(ctx.staticAnalysisCache().functionProvenance.overrideDigest != DigestAnalysisOverrides(&currentOverrides));
+        CortexTab tab; run(tab);
+        CHECK(std::none_of(tab.funcs_.begin(), tab.funcs_.end(),
+            [](const FuncResult& f) { return f.name == "CACHE_ONLY_FUNCTION"; }));
+        CHECK(tab.xref_.toTarget.count(0x123456) == 0);
+        CHECK(ctx.editStaticOverrides(ctx.staticDocumentEditTicket(),SetDocumentFunctionOverride{ImageVA{decision.address},std::nullopt},"remove fixture override").applied());
+    }
+    {
+        installCache();
+        auto stale = std::make_shared<XrefIndex>(*ctx.staticAnalysisCache().xrefs);
+        ++stale->classificationScopeDigest;
+        ctx.staticAnalysisCache().xrefs = stale;
+        CortexTab tab; run(tab);
+        CHECK(tab.funcs_.size() == 1 && tab.funcs_[0].name == "CACHE_ONLY_FUNCTION");
+        CHECK(tab.xref_.toTarget.count(0x123456) == 0);
+    }
+    {
+        ctx.staticAnalysisCache().clear();
+        const char current[] = "CURRENT_IMAGE_ONLY";
+        CHECK(ctx.writeStaticImage(64, reinterpret_cast<const uint8_t*>(current), sizeof(current)) == sizeof(current));
+        CortexTab tab; run(tab);
+        CHECK(std::any_of(tab.strings_.begin(), tab.strings_.end(),
+            [](const StrResult& s) { return s.text == "CURRENT_IMAGE_ONLY"; }));
+    }
+    {
+        installCache();
+        CortexTab tab;
+        tab.analyze(ctx);
+        const uint8_t changed = 0x90;
+        CHECK(ctx.writeStaticImage(0, &changed, 1) == 1);
+        wait(tab);
+        CHECK(!tab.analyzed_); // changed owner revision retires an in-flight clone
+    }
+    
+    std::printf("Cortex document reuse: %s (%d new failure(s))\n",
+        failures == failuresBefore ? "passed" : "FAILED", failures - failuresBefore);
+}
+
+static void checkCortexProductionUi(const std::string& path) { ds::CortexUiFixtureAccess::checkCortexProductionUi(path); }
+
+void ds::CortexUiFixtureAccess::checkCortexProductionUi(const std::string& path) {
+    checkCortexDocumentReuse(path);
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
@@ -90,7 +225,7 @@ static void checkCortexProductionUi(const std::string& path) {
         const ImGuiID seed = ImHashData(&firstAddress, sizeof(firstAddress), evidence->IDStack.back());
         ImGui::ActivateItemByID(ImHashStr("0x0", 0, seed));
         paint();
-        CHECK(ctx.hasGotoRequest && ctx.requestedGotoVA == 0 && !ctx.requestedGotoLive);
+        CHECK(ctx.requestedGoto.valid() && ctx.requestedGoto.va() == 0 && !(ctx.requestedGoto.addressSpace() == DocumentAddressSpace::Live));
         CHECK(ctx.requestedTab == "Binary View");
     }
 
@@ -186,7 +321,7 @@ static void checkCortexProductionUi(const std::string& path) {
     CHECK(directPane("cx_beh") != nullptr && directPane("cx_hi") != nullptr);
     CHECK(tab.behaviorPaneRatio_ == 0.39f && tab.chatPaneRatio_ == 0.36f);
     // Same image, changed analyst knowledge: stale results are hidden.
-    ctx.staticProject().names[0] = "Changed analyst name";
+    CHECK(ctx.editStaticAnnotations(ctx.staticDocumentEditTicket(),SetDocumentName{ImageVA{0},"Changed analyst name"},"fixture name").applied());
     paint(true);
     CHECK(!tab.analyzed_);
     CHECK(visibleText.find("Ready to analyze") != std::string::npos);

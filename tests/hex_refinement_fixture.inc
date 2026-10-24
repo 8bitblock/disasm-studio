@@ -1,12 +1,14 @@
 // Production Hex view input keeps cursor, visible selection and copied bytes
 // aligned. No target process is attached and no byte-edit command is exercised.
-static void checkHexRefinement(const std::string& path) {
+static void checkHexRefinement(const std::string& path) { return ds::WorkbenchUiFixtureAccess::checkHexRefinement(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkHexRefinement(const std::string& path) {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGuiIO& io = ImGui::GetIO();
     io.ClearInputKeys(); io.ClearInputMouse();
     Fixture f(path);
-    f.tab->navigateToFileOffset(f.ctx, 48);
+    f.tab->navigateToFileOffset(f.ctx, ds::FileOffset{48});
     ImVec2 size(420, 600);
     auto paint = [&] {
         frame([&] { f.tab->renderHex(f.ctx); }, "Hex refinement QA", size);
@@ -62,12 +64,29 @@ static void checkHexRefinement(const std::string& path) {
     CHECK(f.tab->hexAsciiCol_);
     key(ImGuiKey_Tab);
     CHECK(!f.tab->hexAsciiCol_);
-    f.tab->navigateToFileOffset(f.ctx, 128);
+    f.tab->navigateToFileOffset(f.ctx, ds::FileOffset{128});
     settle();
     CHECK(f.tab->hexCursorOff_ == 128 && f.tab->hexSelA_ == 128 && f.tab->hexSelB_ == 128);
-    f.tab->restoreNavigationLocation({32, true, DocumentView::Hex, DocumentAddressSpace::FileOffset});
+    f.tab->restoreNavigationLocation(DocumentLocation{FileOffset{32}});
     settle();
     CHECK(f.tab->hexCursorOff_ == 32 && f.tab->hexSelA_ == 32 && f.tab->hexSelB_ == 32);
+    // Alt+arrows are handled once by the shared history shortcut. Neither the
+    // first press nor native key repeats may also move the Hex byte cursor.
+    ImGui::FocusWindow(hex);
+    const float oldDeltaTime = io.DeltaTime;
+    io.DeltaTime = 0.1f;
+    for (const auto arrow : {ImGuiKey_LeftArrow, ImGuiKey_RightArrow}) {
+        io.AddKeyEvent(ImGuiMod_Alt, true);
+        io.AddKeyEvent(arrow, true);
+        for (int repeat = 0; repeat < 12; ++repeat) {
+            paint();
+            CHECK(f.tab->hexCursorOff_ == 32 && f.tab->hexSelA_ == 32 && f.tab->hexSelB_ == 32);
+        }
+        io.AddKeyEvent(arrow, false);
+        io.AddKeyEvent(ImGuiMod_Alt, false);
+        paint();
+    }
+    io.DeltaTime = oldDeltaTime;
     f.tab->hexSelA_ = last + 1; f.tab->hexSelB_ = last + 2;
     settle();
     CHECK(f.tab->hexSelA_ == ~0ull && f.tab->hexSelB_ == ~0ull);

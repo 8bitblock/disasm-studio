@@ -1,3 +1,5 @@
+#include "fixtures/native_allocation_fixture.h"
+#include "fixtures/register_command_fixture.h"
 // Live end-to-end check for the production x64 debugger path.  The test binary
 // launches itself as the debuggee; an inherited environment marker prevents
 // recursion and gives the child a deterministic, short-lived workload.
@@ -8,9 +10,14 @@
 #include <ws2tcpip.h>
 
 #include "Core/Debugger.h"
+#include "fixtures/software_breakpoint_fixture.h"
+#include "fixtures/hardware_breakpoint_fixture.h"
+#include "fixtures/memory_command_fixture.h"
+#include "fixtures/observer_command_fixture.h"
 #include "fixtures/network_http_fixture.h"
 
 #include <windows.h>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -33,6 +40,7 @@ static volatile LONG g_fixtureData = 0;
 // g_fixtureData, which made an immediate write/readback assertion race them.
 static volatile LONG g_fixtureScratch = 0;
 static volatile LONG g_fixtureHits = 0;
+static DWORD g_fixtureWorkerTids[2]{};
 
 #pragma optimize("", off)
 __declspec(noinline) static LONG fixtureLeaf(LONG input) {
@@ -142,6 +150,29 @@ static int debuggeeMain() {
     return value == 0xFFFFFFFFu ? 1 : 0;
 }
 
+// History redirects a thread only after this child's own startup and peer
+// rendezvous have completed. Redirecting the initial loader breakpoint could
+// leave a CREATE_THREAD event pending during the 4,096-instruction recording.
+static DWORD g_historyPeerTids[2]{};
+static DWORD WINAPI historyFixturePeer(void* ready) {
+    if(!SetEvent(static_cast<HANDLE>(ready)))return 1;
+    Sleep(INFINITE);
+    return 0;
+}
+__declspec(noinline) static void historyFixtureReady() {
+    for(;;)Sleep(INFINITE);
+}
+static int historyDebuggeeMain() {
+    HANDLE ready[2]{CreateEventA(nullptr,TRUE,FALSE,nullptr),CreateEventA(nullptr,TRUE,FALSE,nullptr)};
+    if(!ready[0]||!ready[1])return 81;
+    HANDLE peers[2]{
+        CreateThread(nullptr,0,historyFixturePeer,ready[0],0,&g_historyPeerTids[0]),
+        CreateThread(nullptr,0,historyFixturePeer,ready[1],0,&g_historyPeerTids[1])};
+    if(!peers[0]||!peers[1]||WaitForMultipleObjects(2,ready,TRUE,5000)!=WAIT_OBJECT_0)return 82;
+    historyFixtureReady();
+    return 0;
+}
+
 static int fixtureDebuggeeMain() {
     InterlockedExchange(&g_fixtureStop, 0);
     InterlockedExchange(&g_fixtureData, 0);
@@ -151,8 +182,8 @@ static int fixtureDebuggeeMain() {
     char workerCount[2]{};
     const bool singleWorker = GetEnvironmentVariableA("DS_X64_FIXTURE_WORKERS", workerCount, sizeof(workerCount)) && workerCount[0] == '1';
     HANDLE workers[2] = {
-        CreateThread(nullptr, 0, fixtureWorker, reinterpret_cast<void*>(1), 0, nullptr),
-        singleWorker ? nullptr : CreateThread(nullptr, 0, fixtureWorker, reinterpret_cast<void*>(2), 0, nullptr),
+        CreateThread(nullptr, 0, fixtureWorker, reinterpret_cast<void*>(1), 0, &g_fixtureWorkerTids[0]),
+        singleWorker ? nullptr : CreateThread(nullptr, 0, fixtureWorker, reinterpret_cast<void*>(2), 0, &g_fixtureWorkerTids[1]),
     };
     char readyName[128]{};
     if (GetEnvironmentVariableA("DS_X64_FIXTURE_READY", readyName,
@@ -200,6 +231,15 @@ static DWORD WINAPI networkReplyWorker(void* parameter) {
 }
 
 static int networkDebuggeeMain() {
+    char releaseName[128]{};
+    if (!GetEnvironmentVariableA("DS_X64_NETWORK_RELEASE", releaseName, sizeof(releaseName)))
+        return 16;
+    HANDLE release = OpenEventA(SYNCHRONIZE, FALSE, releaseName);
+    if (!release) return 16;
+    struct CloseRelease {
+        HANDLE handle;
+        ~CloseRelease() { CloseHandle(handle); }
+    } closeRelease{release};
     WSADATA winsock{};
     if (WSAStartup(MAKEWORD(2, 2), &winsock) != 0) return 10;
 
@@ -261,15 +301,71 @@ static int networkDebuggeeMain() {
     const bool winHttpOk = ds::testfixture::RunLocalWinHttpExchange();
     const bool winInetOk = ds::testfixture::RunLocalWinInetExchange();
     WSACleanup();
-    // Keep the session alive long enough for the controller to inspect coverage
-    // before normal debugger cleanup resets the session's requested/active bits.
-    Sleep(750);
-    return rawOk && failedBooleanSendsOk && winHttpOk && winInetOk ? 0 : 15;
+    // The controller explicitly releases this target after inspecting coverage.
+    // A scheduling delay must not reset the observed session before assertions.
+    const bool inspected = WaitForSingleObject(release, 60000) == WAIT_OBJECT_0;
+    return inspected && rawOk && failedBooleanSendsOk && winHttpOk && winInetOk ? 0 : 15;
+}
+
+struct NetworkFixtureRelease {
+    HANDLE event = nullptr;
+    std::string name;
+    NetworkFixtureRelease() {
+        static unsigned sequence = 0;
+        name = "Local\\DisasmStudioNetworkRelease_" + std::to_string(GetCurrentProcessId()) +
+            "_" + std::to_string(++sequence);
+        event = CreateEventA(nullptr, TRUE, FALSE, name.c_str());
+    }
+    bool signal() const { return event && SetEvent(event); }
+    ~NetworkFixtureRelease() { if (event) { SetEvent(event); CloseHandle(event); } }
+};
+
+static void checkLocalHttpPeerCancellation() {
+    WSADATA winsock{};
+    const bool started = WSAStartup(MAKEWORD(2, 2), &winsock) == 0;
+    CHECK(started);
+    if (!started) return;
+    for (bool connectBeforeCancel : {false, true}) {
+        ds::testfixture::LocalHttpPeer state;
+        state.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in local{};
+        local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int length = sizeof(local);
+        u_long nonblocking = 1;
+        const bool listening = state.listener != INVALID_SOCKET &&
+            bind(state.listener, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != SOCKET_ERROR &&
+            listen(state.listener, 1) != SOCKET_ERROR &&
+            getsockname(state.listener, reinterpret_cast<sockaddr*>(&local), &length) != SOCKET_ERROR &&
+            ioctlsocket(state.listener, FIONBIO, &nonblocking) != SOCKET_ERROR;
+        CHECK(listening);
+        if (!listening) { if (state.listener != INVALID_SOCKET) closesocket(state.listener); continue; }
+        HANDLE worker = CreateThread(nullptr, 0, ds::testfixture::LocalHttpReplyWorker, &state, 0, nullptr);
+        CHECK(worker != nullptr);
+        if (!worker) { closesocket(state.listener); continue; }
+        SOCKET client = INVALID_SOCKET;
+        if (connectBeforeCancel) {
+            client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            CHECK(client != INVALID_SOCKET &&
+                connect(client, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != SOCKET_ERROR);
+            const ULONGLONG deadline = GetTickCount64() + 3000;
+            while (!state.accepted.load(std::memory_order_acquire) && GetTickCount64() < deadline) Sleep(1);
+            CHECK(state.accepted.load(std::memory_order_acquire));
+            // Keep the connection open without sending any request bytes: the
+            // worker must leave its receive wait on cancellation alone.
+        }
+        const ULONGLONG beforeJoin = GetTickCount64();
+        const DWORD result = ds::testfixture::JoinLocalHttpPeer(state, worker);
+        CHECK(result != STILL_ACTIVE && result != 99);
+        CHECK(GetTickCount64() - beforeJoin < 3000);
+        if (client != INVALID_SOCKET) closesocket(client);
+    }
+    WSACleanup();
 }
 
 static bool launchSelf(Debugger& debugger, const char* self, std::string& error,
-                       const char* mode = "1") {
+                       const char* mode = "1", const char* networkRelease = nullptr) {
     SetEnvironmentVariableA("DS_X64_DEBUGGEE", mode);
+    SetEnvironmentVariableA("DS_X64_NETWORK_RELEASE", networkRelease);
     DbgLaunchRequest request;
     request.executable = self;
     const ULONGLONG requestedAt = GetTickCount64();
@@ -287,8 +383,7 @@ static bool launchSelf(Debugger& debugger, const char* self, std::string& error,
                     CHECK(DebugTargetIdentityMatches(lifecycle.target,
                         {snapshot.pid, snapshot.sessionGeneration}));
                     CHECK(!snapshot.modules.empty());
-                    const auto regions = debugger.queryRegionsForSession(
-                        snapshot.pid, snapshot.sessionGeneration);
+                    const auto regions = debugger.queryRegions(DebugTargetIdentity{snapshot.pid, snapshot.sessionGeneration});
                     CHECK(regions.complete && regions.error.empty() && !regions.regions.empty());
                 }
                 break;
@@ -301,6 +396,7 @@ static bool launchSelf(Debugger& debugger, const char* self, std::string& error,
         }
     }
     SetEnvironmentVariableA("DS_X64_DEBUGGEE", nullptr);
+    SetEnvironmentVariableA("DS_X64_NETWORK_RELEASE", nullptr);
     return launched;
 }
 
@@ -418,7 +514,7 @@ static void checkPausedBreakpointMutation(Debugger& debugger, const DbgSnapshot&
     const DebugTargetIdentity target{before.pid, before.sessionGeneration};
     const uint64_t address = before.regs.rip;
     uint8_t original = 0;
-    CHECK(debugger.readMemory(address, &original, 1) == 1);
+    CHECK(debugger.readMemory(target, RuntimeVA{address}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&original), 1}) == 1);
     CHECK(original != 0xCC);
     bool pauseStayedOwned = true;
     auto waitForMutation = [&](bool wantArmed) {
@@ -438,9 +534,8 @@ static void checkPausedBreakpointMutation(Debugger& debugger, const DbgSnapshot&
                 break;
             }
             uint8_t raw = 0, masked = 0;
-            const bool bytesRead = debugger.readMemory(address, &raw, 1) == 1 &&
-                debugger.readMemoryMaskedForSession(
-                    target.pid, target.sessionGeneration, address, &masked, 1) == 1;
+            const bool bytesRead = debugger.readMemory(target, RuntimeVA{address}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 &&
+                debugger.readMemoryMasked(DebugTargetIdentity{target.pid, target.sessionGeneration}, RuntimeVA{address}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&masked), 1}) == 1;
             if (bytesRead && masked == original &&
                 (wantArmed ? present && armed && raw == 0xCC
                            : !present && raw == original))
@@ -449,30 +544,29 @@ static void checkPausedBreakpointMutation(Debugger& debugger, const DbgSnapshot&
         } while (GetTickCount64() < deadline);
         return false;
     };
-    CHECK(debugger.addBreakpointForSession(target, address));
+    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{address}); })));
     CHECK(waitForMutation(true));
     CHECK(pauseStayedOwned);
-    CHECK(!debugger.setBreakpointEnabledForSession(
-        {target.pid, target.sessionGeneration + 1}, address, false));
-    CHECK(!debugger.setBreakpointEnabledForSession(target, 1, false));
-    CHECK(debugger.setBreakpointConditionForSession(target, address, "rax == rax"));
-    CHECK(debugger.setBreakpointEveryNForSession(target, address, 3));
-    CHECK(debugger.setBreakpointEnabledForSession(target, address, false));
+    CHECK(ds::test::BreakpointRefused(ds::test::CompleteBreakpointEdit(debugger,{target.pid, target.sessionGeneration + 1},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{address}),false}; }), DebugCommandError::SessionChanged));
+    CHECK(ds::test::BreakpointRefused(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{1}),false}; }), DebugCommandError::InvalidArgument));
+    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointCondition{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{address}),"rax == rax"}; })));
+    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEveryN{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{address}),3}; })));
+    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{address}),false}; })));
     CHECK(waitBreakpointEnabled(debugger, address, false));
-    CHECK(debugger.hasBreakpoint(address));
+    CHECK(ds::test::HasFixtureBreakpoint(debugger, address));
     uint8_t disabledRaw = 0, disabledMasked = 0;
-    CHECK(debugger.readMemory(address, &disabledRaw, 1) == 1 && disabledRaw == original);
-    CHECK(debugger.readMemoryMasked(address, &disabledMasked, 1) == 1 && disabledMasked == original);
-    CHECK(debugger.setBreakpointConditionForSession(target, address, "rax != 7"));
-    CHECK(debugger.setBreakpointEveryNForSession(target, address, 5));
-    CHECK(debugger.setBreakpointEnabledForSession(target, address, true));
+    CHECK(debugger.readMemory(target, RuntimeVA{address}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&disabledRaw), 1}) == 1 && disabledRaw == original);
+    CHECK(debugger.readMemoryMasked(target, RuntimeVA{address}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&disabledMasked), 1}) == 1 && disabledMasked == original);
+    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointCondition{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{address}),"rax != 7"}; })));
+    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEveryN{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{address}),5}; })));
+    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{address}),true}; })));
     CHECK(waitForMutation(true));
     for (const auto& bp : debugger.snapshot().breakpoints) if (bp.address == address) {
         CHECK(bp.enabled && bp.condition == "rax != 7" && bp.everyN == 5);
         CHECK(bp.hits == 0 && bp.stops == 0);
     }
     CHECK(pauseStayedOwned);
-    CHECK(debugger.removeBreakpointForSession(target, address));
+    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{address})}; })));
     CHECK(waitForMutation(false));
     CHECK(pauseStayedOwned);
     const DbgSnapshot after = debugger.snapshot();
@@ -517,11 +611,11 @@ static void checkPausedTraceMutation(Debugger& debugger, const DbgSnapshot& befo
         };
         auto byteEquals = [&](uint64_t address, uint8_t rawExpected, uint8_t maskedExpected) {
             uint8_t raw = 0, masked = 0;
-            return debugger.readMemory(address, &raw, 1) == 1 && raw == rawExpected &&
-                debugger.readMemoryMasked(address, &masked, 1) == 1 && masked == maskedExpected;
+            return debugger.readMemory(target, RuntimeVA{address}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == rawExpected &&
+                debugger.readMemoryMasked(target, RuntimeVA{address}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&masked), 1}) == 1 && masked == maskedExpected;
         };
-        CHECK(debugger.startTraceCoverageForSession(target,
-            {code, code + 1, code + 2, data, 1, code}));
+        CHECK(ds::test::ObserverSucceeded(ds::test::CompleteTraceStart(debugger,target,
+            {code, code + 1, code + 2, data, 1, code})));
         CHECK(waitTrace([](const auto& trace) {
             return trace.active && trace.plannedSites == 5 &&
                 trace.armedSites == 2 && trace.skippedSites == 3;
@@ -535,65 +629,74 @@ static void checkPausedTraceMutation(Debugger& debugger, const DbgSnapshot& befo
         CHECK(!debugger.traceCoverageSnapshotIfChanged(retained));
         const uint64_t generation = retained.generation;
         const DebugTargetIdentity stale{target.pid, target.sessionGeneration + 1};
-        CHECK(!debugger.startTraceCoverageForSession(stale, {code}));
-        CHECK(!debugger.stopTraceCoverageForSession(stale));
+        CHECK(!ds::test::ObserverSucceeded(ds::test::CompleteTraceStart(debugger,stale, {code})));
+        CHECK(!ds::test::ObserverSucceeded(ds::test::CompleteObserver(debugger,stale, DebugObserverOperation::TraceStop)));
         CHECK(!debugger.clearTraceCoverageForSession(stale));
         CHECK(debugger.traceCoverageSnapshot().generation == generation);
 
         // A user breakpoint takes physical ownership of a trace site. Stopping
         // the trace must preserve the user's trap and its pristine-byte mask.
-        CHECK(debugger.addBreakpointForSession(target, code));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{code}); })));
         CHECK(waitBreakpointResult(debugger, code, true, nullptr, 4000));
         CHECK(waitTrace([](const auto& trace) { return trace.armedSites == 1; }));
-        CHECK(debugger.stopTraceCoverageForSession(target));
+        CHECK(ds::test::ObserverSucceeded(ds::test::CompleteObserver(debugger,target, DebugObserverOperation::TraceStop)));
         CHECK(waitTrace([](const auto& trace) { return !trace.active && trace.armedSites == 0; }));
         CHECK(byteEquals(code, 0xCC, original[0]));
         CHECK(byteEquals(code + 1, original[1], original[1]));
-        CHECK(debugger.removeBreakpointForSession(target, code));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{code})}; })));
         CHECK(waitBreakpointCount(debugger, 0, 4000));
         CHECK(byteEquals(code, original[0], original[0]));
 
-        CHECK(debugger.startTraceCoverageForSession(target, {code}));
+        CHECK(ds::test::ObserverSucceeded(ds::test::CompleteTraceStart(debugger,target, {code})));
         CHECK(waitTrace([](const auto& trace) { return trace.active && trace.armedSites == 1; }));
         DWORD priorProtection = 0;
         const bool protectedPage = VirtualProtectEx(process, codePage, 4096,
                                                     PAGE_NOACCESS, &priorProtection) != FALSE;
         CHECK(protectedPage);
         if (protectedPage) {
-            CHECK(debugger.stopTraceCoverageForSession(target));
-            CHECK(waitPausedEvent(debugger, "trace restore incomplete", 4000));
+            const auto stopping=debugger.submit(ds::test::ObserverRequest(debugger.snapshot(),target,DebugObserverOperation::TraceStop));
+            CHECK(stopping);
+            const auto recovering=ds::test::AwaitObserver(debugger,stopping,true);
+            CHECK(recovering.phase==DebugCommandPhase::Recovering && !recovering.terminal() &&
+                  recovering.error==DebugCommandError::RollbackFailed);
+            CHECK(debugger.snapshot().state==DbgState::Paused);
             const auto failedRestore = debugger.traceCoverageSnapshot();
             CHECK(!failedRestore.active && failedRestore.armedSites == 1);
             CHECK(debugger.snapshot().traceOwnedSites == 1);
-            CHECK(debugger.startTraceCoverageForSession(target, {code + 1}));
-            CHECK(waitTrace([&](const auto& trace) {
-                return !trace.active && trace.generation != failedRestore.generation;
-            }));
-            CHECK(debugger.traceCoverageSnapshot().armedSites == 0);
-            CHECK(debugger.snapshot().traceOwnedSites == 1); // old generation still owns its byte
+            // A new policy cannot hide the old generation's original-byte debt.
+            // Keep the same stop receipt until repair, then exercise retry below.
+            const auto replacement=debugger.submit(ds::test::TraceRequest(debugger.snapshot(),target,{code+1}));
+            CHECK(!replacement && replacement.error==DebugCommandError::Busy);
+            CHECK(debugger.traceCoverageSnapshot().generation==failedRestore.generation);
+            CHECK(debugger.traceCoverageSnapshot().armedSites==1);
+            CHECK(debugger.snapshot().traceOwnedSites==1);
             DWORD ignoredProtection = 0;
             CHECK(VirtualProtectEx(process, codePage, 4096, priorProtection,
                                    &ignoredProtection) != FALSE);
-            CHECK(byteEquals(code, 0xCC, original[0]));
+            const auto repaired=ds::test::AwaitObserver(debugger,stopping);
+            CHECK(repaired.terminal() && repaired.outcome==DebugCommandOutcome::Failed &&
+                  repaired.error==DebugCommandError::RollbackFailed && repaired.observerResult &&
+                  repaired.observerResult->effect==DebugObserverEffect::VerifiedRestored);
+        } else {
+            CHECK(ds::test::ObserverSucceeded(ds::test::CompleteObserver(debugger,target,DebugObserverOperation::TraceStop)));
         }
-        CHECK(debugger.stopTraceCoverageForSession(target));
         CHECK(waitTrace([&](const auto& trace) {
             return !trace.active && trace.armedSites == 0 && debugger.snapshot().traceOwnedSites == 0;
         }));
         CHECK(byteEquals(code, original[0], original[0]));
 
         // Restart replaces a live generation only after restoring its bytes.
-        CHECK(debugger.startTraceCoverageForSession(target, {code}));
+        CHECK(ds::test::ObserverSucceeded(ds::test::CompleteTraceStart(debugger,target, {code})));
         CHECK(waitTrace([](const auto& trace) { return trace.active && trace.armedSites == 1; }));
         const auto oldGeneration = debugger.traceCoverageSnapshot().generation;
-        CHECK(debugger.startTraceCoverageForSession(target, {code + 1}));
+        CHECK(ds::test::ObserverSucceeded(ds::test::CompleteTraceStart(debugger,target, {code + 1})));
         CHECK(waitTrace([&](const auto& trace) {
             return trace.active && trace.generation != oldGeneration && trace.armedSites == 1 &&
                 trace.armed.size() == 1 && trace.armed.front() == code + 1;
         }));
         CHECK(byteEquals(code, original[0], original[0]));
         CHECK(byteEquals(code + 1, 0xCC, original[1]));
-        CHECK(debugger.stopTraceCoverageForSession(target));
+        CHECK(ds::test::ObserverSucceeded(ds::test::CompleteObserver(debugger,target, DebugObserverOperation::TraceStop)));
         CHECK(waitTrace([](const auto& trace) { return !trace.active && trace.armedSites == 0; }));
         CHECK(byteEquals(code + 1, original[1], original[1]));
         CHECK(pauseStayedOwned);
@@ -620,6 +723,17 @@ static void checkFailedDetachRecovery(const char* self) {
         PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, target.pid);
     CHECK(process != nullptr);
     if (!process) return;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    const bool identityKnown = GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE;
+    CHECK(identityKnown);
+    const NativeProcessMemoryIdentity memoryIdentity{target.pid,
+        (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime};
+    auto checkPassiveOwnership = [&](bool owned) {
+        PassiveMemoryWriteScope passive(memoryIdentity);
+        if (owned) CHECK(!passive && passive.refusal() == PassiveMemoryWriteScope::Refusal::DebuggerOwned);
+        else CHECK(static_cast<bool>(passive));
+    };
+    if (identityKnown) checkPassiveOwnership(true);
     void* page = VirtualAllocEx(process, nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     CHECK(page != nullptr);
     if (page) {
@@ -628,7 +742,7 @@ static void checkFailedDetachRecovery(const char* self) {
         const bool written = WriteProcessMemory(process, page, &original, 1, &count) && count == 1;
         CHECK(written);
         const auto address = reinterpret_cast<uint64_t>(page);
-        CHECK(written && debugger.addBreakpointForSession(target, address));
+        CHECK(written && ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{address}); })));
         bool armed = false;
         for (int elapsed = 0; elapsed < 5000; elapsed += 5) {
             uint8_t current = 0;
@@ -661,10 +775,16 @@ static void checkFailedDetachRecovery(const char* self) {
             CHECK(finished && !failure.succeeded && !failure.error.empty());
             CHECK(retained.cleanupOnly && retained.state == DbgState::Paused);
             CHECK(DebugTargetIdentityMatches(target, {retained.pid, retained.sessionGeneration}));
-            CHECK(!debugger.continueForSession(target));
-            CHECK(!debugger.stepIntoForSession(target));
-            CHECK(!debugger.addBreakpointForSession(target, address + 1));
+            CHECK(!([&] { auto captured = debugger.snapshot().pauseIdentity(); captured.target = target; return debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, captured}); }()));
+            CHECK(!([&] { auto captured = debugger.snapshot().pauseIdentity(); captured.target = target; return debugger.submit(DebugExecutionRequest{DebugExecutionCommand::StepInto, captured}); }()));
+            DebugSoftwareBreakpointRequest blocked{{target,retained.controlEpoch}};
+            blocked.edits.push_back(ds::test::BreakpointCreate(retained,RuntimeVA{address+1}));
+            const auto blockedAdmission=debugger.submit(std::move(blocked));
+            CHECK(!blockedAdmission&&!blockedAdmission.id&&blockedAdmission.error==DebugCommandError::CleanupOnly);
             CHECK(WaitForSingleObject(process, 0) == WAIT_TIMEOUT);
+            // This is actual event-owner cleanup failure, not a simulated
+            // retained lease: passive mutation must remain excluded.
+            if (identityKnown) checkPassiveOwnership(true);
             DWORD unused = 0;
             const bool repaired = VirtualProtectEx(process, page, 4096, originalProtection, &unused) != FALSE;
             CHECK(repaired);
@@ -676,6 +796,7 @@ static void checkFailedDetachRecovery(const char* self) {
                 CHECK(waitCompletion(retry));
                 CHECK(debugger.lifecycleSnapshot().succeeded);
                 CHECK(debugger.snapshot().state == DbgState::Detached);
+                if (identityKnown) checkPassiveOwnership(false);
                 uint8_t restored = 0;
                 CHECK(ReadProcessMemory(process, page, &restored, 1, &count) && count == 1 && restored == original);
             }
@@ -724,8 +845,8 @@ static void checkLiveBreakpointPauseFixture(Debugger& debugger, const char* self
         const uint64_t stopAddress = remoteAddress(initial, const_cast<const LONG*>(&g_fixtureStop));
         CHECK(callAddress && stopAddress);
         if (callAddress && stopAddress) {
-            CHECK(debugger.addBreakpointForSession(fixtureSession, callAddress));
-            debugger.cont();
+            CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,fixtureSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{callAddress}); })));
+            debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
             CHECK(waitSoftwareStop(debugger, callAddress, 1, 5000));
             if (!runningPeers) {
                 // Pause and immediately resume the breakpoint at its own held
@@ -734,14 +855,14 @@ static void checkLiveBreakpointPauseFixture(Debugger& debugger, const char* self
                 const auto held = debugger.snapshot();
                 uint32_t heldHits = 0;
                 for (const auto& bp : held.breakpoints) if (bp.address == callAddress) heldHits = bp.hits;
-                CHECK(debugger.setBreakpointEnabledForSession(fixtureSession, callAddress, false));
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,fixtureSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{callAddress}),false}; })));
                 CHECK(waitBreakpointEnabled(debugger, callAddress, false));
-                CHECK(debugger.setBreakpointEnabledForSession(fixtureSession, callAddress, true));
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,fixtureSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{callAddress}),true}; })));
                 CHECK(waitBreakpointEnabled(debugger, callAddress, true));
                 uint8_t restoredCall = 0;
-                CHECK(debugger.readMemory(callAddress, &restoredCall, 1) == 1 && restoredCall == 0xE8);
+                CHECK(debugger.readMemory(fixtureSession, RuntimeVA{callAddress}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&restoredCall), 1}) == 1 && restoredCall == 0xE8);
                 CHECK(debugger.snapshot().regs.rip == callAddress);
-                debugger.stepOver();
+                debugger.submit(DebugExecutionRequest{DebugExecutionCommand::StepOver, debugger.snapshot().pauseIdentity()});
                 const bool stepped = waitPausedAt(debugger, callReturn, 5000, held.activeTid);
                 if (!stepped) {
                     const auto state = debugger.snapshot();
@@ -761,26 +882,26 @@ static void checkLiveBreakpointPauseFixture(Debugger& debugger, const char* self
                 for (const auto& bp : firstBreakpointStop.breakpoints) if (bp.address == callAddress) {
                     retainedHits = bp.hits; retainedStops = bp.stops;
                 }
-                CHECK(debugger.setBreakpointEnabledForSession(fixtureSession, callAddress, false));
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,fixtureSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{callAddress}),false}; })));
                 CHECK(waitBreakpointEnabled(debugger, callAddress, false));
                 CHECK(debugger.snapshot().regs.rip == callAddress);
                 CHECK(debugger.snapshot().activeTid == firstBreakpointStop.activeTid);
-                debugger.cont();
+                debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
                 CHECK(waitRunning(debugger, 2000));
                 Sleep(80); // both child workers traverse the disabled site repeatedly
                 CHECK(debugger.snapshot().state == DbgState::Running);
                 for (const auto& bp : debugger.snapshot().breakpoints) if (bp.address == callAddress)
                     CHECK(!bp.enabled && bp.hits == retainedHits && bp.stops == retainedStops);
-                CHECK(debugger.setBreakpointEnabledForSession(fixtureSession, callAddress, true));
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,fixtureSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{callAddress}),true}; })));
                 CHECK(waitSoftwareStop(debugger, callAddress, retainedHits + 1, 5000));
                 for (const auto& bp : debugger.snapshot().breakpoints) if (bp.address == callAddress)
                     CHECK(bp.enabled && bp.hits > retainedHits && bp.stops == retainedStops + 1);
             }
-            CHECK(debugger.setBreakpointEnabledForSession(fixtureSession, callAddress, false));
+            CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,fixtureSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{callAddress}),false}; })));
             CHECK(waitBreakpointEnabled(debugger, callAddress, false));
             const LONG stop = 1;
-            CHECK(debugger.writeMemory(stopAddress, &stop, sizeof(stop)) == sizeof(stop));
-            debugger.cont();
+            CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{stopAddress}, &stop, sizeof(stop))));
+            debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
             const bool ended = waitTerminated(debugger, 8000);
             if (!ended) {
                 const auto state = debugger.snapshot();
@@ -803,16 +924,165 @@ static void checkLiveBreakpointPauseFixture(Debugger& debugger, const char* self
 // compiler code generation, loaded-module RVAs, and the debuggee's other work.
 // These are observed instruction contexts: reading history must never restore
 // an old RIP/register set or execute an instruction in the paused target.
+static DebugCommandObservation waitThreadReceipt(Debugger& debugger, DebugAdmission admission) {
+    if (!admission) {
+        std::printf("[thread-command] admission refused: %s\n",DebugCommandErrorText(admission.error));
+        return {};
+    }
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    for (;;) {
+        const auto receipt = debugger.observe(admission.id);
+        if (receipt.terminal() || receipt.phase == DebugCommandPhase::Expired) return receipt;
+        if (GetTickCount64() >= deadline) {
+            std::printf("[thread-command] timeout id=%llu phase=%d; cancellation requested\n",
+                static_cast<unsigned long long>(admission.id),static_cast<int>(receipt.phase));
+            CHECK(false); debugger.cancel(admission.id); return debugger.observe(admission.id);
+        }
+        Sleep(5);
+    }
+}
+static bool fixtureThreadFrozen(Debugger& debugger, uint32_t tid) {
+    const auto snapshot = debugger.snapshot();
+    return std::any_of(snapshot.threads.begin(),snapshot.threads.end(),[&](const auto& row) {
+        return row.tid == tid && row.suspended && row.suspensionLease;
+    });
+}
+class FixtureOwnedThreadSuspension {
+    Debugger& debugger_;
+    DebugTargetIdentity target_;
+    DebugThreadIdentity thread_;
+    uint64_t lease_ = 0;
+public:
+    FixtureOwnedThreadSuspension(Debugger& debugger, DebugTargetIdentity target)
+        : debugger_(debugger), target_(target) {}
+    ~FixtureOwnedThreadSuspension() { if (lease_) CHECK(release()); }
+    bool acquire(uint32_t tid) {
+        const auto snapshot = debugger_.snapshot();
+        if (lease_ || !tid || !snapshot.pauseIdentity().valid() ||
+            !DebugTargetIdentityMatches(target_,{snapshot.pid,snapshot.sessionGeneration})) return false;
+        const auto peer = std::find_if(snapshot.threads.begin(),snapshot.threads.end(),
+            [&](const auto& row) { return row.tid == tid; });
+        if (peer == snapshot.threads.end() || peer->suspended) return false;
+        const auto receipt = waitThreadReceipt(debugger_,debugger_.submit(DebugThreadRequest{
+            {target_,snapshot.controlEpoch},peer->identity(target_),DebugThreadOperation::Freeze}));
+        if (!receipt.threadResult || !receipt.threadResult->acquiredSuspension) return false;
+        thread_ = receipt.threadResult->thread; lease_ = receipt.threadResult->suspensionLease;
+        return receipt.outcome == DebugCommandOutcome::Succeeded && fixtureThreadFrozen(debugger_,tid);
+    }
+    bool release() {
+        if (!lease_) return true;
+        const auto current = debugger_.snapshot();
+        const auto receipt = waitThreadReceipt(debugger_,debugger_.submit(DebugThreadRequest{
+            {target_,current.controlEpoch},thread_,DebugThreadOperation::Thaw,{},lease_}));
+        if (!receipt.threadResult || receipt.threadResult->ownsSuspension ||
+            (receipt.outcome != DebugCommandOutcome::Succeeded && receipt.effect != DebugCommandEffect::ThreadExited)) return false;
+        lease_ = 0; return true;
+    }
+};
+
+class HistoryPeerSuspension {
+    Debugger& debugger_;
+    DebugTargetIdentity target_;
+    uint32_t ownerTid_;
+    struct Owned { DebugThreadIdentity thread; uint64_t lease; };
+    std::vector<Owned> owned_;
+public:
+    HistoryPeerSuspension(Debugger& debugger, DebugTargetIdentity target, uint32_t ownerTid)
+        : debugger_(debugger), target_(target), ownerTid_(ownerTid) {}
+    ~HistoryPeerSuspension() {
+        for (auto at = owned_.rbegin(); at != owned_.rend(); ++at) {
+            const auto current = debugger_.snapshot();
+            const auto receipt = waitThreadReceipt(debugger_,debugger_.submit(DebugThreadRequest{
+                {target_,current.controlEpoch},at->thread,DebugThreadOperation::Thaw,{},at->lease}));
+            CHECK(receipt.threadResult && !receipt.threadResult->ownsSuspension &&
+                (receipt.outcome == DebugCommandOutcome::Succeeded || receipt.effect == DebugCommandEffect::ThreadExited));
+        }
+        const auto after = debugger_.snapshot();
+        for (const auto& row : after.threads)
+            if (std::any_of(owned_.begin(),owned_.end(),[&](const auto& owned) {
+                return owned.thread == row.identity(target_);
+            })) CHECK(!row.suspended);
+    }
+    bool acquire(const DbgSnapshot& ready) {
+        if (!ready.pauseIdentity().valid() || ready.activeTid != ownerTid_ ||
+            !DebugTargetIdentityMatches(target_,{ready.pid,ready.sessionGeneration})) return false;
+        owned_.reserve(ready.threads.size()); // no allocation after native +1
+        for (const auto& peer : ready.threads) {
+            if (peer.tid == ownerTid_) continue;
+            if (peer.suspended) return false;
+            const auto receipt = waitThreadReceipt(debugger_,debugger_.submit(DebugThreadRequest{
+                {target_,ready.controlEpoch},peer.identity(target_),DebugThreadOperation::Freeze}));
+            if (!receipt.threadResult || !receipt.threadResult->acquiredSuspension) return false;
+            owned_.push_back({receipt.threadResult->thread,receipt.threadResult->suspensionLease});
+            if (receipt.outcome != DebugCommandOutcome::Succeeded) return false;
+        }
+        std::printf("[history-peer-scope] owner=%u verified peer increments=%zu\n",ownerTid_,owned_.size());
+        return covers(debugger_.snapshot());
+    }
+    bool covers(const DbgSnapshot& current) const {
+        if (!current.pauseIdentity().valid() || current.activeTid != ownerTid_ ||
+            !DebugTargetIdentityMatches(target_,{current.pid,current.sessionGeneration}) ||
+            current.threads.size() != owned_.size() + 1) return false;
+        for (const auto& peer : current.threads) {
+            if (peer.tid == ownerTid_) continue;
+            if (!peer.suspended || std::none_of(owned_.begin(),owned_.end(),[&](const auto& owned) {
+                return owned.thread == peer.identity(target_) && owned.lease == peer.suspensionLease;
+            })) return false;
+        }
+        return true; // a new incarnation is never confused with an owned peer
+    }
+};
+
 static void checkExecutionHistoryFixture(const char* self) {
     const int failuresBefore = g_fail;
     Debugger debugger;
     std::string error;
-    if (!launchSelf(debugger, self, error) || !waitPaused(debugger, 8000)) {
+    if (!launchSelf(debugger, self, error, "A") || !waitPaused(debugger, 8000)) {
         std::printf("[diag] execution history fixture launch: %s\n", error.c_str());
         CHECK(false);
         return;
     }
-    const auto initial = debugger.snapshot();
+    auto initial = debugger.snapshot();
+    const DebugTargetIdentity startupTarget{initial.pid,initial.sessionGeneration};
+    HANDLE startupProcess=static_cast<HANDLE>(debugger.duplicateProcessHandleForSession(startupTarget));
+    CHECK(startupProcess!=nullptr);
+    if(!startupProcess){debugger.detach();return;}
+    const auto reapStartup=[&] {
+        if(WaitForSingleObject(startupProcess,0)!=WAIT_OBJECT_0)CHECK(TerminateProcess(startupProcess,1)!=FALSE);
+        CHECK(debugger.detach());
+        CHECK(WaitForSingleObject(startupProcess,5000)==WAIT_OBJECT_0);
+        CloseHandle(startupProcess);
+    };
+    const uint64_t rendezvous=remoteAddress(initial,reinterpret_cast<const void*>(&historyFixtureReady));
+    const auto readyBreakpoint=ds::test::CompleteBreakpointEdit(debugger,startupTarget,[&](const ds::DbgSnapshot& owner) {
+        return ds::test::BreakpointCreate(owner,RuntimeVA{rendezvous});
+    });
+    const bool armed=ds::test::BreakpointSucceeded(readyBreakpoint);
+    CHECK(armed);
+    const auto resumed=armed?debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue,debugger.snapshot().pauseIdentity()}):DebugAdmission{};
+    CHECK(resumed);
+    const bool ready=resumed&&waitSoftwareStop(debugger,rendezvous,1,8000);
+    CHECK(ready);
+    if(!ready){reapStartup();return;}
+    initial=debugger.snapshot();
+    DWORD peerTids[2]{};
+    const auto peerAddress=remoteAddress(initial,reinterpret_cast<const void*>(&g_historyPeerTids));
+    const bool peersKnown=debugger.readMemory(startupTarget,RuntimeVA{peerAddress},std::span<uint8_t>{reinterpret_cast<uint8_t*>(peerTids),sizeof(peerTids)})==sizeof(peerTids)&&
+        peerTids[0]&&peerTids[1]&&peerTids[0]!=peerTids[1]&&peerTids[0]!=initial.activeTid&&peerTids[1]!=initial.activeTid;
+    CHECK(peersKnown);
+    bool peersPublished=peersKnown;
+    for(const auto tid:peerTids) {
+        const bool found=std::any_of(initial.threads.begin(),initial.threads.end(),[&](const auto& thread){return thread.tid==tid&&thread.incarnation;});
+        CHECK(found);
+        peersPublished=peersPublished&&found;
+    }
+    const bool removed=ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,startupTarget,[&](const ds::DbgSnapshot& owner) {
+        return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(owner,RuntimeVA{rendezvous})};
+    }));
+    CHECK(removed);
+    if(!peersPublished||!removed){reapStartup();return;}
+    CloseHandle(startupProcess);
+    initial=debugger.snapshot();
     const DebugTargetIdentity target{initial.pid, initial.sessionGeneration};
     HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
         PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_TERMINATE | SYNCHRONIZE,
@@ -824,6 +1094,7 @@ static void checkExecutionHistoryFixture(const char* self) {
         PAGE_EXECUTE_READWRITE);
     CHECK(page != nullptr);
     if (page) {
+        HistoryPeerSuspension peers(debugger, target, initial.activeTid);
         // mov ecx,3; xor eax,eax; loop: inc eax; dec ecx; jnz loop;
         // terminal: nop; jmp $ (never run past the terminal breakpoint).
         static constexpr uint8_t code[] = {
@@ -842,8 +1113,15 @@ static void checkExecutionHistoryFixture(const char* self) {
         CHECK(initialized);
         auto setRip = [&](uint64_t address) {
             const auto paused = debugger.snapshot();
-            return debugger.setRegisterForSession(target.pid, target.sessionGeneration,
-                "rip", address, paused.activeTid, &paused.regs.rip);
+            const auto result = ds::test::WriteRegister(debugger,paused.pauseIdentity(), "rip", address);
+            if (!result) {
+                const auto failed = debugger.snapshot();
+                std::printf("[diag] history set RIP refusal=%u (%s) valid=%u state=%u before=0x%llX after=0x%llX flags=0x%llX/0x%llX event=%s\n",
+                    static_cast<unsigned>(result.error), DebugCommandErrorText(result.error), paused.registersValid,
+                    static_cast<unsigned>(paused.state), paused.regs.rip, failed.regs.rip,
+                    paused.regs.rflags, failed.regs.rflags, failed.lastEvent.c_str());
+            }
+            return static_cast<bool>(result);
         };
         auto waitHistoryStopped = [&](uint64_t previousGeneration,
                                        ExecutionHistorySnapshot& history, int timeoutMs) {
@@ -862,26 +1140,40 @@ static void checkExecutionHistoryFixture(const char* self) {
             return false;
         };
         if (initialized) {
-            CHECK(debugger.addBreakpointForSession(target, start));
-            CHECK(debugger.addBreakpointForSession(target, terminal));
+            CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{start}); })));
+            CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{terminal}); })));
             CHECK(waitBreakpointResult(debugger, start, true, nullptr, 4000));
             CHECK(waitBreakpointResult(debugger, terminal, true, nullptr, 4000));
             CHECK(setRip(start));
-            CHECK(debugger.continueForSession(target));
+            CHECK(([&] { auto captured = debugger.snapshot().pauseIdentity(); captured.target = target; return debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, captured}); }()));
             const bool atStart = waitSoftwareStop(debugger, start, 1, 5000);
             CHECK(atStart);
-            if (atStart) {
+            const bool peersReady = !atStart || peers.acquire(debugger.snapshot());
+            CHECK(peersReady);
+            if (atStart && peersReady) {
                 const auto owner = debugger.snapshot();
+                auto additionalPeer = owner;
+                additionalPeer.threads.push_back(ThreadInfo{UINT32_MAX});
+                CHECK(!peers.covers(additionalPeer));
+                auto releasedPeer = owner;
+                for (auto& thread : releasedPeer.threads) if (thread.tid != owner.activeTid) {
+                    thread.suspended = false; CHECK(!peers.covers(releasedPeer)); break;
+                }
+                const auto recordReady = [&]() -> DebugAdmission {
+                    const auto ready = debugger.snapshot();
+                    if (!peers.covers(ready)) return {0, DebugCommandError::ThreadChanged};
+                    return debugger.submit(DebugRecordingRequest{ready.pauseIdentity()});
+                };
                 ExecutionHistorySnapshot history;
                 debugger.executionHistorySnapshotIfChanged(history);
                 CHECK(history.entries.empty() && !history.recording);
-                CHECK(!debugger.recordExecutionPathForSession(
-                    {target.pid, target.sessionGeneration + 1}, owner.activeTid));
-                CHECK(!debugger.recordExecutionPathForSession(
-                    target, owner.activeTid ^ 0x80000000u));
+                auto wrongRecordPause = owner.pauseIdentity(); ++wrongRecordPause.target.sessionGeneration;
+                CHECK(!debugger.submit(DebugRecordingRequest{wrongRecordPause}));
+                wrongRecordPause = owner.pauseIdentity(); wrongRecordPause.tid ^= 0x80000000u;
+                CHECK(!debugger.submit(DebugRecordingRequest{wrongRecordPause}));
                 CHECK(debugger.snapshot().regs.rip == start);
                 const auto previousGeneration = history.generation;
-                CHECK(debugger.recordExecutionPathForSession(target, owner.activeTid));
+                CHECK(recordReady());
                 const bool recorded = waitHistoryStopped(previousGeneration, history, 10000);
                 CHECK(recorded);
                 if (recorded) {
@@ -922,28 +1214,35 @@ static void checkExecutionHistoryFixture(const char* self) {
                     const auto held = debugger.snapshot();
                     CHECK(held.activeTid == owner.activeTid && held.regs.rip == terminal);
                     CHECK(held.regs.rax == 3 && held.regs.rcx == 0);
-                    CHECK(!debugger.recordExecutionPathForSession(
-                        {target.pid, target.sessionGeneration + 1}, owner.activeTid));
+                    CHECK(!debugger.submit(DebugRecordingRequest{wrongRecordPause}));
+                    CHECK(debugger.submit(DebugRecordingRequest{owner.pauseIdentity()}).error == DebugCommandError::StopChanged);
                     CHECK(!debugger.executionHistorySnapshotIfChanged(history));
                     CHECK(debugger.snapshot().regs.rip == held.regs.rip);
                     CHECK(debugger.snapshot().regs.rax == held.regs.rax);
 
                     // Re-recording replaces the earlier path and pauses at the
                     // hard instruction bound even when RIP repeats forever.
-                    CHECK(debugger.removeBreakpointForSession(target, start));
-                    CHECK(debugger.removeBreakpointForSession(target, terminal));
+                    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{start})}; })));
+                    CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{terminal})}; })));
                     CHECK(waitBreakpointCount(debugger, 0, 4000));
                     static constexpr uint8_t endlessLoop[] = {0xFF, 0xC0, 0xEB, 0xFC}; // inc eax; jmp loop
-                    CHECK(debugger.writeMemory(start + 48, endlessLoop, sizeof(endlessLoop)) == sizeof(endlessLoop));
+                    CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{start + 48}, endlessLoop, sizeof(endlessLoop))));
                     CHECK(setRip(start + 48));
                     const uint64_t boundedRip = start + 48;
-                    CHECK(debugger.setRegisterForSession(target.pid, target.sessionGeneration,
-                        "rax", 0, owner.activeTid, &boundedRip));
+                    const auto boundedPause = debugger.snapshot().pauseIdentity();
+                    CHECK(DebugTargetIdentityMatches(boundedPause.target, target) && boundedPause.tid == owner.activeTid &&
+                          boundedPause.rip == boundedRip);
+                    CHECK(ds::test::WriteRegister(debugger,boundedPause, "rax", 0));
                     const auto boundedGeneration = history.generation;
-                    CHECK(debugger.recordExecutionPathForSession(target, owner.activeTid));
-                    const bool bounded = waitHistoryStopped(boundedGeneration, history, 30000);
+                    const auto boundedAdmission = recordReady();
+                    CHECK(boundedAdmission);
+                    const bool bounded = boundedAdmission && waitHistoryStopped(boundedGeneration, history, 30000);
                     CHECK(bounded);
                     if (bounded) {
+                        const auto completion = debugger.observe(boundedAdmission.id);
+                        CHECK(completion.terminal() && completion.outcome == DebugCommandOutcome::Succeeded);
+                        CHECK(completion.effect == DebugCommandEffect::ExecutionResumed);
+                        CHECK(completion.stop == debugger.snapshot().pauseIdentity());
                         if (history.entries.size() != Debugger::kExecutionHistoryMaxEntries)
                             std::printf("[diag] bounded history count=%zu status=%s event=%s\n",
                                 history.entries.size(), history.status.c_str(), debugger.snapshot().lastEvent.c_str());
@@ -982,13 +1281,18 @@ static void checkExecutionHistoryFixture(const char* self) {
                         for (size_t i = 0; i < sizeof(preflights) / sizeof(preflights[0]); ++i) {
                             const auto& preflight = preflights[i];
                             const uint64_t address = start + 64 + i * 16;
-                            CHECK(debugger.writeMemory(address, preflight.bytes, preflight.size) == preflight.size);
+                            CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{address}, preflight.bytes, preflight.size)));
                             CHECK(setRip(address));
                             const auto beforeTransition = debugger.snapshot();
                             const auto transitionGeneration = history.generation;
-                            CHECK(debugger.recordExecutionPathForSession(target, owner.activeTid));
+                            const auto preflightAdmission = recordReady();
+                            CHECK(preflightAdmission);
                             const bool refusedTransition = waitHistoryStopped(transitionGeneration, history, 5000);
                             CHECK(refusedTransition);
+                            const auto preflightResult = debugger.observe(preflightAdmission.id);
+                            CHECK(preflightResult.terminal() && preflightResult.outcome == DebugCommandOutcome::Failed);
+                            CHECK(preflightResult.effect == DebugCommandEffect::Unchanged);
+                            CHECK(preflightResult.error == DebugCommandError::ExecutionFailed);
                             if (!refusedTransition || history.entries.size() != 1 ||
                                 history.status.find(preflight.reason) == std::string::npos)
                                 std::printf("[diag] preflight case=%zu count=%zu status=%s event=%s\n",
@@ -1006,10 +1310,10 @@ static void checkExecutionHistoryFixture(const char* self) {
                         // A target exception is a real stop, with its faulting
                         // context retained instead of an invented successor.
                         static constexpr uint8_t illegal[] = {0x0F, 0x0B}; // UD2
-                        CHECK(debugger.writeMemory(start + 32, illegal, sizeof(illegal)) == sizeof(illegal));
+                        CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{start + 32}, illegal, sizeof(illegal))));
                         CHECK(setRip(start + 32));
                         const auto exceptionGeneration = history.generation;
-                        CHECK(debugger.recordExecutionPathForSession(target, owner.activeTid));
+                        CHECK(recordReady());
                         const bool faulted = waitHistoryStopped(exceptionGeneration, history, 5000);
                         CHECK(faulted);
                         if (faulted) {
@@ -1024,7 +1328,7 @@ static void checkExecutionHistoryFixture(const char* self) {
             }
         }
     }
-    // This deliberately redirected loader thread cannot resume its ordinary
+    // This deliberately redirected rendezvous thread cannot resume its ordinary
     // workload. Reap only our self-launched process, then inspect cleared state.
     CHECK(TerminateProcess(process, 0) != FALSE);
     CHECK(debugger.detach());
@@ -1032,7 +1336,7 @@ static void checkExecutionHistoryFixture(const char* self) {
     debugger.executionHistorySnapshotIfChanged(cleared);
     CHECK(cleared.entries.empty() && !cleared.recording);
     CHECK(cleared.target.pid == 0 && cleared.target.sessionGeneration == 0 && cleared.tid == 0);
-    CHECK(!debugger.recordExecutionPathForSession(target, initial.activeTid));
+    CHECK(!debugger.submit(DebugRecordingRequest{initial.pauseIdentity()}));
     WaitForSingleObject(process, 5000);
     CloseHandle(process);
     std::printf("[%s] execution history ordered path, context/byte capture, bounds and ownership\n",
@@ -1040,6 +1344,10 @@ static void checkExecutionHistoryFixture(const char* self) {
 }
 
 #include "backtrace_live_fixture.inc"
+#include "action_capture_live_fixture.inc"
+#include "thread_suspend_live_fixture.inc"
+#include "wake_live_fixture.inc"
+#include "dll_unload_live_fixture.inc"
 
 int main() {
     char marker[8]{};
@@ -1049,6 +1357,11 @@ int main() {
              : marker[0] == '3' ? fixtureDebuggeeMain()
              : marker[0] == '4' ? networkDebuggeeMain()
              : marker[0] == '5' ? backtraceDebuggeeMain()
+             : marker[0] == '6' ? actionCaptureDebuggeeMain()
+             : marker[0] == '7' ? threadSuspendDebuggeeMain()
+             : marker[0] == '8' ? wakeDebuggeeMain()
+             : marker[0] == '9' ? dllUnloadDebuggeeMain()
+             : marker[0] == 'A' ? historyDebuggeeMain()
                                 : debuggeeMain();
 
     std::setvbuf(stdout, nullptr, _IONBF, 0); // retain useful diagnostics if a live check stalls
@@ -1087,6 +1400,24 @@ int main() {
     }
 
     Debugger debugger;
+    char dllOwnerOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_DLL_OWNER_ONLY",dllOwnerOnly,sizeof(dllOwnerOnly)) && dllOwnerOnly[0]=='1') {
+        checkDllUnloadFixture(self);
+        std::printf("x64_debug_test DLL unload ownership: %d failure(s)\n",g_fail);
+        return g_fail?1:0;
+    }
+    char wakeOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_WAKE_ONLY",wakeOnly,sizeof(wakeOnly)) && wakeOnly[0]=='1') {
+        checkInternalWakeFixture(self);
+        std::printf("x64_debug_test internal wake: %d failure(s)\n",g_fail);
+        return g_fail?1:0;
+    }
+    char actionOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_ACTION_CAPTURE_ONLY",actionOnly,sizeof(actionOnly)) && actionOnly[0]=='1') {
+        checkActionCaptureFixture(self);
+        std::printf("x64_debug_test action capture: %d failure(s)\n",g_fail);
+        return g_fail ? 1 : 0;
+    }
     char historyOnly[2]{};
     char backtraceOnly[2]{};
     if (GetEnvironmentVariableA("DS_X64_BACKTRACE_ONLY", backtraceOnly, sizeof(backtraceOnly)) &&
@@ -1109,6 +1440,10 @@ int main() {
         std::printf("x64_debug_test breakpoint pause/resume: %d failure(s)\n", g_fail);
         return g_fail ? 1 : 0;
     }
+    checkDllUnloadFixture(self);
+    checkLocalHttpPeerCancellation();
+    checkInternalWakeFixture(self);
+    checkThreadSuspendTerminationFixture(self);
     std::string error;
     const bool launched = launchSelf(debugger, self, error);
     if (!launched) {
@@ -1128,18 +1463,14 @@ int main() {
         // register observation.  Stale sessions/threads fail closed, and the
         // verified accumulator edit checks both RIP and the prior RAX value
         // before changing anything.
-        const DebugTargetIdentity beforeIdentity{
-            before.pid, before.sessionGeneration
-        };
         PausedRegisterSnapshot pausedRegisters;
-        std::string registerError;
-        CHECK(!debugger.readPausedRegistersForSession(
-            { before.pid, before.sessionGeneration + 1 }, before.activeTid,
-            pausedRegisters, &registerError));
-        CHECK(!registerError.empty());
-        CHECK(debugger.readPausedRegistersForSession(
-            beforeIdentity, before.activeTid, pausedRegisters, &registerError));
-        CHECK(registerError.empty());
+        auto staleRegisterRead = before.pauseIdentity();
+        ++staleRegisterRead.target.sessionGeneration;
+        const auto refusedRegisterRead = debugger.readPausedRegistersForPause(staleRegisterRead, pausedRegisters);
+        CHECK(refusedRegisterRead.status == DebugCommandStatus::Rejected &&
+              refusedRegisterRead.error == DebugCommandError::SessionChanged);
+        CHECK(!pausedRegisters.pause.valid());
+        CHECK(debugger.readPausedRegistersForPause(before.pauseIdentity(), pausedRegisters));
         CHECK(pausedRegisters.target.pid == before.pid);
         CHECK(pausedRegisters.target.sessionGeneration == before.sessionGeneration);
         CHECK(pausedRegisters.tid == before.activeTid && !pausedRegisters.is32);
@@ -1150,48 +1481,64 @@ int main() {
 
         const uint64_t forcedAccumulator = before.regs.rax ^ UINT64_C(1);
         PausedRegisterSnapshot afterAccumulatorWrite;
-        CHECK(!debugger.setAccumulatorForSessionVerified(
-            beforeIdentity, before.activeTid, before.regs.rip + 1,
-            before.regs.rax, UINT64_MAX, forcedAccumulator,
-            afterAccumulatorWrite, &registerError));
-        CHECK(!registerError.empty());
+        const auto returnPause = before.pauseIdentity();
+        CHECK(returnPause.valid() && before.registersValid);
+        CHECK(pausedRegisters.pause == returnPause);
+        auto wrongPause = returnPause; ++wrongPause.rip;
+        CHECK(ds::test::WriteAccumulator(debugger,wrongPause,
+            before.regs.rax, UINT64_MAX, forcedAccumulator, afterAccumulatorWrite).error ==
+            DebugCommandError::InstructionChanged);
+        wrongPause = returnPause; ++wrongPause.stopGeneration;
+        CHECK(ds::test::WriteAccumulator(debugger,wrongPause,
+            before.regs.rax, UINT64_MAX, forcedAccumulator, afterAccumulatorWrite).error ==
+            DebugCommandError::StopChanged);
         CHECK(debugger.snapshot().regs.rax == before.regs.rax);
-        CHECK(!debugger.setAccumulatorForSessionVerified(
-            beforeIdentity, before.activeTid, before.regs.rip,
-            before.regs.rax ^ UINT64_C(2), UINT64_MAX, forcedAccumulator,
-            afterAccumulatorWrite, &registerError));
-        CHECK(!registerError.empty());
+        CHECK(ds::test::WriteAccumulator(debugger,returnPause,
+            before.regs.rax ^ UINT64_C(2), UINT64_MAX, forcedAccumulator, afterAccumulatorWrite).error ==
+            DebugCommandError::AccumulatorChanged);
         CHECK(debugger.snapshot().regs.rax == before.regs.rax);
-        CHECK(debugger.setAccumulatorForSessionVerified(
-            beforeIdentity, before.activeTid, before.regs.rip,
-            before.regs.rax, UINT64_MAX, forcedAccumulator,
-            afterAccumulatorWrite, &registerError));
-        CHECK(registerError.empty());
-        CHECK(afterAccumulatorWrite.regs.rax == forcedAccumulator);
-        CHECK(debugger.setAccumulatorForSessionVerified(
-            beforeIdentity, before.activeTid, before.regs.rip,
-            forcedAccumulator, UINT64_MAX, before.regs.rax,
-            afterAccumulatorWrite, &registerError));
-        CHECK(registerError.empty());
+        CHECK(ds::test::WriteAccumulator(debugger,returnPause,
+            before.regs.rax, UINT64_MAX, forcedAccumulator, afterAccumulatorWrite));
+        CHECK(afterAccumulatorWrite.regs.rax == forcedAccumulator && afterAccumulatorWrite.pause == returnPause);
+        CHECK(ds::test::WriteAccumulator(debugger,returnPause,
+            forcedAccumulator, UINT64_MAX, before.regs.rax, afterAccumulatorWrite));
         CHECK(afterAccumulatorWrite.regs.rax == before.regs.rax);
+
+        // An actually read null instruction is valid; validity never comes
+        // from Paused/TID alone. Do not execute the deliberately redirected IP.
+        CHECK(ds::test::WriteRegister(debugger,returnPause, "rip", 0));
+        const auto zeroInstruction = debugger.snapshot();
+        CHECK(zeroInstruction.registersValid && zeroInstruction.pauseIdentity().valid());
+        CHECK(zeroInstruction.regs.rip == 0);
+        CHECK(debugger.readPausedRegistersForPause(zeroInstruction.pauseIdentity(), pausedRegisters));
+        CHECK(pausedRegisters.regs.rip == 0 && pausedRegisters.pause == zeroInstruction.pauseIdentity());
+        CHECK(ds::test::WriteRegister(debugger,zeroInstruction.pauseIdentity(), "rip", before.regs.rip));
 
         // Register drawer drafts capture both the displayed thread and RIP.
         // Refuse stale drafts before modifying any register in the new context.
-        const uint64_t wrongEditorRip = before.regs.rip ^ UINT64_C(1);
-        CHECK(!debugger.setRegisterForSession(
-            before.pid, before.sessionGeneration, "rax", forcedAccumulator,
-            before.activeTid ^ 0x80000000u, &before.regs.rip));
-        CHECK(!debugger.setRegisterForSession(
-            before.pid, before.sessionGeneration, "rax", forcedAccumulator,
-            before.activeTid, &wrongEditorRip));
-        CHECK(debugger.snapshot().regs.rax == before.regs.rax);
-        CHECK(debugger.setRegisterForSession(
-            before.pid, before.sessionGeneration, "rax", forcedAccumulator,
-            before.activeTid, &before.regs.rip));
+        const auto exactRegisterPause = before.pauseIdentity();
+        CHECK(exactRegisterPause.valid());
+        CHECK(ds::test::WriteRegister(debugger,exactRegisterPause, "rax", forcedAccumulator));
         CHECK(debugger.snapshot().regs.rax == forcedAccumulator);
-        CHECK(debugger.setRegisterForSession(
-            before.pid, before.sessionGeneration, "rax", before.regs.rax,
-            before.activeTid, &before.regs.rip));
+        CHECK(ds::test::WriteRegister(debugger,exactRegisterPause, "rax", before.regs.rax));
+        const uint64_t wrongEditorRip = before.regs.rip ^ UINT64_C(1);
+        const auto beforeRefusal = debugger.snapshot();
+        auto wrongEditorPause = beforeRefusal.pauseIdentity();
+        wrongEditorPause.tid ^= 0x80000000u;
+        CHECK(ds::test::WriteRegister(debugger,wrongEditorPause, "rax", forcedAccumulator).error ==
+              DebugCommandError::ThreadChanged);
+        CHECK(debugger.snapshot().regs == beforeRefusal.regs &&
+              debugger.snapshot().memoryObservationRevision == beforeRefusal.memoryObservationRevision);
+        wrongEditorPause = beforeRefusal.pauseIdentity();
+        wrongEditorPause.rip = wrongEditorRip;
+        CHECK(ds::test::WriteRegister(debugger,wrongEditorPause, "rax", forcedAccumulator).error ==
+              DebugCommandError::InstructionChanged);
+        CHECK(debugger.snapshot().regs == beforeRefusal.regs &&
+              debugger.snapshot().memoryObservationRevision == beforeRefusal.memoryObservationRevision);
+        CHECK(ds::test::WriteRegister(debugger,beforeRefusal.pauseIdentity(), "rax", forcedAccumulator));
+        CHECK(debugger.snapshot().regs.rax == forcedAccumulator);
+        CHECK(ds::test::WriteRegister(debugger,before.pauseIdentity(), "rax", before.regs.rax));
+        CHECK(debugger.snapshot().regs == beforeRefusal.regs);
 
         // A text register edit allocates non-executable target memory, writes a
         // NUL-terminated C string, then installs its pointer in the exact paused
@@ -1199,41 +1546,36 @@ int main() {
         const std::vector<uint8_t> registerText{
             't','h','i','s',' ','i','s',' ','s','o','m','e',' ','t','e','x','t',0
         };
-        const size_t regionsBeforeRejectedEdits = debugger.regions().size();
+        const size_t regionsBeforeRejectedEdits = ds::test::AccessibleFixtureRegions(debugger).size();
         const uint64_t raxBeforeRejectedEdits = before.regs.rax;
         uint64_t textAddress = 123;
         std::string textError;
-        CHECK(!debugger.setRegisterToBufferForSession(
-            before.pid, before.sessionGeneration + 1, before.activeTid,
-            "rax", registerText, textAddress, &textError));
+        auto staleTextPause=before.pauseIdentity();++staleTextPause.target.sessionGeneration;
+        CHECK(!ds::test::WriteRegisterText(debugger, staleTextPause, "rax", registerText, textAddress, &textError));
         CHECK(textAddress == 0);
         CHECK(!textError.empty());
-        CHECK(!debugger.setRegisterToBufferForSession(
-            before.pid, before.sessionGeneration, before.activeTid ^ 0x80000000u,
-            "rax", registerText, textAddress, &textError));
-        CHECK(textAddress == 0);
-        CHECK(!textError.empty());
-        CHECK(debugger.snapshot().regs.rax == raxBeforeRejectedEdits);
-        CHECK(!debugger.setRegisterToBufferForSession(
-            before.pid, before.sessionGeneration, before.activeTid,
-            "rax", registerText, textAddress, &textError, &wrongEditorRip));
+        auto wrongThreadTextPause=before.pauseIdentity();wrongThreadTextPause.tid ^= 0x80000000u;
+        CHECK(!ds::test::WriteRegisterText(debugger, wrongThreadTextPause, "rax", registerText, textAddress, &textError));
         CHECK(textAddress == 0);
         CHECK(!textError.empty());
         CHECK(debugger.snapshot().regs.rax == raxBeforeRejectedEdits);
-        CHECK(debugger.regions().size() == regionsBeforeRejectedEdits);
-        const bool textSet = debugger.setRegisterToBufferForSession(
-            before.pid, before.sessionGeneration, before.activeTid,
-            "rax", registerText, textAddress, &textError, &before.regs.rip);
+        auto wrongRipTextPause=before.pauseIdentity();wrongRipTextPause.rip=wrongEditorRip;
+        CHECK(!ds::test::WriteRegisterText(debugger, wrongRipTextPause, "rax", registerText, textAddress, &textError));
+        CHECK(textAddress == 0);
+        CHECK(!textError.empty());
+        CHECK(debugger.snapshot().regs.rax == raxBeforeRejectedEdits);
+        CHECK(ds::test::AccessibleFixtureRegions(debugger).size() == regionsBeforeRejectedEdits);
+        const bool textSet = ds::test::WriteRegisterText(debugger, before.pauseIdentity(), "rax", registerText, textAddress, &textError);
         CHECK(textSet);
         if (textSet) {
             CHECK(textAddress != 0);
             CHECK(debugger.snapshot().regs.rax == textAddress);
             std::vector<uint8_t> observed(registerText.size());
-            CHECK(debugger.readMemory(textAddress, observed.data(), observed.size()) ==
+            CHECK(debugger.readMemory(DebugTargetIdentity{before.pid, before.sessionGeneration}, RuntimeVA{textAddress}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(observed.data()), observed.size()}) ==
                   observed.size());
             CHECK(observed == registerText);
             bool foundWritableNonExecutableRegion = false;
-            for (const MemRegion& region : debugger.regions()) {
+            for (const MemRegion& region : ds::test::AccessibleFixtureRegions(debugger)) {
                 if (textAddress < region.base ||
                     textAddress - region.base >= region.size)
                     continue;
@@ -1243,16 +1585,15 @@ int main() {
                 break;
             }
             CHECK(foundWritableNonExecutableRegion);
-            CHECK(debugger.setRegisterForSession(
-                before.pid, before.sessionGeneration, "rax", before.regs.rax));
+            CHECK(ds::test::WriteRegister(debugger,before.pauseIdentity(), "rax", before.regs.rax));
         }
 
         uint8_t instructionByte = 0;
-        CHECK(debugger.readMemoryMasked(before.regs.rip, &instructionByte, 1) == 1);
+        CHECK(debugger.readMemoryMasked(DebugTargetIdentity{before.pid, before.sessionGeneration}, RuntimeVA{before.regs.rip}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&instructionByte), 1}) == 1);
 
         checkPausedBreakpointMutation(debugger, before);
         checkPausedTraceMutation(debugger, before);
-        debugger.stepInto();
+        CHECK(debugger.submit(DebugExecutionRequest{DebugExecutionCommand::StepInto, debugger.snapshot().pauseIdentity()}));
         bool advanced = false;
         for (int elapsed = 0; elapsed < 4000; elapsed += 10) {
             const DbgSnapshot after = debugger.snapshot();
@@ -1264,7 +1605,7 @@ int main() {
         }
         CHECK(advanced);
 
-        debugger.cont();
+        debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
         CHECK(waitTerminated(debugger, 8000));
     }
 
@@ -1323,18 +1664,9 @@ int main() {
                     reinterpret_cast<uintptr_t>(protectionPage));
                 const uint8_t replacementBytes[] = { 0xA1, 0xB2, 0xC3, 0xD4 };
 
-                CHECK(debugger.writeMemoryForSession(
-                          protectionOwner.pid,
-                          protectionOwner.sessionGeneration,
-                          remotePage, replacementBytes,
-                          sizeof(replacementBytes),
-                          /*allowProtectionChange=*/false) == 0);
+                CHECK(!ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot(), {protectionOwner.pid, protectionOwner.sessionGeneration}), RuntimeVA{remotePage}, replacementBytes, sizeof(replacementBytes), /*allowProtectionChange=*/false)));
                 uint8_t observedBytes[sizeof(originalBytes)]{};
-                CHECK(debugger.readMemoryForSession(
-                          protectionOwner.pid,
-                          protectionOwner.sessionGeneration,
-                          remotePage, observedBytes,
-                          sizeof(observedBytes)) == sizeof(observedBytes));
+                CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{remotePage}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(observedBytes), sizeof(observedBytes)}) == sizeof(observedBytes));
                 CHECK(std::memcmp(observedBytes, originalBytes,
                                   sizeof(originalBytes)) == 0);
                 MEMORY_BASIC_INFORMATION afterDeniedWrite{};
@@ -1344,19 +1676,9 @@ int main() {
                       sizeof(afterDeniedWrite));
                 CHECK(afterDeniedWrite.Protect == originalProtection);
 
-                CHECK(debugger.writeMemoryForSession(
-                          protectionOwner.pid,
-                          protectionOwner.sessionGeneration,
-                          remotePage, replacementBytes,
-                          sizeof(replacementBytes),
-                          /*allowProtectionChange=*/true) ==
-                      sizeof(replacementBytes));
+                CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot(), {protectionOwner.pid, protectionOwner.sessionGeneration}), RuntimeVA{remotePage}, replacementBytes, sizeof(replacementBytes), /*allowProtectionChange=*/true)));
                 std::memset(observedBytes, 0, sizeof(observedBytes));
-                CHECK(debugger.readMemoryForSession(
-                          protectionOwner.pid,
-                          protectionOwner.sessionGeneration,
-                          remotePage, observedBytes,
-                          sizeof(observedBytes)) == sizeof(observedBytes));
+                CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{remotePage}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(observedBytes), sizeof(observedBytes)}) == sizeof(observedBytes));
                 CHECK(std::memcmp(observedBytes, replacementBytes,
                                   sizeof(replacementBytes)) == 0);
                 MEMORY_BASIC_INFORMATION afterAuthorizedWrite{};
@@ -1372,48 +1694,66 @@ int main() {
         CloseHandle(protectionProcess);
     }
 
-    const uint64_t scratch = debugger.allocRemote(16);
+    const uint64_t scratch = ds::test::AllocateFixtureMemory(debugger, 16);
     CHECK(scratch != 0);
     if (scratch) {
         const uint8_t pristine[2] = { 0x90, 0xCC };
-        CHECK(debugger.writeMemory(scratch, pristine, sizeof(pristine)) == sizeof(pristine));
-        CHECK(debugger.addBreakpoint(scratch));
-        debugger.cont();
+        CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{scratch}, pristine, sizeof(pristine))));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch}); })));
+        debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
+        CHECK(waitRunning(debugger,2000)); // installed-row presence does not complete Continue
         CHECK(waitBreakpointCount(debugger, 1, 2000));
         CHECK(waitBreakpointResult(debugger, scratch, true, nullptr, 2000));
         uint8_t raw = 0, masked = 0;
-        CHECK(debugger.readMemory(scratch, &raw, 1) == 1 && raw == 0xCC);
-        CHECK(debugger.readMemoryMasked(scratch, &masked, 1) == 1 && masked == 0x90);
+        CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == 0xCC);
+        CHECK(debugger.readMemoryMasked(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&masked), 1}) == 1 && masked == 0x90);
 
         const uint8_t patched = 0xC3;
-        CHECK(debugger.writeMemory(scratch, &patched, 1) == 0); // executable writes require pause
+        CHECK(!ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{scratch}, &patched, 1))); // executable writes require pause
         debugger.pause();
         CHECK(waitPaused(debugger, 2000));
-        CHECK(debugger.writeMemory(scratch, &patched, 1) == 1);
-        CHECK(debugger.readMemory(scratch, &raw, 1) == 1 && raw == 0xCC);
-        CHECK(debugger.readMemoryMasked(scratch, &masked, 1) == 1 && masked == patched);
+        const auto exactWritePause = debugger.snapshot().pauseIdentity();
+        auto staleWritePause = exactWritePause; ++staleWritePause.stopGeneration;
+        const auto staleWrite = ds::test::CompleteMemoryWrite(debugger,staleWritePause,RuntimeVA{scratch},&patched,1);
+        if(staleWrite.error!=DebugCommandError::StopChanged)std::printf("[stale-write] id=%llu phase=%u outcome=%u effect=%u error=%s stop=%llu current=%llu\n",
+            staleWrite.id,unsigned(staleWrite.phase),unsigned(staleWrite.outcome),unsigned(staleWrite.effect),DebugCommandErrorText(staleWrite.error),
+            staleWritePause.stopGeneration,debugger.snapshot().stopGeneration);
+        CHECK(staleWrite.terminal() && staleWrite.effect == DebugCommandEffect::Unchanged && staleWrite.error == DebugCommandError::StopChanged);
+        CHECK(debugger.readMemoryMasked(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&masked), 1}) == 1 && masked == 0x90);
+        const auto exactWrite = ds::test::CompleteMemoryWrite(debugger,exactWritePause,RuntimeVA{scratch},&patched,1);
+        CHECK(ds::test::MemoryCommitted(exactWrite));
+        CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == 0xCC);
+        CHECK(debugger.readMemoryMasked(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&masked), 1}) == 1 && masked == patched);
         const DbgSnapshot pausedMutationOwner = debugger.snapshot();
         const DebugTargetIdentity pausedMutationSession{
             pausedMutationOwner.pid, pausedMutationOwner.sessionGeneration
         };
-        CHECK(debugger.removeBreakpointForSession(pausedMutationSession, scratch));
-        CHECK(debugger.addBreakpointForSession(pausedMutationSession, scratch, "rax == 1"));
-        CHECK(debugger.setBreakpointConditionForSession(pausedMutationSession, scratch, "rax == 9"));
-        CHECK(debugger.addBreakpointForSession(pausedMutationSession, scratch, "rax == 2"));
-        CHECK(debugger.addBreakpointForSession(pausedMutationSession, scratch + 2));
-        CHECK(debugger.removeBreakpointForSession(pausedMutationSession, scratch + 2));
-        CHECK(debugger.addBreakpointForSession(pausedMutationSession, scratch + 3, "rax == 3"));
-        CHECK(debugger.setBreakpointEveryNForSession(pausedMutationSession, scratch + 3, 7));
-        CHECK(debugger.removeBreakpointForSession(pausedMutationSession, scratch + 3));
-        CHECK(debugger.addBreakpointForSession(pausedMutationSession, scratch + 3, "rax == 4"));
-        CHECK(debugger.addBreakpointForSession(pausedMutationSession, scratch + 3, "rax == 5"));
-        CHECK(debugger.addBreakpoint(scratch + 4));
-        CHECK(debugger.removeBreakpoint(scratch + 4));
-        CHECK(debugger.addBreakpoint(scratch + 4, "rax == 6"));
-        debugger.cont();
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch})}; })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch} ,"rax == 1"); })));
+        const auto orderedOwner=debugger.snapshot();
+        const auto orderedId=ds::test::BreakpointIdAt(orderedOwner,RuntimeVA{scratch});
+        DebugSoftwareBreakpointRequest ordered{{pausedMutationSession,orderedOwner.controlEpoch}};
+        ordered.heldStop=orderedOwner.heldStopIdentity();
+        ordered.edits={DebugSoftwareBreakpointCondition{orderedId,"rax == 9"},
+            DebugSoftwareBreakpointEveryN{orderedId,3},DebugSoftwareBreakpointCondition{orderedId,"rax == 2"},
+            DebugSoftwareBreakpointEveryN{orderedId,0}};
+        const auto orderedCompletion=ds::test::AwaitSoftwareBreakpoint(debugger,debugger.submit(std::move(ordered)));
+        CHECK(ds::test::BreakpointSucceeded(orderedCompletion));
+        CHECK(orderedCompletion.softwareBreakpointResult&&orderedCompletion.softwareBreakpointResult->completedRows==4);
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 2}); })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 2})}; })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 3} ,"rax == 3"); })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEveryN{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 3}),7}; })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 3})}; })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 3} ,"rax == 4"); })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointCondition{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch+3}),"rax == 5"}; })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 4}); })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 4})}; })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 4} ,"rax == 6"); })));
+        debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
         CHECK(waitRunning(debugger, 2000));
         CHECK(waitBreakpointCount(debugger, 3, 2000));
-        CHECK(debugger.hasBreakpoint(scratch) && !debugger.hasBreakpoint(scratch + 2));
+        CHECK(ds::test::HasFixtureBreakpoint(debugger, scratch) && !ds::test::HasFixtureBreakpoint(debugger, scratch + 2));
         bool finalExisting = false, finalNew = false, finalLegacy = false;
         for (const auto& bp : debugger.snapshot().breakpoints) {
             finalExisting |= bp.address == scratch && bp.armed && bp.condition == "rax == 2";
@@ -1423,90 +1763,106 @@ int main() {
         CHECK(finalExisting && finalNew && finalLegacy);
         // Pausing while running restores the byte without deleting the record;
         // writes while paused are not hidden by an inactive breakpoint baseline.
-        CHECK(debugger.setBreakpointEnabledForSession(pausedMutationSession, scratch, false));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch}),false}; })));
         CHECK(waitBreakpointEnabled(debugger, scratch, false));
-        CHECK(debugger.hasBreakpoint(scratch));
-        CHECK(debugger.readMemory(scratch, &raw, 1) == 1 && raw == patched);
+        CHECK(ds::test::HasFixtureBreakpoint(debugger, scratch));
+        CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == patched);
         debugger.pause();
         CHECK(waitPaused(debugger, 2000));
         const uint8_t nativeTrap = 0xCC;
-        CHECK(debugger.writeMemory(scratch, &nativeTrap, 1) == 1);
-        CHECK(debugger.readMemoryMasked(scratch, &masked, 1) == 1 && masked == nativeTrap);
-        CHECK(debugger.setBreakpointEnabledForSession(pausedMutationSession, scratch, true));
+        CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{scratch}, &nativeTrap, 1)));
+        CHECK(debugger.readMemoryMasked(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&masked), 1}) == 1 && masked == nativeTrap);
+        const auto nativeTrapEnable=ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch}),true}; });
+        CHECK(nativeTrapEnable.terminal()&&nativeTrapEnable.id&&nativeTrapEnable.error==DebugCommandError::BreakpointConflict);
         CHECK(waitBreakpointResult(debugger, scratch, false, "native INT3", 2000));
         bool failedResumeRetained = false;
         for (const auto& bp : debugger.snapshot().breakpoints)
             if (bp.address == scratch) failedResumeRetained = !bp.enabled && bp.condition == "rax == 2";
         CHECK(failedResumeRetained);
-        CHECK(debugger.writeMemory(scratch, &patched, 1) == 1);
-        CHECK(debugger.setBreakpointEnabledForSession(pausedMutationSession, scratch, true));
+        CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{scratch}, &patched, 1)));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch}),true}; })));
         CHECK(waitBreakpointEnabled(debugger, scratch, true));
-        CHECK(debugger.readMemory(scratch, &raw, 1) == 1 && raw == 0xCC);
-        CHECK(debugger.readMemoryMasked(scratch, &masked, 1) == 1 && masked == patched);
+        CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == 0xCC);
+        CHECK(debugger.readMemoryMasked(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&masked), 1}) == 1 && masked == patched);
         // Add+pause retains the new row, whereas remove still deletes it.
-        CHECK(debugger.addBreakpointForSession(pausedMutationSession, scratch + 5, "rax == 8"));
-        CHECK(debugger.setBreakpointEnabledForSession(pausedMutationSession, scratch + 5, false));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 5} ,"rax == 8"); })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 5}),false}; })));
         CHECK(waitBreakpointEnabled(debugger, scratch + 5, false));
-        CHECK(debugger.hasBreakpoint(scratch + 5));
-        CHECK(debugger.removeBreakpointForSession(pausedMutationSession, scratch + 5));
+        CHECK(ds::test::HasFixtureBreakpoint(debugger, scratch + 5));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 5})}; })));
         CHECK(waitBreakpointCount(debugger, 3, 2000));
-        debugger.cont();
+        debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
         CHECK(waitRunning(debugger, 2000));
-        CHECK(debugger.removeBreakpointForSession(pausedMutationSession, scratch + 3));
-        CHECK(debugger.removeBreakpoint(scratch + 4));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,pausedMutationSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 3})}; })));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 4})}; })));
         CHECK(waitBreakpointCount(debugger, 1, 2000));
 
-        CHECK(debugger.removeBreakpoint(scratch));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch})}; })));
         CHECK(waitBreakpointCount(debugger, 0, 2000));
-        CHECK(debugger.readMemory(scratch, &raw, 1) == 1 && raw == patched);
+        CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == patched);
 
         const DbgSnapshot breakpointOwner = debugger.snapshot();
         const DebugTargetIdentity breakpointSession{
             breakpointOwner.pid, breakpointOwner.sessionGeneration
         };
-        CHECK(!debugger.addBreakpointForSession(
-            { breakpointOwner.pid, breakpointOwner.sessionGeneration + 1 }, scratch + 1));
-        CHECK(debugger.addBreakpointForSession(breakpointSession, scratch + 1, "rax == 1"));
+        CHECK(ds::test::BreakpointRefused(ds::test::CompleteBreakpointEdit(debugger,{ breakpointOwner.pid, breakpointOwner.sessionGeneration + 1 },[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 1}); }), DebugCommandError::SessionChanged));
+        const auto nativeTrapCreate=ds::test::CompleteBreakpointEdit(debugger,breakpointSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 1} ,"rax == 1"); });
+        CHECK(nativeTrapCreate.terminal()&&nativeTrapCreate.id&&nativeTrapCreate.error==DebugCommandError::BreakpointConflict);
         CHECK(waitBreakpointResult(debugger, scratch + 1, false, "native INT3", 2000));
-        CHECK(!debugger.hasBreakpoint(scratch + 1)); // diagnostic, never byte ownership
+        CHECK(!ds::test::HasFixtureBreakpoint(debugger, scratch + 1)); // diagnostic, never byte ownership
         CHECK(debugger.snapshot().breakpoints.size() == 1);
         CHECK(debugger.snapshot().breakpoints.front().condition == "rax == 1");
-        CHECK(!debugger.addBreakpointForSession(
-            { breakpointOwner.pid, breakpointOwner.sessionGeneration + 1 }, scratch + 1));
+        CHECK(ds::test::BreakpointRefused(ds::test::CompleteBreakpointEdit(debugger,{ breakpointOwner.pid, breakpointOwner.sessionGeneration + 1 },[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 1}); }), DebugCommandError::SessionChanged));
         CHECK(waitBreakpointResult(debugger, scratch + 1, false, "native INT3", 2000));
-        CHECK(debugger.readMemory(scratch + 1, &raw, 1) == 1 && raw == 0xCC);
-        CHECK(debugger.readMemoryMasked(scratch + 1, &masked, 1) == 1 && masked == 0xCC);
+        CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch + 1}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == 0xCC);
+        CHECK(debugger.readMemoryMasked(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch + 1}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&masked), 1}) == 1 && masked == 0xCC);
 
         // Removal retires diagnostics without restoring a fabricated displaced byte.
-        CHECK(debugger.removeBreakpointForSession(breakpointSession, scratch + 1));
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,breakpointSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 1})}; })));
         CHECK(waitBreakpointCount(debugger, 0, 2000));
-        CHECK(debugger.readMemory(scratch + 1, &raw, 1) == 1 && raw == 0xCC);
+        CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch + 1}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == 0xCC);
 
         // A corrected native-INT3 site can be retried normally. The successful
         // record replaces the old failure instead of duplicating/shadowing it.
-        CHECK(debugger.addBreakpointForSession(breakpointSession, scratch + 1));
+        const auto nativeTrapRetry=ds::test::CompleteBreakpointEdit(debugger,breakpointSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{scratch + 1}); });
+        CHECK(nativeTrapRetry.terminal()&&nativeTrapRetry.id&&nativeTrapRetry.error==DebugCommandError::BreakpointConflict);
         CHECK(waitBreakpointResult(debugger, scratch + 1, false, "native INT3", 2000));
         debugger.pause();
         CHECK(waitPaused(debugger, 2000));
         const uint8_t corrected = 0x90;
-        CHECK(debugger.writeMemory(scratch + 1, &corrected, 1) == 1);
-        CHECK(debugger.addBreakpointForSession(breakpointSession, scratch + 1));
-        CHECK(debugger.snapshot().breakpoints.empty()); // queued retry cannot expose the prior failure
-        debugger.cont();
+        CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{scratch + 1}, &corrected, 1)));
+        const auto retryId=ds::test::BreakpointIdAt(debugger.snapshot(),RuntimeVA{scratch+1});
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,breakpointSession,[&](const ds::DbgSnapshot&) { return ds::DebugSoftwareBreakpointEnabled{retryId,true}; })));
+        // Terminal success proves this exact retained row is installed now;
+        // an absent row or a replacement at the same address is not success.
+        const auto retriedBreakpoint = debugger.snapshot();
+        const bool cleanRetry = retryId.valid() && retriedBreakpoint.breakpoints.size() == 1 &&
+             retriedBreakpoint.breakpoints.front().id == retryId &&
+             retriedBreakpoint.breakpoints.front().address == scratch + 1 &&
+             retriedBreakpoint.breakpoints.front().armed && retriedBreakpoint.breakpoints.front().error.empty();
+        if (!cleanRetry) for (const auto& entry : retriedBreakpoint.breakpoints)
+            std::printf("[breakpoint-retry] address=0x%llX armed=%d error=%s\n",
+                static_cast<unsigned long long>(entry.address),entry.armed,entry.error.c_str());
+        CHECK(cleanRetry);
+        debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
+        // The breakpoint was armed before Continue admission. Its old armed
+        // snapshot cannot acknowledge execution or authorize a Running edit.
+        CHECK(waitRunning(debugger,2000));
         CHECK(waitBreakpointResult(debugger, scratch + 1, true, nullptr, 2000));
         CHECK(debugger.snapshot().breakpoints.size() == 1);
-        CHECK(debugger.hasBreakpoint(scratch + 1));
-        CHECK(debugger.readMemory(scratch + 1, &raw, 1) == 1 && raw == 0xCC);
-        CHECK(debugger.readMemoryMasked(scratch + 1, &masked, 1) == 1 && masked == corrected);
-        CHECK(debugger.removeBreakpointForSession(breakpointSession, scratch + 1));
+        CHECK(ds::test::HasFixtureBreakpoint(debugger, scratch + 1));
+        CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch + 1}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == 0xCC);
+        CHECK(debugger.readMemoryMasked(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch + 1}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&masked), 1}) == 1 && masked == corrected);
+        CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,breakpointSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 1})}; })));
         CHECK(waitBreakpointCount(debugger, 0, 2000));
-        CHECK(debugger.readMemory(scratch + 1, &raw, 1) == 1 && raw == corrected);
+        CHECK(debugger.readMemory(DebugTargetIdentity{protectionOwner.pid, protectionOwner.sessionGeneration}, RuntimeVA{scratch + 1}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&raw), 1}) == 1 && raw == corrected);
 
-        CHECK(debugger.addBreakpointForSession(breakpointSession, 1));
+        const auto unreadableCreate=ds::test::CompleteBreakpointEdit(debugger,breakpointSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{1}); });
+        CHECK(unreadableCreate.terminal()&&unreadableCreate.id&&unreadableCreate.error==DebugCommandError::DestinationUnavailable);
         CHECK(waitBreakpointResult(debugger, 1, false, "unreadable", 2000));
-        CHECK(!debugger.hasBreakpoint(1));
+        CHECK(!ds::test::HasFixtureBreakpoint(debugger, 1));
     } else {
-        debugger.cont();
+        debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
     }
 
     // Detach while running used to leave Cmd::Detach queued. Reusing the same
@@ -1523,18 +1879,14 @@ int main() {
     };
     uint64_t detachOwnedAddress = 0;
     std::string detachOwnedError;
-    const bool detachOwnedSet = debugger.setRegisterToBufferForSession(
-        generationB.pid, generationB.sessionGeneration, generationB.activeTid,
-        "rax", detachOwnedText, detachOwnedAddress, &detachOwnedError);
+    const bool detachOwnedSet = ds::test::WriteRegisterText(debugger, generationB.pauseIdentity(), "rax", detachOwnedText, detachOwnedAddress, &detachOwnedError);
     CHECK(detachOwnedSet);
     HANDLE detachOwnedProcess = static_cast<HANDLE>(
         debugger.duplicateProcessHandleForSession(
             { generationB.pid, generationB.sessionGeneration }));
     CHECK(detachOwnedProcess != nullptr);
     if (detachOwnedSet)
-        CHECK(debugger.setRegisterForSession(
-            generationB.pid, generationB.sessionGeneration,
-            "rax", generationB.regs.rax));
+        CHECK(ds::test::WriteRegister(debugger,generationB.pauseIdentity(), "rax", generationB.regs.rax));
     Sleep(250);
     CHECK(debugger.snapshot().state == DbgState::Paused);
     debugger.detach();
@@ -1585,43 +1937,46 @@ int main() {
 
             if (callAddress && leafAddress && dataAddress && stopAddress) {
                 const DebugTargetIdentity fixtureSession{ initial.pid, initial.sessionGeneration };
-                CHECK(!debugger.addBreakpointForSession(
-                    { initial.pid, initial.sessionGeneration + 1 }, callAddress));
-                CHECK(debugger.addBreakpointForSession(fixtureSession, callAddress));
-                debugger.cont();
+                DWORD workerTids[2]{};
+                const auto workerIdsAddress = remoteAddress(initial,g_fixtureWorkerTids);
+                const bool workerIdsKnown = workerIdsAddress && debugger.readMemory(fixtureSession, RuntimeVA{workerIdsAddress}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(workerTids), sizeof(workerTids)}) == sizeof(workerTids) &&
+                    workerTids[0] && workerTids[1] && workerTids[0] != workerTids[1];
+                CHECK(workerIdsKnown);
+                // A success-only RunTo cannot promise arrival while another
+                // worker is allowed to hit its starting user breakpoint. Own
+                // the second worker's increment BEFORE arming the first CALL,
+                // so no competing CALL exception has already been queued.
+                FixtureOwnedThreadSuspension runToPeer(debugger,fixtureSession);
+                const bool runToPeerHeld = workerIdsKnown && runToPeer.acquire(workerTids[1]);
+                CHECK(runToPeerHeld);
+                std::printf("[runto-peer-scope] owner=%lu peer=%lu verified increment=%u\n",
+                    workerTids[0],workerTids[1],runToPeerHeld ? 1u : 0u);
+                if (runToPeerHeld) {
+                CHECK(ds::test::BreakpointRefused(ds::test::CompleteBreakpointEdit(debugger,{ initial.pid, initial.sessionGeneration + 1 },[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{callAddress}); }), DebugCommandError::SessionChanged));
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,fixtureSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{callAddress}); })));
+                debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
                 CHECK(waitSoftwareStop(debugger, callAddress, 1, 5000));
                 const uint32_t stepOverOwner = debugger.snapshot().activeTid;
                 CHECK(stepOverOwner != 0);
+                CHECK(stepOverOwner == workerTids[0] && fixtureThreadFrozen(debugger,workerTids[1]));
                 const DbgSnapshot runToOwner = debugger.snapshot();
-                std::string runToError;
                 constexpr uint64_t checkedRunToToken = UINT64_C(0xA117);
-                CHECK(!debugger.runToCursorForSession(
-                    { runToOwner.pid, runToOwner.sessionGeneration + 1 },
-                    stepOverOwner, callReturn, checkedRunToToken,
-                    &runToError));
-                CHECK(!runToError.empty());
-                CHECK(!debugger.runToCursorForSession(
-                    { runToOwner.pid, runToOwner.sessionGeneration },
-                    stepOverOwner ^ 0x80000000u, callReturn,
-                    checkedRunToToken, &runToError));
-                CHECK(!runToError.empty());
-                CHECK(!debugger.runToCursorForSession(
-                    { runToOwner.pid, runToOwner.sessionGeneration },
-                    stepOverOwner, dataAddress, checkedRunToToken,
-                    &runToError));
-                CHECK(!runToError.empty());
-                debugger.runToCursor(1); // unmapped: debug-thread arming must fail closed
-                CHECK(waitPausedEvent(debugger, "run to cursor failed", 2000));
+                auto wrongRunToPause = runToOwner.pauseIdentity();
+                ++wrongRunToPause.target.sessionGeneration;
+                CHECK(debugger.submit(DebugRunToRequest{wrongRunToPause, RuntimeVA{callReturn}, checkedRunToToken}).error == DebugCommandError::SessionChanged);
+                wrongRunToPause = runToOwner.pauseIdentity(); wrongRunToPause.tid ^= 0x80000000u;
+                CHECK(debugger.submit(DebugRunToRequest{wrongRunToPause, RuntimeVA{callReturn}, checkedRunToToken}).error == DebugCommandError::ThreadChanged);
+                CHECK(debugger.submit(DebugRunToRequest{runToOwner.pauseIdentity(), RuntimeVA{dataAddress}, checkedRunToToken}).error == DebugCommandError::DestinationUnavailable);
+                CHECK(debugger.submit(DebugRunToRequest{runToOwner.pauseIdentity(), RuntimeVA{1}, checkedRunToToken}).error == DebugCommandError::DestinationUnavailable);
                 const DbgSnapshot failedRunTo = debugger.snapshot();
                 CHECK(failedRunTo.state == DbgState::Paused);
                 CHECK(failedRunTo.regs.rip == callAddress);
                 CHECK(failedRunTo.activeTid == stepOverOwner);
-                CHECK(failedRunTo.lastEvent.find("target remains paused") != std::string::npos);
-                CHECK(debugger.runToCursorForSession(
-                    { runToOwner.pid, runToOwner.sessionGeneration },
-                    stepOverOwner, callReturn, checkedRunToToken,
-                    &runToError));
-                CHECK(runToError.empty());
+                CHECK(failedRunTo.pauseIdentity() == runToOwner.pauseIdentity());
+                auto staleRunToPause = runToOwner.pauseIdentity(); ++staleRunToPause.stopGeneration;
+                CHECK(debugger.submit(DebugRunToRequest{staleRunToPause, RuntimeVA{callReturn}, checkedRunToToken}).error == DebugCommandError::StopChanged);
+                const auto runToAdmission = debugger.submit(DebugRunToRequest{failedRunTo.pauseIdentity(), RuntimeVA{callReturn}, checkedRunToToken});
+                CHECK(runToAdmission);
                 uint64_t queuedRunToRevision = 0;
                 CheckedRunToState queuedRunToState =
                     CheckedRunToState::None;
@@ -1631,7 +1986,7 @@ int main() {
                         queuedRunTo.checkedRunTo.revision;
                     queuedRunToState = queuedRunTo.checkedRunTo.state;
                     CHECK(queuedRunTo.checkedRunTo.requestToken ==
-                          checkedRunToToken);
+                          runToAdmission.id);
                     CHECK(queuedRunTo.checkedRunTo.revision != 0);
                     CHECK(queuedRunTo.checkedRunTo.target.pid ==
                           runToOwner.pid);
@@ -1649,18 +2004,19 @@ int main() {
                 const bool checkedRunToArrived = waitPausedAt(debugger, callReturn, 5000, stepOverOwner);
                 if (!checkedRunToArrived) {
                     const DbgSnapshot failed = debugger.snapshot();
-                    std::printf("[diag] checked RunTo state=%u tid=%u expectedTid=%u rip=0x%llX expectedRip=0x%llX outcome=%u error=%s event=%s\n",
+                    std::printf("[diag] checked RunTo state=%u tid=%u expectedTid=%u rip=0x%llX expectedRip=0x%llX outcome=%u error=%s event=%s exception=0x%08X at=0x%llX\n",
                         static_cast<unsigned>(failed.state), failed.activeTid, stepOverOwner,
                         static_cast<unsigned long long>(failed.regs.rip),
                         static_cast<unsigned long long>(callReturn),
                         static_cast<unsigned>(failed.checkedRunTo.state),
-                        failed.checkedRunTo.error.c_str(), failed.lastEvent.c_str());
+                        failed.checkedRunTo.error.c_str(), failed.lastEvent.c_str(), failed.exceptionCode,
+                        static_cast<unsigned long long>(failed.exceptionAddress));
                 }
                 CHECK(checkedRunToArrived);
                 {
                     const DbgSnapshot hitRunTo = debugger.snapshot();
                     CHECK(hitRunTo.checkedRunTo.requestToken ==
-                          checkedRunToToken);
+                          runToAdmission.id);
                     CHECK(hitRunTo.checkedRunTo.state ==
                           CheckedRunToState::Hit);
                     CHECK(hitRunTo.checkedRunTo.revision != 0);
@@ -1670,17 +2026,48 @@ int main() {
                         CHECK(hitRunTo.checkedRunTo.revision >
                               queuedRunToRevision);
                     CHECK(hitRunTo.checkedRunTo.error.empty());
+                    CHECK(hitRunTo.checkedRunTo.hitPause.valid());
+                    CHECK(hitRunTo.checkedRunTo.hitPause == hitRunTo.pauseIdentity());
+                    const auto completion = debugger.observe(runToAdmission.id);
+                    CHECK(completion.terminal() && completion.outcome == DebugCommandOutcome::Succeeded);
+                    CHECK(completion.stop == hitRunTo.pauseIdentity());
+                    CHECK(completion.effect == DebugCommandEffect::ExecutionResumed);
+                    CHECK(std::get<DebugRunToRequest>(completion.request).correlation == checkedRunToToken);
                 }
 
                 uint8_t physical = 0, logical = 0;
-                CHECK(debugger.readMemory(callAddress, &physical, 1) == 1 &&
+                CHECK(debugger.readMemory(fixtureSession, RuntimeVA{callAddress}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&physical), 1}) == 1 &&
                       physical == 0xCC); // user bp re-armed after the owner returned
-                CHECK(debugger.readMemoryMasked(callAddress, &logical, 1) == 1 &&
+                CHECK(debugger.readMemoryMasked(fixtureSession, RuntimeVA{callAddress}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&logical), 1}) == 1 &&
                       logical == 0xE8);
 
-                CHECK(debugger.removeBreakpoint(callAddress));
-                CHECK(debugger.addBreakpoint(leafAddress));
-                debugger.cont();
+                // Ordinary RunTo retains the existing supported trace-owner
+                // transfer; experiment RunTo requires an exclusive destination.
+                CHECK(debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()}));
+                CHECK(waitSoftwareStop(debugger, callAddress, 2, 5000));
+                CHECK(ds::test::ObserverSucceeded(ds::test::CompleteTraceStart(debugger,fixtureSession, {callReturn})));
+                bool traceArmed = false;
+                for (int elapsed = 0; elapsed < 4000; elapsed += 5) {
+                    if (debugger.traceCoverageSnapshot().armedSites == 1) { traceArmed = true; break; }
+                    Sleep(5);
+                }
+                CHECK(traceArmed);
+                const auto tracePause = debugger.snapshot().pauseIdentity();
+                CHECK(debugger.submit(DebugRunToRequest{tracePause,RuntimeVA{callReturn}}).error == DebugCommandError::BreakpointConflict);
+                const auto sharedRunTo = debugger.submit(DebugRunToRequest{tracePause,RuntimeVA{callReturn},0,
+                    DebugRunToSharing::AllowSupportedOwners});
+                CHECK(sharedRunTo);
+                CHECK(waitPausedAt(debugger,callReturn,5000,tracePause.tid));
+                const auto sharedCompletion = debugger.observe(sharedRunTo.id);
+                CHECK(sharedCompletion.terminal() && sharedCompletion.outcome == DebugCommandOutcome::Succeeded);
+                CHECK(sharedCompletion.stop == debugger.snapshot().pauseIdentity());
+                CHECK(ds::test::ObserverSucceeded(ds::test::CompleteObserver(debugger,fixtureSession, DebugObserverOperation::TraceStop)));
+                }
+                CHECK(runToPeer.release()); // restore both hot workers for the remaining multithread checks
+
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{callAddress})}; })));
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{leafAddress}); })));
+                debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
                 const bool leafStopped = waitSoftwareStop(debugger, leafAddress, 1, 5000);
                 if (!leafStopped) {
                     DWORD exitCode = STILL_ACTIVE;
@@ -1695,15 +2082,16 @@ int main() {
                 CHECK(leafStopped);
                 const uint32_t stepOutOwner = debugger.snapshot().activeTid;
                 CHECK(stepOutOwner != 0);
-                debugger.stepOut();
+                debugger.submit(DebugExecutionRequest{DebugExecutionCommand::StepOut, debugger.snapshot().pauseIdentity()});
                 CHECK(waitPausedAt(debugger, callReturn, 5000, stepOutOwner));
 
-                CHECK(debugger.removeBreakpoint(leafAddress));
-                CHECK(!debugger.addHardwareBreakpointForSession(
-                    { initial.pid, initial.sessionGeneration + 1 }, callAddress, HwKind::Execute, 1));
-                CHECK(debugger.addHardwareBreakpointForSession(
-                    fixtureSession, callAddress, HwKind::Execute, 1));
-                debugger.cont();
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{leafAddress})}; })));
+                const auto hardwareStale=debugger.submit(ds::test::HardwareRequest(debugger,
+                    {initial.pid,initial.sessionGeneration+1},[&](const auto& owner){return ds::test::HardwareCreate(owner,RuntimeVA{callAddress});}));
+                CHECK(!hardwareStale&&hardwareStale.error==DebugCommandError::SessionChanged);
+                CHECK(ds::test::HardwareSucceeded(ds::test::CompleteHardwareEdit(debugger,fixtureSession,
+                    [&](const auto& owner){return ds::test::HardwareCreate(owner,RuntimeVA{callAddress});})));
+                debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
                 CHECK(waitPausedAt(debugger, callAddress, 5000));
                 const DbgSnapshot hardwareStop = debugger.snapshot();
                 CHECK(hardwareStop.lastEvent.find("hw breakpoint") != std::string::npos);
@@ -1713,24 +2101,77 @@ int main() {
                     CHECK(hardwareStop.hwBreakpoints.front().kind == HwKind::Execute);
                     CHECK(hardwareStop.hwBreakpoints.front().size == 1);
                 }
-                CHECK(debugger.removeHardwareBreakpoint(callAddress));
-                debugger.cont();
+                const auto removal=ds::test::CompleteHardwareEdit(debugger,fixtureSession,
+                    [&](const auto& owner){return ds::test::HardwareRemove(owner,RuntimeVA{callAddress});});
+                CHECK(ds::test::HardwareSucceeded(removal));
+                // A peer may have trapped before the first event froze the
+                // process. Removing the slot preserves that old cause; drain
+                // only its exact retired-slot event before expecting Running.
+                const size_t retained=removal.hardwareResult?removal.hardwareResult->retainedCauseThreads:0;
+                CHECK(debugger.snapshot().retainedHardwareCauseThreads==retained);
+                std::vector<DebugThreadIdentity> drained;
+                drained.reserve(retained);
+                const auto resume=debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
+                CHECK(resume);
+                const auto settleRemovedCauses=[&] {
+                    uint64_t resumedStop=hardwareStop.stopGeneration;
+                    for(unsigned elapsed=0;elapsed<8000;elapsed+=5) {
+                        const auto current=debugger.snapshot();
+                        if(!DebugTargetIdentityMatches({current.pid,current.sessionGeneration},fixtureSession))return false;
+                        if(current.state==DbgState::Running&&!current.retainedHardwareCauseThreads)
+                            return drained.size()==retained;
+                        if(current.state==DbgState::Paused&&current.stopGeneration!=resumedStop) {
+                            const auto& event=current.hardwareEvent;
+                            if(!event||!event->complete||!event->retained||!event->retiredSlots||
+                               event->userSlots||event->actionSlots||event->unknownSlots||event->unmatchedStatus||
+                               !removal.hardwareResult||event->session!=removal.hardwareResult->session||
+                               event->thread.tid!=current.activeTid||event->retained->thread!=event->thread||
+                               event->retained->session!=event->session||
+                               event->retained->stopGeneration!=hardwareStop.stopGeneration||
+                               hardwareStop.hwBreakpoints.size()!=1||drained.size()>=retained)return false;
+                            const auto& removed=hardwareStop.hwBreakpoints.front();
+                            const auto& cause=*event->retained;
+                            if((cause.rawStatus&debugger_detail::kHardwareStatusMask)!=event->retiredSlots)return false;
+                            if(std::any_of(drained.begin(),drained.end(),[&](const auto& thread){return thread==event->thread;}))return false;
+                            if(std::none_of(hardwareStop.threads.begin(),hardwareStop.threads.end(),[&](const auto& thread){return thread.identity(fixtureSession)==event->thread;}))return false;
+                            for(size_t slot=0;slot<cause.slots.size();++slot)if(event->retiredSlots&(1u<<slot)) {
+                                const auto& oldSlot=cause.slots[slot];
+                                if(!oldSlot.known||oldSlot.actionOwner||oldSlot.breakpoint!=removed.id||
+                                   oldSlot.configurationRevision!=removed.configurationRevision||
+                                   oldSlot.specification.address!=RuntimeVA{callAddress}||
+                                   oldSlot.specification.kind!=HwKind::Execute||oldSlot.specification.size!=1||
+                                   oldSlot.specification.binding!=removed.binding)return false;
+                            }
+                            drained.push_back(event->thread);
+                            resumedStop=current.stopGeneration;
+                            if(!debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue,current.pauseIdentity()}))return false;
+                        } else if(current.state!=DbgState::Running&&current.state!=DbgState::Paused)return false;
+                        Sleep(5);
+                    }
+                    return false;
+                };
+                const bool causesSettled=resume&&settleRemovedCauses();
+                if(!causesSettled) {
+                    const auto failed=debugger.snapshot();
+                    std::printf("[hardware-cause-drain] captured=%zu drained=%zu pending=%zu state=%u event=%s\\n",
+                        retained,drained.size(),failed.retainedHardwareCauseThreads,static_cast<unsigned>(failed.state),failed.lastEvent.c_str());
+                }
+                CHECK(causesSettled);
+                std::printf("[hardware-cause-drain] captured=%zu drained=%zu\\n",retained,drained.size());
                 CHECK(waitRunning(debugger, 2000));
 
                 const LONG dataPatch = 0x2468ACE;
-                CHECK(debugger.writeMemoryForSession(
-                          initial.pid, initial.sessionGeneration, dataAddress,
-                          &dataPatch, sizeof(dataPatch)) == sizeof(dataPatch));
+                CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot(), {initial.pid, initial.sessionGeneration}), RuntimeVA{dataAddress}, &dataPatch, sizeof(dataPatch))));
                 LONG dataRead = 0;
-                CHECK(debugger.readMemory(dataAddress, &dataRead, sizeof(dataRead)) ==
+                CHECK(debugger.readMemory(fixtureSession, RuntimeVA{dataAddress}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&dataRead), sizeof(dataRead)}) ==
                       sizeof(dataRead) && dataRead == dataPatch);
                 CHECK(debugger.snapshot().state == DbgState::Running);
 
                 debugger.pause();
                 CHECK(waitPaused(debugger, 3000));
                 const LONG stop = 1;
-                CHECK(debugger.writeMemory(stopAddress, &stop, sizeof(stop)) == sizeof(stop));
-                debugger.cont();
+                CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot()), RuntimeVA{stopAddress}, &stop, sizeof(stop))));
+                CHECK(debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()}));
                 CHECK(waitTerminated(debugger, 8000));
             }
         }
@@ -1770,9 +2211,9 @@ int main() {
                 // before either hot worker resumes. One-shot hits stay invisible
                 // and each pristine instruction remains executable afterwards.
                 for (int iteration = 0; iteration < 4; ++iteration) {
-                    CHECK(debugger.startTraceCoverageForSession(traceSession,
-                        {call, leaf, call + 5}));
-                    debugger.cont();
+                    CHECK(ds::test::ObserverSucceeded(ds::test::CompleteTraceStart(debugger,traceSession,
+                        {call, leaf, call + 5})));
+                    CHECK(debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()}));
                     bool traced = false;
                     for (int elapsed = 0; elapsed < 4000; elapsed += 5) {
                         const auto coverage = debugger.traceCoverageSnapshot();
@@ -1800,15 +2241,15 @@ int main() {
                     if (!traced) break;
                     debugger.pause();
                     CHECK(waitPaused(debugger, 3000));
-                    CHECK(debugger.stopTraceCoverageForSession(traceSession));
+                    CHECK(ds::test::ObserverSucceeded(ds::test::CompleteObserver(debugger,traceSession, DebugObserverOperation::TraceStop)));
                     uint8_t actualCall = 0;
-                    CHECK(debugger.readMemory(call, &actualCall, 1) == 1 && actualCall == 0xE8);
+                    CHECK(debugger.readMemory(traceSession, RuntimeVA{call}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&actualCall), 1}) == 1 && actualCall == 0xE8);
                     CHECK(debugger.traceCoverageSnapshot().blockHitTotal >= 3);
                 }
 
-                CHECK(debugger.startTraceCoverageForSession(
-                    {owner.pid, owner.sessionGeneration}, {call, leaf, call + 5}));
-                debugger.cont();
+                CHECK(ds::test::ObserverSucceeded(ds::test::CompleteTraceStart(debugger,
+                    {owner.pid, owner.sessionGeneration}, {call, leaf, call + 5})));
+                CHECK(debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()}));
                 const ULONGLONG deadline = GetTickCount64() + 4000;
                 bool sawHit = false;
                 do {
@@ -1854,34 +2295,39 @@ int main() {
     // The original instruction should run once with no spurious transition
     // pause and no attempt to re-arm the now-retired internal probe.
     error.clear();
-    CHECK(launchSelf(debugger, self, error, "4"));
+    NetworkFixtureRelease sharedNetworkRelease;
+    CHECK(sharedNetworkRelease.event != nullptr);
+    CHECK(launchSelf(debugger, self, error, "4", sharedNetworkRelease.name.c_str()));
     CHECK(waitPaused(debugger, 8000));
     if (debugger.snapshot().state == DbgState::Paused) {
         const uint64_t sharedWinHttpSend = remoteSystemExport(
             debugger.snapshot(), "winhttp.dll", "WinHttpSendRequest");
         CHECK(sharedWinHttpSend != 0);
-        debugger.startNetworkObservation();
+        const auto networkOwner=debugger.snapshot();
+        CHECK(ds::test::ObserverSucceeded(ds::test::AwaitObserver(debugger,debugger.submit(
+            ds::test::ObserverRequest(networkOwner,{networkOwner.pid,networkOwner.sessionGeneration},DebugObserverOperation::NetworkStart)))));
         if (sharedWinHttpSend) {
-            CHECK(debugger.addBreakpoint(sharedWinHttpSend));
-            debugger.cont();
+            CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{sharedWinHttpSend}); })));
+            CHECK(debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()}));
             const bool parked = waitSoftwareStop(
                 debugger, sharedWinHttpSend, 1, 8000);
             CHECK(parked);
             if (parked) {
                 const auto owner = debugger.snapshot();
                 const DebugTargetIdentity target{owner.pid, owner.sessionGeneration};
-                CHECK(debugger.setBreakpointEnabledForSession(target, sharedWinHttpSend, false));
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{sharedWinHttpSend}),false}; })));
                 CHECK(waitBreakpointEnabled(debugger, sharedWinHttpSend, false));
-                CHECK(debugger.hasBreakpoint(sharedWinHttpSend));
+                CHECK(ds::test::HasFixtureBreakpoint(debugger, sharedWinHttpSend));
                 CHECK(debugger.snapshot().regs.rip == sharedWinHttpSend);
-                CHECK(debugger.setBreakpointEnabledForSession(target, sharedWinHttpSend, true));
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{sharedWinHttpSend}),true}; })));
                 CHECK(waitBreakpointEnabled(debugger, sharedWinHttpSend, true));
                 CHECK(debugger.snapshot().regs.rip == sharedWinHttpSend);
-                CHECK(debugger.setBreakpointEnabledForSession(target, sharedWinHttpSend, false));
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,target,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{sharedWinHttpSend}),false}; })));
                 CHECK(waitBreakpointEnabled(debugger, sharedWinHttpSend, false));
-                CHECK(debugger.removeBreakpoint(sharedWinHttpSend));
-                debugger.stopNetworkObservation();
-                debugger.cont();
+                CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{sharedWinHttpSend})}; })));
+                CHECK(ds::test::ObserverSucceeded(ds::test::CompleteObserver(debugger,target,DebugObserverOperation::NetworkStop)));
+                CHECK(debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()}));
+                CHECK(sharedNetworkRelease.signal());
                 const bool completedWithoutTransitionPause =
                     waitTerminated(debugger, 15000);
                 if (!completedWithoutTransitionPause) {
@@ -1895,13 +2341,34 @@ int main() {
             }
         }
     }
+    CHECK(sharedNetworkRelease.signal());
     debugger.detach();
 
     // Guided network observation must remain invisible to the analyst's normal
     // breakpoint list while collecting a complete local hosted-reply exchange.
     error.clear();
-    CHECK(launchSelf(debugger, self, error, "4"));
-    CHECK(waitPaused(debugger, 8000));
+    NetworkFixtureRelease observedNetworkRelease;
+    CHECK(observedNetworkRelease.event != nullptr);
+    const auto observationLaunchStarted = GetTickCount64();
+    CHECK(launchSelf(debugger, self, error, "4", observedNetworkRelease.name.c_str()));
+    const bool observationPaused = waitPaused(debugger, 8000);
+    if (!observationPaused) {
+        const auto failed = debugger.snapshot();
+        const auto lifecycle = debugger.lifecycleSnapshot();
+        DWORD nativeExit = STILL_ACTIVE;
+        bool exitKnown = false;
+        if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,failed.pid)) {
+            exitKnown = GetExitCodeProcess(process,&nativeExit) != FALSE;
+            CloseHandle(process);
+        }
+        std::printf("[diag] guided-network initial pause failed elapsed=%llu state=%u pid=%u session=%llu epoch=%llu stop=%llu tid=%u valid=%u rip=0x%llX modules=%zu threads=%zu cleanup=%u lifecycleBusy=%u exitKnown=%u exit=%lu event=%s mutation=%s launch=%s\n",
+            static_cast<unsigned long long>(GetTickCount64()-observationLaunchStarted),static_cast<unsigned>(failed.state),failed.pid,
+            static_cast<unsigned long long>(failed.sessionGeneration),static_cast<unsigned long long>(failed.controlEpoch),
+            static_cast<unsigned long long>(failed.stopGeneration),failed.activeTid,failed.registersValid ? 1u : 0u,
+            static_cast<unsigned long long>(failed.regs.rip),failed.modules.size(),failed.threads.size(),failed.cleanupOnly ? 1u : 0u,
+            lifecycle.busy ? 1u : 0u,exitKnown ? 1u : 0u,nativeExit,failed.lastEvent.c_str(),failed.mutationError.c_str(),error.c_str());
+    }
+    CHECK(observationPaused);
     char observationTemp[MAX_PATH]{};
     char observationLog[MAX_PATH]{};
     const DWORD observationTempLength = GetTempPathA(MAX_PATH, observationTemp);
@@ -1909,11 +2376,15 @@ int main() {
         observationTempLength < MAX_PATH &&
         GetTempFileNameA(observationTemp, "dsn", 0, observationLog) != 0;
     CHECK(observationLogReady);
+    const auto observationLogDroppedBefore = debugger.netCaptureLogStatus().droppedRecords;
+    CHECK(observationLogDroppedBefore == 0); // no earlier fixture opened a network log
     if (observationLogReady)
         CHECK(debugger.setNetCaptureLogFile(observationLog, false, &error));
     if (debugger.snapshot().state == DbgState::Paused) {
-        debugger.startNetworkObservation();
-        debugger.cont();
+        const auto networkOwner=debugger.snapshot();
+        CHECK(ds::test::ObserverSucceeded(ds::test::AwaitObserver(debugger,debugger.submit(
+            ds::test::ObserverRequest(networkOwner,{networkOwner.pid,networkOwner.sessionGeneration},DebugObserverOperation::NetworkStart)))));
+        CHECK(debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()}));
         NetworkObservation observation;
         for (int elapsed = 0; elapsed < 12000; elapsed += 10) {
             observation = debugger.networkObservationSnapshot();
@@ -2213,14 +2684,42 @@ int main() {
               inetConnectSequence < inetRequestSequence &&
               inetRequestSequence < inetSendSequence &&
               inetSendSequence < inetReadSequence);
+        CHECK(observedNetworkRelease.signal());
         CHECK(waitTerminated(debugger, 12000));
-        debugger.startNetworkObservation();
+        CHECK(!debugger.netTapEnabled());
+        CHECK(!debugger.networkObservationSnapshot().coverage.requested);
+        const auto terminatedOwner=debugger.snapshot();
+        CHECK(!debugger.submit(ds::test::ObserverRequest(terminatedOwner,
+            {terminatedOwner.pid,terminatedOwner.sessionGeneration},DebugObserverOperation::NetworkStart)));
         CHECK(!debugger.netTapEnabled());
         CHECK(!debugger.networkObservationSnapshot().coverage.requested);
     }
     debugger.closeNetCaptureLogFile();
     if (observationLogReady) {
+        // This fixture owns the only open/close generation. Close is queued;
+        // only the writer clears draining after fclose for that generation.
+        // Empty queue counts alone do not prove in-flight I/O has finished.
+        bool logClosed = false;
+        NetCaptureLogStatus logStatus;
+        for (int elapsed = 0; elapsed < 5000; elapsed += 5) {
+            logStatus = debugger.netCaptureLogStatus();
+            if (!logStatus.enabled && !logStatus.opening && !logStatus.draining &&
+                !logStatus.queuedRecords && !logStatus.queuedBytes) { logClosed = true; break; }
+            Sleep(5);
+        }
+        if (!logClosed || !logStatus.error.empty() || logStatus.droppedRecords != observationLogDroppedBefore)
+            std::printf("[diag] network log close path=%s complete=%u enabled=%u opening=%u draining=%u queued=%zu bytes=%zu dropped=%llu previousDropped=%llu error=%s\n",
+                observationLog,logClosed ? 1u : 0u,logStatus.enabled ? 1u : 0u,
+                logStatus.opening ? 1u : 0u,logStatus.draining ? 1u : 0u,
+                logStatus.queuedRecords,logStatus.queuedBytes,
+                static_cast<unsigned long long>(logStatus.droppedRecords),
+                static_cast<unsigned long long>(observationLogDroppedBefore),logStatus.error.c_str());
+        CHECK(logClosed);
+        CHECK(logStatus.error.empty());
+        CHECK(logStatus.droppedRecords == 0);
         std::ifstream typedLog(observationLog, std::ios::binary);
+        CHECK(typedLog.is_open());
+        if (!typedLog.is_open()) std::printf("[diag] network log readback open failed path=%s errno=%d\n",observationLog,errno);
         const std::string typedLogText((std::istreambuf_iterator<char>(typedLog)),
                                        std::istreambuf_iterator<char>());
         CHECK(typedLogText.find(
@@ -2233,8 +2732,11 @@ int main() {
         CHECK(typedLogText.find("path=/wininet-check") != std::string::npos);
         CHECK(typedLogText.find("serial=wininet-query") != std::string::npos);
         typedLog.close();
-        CHECK(DeleteFileA(observationLog) != FALSE);
+        const bool logDeleted = DeleteFileA(observationLog) != FALSE;
+        if (!logDeleted) std::printf("[diag] network log deletion failed path=%s win32=%lu\n",observationLog,GetLastError());
+        CHECK(logDeleted);
     }
+    CHECK(observedNetworkRelease.signal());
     debugger.detach();
 
     // A last-chance fault must remain inspectable before the default
@@ -2242,7 +2744,7 @@ int main() {
     error.clear();
     CHECK(launchSelf(debugger, self, error, "2"));
     CHECK(waitPaused(debugger, 8000));
-    debugger.cont();
+    CHECK(debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()}));
     CHECK(waitSecondChance(debugger, 4000));
     const DbgSnapshot crash = debugger.snapshot();
     CHECK(crash.exceptionCode == EXCEPTION_ACCESS_VIOLATION);
@@ -2253,6 +2755,7 @@ int main() {
     checkExecutionHistoryFixture(self);
     checkFailedDetachRecovery(self);
     checkBacktraceLiveFixture(self);
+    checkActionCaptureFixture(self);
 
     if (g_fail) {
         std::printf("%d CHECK(s) FAILED\n", g_fail);

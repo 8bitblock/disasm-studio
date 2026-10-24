@@ -162,6 +162,8 @@ enum class ProcessMemoryWriteCode : uint8_t {
     VerificationFailed,
     ProtectionRestoreFailed,
     RollbackFailed,
+    DebuggerOwned,
+    MutationBusy,
 };
 
 struct ProcessMemoryWriteResult {

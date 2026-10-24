@@ -151,6 +151,7 @@ static void fillTypedSemantics(const ZydisDecodedInstruction& insn,
                 break;
             case ZYDIS_OPERAND_TYPE_MEMORY:
                 typed.kind = OperandKind::Memory;
+                typed.addressWidthBits = insn.address_width;
                 typed.segmentRegister = normalizedRegisterName(op.mem.segment);
                 typed.baseRegister = normalizedRegisterName(op.mem.base);
                 typed.indexRegister = normalizedRegisterName(op.mem.index);

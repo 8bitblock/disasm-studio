@@ -21,6 +21,8 @@ namespace ds {
 // deterministic "chat with the binary" Q&A box. No model dependency — the reasoning
 // is grounded in the static evidence and honest about its confidence.
 class CortexTab final : public ITab {
+    friend struct CortexUiFixtureAccess;
+    friend struct AnalysisCaptureUiFixtureAccess;
 public:
     CortexTab();
     ~CortexTab() override;
@@ -30,8 +32,9 @@ public:
 
 private:
     void analyze(AppContext& ctx);          // queue the pipeline on the owned worker
-    void pumpAnalysis(AppContext& ctx);     // bounded snapshot staging + result adoption
+    void pumpAnalysis(AppContext& ctx);     // cancellation + exact-identity result adoption
     void cancelAnalysis();
+    bool analysisRunning() const;
     void ask(AppContext& ctx, const std::string& q);
     void renderBehaviors(AppContext& ctx);
     void renderFunctions(AppContext& ctx);
