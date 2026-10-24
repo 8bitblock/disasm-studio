@@ -386,13 +386,15 @@ static bool deserializeTypeRegistry(const Value& root, TypeRegistry& output) {
 }
 
 std::string SerializeProject(const ProjectState& st) {
+    if (!ValidateInvestigationNotebook(st.investigations, st.hash))
+        throw std::invalid_argument("Invalid investigation notebook or evidence ownership");
     if (st.gmlBreakpoints.size() > kGmlMaxBreakpoints || st.gmlWatches.size() > kGmlMaxWatches)
         throw std::invalid_argument("GML project records exceed persistence limits");
     std::string typeError;
     if (!ValidateTypeRegistry(st.typeRegistry, &typeError))
         throw std::invalid_argument("Invalid type workbench: " + typeError);
     Value root = Value::Obj();
-    root.set("version",        Value::Int(5));
+    root.set("version",        Value::Int(6));
     root.set("hash",           Value::Str(hexU64(st.hash)));
     root.set("binaryPath",     Value::Str(st.binaryPath));
     root.set("arch",           Value::Str(st.arch));
@@ -403,6 +405,29 @@ std::string SerializeProject(const ProjectState& st) {
     root.set("lastCursor",     Value::Str(hexU64(st.lastCursor)));
     root.set("lastCursorValid",Value::Bool(st.lastCursorValid));
     root.set("notes",          Value::Str(st.notes));
+    if (!st.investigations.empty()) {
+        Value entries = Value::Arr();
+        for (const auto& entry : st.investigations) {
+            Value record = Value::Obj();
+            record.set("id", Value::Str(hexU64(entry.id)));
+            record.set("question", Value::Str(entry.question));
+            record.set("hypothesis", Value::Str(entry.hypothesis));
+            record.set("verification", Value::Str(entry.verification));
+            record.set("verdict", Value::Int(static_cast<int>(entry.verdict)));
+            Value evidence = Value::Arr();
+            for (const auto& item : entry.evidence) {
+                Value support = Value::Obj();
+                support.set("hash", Value::Str(hexU64(item.projectHash)));
+                support.set("address", Value::Str(hexU64(item.address)));
+                support.set("label", Value::Str(item.label));
+                support.set("bytes", Value::Str(bytesToHex(item.bytes)));
+                evidence.push(std::move(support));
+            }
+            record.set("evidence", std::move(evidence));
+            entries.push(std::move(record));
+        }
+        root.set("investigations", std::move(entries));
+    }
     if (!st.typeRegistry.empty()) root.set("typeRegistry", serializeTypeRegistry(st.typeRegistry));
 
     if (st.rawMappingSaved) {
@@ -679,7 +704,7 @@ static bool DeserializeProjectImpl(const std::string& text, ProjectState& out) {
     int version = 1; // pre-versioned development sidecars use the v1 schema.
     if (const Value* value = root.find("version")) {
         if (!value->isNum() || !std::isfinite(value->num) ||
-            value->num != std::floor(value->num) || value->num < 1.0 || value->num > 5.0)
+            value->num != std::floor(value->num) || value->num < 1.0 || value->num > 6.0)
             return false;
         version = static_cast<int>(value->num);
     }
@@ -695,6 +720,37 @@ static bool DeserializeProjectImpl(const std::string& text, ProjectState& out) {
         !optionalBoundedString(root, "notes", st.notes, kProjectJsonStringTokenBytes) ||
         !optionalInt64(root, "lastOpenedUnix", st.lastOpenedUnix))
         return false;
+    if (const Value* entries = root.find("investigations")) {
+        if (!entries->isArr() || entries->arr.size() > kNotebookMaxEntries) return false;
+        for (const auto& record : entries->arr) {
+            NotebookEntry entry;
+            uint32_t verdict = 0;
+            if (!record.isObj() || !record.find("id") ||
+                !optionalHexField(record, "id", entry.id) ||
+                !optionalBoundedString(record, "question", entry.question, kNotebookQuestionBytes) ||
+                !optionalBoundedString(record, "hypothesis", entry.hypothesis, kNotebookTextBytes) ||
+                !optionalBoundedString(record, "verification", entry.verification, kNotebookTextBytes) ||
+                !optionalU32(record, "verdict", verdict) ||
+                verdict > static_cast<uint32_t>(NotebookVerdict::Inconclusive))
+                return false;
+            entry.verdict = static_cast<NotebookVerdict>(verdict);
+            const Value* evidence = record.find("evidence");
+            if (!evidence || !evidence->isArr() || evidence->arr.size() > kNotebookMaxEvidence) return false;
+            for (const auto& support : evidence->arr) {
+                NotebookEvidence item;
+                const Value* bytes = support.find("bytes");
+                if (!support.isObj() || !support.find("hash") || !support.find("address") ||
+                    !optionalHexField(support, "hash", item.projectHash) ||
+                    !optionalHexField(support, "address", item.address) ||
+                    !optionalBoundedString(support, "label", item.label, kNotebookLabelBytes) ||
+                    !bytes || !bytes->isStr() || !hexToBytes(bytes->str, item.bytes, kNotebookEvidenceBytes))
+                    return false;
+                entry.evidence.push_back(std::move(item));
+            }
+            st.investigations.push_back(std::move(entry));
+        }
+        if (!ValidateInvestigationNotebook(st.investigations, st.hash)) return false;
+    }
     // Old sidecars had no explicit flag; preserve their non-zero cursor while
     // allowing new sidecars to distinguish a real VA 0 from "not saved".
     if (!optionalBool(root, "lastCursorValid", st.lastCursorValid,

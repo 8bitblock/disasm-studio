@@ -335,11 +335,11 @@ bool Debugger::readDr6Clear(uint32_t tid, uint64_t& dr6) {
 
 void Debugger::captureContext(uint32_t tid) {
     auto it = threads_.find(tid);
-    if (it == threads_.end()) return;
     Registers r;
-    if (!ctxReadFull(it->second, r)) return;   // arch-aware (native CONTEXT or WOW64_CONTEXT)
+    const bool captured = it != threads_.end() && ctxReadFull(it->second, r);
     std::lock_guard<std::mutex> lk(mtx_);
-    regs_ = r;
+    if (captured) publishRegistersLocked(r, true); // native CONTEXT or WOW64_CONTEXT
+    else invalidateRegisterObservationLocked();
 }
 
 Debugger::StepDecode Debugger::decodeAt(uint64_t va) {

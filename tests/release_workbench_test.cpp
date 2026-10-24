@@ -4,6 +4,8 @@
 #include "static_listing_actions_test.cpp"
 #undef main
 #include "axiom_binary_view_fixture.inc"
+#include "substitution_ui_fixture.inc"
+#include "register_observation_fixture.inc"
 #include "axiom_shell_reference_fixture.inc"
 
 int main() {
@@ -39,6 +41,8 @@ int main() {
         checkNavigatorRefinement(path);
         checkWorkflowRefinement(path);
         checkAxiomBinaryView(path);
+        checkSubstitutionEvidenceUi(path);
+        checkRegisterObservationUi(path);
         checkAxiomShellReference();
         checkHexRefinement(path); // actual-font matrix runs after default-font fixtures
         char captureDirectory[MAX_PATH]{};

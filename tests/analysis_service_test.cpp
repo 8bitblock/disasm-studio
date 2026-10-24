@@ -2162,6 +2162,93 @@ int main() {
               "cache estimate includes nested crackme-triage allocations");
     }
 
+    // Learning evidence participates in the result queue/cache budget, including
+    // storage retained after a producer clears a vector or string.
+    {
+        AnalysisResult learning;
+        learning.decompLineOrigins.resize(1);
+        size_t before = EstimateAnalysisResultBytes(learning);
+        learning.decompLineOrigins[0].inferredDeclarations.assign(500, 'T');
+        CHECK(EstimateAnalysisResultBytes(learning) > before + 450,
+              "result budget counts per-line inferred declaration storage");
+        before = EstimateAnalysisResultBytes(learning);
+        learning.decompLineOrigins[0].supportingVAs.reserve(8);
+        CHECK(EstimateAnalysisResultBytes(learning) >= before + 8 * sizeof(uint64_t),
+              "result budget counts retained supporting-location capacity");
+
+        learning.decompLineOrigins.resize(2);
+        auto substitutions = std::make_shared<SubstitutionReport>();
+        substitutions->events.reserve(128);
+        substitutions->events.resize(1);
+        substitutions->events[0].location.assign(500, 'L');
+        substitutions->events[0].before.assign(500, 'V');
+        substitutions->events[0].replacement.assign(500, 'R');
+        substitutions->events[0].parents.reserve(128);
+        substitutions->reason.assign(500, 'E');
+        before = EstimateAnalysisResultBytes(learning);
+        learning.decompLineOrigins[0].substitutionReport = substitutions;
+        CHECK(EstimateAnalysisResultBytes(learning) >= before + 128 * sizeof(SubstitutionEvent) + 2000,
+              "result budget counts shared substitution table, text, and parent storage");
+        before = EstimateAnalysisResultBytes(learning);
+        learning.decompLineOrigins[1].substitutionReport = substitutions;
+        CHECK(EstimateAnalysisResultBytes(learning) == before,
+              "shared substitution report is counted once across expression lines");
+        learning.decompLineOrigins[1].substitutions.roots.reserve(128);
+        CHECK(EstimateAnalysisResultBytes(learning) >= before + 128 * sizeof(SubstitutionId),
+              "result budget counts each expression root allocation");
+        auto loop = std::make_shared<SourceLoopSubstitutions>();
+        loop->condition = learning.decompLineOrigins[0];
+        loop->step = learning.decompLineOrigins[1];
+        loop->step.substitutions.roots.reserve(128);
+        before = EstimateAnalysisResultBytes(learning);
+        learning.decompLineOrigins[0].loopSubstitutions = loop;
+        CHECK(EstimateAnalysisResultBytes(learning) >= before + sizeof(SourceLoopSubstitutions) + 128 * sizeof(SubstitutionId),
+              "result budget includes retained loop expression evidence");
+        before = EstimateAnalysisResultBytes(learning);
+        learning.decompLineOrigins[1].loopSubstitutions = loop;
+        CHECK(EstimateAnalysisResultBytes(learning) == before,
+              "shared loop expression evidence and its report are counted once");
+        auto conditional = std::make_shared<ConditionalSubstitutionTrace>();
+        conditional->condition.roots.reserve(128);
+        conditional->body.roots.reserve(128);
+        before = EstimateAnalysisResultBytes(learning);
+        learning.decompLineOrigins[0].conditionalSubstitutions = conditional;
+        CHECK(EstimateAnalysisResultBytes(learning) >= before + sizeof(ConditionalSubstitutionTrace) + 256 * sizeof(SubstitutionId),
+              "result budget counts separate conditional expression trace storage");
+        before = EstimateAnalysisResultBytes(learning);
+        learning.decompLineOrigins[1].conditionalSubstitutions = conditional;
+        CHECK(EstimateAnalysisResultBytes(learning) == before,
+              "shared conditional expression storage is counted once");
+
+        auto origins = std::make_shared<ValueOriginResult>();
+        learning.valueOrigin = origins;
+        before = EstimateAnalysisResultBytes(learning);
+        origins->registerName.assign(500, 'R');
+        origins->status.assign(500, 'S');
+        CHECK(EstimateAnalysisResultBytes(learning) > before + 900,
+              "result budget counts value-origin request/status strings");
+        before = EstimateAnalysisResultBytes(learning);
+        origins->sources.resize(1);
+        origins->sources[0].instruction.assign(500, 'I');
+        origins->sources[0].reason.assign(500, 'E');
+        CHECK(EstimateAnalysisResultBytes(learning) > before + 900,
+              "result budget counts value-origin source explanations");
+        before = EstimateAnalysisResultBytes(learning);
+        origins->dependencies.reserve(4096);
+        CHECK(EstimateAnalysisResultBytes(learning) >= before + 4096 * sizeof(ValueOriginDependency),
+              "result budget counts the retained dependency-edge allocation");
+        origins->dependencies.resize(1);
+        before = EstimateAnalysisResultBytes(learning);
+        origins->dependencies[0].registerName.assign(500, 'D');
+        CHECK(EstimateAnalysisResultBytes(learning) > before + 450,
+              "result budget counts dependency register text");
+        before = EstimateAnalysisResultBytes(learning);
+        origins->boundaries.resize(1);
+        origins->boundaries[0].message.assign(500, 'B');
+        CHECK(EstimateAnalysisResultBytes(learning) > before + 450,
+              "result budget counts value-origin boundary explanations");
+    }
+
     // Decompiler target selection is derived from the loaded image format, not
     // from host defaults or a compatibility x86 boolean. Structured metadata is
     // authoritative; Raw remains ABI-unknown unless the analyst supplies one.

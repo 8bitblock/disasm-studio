@@ -7,6 +7,8 @@
 #include "../Core/BranchComment.h"
 #include "../Core/CodeByteSignatureBuilder.h"
 #include "../Core/InstructionBytePattern.h"
+#include "../Core/InstructionExplanation.h"
+#include "../Ui/InvestigationHelp.h"
 #include "../Core/Decompiler.h"
 #include "../Core/Demangle.h"
 #include "../Core/AnalysisService.h"
@@ -38,6 +40,8 @@
 #include "../Ui/Widgets.h"   // ui::Toast for one-shot patch/revert results
 #include "../Ui/Splitter.h"   // ds::ui::VSplitter for the in-panel sub-splits
 #include "../Ui/NotesEditor.h"
+#include "../Ui/InvestigationNotebook.h"
+#include "../Ui/PracticeInvestigations.h"
 #include "imgui.h"
 #include "imgui_stdlib.h"
 #include "imgui_internal.h"   // (retained) ImGui internal helpers
@@ -1187,6 +1191,11 @@ static std::string instrGloss(const Instruction& in, Arch arch) {
     if (arch != Arch::JVM) {
         if (std::string branch = StaticBranchComment(in, arch); !branch.empty()) return branch;
     }
+    if (ArchIsX86_32Or64(arch)) {
+        const auto explanation = ExplainInstruction(in, arch);
+        if (explanation.modeled || in.isRepString || !in.prefixes.empty())
+            return explanation.summary;
+    }
     const std::string& m = in.mnemonic;
     std::string a, b;
     bool two = split2(in.operands, a, b);
@@ -1194,7 +1203,9 @@ static std::string instrGloss(const Instruction& in, Arch arch) {
     std::string A = two ? cOperand(a) : cOperand(in.operands);
     std::string B = two ? cOperand(b) : std::string();
 
-    if (m == "mov" || m == "movzx" || m == "movsx" || m == "movsxd" || m == "movabs") return two ? A + " = " + B : std::string();
+    if (m == "mov" || m == "movabs") return two ? A + " = " + B : std::string();
+    if (m == "movzx") return two ? A + " = zero-extend " + B : std::string();
+    if (m == "movsx" || m == "movsxd") return two ? A + " = sign-extend " + B : std::string();
     if (m == "lea") { std::string r = cOperand(b); if (r.size() > 3 && r.rfind("*(", 0) == 0 && r.back() == ')') r = r.substr(2, r.size() - 3); return A + " = &" + r; }
     if (m == "xchg" && two) return "swap " + A + ", " + B;
     if (m == "add")  return (a == "rsp" || a == "esp") ? "free " + b + " of stack" : A + " += " + B;
@@ -1203,7 +1214,8 @@ static std::string instrGloss(const Instruction& in, Arch arch) {
     if (m == "or")   return A + " |= " + B;
     if (m == "xor")  return (two && a == b) ? A + " = 0" : A + " ^= " + B;
     if (m == "shl" || m == "sal") return A + " <<= " + B;
-    if (m == "shr" || m == "sar") return A + " >>= " + B;
+    if (m == "shr") return "logical right shift " + A + " by " + B + "; zero-fill high bits";
+    if (m == "sar") return "arithmetic right shift " + A + " by " + B + "; sign-fill high bits";
     if (m == "imul" && two) return A + " *= " + B;
     if (m == "inc")  return A + "++";
     if (m == "dec")  return A + "--";
@@ -1408,6 +1420,9 @@ void BinaryViewTab::renderWelcome(AppContext& ctx) {
     ImGui::TextWrapped("Follow functions, strings, and import references to the instructions that use them.");
     ImGui::TextColored(theme::col::accent(), "3  Read and verify");
     ImGui::TextWrapped("Compare assembly with x86/x64 pseudocode. Use breakpoints and stepping when you choose to debug.");
+
+    if (ImGui::CollapsingHeader("Try a built-in practice investigation"))
+        ui::RenderPracticeInvestigations(ctx);
 
     if (!welcomeRecents_.empty()) {
         ImGui::Dummy(ImVec2(0, 12.0f * scale));
@@ -11111,7 +11126,7 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
     regEditOwner_ = {}; regEditTid_ = 0; regEditRip_ = 0;
     regEditStatus_.clear(); regEditStatusError_ = false;
     stackEditAddr_ = 0; stackEditFocus_ = false;
-    regsAtLastStop_ = {}; regsAtPrevStop_ = {};
+    registerObservation_.reset();
     modExports_.clear();
     liveModules_.clear(); liveModulesPid_ = 0;
     liveMainBase_ = 0; liveMainBasePid_ = 0;
@@ -11131,7 +11146,6 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
     callStack_.clear(); callStackCacheValid_ = false; callStackReal_ = false;
     callStackStop_ = {}; callStackStatus_.clear(); callStackScanRequested_ = false;
     lastScrolledRip_ = 0; lastScrolledRipValid_ = false;
-    lastStopRip_ = 0; haveTwoStops_ = false;
     ctx.livescan.cancelPattern(liveFindPatternToken_);
     ctx.livescan.cancelPattern(byteSearchLiveToken_);
     liveFindHits_.clear(); liveFindStatus_.clear(); openFindPopup_ = false;
@@ -14028,11 +14042,39 @@ std::string BinaryViewTab::describePointer(AppContext& ctx, const DbgSnapshot& s
     return result;
 }
 
+void BinaryViewTab::renderRegisterChangeTooltip(const DbgSnapshot& snapshot,
+        uint64_t Registers::*field, const char* interaction) const {
+    ImGui::BeginTooltip();
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(120.0f,
+        std::min(48.0f * ImGui::GetFontSize(), ImGui::GetIO().DisplaySize.x - 24.0f)));
+    ImGui::TextUnformatted(interaction);
+    if (registerObservation_.matches(snapshot) && registerObservation_.hasPrevious) {
+        ImGui::Separator();
+        ImGui::Text(snapshot.is32 ? "Before: 0x%08llX" : "Before: 0x%016llX",
+            static_cast<unsigned long long>(registerObservation_.before(field)));
+        ImGui::Text(snapshot.is32 ? "After:  0x%08llX" : "After:  0x%016llX",
+            static_cast<unsigned long long>(registerObservation_.after(field)));
+        ImGui::TextUnformatted(registerObservation_.changed(snapshot, field)
+            ? "Changed between captured contexts for this thread."
+            : "Unchanged between captured contexts for this thread.");
+        ImGui::TextUnformatted("Unknown execution interval: step count and cause are not recorded here.");
+        ImGui::TextUnformatted("Use Execution History to inspect verified recorded steps.");
+        if (field == &Registers::rflags)
+            ImGui::TextUnformatted("Debugger-controlled TF/RF bits are excluded from this comparison.");
+    } else if (snapshot.state == DbgState::Paused && !snapshot.registerObservationRevision) {
+        ImGui::TextUnformatted("Current register capture is unavailable; comparison is withheld.");
+    } else if (snapshot.state == DbgState::Paused) {
+        ImGui::TextUnformatted("No previous matching thread capture is available for comparison.");
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
 void BinaryViewTab::renderRegisterBox(AppContext& ctx, const DbgSnapshot& snap) {
     const Registers& r = snap.regs;
     const bool is32 = snap.is32;   // 32-bit (WOW64) target: e* names, 4-byte stack
     const bool paused = snap.state == DbgState::Paused;
-    auto chg = [&](uint64_t Registers::* f) { return haveTwoStops_ && (r.*f != regsAtPrevStop_.*f); };
+    auto chg = [&](uint64_t Registers::* f) { return registerObservation_.changed(snap, f); };
     const ImVec4 valCol = ImGui::GetStyleColorVec4(ImGuiCol_Text);
     const uint32_t displayedTid = snap.activeTid ? snap.activeTid : snap.tid;
 
@@ -14109,8 +14151,9 @@ void BinaryViewTab::renderRegisterBox(AppContext& ctx, const DbgSnapshot& snap) 
             if (paused && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openEditor(f, v);
             else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && f != &Registers::rflags) liveNavigate(v);
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ImGui::OpenPopup("rmenu");
-            ImGui::SetTooltip(paused ? "Click to follow; double-click or right-click to edit."
-                                    : "Last captured value. Pause the target to edit.");
+            renderRegisterChangeTooltip(snap, f,
+                paused ? "Click to follow; double-click or right-click to edit."
+                       : "Last captured value. Pause the target to edit.");
         }
         if (ImGui::BeginPopup("rmenu")) {
             if (ImGui::MenuItem("Follow in disassembly")) liveNavigate(v);
@@ -18104,6 +18147,212 @@ void BinaryViewTab::renderCodeExportPopup(AppContext& ctx) {
     ImGui::EndPopup();
 }
 
+void BinaryViewTab::renderSubstitutionEvidence(const SourceOrigin& origin) {
+    const auto& report = origin.substitutionReport;
+    if (!report) {
+        if (origin.transformations & SourceDataFlow)
+            ImGui::TextWrapped("No value substitutions are recorded for this line.");
+        return;
+    }
+    if (decompSubstitutionReport_ != report || decompSubstitutionRoots_ != origin.substitutions.roots) {
+        decompSubstitutionReport_ = report;
+        decompSubstitutionRoots_ = origin.substitutions.roots;
+        decompSubstitutionRows_.clear();
+        decompSubstitutionIncomplete_ = report->events.size() > kSubstitutionEventLimit;
+        decompSubstitutionCycle_ = false;
+        const size_t count = std::min(report->events.size(), kSubstitutionEventLimit);
+        std::vector<uint8_t> state(count, 0);
+        struct Visit { SubstitutionId id; size_t next = 0; };
+        std::vector<Visit> stack;
+        // Iterative postorder keeps dependencies before their consumers without
+        // recursive stack growth. A loop is static evidence, not a timeline.
+        for (SubstitutionId root : decompSubstitutionRoots_) {
+            if (!root || root > count) { decompSubstitutionIncomplete_ = true; continue; }
+            if (state[root - 1]) continue;
+            stack.push_back({root}); state[root - 1] = 1;
+            while (!stack.empty()) {
+                auto& visit = stack.back();
+                const auto& event = report->events[visit.id - 1];
+                const size_t parents = std::min(event.parents.size(), kSubstitutionParentLimit);
+                decompSubstitutionIncomplete_ |= event.truncated || parents != event.parents.size();
+                if (visit.next < parents) {
+                    const SubstitutionId parent = event.parents[visit.next++];
+                    if (!parent || parent > count) { decompSubstitutionIncomplete_ = true; continue; }
+                    if (state[parent - 1] == 1) { decompSubstitutionCycle_ = true; continue; }
+                    if (!state[parent - 1]) { state[parent - 1] = 1; stack.push_back({parent}); }
+                } else {
+                    state[visit.id - 1] = 2;
+                    decompSubstitutionRows_.push_back(visit.id);
+                    stack.pop_back();
+                }
+            }
+        }
+        decompSubstitutionSelected_ = decompSubstitutionRows_.empty() ? 0 : decompSubstitutionRows_.back();
+        decompSubstitutionScroll_ = true;
+    }
+    ImGui::SeparatorText("How values were substituted");
+    ImGui::TextWrapped("Recorded replacements and their definitions. This is static decompiler evidence, not an executed path.");
+    if (origin.substitutions.truncated || report->truncated || decompSubstitutionIncomplete_) {
+        ImGui::TextColored(theme::col::warn(), "Substitution evidence is partial.");
+        if (!report->reason.empty()) ImGui::TextWrapped("%s", report->reason.c_str());
+        if (decompSubstitutionIncomplete_) ImGui::TextWrapped("Some referenced records are unavailable or exceed the retained evidence bounds.");
+    }
+    if (decompSubstitutionCycle_)
+        ImGui::TextWrapped("Loop-carried definitions form a cycle. Each static record is shown once; iteration values are not inferred.");
+    if (decompSubstitutionRows_.empty()) { ImGui::TextDisabled("No substitution records for this line."); return; }
+    auto kindName = [](SubstitutionKind kind) {
+        switch (kind) {
+        case SubstitutionKind::Constant: return "Constant";
+        case SubstitutionKind::Copy: return "Copy";
+        case SubstitutionKind::Expression: return "Expression";
+        default: return "Definition";
+        }
+    };
+    ImGui::PushID("substitutions");
+    if (ui::BeginDataTable("records", 3, ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+            ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 5.5f))) {
+        ImGui::TableSetupColumn("Record", ImGuiTableColumnFlags_WidthFixed, 125 * theme::UiScale());
+        ImGui::TableSetupColumn("Replacement");
+        ImGui::TableSetupColumn("Use", ImGuiTableColumnFlags_WidthFixed, 100 * theme::UiScale());
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clip; clip.Begin(static_cast<int>(decompSubstitutionRows_.size()));
+        if (decompSubstitutionScroll_) {
+            const auto selected = std::find(decompSubstitutionRows_.begin(), decompSubstitutionRows_.end(), decompSubstitutionSelected_);
+            if (selected != decompSubstitutionRows_.end()) clip.IncludeItemByIndex(static_cast<int>(selected - decompSubstitutionRows_.begin()));
+        }
+        while (clip.Step()) for (int row = clip.DisplayStart; row < clip.DisplayEnd; ++row) {
+            const SubstitutionId id = decompSubstitutionRows_[static_cast<size_t>(row)];
+            const auto& event = report->events[id - 1];
+            ImGui::PushID(static_cast<int>(id));
+            ImGui::TableNextRow(); ImGui::TableNextColumn();
+            char label[64]; std::snprintf(label, sizeof(label), "#%u %s", id, kindName(event.kind));
+            if (ImGui::Selectable(label, id == decompSubstitutionSelected_)) decompSubstitutionSelected_ = id;
+            if (decompSubstitutionScroll_ && id == decompSubstitutionSelected_) {
+                ImGui::SetScrollHereY(0.5f); decompSubstitutionScroll_ = false;
+            }
+            ImGui::TableNextColumn();
+            std::string preview = event.before.substr(0, 80) + " -> " + event.replacement.substr(0, 160);
+            std::replace(preview.begin(), preview.end(), '\n', ' ');
+            std::replace(preview.begin(), preview.end(), '\r', ' ');
+            ImGui::TextUnformatted(preview.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\nbecomes\n%s", event.before.c_str(), event.replacement.c_str());
+            ImGui::TableNextColumn();
+            if (event.consumerValid) ImGui::Text("0x%llX", static_cast<unsigned long long>(event.consumerVA));
+            else ImGui::TextDisabled("Definition");
+            ImGui::PopID();
+        }
+        ui::EndDataTable();
+    }
+    if (decompSubstitutionSelected_ && decompSubstitutionSelected_ <= report->events.size()) {
+        const auto& event = report->events[decompSubstitutionSelected_ - 1];
+        ImGui::Text("#%u %s", decompSubstitutionSelected_, kindName(event.kind));
+        if (event.widthBits) ImGui::Text("Value width: %u bits", static_cast<unsigned>(event.widthBits));
+        else ImGui::TextDisabled("Value width is unresolved.");
+        ImGui::TextWrapped("Before: %s", event.before.c_str());
+        ImGui::TextWrapped("Replacement: %s", event.replacement.c_str());
+        if (event.definitionValid) {
+            char label[64]; std::snprintf(label, sizeof(label), "Definition FILE 0x%llX", static_cast<unsigned long long>(event.definitionVA));
+            if (ImGui::SmallButton(label)) navigateToStaticView(event.definitionVA, DocumentView::Assembly);
+        }
+        if (event.consumerValid) {
+            char label[64]; std::snprintf(label, sizeof(label), "Use FILE 0x%llX", static_cast<unsigned long long>(event.consumerVA));
+            if (ImGui::SmallButton(label)) navigateToStaticView(event.consumerVA, DocumentView::Assembly);
+        }
+        if (event.alternatives) ImGui::TextWrapped("Alternative reaching definitions agree on this replacement. The executed predecessor is unknown.");
+        if (!event.parents.empty()) {
+            ImGui::TextUnformatted(event.alternatives ? "Alternative definitions" : "Inputs to this record");
+            for (size_t p = 0; p < std::min(event.parents.size(), kSubstitutionParentLimit); ++p) {
+                const SubstitutionId parent = event.parents[p];
+                if (!parent || parent > report->events.size() ||
+                    std::find(decompSubstitutionRows_.begin(), decompSubstitutionRows_.end(), parent) == decompSubstitutionRows_.end()) continue;
+                const auto& input = report->events[parent - 1];
+                char label[64]; std::snprintf(label, sizeof(label), "#%u %s##parent%zu", parent, kindName(input.kind), p);
+                if (ImGui::SmallButton(label)) { decompSubstitutionSelected_ = parent; decompSubstitutionScroll_ = true; }
+            }
+        }
+        if (event.truncated) ImGui::TextWrapped("This record reached an evidence bound; its full inputs or text are unavailable.");
+    }
+    ImGui::PopID();
+}
+
+void BinaryViewTab::renderPseudocodeExplanation(AppContext& ctx) {
+    if (decompExplanationLine_ < 0 || static_cast<size_t>(decompExplanationLine_) >= decompLines_.size()) {
+        ImGui::TextDisabled("Select a pseudocode line to inspect its assembly evidence.");
+        return;
+    }
+    if (!ImGui::CollapsingHeader("How this maps to assembly", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    // Long type/support explanations remain scrollable without pushing the
+    // code panes out of a compact window.
+    const float explanationHeight = std::clamp(ImGui::GetContentRegionAvail().y * 0.4f,
+                                               90.0f * theme::UiScale(), 250.0f * theme::UiScale());
+    const bool explanationVisible = ImGui::BeginChild("pseudocode_evidence", ImVec2(0, explanationHeight), ImGuiChildFlags_Borders);
+    struct EndExplanationChild { ~EndExplanationChild() { ImGui::EndChild(); } } endExplanationChild;
+    if (!explanationVisible) return;
+    const size_t line = static_cast<size_t>(decompExplanationLine_);
+    const SourceOrigin origin = line < decompLineOrigins_.size() ? decompLineOrigins_[line] : SourceOrigin{};
+    ImGui::TextWrapped("%s", decompLines_[line].c_str());
+    renderSubstitutionEvidence(origin);
+    if (!origin.inferredDeclarations.empty()) {
+        ImGui::TextUnformatted("Inferred declarations used by this line");
+        ImGui::TextWrapped("%s", origin.inferredDeclarations.c_str());
+        ImGui::TextWrapped("These types come from register/stack access widths and pointer use in the analysis; signedness and original source declarations are not proved.");
+    }
+    if (origin.transformations) {
+        ImGui::TextUnformatted("Recorded presentation steps for this line");
+        if (origin.transformations & SourceDataFlow) ImGui::TextWrapped("Produced by the typed data-flow pass.");
+        if (origin.transformations & SourceLoopReconstruction) ImGui::TextWrapped("Reconstructed a for-loop header by moving the loop's final induction step into the header.");
+        if (origin.transformations & SourceTemporaryFold) ImGui::TextWrapped("Folded an adjacent temporary definition or compound assignment into this expression. Additional contributing locations are retained below.");
+        if (origin.transformations & SourceCounterRename) ImGui::TextWrapped("Renamed a generated loop counter for readability; the name is not recovered source metadata.");
+        if (origin.transformations & SourceConditionGloss) ImGui::TextWrapped("Added a heuristic condition comment without changing the condition expression.");
+        if (origin.transformations & SourcePythonDisplay) ImGui::TextWrapped("Translated the pseudo-C line to Python display syntax while retaining its source and type evidence.");
+    }
+    if (!origin.supportingVAs.empty()) {
+        ImGui::TextUnformatted("Additional contributing source locations");
+        for (uint64_t va : origin.supportingVAs) {
+            char label[64]; std::snprintf(label, sizeof(label), "FILE 0x%llX##support", static_cast<unsigned long long>(va));
+            if (ImGui::SmallButton(label)) navigateToStaticView(va, DocumentView::Assembly);
+        }
+        ImGui::TextWrapped("These are locations retained by presentation merges, not a complete data-dependency map.");
+    }
+    if (origin.supportingLocationsClipped) ImGui::TextWrapped("Additional contributing locations exceeded the eight-location display bound.");
+    if (!origin.valid) {
+        ImGui::TextWrapped("Generated structure or declaration: no individual machine instruction is attributed to this line.");
+        return;
+    }
+    const bool block = origin.granularity == SourceOriginGranularity::BasicBlock;
+    ImGui::TextWrapped(block
+        ? "Basic-block source at 0x%llX. Attribution covers the block; no individual expression-to-instruction mapping is available."
+        : "Surviving instruction origin at 0x%llX. Folded inputs may come from other instructions; this is not a complete expression dependency map.",
+        static_cast<unsigned long long>(origin.va));
+    if (block && origin.byteSize) ImGui::Text("Decoded block extent: %llu bytes (highlighted in Decompiler).", static_cast<unsigned long long>(origin.byteSize));
+    ImGui::TextWrapped("Types, variable names and control structures are inferred. Recorded steps above describe this line; source locations are not the original source code or a complete expression dependency map.");
+    if (ImGui::SmallButton("Show supporting assembly")) navigateToStaticView(origin.va, DocumentView::Assembly);
+    ui::SameLineIfFits(ImGui::CalcTextSize("Compare side by side").x + 24 * theme::UiScale());
+    if (ImGui::SmallButton("Compare side by side")) mainView_ = 1;
+    size_t available = 0;
+    const uint8_t* bytes = ctx.staticBinary().ptrFromVA(origin.va, available);
+    if (!bytes || !ctx.staticDisassembler()) return;
+    const size_t limit = block ? static_cast<size_t>(std::min<uint64_t>(available, origin.byteSize)) : available;
+    if (!limit) return;
+    if (ImGui::TreeNode("Supporting instructions and machine widths")) {
+        size_t offset = 0;
+        unsigned shown = 0;
+        while (offset < limit && shown < (block ? 16u : 1u)) {
+            Instruction in;
+            if (!ctx.staticDisassembler()->decodeOne(bytes + offset, limit - offset, origin.va + offset, in) ||
+                !in.length || in.length > limit - offset) break;
+            ImGui::TextWrapped("0x%llX  %s", static_cast<unsigned long long>(in.address), InstructionText(in).c_str());
+            const auto explanation = ExplainInstruction(in, ctx.staticArch());
+            ImGui::TextWrapped("%s", explanation.summary.c_str());
+            for (const auto& detail : explanation.details) ImGui::TextWrapped("%s", detail.c_str());
+            offset += in.length; ++shown;
+        }
+        if (block && offset < limit) ImGui::TextDisabled("Preview limited; open Assembly to inspect the remaining block.");
+        ImGui::TreePop();
+    }
+}
+
 void BinaryViewTab::renderPseudocode(AppContext& ctx) {
     if (!ArchSupportsDecompiler(ctx.staticArch())) {
         ImGui::TextColored(theme::col::warn(), "Pseudocode is unavailable for %s.", ArchName(ctx.staticArch()));
@@ -18239,6 +18488,7 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
     }
     renderDecompileDiagnostics(decompDiagnostics_);
 
+    renderPseudocodeExplanation(ctx);
     // Per-line list (clipper) with click-to-navigate: lines carrying a source VA
     // (DecompResult::lineVA) jump the cursor/listing there; synthetic lines (header,
     // braces, decls) don't react. The old InputTextMultiline free selection is
@@ -18255,7 +18505,7 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
                                       ? decompLineOrigins_[i] : SourceOrigin{};
             const uint64_t va = origin.va;
             ImGui::PushID(i);
-            const bool current = origin.valid && fileCursorValid && va == fileCursorVA;
+            const bool current = fileCursorValid && SourceOriginContains(origin, fileCursorVA);
             const std::string& ln = decompLines_[i];
             // Whole-line syntax tint (cheap, theme-routed): comments muted,
             // the function header in call color, goto labels in amber.
@@ -18276,6 +18526,7 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
             ImGui::PushStyleColor(ImGuiCol_Text, lcol);
             if (ImGui::Selectable(ln.empty() ? " " : ln.c_str(), current,
                                   ImGuiSelectableFlags_AllowDoubleClick)) {
+                decompExplanationLine_ = i;
                 if (origin.valid) gotoStatic(ctx, va); // VA zero is a valid source address
             }
             ImGui::PopStyleColor();
@@ -18437,8 +18688,13 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     }
     renderDecompileDiagnostics(decompDiagnostics_);
 
+    renderPseudocodeExplanation(ctx);
+    const SourceOrigin selectedOrigin = decompExplanationLine_ >= 0 &&
+        static_cast<size_t>(decompExplanationLine_) < decompLineOrigins_.size()
+        ? decompLineOrigins_[static_cast<size_t>(decompExplanationLine_)] : SourceOrigin{};
     const float kS = theme::UiScale();
     uint64_t hoverThisFrame = 0;
+    SourceOrigin hoverOriginThisFrame;
     bool hoverThisFrameValid = false;
     const float splitWidth = 6.0f * kS;
     const float availableWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
@@ -18466,8 +18722,8 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
                 const uint64_t va = origin.va;
                 ImGui::PushID(i);
                 const std::string& ln = decompLines_[i];
-                const bool current = origin.valid && fileCursorValid && va == fileCursorVA;
-                const bool synced  = origin.valid && decompHoverValid_ && va == decompHoverVA_;
+                const bool current = fileCursorValid && SourceOriginContains(origin, fileCursorVA);
+                const bool synced  = decompHoverValid_ && SourceOriginContains(origin, decompHoverVA_);
                 // Whole-line syntax tint (wf-pline): comments muted, header in call, labels amber.
                 size_t fc = ln.find_first_not_of(' ');
                 ImVec4 lcol = ImGui::GetStyleColorVec4(ImGuiCol_Text);
@@ -18490,12 +18746,14 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
                 ImGui::PushStyleColor(ImGuiCol_Text, lcol);
                 if (ImGui::Selectable(ln.empty() ? " " : ln.c_str(), current,
                                       ImGuiSelectableFlags_AllowDoubleClick)) {
+                    decompExplanationLine_ = i;
                     if (origin.valid) gotoStatic(ctx, va);
                 }
                 ImGui::PopStyleColor();
                 if (origin.valid && ImGui::IsItemHovered()) {
                     hoverThisFrame = va;
                     hoverThisFrameValid = true;
+                    hoverOriginThisFrame = origin;
                     ImGui::SetTooltip("0x%llX  (%s origin; click to show in listing)",
                                       (unsigned long long)va,
                                       origin.granularity == SourceOriginGranularity::Instruction
@@ -18528,18 +18786,57 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     ImGui::PopStyleColor();
     {
         uint64_t lo = decompVA_;
-        uint32_t sz = fnSize ? fnSize : 0;
+        uint64_t requestedBytes = fnSize ? fnSize : 4096;
+        // Stay in one exact owned extent: a function's nominal size can span
+        // gaps between distant chunks, and those gaps are not source evidence.
+        auto ownedBytesAt = [&](uint64_t address) -> uint64_t {
+            if (best && !best->chunks.empty()) {
+                if (best->chunks.size() > 256) return 0;
+                uint64_t remaining = UINT64_MAX;
+                bool found = false;
+                for (const auto& chunk : best->chunks) {
+                    if (address < chunk.address || address - chunk.address >= chunk.size) continue;
+                    remaining = std::min(remaining, chunk.size - (address - chunk.address));
+                    found = true;
+                }
+                return found ? remaining : 0;
+            }
+            const uint64_t start = best ? best->address : decompVA_;
+            const uint64_t size = best ? best->size : 4096;
+            return address >= start && address - start < size ? size - (address - start) : 0;
+        };
+        auto previewBytes = [&](uint64_t start, size_t mapped, uint64_t requested) {
+            return static_cast<size_t>(std::min({static_cast<uint64_t>(mapped), requested,
+                ownedBytesAt(start), uint64_t{16384}, UINT64_MAX - start}));
+        };
         size_t avail = 0;
         const uint8_t* base = ctx.staticBinary().ptrFromVA(lo, avail);
-        if (!base) {
-            ImGui::TextDisabled("Function bytes are not mapped.");
+        size_t win = base ? previewBytes(lo, avail, requestedBytes) : 0;
+        const bool selectedOutside = selectedOrigin.valid &&
+            (selectedOrigin.va < lo || selectedOrigin.va - lo >= win ||
+             selectedOrigin.byteSize > win - static_cast<size_t>(selectedOrigin.va - lo));
+        if (selectedOutside) {
+            lo = selectedOrigin.va;
+            requestedBytes = selectedOrigin.byteSize;
+            base = ctx.staticBinary().ptrFromVA(lo, avail);
+            win = base ? previewBytes(lo, avail, requestedBytes) : 0;
+        }
+        if (!base || !win) {
+            ImGui::TextWrapped(selectedOutside
+                ? "The selected source has no available mapped, owned extent. Open Assembly to inspect its address."
+                : "Function preview bytes are unavailable within the known owned extent.");
         } else {
-            size_t win = sz ? std::min<size_t>(avail, std::min<uint32_t>(sz + 16u, 16384u))
-                            : std::min<size_t>(avail, 4096);
+            if (selectedOutside) ImGui::TextDisabled("Selected source window");
             ImGui::TextColored(theme::col::muted(), "0x%llX \xE2\x80\x93 0x%llX",
                                (unsigned long long)lo, (unsigned long long)(lo + win));
+            if (win < requestedBytes)
+                ImGui::TextWrapped("Preview clipped at the mapping, owned chunk or 16 KiB limit. Open Assembly for further browsing.");
             ImGui::Separator();
             ui::PushMono();
+            if (!decompAssemblyPreviewValid_ || decompAssemblyPreviewVA_ != lo)
+                ImGui::SetNextWindowScroll(ImVec2(0, 0));
+            decompAssemblyPreviewVA_ = lo;
+            decompAssemblyPreviewValid_ = true;
             ImGui::BeginChild("##decasm", ImVec2(0, 0), ImGuiChildFlags_None,
                               ImGuiWindowFlags_HorizontalScrollbar);
             uint64_t va = lo;
@@ -18547,13 +18844,14 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
             int guard = 0;
             while (off < win && guard++ < 20000) {
                 Instruction in;
-                if (!ctx.staticDisassembler()->decodeOne(base + off, win - off, va, in) || in.length == 0) {
+                if (!ctx.staticDisassembler()->decodeOne(base + off, win - off, va, in) ||
+                    in.length == 0 || in.length > win - off) {
                     ImGui::TextColored(theme::col::muted(), "%llX  db ??", (unsigned long long)va);
                     ++off; ++va; continue;
                 }
                 ImGui::PushID((int)off);
-                const bool current = fileCursorValid && va == fileCursorVA;
-                const bool synced  = decompHoverValid_ && va == decompHoverVA_;
+                const bool current = (fileCursorValid && va == fileCursorVA) || SourceOriginContains(selectedOrigin, va);
+                const bool synced  = decompHoverValid_ && SourceOriginContains(decompHoverOrigin_, va);
                 if (current || synced) {
                     ImVec2 cp = ImGui::GetCursorScreenPos();
                     ImVec4 gc = current ? theme::col::accent() : theme::col::jump();
@@ -18567,7 +18865,10 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
                 std::snprintf(label, sizeof(label), "%llX  %s##r%zu",
                               (unsigned long long)va, instruction.c_str(), off);
                 if (ImGui::Selectable(label, current)) gotoStatic(ctx, va);
-                if (ImGui::IsItemHovered()) { hoverThisFrame = va; hoverThisFrameValid = true; }
+                if (ImGui::IsItemHovered()) {
+                    hoverThisFrame = va; hoverThisFrameValid = true;
+                    hoverOriginThisFrame = {va, true, SourceOriginGranularity::Instruction, in.length};
+                }
                 if (ImGui::BeginPopupContextItem("##decasm_actions")) {
                     emitInstrCopyMenu(in, ctx.staticArch(), false);
                     ImGui::Separator();
@@ -18586,6 +18887,7 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
 
     decompHoverVA_ = hoverThisFrame;   // cross-highlight on the next frame
     decompHoverValid_ = hoverThisFrameValid;
+    decompHoverOrigin_ = hoverOriginThisFrame;
 }
 
 // Show a pseudo-C decompile result in the selected output language. The worker
@@ -18612,6 +18914,18 @@ void BinaryViewTab::setDecompContent(std::string text, std::vector<uint64_t> lin
                                      std::vector<SourceOrigin> origins,
                                      bool complete, std::string incompleteReason,
                                      std::vector<DecompileDiagnostic> diagnostics) {
+    decompExplanationLine_ = -1;
+    decompHoverVA_ = 0;
+    decompHoverValid_ = false;
+    decompHoverOrigin_ = {};
+    decompAssemblyPreviewValid_ = false;
+    decompSubstitutionReport_.reset();
+    decompSubstitutionRoots_.clear();
+    decompSubstitutionRows_.clear();
+    decompSubstitutionSelected_ = 0;
+    decompSubstitutionScroll_ = false;
+    decompSubstitutionIncomplete_ = false;
+    decompSubstitutionCycle_ = false;
     decompText_ = std::move(text);
     decompLineVA_ = std::move(lineVA);
     decompLineOrigins_ = std::move(origins);
@@ -23436,15 +23750,16 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                     } else {
                         char lbl[40];
                         std::snprintf(lbl, sizeof(lbl), is32 ? "%-4s 0x%08llX" : "%-4s 0x%016llX", dn, (unsigned long long)v);
-                        const bool changed = haveTwoStops_ && v != (is32
-                            ? regsAtPrevStop_.*(kRows[i].f) & UINT64_C(0xffffffff)
-                            : regsAtPrevStop_.*(kRows[i].f));
+                        const bool changed = registerObservation_.changed(snap, kRows[i].f);
                         ImGui::PushStyleColor(ImGuiCol_Text, changed ? theme::col::warn()
                             : ImGui::GetStyleColorVec4(ImGuiCol_Text));
                         const float editWidth = 48.0f * theme::UiScale();
                         ImGui::Selectable(lbl, false, ImGuiSelectableFlags_AllowDoubleClick,
                             ImVec2((std::max)(1.0f, ImGui::GetContentRegionAvail().x - editWidth - ImGui::GetStyle().ItemSpacing.x), 28.0f * theme::UiScale()));
                         const bool doubleClicked = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+                        if (ImGui::IsItemHovered()) renderRegisterChangeTooltip(snap, kRows[i].f,
+                            paused ? "Double-click or use Edit to change this register."
+                                   : "Last captured value. Pause the target to edit.");
                         ImGui::PopStyleColor();
                         ImGui::SameLine();
                         ui::PopMono();
@@ -23934,12 +24249,39 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             renderAddressInspectorTab(ctx);
         }
         if (lowerPrimary && beginDrawerTab("Notes")) {
-            ui::PanelHeader("Project notes", "Saved with this binary");
-            const auto edit = ui::InputProjectNotes("##notes", notes_, ImVec2(-1, -1), notesReloadEditor_);
-            notesReloadEditor_ = false;
-            notesDirty_ |= edit.changed;
-            if (edit.rejected)
-                ui::Toast(ui::ToastKind::Warn, "This edit is too large to save; the complete previous text was kept.");
+            if (ImGui::BeginTabBar("notes_modes", ImGuiTabBarFlags_FittingPolicyScroll)) {
+                if (ImGui::BeginTabItem("Free notes")) {
+                    ui::PanelHeader("Project notes", "Saved with this binary");
+                    const auto edit = ui::InputProjectNotes("##notes", notes_, ImVec2(-1, -1), notesReloadEditor_);
+                    notesReloadEditor_ = false;
+                    notesDirty_ |= edit.changed;
+                    if (edit.rejected)
+                        ui::Toast(ui::ToastKind::Warn, "This edit is too large to save; the complete previous text was kept.");
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Investigations")) {
+                    uint64_t evidenceVA = cursorVA_;
+                    const bool exactMapping = !cursorLive_ || exactLiveToStaticVA(ctx, cursorVA_, evidenceVA);
+                    const bool exactBoundary = cursorLive_ || !asmFullProgram_ || listingInstructionBoundaryExact(cursorVA_);
+                    const auto actions = ui::RenderInvestigationNotebook(ctx.staticProject(), ctx.staticBinary(),
+                        evidenceVA, cursorValid_ && exactMapping && exactBoundary);
+                    if (actions.changed) ctx.markProjectDirty();
+                    if (actions.navigate) gotoStatic(ctx, actions.address);
+                    if (actions.bookmark && std::none_of(bookmarks_.begin(), bookmarks_.end(),
+                            [&](const auto& bookmark) { return bookmark.address == actions.address; })) {
+                        bookmarks_.push_back({actions.address, "Notebook evidence"});
+                        projectDirty_ = true;
+                    }
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Practice")) {
+                    ImGui::BeginChild("practice_lessons", ImVec2(0, 0));
+                    ui::RenderPracticeInvestigations(ctx);
+                    ImGui::EndChild();
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
+            }
             ImGui::EndTabItem();
         }
         if (lowerPrimary && beginDrawerTab(resultsTabLabel)) {
@@ -24333,6 +24675,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
         }
         renderGameMakerTab(ctx);
         if (lowerPrimary && beginDrawerTab("Hotkeys")) {
+            ui::RenderInvestigationGlossary(ctx);
             ImGui::SeparatorText("Global");
             ImGui::BulletText("F1            Open the complete shortcut / view-controls reference");
             ImGui::BulletText("Ctrl+O        Open Binary             Ctrl+K      Command palette");
@@ -24687,8 +25030,7 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
     };
     auto registerRow = [&](const char* name, uint64_t Registers::* field) {
         const uint64_t value = is32 ? snap.regs.*field & UINT64_C(0xffffffff) : snap.regs.*field;
-        const uint64_t previous = is32 ? regsAtPrevStop_.*field & UINT64_C(0xffffffff) : regsAtPrevStop_.*field;
-        const bool changed = paused && haveTwoStops_ && value != previous;
+        const bool changed = registerObservation_.changed(snap, field);
         ImGui::PushID(name);
         ui::PushMono();
         const ImVec2 rowPos = ImGui::GetCursorScreenPos();
@@ -24702,8 +25044,9 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 if (paused && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openEditor(field, value);
                 else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && field != &Registers::rflags) liveNavigate(value);
-                ui::ItemTooltip(paused ? "Click to follow; double-click or right-click to edit or copy."
-                    : "Last captured value. Right-click to copy or follow; pause to edit.");
+                renderRegisterChangeTooltip(snap, field,
+                    paused ? "Click to follow; double-click or right-click to edit or copy."
+                           : "Last captured value. Right-click to copy or follow; pause to edit.");
             }
             if (ImGui::BeginPopupContextItem("register_actions")) {
                 if (ImGui::MenuItem("Follow in disassembly")) liveNavigate(value);
@@ -24821,13 +25164,88 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
                 ImGui::TextDisabled("Raw bytecode");
                 ImGui::TextWrapped("%s", InstructionText(in).c_str());
             }
+            const Arch instructionArch = live ? (snap.is32 ? Arch::X86 : Arch::X64) : ctx.staticArch();
+            const auto explanation = ExplainInstruction(in, instructionArch);
+            // This complete description is independent of the compact row's
+            // Explain toggle, string comments and analysis-note competition.
+            std::string completeExplanation = gmlInstruction ? description.explanation : explanation.summary;
+            if (!gmlInstruction) {
+                if (!explanation.modeled && !explanation.hasDisplayFallback) {
+                    const std::string displayExplanation = instrGloss(in, instructionArch);
+                    if (!displayExplanation.empty() && displayExplanation != explanation.summary) {
+                        ImGui::TextWrapped("%s", displayExplanation.c_str());
+                        completeExplanation = displayExplanation + "\n" + completeExplanation;
+                    }
+                }
+                ImGui::TextWrapped("%s", explanation.summary.c_str());
+                for (const auto& detail : explanation.details) {
+                    ImGui::TextWrapped("%s", detail.c_str());
+                    completeExplanation += "\n" + detail;
+                }
+            }
+            if (!live && ImGui::SmallButton("Ask Cortex about this instruction")) {
+                CortexQuestionContext context;
+                context.scope = CortexScope::Instruction;
+                context.address = in.address;
+                context.hasAddress = true;
+                context.instructionText = InstructionText(in);
+                context.instructionExplanation = completeExplanation;
+                if (const Func* function = funcContaining(in.address)) {
+                    context.functionAddress = function->address;
+                    context.hasFunction = true;
+                }
+                ctx.askCortex(std::move(context), "Explain this instruction");
+                if (popup) ImGui::CloseCurrentPopup();
+            }
             const bool conditional = in.flow.kind == FlowKind::ConditionalBranch;
+            // Reuse exact, image-current listing caches only. Never decode a
+            // function or build a CFG on this render path. The producer search
+            // examines at most 64 instructions and is labeled a local candidate.
+            std::span<const Instruction> preceding;
+            auto fromSequence = [&](const std::vector<Instruction>& sequence) {
+                const auto found = std::lower_bound(sequence.begin(), sequence.end(), in.address,
+                    [](const Instruction& item, uint64_t address) { return item.address < address; });
+                if (found == sequence.end() || found->address != in.address ||
+                    found->length != in.length || found->bytes != in.bytes) return false;
+                const size_t count = static_cast<size_t>(found - sequence.begin());
+                const size_t first = count > 64 ? count - 64 : 0;
+                preceding = std::span<const Instruction>(sequence).subspan(first, count - first);
+                return true;
+            };
+            if (conditional && !live && !functionsDirty_ && !patchRefresh_.pending() && !listingTopologyPending_) {
+                if (codePageCacheKey_ == listingCodePageKey(ctx)) {
+                    for (const auto& [descriptor, page] : codePageCache_) {
+                        if (page.boundaryExact && fromSequence(page.insns)) break;
+                    }
+                }
+                if (preceding.empty() && asmWindowBoundaryExact_ && ctx.staticDisassembler()) {
+                    const uint64_t windowKey = ctx.staticBinary().contentHash()
+                        ^ (ctx.staticBinary().imageRevision() * 0x9E3779B97F4A7C15ull)
+                        ^ (functionsGen_ * 0xD6E8FEB86659FD93ull)
+                        ^ (uint64_t(ctx.staticArch()) << 40)
+                        ^ (uint64_t(ctx.staticDisassembler()->engine()) << 44);
+                    if (asmWindowKey_ == windowKey) fromSequence(asmWindowInsns_);
+                }
+            }
+            const auto decision = ExplainDecision(in, instructionArch, preceding);
             const bool currentPause = live && currentBytesVerified;
             const int outcome = currentPause && conditional
                 ? evalCondBranch(in.mnemonic, verifiedPause.regs.rflags,
                                  verifiedPause.regs, verifiedPause.is32) : -1;
             if (conditional) {
                 ImGui::Spacing();
+                ImGui::TextColored(theme::col::secondaryText(), "Decision evidence");
+                if (decision.producerValid) {
+                    ImGui::TextWrapped("Local flag producer at 0x%llX: %s",
+                        static_cast<unsigned long long>(decision.producer), decision.producerText.c_str());
+                    if (ImGui::SmallButton("Inspect local flag producer")) {
+                        navigateTo(decision.producer);
+                        if (popup) ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::TextWrapped("%s", live
+                    ? "Earlier instruction execution and historical operand values are not established by this pause."
+                    : decision.boundary.c_str());
                 const char* outcomeLabel = outcome == 1 ? "Jump will be taken"
                     : outcome == 0 ? "Jump will not be taken" : "Branch outcome unknown";
                 const ImVec4 outcomeColor = outcome == 1 ? theme::col::good()
@@ -24840,7 +25258,7 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
                     ImGui::PopStyleColor();
                 }
                 if (outcome >= 0) {
-                    ImGui::TextWrapped("Current paused thread %u; evaluated from its register snapshot.", verifiedPause.tid);
+                    ImGui::TextWrapped("Current paused thread %u; paused context and instruction bytes revalidated. This predicts the next branch; it is not an observation that it already executed.", verifiedPause.tid);
                     ui::PushMono();
                     ImGui::Text("ZF %u  CF %u  SF %u  OF %u",
                         unsigned((verifiedPause.regs.rflags >> 6) & 1), unsigned(verifiedPause.regs.rflags & 1),
@@ -24852,11 +25270,21 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
                     : cursorVA_ != snap.regs.rip ? "This selection is not the paused instruction."
                     : !currentBytesVerified ? "Current paused context or instruction bytes could not be verified; refresh pending."
                     : "This branch has no supported live evaluation.");
+                if (decision.fallthroughValid) {
+                    ImGui::TextWrapped("Not-taken destination: 0x%llX",
+                        static_cast<unsigned long long>(decision.fallthrough));
+                    if (ImGui::SmallButton("Follow not-taken destination")) {
+                        if (live) liveNavigate(decision.fallthrough);
+                        else navigateTo(decision.fallthrough);
+                        if (popup) ImGui::CloseCurrentPopup();
+                    }
+                } else ImGui::TextWrapped("The not-taken destination is unresolved (instruction length, address overflow or delay-slot semantics).");
+                if (!decision.takenValid) ImGui::TextWrapped("The taken destination is unresolved in the decoded instruction.");
             }
             if (HasBranchTarget(in)) {
                 const uint64_t destination = in.flow.directTargetValid ? in.flow.directTarget : in.branchTarget;
                 ImGui::Spacing();
-                ImGui::TextColored(theme::col::secondaryText(), "Decoded destination");
+                ImGui::TextColored(theme::col::secondaryText(), "%s", conditional ? "Taken destination" : "Decoded destination");
                 ui::PushMono();
                 ImGui::TextColored(theme::col::jump(), "0x%llX", static_cast<unsigned long long>(destination));
                 ui::PopMono();
@@ -25028,15 +25456,10 @@ void BinaryViewTab::render(AppContext& ctx) {
         bumpInvestigationSerial(investigationTextResultsSerial_);
     }
 
-    // Track register deltas between consecutive stops so the register box can tint
-    // changed values. Done here (not inside the live view) so it stays current no
-    // matter which view/tab is active when the user steps.
-    if (snap.state == DbgState::Paused && snap.regs.rip != 0 && snap.regs.rip != lastStopRip_) {
-        regsAtPrevStop_ = regsAtLastStop_;
-        regsAtLastStop_ = snap.regs;
-        haveTwoStops_   = (lastStopRip_ != 0);
-        lastStopRip_    = snap.regs.rip;
-    }
+    // Revisions identify authoritative captures even when RIP is unchanged.
+    // Snapshot reads never create observations; session/thread changes retire
+    // the comparison, and ordinary captures do not imply a verified single step.
+    registerObservation_.observe(snap);
 
     // Detach edge: retire the same exact-session state as an attached-to-attached
     // replacement. AppContext has already retired the app-global module registry

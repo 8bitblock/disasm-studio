@@ -16,6 +16,7 @@
 #include "../Core/MemoryValueHint.h"  // decoder-width numeric memory observations
 #include "../Core/LivePatchOriginal.h" // session-only live-patch rollback bytes
 #include "../Core/RegisterEdit.h"      // bounded register value/text editor input
+#include "../Core/ExecutionChanges.h" // session/thread-owned captured register differences
 #include "../Core/Backtrace.h"         // exact paused stack ownership and caller evidence
 #include "../Core/InvestigationIndex.h" // immutable unified-omnibox snapshots
 #include "../Core/BinaryOverview.h" // bounded, evidence-bearing investigation starts
@@ -308,6 +309,8 @@ private:
     // a hovered word token is written to `nextHover` (for next frame's highlight).
     void renderHoverTokens(const char* s, unsigned int col, const std::string& hl, std::string& nextHover);
     void renderPseudocode(AppContext& ctx);
+    void renderPseudocodeExplanation(AppContext& ctx);
+    void renderSubstitutionEvidence(const SourceOrigin& origin);
     void renderDecompiler(AppContext& ctx);   // side-by-side decompiled pseudo-C | synced asm pane
     void renderHex(AppContext& ctx);
     void hexCommitByte(AppContext& ctx, uint64_t off, uint8_t value);   // route an edit into the patch system
@@ -743,8 +746,9 @@ private:
     bool      showRegBox_     = false; // optional extra live register pane; lower Registers is always reachable
     bool      showJumpArrows_ = true;  // branch arrows drawn in the flow gutter
     bool      showRegHints_   = true;  // inline "rax=0x..." hints on the RIP row
-    Registers regsAtLastStop_{};       // registers captured at the current stop
-    Registers regsAtPrevStop_{};       // ...and the one before, for change tinting
+    RegisterObservationState registerObservation_;
+    void renderRegisterChangeTooltip(const DbgSnapshot& snapshot,
+        uint64_t Registers::*field, const char* interaction) const;
     // Inline editing in the Registers tab (only while Paused). Hex edits write
     // the raw value; text edits allocate a target C string and write its pointer.
     int       regEditIdx_   = -1;      // index into the register table being edited
@@ -763,8 +767,6 @@ private:
     uint64_t  stackEditAddr_ = 0;      // stack qword address being edited (0 = none)
     char      stackEditBuf_[20] = "";
     bool      stackEditFocus_ = false;
-    uint64_t  lastStopRip_    = 0;
-    bool      haveTwoStops_   = false;
     // describePointer() memo: register/stack pointer descriptions for the current stop.
     // Keyed by value; the whole map is dropped when the stop identity (ptrDescCacheKey_)
     // changes (see describePointer), so reads/symbol lookups run once per stop not per frame.
@@ -917,6 +919,17 @@ private:
     std::vector<std::string> decompLines_;
     std::vector<uint64_t>    decompLineVA_;
     std::vector<SourceOrigin> decompLineOrigins_;
+    int                      decompExplanationLine_ = -1;
+    SourceOrigin             decompHoverOrigin_;
+    uint64_t                 decompAssemblyPreviewVA_ = 0;
+    bool                     decompAssemblyPreviewValid_ = false;
+    std::shared_ptr<const SubstitutionReport> decompSubstitutionReport_;
+    std::vector<SubstitutionId> decompSubstitutionRoots_;
+    std::vector<SubstitutionId> decompSubstitutionRows_;
+    SubstitutionId           decompSubstitutionSelected_ = 0;
+    bool                     decompSubstitutionScroll_ = false;
+    bool                     decompSubstitutionIncomplete_ = false;
+    bool                     decompSubstitutionCycle_ = false;
     bool                     decompComplete_ = true;
     std::string              decompIncompleteReason_;
     std::vector<DecompileDiagnostic> decompDiagnostics_;

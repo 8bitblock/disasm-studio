@@ -96,6 +96,7 @@ struct Registers {
 // stop. These values are inspection evidence, never a restorable process state.
 struct ExecutionHistoryEntry {
     uint64_t sequence = 0;
+    bool fromPreviousSingleStep = false; // event-owner verified TF completion, never inferred from RIP
     Registers regs;
     std::array<uint8_t, 15> bytes{};
     uint8_t byteCount = 0; // only this contiguous prefix was actually readable
@@ -265,6 +266,7 @@ struct DbgSnapshot {
     uint32_t                 pid = 0, tid = 0;     // tid = active/displayed thread
     uint64_t                 sessionGeneration = 0; // changes on every successful attach/launch
     Registers                regs;
+    uint64_t                 registerObservationRevision = 0; // authoritative context capture/edit; snapshot reads do not advance it
     std::string              lastEvent = "idle";
     // Retained until the next session; a later ordinary event cannot erase why
     // an execution mutation was refused. Revision identifies new failures.
@@ -725,6 +727,8 @@ private:
     bool   waitForStartup(std::string& err);
     void   lifecycleWorkerLoop();
     void   captureContext(uint32_t tid);
+    void   publishRegistersLocked(const Registers& registers, bool forceObservation = false); // mtx_ held
+    void   invalidateRegisterObservationLocked() { registerObservationValid_ = false; } // mtx_ held; retain monotonic revision
     void   resetExecutionHistoryLocked(); // caller owns mtx_
     void   finishExecutionHistoryLocked(std::string status); // caller owns mtx_
     void   applyContext(uint32_t tid);
@@ -867,6 +871,8 @@ private:
     ExecutionHistorySnapshot         executionHistory_; // guarded by mtx_
     uint32_t                         activeTid_ = 0;
     Registers                        regs_;
+    uint64_t                         registerObservationRevision_ = 0;
+    bool                             registerObservationValid_ = false;
     std::string                      lastEvent_ = "idle";
     std::string                      mutationError_; // guarded by mtx_
     uint64_t                         mutationErrorRevision_ = 0;

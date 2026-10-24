@@ -10,7 +10,7 @@ namespace ds {
 namespace {
 uint64_t lowMask(unsigned bits) { return bits >= 64 ? UINT64_MAX : (uint64_t{1} << bits) - 1; }
 uint64_t sliceMask(const RegisterSlice& r) { return lowMask(r.widthBits) << r.offsetBits; }
-struct State { size_t block, before; RegisterSlice reg; uint64_t mask; };
+struct State { size_t block, before; RegisterSlice reg; uint64_t mask; uint64_t consumer; };
 bool valueOperation(IntermediateOpcode op) {
     switch (op) {
     case IntermediateOpcode::Copy: case IntermediateOpcode::Address:
@@ -32,6 +32,28 @@ bool ValueOriginRegister(const std::string& name, Arch arch, RegisterSlice& resu
         result.widthBits + result.offsetBits > (arch == Arch::X64 ? 64 : 32)) return false;
     // DescribeRegisterSlice assigns widths only to general-purpose registers.
     return true;
+}
+
+std::string ValueOriginDependencyText(const ValueOriginDependency& dependency) {
+    const auto ranges = [](uint64_t mask) {
+        std::string text;
+        for (unsigned first = 0; first < 64;) {
+            if (!(mask & (uint64_t{1} << first))) { ++first; continue; }
+            unsigned last = first;
+            while (last < 63 && (mask & (uint64_t{1} << (last + 1)))) ++last;
+            if (!text.empty()) text += ", ";
+            text += std::to_string(first);
+            if (last != first) text += "-" + std::to_string(last);
+            first = last + 1;
+        }
+        return text;
+    };
+    if (!dependency.affectedMask) return dependency.registerName + " (slice unavailable)";
+    std::string text = dependency.registerName + " bits " + ranges(dependency.affectedMask);
+    const uint64_t zero = dependency.zeroMask & dependency.affectedMask;
+    if (zero == dependency.affectedMask) text += " (cleared)";
+    else if (zero) text += " (cleared: " + ranges(zero) + ")";
+    return text;
 }
 
 ValueOriginResult TraceValueOrigin(const ControlFlowGraph& graph, Arch arch,
@@ -97,21 +119,22 @@ ValueOriginResult TraceValueOrigin(const ControlFlowGraph& graph, Arch arch,
     if (!graph.complete)
         boundary(ValueOriginBoundaryKind::IncompleteGraph, graph.funcStart,
                  "Incomplete function scope: " + graph.incompleteReason);
-    std::deque<State> work{{targetBlock, targetBefore, selected, sliceMask(selected)}};
-    std::map<std::tuple<size_t, size_t, std::string>, uint64_t> visited;
+    std::deque<State> work{{targetBlock, targetBefore, selected, sliceMask(selected), instructionVA}};
+    std::map<std::tuple<size_t, size_t, std::string, uint64_t>, uint64_t> visited;
     std::set<uint64_t> sources;
+    std::map<std::tuple<uint64_t, uint64_t, std::string>, size_t> dependencies;
     size_t states = 0;
     bool limitReached = false;
-    auto queue = [&](size_t block, size_t before, RegisterSlice reg, uint64_t mask) {
+    auto queue = [&](size_t block, size_t before, RegisterSlice reg, uint64_t mask, uint64_t consumer) {
         if (!mask) return;
         if (work.size() >= maxStates) { limitReached = true; return; }
-        work.push_back({block, before, std::move(reg), mask});
+        work.push_back({block, before, std::move(reg), mask, consumer});
     };
     while (!work.empty()) {
         if (cancelled()) { result = {}; result.cancelled = true; result.status = "Cancelled."; return result; }
         if (++states > maxStates) { limitReached = true; break; }
         State state = std::move(work.front()); work.pop_front();
-        auto& seen = visited[{state.block, state.before, state.reg.storage}];
+        auto& seen = visited[{state.block, state.before, state.reg.storage, state.consumer}];
         if (seen & state.mask)
             boundary(ValueOriginBoundaryKind::Cycle, graph.blocks[state.block].start,
                      "Repeated dependency state; loop/shared paths are not unfolded again.");
@@ -126,7 +149,7 @@ ValueOriginResult TraceValueOrigin(const ControlFlowGraph& graph, Arch arch,
             if (pred.size() > 1)
                 boundary(ValueOriginBoundaryKind::Join, graph.blocks[state.block].start,
                          "Control-flow join: listed sources are alternatives; no executed path is known.");
-            for (size_t p : pred) queue(p, operations[p].size(), state.reg, state.mask);
+            for (size_t p : pred) queue(p, operations[p].size(), state.reg, state.mask, state.consumer);
             continue;
         }
         const size_t i = state.before - 1;
@@ -158,10 +181,10 @@ ValueOriginResult TraceValueOrigin(const ControlFlowGraph& graph, Arch arch,
         if (!affected) {
             if (unknown) boundary(ValueOriginBoundaryKind::Unsupported, op.sourceVA,
                                   "Unknown register effects prevent tracing past: " + op.instructionText);
-            else queue(state.block, i, state.reg, state.mask);
+            else queue(state.block, i, state.reg, state.mask, state.consumer);
             continue;
         }
-        queue(state.block, i, state.reg, state.mask & ~writeMask);
+        queue(state.block, i, state.reg, state.mask & ~writeMask, state.consumer);
         if (!valueOperation(op.opcode) || unknown || op.repeated || op.atomic) {
             boundary(ValueOriginBoundaryKind::Unsupported, op.sourceVA,
                      "Value transformation is unsupported: " + op.instructionText);
@@ -172,7 +195,28 @@ ValueOriginResult TraceValueOrigin(const ControlFlowGraph& graph, Arch arch,
             result.sources.push_back({op.sourceVA, op.instructionText,
                 (affected & valueMask) ? "Possible defining/transformation instruction" : "32-bit write clears the upper register bits"});
         }
-        if (!(affected & valueMask)) continue; // EAX writes define upper RAX as zero.
+        uint64_t zeroMask = affected & ~valueMask; // implicit EAX -> upper RAX clearing
+        if (op.opcode == IntermediateOpcode::ZeroExtend && op.operands.size() == 2 &&
+            destination.storage == state.reg.storage && destination.widthBits) {
+            const auto& source = op.operands[1];
+            const unsigned sourceWidth = source.decoded.kind == OperandKind::Register
+                ? source.reg.widthBits : source.decoded.widthBits;
+            if (sourceWidth && sourceWidth < destination.widthBits)
+                zeroMask |= affected & sliceMask(destination) &
+                    ~(lowMask(sourceWidth) << destination.offsetBits);
+        }
+        const auto key = std::make_tuple(op.sourceVA, state.consumer, state.reg.storage);
+        const auto existing = dependencies.find(key);
+        if (existing == dependencies.end()) {
+            if (result.dependencies.size() >= 4096) { limitReached = true; break; }
+            dependencies.emplace(key, result.dependencies.size());
+            result.dependencies.push_back({op.sourceVA, state.consumer, state.reg.storage, affected, zeroMask});
+        } else {
+            auto& edge = result.dependencies[existing->second];
+            edge.affectedMask |= affected;
+            edge.zeroMask |= zeroMask;
+        }
+        if (!(affected & ~zeroMask)) continue; // Cleared bits do not depend on register/memory inputs.
         if (op.readsMemory || op.unknownMemoryEffects) {
             boundary(ValueOriginBoundaryKind::Memory, op.sourceVA,
                      "Memory load: the stored value and aliasing history are outside this register slice.");
@@ -184,7 +228,7 @@ ValueOriginResult TraceValueOrigin(const ControlFlowGraph& graph, Arch arch,
             for (const auto& operand : op.operands) if (operand.decoded.kind == OperandKind::Memory) {
                 for (const auto& name : {operand.decoded.baseRegister, operand.decoded.indexRegister}) {
                     RegisterSlice read;
-                    if (ValueOriginRegister(name, arch, read)) queue(state.block, i, read, sliceMask(read));
+                    if (ValueOriginRegister(name, arch, read)) queue(state.block, i, read, sliceMask(read), op.sourceVA);
                     else if (!name.empty() && name != "rip" && name != "eip")
                         boundary(ValueOriginBoundaryKind::Unsupported, op.sourceVA, "Address input is outside the supported register model.");
                 }
@@ -207,7 +251,7 @@ ValueOriginResult TraceValueOrigin(const ControlFlowGraph& graph, Arch arch,
                 uint64_t sourceBits = wanted & lowMask(sourceReg.widthBits);
                 if (op.opcode == IntermediateOpcode::SignExtend && (wanted & ~lowMask(sourceReg.widthBits)))
                     sourceBits |= uint64_t{1} << (sourceReg.widthBits - 1);
-                queue(state.block, i, sourceReg, sourceBits << sourceReg.offsetBits);
+                queue(state.block, i, sourceReg, sourceBits << sourceReg.offsetBits, op.sourceVA);
                 continue;
             }
         }
@@ -220,7 +264,7 @@ ValueOriginResult TraceValueOrigin(const ControlFlowGraph& graph, Arch arch,
             op.operands[0].reg.widthBits == op.operands[1].reg.widthBits) continue;
         for (const auto& name : op.registersRead) {
             RegisterSlice read;
-            if (ValueOriginRegister(name, arch, read)) queue(state.block, i, read, sliceMask(read));
+            if (ValueOriginRegister(name, arch, read)) queue(state.block, i, read, sliceMask(read), op.sourceVA);
             else if (name != "rip" && name != "eip" && name != "rflags" && name != "eflags")
                 boundary(ValueOriginBoundaryKind::Unsupported, op.sourceVA, "Input " + name + " is outside the supported register model.");
         }

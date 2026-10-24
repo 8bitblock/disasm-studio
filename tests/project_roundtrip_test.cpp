@@ -159,7 +159,7 @@ int main() {
                                     "breakpoint.hit", "{\"tid\":7}", "2026-06-12T00:00:00Z" });
 
     std::string text = SerializeProject(st);
-    CHECK(text.find("\"version\": 5") != std::string::npos);
+    CHECK(text.find("\"version\": 6") != std::string::npos);
     CHECK(text.find("\"featureBits\": 14") != std::string::npos);
     ProjectState rt;
     CHECK(DeserializeProject(text, rt));
@@ -470,7 +470,7 @@ int main() {
     ProjectState sparseV4;
     CHECK(DeserializeProject("{\"version\":4}", sparseV4));
     CHECK(sparseV4.patchSets.empty() && sparseV4.patches.empty());
-    CHECK(!DeserializeProject("{\"version\":6}", rejected));
+    CHECK(!DeserializeProject("{\"version\":7}", rejected));
     CHECK(!DeserializeProject("{\"version\":3.5}", rejected));
     CHECK(!DeserializeProject("{\"version\":3,\"functionOverrides\":[{\"a\":\"0x0\",\"action\":\"define\",\"size\":\"0x0\"}]}", rejected));
     CHECK(!DeserializeProject("{\"version\":3,\"functionOverrides\":[{\"a\":\"0xFFFFFFFFFFFFFFFF\",\"action\":\"define\",\"size\":\"0x2\"}]}", rejected));

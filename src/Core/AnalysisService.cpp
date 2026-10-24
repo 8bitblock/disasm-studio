@@ -1757,11 +1757,64 @@ static size_t estimateAnalysisResultBytesImpl(const AnalysisResult& result) {
     bytes = addBytes(bytes, result.callEdges.size() * sizeof(CallEdgeR));
     bytes = addBytes(bytes, result.decompText.size());
     bytes = addBytes(bytes, result.decompLineVA.size() * sizeof(uint64_t));
-    bytes = addBytes(bytes, result.decompLineOrigins.size() * sizeof(SourceOrigin));
+    bytes = addBytes(bytes, multiplyBytes(result.decompLineOrigins.capacity(), sizeof(SourceOrigin)));
+    std::unordered_set<const SubstitutionReport*> substitutionReports;
+    std::unordered_set<const SourceLoopSubstitutions*> loopEvidence;
+    std::unordered_set<const ConditionalSubstitutionTrace*> conditionalEvidence;
+    std::vector<const SourceOrigin*> sourceEvidence;
+    for (const SourceOrigin& origin : result.decompLineOrigins) sourceEvidence.push_back(&origin);
+    while (!sourceEvidence.empty()) {
+        const SourceOrigin& origin = *sourceEvidence.back(); sourceEvidence.pop_back();
+        bytes = addBytes(bytes, multiplyBytes(origin.supportingVAs.capacity(), sizeof(uint64_t)));
+        bytes = addBytes(bytes, addBytes(origin.inferredDeclarations.capacity(), size_t{1}));
+        bytes = addBytes(bytes, multiplyBytes(origin.substitutions.roots.capacity(), sizeof(SubstitutionId)));
+        if (origin.substitutionReport && substitutionReports.insert(origin.substitutionReport.get()).second) {
+            const auto& report = *origin.substitutionReport;
+            bytes = addBytes(bytes, sizeof(SubstitutionReport) + 2 * sizeof(void*));
+            bytes = addBytes(bytes, addBytes(report.reason.capacity(), size_t{1}));
+            bytes = addBytes(bytes, multiplyBytes(report.events.capacity(), sizeof(SubstitutionEvent)));
+            for (const auto& event : report.events) {
+                bytes = addBytes(bytes, addBytes(event.location.capacity(), size_t{1}));
+                bytes = addBytes(bytes, addBytes(event.before.capacity(), size_t{1}));
+                bytes = addBytes(bytes, addBytes(event.replacement.capacity(), size_t{1}));
+                bytes = addBytes(bytes, multiplyBytes(event.parents.capacity(), sizeof(SubstitutionId)));
+            }
+        }
+        if (origin.loopSubstitutions && loopEvidence.insert(origin.loopSubstitutions.get()).second) {
+            bytes = addBytes(bytes, sizeof(SourceLoopSubstitutions) + 2 * sizeof(void*));
+            sourceEvidence.push_back(&origin.loopSubstitutions->condition);
+            sourceEvidence.push_back(&origin.loopSubstitutions->step);
+        }
+        if (origin.conditionalSubstitutions && conditionalEvidence.insert(origin.conditionalSubstitutions.get()).second) {
+            bytes = addBytes(bytes, sizeof(ConditionalSubstitutionTrace) + 2 * sizeof(void*));
+            bytes = addBytes(bytes, multiplyBytes(origin.conditionalSubstitutions->condition.roots.capacity(), sizeof(SubstitutionId)));
+            bytes = addBytes(bytes, multiplyBytes(origin.conditionalSubstitutions->body.roots.capacity(), sizeof(SubstitutionId)));
+        }
+    }
     bytes = addBytes(bytes, result.decompIncompleteReason.size());
     bytes = addBytes(bytes, result.decompDiagnostics.size() * sizeof(DecompileDiagnostic));
     for (const DecompileDiagnostic& diagnostic : result.decompDiagnostics)
         bytes = addBytes(bytes, diagnostic.message.size());
+    if (result.valueOrigin) {
+        const ValueOriginResult& origin = *result.valueOrigin;
+        bytes = addBytes(bytes, sizeof(ValueOriginResult));
+        auto addOriginString = [&](const std::string& text) {
+            bytes = addBytes(bytes, addBytes(text.capacity(), size_t{1}));
+        };
+        addOriginString(origin.registerName);
+        addOriginString(origin.status);
+        bytes = addBytes(bytes, multiplyBytes(origin.sources.capacity(), sizeof(ValueOriginSource)));
+        for (const ValueOriginSource& source : origin.sources) {
+            addOriginString(source.instruction);
+            addOriginString(source.reason);
+        }
+        bytes = addBytes(bytes, multiplyBytes(origin.dependencies.capacity(), sizeof(ValueOriginDependency)));
+        for (const ValueOriginDependency& dependency : origin.dependencies)
+            addOriginString(dependency.registerName);
+        bytes = addBytes(bytes, multiplyBytes(origin.boundaries.capacity(), sizeof(ValueOriginBoundary)));
+        for (const ValueOriginBoundary& boundary : origin.boundaries)
+            addOriginString(boundary.message);
+    }
     if (result.codeData) {
         bytes = addBytes(bytes, sizeof(CodeDataMap));
         bytes = addBytes(bytes, result.codeData->spans.size() * sizeof(CodeDataSpan));

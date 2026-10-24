@@ -1343,17 +1343,36 @@ AuthorizationWatchSnapshot Debugger::authorizationWatchSnapshot() {
     return snapshot;
 }
 
+void Debugger::publishRegistersLocked(const Registers& registers, bool forceObservation) {
+    // A fresh held event is an observation even when every value (including
+    // RIP) repeats. Mere revalidation at the same stop is not another step.
+    Registers prior = regs_, observed = registers;
+    prior.rflags &= ~uint64_t{0x10100}; observed.rflags &= ~uint64_t{0x10100};
+    const bool changed = std::memcmp(&prior, &observed, sizeof(Registers)) != 0;
+    regs_ = registers;
+    if (forceObservation || changed || !registerObservationValid_ || !registerObservationRevision_) {
+        if (++registerObservationRevision_ == 0) ++registerObservationRevision_;
+    }
+    registerObservationValid_ = true;
+}
+
 void Debugger::setActiveThread(uint32_t tid) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (cleanupOnly_ || state_ != DbgState::Paused) return;            // thread contexts are only stable at a stop
     void* h = nullptr;
     for (auto& kv : threadHandles_) if (kv.first == tid) { h = kv.second; break; }
-    if (!h) return;
+    if (!h) {
+        if (tid == activeTid_) invalidateRegisterObservationLocked();
+        return;
+    }
     Registers r;
-    if (!ctxReadFull(h, r)) return;
+    if (!ctxReadFull(h, r)) {
+        if (tid == activeTid_) invalidateRegisterObservationLocked();
+        return;
+    }
     if (activeTid_ != tid) retireCallStackLocked();
     activeTid_ = tid;
-    regs_ = r;
+    publishRegistersLocked(r, true);
     // frames_ was unwound for the thread the debugger stopped on. Switching to a
     // different displayed thread invalidates it; clear it (this is the UI thread, so
     // we can't safely re-run StackWalk64 here, which touches debug-thread-local
@@ -1370,12 +1389,18 @@ bool Debugger::setActiveThreadForSession(DebugTargetIdentity expected, uint32_t 
         return false;
     void* h = nullptr;
     for (auto& kv : threadHandles_) if (kv.first == tid) { h = kv.second; break; }
-    if (!h) return false;
+    if (!h) {
+        if (tid == activeTid_) invalidateRegisterObservationLocked();
+        return false;
+    }
     Registers r;
-    if (!ctxReadFull(h, r)) return false;
+    if (!ctxReadFull(h, r)) {
+        if (tid == activeTid_) invalidateRegisterObservationLocked();
+        return false;
+    }
     if (activeTid_ != tid) retireCallStackLocked();
     activeTid_ = tid;
-    regs_ = r;
+    publishRegistersLocked(r, true);
     if (tid != tid_) frames_.clear();
     return true;
 }
@@ -1399,11 +1424,21 @@ bool Debugger::setRegisters(const Registers& r) {
     if (state_ != DbgState::Paused || cleanupOnly_ || gmlSnapshot_.stop) return false;
     void* h = nullptr;
     for (auto& kv : threadHandles_) if (kv.first == activeTid_) { h = kv.second; break; }
-    if (!h) return false;
+    if (!h) { invalidateRegisterObservationLocked(); return false; }
     retireCallStackLocked(); // any GPR can be an x64 unwind frame register
-    if (!ctxWriteFull(h, r)) return false;             // get-modify-set (preserves seg/FP/debug)
+    if (!ctxWriteFull(h, r)) { // get-modify-set (preserves seg/FP/debug)
+        Registers actual;
+        if (ctxReadFull(h, actual)) publishRegistersLocked(actual);
+        else invalidateRegisterObservationLocked();
+        return false;
+    }
     pendingInstructionRewinds_.erase(activeTid_); // explicit full-context edit supersedes pending rewind
-    regs_ = r;                                          // reflect immediately in the next snapshot
+    Registers actual;
+    if (ctxReadFull(h, actual)) publishRegistersLocked(actual, true);
+    else {
+        regs_ = r; // retain the legacy display fallback without claiming a captured observation
+        invalidateRegisterObservationLocked();
+    }
     return true;
 }
 
@@ -1449,20 +1484,29 @@ bool Debugger::setRegisterForSession(uint32_t expectedPid,
     void* h = nullptr;
     for (auto& thread : threadHandles_)
         if (thread.first == activeTid_) { h = thread.second; break; }
-    if (!h) return false;
+    if (!h) { invalidateRegisterObservationLocked(); return false; }
     Registers r;
-    if (!ctxReadFull(h, r)) return false;
-    regs_ = r;
+    if (!ctxReadFull(h, r)) { invalidateRegisterObservationLocked(); return false; }
+    publishRegistersLocked(r);
     if (expectedRip && r.rip != *expectedRip) return false;
     r.*f = value;
     retireCallStackLocked();
-    if (!ctxWriteFull(h, r)) return false;
+    if (!ctxWriteFull(h, r)) {
+        Registers actual;
+        if (ctxReadFull(h, actual)) publishRegistersLocked(actual);
+        else invalidateRegisterObservationLocked();
+        return false;
+    }
     if (name == "rip") pendingInstructionRewinds_.erase(activeTid_);
     // Publish what the target actually received.  In particular, a WOW64
     // context contains zero-extended DWORDs and must never expose a stale high
     // half in the UI snapshot.
     Registers observed;
-    regs_ = ctxReadFull(h, observed) ? observed : r;
+    if (ctxReadFull(h, observed)) publishRegistersLocked(observed, true);
+    else {
+        regs_ = r;
+        invalidateRegisterObservationLocked();
+    }
     return true;
 }
 
@@ -1509,12 +1553,17 @@ bool Debugger::readPausedRegistersForSession(DebugTargetIdentity expected,
             thread = candidate.second;
             break;
         }
-    if (!thread) return fail("the active debugger thread handle is unavailable");
+    if (!thread) {
+        invalidateRegisterObservationLocked();
+        return fail("the active debugger thread handle is unavailable");
+    }
 
     Registers actual;
-    if (!ctxReadFull(thread, actual))
+    if (!ctxReadFull(thread, actual)) {
+        invalidateRegisterObservationLocked();
         return fail("could not read the paused thread context");
-    regs_ = actual;
+    }
+    publishRegistersLocked(actual);
     publishPausedRegisterSnapshot(out, expected, expectedTid,
                                   isWow64_.load(), actual);
     return true;
@@ -1558,15 +1607,20 @@ bool Debugger::setAccumulatorForSessionVerified(
             thread = candidate.second;
             break;
         }
-    if (!thread) return fail("the active debugger thread handle is unavailable");
+    if (!thread) {
+        invalidateRegisterObservationLocked();
+        return fail("the active debugger thread handle is unavailable");
+    }
 
     // Read the real context immediately before evaluating the proposal.  The
     // target is stopped at a held debug event, so no instruction can execute
     // between this comparison, the write, and the readback below.
     Registers before;
-    if (!ctxReadFull(thread, before))
+    if (!ctxReadFull(thread, before)) {
+        invalidateRegisterObservationLocked();
         return fail("could not read the paused thread context before the write");
-    regs_ = before;
+    }
+    publishRegistersLocked(before);
     if (before.rip != expectedRip)
         return fail("the paused instruction pointer changed before the write");
     if ((before.rax & accumulatorCompareMask) !=
@@ -1578,7 +1632,8 @@ bool Debugger::setAccumulatorForSessionVerified(
     retireCallStackLocked();
     if (!ctxWriteFull(thread, requested)) {
         Registers current;
-        if (ctxReadFull(thread, current)) regs_ = current;
+        if (ctxReadFull(thread, current)) publishRegistersLocked(current);
+        else invalidateRegisterObservationLocked();
         return fail("could not write the paused accumulator");
     }
 
@@ -1596,16 +1651,17 @@ bool Debugger::setAccumulatorForSessionVerified(
             finalContext.rip == before.rip &&
             finalContext.rax == before.rax;
         if (finalRead) {
-            regs_ = finalContext;
+            publishRegistersLocked(finalContext, true);
             // A false result can still carry a coherent final observation. The
             // experiment state machine uses it to retain Restore when the
             // requested write stuck and rollback did not.
             publishPausedRegisterSnapshot(observed, expected, expectedTid,
                                           wow64, finalContext);
-        } else if (readBack) {
-            regs_ = after;
         } else {
-            regs_ = before;
+            // Neither the pre-rollback read nor the requested restoration is
+            // a verified observation of the final context.
+            regs_ = readBack ? after : before;
+            invalidateRegisterObservationLocked();
         }
         if (error) {
             *error = rollbackVerified
@@ -1615,7 +1671,7 @@ bool Debugger::setAccumulatorForSessionVerified(
         return false;
     }
 
-    regs_ = after;
+    publishRegistersLocked(after, true);
     publishPausedRegisterSnapshot(observed, expected, expectedTid, wow64, after);
     return true;
 }
@@ -1673,12 +1729,17 @@ bool Debugger::setRegisterToBufferForSession(
             thread = candidate.second;
             break;
         }
-    if (!thread) return fail("active thread handle is no longer available");
+    if (!thread) {
+        invalidateRegisterObservationLocked();
+        return fail("active thread handle is no longer available");
+    }
 
     Registers before;
-    if (!ctxReadFull(thread, before))
+    if (!ctxReadFull(thread, before)) {
+        invalidateRegisterObservationLocked();
         return fail("could not read the paused thread context");
-    regs_ = before;
+    }
+    publishRegistersLocked(before);
     if (expectedRip && before.rip != *expectedRip)
         return fail("the paused instruction pointer changed before the write");
 
@@ -1772,11 +1833,18 @@ bool Debugger::setRegisterToBufferForSession(
     updated.*field = allocation;
     retireCallStackLocked();
     if (!ctxWriteFull(thread, updated)) {
+        Registers actual;
+        if (ctxReadFull(thread, actual)) publishRegistersLocked(actual);
+        else invalidateRegisterObservationLocked();
         discardFailedAllocation();
         return fail("Windows refused the register context write");
     }
     Registers observedContext;
-    regs_ = ctxReadFull(thread, observedContext) ? observedContext : updated;
+    if (ctxReadFull(thread, observedContext)) publishRegistersLocked(observedContext, true);
+    else {
+        regs_ = updated;
+        invalidateRegisterObservationLocked();
+    }
     remoteAddress = allocation;
     return true;
 }
@@ -2843,6 +2911,7 @@ DbgSnapshot Debugger::snapshot() {
     s.pid = pid_; s.tid = tid_;
     s.sessionGeneration = sessionGeneration_;
     s.regs = regs_;
+    s.registerObservationRevision = registerObservationValid_ ? registerObservationRevision_ : 0;
     s.lastEvent = lastEvent_;
     s.mutationError = mutationError_;
     s.mutationErrorRevision = mutationErrorRevision_;
@@ -4411,6 +4480,7 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
     { std::lock_guard<std::mutex> lk(mtx_); pid_ = pid; state_ = DbgState::Running;
       ++sessionGeneration_;
       if (!sessionGeneration_) ++sessionGeneration_;
+      invalidateRegisterObservationLocked();
       resetExecutionHistoryLocked();
       activeSessionGeneration = sessionGeneration_;
       networkProbeBps_.clear(); networkProbeBpAddrs_.clear();
@@ -4473,9 +4543,10 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
         if (executionHistory_.generation == recordingGeneration)
             finishExecutionHistoryLocked(std::move(reason));
     };
-    auto captureExecutionHistory = [&](bool terminal) -> std::string {
+    auto captureExecutionHistory = [&](bool terminal, bool completedSingleStep = false) -> std::string {
         const auto thread = threads_.find(recordingTid);
         ExecutionHistoryEntry entry;
+        entry.fromPreviousSingleStep = completedSingleStep && !terminal;
         if (thread == threads_.end() || !ctxReadFull(thread->second, entry.regs))
             return "Recording stopped: selected thread context is unavailable";
         size_t wanted = entry.bytes.size();
@@ -4499,6 +4570,12 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
             // it does not mean the original instruction executed twice.
             if (terminal && !entries.empty() && entries.back().regs.rip == entry.regs.rip) {
                 entry.sequence = entries.back().sequence;
+                // Preserve verified adjacency only if this refinement did not
+                // change the captured register state (debugger TF/RF aside).
+                Registers previous = entries.back().regs, current = entry.regs;
+                previous.rflags &= ~uint64_t{0x10100}; current.rflags &= ~uint64_t{0x10100};
+                entry.fromPreviousSingleStep = entries.back().fromPreviousSingleStep &&
+                    std::memcmp(&previous, &current, sizeof(Registers)) == 0;
                 entries.back() = entry;
             } else if (entries.size() < kExecutionHistoryMaxEntries) {
                 entry.sequence = entries.size() + 1;
@@ -8150,7 +8227,7 @@ ownerEventPump:
                     : pause ? "Recording stopped: " + lastEvent_
                     : "Recording stopped: a native debug event interrupted instruction stepping";
             } else {
-                stopReason = captureExecutionHistory(false);
+                stopReason = captureExecutionHistory(false, true);
                 if (stopReason.empty()) {
                     // The ordinary TF/re-arm handler has already completed its
                     // physical ownership work. Reuse normal Step Into dispatch
@@ -8480,7 +8557,8 @@ ownerEventPump:
                                 CheckedRunToState::Failed, message);
                         state_ = DbgState::Paused;
                         tid_ = showTid;
-                        activeTid_ = showTid;
+                        // No execution occurred: keep the displayed context's
+                        // thread owner, which may differ from the event thread.
                         lastEvent_ = message;
                     }
                     goto waitForPausedCommand;
@@ -8514,7 +8592,8 @@ ownerEventPump:
                             std::lock_guard<std::mutex> lk(mtx_);
                             state_ = DbgState::Paused;
                             tid_ = showTid;
-                            activeTid_ = showTid;
+                            // The refused command did not change the displayed
+                            // thread or capture a replacement context.
                             if (tempCleared)
                                 lastEvent_ =
                                     "checked run to cursor was cancelled while arming; target remains paused";

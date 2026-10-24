@@ -13,6 +13,7 @@
 //
 #include "CFG.h"
 #include "InstructionSemantics.h"
+#include "SubstitutionEvidence.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -58,6 +59,7 @@ struct FlagProvenance {
     // printable expression cannot outlive a mutation of one of these inputs.
     std::vector<std::string> dependencies;
     bool valid = false;
+    SubstitutionTrace substitutions;
 
     bool sameOrigin(const FlagProvenance& other) const {
         return valid && other.valid && kind == other.kind && lhs == other.lhs &&
@@ -135,6 +137,8 @@ struct DataFlowStatement {
     // instruction origin; VA zero is therefore valid and not a sentinel.
     uint64_t sourceVA = 0;
     bool     sourceValid = false;
+    SubstitutionTrace substitutions;
+    std::shared_ptr<const ConditionalSubstitutionTrace> conditionalSubstitutions;
 };
 
 // A reconstructed for-loop triple for a loop header block (Stage 4). When set,
@@ -147,6 +151,9 @@ struct DfForLoop {
 
 struct DataFlowResult {
     bool                                  ok = false;     // false => caller uses the legacy lift
+    std::shared_ptr<const SubstitutionReport> substitutions;
+    std::vector<SubstitutionTrace> returnSubstitutions;
+    std::vector<SubstitutionTrace> termSubstitutions;
     // One typed machine operation per original instruction, including block
     // transfers and instructions removed by presentation-only DCE.
     std::vector<std::vector<IntermediateOperation>> blockOperations;

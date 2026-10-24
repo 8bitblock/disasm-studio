@@ -60,9 +60,16 @@ private:
     uint64_t analyzedKnowledge_ = 0;// project renames/confirmed algorithm labels
     Engine   analyzedEngine_ = Engine::Zydis;
     Arch     analyzedArch_   = Arch::X64;
+    DecoderConfig analyzedDecoder_;
     int      behSel_       = -1;
     char     input_[512]   = "";
-    std::vector<std::pair<std::string, std::string>> chat_;   // (question, answer)
+    struct ChatEntry {
+        std::string first;                // question
+        std::string second;               // answer text (clipboard/export)
+        CortexAnswer detail;             // bounded evidence and follow-up actions
+    };
+    std::vector<ChatEntry> chat_;
+    CortexScope questionScope_ = CortexScope::Binary;
     bool     scrollChat_   = false;
     bool     focusQuestion_ = false;
     char     functionFilter_[192] = "";

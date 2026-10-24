@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -72,6 +73,15 @@ bool wholeParenthesized(const std::string& value) {
 std::string flagCast(bool isSigned, uint16_t width, const std::string& value) {
     std::string operand = value;
     while (wholeParenthesized(operand)) operand = operand.substr(1, operand.size() - 2);
+    // The outer cast determines the final sign at this width; an inner cast
+    // to the same bit width adds no information (including uint32 -> int32).
+    for (const char* sign : { "int", "uint" }) {
+        const std::string prefix = "(" + std::string(sign) + std::to_string(width) + "_t)";
+        if (operand.rfind(prefix, 0) == 0 && wholeParenthesized(operand.substr(prefix.size()))) {
+            operand = operand.substr(prefix.size() + 1, operand.size() - prefix.size() - 2);
+            break;
+        }
+    }
     return "(" + std::string(isSigned ? "int" : "uint") + std::to_string(width) +
            "_t)(" + operand + ")";
 }
@@ -362,6 +372,7 @@ uint64_t bitPatternMagnitude(const BitPattern& value) {
 struct Mem {
     bool baseReg = false; int baseCanon = -1;
     bool hasIndex = false; int idxCanon = -1; int scale = 1;
+    uint16_t baseWidthBits = 0, indexWidthBits = 0;
     long long disp = 0; bool ripRel = false; bool dispOnly = false;
     int width = 8; std::string raw;
 };
@@ -426,14 +437,15 @@ bool parseMem(const std::string& inside, Mem& m) {
             RegInfo ri; int64_t scv = 1;
             if (lookupReg(r, ri) && parseSigned64(sc, scv) && scv > 0 && scv <= 8) {
                 m.hasIndex = true; m.idxCanon = ri.canon; m.scale = static_cast<int>(scv);
+                m.indexWidthBits = static_cast<uint16_t>(ri.width * 8);
                 sawReg = true; return;
             }
         }
         RegInfo ri;
         if (lower(term) == "rip") { m.ripRel = true; sawReg = true; return; }
         if (lookupReg(term, ri)) {
-            if (!m.baseReg) { m.baseReg = true; m.baseCanon = ri.canon; }
-            else { m.hasIndex = true; m.idxCanon = ri.canon; }
+            if (!m.baseReg) { m.baseReg = true; m.baseCanon = ri.canon; m.baseWidthBits = static_cast<uint16_t>(ri.width * 8); }
+            else { m.hasIndex = true; m.idxCanon = ri.canon; m.indexWidthBits = static_cast<uint16_t>(ri.width * 8); }
             sawReg = true; return;
         }
         int64_t v = 0;
@@ -535,6 +547,7 @@ bool operandFromTyped(const TypedOperand& typed, Operand& out) {
                 if (!lookupReg(base, reg)) return false;
                 memory.baseReg = true;
                 memory.baseCanon = reg.canon;
+                memory.baseWidthBits = static_cast<uint16_t>(reg.width * 8);
                 memory.dispOnly = false;
             }
             if (!index.empty()) {
@@ -542,6 +555,7 @@ bool operandFromTyped(const TypedOperand& typed, Operand& out) {
                 if (!lookupReg(index, reg)) return false;
                 memory.hasIndex = true;
                 memory.idxCanon = reg.canon;
+                memory.indexWidthBits = static_cast<uint16_t>(reg.width * 8);
                 memory.scale = typed.scale > 0 ? typed.scale : 1;
                 memory.dispOnly = false;
             }
@@ -666,6 +680,13 @@ struct ConstEval {
     bool peek2(const char* two) { ws(); return p + 1 < e && p[0] == two[0] && p[1] == two[1]; }
     uint64_t prim() {
         ws();
+        for (uint16_t castWidth : { uint16_t{8}, uint16_t{16}, uint16_t{32}, uint16_t{64} }) {
+            const std::string cast = "(uint" + std::to_string(castWidth) + "_t)";
+            if (static_cast<size_t>(e - p) >= cast.size() && std::string(p, cast.size()) == cast) {
+                p += cast.size();
+                return unary() & bitMask(castWidth);
+            }
+        }
         if (eat('(')) { uint64_t v = expr(); if (!eat(')')) ok = false; return v; }
         if (p < e && (std::isdigit((unsigned char)*p))) {
             char* endp = nullptr;
@@ -754,6 +775,7 @@ struct Val {
     std::set<std::string> reads;
     std::set<std::string> deps;
     uint16_t widthBits = 0; // width at which the expression was produced
+    SubstitutionTrace definitions;
 };
 
 struct Stmt {
@@ -764,6 +786,8 @@ struct Stmt {
     std::string callRhs;             // for a call: RHS without "dst = " (to strip a dead result)
     uint64_t sourceVA = 0;
     bool sourceValid = false;
+    SubstitutionTrace substitutions;
+    std::shared_ptr<ConditionalSubstitutionTrace> conditionalSubstitutions;
 };
 
 struct Analyzer {
@@ -776,12 +800,19 @@ struct Analyzer {
     bool exactArch_ = false;
     bool is32_ = false;                                   // 32-bit (x86) calling convention
     const Instruction* currentInstruction_ = nullptr;
+    bool recordSubstitutions_ = false;
+    SubstitutionTrace currentSubstitutions_;
+    std::shared_ptr<SubstitutionReport> substitutions_ = std::make_shared<SubstitutionReport>();
+    std::unordered_map<std::string, SubstitutionId> definitionIds_;
+    size_t retainedText_ = 0, retainedParents_ = 0;
+    std::vector<SubstitutionTrace> returnSubstitutions_, termSubstitutions_;
+    std::set<int> ambiguousStackBases_;
     int N;
 
     // A pending pushed value (32-bit cdecl/stdcall arg marshalling). Collected
     // since the last call / frame manipulation, consumed (reversed: last push =
     // first arg) at the next call. `reads` keeps the def alive through DCE.
-    struct PushArg { std::string text; std::set<std::string> reads; };
+    struct PushArg { std::string text; std::set<std::string> reads; SubstitutionTrace substitutions; };
     std::vector<PushArg> pendingPush_;
 
     std::unordered_map<std::string, std::string> name_;   // loc id -> variable name
@@ -976,6 +1007,48 @@ struct Analyzer {
         loc = "k:" + std::to_string(m.baseCanon) + ":" + std::to_string(m.disp);
         return true;
     }
+    bool trackedStackLoc(const Mem& memory, std::string& location) const {
+        return !ambiguousStackBases_.count(memory.baseCanon) && stackLoc(memory, location);
+    }
+
+    void findAmbiguousStackAccesses() {
+        struct Access { int maxWidth = 0, maxRead = 0, minWrite = 0; };
+        std::map<std::pair<int, int64_t>, Access> accesses;
+        for (const auto& block : g.blocks) for (const auto& instruction : block.insns) {
+            std::vector<Operand> operands;
+            if (!decodeOperands(instruction, operands)) continue;
+            const std::string mnemonic = lower(instruction.mnemonic);
+            if (mnemonic == "lea") continue;
+            bool writes = false, reads = false;
+            classifyDst(mnemonic, writes, reads);
+            for (size_t i = 0; i < operands.size(); ++i) {
+                const Operand& operand = operands[i]; std::string location;
+                if (operand.kind != OK::Mem || !stackLoc(operand.mem, location)) continue;
+                const bool written = OperandWrites(operand.access) || (i == 0 && writes);
+                Access& access = accesses[{operand.mem.baseCanon, operand.mem.disp}];
+                access.maxWidth = std::max(access.maxWidth, operand.mem.width);
+                if (written) {
+                    access.minWrite = access.minWrite ? std::min(access.minWrite, operand.mem.width) : operand.mem.width;
+                    if (operand.mem.width < 4) ambiguousStackBases_.insert(operand.mem.baseCanon);
+                }
+                if (!written || reads || OperandReads(operand.access)) access.maxRead = std::max(access.maxRead, operand.mem.width);
+            }
+        }
+        int base = -1;
+        int64_t accessEnd = (std::numeric_limits<int64_t>::min)();
+        int64_t writeEnd = accessEnd;
+        for (const auto& [key, access] : accesses) {
+            if (key.first != base) { base = key.first; accessEnd = writeEnd = (std::numeric_limits<int64_t>::min)(); }
+            if ((access.minWrite && access.maxRead > access.minWrite) ||
+                (access.minWrite && access.maxWidth > access.minWrite) ||
+                (access.minWrite && key.second < accessEnd) || key.second < writeEnd)
+                ambiguousStackBases_.insert(base);
+            const int64_t end = key.second > (std::numeric_limits<int64_t>::max)() - access.maxWidth
+                ? (std::numeric_limits<int64_t>::max)() : key.second + access.maxWidth;
+            accessEnd = std::max(accessEnd, end);
+            if (access.minWrite) writeEnd = std::max(writeEnd, end);
+        }
+    }
 
     std::string nameOf(const std::string& loc) {
         auto it = name_.find(loc);
@@ -1000,7 +1073,119 @@ struct Analyzer {
             statement.sourceVA = currentInstruction_->address;
             statement.sourceValid = true;
         }
+        if (recordSubstitutions_) statement.substitutions = currentSubstitutions_;
         statements.push_back(std::move(statement));
+    }
+
+    void truncateEvidence() {
+        substitutions_->truncated = true;
+        if (substitutions_->reason.empty())
+            substitutions_->reason = "Substitution evidence reached a storage or convergence bound.";
+    }
+    void boundEvent(SubstitutionEvent& event) {
+        auto boundText = [&](std::string& value) {
+            const size_t available = retainedText_ < kSubstitutionTotalTextLimit
+                ? kSubstitutionTotalTextLimit - retainedText_ : 0;
+            const size_t keep = std::min({value.size(), kSubstitutionTextLimit, available});
+            if (keep < value.size()) { std::string(value.data(), keep).swap(value); event.truncated = true; }
+            retainedText_ += value.size();
+        };
+        boundText(event.location); boundText(event.before); boundText(event.replacement);
+        const size_t available = retainedParents_ < kSubstitutionTotalParentLimit
+            ? kSubstitutionTotalParentLimit - retainedParents_ : 0;
+        const size_t keep = std::min({event.parents.size(), kSubstitutionParentLimit, available});
+        if (keep < event.parents.size()) {
+            std::vector<SubstitutionId>(event.parents.begin(), event.parents.begin() + keep).swap(event.parents);
+            event.truncated = true;
+        }
+        retainedParents_ += event.parents.size();
+        if (event.truncated) truncateEvidence();
+    }
+    SubstitutionId addEvent(SubstitutionEvent event) {
+        if (substitutions_->events.size() >= kSubstitutionEventLimit) {
+            truncateEvidence(); return 0;
+        }
+        boundEvent(event);
+        substitutions_->events.push_back(std::move(event));
+        return static_cast<SubstitutionId>(substitutions_->events.size());
+    }
+    SubstitutionTrace defineValue(const std::string& loc, const std::string& expression,
+                                  uint16_t widthBits) {
+        const std::string key = std::to_string(currentInstruction_->address) + ":" + loc;
+        auto [found, inserted] = definitionIds_.try_emplace(key, 0);
+        if (inserted) {
+            // Stable placeholders identify machine definitions during the semantic
+            // fixed point. Only the final rendering records their expression edges.
+            SubstitutionEvent event;
+            event.kind = SubstitutionKind::Definition;
+            event.definitionVA = currentInstruction_->address; event.definitionValid = true;
+            event.widthBits = widthBits;
+            found->second = addEvent(std::move(event));
+        }
+        const SubstitutionId id = found->second;
+        if (!id) return {{}, true};
+        if (recordSubstitutions_) {
+            SubstitutionEvent event;
+            event.kind = SubstitutionKind::Definition;
+            event.definitionVA = currentInstruction_->address; event.definitionValid = true;
+            event.location = loc; event.before = nameOf(loc); event.replacement = expression;
+            event.widthBits = widthBits; event.parents = currentSubstitutions_.roots;
+            event.truncated = currentSubstitutions_.truncated;
+            boundEvent(event);
+            substitutions_->events[id - 1] = std::move(event);
+        }
+        return {{ id }, false};
+    }
+    void recordValue(const std::string& loc, const Val& value, uint16_t widthBits = 0,
+                     const std::string* replacement = nullptr, const std::string* input = nullptr) {
+        if (!recordSubstitutions_) return;
+        const std::string before = input ? *input : nameOf(loc);
+        const std::string& expression = replacement ? *replacement : value.expr;
+        if (expression == before) return; // reading a named assignment is not substitution
+        SubstitutionEvent event;
+        BitPattern constant;
+        event.kind = parseImm(expression, constant) ? SubstitutionKind::Constant
+            : safeDataRefIdentifier(expression) ? SubstitutionKind::Copy : SubstitutionKind::Expression;
+        event.consumerVA = currentInstruction_->address; event.consumerValid = true;
+        event.location = loc; event.before = before; event.replacement = expression;
+        event.widthBits = widthBits ? widthBits : value.widthBits;
+        event.parents = value.definitions.roots;
+        event.truncated = value.definitions.truncated || event.parents.empty();
+        event.alternatives = event.parents.size() > 1;
+        if (event.parents.size() == 1 && !event.truncated) {
+            const SubstitutionEvent& definition = substitutions_->events[event.parents[0] - 1];
+            event.definitionVA = definition.definitionVA;
+            event.definitionValid = definition.definitionValid;
+        }
+        const SubstitutionId id = addEvent(std::move(event));
+        MergeSubstitutionTrace(currentSubstitutions_, {{ id }, !id || substitutions_->events[id - 1].truncated});
+    }
+    void writeFlags(FlagState& flags, uint8_t mask, CmpKind kind, const std::string& lhs,
+                    const std::string& rhs = {}, const std::vector<std::string>& reads = {},
+                    uint16_t width = 0, const std::vector<std::string>& dependencies = {}) {
+        flags.write(mask, kind, lhs, rhs, reads, width, dependencies);
+        if (recordSubstitutions_)
+            for (size_t i = 0; i < flags.flags.size(); ++i)
+                if (mask & (1u << i)) flags.flags[i].substitutions = currentSubstitutions_;
+    }
+    static SubstitutionTrace conditionSubstitutions(const std::string& mnemonic, const FlagState& flags) {
+        SubstitutionTrace trace;
+        if (RenderX86Condition(mnemonic, flags) == mnemonic + "_cc") return trace;
+        uint8_t needed = 0;
+        switch (decodeCond(mnemonic)) {
+        case X86Cond::E: case X86Cond::NE: needed = kX86FlagZF; break;
+        case X86Cond::A: case X86Cond::BE: needed = kX86FlagCF | kX86FlagZF; break;
+        case X86Cond::AE: case X86Cond::B: needed = kX86FlagCF; break;
+        case X86Cond::G: case X86Cond::LE: needed = kX86FlagZF | kX86FlagSF | kX86FlagOF; break;
+        case X86Cond::GE: case X86Cond::L: needed = kX86FlagSF | kX86FlagOF; break;
+        case X86Cond::S: case X86Cond::NS: needed = kX86FlagSF; break;
+        case X86Cond::O: case X86Cond::NO: needed = kX86FlagOF; break;
+        case X86Cond::P: case X86Cond::NP: needed = kX86FlagPF; break;
+        default: break;
+        }
+        for (size_t i = 0; i < flags.flags.size(); ++i)
+            if (needed & (1u << i)) MergeSubstitutionTrace(trace, flags.flags[i].substitutions);
+        return trace;
     }
 
     // Does this mnemonic write its first operand, and does it also read it?
@@ -1182,17 +1367,35 @@ struct Analyzer {
     // ---- operand value rendering (with intra-block propagation) ----
     struct Env { std::unordered_map<std::string, Val> v; };
 
+    static std::string readSlice(const std::string& expression, uint16_t storedWidth,
+                                 uint16_t readWidth, uint16_t offsetBits) {
+        if (!readWidth || (!offsetBits && storedWidth && storedWidth <= readWidth)) return expression;
+        BitPattern constant;
+        if (parseImm(expression, constant))
+            return immText(makeBits((constant.bits >> offsetBits) & bitMask(readWidth), readWidth));
+        return flagCast(false, readWidth, offsetBits
+            ? (safeDataRefIdentifier(expression) ? expression : "(" + expression + ")") + " >> " + std::to_string(offsetBits) : expression);
+    }
+
     // Render a tracked location (reg or stack slot) as a value expression.
-    std::string renderLoc(Env& e, const std::string& loc, std::set<std::string>& reads, std::set<std::string>& deps) {
+    std::string renderLoc(Env& e, const std::string& loc, std::set<std::string>& reads,
+                          std::set<std::string>& deps, uint16_t widthBits = 0, uint16_t offsetBits = 0) {
         auto it = e.v.find(loc);
         if (it != e.v.end()) {
+            const std::string expression = readSlice(it->second.expr, it->second.widthBits, widthBits, offsetBits);
+            const std::string before = readSlice(nameOf(loc), loc.rfind("r", 0) == 0
+                ? static_cast<uint16_t>(is32_ ? 32 : 64) : it->second.widthBits, widthBits, offsetBits);
+            recordValue(loc, it->second, widthBits, &expression, &before);
             reads.insert(it->second.reads.begin(), it->second.reads.end());
             deps.insert(it->second.deps.begin(), it->second.deps.end());
-            return it->second.expr;
+            return expression;
         }
         std::string nm = nameOf(loc);
         reads.insert(nm); deps.insert(loc);
-        return nm;
+        // An untracked canonical register still names its complete storage.
+        // Select AL/AX/EAX/AH before using it as a source expression.
+        return loc.rfind("r", 0) == 0
+            ? readSlice(nm, static_cast<uint16_t>(is32_ ? 32 : 64), widthBits, offsetBits) : nm;
     }
 
     // Render an operand as an r-value. Sets isMemLoad if it dereferences untracked memory.
@@ -1205,10 +1408,11 @@ struct Analyzer {
             case OK::Reg:
                 if (op.reg.canon < 0) { reads.insert(op.raw); return op.raw; }   // untracked reg (xmm/rip)
                 noteWidth(nameOf(regLoc(op.reg.canon)), op.reg.width);
-                return renderLoc(e, regLoc(op.reg.canon), reads, deps);
+                return renderLoc(e, regLoc(op.reg.canon), reads, deps,
+                    static_cast<uint16_t>(op.reg.width * 8), op.reg.high8 ? 8 : 0);
             case OK::Mem: {
                 std::string sloc;
-                if (stackLoc(op.mem, sloc)) { noteWidth(nameOf(sloc), op.mem.width); return renderLoc(e, sloc, reads, deps); }
+                if (trackedStackLoc(op.mem, sloc)) { noteWidth(nameOf(sloc), op.mem.width); return renderLoc(e, sloc, reads, deps, static_cast<uint16_t>(op.mem.width * 8)); }
                 uint64_t address = 0;
                 if (constantAddress(op, address)) { // absolute/RIP-relative global or import slot
                     std::string tok = dref(address);
@@ -1236,14 +1440,17 @@ struct Analyzer {
         if (m.baseReg) {
             std::string nm = nameOf(regLoc(m.baseCanon));
             ptr_.insert(nm);                               // used as a pointer base
-            add(renderLoc(e, regLoc(m.baseCanon), reads, deps), false);
+            add(renderLoc(e, regLoc(m.baseCanon), reads, deps, m.baseWidthBits), false);
         }
         if (m.hasIndex) {
-            std::string idx = renderLoc(e, regLoc(m.idxCanon), reads, deps);
+            std::string idx = renderLoc(e, regLoc(m.idxCanon), reads, deps, m.indexWidthBits);
             add(m.scale > 1 ? (idx + " * " + std::to_string(m.scale)) : idx, false);
         }
         if (m.disp || first) add(signedMagnitudeText(m.disp), m.disp < 0);
-        return s;
+        uint16_t addressWidth = is32_ ? 32 : 64;
+        if (m.baseWidthBits) addressWidth = std::min(addressWidth, m.baseWidthBits);
+        if (m.indexWidthBits) addressWidth = std::min(addressWidth, m.indexWidthBits);
+        return readSlice(s, 64, addressWidth, 0);
     }
 
     // Recover the argument list passed to a call at the current program point and
@@ -1264,6 +1471,17 @@ struct Analyzer {
             for (auto it = pendingPush_.rbegin(); it != pendingPush_.rend() && argv.size() < 8; ++it) {
                 argv.push_back(it->text);
                 reads.insert(it->reads.begin(), it->reads.end());
+                // The push remains raw assembly. The propagated expression is
+                // actually printed at this call, so record this consumer here.
+                if (recordSubstitutions_) {
+                    currentSubstitutions_.truncated |= it->substitutions.truncated;
+                    for (SubstitutionId source : it->substitutions.roots) {
+                        SubstitutionEvent event = substitutions_->events[source - 1];
+                        event.consumerVA = currentInstruction_->address;
+                        const SubstitutionId id = addEvent(std::move(event));
+                        MergeSubstitutionTrace(currentSubstitutions_, {{id}, !id || substitutions_->events[id - 1].truncated});
+                    }
+                }
             }
         } else {
             const int win64[4] = { RCX, RDX, 8, 9 };
@@ -1274,6 +1492,7 @@ struct Analyzer {
                 auto it = e.v.find(regLoc(argRegs[k]));
                 if (it == e.v.end() || it->second.expr.empty()) break;   // contiguity from rcx
                 argv.push_back(it->second.expr);
+                recordValue(regLoc(argRegs[k]), it->second);
                 reads.insert(it->second.reads.begin(), it->second.reads.end());
             }
         }
@@ -1310,6 +1529,8 @@ struct Analyzer {
         if (!dry) out.clear();
         Env e = inEnv;
         FlagState fl;
+        recordSubstitutions_ = !dry;
+        currentSubstitutions_ = {};
         pendingPush_.clear();   // x86 pushed-arg accumulator is per-block
 
         for (size_t k = 0; k < b.insns.size(); ++k) {
@@ -1320,6 +1541,7 @@ struct Analyzer {
             const Instruction& in = b.insns[k];
             const IntermediateOperation& effects = blockOperations_[bi][k];
             currentInstruction_ = &in;
+            currentSubstitutions_ = {};
             const std::string m = lower(in.mnemonic);
             std::vector<Operand> operands;
             const bool operandsDecoded = decodeOperands(in, operands);
@@ -1333,21 +1555,13 @@ struct Analyzer {
             // Destination location id (tracked reg or stack slot), if any.
             auto dstLoc = [&](const Operand& d, std::string& loc, int& width) -> bool {
                 if (d.kind == OK::Reg && d.reg.canon >= 0) { loc = regLoc(d.reg.canon); width = d.reg.width; return true; }
-                if (d.kind == OK::Mem) { std::string s; if (stackLoc(d.mem, s)) { loc = s; width = d.mem.width; return true; } }
+                if (d.kind == OK::Mem) { std::string s; if (trackedStackLoc(d.mem, s)) { loc = s; width = d.mem.width; return true; } }
                 return false;
             };
 
             std::set<std::string> reads, deps; bool ml = false;
             // Whether the destination register is a high-8 sub-register (ah/bh/ch/dh).
             bool dHigh8 = okA && da.kind == OK::Reg && da.reg.high8;
-            auto flagOperandValue = [](const Operand& operand, std::string value) {
-                // Canonical register storage names the whole register. AH/BH/CH/DH
-                // must select bits 8..15 before the flag-width cast is applied.
-                if (operand.kind == OK::Reg && operand.reg.high8)
-                    return "(" + value + " >> 8)";
-                return value;
-            };
-
             auto emitDef = [&](const std::string& loc, int width, bool high8, const std::string& rhsExpr,
                                std::set<std::string>& rd, std::set<std::string>& dp) {
                 std::string nm = nameOf(loc);
@@ -1355,7 +1569,9 @@ struct Analyzer {
                 fl.invalidateDependency(loc);              // preserved flags may print this old value
                 killDep(e, loc);                          // invalidate anything depending on this loc
                 if (width >= 4) {                         // full (32-bit zero-extends) def: propagatable
-                    Stmt s; s.dst = nm; s.text = nm + " = " + rhsExpr + ";";
+                    const std::string storedExpression = readSlice(rhsExpr, 64, static_cast<uint16_t>(width * 8), 0);
+                    const SubstitutionTrace definition = defineValue(loc, storedExpression, static_cast<uint16_t>(width * 8));
+                    Stmt s; s.dst = nm; s.text = nm + " = " + storedExpression + ";";
                     // Const-prop folded the RHS down to pure arithmetic on
                     // constants: spell out the result ("/* = 0x1234 */") so the
                     // reader doesn't have to. Display-only — the propagated
@@ -1375,10 +1591,12 @@ struct Analyzer {
                         // its value now refers to the completed assignment.
                         Val v; v.expr = nm; v.reads = { nm }; v.deps = { loc };
                         v.widthBits = static_cast<uint16_t>(width * 8);
+                        v.definitions = definition;
                         e.v[loc] = std::move(v);
                     } else {
-                        Val v; v.expr = rhsExpr; v.reads = rd; v.deps = dp;
+                        Val v; v.expr = storedExpression; v.reads = rd; v.deps = dp;
                         v.widthBits = static_cast<uint16_t>(width * 8);
+                        v.definitions = definition;
                         e.v[loc] = std::move(v);
                     }
                 } else {                                  // 8/16-bit partial write: read-modify-write
@@ -1400,6 +1618,7 @@ struct Analyzer {
                 killMemory(e); killStackSlots(e);          // may alias a tracked stack slot
             };
             auto emitRaw = [&](const std::string& text) {
+                currentSubstitutions_ = {}; // raw assembly does not print propagated operands
                 Stmt s; s.side = true; s.text = text;
                 // Inline assembly still consumes its physical input locations.
                 // Keep their actual definitions live even when propagation has
@@ -1430,6 +1649,7 @@ struct Analyzer {
             };
             auto emitRawReads = [&](const std::string& text,
                                     const std::set<std::string>& trackedReads) {
+                currentSubstitutions_ = {};
                 Stmt s; s.side = true; s.text = text;
                 s.reads.assign(trackedReads.begin(), trackedReads.end());
                 appendStatement(out, std::move(s));
@@ -1514,7 +1734,7 @@ struct Analyzer {
                     std::string val;
                     if (da.kind == OK::Imm) val = dref(da.imm.bits);  // string/global, including VA zero
                     if (val.empty()) val = renderRValue(e, da, rd, dp, ml2);
-                    pendingPush_.push_back({ val, rd });
+                    pendingPush_.push_back({ val, rd, currentSubstitutions_ });
                 }
                 // Argument recovery is additive metadata, not permission to erase
                 // the real stack mutation from the pseudocode.
@@ -1533,7 +1753,7 @@ struct Analyzer {
                 std::set<std::string> mutationReads, mutationDeps;
                 if (m == "cdqe" || m == "cdq" || m == "cqo") {
                     const std::string source = renderLoc(e, regLoc(RAX), mutationReads,
-                                                         mutationDeps);
+                                                         mutationDeps, m == "cqo" ? 64 : 32);
                     const std::string target = m == "cdqe" ? regLoc(RAX) : regLoc(RDX);
                     const int width = m == "cdq" ? 4 : 8;
                     const std::string expression = m == "cdqe"
@@ -1637,7 +1857,7 @@ struct Analyzer {
                         const uint8_t modeled = aliasedArithmetic
                             ? static_cast<uint8_t>(kX86FlagZF | kX86FlagSF)
                             : static_cast<uint8_t>(kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF);
-                        fl.write(modeled,
+                        writeFlags(fl, modeled,
                                  flagKind, nm, semanticRhs, flagReads,
                                  static_cast<uint16_t>(w * 8), flagDeps);
                     }
@@ -1649,7 +1869,7 @@ struct Analyzer {
                     killMemory(e); killStackSlots(e);
                     fl.clear();
                     if (flagKind != CmpKind::None)
-                        fl.write(((flagKind == CmpKind::AddResult || flagKind == CmpKind::SubResult) &&
+                        writeFlags(fl, ((flagKind == CmpKind::AddResult || flagKind == CmpKind::SubResult) &&
                                   sameOperand(da, sb))
                                      ? static_cast<uint8_t>(kX86FlagZF | kX86FlagSF)
                                      : static_cast<uint8_t>(kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF),
@@ -1689,7 +1909,7 @@ struct Analyzer {
                     continue;
                 }
 
-                std::string value = flagOperandValue(da, renderRValue(e, da, reads, deps, ml));
+                std::string value = renderRValue(e, da, reads, deps, ml);
                 std::string count = countKnown ? std::to_string(maskedCount) :
                     "((" + renderRValue(e, sb, reads, deps, ml) + ") & " +
                     std::to_string(countMask) + ")";
@@ -1719,7 +1939,7 @@ struct Analyzer {
             if (m == "xor") {
                 if (two && sameOperand(da, sb)) {   // xor x,x -> x = 0 (constant; enables propagation)
                     std::string loc; int w;
-                    if (dstLoc(da, loc, w)) { std::set<std::string> rd, dp; emitDef(loc, w, dHigh8, "0", rd, dp); const std::string nm = nameOf(loc); fl.clear(); fl.write(kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF, CmpKind::LogicResult, nm, "", { nm }, static_cast<uint16_t>(w * 8), { loc }); }
+                    if (dstLoc(da, loc, w)) { std::set<std::string> rd, dp; emitDef(loc, w, dHigh8, "0", rd, dp); const std::string nm = nameOf(loc); fl.clear(); writeFlags(fl, kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF, CmpKind::LogicResult, nm, "", { nm }, static_cast<uint16_t>(w * 8), { loc }); }
                     else { emitRaw("__asm { xor " + in.operands + " };"); invalidateUnmodelled(); }
                     continue;
                 }
@@ -1735,7 +1955,7 @@ struct Analyzer {
                     // INC/DEC deliberately preserve CF; the other tracked flags
                     // come from the increment/decrement result.
                     fl.clear(kX86FlagZF | kX86FlagSF | kX86FlagOF | kX86FlagPF);
-                    fl.write(kX86FlagZF | kX86FlagSF | kX86FlagOF,
+                    writeFlags(fl, kX86FlagZF | kX86FlagSF | kX86FlagOF,
                              m == "inc" ? CmpKind::IncResult : CmpKind::DecResult,
                              nm, "", { nm }, static_cast<uint16_t>(w * 8), { loc });
                 } else { emitRaw("__asm { " + m + " " + in.operands + " };"); invalidateUnmodelled(); }
@@ -1743,9 +1963,10 @@ struct Analyzer {
             }
             if (m == "neg" || m == "not") {
                 std::string loc; int w;
-                if (dstLoc(da, loc, w)) { std::string cur = renderLoc(e, loc, reads, deps);
+                if (dstLoc(da, loc, w)) { std::string cur = renderLoc(e, loc, reads, deps,
+                    static_cast<uint16_t>(w * 8), dHigh8 ? 8 : 0);
                     emitDef(loc, w, dHigh8, std::string(m == "neg" ? "-" : "~") + "(" + cur + ")", reads, deps);
-                    if (m == "neg") { const std::string nm = nameOf(loc); fl.clear(); fl.write(kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF, CmpKind::NegResult, nm, "", { nm }, static_cast<uint16_t>(w * 8), { loc }); }
+                    if (m == "neg") { const std::string nm = nameOf(loc); fl.clear(); writeFlags(fl, kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF, CmpKind::NegResult, nm, "", { nm }, static_cast<uint16_t>(w * 8), { loc }); }
                 } else { emitRaw("__asm { " + m + " " + in.operands + " };"); invalidateUnmodelled(); }
                 continue;
             }
@@ -1764,7 +1985,7 @@ struct Analyzer {
             if (m == "imul" && two) {
                 std::string rhs = renderRValue(e, sb, reads, deps, ml);
                 std::string loc; int w;
-                if (dstLoc(da, loc, w)) { std::string cur = renderLoc(e, loc, reads, deps);
+                if (dstLoc(da, loc, w)) { std::string cur = renderLoc(e, loc, reads, deps, static_cast<uint16_t>(w * 8));
                     std::set<std::string> rd = reads; emitDef(loc, w, dHigh8, cur + " * " + rhs, rd, deps); }
                 else { emitRaw("__asm { imul " + in.operands + " };"); invalidateUnmodelled(); }
                 fl = {};
@@ -1776,8 +1997,13 @@ struct Analyzer {
                 int dw = w < 4 ? 4 : w;                                      // accumulator is the full reg
                 std::string loLoc = regLoc(RAX), hiLoc = regLoc(RDX);
                 std::string opnd = renderRValue(e, da, reads, deps, ml);     // multiplier / divisor
-                std::string loVal = renderLoc(e, loLoc, reads, deps);        // current rax
+                const SubstitutionTrace sourceTrace = currentSubstitutions_;
+                currentSubstitutions_ = {};
+                std::string loVal = renderLoc(e, loLoc, reads, deps,
+                    static_cast<uint16_t>((w == 1 && (m == "div" || m == "idiv")) ? 16 : w * 8));
+                const SubstitutionTrace lowTrace = currentSubstitutions_;
                 if (m == "mul" || m == "imul") {
+                    MergeSubstitutionTrace(currentSubstitutions_, sourceTrace);
                     // rdx:rax = rax * opnd; we render the low half (the common use).
                     std::set<std::string> rd = reads; emitDef(loLoc, dw, false, loVal + " * " + opnd, rd, deps);
                     killDep(e, hiLoc); e.v.erase(hiLoc);                     // high half clobbered, not modeled
@@ -1787,14 +2013,9 @@ struct Analyzer {
                     // model neither IDIV truncation nor the implicit high half.
                     const int bits = w <= 1 ? 8 : w <= 2 ? 16 : w <= 4 ? 32 : 64;
                     const std::string kind = m == "idiv" ? "s" : "u";
-                    if (da.kind == OK::Reg && da.reg.canon >= 0) {
-                        if (bits == 8)
-                            opnd = std::string(da.reg.high8 ? "BYTE1(" : "LOBYTE(") + opnd + ")";
-                        else if (bits == 16)
-                            opnd = "LOWORD(" + opnd + ")";
-                    }
                     bool sharedByteAccumulator = false;
                     std::string hiVal;
+                    SubstitutionTrace highTrace;
                     if (bits == 8) {
                         // DIV/IDIV r/m8 consumes AX and writes AL (quotient) and
                         // AH (remainder); RDX is not part of this form.
@@ -1802,8 +2023,11 @@ struct Analyzer {
                         loVal = "LOBYTE(" + loVal + ")";
                         hiLoc = loLoc;
                         sharedByteAccumulator = true;
+                        highTrace = lowTrace;
                     } else {
-                        hiVal = renderLoc(e, hiLoc, reads, deps);
+                        currentSubstitutions_ = {};
+                        hiVal = renderLoc(e, hiLoc, reads, deps, static_cast<uint16_t>(bits));
+                        highTrace = currentSubstitutions_;
                         if (bits == 16) {
                             // The word form consumes DX:AX and writes the low
                             // words only, preserving both registers' upper bits.
@@ -1814,7 +2038,8 @@ struct Analyzer {
                     char address[24];
                     std::snprintf(address, sizeof(address), "%llX",
                                   static_cast<unsigned long long>(in.address));
-                    auto snapshotInput = [&](const char* suffix, const std::string& value) {
+                    auto snapshotInput = [&](const char* suffix, const std::string& value,
+                                             const SubstitutionTrace& trace) {
                         const std::string temporary = "local_div_" + std::string(suffix) + "_" + address;
                         noteWidth(temporary, bits / 8);
                         markAssigned(temporary);
@@ -1822,14 +2047,18 @@ struct Analyzer {
                         snapshot.dst = temporary;
                         snapshot.text = temporary + " = " + value + ";";
                         snapshot.reads.assign(reads.begin(), reads.end());
+                        currentSubstitutions_ = trace;
                         appendStatement(out, std::move(snapshot));
                         return temporary;
                     };
                     // All three inputs are pre-state snapshots. Besides the
                     // high/low output alias, the divisor itself may be AL/AX/EAX/RAX.
-                    const std::string highSnapshot = snapshotInput("hi", hiVal);
-                    const std::string lowSnapshot = snapshotInput("lo", loVal);
-                    const std::string sourceSnapshot = snapshotInput("src", opnd);
+                    const std::string highSnapshot = snapshotInput("hi", hiVal, highTrace);
+                    const std::string lowSnapshot = snapshotInput("lo", loVal, lowTrace);
+                    const std::string sourceSnapshot = snapshotInput("src", opnd, sourceTrace);
+                    currentSubstitutions_ = sourceTrace;
+                    MergeSubstitutionTrace(currentSubstitutions_, lowTrace);
+                    MergeSubstitutionTrace(currentSubstitutions_, highTrace);
                     const std::string args = highSnapshot + ", " + lowSnapshot + ", " + sourceSnapshot;
                     std::set<std::string> rd = reads;
                     rd.insert(highSnapshot); rd.insert(lowSnapshot); rd.insert(sourceSnapshot);
@@ -1846,12 +2075,12 @@ struct Analyzer {
                 continue;
             }
             if (m == "cmp") {
-                std::string A = flagOperandValue(da, renderRValue(e, da, reads, deps, ml));
+                std::string A = renderRValue(e, da, reads, deps, ml);
                 std::set<std::string> rb; bool ml2 = false;
-                std::string B = two ? flagOperandValue(sb, renderRValue(e, sb, rb, deps, ml2)) : "0";
+                std::string B = two ? renderRValue(e, sb, rb, deps, ml2) : "0";
                 reads.insert(rb.begin(), rb.end());
                 fl.clear();
-                fl.write(kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF,
+                writeFlags(fl, kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF,
                          CmpKind::Cmp, A, B,
                          std::vector<std::string>(reads.begin(), reads.end()),
                          operandWidthBits(da),
@@ -1859,11 +2088,11 @@ struct Analyzer {
                 continue;
             }
             if (m == "test") {
-                std::string A = flagOperandValue(da, renderRValue(e, da, reads, deps, ml));
-                if (two && sameOperand(da, sb)) { fl.clear(); fl.write(kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF, CmpKind::TestZero, A, "", std::vector<std::string>(reads.begin(), reads.end()), operandWidthBits(da), std::vector<std::string>(deps.begin(), deps.end())); }
-                else { std::set<std::string> rb; bool ml2 = false; std::string B = two ? flagOperandValue(sb, renderRValue(e, sb, rb, deps, ml2)) : "0";
+                std::string A = renderRValue(e, da, reads, deps, ml);
+                if (two && sameOperand(da, sb)) { fl.clear(); writeFlags(fl, kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF, CmpKind::TestZero, A, "", std::vector<std::string>(reads.begin(), reads.end()), operandWidthBits(da), std::vector<std::string>(deps.begin(), deps.end())); }
+                else { std::set<std::string> rb; bool ml2 = false; std::string B = two ? renderRValue(e, sb, rb, deps, ml2) : "0";
                     reads.insert(rb.begin(), rb.end());
-                    fl.clear(); fl.write(kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF, CmpKind::TestAnd, A, B, std::vector<std::string>(reads.begin(), reads.end()), operandWidthBits(da), std::vector<std::string>(deps.begin(), deps.end())); }
+                    fl.clear(); writeFlags(fl, kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF, CmpKind::TestAnd, A, B, std::vector<std::string>(reads.begin(), reads.end()), operandWidthBits(da), std::vector<std::string>(deps.begin(), deps.end())); }
                 continue;
             }
             if (m == "call") {
@@ -1908,6 +2137,7 @@ struct Analyzer {
                 continue;
             }
             if (m.size() > 3 && m.rfind("set", 0) == 0) {        // setcc (8-bit dst)
+                MergeSubstitutionTrace(currentSubstitutions_, conditionSubstitutions("j" + m.substr(3), fl));
                 std::string loc; int w;
                 const std::vector<std::string> flagReads = fl.allReads();
                 reads.insert(flagReads.begin(), flagReads.end());
@@ -1916,7 +2146,10 @@ struct Analyzer {
                 continue;
             }
             if (m.size() > 4 && two && m.rfind("cmov", 0) == 0) { // cmovcc
+                const SubstitutionTrace conditionTrace = conditionSubstitutions("j" + m.substr(4), fl);
                 std::string rhs = renderRValue(e, sb, reads, deps, ml);
+                const SubstitutionTrace bodyTrace = currentSubstitutions_;
+                MergeSubstitutionTrace(currentSubstitutions_, conditionTrace);
                 const std::vector<std::string> flagReads = fl.allReads();
                 reads.insert(flagReads.begin(), flagReads.end());
                 std::string loc; int w;
@@ -1924,6 +2157,8 @@ struct Analyzer {
                     std::string nm = nameOf(loc); markAssigned(nm); noteWidth(nm, w);
                     const std::string condition = RenderX86Condition("j" + m.substr(4), fl, false);
                     Stmt s; s.dst = nm; s.text = "if (" + condition + ") " + nm + " = " + rhs + ";";
+                    if (!dry) s.conditionalSubstitutions = std::make_shared<ConditionalSubstitutionTrace>(
+                        ConditionalSubstitutionTrace{conditionTrace, bodyTrace});
                     s.reads.assign(reads.begin(), reads.end());
                     appendStatement(out, std::move(s)); fl.invalidateDependency(loc); killDep(e, loc); e.v.erase(loc);
                 } else { emitRaw("__asm { " + m + " " + in.operands + " };"); invalidateUnmodelled(); }
@@ -1934,6 +2169,8 @@ struct Analyzer {
             invalidateUnmodelled();
         }
         termFlag_[bi] = fl;
+        if (!dry && b.transferIndex < b.insns.size())
+            termSubstitutions_[bi] = conditionSubstitutions(lower(b.insns[b.transferIndex].mnemonic), fl);
         // For a return block, remember rax's propagated value (the return value). Reset
         // first so a prior (dry-run) lift with a different entry env can't leave a stale
         // inline value when the final lift no longer has one.
@@ -1946,6 +2183,12 @@ struct Analyzer {
                 retInline_[bi] = it->second.expr;
                 retInlineReads_[bi] = it->second.reads;
                 retInlineWidth_[bi] = it->second.widthBits;
+                if (!dry && b.transferIndex < b.insns.size()) {
+                    currentInstruction_ = &b.insns[b.transferIndex];
+                    currentSubstitutions_ = {};
+                    recordValue(regLoc(RAX), it->second);
+                    returnSubstitutions_[bi] = currentSubstitutions_;
+                }
             }
         }
         if (outEnv) *outEnv = std::move(e);
@@ -1977,6 +2220,102 @@ struct Analyzer {
             if (all) e.v[kv.first] = kv.second;
         }
         return e;
+    }
+
+    // Evidence is a separate lattice. Equal expressions can acquire additional
+    // reaching definitions long after the semantic fixed point stops changing.
+    // Freeze that point's expressions/widths/reads and converge only definition
+    // identities, so collecting evidence cannot alter generated pseudocode.
+    void convergeDefinitions(const std::vector<std::vector<int>>& preds,
+                             std::vector<Env>& inEnv, std::vector<Env>& outEnv) {
+        std::vector<int> work;
+        std::vector<bool> queued(N, true);
+        for (int i = 0; i < N; ++i) work.push_back(i);
+        size_t next = 0;
+        constexpr size_t kEvidenceTransferLimit = 65536;
+        while (next < work.size() && next < kEvidenceTransferLimit) {
+            const int block = work[next++]; queued[block] = false;
+            if (block != 0) for (auto& [loc, value] : inEnv[block].v) {
+                SubstitutionTrace incoming;
+                incoming.truncated = !g.complete;
+                if (preds[block].empty()) incoming.truncated = true;
+                for (int predecessor : preds[block]) {
+                    const auto found = outEnv[predecessor].v.find(loc);
+                    if (found == outEnv[predecessor].v.end() ||
+                        found->second.expr != value.expr || found->second.widthBits != value.widthBits) {
+                        incoming.truncated = true;
+                    } else MergeSubstitutionTrace(incoming, found->second.definitions);
+                }
+                value.definitions = std::move(incoming);
+            }
+            Env candidate;
+            liftBlock(block, inEnv[block], true, &candidate);
+            bool changed = false;
+            for (auto& [loc, value] : outEnv[block].v) {
+                const auto found = candidate.v.find(loc);
+                SubstitutionTrace definitions;
+                if (found == candidate.v.end() || found->second.expr != value.expr ||
+                    found->second.widthBits != value.widthBits) definitions.truncated = true;
+                else definitions = found->second.definitions;
+                if (definitions.roots != value.definitions.roots ||
+                    definitions.truncated != value.definitions.truncated) {
+                    value.definitions = std::move(definitions); changed = true;
+                }
+            }
+            if (changed) for (size_t successor : g.blocks[block].succ)
+                if (successor < static_cast<size_t>(N) && !queued[successor]) {
+                    queued[successor] = true; work.push_back(static_cast<int>(successor));
+                }
+        }
+        if (next < work.size()) {
+            truncateEvidence();
+            for (Env& environment : inEnv)
+                for (auto& [loc, value] : environment.v) value.definitions.truncated = true;
+        }
+    }
+
+    // Remove dry-pass placeholders and final-pass events that have no surviving
+    // displayed consumer. The remaining 1-based identities are stable for this
+    // immutable function report; cycles are legal and traversed with a visited set.
+    void compactSubstitutions() {
+        std::vector<bool> retained(substitutions_->events.size(), false);
+        std::vector<SubstitutionId> work;
+        auto seed = [&](const SubstitutionTrace& trace) {
+            if (trace.truncated) truncateEvidence();
+            work.insert(work.end(), trace.roots.begin(), trace.roots.end());
+        };
+        for (const auto& block : blockStmts_) for (const Stmt& statement : block) seed(statement.substitutions);
+        for (const auto& trace : returnSubstitutions_) seed(trace);
+        for (const auto& trace : termSubstitutions_) seed(trace);
+        while (!work.empty()) {
+            const SubstitutionId id = work.back(); work.pop_back();
+            if (!id || id > retained.size() || retained[id - 1]) continue;
+            retained[id - 1] = true;
+            const auto& parents = substitutions_->events[id - 1].parents;
+            work.insert(work.end(), parents.begin(), parents.end());
+        }
+        std::vector<SubstitutionId> remap(retained.size(), 0);
+        std::vector<SubstitutionEvent> events;
+        for (size_t i = 0; i < retained.size(); ++i) if (retained[i]) {
+            remap[i] = static_cast<SubstitutionId>(events.size() + 1);
+            events.push_back(std::move(substitutions_->events[i]));
+        }
+        auto mapIds = [&](std::vector<SubstitutionId>& ids) {
+            for (SubstitutionId& id : ids) id = id && id <= remap.size() ? remap[id - 1] : 0;
+            ids.erase(std::remove(ids.begin(), ids.end(), 0), ids.end());
+        };
+        for (SubstitutionEvent& event : events) mapIds(event.parents);
+        for (auto& block : blockStmts_) for (Stmt& statement : block) {
+            mapIds(statement.substitutions.roots);
+            if (statement.conditionalSubstitutions) {
+                mapIds(statement.conditionalSubstitutions->condition.roots);
+                mapIds(statement.conditionalSubstitutions->body.roots);
+            }
+        }
+        for (auto& trace : returnSubstitutions_) mapIds(trace.roots);
+        for (auto& trace : termSubstitutions_) mapIds(trace.roots);
+        for (auto& flags : termFlag_) for (auto& flag : flags.flags) mapIds(flag.substitutions.roots);
+        substitutions_->events = std::move(events);
     }
 
     // ---- global live-variable analysis + dead-assignment elimination ----
@@ -2027,8 +2366,13 @@ struct Analyzer {
     DataFlowResult run() {
         DataFlowResult r;
         if (N == 0) return r;
+        if (!g.complete) {
+            substitutions_->truncated = true;
+            substitutions_->reason = "Control-flow coverage is incomplete; reaching definitions may be missing.";
+        }
         blockStmts_.assign(N, {});
         termFlag_.assign(N, {});
+        returnSubstitutions_.assign(N, {}); termSubstitutions_.assign(N, {});
         retHasInline_.assign(N, false); retInline_.assign(N, {}); retInlineReads_.assign(N, {});
         retInlineWidth_.assign(N, 0);
         retExpr_.assign(N, {}); retReads_.assign(N, {});
@@ -2042,6 +2386,7 @@ struct Analyzer {
                     instruction, is32_ ? Arch::X86 : Arch::X64, targetABI_));
         }
         detectArgs();
+        findAmbiguousStackAccesses();
 
         // ---- inter-block reaching-definitions (sparse constant/copy propagation) ----
         // A constant/copy defined in one block and used in a successor should render
@@ -2079,6 +2424,7 @@ struct Analyzer {
             if (!changed && iter > 0) break;
             for (int i = 0; i < N; ++i) liftBlock(i, inEnv[i], /*dry=*/true, &outEnv[i]);
         }
+        convergeDefinitions(preds, inEnv, outEnv);
         // Final lift with the converged entry environments (records statements).
         for (int i = 0; i < N; ++i) liftBlock(i, inEnv[i], /*dry=*/false, nullptr);
 
@@ -2102,7 +2448,10 @@ struct Analyzer {
                     r.retComment[i] = " /* = " + immText(cv) + " */";
             }
 
+        if (!raxAssigned) for (auto& trace : returnSubstitutions_) trace = {};
+
         eliminateDead();
+        compactSubstitutions();
 
         // Declare every local/temp that survives DCE, in first-appearance order.
         // Arguments (a*) live in the header; untracked names (xmm*, etc.) are skipped.
@@ -2124,10 +2473,14 @@ struct Analyzer {
         r.blockStmts.assign(N, {});
         for (int i = 0; i < N; ++i) {
             for (Stmt& s : blockStmts_[i])
-                r.blockStmts[i].push_back({std::move(s.text), s.sourceVA, s.sourceValid});
+                r.blockStmts[i].push_back({std::move(s.text), s.sourceVA, s.sourceValid,
+                    std::move(s.substitutions), std::move(s.conditionalSubstitutions)});
             r.termFlag.push_back(termFlag_[i]);
         }
         r.retExpr = std::move(retExpr_);
+        r.substitutions = substitutions_;
+        r.returnSubstitutions = std::move(returnSubstitutions_);
+        r.termSubstitutions = std::move(termSubstitutions_);
         r.blockOperations = std::move(blockOperations_);
         for (int k = 1; k <= argCount_; ++k) r.args.push_back("a" + std::to_string(k));  // header parameter list
         r.ok = true;

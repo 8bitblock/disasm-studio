@@ -8,6 +8,7 @@
 #include <ws2tcpip.h>
 
 #include "Core/Debugger.h"
+#include "Core/ExecutionChanges.h"
 #include "fixtures/network_http_fixture.h"
 
 #include <windows.h>
@@ -814,6 +815,30 @@ static void checkExecutionHistoryFixture(const char* self) {
     }
     const auto initial = debugger.snapshot();
     const DebugTargetIdentity target{initial.pid, initial.sessionGeneration};
+    CHECK(initial.registerObservationRevision != 0);
+    CHECK(debugger.snapshot().registerObservationRevision == initial.registerObservationRevision);
+    PausedRegisterSnapshot revalidated;
+    CHECK(debugger.readPausedRegistersForSession(target, initial.activeTid, revalidated));
+    CHECK(debugger.snapshot().registerObservationRevision == initial.registerObservationRevision);
+    CHECK(debugger.setRegisterForSession(target.pid, target.sessionGeneration, "rax",
+        initial.regs.rax ^ 0x42, initial.activeTid, &initial.regs.rip));
+    const auto edited = debugger.snapshot();
+    CHECK(edited.regs.rip == initial.regs.rip && edited.regs.rax == (initial.regs.rax ^ 0x42));
+    CHECK(edited.registerObservationRevision != initial.registerObservationRevision);
+    CHECK(debugger.readPausedRegistersForSession(target, initial.activeTid, revalidated));
+    CHECK(debugger.snapshot().registerObservationRevision == edited.registerObservationRevision);
+    CHECK(debugger.setRegisterForSession(target.pid, target.sessionGeneration, "rax",
+        initial.regs.rax, initial.activeTid, &initial.regs.rip));
+    const auto beforeStack = debugger.snapshot();
+    CHECK(debugger.refreshCallStackForSession(target, initial.activeTid));
+    bool stackRefreshed = false;
+    for (int elapsed = 0; elapsed < 5000; elapsed += 5) {
+        const auto current = debugger.snapshot();
+        if (current.stackRevision != beforeStack.stackRevision) { stackRefreshed = true; break; }
+        Sleep(5);
+    }
+    CHECK(stackRefreshed);
+    CHECK(debugger.snapshot().registerObservationRevision == beforeStack.registerObservationRevision);
     HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
         PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_TERMINATE | SYNCHRONIZE,
         FALSE, target.pid);
@@ -862,6 +887,27 @@ static void checkExecutionHistoryFixture(const char* self) {
             return false;
         };
         if (initialized) {
+            // A jump-to-self completes one actual debugger step with the same
+            // RIP and GPR values. Its context revision must still advance.
+            static constexpr uint8_t selfLoop[] = {0xEB, 0xFE};
+            CHECK(debugger.writeMemory(start + 256, selfLoop, sizeof(selfLoop)) == sizeof(selfLoop));
+            CHECK(setRip(start + 256));
+            const auto beforeSelfStep = debugger.snapshot();
+            CHECK(debugger.stepIntoForSession(target));
+            bool steppedSelf = false;
+            for (int elapsed = 0; elapsed < 5000; elapsed += 5) {
+                const auto current = debugger.snapshot();
+                if (current.state == DbgState::Paused &&
+                    current.registerObservationRevision != beforeSelfStep.registerObservationRevision) {
+                    steppedSelf = true;
+                    CHECK(current.regs.rip == beforeSelfStep.regs.rip);
+                    CHECK(current.regs.rax == beforeSelfStep.regs.rax);
+                    CHECK(current.activeTid == beforeSelfStep.activeTid);
+                    break;
+                }
+                Sleep(5);
+            }
+            CHECK(steppedSelf);
             CHECK(debugger.addBreakpointForSession(target, start));
             CHECK(debugger.addBreakpointForSession(target, terminal));
             CHECK(waitBreakpointResult(debugger, start, true, nullptr, 4000));
@@ -894,12 +940,17 @@ static void checkExecutionHistoryFixture(const char* self) {
                     }
                     CHECK(DebugTargetIdentityMatches(history.target, target));
                     CHECK(history.tid == owner.activeTid && !history.is32);
+                    CHECK(history.generation != 0);
                     CHECK(history.entries.size() == sizeof(expectedOffsets) / sizeof(expectedOffsets[0]));
                     for (size_t i = 0; i < history.entries.size(); ++i) {
                         const auto& entry = history.entries[i];
                         if (i < sizeof(expectedOffsets) / sizeof(expectedOffsets[0]))
                             CHECK(entry.regs.rip == start + expectedOffsets[i]);
                         if (i) CHECK(entry.sequence == history.entries[i - 1].sequence + 1);
+                        // Only the owner-confirmed TF transition grants step
+                        // provenance. The initial observation has no predecessor.
+                        if (i == 0) CHECK(!entry.fromPreviousSingleStep);
+                        else if (i + 1 < history.entries.size()) CHECK(entry.fromPreviousSingleStep);
                         CHECK(entry.byteCount > 0 && entry.byteCount <= entry.bytes.size());
                         if (entry.regs.rip >= start && entry.regs.rip < start + sizeof(code))
                             CHECK(entry.bytes[0] == code[entry.regs.rip - start]);
@@ -914,6 +965,15 @@ static void checkExecutionHistoryFixture(const char* self) {
                         CHECK(history.entries.front().byteCount >= 14);
                         CHECK(history.entries.front().bytes[13] == 0x90); // still-armed BP in lookahead is masked
                         CHECK(history.entries.back().bytes[0] == 0x90); // terminal BP is masked
+                        CHECK(DescribeExecutionChanges(history, 0).verifiedSingleStep);
+                        CHECK(DescribeExecutionChanges(history, history.entries.size() - 3).verifiedSingleStep);
+                        // A terminal INT3 may interrupt before a TF observation
+                        // or refine an unchanged context already captured by TF.
+                        // The former must remain unknown. Neither case claims
+                        // the terminal instruction itself executed.
+                        if (!history.entries.back().fromPreviousSingleStep)
+                            CHECK(!DescribeExecutionChanges(history, history.entries.size() - 2).verifiedSingleStep);
+                        CHECK(!DescribeExecutionChanges(history, history.entries.size() - 1).hasAfter);
                     }
                     bool terminalHit = false;
                     for (const auto& bp : debugger.snapshot().breakpoints)
@@ -950,13 +1010,17 @@ static void checkExecutionHistoryFixture(const char* self) {
                         CHECK(history.entries.size() == Debugger::kExecutionHistoryMaxEntries);
                         CHECK(!history.status.empty());
                         bool repeatedRip = true, capturedLoop = true, orderedSequence = true, countedExecutions = true;
+                        bool exactStepProvenance = true;
                         for (size_t i = 0; i < history.entries.size(); ++i) {
                             repeatedRip &= history.entries[i].regs.rip == start + 48 + (i % 2 ? 2 : 0);
                             capturedLoop &= history.entries[i].bytes[0] == (i % 2 ? 0xEB : 0xFF);
                             countedExecutions &= history.entries[i].regs.rax == (i + 1) / 2;
                             if (i) orderedSequence &= history.entries[i].sequence == history.entries[i - 1].sequence + 1;
+                            exactStepProvenance &= history.entries[i].fromPreviousSingleStep == (i != 0);
                         }
                         CHECK(repeatedRip && capturedLoop && orderedSequence && countedExecutions);
+                        CHECK(exactStepProvenance);
+                        CHECK(!DescribeExecutionChanges(history, history.entries.size() - 1).hasAfter);
                         CHECK(debugger.snapshot().regs.rip == start + 50);
                         CHECK(debugger.snapshot().regs.rax == Debugger::kExecutionHistoryMaxEntries / 2);
                         CHECK((debugger.snapshot().regs.rflags & 0x100u) == 0);
@@ -972,6 +1036,8 @@ static void checkExecutionHistoryFixture(const char* self) {
                         };
                         static constexpr PreflightCase preflights[] = {
                             {{0x0F, 0x05}, 2, "system or control-state transition"}, // SYSCALL
+                            {{0xF1}, 1, "system or control-state transition"}, // INT1 is not an owner-generated TF completion
+                            {{0x8E, 0xD0}, 2, "system or control-state transition"}, // MOV SS suppresses the next debug trap
                             {{0x9C}, 1, "system or control-state transition"}, // PUSHFQ would store debugger TF
                             {{0x66, 0x9C}, 2, "system or control-state transition"}, // PUSHF
                             {{0xCB}, 1, "far control transfer"}, // RETF
@@ -995,7 +1061,11 @@ static void checkExecutionHistoryFixture(const char* self) {
                                     i, history.entries.size(), history.status.c_str(), debugger.snapshot().lastEvent.c_str());
                             CHECK(history.entries.size() == 1);
                             CHECK(history.status.find(preflight.reason) != std::string::npos);
-                            if (!history.entries.empty()) CHECK(history.entries.front().regs.rip == address);
+                            if (!history.entries.empty()) {
+                                CHECK(history.entries.front().regs.rip == address);
+                                CHECK(!history.entries.front().fromPreviousSingleStep);
+                                CHECK(!DescribeExecutionChanges(history, 0).hasAfter);
+                            }
                             const auto afterTransition = debugger.snapshot();
                             CHECK(afterTransition.regs.rip == address);
                             CHECK(afterTransition.regs.rax == beforeTransition.regs.rax);
@@ -1018,6 +1088,13 @@ static void checkExecutionHistoryFixture(const char* self) {
                             CHECK(history.entries.back().bytes[0] == 0x0F);
                             CHECK(debugger.snapshot().exceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION);
                             CHECK(debugger.snapshot().regs.rip == start + 32);
+                            // UD2 faults before completing a debugger step.
+                            // A retained/refined terminal observation must not
+                            // invent a successful transition from the initial row.
+                            for (const auto& entry : history.entries)
+                                CHECK(!entry.fromPreviousSingleStep);
+                            CHECK(!DescribeExecutionChanges(history, 0).verifiedSingleStep);
+                            CHECK(!DescribeExecutionChanges(history, history.entries.size() - 1).hasAfter);
                         }
                     }
                 }
@@ -1035,7 +1112,7 @@ static void checkExecutionHistoryFixture(const char* self) {
     CHECK(!debugger.recordExecutionPathForSession(target, initial.activeTid));
     WaitForSingleObject(process, 5000);
     CloseHandle(process);
-    std::printf("[%s] execution history ordered path, context/byte capture, bounds and ownership\n",
+    std::printf("[%s] execution history ordered path, context/byte capture, step provenance, bounds and ownership\n",
         failuresBefore == g_fail ? "pass" : "fail");
 }
 

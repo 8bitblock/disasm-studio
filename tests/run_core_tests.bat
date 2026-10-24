@@ -146,6 +146,9 @@ rem INTEGRATION_TEST|release_workbench_test|tests\run_release_workbench_test.ps1
 rem INTEGRATION_TEST|feature_tabs_ui_test|tests\run_feature_tabs_ui_test.ps1
 rem TEST|signature_library_test|src\Core\SignatureLibrary.cpp src\Core\Json.cpp src\Core\SigMatch.cpp src\Core\AtomicFile.cpp
 rem TEST|value_origin_test|src\Core\ValueOrigin.cpp src\Core\CFG.cpp src\Core\BinaryFile.cpp src\Core\JvmClass.cpp src\Core\GameMakerArchive.cpp
+rem TEST|execution_changes_test|
+rem TEST|instruction_explanation_test|
+rem TEST|investigation_notebook_test|src\Core\Project.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp src\Core\ConnectionSchema.cpp src\Core\BinaryFile.cpp src\Core\JvmClass.cpp src\Core\GameMakerArchive.cpp
 
 rem TEST|gamemaker_archive_test|src\Core\GameMakerArchive.cpp
 rem TEST|gml_disasm_test|src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp src\Core\CFG.cpp

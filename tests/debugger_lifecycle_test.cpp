@@ -61,6 +61,75 @@ struct LifecycleTestAccess {
         debugger.pid_ = present ? 17 : 0;
         debugger.sessionGeneration_ = present ? 19 : 0;
     }
+    static bool registerObservationFailures(Debugger& debugger) {
+        // Exercise real missing-handle and Windows context-read refusal paths
+        // without opening or modifying a target. The synthetic handle is never
+        // owned or closed by the debugger.
+        bool passed = true;
+        uint64_t lastRevision = 0;
+        const Registers registers = [] { Registers r; r.rip = 0x1000; r.rax = 7; return r; }();
+        auto recapture = [&] {
+            std::lock_guard lock(debugger.mtx_);
+            debugger.publishRegistersLocked(registers);
+            passed &= debugger.registerObservationValid_ &&
+                debugger.registerObservationRevision_ > lastRevision;
+            lastRevision = debugger.registerObservationRevision_;
+        };
+        auto unavailable = [&] { return debugger.snapshot().registerObservationRevision == 0; };
+        {
+            std::lock_guard lock(debugger.mtx_);
+            debugger.tid_ = debugger.activeTid_ = 23;
+        }
+        recapture();
+        debugger.captureContext(23); // missing owner in event-thread inventory
+        passed &= unavailable();
+        recapture(); // identical values after an unseen invalid interval get a fresh serial
+        {
+            std::lock_guard lock(debugger.mtx_);
+            debugger.invalidateRegisterObservationLocked();
+            debugger.publishRegistersLocked(registers);
+            passed &= debugger.registerObservationRevision_ > lastRevision;
+            lastRevision = debugger.registerObservationRevision_;
+        }
+        for (bool wow64 : {false, true}) {
+            debugger.isWow64_.store(wow64);
+            debugger.threads_[23] = reinterpret_cast<void*>(uintptr_t{1});
+            debugger.threadHandles_.emplace_back(23, reinterpret_cast<void*>(uintptr_t{1}));
+            debugger.captureContext(23); // present owner, failed Get/Wow64GetThreadContext
+            passed &= unavailable(); recapture();
+            PausedRegisterSnapshot read;
+            std::string error;
+            passed &= !debugger.readPausedRegistersForSession({17, 20}, 23, read, &error);
+            passed &= debugger.snapshot().registerObservationRevision == lastRevision;
+            passed &= !debugger.readPausedRegistersForSession({17, 19}, 23, read, &error);
+            passed &= unavailable(); recapture();
+            passed &= !debugger.setRegisters(registers); // write + verification read both fail
+            passed &= unavailable(); recapture();
+            passed &= !debugger.setRegisterForSession(17, 19, "rax", 8, 23);
+            passed &= unavailable(); recapture();
+            passed &= !debugger.setAccumulatorForSessionVerified(
+                {17, 19}, 23, registers.rip, registers.rax, UINT64_MAX, 8, read, &error);
+            passed &= unavailable(); recapture();
+            uint64_t remote = 0;
+            passed &= !debugger.setRegisterToBufferForSession(
+                17, 19, 23, "rax", {'x', 0}, remote, &error);
+            passed &= unavailable() && remote == 0; recapture();
+            passed &= !debugger.setActiveThreadForSession({17, 19}, 24);
+            passed &= debugger.snapshot().registerObservationRevision == lastRevision;
+            passed &= !debugger.setActiveThreadForSession({17, 19}, 23);
+            passed &= unavailable(); recapture();
+            debugger.setActiveThread(23);
+            passed &= unavailable(); recapture();
+            debugger.threads_.clear(); debugger.threadHandles_.clear();
+            passed &= !debugger.readPausedRegistersForSession({17, 19}, 23, read, &error);
+            passed &= unavailable(); recapture();
+        }
+        debugger.isWow64_.store(false);
+        { std::lock_guard lock(debugger.mtx_);
+          debugger.tid_ = debugger.activeTid_ = 0;
+          debugger.invalidateRegisterObservationLocked(); }
+        return passed;
+    }
 };
 }
 
@@ -135,6 +204,8 @@ int main() {
         Debugger debugger;
         regionCoverageChecks(debugger);
         debugger_detail::LifecycleTestAccess::syntheticSession(debugger, true);
+        check(debugger_detail::LifecycleTestAccess::registerObservationFailures(debugger),
+              "unavailable contexts must retire observation authority without reusing a revision");
         check(debugger_detail::LifecycleTestAccess::queueWakesHeldEvent(debugger, [&] {
             (void)debugger.addHardwareBreakpointForSession({17, 19}, 0x1000);
         }), "paused hardware edits must wake the held event without execution");

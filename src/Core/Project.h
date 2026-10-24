@@ -20,6 +20,7 @@
 #include "ConnectionSchema.h"
 #include "GameMakerDebug.h"
 #include "TypeSystem.h"
+#include "InvestigationNotebook.h"
 #include "../Disasm/IDisassembler.h"
 
 namespace ds {
@@ -233,6 +234,7 @@ struct ProjectState {
     uint64_t                                    lastCursor = 0;
     bool                                        lastCursorValid = false; // distinguishes saved VA 0 from no cursor
     std::string                                 notes;
+    std::vector<NotebookEntry>                   investigations; // v6: analyst questions and FILE evidence
     std::vector<std::string>                    watches;        // watch-panel expressions
     ConnectionConfig                            connection;     // local API framework config (disabled by default)
     std::vector<ConnectionEnvelope>             connectionEvents; // event timeline accepted through the schema
@@ -252,7 +254,7 @@ struct ProjectState {
                !syntheses.empty() || !hotPatches.empty() || !labels.empty() ||
                listingLayoutSaved ||
                connNonDefault ||
-               !notes.empty() || !watches.empty() || lastCursorValid || rawMappingSaved;
+               !notes.empty() || !investigations.empty() || !watches.empty() || lastCursorValid || rawMappingSaved;
     }
 
     ProjectAnalysisOverrides analysisOverrides() const {

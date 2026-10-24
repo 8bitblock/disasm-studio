@@ -167,10 +167,12 @@ struct Fixture {
 #include "static_xref_workflow_fixture.inc"
 #include "seven_improvements_fixture.inc"
 #include "notes_editor_fixture.inc"
+#include "notebook_practice_fixture.inc"
 #include "value_origin_ui_fixture.inc"
 #include "string_trace_ui_fixture.inc"
 #include "memory_value_hints_fixture.inc"
 #include "instruction_copy_fixture.inc"
+#include "instruction_learning_fixture.inc"
 #include "release_workbench_fixture.inc"
 #include "navigator_refinement_fixture.inc"
 #include "hex_refinement_fixture.inc"
@@ -183,6 +185,7 @@ struct Fixture {
 #include "trace_workflow_fixture.inc"
 #include "execution_history_fixture.inc"
 #include "backtrace_ui_fixture.inc"
+#include "final_goal_navigation_fixture.inc"
 
 static void checkRetainedActions(const std::string& path) {
     Fixture f(path);
@@ -1265,10 +1268,13 @@ int main() {
         checkCompletePinnedReferences(path);
         checkTypesClosePrompt(path);
         checkNotesEditorBoundaries();
+        checkNotebookPractice(path);
         checkValueOriginWorkbench(path);
         checkStringTraceWorkbench(path);
         checkMemoryValueHints(path);
         checkInstructionCopy(path);
+        checkInstructionLearning(path);
+        checkInvestigationGoalNavigation(path);
         checkContextActionDispatcher(path);
         checkEffectivePatchPreview(path, false);
         checkEffectivePatchPreview(path, true);
