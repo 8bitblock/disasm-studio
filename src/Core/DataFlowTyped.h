@@ -91,7 +91,10 @@ struct DataFlowSnapshotUse {
     DataFlowStackCoordinate stack;
     std::vector<DataFlowStoreWitness> stores;
     std::vector<DataFlowPredecessorWitness> predecessors;
+    // Documented API role only; identity remains the snapshot ID.
+    std::string role;
 };
+std::string DataFlowSnapshotName(const DataFlowSnapshotUse&, size_t id);
 enum class DataFlowCallTargetKind : uint8_t { Direct, ImportSlot, Indirect, Unknown };
 struct DataFlowCallEvent {
     DataFlowCallTargetKind kind = DataFlowCallTargetKind::Unknown;
@@ -106,6 +109,9 @@ struct DataFlowCallEvent {
     uint64_t observedLegacyTarget = 0;
     std::optional<uint64_t> observedImportSlot;
     std::vector<DataFlowSnapshotId> arguments;
+    std::vector<uint16_t> argumentWidths;
+    std::string callableRole, resultRole;
+    uint16_t resultRoleBits = 0;
     DecompileIRValueId result = 0, memoryBefore = 0, memoryAfter = 0,
         flagsBefore = 0, flagsAfter = 0;
     uint16_t returnBits = 0;
@@ -193,7 +199,8 @@ bool TryAnalyzeDataFlowTyped(
     const std::function<std::string(uint64_t)> &nameFor = {},
     const std::function<std::string(uint64_t)> &dataRefFor = {}, bool recoverCallArgs = true,
     const FunctionPrototype *prototype = nullptr,
-    const std::function<std::string(uint64_t, uint16_t)> &typedDataNameFor = {});
+    const std::function<std::string(uint64_t, uint16_t)> &typedDataNameFor = {},
+    const DecompileCallResolver& callContractFor = {}, bool splitValueLifetimes = false);
 
 // Flat arena means teardown, evaluation and rendering do not recurse through
 // arbitrarily long propagated expressions. A supplied input denotes a complete
@@ -308,7 +315,8 @@ bool TryAnalyzeDataFlowTypedPrepared(const ControlFlowGraph&, const DecompileTar
     std::shared_ptr<const DecompileIRFunction>, DataFlowTypedResult&, DecompileOutputStatus&,
     const DataFlowTypedControl&, const std::function<std::string(uint64_t)>&,
     const std::function<std::string(uint64_t)>&, bool, const FunctionPrototype*,
-    const std::function<std::string(uint64_t,uint16_t)>& = {});
+    const std::function<std::string(uint64_t,uint16_t)>& = {},
+    const DecompileCallResolver& = {}, bool splitValueLifetimes = false);
 
 struct DataFlowTypedRefusal {
     DecompileOutputStatus status;
@@ -344,7 +352,7 @@ class DataFlowTypedBuilder {
     void exchangeOperands();
     void memoryDisplay(size_t operand, const std::string &, bool typedName);
     DataFlowSnapshotId snapshot(DataFlowSnapshotUse);
-    DataFlowSnapshotId registerArgument(const RegisterSlice &, uint16_t);
+    DataFlowSnapshotId registerArgument(const RegisterSlice &, uint16_t, const std::string& role = {});
     void call(DataFlowCallEvent);
     void callResultRetained(size_t, bool);
     void flagsBefore(const FlagState&);

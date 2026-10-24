@@ -13,6 +13,7 @@
 // snapshot without blocking the render thread.
 
 #include "PeUnpack.h"
+#include "PeEntryRecovery.h"
 
 #include <array>
 #include <cstddef>
@@ -77,6 +78,10 @@ struct StaticUnpackBlock {
     StaticUnpackCodec codec = StaticUnpackCodec::Lzma1;
     std::array<uint8_t, 5> lzmaProperties{};
     bool hasLzmaProperties = false;
+    // Generic section/overlay LZMA headers do not establish a destination.
+    // Such a candidate is accepted only when its exact decoded output is a
+    // complete structurally validated disk PE, never copied into an empty section.
+    bool requiresStandalonePe = false;
     bool complete = false;
     float confidence = 0.0f;
     std::string evidence;
@@ -91,6 +96,10 @@ struct StaticUnpackProbe {
     uint64_t packerInfoOffset = 0;
     uint64_t lzmaPropertiesOffset = 0;
     std::vector<StaticUnpackBlock> blocks;
+    // Ranked, finite LZMA-alone alternatives. blocks retains the preferred
+    // probe plan; recovery tries these independently until one validates.
+    // Discovery and attempts both obey maxLzmaCandidates.
+    std::vector<StaticUnpackBlock> lzmaCandidates;
     std::vector<StaticUnpackEvidence> evidence;
     std::vector<StaticUnpackIssue> issues;
     std::string summary;
@@ -135,9 +144,11 @@ struct StaticUnpackProgress {
 struct StaticUnpackResult {
     bool success = false;          // requested final artifact is ready
     bool decoded = false;          // every selected block was recovered
-    bool diskImageReady = false;   // image is a validated disk-layout PE
+    bool diskImageReady = false;   // PE headers/section layout ready; loader metadata/startup may remain unverified
     bool cancelled = false;
-    bool oepTrusted = false;       // safe to label as a runnable/clean entry
+    // Entry validation only: recovered-entry evidence or an analyst-selected
+    // executable-section address. This does not verify startup or runnability.
+    bool oepTrusted = false;
     uint32_t entryRVA = 0;
     std::string oepAssessment;
     StaticUnpackStrategy strategy = StaticUnpackStrategy::Auto;
@@ -152,6 +163,8 @@ struct StaticUnpackResult {
     // keeping two identical image-sized vectors in a successful result.
     std::vector<uint8_t> rawArtifact;
     PeUnpackRepairs repairs;
+    bool entryRecoveryAttempted = false;
+    PeEntryRecoveryResult entryRecovery;
     std::vector<StaticUnpackIssue> issues;
     std::string report;
 };

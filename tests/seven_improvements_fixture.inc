@@ -56,6 +56,14 @@ void ds::DocumentLifecycleUiFixtureAccess::checkNotesAndTypesPreservation(const 
     CHECK(error.find("Integer and enum size") != std::string::npos);
     CHECK(f.tab->typeDraftDirty_ && f.ctx.staticProject().typeRegistry.types.empty());
     draft.sizeBytes = 4;
+    // Conflicting definition/binding drafts are retained until resolved.
+    // A binding to a missing type must not leak the otherwise valid definition.
+    f.tab->typeBindingDraft_ = {1, kTarget, TypeBindingKind::RegisterValue, "rax", 999, "object", kTarget, true};
+    f.tab->typeBindingDirty_ = true;
+    CHECK(!f.tab->saveTypeDraft(f.ctx, false, error));
+    CHECK(f.ctx.staticProject().typeRegistry.types.empty());
+    CHECK(f.tab->typeDraftDirty_ && f.tab->typeBindingDirty_);
+    f.tab->typeBindingDraft_ = {}; f.tab->typeBindingDirty_ = false;
     const bool savedDraft=f.tab->saveTypeDraft(f.ctx, false, error);CHECK(savedDraft);
     if(!savedDraft) {
         std::printf("Types preservation refusal: %s; source revision %llu, current %llu, source image %llu, current %llu\n",error.c_str(),
@@ -109,8 +117,13 @@ void ds::DocumentLifecycleUiFixtureAccess::checkNotesAndTypesPreservation(const 
     CHECK(FindType(owner->project().typeRegistry, 1)->name == "inactive_saved_type");
     CHECK(FindType(store->saved.typeRegistry, 1)->name == "inactive_saved_type");
     CHECK(f.ctx.staticProject().typeRegistry.types.empty());
+    CHECK(!f.tab->decompTypesSnapshot_ && f.tab->typeGlobalNames_.empty());
     CHECK(f.ctx.queueActivateStaticDocument(ownerId));
     CHECK(f.ctx.applyPendingDocumentCommand().success);
+
+    f.tab->refreshTypeAnnotations(f.ctx);
+    CHECK(f.tab->decompTypesSnapshot_ &&
+          FindType(*f.tab->decompTypesSnapshot_, 1)->name == "inactive_saved_type");
 
     // Live-module images intentionally lack a durable sidecar: a closing Save
     // must fail explicitly rather than clearing the draft and deleting its owner.

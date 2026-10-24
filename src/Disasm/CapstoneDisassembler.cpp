@@ -151,11 +151,27 @@ static void fillX86Flags(const cs_x86& x86, Instruction& out) {
             X86_EFLAGS_UNDEFINED_OF, SemanticFlag::Overflow);
 }
 
-// Extract a direct branch/call target. Capstone resolves immediates to absolute
-// addresses for every architecture; x86 is recomputed from its encoded signed
-// displacement so modular next-IP arithmetic cannot wrap across UINT64_MAX.
+static uint32_t instructionWord(const cs_insn* insn, ByteOrder byteOrder) {
+    if (insn->size < 4) return 0;
+    uint32_t word = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned shift = byteOrder == ByteOrder::Big ? (3 - i) * 8 : i * 8;
+        word |= static_cast<uint32_t>(insn->bytes[i]) << shift;
+    }
+    return word;
+}
+
+static bool ppcRegisterTransfer(const cs_insn* insn, ByteOrder byteOrder) {
+    const uint32_t word = instructionWord(insn, byteOrder);
+    const unsigned extendedOpcode = (word >> 1) & 0x3FF;
+    return (word >> 26) == 19 && (extendedOpcode == 16 || extendedOpcode == 528);
+}
+
+// Extract a direct branch/call target. RISC-V retains signed PC offsets;
+// other backends generally resolve immediates to absolute addresses. x86 is
+// recomputed from its encoded displacement to reject flat-VA overflow.
 // The result feeds CFG, xrefs, call graph, and goto navigation.
-static int branchTargetOperandIndex(const cs_insn* insn, Arch arch) {
+static int branchTargetOperandIndex(const cs_insn* insn, Arch arch, ByteOrder byteOrder) {
     if (!insn->detail) return -1;
     int result = -1;
     switch (arch) {
@@ -187,12 +203,22 @@ static int branchTargetOperandIndex(const cs_insn* insn, Arch arch) {
             return result;
         }
         case Arch::PPC: case Arch::PPC64: {
+            // BO/BI/BH are control fields, never destinations of LR/CTR branches.
+            if (ppcRegisterTransfer(insn, byteOrder)) return -1;
             const cs_ppc& a = insn->detail->ppc;
             for (uint8_t i = 0; i < a.op_count; ++i)
                 if (a.operands[i].type == PPC_OP_IMM) result = i;
             return result;
         }
         case Arch::RISCV32: case Arch::RISCV64: {
+            switch (insn->id) {
+                case RISCV_INS_JAL: case RISCV_INS_C_J: case RISCV_INS_C_JAL:
+                case RISCV_INS_BEQ: case RISCV_INS_BNE: case RISCV_INS_BLT:
+                case RISCV_INS_BGE: case RISCV_INS_BLTU: case RISCV_INS_BGEU:
+                case RISCV_INS_C_BEQZ: case RISCV_INS_C_BNEZ:
+                    break;
+                default: return -1; // JALR's immediate is a register displacement.
+            }
             const cs_riscv& a = insn->detail->riscv;
             for (uint8_t i = 0; i < a.op_count; ++i)
                 if (a.operands[i].type == RISCV_OP_IMM) result = i;
@@ -204,7 +230,8 @@ static int branchTargetOperandIndex(const cs_insn* insn, Arch arch) {
     return -1;
 }
 
-static bool branchTargetFor(const cs_insn* insn, Arch arch, uint64_t& target) {
+static bool branchTargetFor(const cs_insn* insn, Arch arch, ByteOrder byteOrder,
+                            uint64_t& target) {
     const cs_detail* d = insn->detail;
     if (!d) return false;
     auto crossesUint64Boundary = [&](uint64_t candidate) {
@@ -220,7 +247,7 @@ static bool branchTargetFor(const cs_insn* insn, Arch arch, uint64_t& target) {
     switch (arch) {
         case Arch::X86_16: case Arch::X86: case Arch::X64: {
             const cs_x86& a = d->x86;
-            const int targetIndex = branchTargetOperandIndex(insn, arch);
+            const int targetIndex = branchTargetOperandIndex(insn, arch, byteOrder);
             if (targetIndex < 0) break;
             const cs_x86_op* immediate = &a.operands[targetIndex];
 
@@ -255,7 +282,7 @@ static bool branchTargetFor(const cs_insn* insn, Arch arch, uint64_t& target) {
         }
         case Arch::ARM64: {
             const cs_arm64& a = d->arm64;
-            const int i = branchTargetOperandIndex(insn, arch);
+            const int i = branchTargetOperandIndex(insn, arch, byteOrder);
             if (i >= 0) {
                 target = static_cast<uint64_t>(a.operands[i].imm);
                 return !crossesUint64Boundary(target);
@@ -264,7 +291,7 @@ static bool branchTargetFor(const cs_insn* insn, Arch arch, uint64_t& target) {
         }
         case Arch::ARM: case Arch::THUMB: {
             const cs_arm& a = d->arm;
-            const int i = branchTargetOperandIndex(insn, arch);
+            const int i = branchTargetOperandIndex(insn, arch, byteOrder);
             if (i >= 0) {
                     // Capstone 4 exposes the A32/Thumb immediate through an
                     // int32_t field even though ARM's architectural address
@@ -279,7 +306,7 @@ static bool branchTargetFor(const cs_insn* insn, Arch arch, uint64_t& target) {
         }
         case Arch::MIPS: case Arch::MIPS64: {
             const cs_mips& a = d->mips;
-            const int i = branchTargetOperandIndex(insn, arch);
+            const int i = branchTargetOperandIndex(insn, arch, byteOrder);
             if (i >= 0) {
                 target = static_cast<uint64_t>(a.operands[i].imm);
                 return !crossesUint64Boundary(target);
@@ -288,7 +315,7 @@ static bool branchTargetFor(const cs_insn* insn, Arch arch, uint64_t& target) {
         }
         case Arch::PPC: case Arch::PPC64: {
             const cs_ppc& a = d->ppc;
-            const int i = branchTargetOperandIndex(insn, arch);
+            const int i = branchTargetOperandIndex(insn, arch, byteOrder);
             if (i >= 0) {
                 target = static_cast<uint64_t>(a.operands[i].imm);
                 return !crossesUint64Boundary(target);
@@ -297,10 +324,9 @@ static bool branchTargetFor(const cs_insn* insn, Arch arch, uint64_t& target) {
         }
         case Arch::RISCV32: case Arch::RISCV64: {
             const cs_riscv& a = d->riscv;
-            const int i = branchTargetOperandIndex(insn, arch);
+            const int i = branchTargetOperandIndex(insn, arch, byteOrder);
             if (i >= 0) {
-                target = static_cast<uint64_t>(a.operands[i].imm);
-                return !crossesUint64Boundary(target);
+                return CheckedAddressAddSigned(insn->address, a.operands[i].imm, target);
             }
             break;
         }
@@ -431,9 +457,9 @@ static bool unconditionalTransfer(const cs_insn* insn, Arch arch) {
             return insn->id == X86_INS_JMP || insn->id == X86_INS_LJMP;
         case Arch::ARM: case Arch::THUMB: {
             const cs_arm& arm = insn->detail->arm;
-            return (insn->id == ARM_INS_B &&
-                    (arm.cc == ARM_CC_AL || arm.cc == ARM_CC_INVALID)) ||
-                   insn->id == ARM_INS_BX || insn->id == ARM_INS_BXJ;
+            return (arm.cc == ARM_CC_AL || arm.cc == ARM_CC_INVALID) &&
+                   (insn->id == ARM_INS_B || insn->id == ARM_INS_BX ||
+                    insn->id == ARM_INS_BXJ);
         }
         case Arch::ARM64: {
             const cs_arm64& arm = insn->detail->arm64;
@@ -457,11 +483,11 @@ static bool unconditionalTransfer(const cs_insn* insn, Arch arch) {
     return false;
 }
 
-static void fillTypedOperands(csh handle, const cs_insn* insn, Arch arch,
+static void fillTypedOperands(csh handle, const cs_insn* insn, Arch arch, ByteOrder byteOrder,
                               Instruction& out) {
     fillRegisterSets(handle, insn, out);
     const int flowTargetOperand = (out.isBranch || out.isCall) && !out.isRet
-                                ? branchTargetOperandIndex(insn, arch) : -1;
+                                ? branchTargetOperandIndex(insn, arch, byteOrder) : -1;
     auto reg = [&](unsigned id, uint16_t width, OperandAccess access) {
         TypedOperand typed;
         typed.kind = OperandKind::Register;
@@ -638,11 +664,70 @@ static void fillX86FarTarget(const cs_insn* insn, Arch arch, Instruction& out) {
     out.farTarget.linearAddressValid = true;
 }
 
-// Populate a UI Instruction from a decoded Capstone instruction. The static
-// target of a relative branch/call is read from the immediate operand (Capstone
-// resolves it to an absolute address) for every architecture, matching the Zydis
-// backend so the CFG and function analyzer behave the same under either engine.
-static void fillInstruction(csh handle, const cs_insn* insn, Arch arch, Instruction& out) {
+static void setFlowKind(Instruction& out, FlowKind kind) {
+    out.flow.kind = kind;
+    out.isCall = kind == FlowKind::DirectCall || kind == FlowKind::IndirectCall;
+    out.isRet = kind == FlowKind::Return;
+    out.isBranch = kind != FlowKind::None;
+}
+
+// Generic Capstone groups do not distinguish RISC-V JAL x0 from calls, and
+// several PPC linked branches have no CALL group. Decode those distinctions
+// from their architectural fields so display aliases cannot change semantics.
+static void normalizeNativeFlow(const cs_insn* insn, Arch arch, ByteOrder byteOrder,
+                                Instruction& out) {
+    if (arch == Arch::RISCV32 || arch == Arch::RISCV64) {
+        const uint32_t word = instructionWord(insn, ByteOrder::Little);
+        const unsigned rd = (word >> 7) & 31;
+        const unsigned rs1 = (word >> 15) & 31;
+        const bool linkSource = rs1 == 1 || rs1 == 5;
+        switch (insn->id) {
+            case RISCV_INS_JAL:
+                setFlowKind(out, rd ? FlowKind::DirectCall : FlowKind::UnconditionalBranch);
+                break;
+            case RISCV_INS_JALR:
+                setFlowKind(out, rd ? FlowKind::IndirectCall :
+                    linkSource && (word >> 20) == 0 ? FlowKind::Return : FlowKind::IndirectBranch);
+                break;
+            case RISCV_INS_C_J:
+                setFlowKind(out, FlowKind::UnconditionalBranch);
+                break;
+            case RISCV_INS_C_JAL:
+                setFlowKind(out, FlowKind::DirectCall);
+                break;
+            case RISCV_INS_C_JALR:
+                setFlowKind(out, FlowKind::IndirectCall);
+                break;
+            case RISCV_INS_C_JR: {
+                const unsigned source = ((static_cast<unsigned>(insn->bytes[1]) << 8 |
+                                          insn->bytes[0]) >> 7) & 31;
+                setFlowKind(out, source == 1 || source == 5
+                    ? FlowKind::Return : FlowKind::IndirectBranch);
+                break;
+            }
+            default: break;
+        }
+    } else if (arch == Arch::PPC || arch == Arch::PPC64) {
+        if (!ppcRegisterTransfer(insn, byteOrder)) return;
+        const uint32_t word = instructionWord(insn, byteOrder);
+        const unsigned bo = (word >> 21) & 31;
+        const bool unconditional = (bo & 0x14) == 0x14;
+        const bool toLinkRegister = ((word >> 1) & 0x3FF) == 16;
+        setFlowKind(out, (word & 1) ? FlowKind::IndirectCall :
+            !unconditional ? FlowKind::ConditionalBranch :
+            toLinkRegister ? FlowKind::Return : FlowKind::IndirectBranch);
+    } else if (arch == Arch::ARM || arch == Arch::THUMB) {
+        const cs_arm& arm = insn->detail->arm;
+        if (arm.cc != ARM_CC_AL && arm.cc != ARM_CC_INVALID &&
+            (out.isRet || insn->id == ARM_INS_BX || insn->id == ARM_INS_BXJ))
+            setFlowKind(out, FlowKind::ConditionalBranch);
+    }
+}
+
+// Populate the shared UI/analysis instruction, retaining architecture-specific
+// flow semantics and resolved targets separately from the formatted operands.
+static void fillInstruction(csh handle, const cs_insn* insn, Arch arch, ByteOrder byteOrder,
+                            Instruction& out) {
     out = Instruction{};
     out.address  = insn->address;
     out.length   = insn->size;
@@ -661,7 +746,7 @@ static void fillInstruction(csh handle, const cs_insn* insn, Arch arch, Instruct
     }
 
     // Capstone's generic CS_GRP_RET does not fire for several non-x86 returns (MIPS
-    // `jr $ra`, PPC `blr`, ARM `bx lr` / `pop {pc}`, RISC-V `ret` / `jr ra`). Detect
+    // `jr $ra`, ARM `bx lr` / `pop {pc}`). Detect
     // them by mnemonic so CFG block boundaries and step-out classification are correct
     // under Capstone for every architecture.
     if (!out.isRet && !ArchIsX86(arch)) {
@@ -677,39 +762,34 @@ static void fillInstruction(csh handle, const cs_insn* insn, Arch arch, Instruct
             case Arch::MIPS: case Arch::MIPS64:
                 ret = (mn == "jr" && (op == "$ra" || op == "ra"));
                 break;
-            case Arch::PPC: case Arch::PPC64:
-                ret = (mn == "blr" || mn == "blrl" || mn == "bclr");
-                break;
-            case Arch::RISCV32: case Arch::RISCV64:
-                ret = (mn == "ret") || (mn == "jr" && op == "ra") ||
-                      (mn == "jalr" && op.find("zero") != std::string::npos && op.find("ra") != std::string::npos);
-                break;
             default: break;
         }
         if (ret) { out.isRet = true; out.isBranch = true; }
     }
+    normalizeNativeFlow(insn, arch, byteOrder, out);
 
     if ((out.isBranch || out.isCall) && !out.isRet)
-        out.branchTargetValid = branchTargetFor(insn, arch, out.branchTarget);
+        out.branchTargetValid = branchTargetFor(insn, arch, byteOrder, out.branchTarget);
 
     fillX86FarTarget(insn, arch, out);
 
     if (ArchIsX86(arch))
         out.isRepString = isRepStringInsn(insn);
 
-    fillTypedOperands(handle, insn, arch, out);
-    if (out.isCall)
-        out.flow.kind = (out.branchTargetValid || out.farTarget.valid)
-                      ? FlowKind::DirectCall : FlowKind::IndirectCall;
-    else if (out.isRet)
-        out.flow.kind = FlowKind::Return;
-    else if (out.isBranch) {
-        if (unconditionalTransfer(insn, arch))
+    fillTypedOperands(handle, insn, arch, byteOrder, out);
+    if (out.flow.kind == FlowKind::None) {
+        if (out.isCall)
+            out.flow.kind = (out.branchTargetValid || out.farTarget.valid)
+                          ? FlowKind::DirectCall : FlowKind::IndirectCall;
+        else if (out.isRet)
+            out.flow.kind = FlowKind::Return;
+        else if (out.isBranch && unconditionalTransfer(insn, arch))
             out.flow.kind = (out.branchTargetValid || out.farTarget.valid)
                           ? FlowKind::UnconditionalBranch : FlowKind::IndirectBranch;
-        else
+        else if (out.isBranch)
             out.flow.kind = FlowKind::ConditionalBranch;
     }
+    setFlowKind(out, out.flow.kind);
     out.flow.directTarget = out.branchTarget;
     out.flow.directTargetValid = out.branchTargetValid;
     if ((arch == Arch::MIPS || arch == Arch::MIPS64) &&
@@ -728,7 +808,7 @@ bool CapstoneDisassembler::decodeOne(const uint8_t* data, size_t size,
     size_t   left = size;
     uint64_t addr = va;
     if (!cs_disasm_iter(h, &code, &left, &addr, insn)) return false;
-    fillInstruction(h, insn, arch_, out);
+    fillInstruction(h, insn, arch_, config_.byteOrder, out);
     out.address = va; // normalize the backend contract even at the top of VA space
     return true;
 }
@@ -749,7 +829,7 @@ std::vector<Instruction> CapstoneDisassembler::disassemble(const uint8_t* data, 
         uint64_t       atVa = addr;
         if (cs_disasm_iter(h, &code, &left, &addr, insn)) {
             Instruction in;
-            fillInstruction(h, insn, arch_, in);
+            fillInstruction(h, insn, arch_, config_.byteOrder, in);
             in.address = atVa;
             result.push_back(std::move(in));
         } else {

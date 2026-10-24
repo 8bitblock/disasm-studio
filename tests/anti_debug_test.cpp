@@ -144,6 +144,12 @@ int main() {
     auto report = BuildAntiDebugCapabilityReport(p);
     assert(!report.userModeCoverage.empty());
     assert(report.beyondUserMode.size() >= 4);
+    bool reportsGlobalFlag = false, reportsVisibleBeingDebugged = false;
+    for (const auto& coverage : report.userModeCoverage) {
+        reportsGlobalFlag |= coverage == "reversible PEB.NtGlobalFlag normalization";
+        reportsVisibleBeingDebugged |= coverage.find("PEB.BeingDebugged remains visible") != std::string::npos;
+    }
+    assert(reportsGlobalFlag && reportsVisibleBeingDebugged);
 
     AntiDebugSessionStats stats;
     assert(AddAntiDebugWarning(stats, "one", 2));

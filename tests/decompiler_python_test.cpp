@@ -113,6 +113,9 @@ static bool containsOrigin(const std::vector<SourceOrigin>& origins, uint64_t va
 int main(int argc, char** argv) {
     std::string logicalFixture;
     std::string typedMemoryFixture;
+    std::string sourceFixture;
+    std::string evidenceFixture;
+    std::string evidencePlainFixture;
     // ---- (1)+(2) exact translation of a synthetic pseudo-C result ----------
     {
         DecompResult c;
@@ -1538,6 +1541,271 @@ int main(int argc, char** argv) {
         CHECK(py.text.find("NULL") == std::string::npos);
     }
 
+    // C++ spelling must not leak into simple Python assignments. Exercise the
+    // user's exact string example alongside qualifiers, nested template commas,
+    // constructor arguments, literal punctuation, and split source origins.
+    {
+        DecompResult c;
+        c.text =
+            "std::string source_text(const std::string &name, int count, consume, helper, make_values)\n"
+            "{\n"
+            "    std::string stringsss = \"this is some text\";\n"
+            "    std::string direct(\"direct text\");\n"
+            "    std::string braced{\"brace text\"};\n"
+            "    const std::string &alias = stringsss;\n"
+            "    std::basic_string<char> basic = \"basic text\";\n"
+            "    std::vector<std::pair<int, int>> pairs = make_values(1, 2);\n"
+            "    const auto decorated = helper(name, count);\n"
+            "    std::string first = \"one,two\", second = helper(\"three,four\", count); /* both initialized */\n"
+            "    std::string punctuation = \"https://host/a/*b*/; x && y, z->q\"; // literal punctuation\n"
+            "    std::string escaped = \"quote: \\\"yes\\\"; slash: \\\\; newline: \\n\";\n"
+            "    int scratch; /* no value recovered */\n"
+            "    int unused, kept = count + 1;\n"
+            "    Widget constructed(7);\n"
+            "    std::string repeated(3, 'x');\n"
+            "    std::string copied(alias);\n"
+            "    return consume(stringsss, direct, braced, alias, basic, pairs, decorated, first, second, punctuation, escaped, kept, constructed, repeated, copied);\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size());
+        c.lineOrigins.resize(source.size());
+        for (size_t i = 2; i + 1 < source.size(); ++i) {
+            c.lineVA[i] = (i - 2) * 4;
+            c.lineOrigins[i] = {c.lineVA[i], true, SourceOriginGranularity::Instruction};
+        }
+        const DecompResult before = c;
+        const DecompResult py = DecompileToPython(c);
+        sourceFixture += py.text;
+        const auto lines = splitLines(py.text);
+        CHECK(!lines.empty() && lines.front() ==
+              "def source_text(name, count, consume, helper, make_values):");
+        const std::pair<const char*, const char*> expected[] = {
+            {"std::string stringsss =", "stringsss = \"this is some text\""},
+            {"std::string direct(", "direct = \"direct text\""},
+            {"std::string braced{", "braced = \"brace text\""},
+            {"const std::string &alias", "alias = stringsss"},
+            {"std::basic_string<char>", "basic = \"basic text\""},
+            {"std::vector<std::pair<int, int>>", "pairs = make_values(1, 2)"},
+            {"const auto decorated", "decorated = helper(name, count)"},
+            {"std::string first =", "first = \"one,two\""},
+            {"std::string first =", "second = helper(\"three,four\", count)  # both initialized"},
+            {"std::string punctuation", "punctuation = \"https://host/a/*b*/; x && y, z->q\"  # literal punctuation"},
+            {"std::string escaped", "escaped = \"quote: \\\"yes\\\"; slash: \\\\; newline: \\n\""},
+            {"int scratch;", "# no value recovered"},
+            {"int unused, kept", "kept = count + 1"},
+            {"Widget constructed(7)", "constructed = Widget(7)"},
+            {"std::string repeated", "repeated = std.string(3, 'x')"},
+            {"std::string copied", "copied = std.string(alias)"},
+            {"return consume(", "return consume(stringsss, direct, braced, alias, basic, pairs, decorated, first, second, punctuation, escaped, kept, constructed, repeated, copied)"},
+        };
+        CHECK(py.lineVA.size() == lines.size());
+        CHECK(py.lineOrigins.size() == lines.size());
+        for (const auto& test : expected) {
+            const int original = lineWith(source, test.first);
+            const int output = lineWith(lines, test.second);
+            if (output < 0) std::printf("Missing Python source line: %s\n", test.second);
+            CHECK(original >= 0 && output >= 0);
+            if (original >= 0 && output >= 0 && (size_t)output < py.lineOrigins.size()) {
+                CHECK(trimmed(lines[(size_t)output]) == test.second);
+                CHECK(py.lineVA[(size_t)output] == c.lineVA[(size_t)original]);
+                CHECK(py.lineOrigins[(size_t)output].valid);
+                CHECK(py.lineOrigins[(size_t)output].va == c.lineOrigins[(size_t)original].va);
+                CHECK(py.lineOrigins[(size_t)output].granularity == SourceOriginGranularity::Instruction);
+            }
+        }
+        CHECK(lineWith(lines, "scratch =") < 0);
+        CHECK(lineWith(lines, "unused") < 0);
+        CHECK(c.text == before.text && c.lineVA == before.lineVA);
+        CHECK(c.lineOrigins.size() == before.lineOrigins.size());
+        for (size_t i = 0; i < c.lineOrigins.size(); ++i) {
+            CHECK(c.lineOrigins[i].va == before.lineOrigins[i].va);
+            CHECK(c.lineOrigins[i].valid == before.lineOrigins[i].valid);
+            CHECK(c.lineOrigins[i].granularity == before.lineOrigins[i].granularity);
+        }
+        const int atZero = lineWith(lines, "stringsss =");
+        if (atZero >= 0) CHECK(py.lineOrigins[(size_t)atZero].valid &&
+                              py.lineOrigins[(size_t)atZero].va == 0);
+        const int first = lineWith(lines, "first =");
+        const int second = lineWith(lines, "second =");
+        CHECK(first >= 0 && second == first + 1);
+    }
+
+    // A type-looking first word is insufficient evidence for a declaration.
+    // These expressions must stay executable, including uppercase calls and
+    // assignments to names that could also be C++ class names.
+    {
+        DecompResult c;
+        c.text =
+            "int declaration_guards(value, helper, READY, CHECK, LIMIT, MASK, Widget)\n"
+            "{\n"
+            "    READY(value);\n"
+            "    Widget = helper(value);\n"
+            "    MASK += value;\n"
+            "    LIMIT < value;\n"
+            "    READY(value) && CHECK(value);\n"
+            "    return Widget + MASK;\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size());
+        c.lineOrigins.resize(source.size());
+        for (size_t i = 2; i + 1 < source.size(); ++i) {
+            c.lineVA[i] = 0xA000 + i * 4;
+            c.lineOrigins[i] = {c.lineVA[i], true, SourceOriginGranularity::Instruction};
+        }
+        const DecompResult before = c;
+        const DecompResult py = DecompileToPython(c);
+        sourceFixture += py.text;
+        const auto lines = splitLines(py.text);
+        CHECK(!lines.empty() && lines.front() ==
+              "def declaration_guards(value, helper, READY, CHECK, LIMIT, MASK, Widget):");
+        const std::pair<const char*, const char*> expected[] = {
+            {"    READY(value);", "READY(value)"},
+            {"    Widget =", "Widget = helper(value)"},
+            {"    MASK +=", "MASK += value"},
+            {"    LIMIT <", "LIMIT < value"},
+            {"    READY(value) &&", "int(bool(READY(value) and CHECK(value)))"},
+            {"    return Widget", "return Widget + MASK"},
+        };
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+        for (const auto& test : expected) {
+            const int original = lineWith(source, test.first);
+            const int output = lineWith(lines, test.second);
+            if (output < 0) std::printf("Missing Python expression: %s\n", test.second);
+            CHECK(original >= 0 && output >= 0);
+            if (original >= 0 && output >= 0 && (size_t)output < py.lineOrigins.size()) {
+                CHECK(trimmed(lines[(size_t)output]) == test.second);
+                CHECK(py.lineVA[(size_t)output] == c.lineVA[(size_t)original]);
+                CHECK(py.lineOrigins[(size_t)output].valid);
+                CHECK(py.lineOrigins[(size_t)output].va == c.lineOrigins[(size_t)original].va);
+            }
+        }
+        CHECK(c.text == before.text && c.lineVA == before.lineVA);
+    }
+
+    // Signature type parsing shares the same nested template/qualifier rules.
+    // Defaults do not become names, and unnamed qualified parameters retain
+    // their original ordinals instead of exposing a type's final component.
+    {
+        DecompResult c;
+        c.text =
+            "std::vector<std::pair<int, int>> const &source_headers(std::map<int, std::pair<int, int>> const &entries, const ns::Record &, std::pair<int, int>, std::string label = \"default, name\", int limit = defaults(1, 2), READY)\n"
+            "{\n"
+            "    int unknown_scalar;\n"
+            "    std::string unknown_text;\n"
+            "    ns::Widget unknown_object;\n"
+            "    std::vector<std::pair<int, int>> unknown_values;\n"
+            "    Widget factory();\n"
+            "    const char *unknown_pointer; /* storage only */\n"
+            "    return entries;\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size());
+        c.lineOrigins.resize(source.size());
+        c.lineVA[8] = 0xA100;
+        c.lineOrigins[8] = {0xA100, true, SourceOriginGranularity::Instruction};
+        const DecompResult before = c;
+        const DecompResult py = DecompileToPython(c);
+        sourceFixture += py.text;
+        const std::string expected =
+            "def source_headers(entries, a2, a3, label, limit, READY):\n"
+            "    # storage only\n"
+            "    return entries\n";
+        CHECK(py.text == expected);
+        const auto lines = splitLines(py.text);
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+        const int returned = lineWith(lines, "return entries");
+        if (returned >= 0) {
+            CHECK(py.lineVA[(size_t)returned] == 0xA100);
+            CHECK(py.lineOrigins[(size_t)returned].valid);
+        }
+        CHECK(c.text == before.text && c.lineVA == before.lineVA);
+    }
+
+    // Known scalar/array initialization can display as Python values. A native
+    // string constructor with an embedded NUL still has native length semantics
+    // and therefore must remain explicit even though its argument is a literal.
+    {
+        DecompResult c;
+        c.text =
+            "int source_initializers(consume)\n"
+            "{\n"
+            "    int number(7);\n"
+            "    const int braced{8};\n"
+            "    int zero{};\n"
+            "    bool ready{};\n"
+            "    void *null_pointer{};\n"
+            "    int values[]{1, 2, 3};\n"
+            "    int matrix[2][2] = {{1, 2}, {3, 4}};\n"
+            "    const char *labels[] = {\"{a,b}\", \"x; y\"};\n"
+            "    auto deduced{7};\n"
+            "    auto deduced_list = {7};\n"
+            "    auto deduced_text{\"hello\"};\n"
+            "    std::string embedded(\"ab\\0cd\");\n"
+            "    std::string copied_embedded = \"ab\\0\" \"cd\";\n"
+            "    std::string chars{'a', 'b'};\n"
+            "    Widget item{7};\n"
+            "    std::vector<int> sequence{3, 4};\n"
+            "    return consume(number, braced, zero, ready, null_pointer, values, matrix, labels, deduced, deduced_list, deduced_text, embedded, copied_embedded, chars, item, sequence);\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size());
+        c.lineOrigins.resize(source.size());
+        for (size_t i = 2; i + 1 < source.size(); ++i) {
+            c.lineVA[i] = 0xA200 + i * 4;
+            c.lineOrigins[i] = {c.lineVA[i], true, SourceOriginGranularity::Instruction};
+        }
+        const DecompResult before = c;
+        const DecompResult py = DecompileToPython(c);
+        sourceFixture += py.text;
+        const auto lines = splitLines(py.text);
+        const std::pair<const char*, const char*> expected[] = {
+            {"int number(", "number = 7"},
+            {"const int braced", "braced = 8"},
+            {"int zero{}", "zero = 0"},
+            {"bool ready{}", "ready = False"},
+            {"void *null_pointer{}", "null_pointer = None"},
+            {"int values[]", "values = [1, 2, 3]"},
+            {"int matrix[2][2]", "matrix = [[1, 2], [3, 4]]"},
+            {"const char *labels[]", "labels = [\"{a,b}\", \"x; y\"]"},
+            {"auto deduced{", "deduced = 7"},
+            {"auto deduced_list =", "deduced_list = [7]"},
+            {"auto deduced_text{", "deduced_text = \"hello\""},
+            {"std::string embedded(", "embedded = std.string(\"ab\\0cd\")"},
+            {"std::string copied_embedded =", "copied_embedded = std.string(\"ab\\0\" \"cd\")"},
+            {"std::string chars{", "chars = list_init(\"std::string\", ['a', 'b'])"},
+            {"Widget item{", "item = list_init(\"Widget\", [7])"},
+            {"std::vector<int> sequence{", "sequence = list_init(\"std::vector<int>\", [3, 4])"},
+        };
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+        for (const auto& test : expected) {
+            const int original = lineWith(source, test.first);
+            const int output = lineWith(lines, test.second);
+            if (output < 0) std::printf("Missing Python initializer: %s\n", test.second);
+            CHECK(original >= 0 && output >= 0);
+            if (original >= 0 && output >= 0 && (size_t)output < py.lineOrigins.size()) {
+                CHECK(trimmed(lines[(size_t)output]) == test.second);
+                CHECK(py.lineVA[(size_t)output] == c.lineVA[(size_t)original]);
+                CHECK(py.lineOrigins[(size_t)output].valid);
+                CHECK(py.lineOrigins[(size_t)output].va == c.lineOrigins[(size_t)original].va);
+            }
+        }
+        CHECK(c.text == before.text && c.lineVA == before.lineVA);
+    }
+
+    // Parentheses inside a templated return type are not the function's header.
+    {
+        const DecompResult c{
+            "std::function<int(int, int)> factory(const std::function<int(int, int)> &callback)\n"
+            "{\n"
+            "    return callback;\n"
+            "}\n",
+            {0, 0, 0xA300, 0}
+        };
+        const auto py = DecompileToPython(c);
+        CHECK(py.text == "def factory(callback):\n    return callback\n");
+        CHECK(py.lineVA == std::vector<uint64_t>({0, 0xA300}));
+    }
+
     // ---- conservative source-level for/range recovery -----------------------
     // An unknown native signed bound keeps its explicit comparison casts. The
     // initializer and loop header remain independently navigable.
@@ -2485,6 +2753,140 @@ int main(int argc, char** argv) {
         CHECK(!stopped.complete && !stopped.generalPresentation && !stopped.presentation);
     }
 
+    // Evidence is tied to operations actually present in the C lift, not to
+    // function names, strings, or analyst comment text. Enabling explanations
+    // changes only comments, and preserves real VA-zero instruction ownership.
+    {
+        DecompResult c;
+        c.text =
+            "int evidence_memory(buf)\n"
+            "{\n"
+            "    value = (uint8_t)*(buf); /* observed load */\n"
+            "    *(buf + 1) = value;\n"
+            "    *(buf + 2) += value;\n"
+            "    *(buf + 2) <<= 1;\n"
+            "    *(*(buf + 3)) = value;\n"
+            "    return value;\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size(), 0);
+        c.lineOrigins.resize(source.size());
+        for (size_t i = 2; i + 1 < source.size(); ++i) {
+            c.lineVA[i] = (i - 2) * 4;
+            c.lineOrigins[i] = {c.lineVA[i], true, SourceOriginGranularity::Instruction};
+        }
+        const auto plain = DecompileToPython(c);
+        const auto explained = DecompileToPython(c, {true});
+        evidenceFixture += explained.text;
+        evidencePlainFixture += plain.text;
+        const auto lines = splitLines(explained.text);
+        CHECK(explained.lineVA == plain.lineVA);
+        CHECK(explained.lineOrigins.size() == plain.lineOrigins.size());
+        CHECK(lines.size() == explained.lineVA.size());
+        CHECK(plain.text.find("evidence:") == std::string::npos);
+        CHECK(lineWith(lines, "# observed load; evidence: reads native memory; sN/uN preserve signed/unsigned N-bit conversion") >= 0);
+        CHECK(lineWith(lines, "mem[buf + 1] = value  # evidence: writes native memory") >= 0);
+        CHECK(lineWith(lines, "mem[buf + 2] += value  # evidence: reads and writes native memory") >= 0);
+        CHECK(lineWith(lines, "mem[buf + 2] <<= 1  # evidence: reads and writes native memory") >= 0);
+        CHECK(lineWith(lines, "mem[mem[buf + 3]] = value  # evidence: reads and writes native memory") >= 0);
+        const int load = lineWith(lines, "value = u8(mem[buf])");
+        if (load >= 0) {
+            CHECK(explained.lineOrigins[(size_t)load].valid);
+            CHECK(explained.lineOrigins[(size_t)load].va == 0);
+        }
+        for (size_t i = 0; i < explained.lineOrigins.size(); ++i) {
+            CHECK(explained.lineOrigins[i].va == plain.lineOrigins[i].va);
+            CHECK(explained.lineOrigins[i].valid == plain.lineOrigins[i].valid);
+            CHECK(explained.lineOrigins[i].granularity == plain.lineOrigins[i].granularity);
+        }
+
+        DecompResult noEvidence;
+        noEvidence.text =
+            "int evidence_literals(u8, consume)\n{\n"
+            "    uint8_payload = u8(7);\n"
+            "    value = consume(\"*(p) (uint8_t) __asm { cpuid } goto loc_AB\");\n"
+            "    return uint8_payload; /* reads *(p), then casts (uint8_t) */\n}\n";
+        const auto literalPlain = DecompileToPython(noEvidence);
+        const auto literalExplained = DecompileToPython(noEvidence, {true});
+        CHECK(literalPlain.text == literalExplained.text);
+        evidenceFixture += literalExplained.text;
+        evidencePlainFixture += literalPlain.text;
+
+        // Evidence annotations must not inhibit structural rewrites: an init
+        // read from memory can still be absorbed into a safe range expression.
+        DecompResult loop;
+        loop.text = "int evidence_loop(buf, consume)\n{\n"
+                    "    i = *(buf);\n"
+                    "    for (; i < 4; i++) {\n"
+                    "        consume(i);\n"
+                    "    }\n}\n";
+        const auto loopPlain = DecompileToPython(loop);
+        const auto loopExplained = DecompileToPython(loop, {true});
+        CHECK(loopExplained.text.find("for i in range(mem[buf], 4):") != std::string::npos);
+        CHECK(loopPlain.lineVA == loopExplained.lineVA);
+        CHECK(splitLines(loopPlain.text).size() == splitLines(loopExplained.text).size());
+        evidenceFixture += loopExplained.text;
+        evidencePlainFixture += loopPlain.text;
+    }
+
+    // Opaque native instructions and unstructured control flow remain explicit
+    // placeholders. The explanations never invent a high-level implementation.
+    {
+        DecompResult c;
+        c.text = "int evidence_unknown(target)\n{\n"
+                 "    __asm { cpuid }; /* native operation */\n"
+                 "    if (target == 0) goto loc_10;\n"
+                 "    goto *(target);\n"
+                 "loc_10:\n"
+                 "    return target;\n}\n";
+        c.lineVA = {0, 0, 0, 4, 8, 16, 16, 0};
+        c.lineOrigins.resize(c.lineVA.size());
+        c.lineOrigins[2] = {0, true, SourceOriginGranularity::Instruction};
+        c.lineOrigins[3] = {4, true, SourceOriginGranularity::Instruction};
+        c.lineOrigins[4] = {8, true, SourceOriginGranularity::Instruction};
+        const auto py = DecompileToPython(c, {true});
+        const auto lines = splitLines(py.text);
+        evidenceFixture += py.text;
+        evidencePlainFixture += DecompileToPython(c).text;
+        CHECK(lineWith(lines, "asm('cpuid')  # native operation; evidence: native instruction retained; high-level effects unresolved") >= 0);
+        CHECK(lineWith(lines, "goto_label(\"loc_10\")  # evidence: direct branch; goto_label is a control-flow placeholder") >= 0);
+        CHECK(lineWith(lines, "indirect_jump(target)  # evidence: computed branch; indirect_jump is a control-flow placeholder") >= 0);
+        const int instruction = lineWith(lines, "asm('cpuid')");
+        if (instruction >= 0) CHECK(py.lineOrigins[(size_t)instruction].valid &&
+                                     py.lineOrigins[(size_t)instruction].va == 0);
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+
+        DecompileOptions legacy;
+        legacy.deepDataFlow = false;
+        const auto graph = buildG({mk(0, 4, "mov", "eax, [rcx]"),
+                                  mk(4, 2, "cpuid", ""),
+                                  mk(6, 1, "ret", "", true, true)});
+        const auto native = DecompileWithMap(graph, legacy);
+        const auto nativePy = DecompileToPython(native, {true});
+        CHECK(nativePy.text.find("evidence: reads native memory") != std::string::npos);
+        CHECK(nativePy.text.find("high-level effects unresolved") != std::string::npos);
+        CHECK(native.text == Decompile(graph, legacy));
+    }
+
+    // Comment delimiters may be quoted data or part of the evidence's own
+    // prose. Keep their content verbatim while producing valid Python syntax.
+    {
+        DecompResult c;
+        c.text = "int evidence_comments(consume)\n{\n"
+                 "    value = consume(\"https://host/path/*literal*/\"); /* first */ /* second */\n"
+                 "    value += 1; /* marker /* remains comment text */\n"
+                 "    return value; // analyst says \"/*\" and \"//\"\n}\n";
+        const auto py = DecompileToPython(c, {true});
+        evidenceFixture += py.text;
+        evidencePlainFixture += DecompileToPython(c).text;
+        const auto lines = splitLines(py.text);
+        CHECK(lineWith(lines, "consume(\"https://host/path/*literal*/\")  # first; second") >= 0);
+        CHECK(lineWith(lines, "value += 1  # marker /* remains comment text") >= 0);
+        CHECK(lineWith(lines, "return value  # analyst says \"/*\" and \"//\"") >= 0);
+        CHECK(py.text.find("evidence:") == std::string::npos);
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+    }
+
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }
     // Optional output lets the behavior check execute the actual transformed
     // fixture under Python; the ordinary Core runner continues to use no args.
@@ -2494,6 +2896,18 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--emit-typed-memory-fixture") {
         std::printf("%s", typedMemoryFixture.c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--emit-source-fixture") {
+        std::printf("%s", sourceFixture.c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--emit-evidence-fixture") {
+        std::printf("%s", evidenceFixture.c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--emit-evidence-plain-fixture") {
+        std::printf("%s", evidencePlainFixture.c_str());
         return 0;
     }
     std::printf("decompiler_python_test: all checks passed\n");

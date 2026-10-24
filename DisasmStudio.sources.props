@@ -40,6 +40,7 @@
     <DsRuntimeSource Include="src\Core\Debugger.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\DebuggerBreakpointMemory.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\DebuggerMemory.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerMemoryAccess.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\DebuggerThreads.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\DebuggerRegisters.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\DebuggerHardware.cpp" Component="WindowsServices" />
@@ -212,5 +213,46 @@
   <ItemGroup>
     <DsRuntimeSource Include="src\Core\DataFlowPresentation.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\DataFlowPresentationWriter.cpp" Component="Foundation" />
+  </ItemGroup>
+  <ItemGroup>
+    <DsRuntimeSource Include="src\Core\BehaviorSearch.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\CodeBeautifier.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DapProtocol.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\GameKnowledge.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\JavaScriptAst.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptBeautifier.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptBindings.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptPackage.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptSource.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptSyntax.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\LibraryCode.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\LibraryCodeDatabase.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\ManagedDebugger.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\ManagedDebuggerPackage.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\PeEntryRecovery.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\TreeSitterJavaScript.c" Component="WindowsServices"><CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>Default</LanguageStandard>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <PreprocessorDefinitions>TREE_SITTER_HIDE_SYMBOLS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)third_party\tree-sitter\lib\include;$(ProjectDir)third_party\tree-sitter-javascript\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </DsRuntimeSource>
+    <DsRuntimeSource Include="src\Core\TreeSitterJavaScriptScanner.c" Component="WindowsServices"><CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>Default</LanguageStandard>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <PreprocessorDefinitions>TREE_SITTER_HIDE_SYMBOLS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)third_party\tree-sitter\lib\include;$(ProjectDir)third_party\tree-sitter-javascript\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </DsRuntimeSource>
+    <DsRuntimeSource Include="src\Core\TreeSitterRuntime.c" Component="WindowsServices"><CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>Default</LanguageStandard>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <PreprocessorDefinitions>TREE_SITTER_HIDE_SYMBOLS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)third_party\tree-sitter\lib\include;$(ProjectDir)third_party\tree-sitter-javascript\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </DsRuntimeSource>
+    <DsRuntimeSource Include="src\Tabs\BinaryViewBehaviorSearch.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\CommunicationsManaged.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\SourcesTab.cpp" Component="Ui" />
   </ItemGroup>
 </Project>

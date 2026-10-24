@@ -13,8 +13,8 @@ int failures = 0;
 }
 
 int main() {
-    CHECK(kAnalysisSchemaVersion == 9,
-          "default typed decompiler output uses analysis schema version 9");
+    CHECK(kAnalysisSchemaVersion == 10,
+          "consolidated typed decompiler and naming output uses analysis schema version 10");
     // Patch history order is semantic: later overlapping writes win. The digest
     // must distinguish the same records in the opposite application order.
     PjPatch first{ 0x1000, { 0x10, 0x11 }, { 0xA0, 0xA1 } };

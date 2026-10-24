@@ -631,4 +631,359 @@ void BinaryViewTab::renderBehaviorDiscovery(AppContext& ctx) {
     }
     ImGui::End();
 }
+void BinaryViewTab::refreshBehaviorMetadata(AppContext& ctx) {
+    const uint64_t revision = ctx.staticDocumentEditTicket().revision;
+    // Ephemeral/captured images have editable analyst metadata but no durable
+    // dirty revision. The document revision is authoritative even before the
+    // app's compatibility mirrors are refreshed later in the same frame.
+    if (decompTypeRevision_ != revision || decompTypeImage_ != investigationImageSerial_ ||
+        ctx.staticBinary().isMappedImage() || !ctx.staticProject().hash) {
+        const uint64_t digest = TypeRegistryDigest(ctx.staticProject().typeRegistry);
+        if (digest != decompTypeDigest_ || decompTypeImage_ != investigationImageSerial_) {
+            retireStaticDecompilation();
+            behaviorFieldFilter_ = 0;
+            decompTypeDigest_ = digest;
+        }
+        decompTypeRevision_ = revision;
+        decompTypeImage_ = investigationImageSerial_;
+    }
+    if ((gameKnowledgePending_ || gameKnowledge_) &&
+        (!ctx.staticBinary().loaded() || gameKnowledgeImage_ != investigationImageSerial_ ||
+         gameKnowledgeEpoch_ != ctx.staticAnalysis().epoch() || gameKnowledgeDecoder_ != ctx.staticDecoderConfig() ||
+         (gameKnowledge_ && (gameKnowledge_->sourceRevision != ctx.staticBinary().imageRevision() ||
+                            gameKnowledge_->typeDigest != decompTypeDigest_)))) {
+        gameKnowledgePending_ = false;
+        gameKnowledge_.reset();
+        gameKnowledgeStatus_ = "Game-field suggestions retired after an image, decoder or type change. Scan again to refresh.";
+    }
+}
+
+void BinaryViewTab::renderGameKnowledge(AppContext& ctx, bool inlineGuide) {
+    if (!inlineGuide && !ImGui::CollapsingHeader("Recognize game fields")) return;
+    ImGui::TextWrapped("Match supported code signatures, then review field names before adding them to this project's Types. The current profile covers Peggle's Zen charge counter.");
+    ImGui::BeginDisabled(gameKnowledgePending_ || typeDraftDirty_ || typeBindingDirty_ ||
+                         !ctx.staticBinary().loaded() || functionsDirty_ || patchRefresh_.pending());
+    if (ImGui::Button("Scan for known game fields")) {
+        gameKnowledge_.reset();
+        gameKnowledgePending_ = true;
+        gameKnowledgeImage_ = investigationImageSerial_;
+        gameKnowledgeEpoch_ = ctx.staticAnalysis().epoch();
+        gameKnowledgeDecoder_ = ctx.staticDecoderConfig();
+        gameKnowledgeStatus_ = "Checking executable signatures and function ownership on the analysis worker...";
+        auto overrides = std::make_shared<ProjectAnalysisOverrides>(ctx.staticProject().analysisOverrides());
+        ctx.staticAnalysis().requestImageAnalysis({
+            .source = {.binary = &ctx.staticBinary(), .decoder = gameKnowledgeDecoder_,
+                .epoch = gameKnowledgeEpoch_, .guessNames = guessNames_, .authority = std::move(overrides)},
+            .passes = K_GameKnowledge});
+    }
+    ImGui::EndDisabled();
+    if (!gameKnowledgeStatus_.empty()) ImGui::TextWrapped("%s", gameKnowledgeStatus_.c_str());
+    if (!gameKnowledge_) return;
+    const auto& report = *gameKnowledge_;
+    for (const auto& evidence : report.evidence) {
+        ImGui::Bullet(); ImGui::SameLine();
+        ImGui::TextWrapped("%s", evidence.c_str());
+    }
+    if (!report.matched) return;
+    ImGui::TextDisabled("Proposed: logic.current_player; logic.zen_charges[player]");
+    ImGui::BeginDisabled(typeDraftDirty_ || typeBindingDirty_);
+    if (ImGui::Button("Apply recognized field names")) {
+        std::string error;
+        if (report.sourceRevision != ctx.staticBinary().imageRevision() ||
+            report.typeDigest != TypeRegistryDigest(ctx.staticProject().typeRegistry))
+            gameKnowledgeStatus_ = "The image or definitions changed. Scan again before applying.";
+        else if (!ValidateTypeRegistry(report.proposedTypes, &error)) gameKnowledgeStatus_ = error;
+        else {
+            if (!applyTypeCommand(ctx, ctx.staticDocumentEditTicket(),
+                    ReplaceDocumentTypeMetadata{report.proposedTypes}, "apply recognized game fields")) {
+                gameKnowledgeStatus_ = typeStatus_;
+                ImGui::EndDisabled();
+                return;
+            }
+            retireStaticDecompilation();
+            gameKnowledgeStatus_ = "Field names applied. Open the consumer in Python to inspect the charge check.";
+            const uint64_t consumer = report.consumerVA;
+            gameKnowledge_.reset();
+            openBehaviorPython(consumer);
+        }
+    }
+    ImGui::EndDisabled();
+}
+
+void BinaryViewTab::openBehaviorPython(uint64_t va) {
+    behaviorGuideOpen_ = false;
+    if (pseudoLang_ != 1) {
+        // Reuse the cached C result through the normal display transform, even
+        // when this explicit action opens the function already on screen.
+        decompValid_ = false;
+        decompPending_ = false;
+    }
+    pseudoLang_ = 1;
+    behaviorOpenRequested_ = true;
+    behaviorOnlyChanges_ = false;
+    behaviorFieldFilter_ = 0;
+    requestDecompSourceScroll(va, true);
+    navigateToStaticView(ImageVA{va}, DocumentView::Pseudocode);
+}
+
+namespace {
+std::string behaviorSearchKey(const std::string& text) {
+    std::string key;
+    for (unsigned char c : text) {
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) key += static_cast<char>(c);
+    }
+    return key;
+}
+}
+
+void BinaryViewTab::refreshBehaviorGuideResults(AppContext& ctx) {
+    const std::string query = behaviorSearchKey(behaviorGuideQuery_);
+    if (behaviorGuideDigest_ == decompTypeDigest_ && behaviorGuideImage_ == investigationImageSerial_ &&
+        behaviorGuideCachedQuery_ == query) return;
+    behaviorGuideDigest_ = decompTypeDigest_;
+    behaviorGuideImage_ = investigationImageSerial_;
+    behaviorGuideCachedQuery_ = query;
+    behaviorGuideResults_.clear();
+    behaviorGuideLimited_ = false;
+    const auto& registry = ctx.staticProject().typeRegistry;
+    std::unordered_map<TypeId, const TypeDefinition*> types;
+    for (const auto& type : registry.types) types.emplace(type.id, &type);
+    // Search aliases only match an existing saved field. They never create a
+    // field identity, infer a write, or claim an active ball was observed.
+    size_t inspected = 0;
+    for (const auto& binding : registry.bindings) {
+        if (++inspected > 65536 || behaviorGuideResults_.size() >= 256) {
+            behaviorGuideLimited_ = true; break;
+        }
+        auto found = types.find(binding.typeId);
+        if (found == types.end()) continue;
+        const TypeDefinition* type = found->second;
+        if (type->kind == TypeKind::Pointer) {
+            found = types.find(type->targetType);
+            if (found == types.end()) continue;
+            type = found->second;
+        }
+        bool match = query.empty() || behaviorSearchKey(binding.name + " " + type->name).find(query) != std::string::npos;
+        std::string fields;
+        size_t shown = 0;
+        for (const auto& field : type->fields) {
+            if (++inspected > 65536) { behaviorGuideLimited_ = true; break; }
+            const bool fieldMatch = query.empty() || behaviorSearchKey(field.name).find(query) != std::string::npos ||
+                (query == "zenball" && field.name == "zen_charges");
+            match |= fieldMatch;
+            if (fieldMatch && shown++ < 3) {
+                if (!fields.empty()) fields += ", ";
+                fields += field.name;
+            }
+        }
+        if (shown > 3) fields += ", ...";
+        if (!match) continue;
+        BehaviorGuideResult result;
+        result.bindingId = binding.id; result.functionVA = binding.functionVA;
+        result.sourceVA = binding.definitionValid ? binding.definitionVA : binding.functionVA;
+        result.name = (binding.name.empty() ? type->name : binding.name) + " (" + binding.location + ")";
+        result.fields = fields.empty() ? type->name : fields;
+        behaviorGuideResults_.push_back(std::move(result));
+    }
+}
+
+void BinaryViewTab::renderBehaviorGuide(AppContext& ctx) {
+    const float scale = theme::UiScale();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * scale, 10 * scale));
+    ImGui::BeginChild("##behavior_guide", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * scale, 7 * scale));
+    ImGui::TextUnformatted("Find behavior");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Back to code")) behaviorGuideOpen_ = false;
+    ImGui::TextWrapped("Search a name or message to find code that adds, subtracts, sets or checks a value. Press Enter to open the best result.");
+    const bool fileValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
+    const uint64_t fileVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
+    auto nextTool = [&](const char* label) {
+        if (ImGui::GetItemRectMax().x + ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2 + 12 * scale <
+            ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x)
+            ImGui::SameLine();
+    };
+    if (ImGui::Button("Fields / Types")) {
+        focusTypesTab_ = lowerAdvancedMode_ = true; lowerDockCollapsed_ = false;
+    }
+    nextTool("Strings");
+    if (ImGui::Button("Strings")) { sideAdvancedMode_ = false; overviewSideRequest_ = 2; }
+    nextTool("References");
+    ImGui::BeginDisabled(!fileValid || !ctx.staticBinary().loaded());
+    if (ImGui::Button("References")) startXrefSearch(ctx, fileVA, false);
+    ImGui::EndDisabled();
+    nextTool("Memory Tools");
+    if (ImGui::Button("Memory Tools")) ctx.requestedTab = "Memory Tools";
+    nextTool("Cortex");
+    if (ImGui::Button("Cortex")) ctx.requestedTab = "Cortex";
+    ImGui::Separator();
+    ImGui::TextUnformatted("1. Search text or a named field");
+    if (behaviorGuideFocus_) { ImGui::SetKeyboardFocusHere(); behaviorGuideFocus_ = false; }
+    ImGui::SetNextItemWidth(-90 * scale);
+    const bool enter = ImGui::InputTextWithHint("##behavior_query", "Power-up, extra life, score, message or field...",
+        behaviorGuideQuery_, sizeof(behaviorGuideQuery_), ImGuiInputTextFlags_EnterReturnsTrue);
+    if (ImGui::IsItemEdited()) {
+        behaviorSearchChangedAt_ = ImGui::GetTime();
+        if (behaviorSearch_.cancellation) behaviorSearch_.cancellation->store(true, std::memory_order_release);
+        behaviorSearch_.waiting = behaviorSearch_.pending = behaviorSearch_.openBest = false;
+        behaviorSearch_.result.reset(); behaviorSearch_.selected = -1; behaviorSearch_.status.clear();
+    }
+    ImGui::SameLine();
+    const bool search = ImGui::Button("Search", ImVec2(80 * scale, 0));
+    if (search || enter) {
+        behaviorSearchChangedAt_ = -1.0;
+        if (enter && behaviorSearchCurrent(ctx) && behaviorSearch_.result && !behaviorSearch_.result->candidates.empty() &&
+            NormalizeBehaviorSearchText(behaviorGuideQuery_) == NormalizeBehaviorSearchText(behaviorSearch_.query))
+            openBehaviorCandidate(ctx, 0);
+        else requestBehaviorSearch(ctx, enter);
+    } else if (behaviorSearchChangedAt_ >= 0.0 && ImGui::GetTime() - behaviorSearchChangedAt_ >= 0.4) {
+        behaviorSearchChangedAt_ = -1.0;
+        if (NormalizeBehaviorSearchText(behaviorGuideQuery_).size() >= 2) requestBehaviorSearch(ctx);
+    }
+    refreshBehaviorGuideResults(ctx);
+    ImGui::TextUnformatted("2. Open matching code in Python");
+    renderBehaviorSearchResults(ctx);
+    if (!behaviorGuideResults_.empty()) ImGui::TextWrapped("Saved field definitions: these locate a known object; they do not establish that this function grants or changes it.");
+    if (!behaviorGuideResults_.empty()) {
+        const float rowHeight = ImGui::GetTextLineHeightWithSpacing() * 2 + 8 * scale;
+        if (ui::BeginDataTable("##behavior_matches", 3, ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+            ImVec2(0, rowHeight * (std::min<size_t>)(4, behaviorGuideResults_.size()) + ImGui::GetFrameHeight()))) {
+            ImGui::TableSetupColumn("Object / fields", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("FILE source", ImGuiTableColumnFlags_WidthFixed, 82 * scale);
+            ImGui::TableSetupColumn("Code", ImGuiTableColumnFlags_WidthFixed, 92 * scale);
+            ImGui::TableHeadersRow();
+            ImGuiListClipper clipper; clipper.Begin(static_cast<int>(behaviorGuideResults_.size()), rowHeight);
+            while (clipper.Step()) for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                const auto& result = behaviorGuideResults_[i];
+                ImGui::PushID(i);
+                ImGui::TableNextRow(0, rowHeight); ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(result.name.c_str()); ImGui::TextDisabled("%s", result.fields.c_str());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", result.fields.c_str());
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Text("0x%llX", static_cast<unsigned long long>(result.sourceVA));
+                ImGui::TableSetColumnIndex(2);
+                const auto* owner = funcContaining(result.sourceVA);
+                size_t available = 0;
+                const bool navigable = !functionsDirty_ && !patchRefresh_.pending() &&
+                    ArchSupportsDecompiler(ctx.staticArch()) && owner && owner->address == result.functionVA &&
+                    !owner->ownershipTruncated && owner->contains(result.sourceVA) &&
+                    ctx.staticBinary().ptrFromVA(result.sourceVA, available) && available;
+                ImGui::BeginDisabled(!navigable);
+                if (ImGui::SmallButton("Open Python") && navigable) openBehaviorPython(result.sourceVA);
+                ImGui::EndDisabled();
+                if (!navigable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("Waiting for an owned, file-backed x86/x64 function at this saved binding.");
+                ImGui::PopID();
+            }
+            ui::EndDataTable();
+        }
+    } else if (!behaviorSearch_.result && !behaviorSearch_.waiting && !behaviorSearch_.pending)
+        ImGui::TextWrapped("Search matching strings to trace changes in any supported x86/x64 file. If it has no useful text, define a field in Types or capture a changing value in Memory Tools.");
+    if (behaviorGuideLimited_) ImGui::TextWrapped("Search limit reached. Refine the field name; additional bindings may be omitted.");
+    ImGui::TextUnformatted("3. Read the operation, then verify its source");
+    ImGui::TextWrapped("Python opens with 'What this function does' expanded. Reads inspect a value; comparisons check it; writes set, add or remove a value. Click an explanation to highlight its code.");
+    ImGui::Separator();
+    if (ImGui::CollapsingHeader("Optional known-game field definitions")) renderGameKnowledge(ctx, true);
+    ImGui::PopStyleVar();
+    ImGui::EndChild();
+}
+
+void BinaryViewTab::renderBehaviorTooltip(uint64_t instructionVA, bool exactInstruction) const {
+    ImGui::BeginTooltip();
+    ImGui::Text("FILE 0x%llX (%s origin)", static_cast<unsigned long long>(instructionVA),
+                exactInstruction ? "instruction" : "basic-block");
+    size_t shown = 0;
+    for (const auto& fact : decompBehaviors_) {
+        if (!fact.instructionValid || (fact.instructionVA != instructionVA &&
+            std::find(fact.contributingVAs.begin(), fact.contributingVAs.end(), instructionVA) == fact.contributingVAs.end())) continue;
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 36);
+        ImGui::TextWrapped("%s", BehaviorSummary(fact).c_str());
+        if (!fact.evidence.empty()) ImGui::TextWrapped("%s", fact.evidence.c_str());
+        ImGui::TextDisabled("%s", fact.analystNamed ? "Analyst field names; decoded static operation" : "Decoded operation; field meaning unresolved");
+        ImGui::PopTextWrapPos();
+        if (++shown == 8) break;
+    }
+    ImGui::TextDisabled("Click to follow the source location.");
+    ImGui::EndTooltip();
+}
+
+void BinaryViewTab::renderBehaviorSummary(AppContext& ctx, bool inspector) {
+    const bool fileValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
+    const uint64_t fileVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
+    const Func* function = fileValid ? funcContaining(fileVA) : nullptr;
+    if (inspector && !ImGui::CollapsingHeader("What this code changes")) return;
+    if (inspector && (!function || !decompValid_ || decompVA_ != function->address || decompPending_)) {
+        ImGui::TextWrapped("Analyze the selected FILE function to see named field reads, writes and checks.");
+        ImGui::BeginDisabled(!function || functionsDirty_ || patchRefresh_.pending() || decompPending_);
+        if (ImGui::SmallButton("Analyze field behavior")) {
+            size_t available = 0;
+            ctx.staticBinary().ptrFromVA(function->address, available);
+            decompVA_ = function->address; decompValid_ = true; decompPending_ = true;
+            setDecompContent({}, {});
+            requestFunctionDecompile(ctx, function->address, function->size, available, false);
+        }
+        ImGui::EndDisabled();
+        return;
+    }
+    if (!inspector) {
+        if (behaviorOpenRequested_) { ImGui::SetNextItemOpen(true); behaviorOpenRequested_ = false; }
+        if (!ImGui::CollapsingHeader("What this function does##behavior")) return;
+    }
+    if (decompBehaviors_.empty()) {
+        ImGui::TextWrapped("No named field effects are available in this function. Bind an object, argument or local in Types, then refresh its pseudocode.");
+        if (ImGui::SmallButton("Open Types / game fields")) {
+            focusTypesTab_ = lowerAdvancedMode_ = true; lowerDockCollapsed_ = false;
+        }
+        return;
+    }
+    ImGui::TextWrapped("Decoded static effects using the current field definitions. These describe code behavior, not an observed game event.");
+    ImGui::Checkbox("Changes only", &behaviorOnlyChanges_);
+    if (behaviorFieldFilter_) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Show all fields")) behaviorFieldFilter_ = 0;
+    }
+    std::vector<size_t> visible;
+    for (size_t i = 0; i < decompBehaviors_.size(); ++i) {
+        const auto& fact = decompBehaviors_[i];
+        if (behaviorFieldFilter_ && fact.fieldId != behaviorFieldFilter_) continue;
+        if (behaviorOnlyChanges_ && (fact.operation == BehaviorFieldOperation::Read ||
+            fact.operation == BehaviorFieldOperation::Compare || fact.operation == BehaviorFieldOperation::Test)) continue;
+        visible.push_back(i);
+    }
+    ImGui::TextDisabled("%zu operations in the displayed function%s", visible.size(), decompComplete_ ? "" : " (partial analysis)");
+    if (decompBehaviors_.size() >= kMaxBehaviorFactsPerFunction)
+        ImGui::TextWrapped("The per-function evidence limit was reached; additional operations may be omitted.");
+    const float height = (std::min)(6.0f, static_cast<float>(visible.size() + 1)) * ImGui::GetTextLineHeightWithSpacing();
+    if (ui::BeginDataTable("##behavior_effects", 2, ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+                           ImVec2(0, height))) {
+        ImGui::TableSetupColumn("Operation", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthFixed, 83 * theme::UiScale());
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clipper; clipper.Begin(static_cast<int>(visible.size()));
+        while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+            const auto& fact = decompBehaviors_[visible[row]];
+            ImGui::PushID(static_cast<int>(visible[row]));
+            ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
+            const auto summary = BehaviorSummary(fact);
+            if (ImGui::Selectable(summary.c_str(), false) && fact.instructionValid)
+                openBehaviorPython(fact.instructionVA);
+            if (ImGui::IsItemHovered()) renderBehaviorTooltip(fact.instructionVA);
+            if (ImGui::BeginPopupContextItem("##behavior_actions")) {
+                if (ImGui::MenuItem("Copy explanation")) ImGui::SetClipboardText(summary.c_str());
+                if (fact.fieldId && ImGui::MenuItem("References to this field in this function")) behaviorFieldFilter_ = fact.fieldId;
+                if (fact.instructionValid && ImGui::MenuItem("Open in Python")) {
+                    openBehaviorPython(fact.instructionVA);
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::TableSetColumnIndex(1);
+            if (fact.instructionValid) ImGui::Text("%llX", static_cast<unsigned long long>(fact.instructionVA));
+            else ImGui::TextDisabled("unresolved");
+            ImGui::PopID();
+        }
+        ui::EndDataTable();
+    }
+}
 } // namespace ds

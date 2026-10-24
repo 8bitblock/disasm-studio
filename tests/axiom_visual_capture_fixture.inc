@@ -120,6 +120,19 @@ void ds::AnalysisCaptureUiFixtureAccess::captureAxiomAnalysisPages(const std::st
     diff.curRegion_ = 0;
     capture("binary-diff-bytes", [&] { diff.render(ctx); });
     capture("binary-diff-compact", [&] { diff.render(ctx); }, ImVec2(720, 780));
+    SectionDiffResult aligned;
+    CHECK(CompareSectionBytes(diff.left_.bytes(), diff.right_.bytes(),
+        {{".text", 0x1000, 0, 64}}, {{".text", 0x2000, 16, 64}, {".patch", 0x3000, 128, 16}}, aligned));
+    diff.secDiffs_ = std::move(aligned.sections);
+    diff.secTotalDiff_ = static_cast<size_t>(aligned.totalDiff);
+    diff.secUnmatched_ = aligned.unmatched;
+    diff.sectionAware_ = true;
+    featureFrame([&] { diff.selectSection(0); });
+    capture("binary-diff-aligned-desktop", [&] { diff.render(ctx); });
+    capture("binary-diff-aligned-compact", [&] { diff.render(ctx); }, ImVec2(720, 780));
+    featureFrame([&] { diff.selectSection(1); });
+    capture("binary-diff-added-section", [&] { diff.render(ctx); });
+    diff.sectionAware_ = false;
     diff.semanticMode_ = diff.semanticComputed_ = true;
     SemanticImage visualLeft, visualRight;
     diff.semanticDiff_.complete = true;

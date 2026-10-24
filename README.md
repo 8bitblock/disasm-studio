@@ -4,6 +4,9 @@ A Windows reverse-engineering workbench built with C++20, Dear ImGui and hardwar
 Direct3D 11. It combines multi-format static analysis, a native debugger, memory
 inspection, patching and persistent analysis in one tabbed window.
 
+This workspace combines the main checkout and feature worktrees into one build.
+See the [consolidation inventory and build guide](docs/CONSOLIDATED_BUILD.md).
+
 ## Build
 
 Requirements: Visual Studio 2022 with the **Desktop development with C++** workload,
@@ -37,6 +40,9 @@ packaging and test-artifact paths.
 - Use **Communications** to select and attach a process for native debugging.
   FILE and LIVE views retain separate ownership; attaching does not change a
   file analysis into a live-memory analysis.
+- Use **Communications > .NET / C#** to launch or attach to a modern CoreCLR
+  application with source breakpoints, stepping and variable inspection.
+  The adapter is embedded; see the [.NET debugging guide](docs/DOTNET_DEBUGGING.md).
 - Press **F1** for the full grouped command and keyboard reference.
 - For supported GameMaker/Nubby debugging, open `data.win`, attach the game,
   then start **GameMaker / GML** debugging. Follow the

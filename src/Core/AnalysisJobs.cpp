@@ -10,10 +10,12 @@
 #include "Project.h"
 #include "FunctionAnalyzer.h"
 #include "FunctionNamer.h"
+#include "LibraryCode.h"
 #include "AlgoScan.h"
 #include "XrefIndex.h"
 #include "CFG.h"
 #include "Decompiler.h"
+#include "DecompileImportContracts.h"
 #include "Demangle.h"
 #include "JumpTableResolver.h"
 #include "../Disasm/IDisassembler.h"
@@ -417,7 +419,9 @@ static void ApplyGuessedNames(AnalyzeOut& out, const BinaryFile& bin,
 
     std::vector<NamerInput> in;
     in.reserve(out.functions.size());
-    for (auto& f : out.functions) in.push_back({ f.address, f.size, f.isExport, f.name });
+    for (auto& f : out.functions)
+        in.push_back({ f.address, f.size, f.isExport || f.libraryMatched, f.name,
+                       f.ownershipTruncated || f.chunks.size() > 1 });
 
     auto importNameFor = [&importMap](uint64_t va) -> std::string {
         auto it = importMap.find(va);
@@ -441,7 +445,8 @@ static void ApplyGuessedNames(AnalyzeOut& out, const BinaryFile& bin,
 
     int guessed = 0;
     for (size_t i = 0; i < out.functions.size() && i < guesses.size(); ++i) {
-        if (!guesses[i].guessed) continue;
+        out.functions[i].nameEvidence = std::move(guesses[i].evidence);
+        if (!guesses[i].guessed || out.functions[i].libraryMatched) continue;
         out.functions[i].name    = guesses[i].name;
         out.functions[i].guessed = true;
         out.functions[i].reason  = guesses[i].reason;
@@ -451,6 +456,104 @@ static void ApplyGuessedNames(AnalyzeOut& out, const BinaryFile& bin,
         char extra[48]; std::snprintf(extra, sizeof(extra), "  (+%d named by heuristics)", guessed);
         out.summary += extra;
     }
+}
+
+void ApplyLibraryCodeNames(AnalyzeOut& out, const BinaryFile& bin, Arch arch,
+                           const LibraryCodeCatalog& catalog,
+                           const std::function<bool()>& cancelled) {
+    if (!bin.loaded() || bin.isMappedImage() || !ArchIsX86_32Or64(arch)) return;
+    struct Pending { size_t index; LibraryCodeMatch match; };
+    std::vector<Pending> pending;
+    size_t budget = 64u * 1024u * 1024u;
+    bool exhausted = false;
+    size_t ambiguous = 0;
+    for (size_t i = 0; i < out.functions.size(); ++i) {
+        if (cancelled && cancelled()) return;
+        const FuncResult& function = out.functions[i];
+        if (function.isExport || function.analystDefined || function.ownershipTruncated ||
+            (!function.guessed && function.name.rfind("sub_", 0) != 0)) continue;
+        size_t available = 0;
+        const uint8_t* bytes = bin.ptrFromVA(function.address, available);
+        if (!bytes || !available) continue;
+        // The pointer's readable extent may include non-executable bytes. Only
+        // the entry's executable, file-backed section can support attribution.
+        uint64_t sectionRemaining = 0;
+        for (const Section& section : bin.sections()) {
+            uint64_t start = 0;
+            if (!section.executable || !CheckedAddressAdd(bin.imageBase(), section.virtualAddress, start) ||
+                function.address < start) continue;
+            const uint64_t extent = std::min(section.rawSize,
+                section.virtualSize ? section.virtualSize : section.rawSize);
+            if (function.address - start < extent) {
+                sectionRemaining = extent - (function.address - start);
+                break;
+            }
+        }
+        if (!sectionRemaining) continue;
+        available = static_cast<size_t>(std::min<uint64_t>(available, sectionRemaining));
+        available = std::min(available, LibraryCodeMaxBodyBytes);
+        uint64_t ownedSize = function.size;
+        if (!function.chunks.empty()) {
+            if (function.chunks.front().address != function.address) continue;
+            uint64_t previousEnd = function.address;
+            bool valid = true;
+            for (const auto& chunk : function.chunks) {
+                uint64_t end = 0;
+                if (!chunk.size || chunk.address < previousEnd ||
+                    !CheckedAddressAdd(chunk.address, chunk.size, end) ||
+                    end - function.address > LibraryCodeMaxBodyBytes) { valid = false; break; }
+                previousEnd = end;
+            }
+            if (!valid) continue;
+            ownedSize = previousEnd - function.address;
+            // A known smaller extent remains a boundary for a single chunk.
+            // For split bodies size denotes only the entry chunk by design.
+            if (function.chunks.size() == 1 && function.size)
+                ownedSize = std::min<uint64_t>(ownedSize, function.size);
+        }
+        if (ownedSize) available = static_cast<size_t>(std::min<uint64_t>(available, ownedSize));
+        if (i + 1 < out.functions.size() && out.functions[i + 1].address > function.address)
+            available = static_cast<size_t>(std::min<uint64_t>(available,
+                out.functions[i + 1].address - function.address));
+        auto match = catalog.match(arch, {bytes, available}, ownedSize, false, &budget);
+        if (match.budgetExhausted) { exhausted = true; break; }
+        if (match.state == LibraryCodeMatchState::Ambiguous) { ++ambiguous; continue; }
+        if (!match.matched() || (function.chunks.size() > 1 && match.matchedBytes != ownedSize)) continue;
+        // Do not name a body across a positively classified data island. The
+        // classifier's partial/unknown coverage is retained as such.
+        bool data = false;
+        size_t chunkIndex = 0;
+        for (size_t offset = 0; offset < match.matchedBytes; ++offset) {
+            const uint64_t address = function.address + offset;
+            const auto* span = out.codeDataValid ? out.codeData.find(address) : nullptr;
+            // Short unreachable alignment gaps need not meet the classifier's
+            // run-length threshold. Admit only literal single-byte x86 padding
+            // in Unknown gaps; never reinterpret classified code/data as padding.
+            const bool padding = (span && span->kind == CodeDataKind::Padding) ||
+                ((!span || span->kind == CodeDataKind::Unknown) &&
+                    (bytes[offset] == 0x90 || bytes[offset] == 0xcc));
+            if (span && CodeDataKindIsData(span->kind) && !padding) { data = true; break; }
+            if (function.chunks.size() > 1) {
+                while (chunkIndex < function.chunks.size() &&
+                    address - function.address >= function.chunks[chunkIndex].address - function.address +
+                        function.chunks[chunkIndex].size) ++chunkIndex;
+                if ((chunkIndex == function.chunks.size() || address < function.chunks[chunkIndex].address) &&
+                    !padding) { data = true; break; }
+            }
+        }
+        if (!data) pending.push_back({i, std::move(match)});
+    }
+    if (cancelled && cancelled()) return;
+    for (auto& entry : pending) {
+        auto& function = out.functions[entry.index];
+        function.name = std::move(entry.match.functionName);
+        function.reason = std::move(entry.match.evidence);
+        function.guessed = true; // keep catalog attribution distinct from authoritative symbols
+        function.libraryMatched = true;
+    }
+    out.summary += "; library signatures: " + std::to_string(pending.size()) + " matched";
+    if (ambiguous) out.summary += ", " + std::to_string(ambiguous) + " ambiguous (unnamed)";
+    if (exhausted) out.summary += ", comparison budget exhausted (partial)";
 }
 
 static AnalyzeOut MaterializeFunctions(std::vector<DiscoveredFunction> found,
@@ -614,6 +717,7 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
     out.codeDataValid = true;
     if (!out.summary.empty()) out.summary += "; ";
     out.summary += CodeDataSummary(out.codeData);
+    ApplyLibraryCodeNames(out, bin, decoder.arch, BuiltinLibraryCodeCatalog());
     if (guessNames && !out.functions.empty()) ApplyGuessedNames(out, bin, dis, strings);
     return out;
 }
@@ -623,7 +727,8 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
                                  const DecoderConfig& requestedDecoder,
                                  const std::function<bool()>& cancelled,
                                  const std::vector<uint64_t>& analystSeeds,
-                                 const FunctionNoreturnDecisionResolver& noreturnDecision) {
+                                 const FunctionNoreturnDecisionResolver& noreturnDecision,
+                                 const LibraryCodeCatalog* libraryCatalog) {
     if (!bin.loaded()) return {};
     const DecoderConfig decoder = DecoderConfigForImage(bin, requestedDecoder);
     auto resolveTable = [&bin, &dis, &decoder](const Instruction& instruction) {
@@ -652,6 +757,8 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
         if (!out.summary.empty()) out.summary += "; ";
         out.summary += CodeDataSummary(out.codeData);
     }
+    ApplyLibraryCodeNames(out, bin, decoder.arch,
+                          libraryCatalog ? *libraryCatalog : BuiltinLibraryCodeCatalog(), cancelled);
     if (guessNames && !out.functions.empty() && !(cancelled && cancelled()))
         ApplyGuessedNames(out, bin, dis, strings, cancelled);
     return out;
@@ -661,12 +768,13 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
                                  const std::vector<StrResult>& strings, bool guessNames,
                                  Arch arch, const std::function<bool()>& cancelled,
                                  const std::vector<uint64_t>& analystSeeds,
-                                 const FunctionNoreturnDecisionResolver& noreturnDecision) {
+                                 const FunctionNoreturnDecisionResolver& noreturnDecision,
+                                 const LibraryCodeCatalog* libraryCatalog) {
     DecoderConfig decoder;
     decoder.engine = dis.engine();
     decoder.arch = arch;
     return AnalyzeFunctionsNamed(bin, dis, strings, guessNames, decoder, cancelled,
-                                 analystSeeds, noreturnDecision);
+                                 analystSeeds, noreturnDecision, libraryCatalog);
 }
 
 ListingLayout MakeDefaultListingLayout(const BinaryFile& bin) {
@@ -1116,6 +1224,10 @@ static DecompileABI analystABI(Arch arch, std::string_view spelling) {
             return DecompileABI::X86Cdecl;
         if (normalized == "stdcall" || normalized == "__stdcall")
             return DecompileABI::X86Stdcall;
+        if (normalized == "thiscall" || normalized == "__thiscall")
+            return DecompileABI::X86Thiscall;
+        if (normalized == "fastcall" || normalized == "__fastcall")
+            return DecompileABI::X86Fastcall;
     }
     return DecompileABI::Unknown;
 }
@@ -1137,7 +1249,7 @@ DecompileTarget DecompileTargetForBinary(const BinaryFile& bin, Arch arch,
             bin.format() == BinFormat::MachO)
             target.abi = DecompileABI::X86Cdecl;
     }
-    if (bin.format() == BinFormat::Raw && !analystCallingConvention.empty())
+    if ((bin.format() == BinFormat::Raw || arch == Arch::X86) && !analystCallingConvention.empty())
         target.abi = analystABI(arch, analystCallingConvention);
     return target;
 }
@@ -1166,7 +1278,7 @@ DecompResult DecompileRegion(const BinaryFile& bin, IDisassembler& dis,
                              DecompileRepresentationLevel representation,
                              std::shared_ptr<const FunctionPrototype> prototype,
                              std::shared_ptr<const DecompileBindingContext> bindings,
-                             const std::function<bool()>& cancelled) {
+                             const std::function<bool()>& cancelled, const TypeRegistry* types) {
     constexpr size_t kByteBudget = 16384;
     DecompResult result;
     if (!bin.loaded() || hi <= lo) {
@@ -1264,6 +1376,19 @@ DecompResult DecompileRegion(const BinaryFile& bin, IDisassembler& dis,
 
     DecompileOptions options;
     options.representation = representation;
+    options.typeRegistry = types ? types : (bindings ? bindings->types.get() : nullptr);
+    const auto* signatureType = options.typeRegistry
+        ? FindFunctionType(*options.typeRegistry, lo) : nullptr;
+    if (signatureType && signatureType->kind == TypeKind::Function) {
+        // Stable analyst type IDs own the declaration. Legacy metadata can carry
+        // an inferred prototype, but must not replace the saved signature.
+        prototype.reset();
+        signature = {};
+        if (!signatureType->callingConvention.empty())
+            effectiveConvention = signatureType->callingConvention;
+    }
+    options.splitValueLifetimes = true;
+    options.callContractFor = MakeDecompileCallResolver(bin, decoder.arch);
     options.target = DecompileTargetForBinary(bin, decoder.arch,
                                                effectiveConvention);
     options.nameFor = [&imports, names, lo, prototypeName](uint64_t address) -> std::string {

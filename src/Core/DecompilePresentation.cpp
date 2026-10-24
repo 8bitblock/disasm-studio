@@ -1424,8 +1424,11 @@ public:
         if (!graph.complete || !ir.complete || graph.blocks.empty() || graph.blocks.size() > 1024 || ir.blocks.size() != graph.blocks.size()) { fail("incomplete or oversized function"); return {}; }
         if (!ArchIsX86_32Or64(options.target.architecture) || ir.architecture != options.target.architecture ||
             ir.abi != options.target.abi || ir.entry != graph.funcStart) { fail("unsupported or mismatched target ownership"); return {}; }
-        if (options.bindings && (!options.bindings->knownLocals.empty() ||
-            (options.bindings->types && !options.bindings->types->empty()))) { fail("analyst bindings require the legacy presentation"); return {}; }
+        if ((options.typeRegistry && !options.typeRegistry->empty()) ||
+            (options.bindings && (!options.bindings->knownLocals.empty() ||
+             (options.bindings->types && !options.bindings->types->empty())))) {
+            fail("analyst bindings require the legacy presentation"); return {};
+        }
         program.storageWidth = options.target.architecture == Arch::X64 ? 64 : 32;
         program.returnWidth = program.storageWidth; program.returnType = program.storageWidth == 64 ? "uint64_t" : "uint32_t";
         program.origin = {graph.funcStart, true, SourceOriginGranularity::BasicBlock};

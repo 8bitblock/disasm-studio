@@ -127,7 +127,12 @@ public:
     uint64_t anchorAddress() const { return listingAnchorVA_; }
     void restoreAnchor(uint64_t address) { listingAnchorVA_ = address; listingAnchorPending_ = true; }
     void cancelAnchor() { listingAnchorPending_ = false; }
-    void clearAnchors() { listingViewportAnchorValid_ = listingAnchorPending_ = false; }
+    void clearAnchors() { listingViewportAnchorValid_ = listingAnchorPending_ = false; viewportRowHeight_ = 0; }
+    void reflowRows(float height) {
+        if (viewportRowHeight_ > 0 && (height > viewportRowHeight_ + 0.01f || height < viewportRowHeight_ - 0.01f) &&
+            listingViewportAnchorValid_ && !listingAnchorPending_) restoreAnchor(listingViewportAnchorVA_);
+        viewportRowHeight_ = height;
+    }
     bool takeBoundaryChanges() { const bool changed = boundariesChanged_; boundariesChanged_ = false; return changed; }
 
 private:
@@ -163,5 +168,6 @@ private:
     bool listingWeightsChanged_ = false, listingAnchorPending_ = false;
     bool listingViewportAnchorValid_ = false;
     uint64_t listingAnchorVA_ = 0, listingViewportAnchorVA_ = 0;
+    float viewportRowHeight_ = 0;
 };
 } // namespace ds

@@ -63,7 +63,8 @@ void BinaryViewTab::refreshFunctionFilter(bool lower) {
         const bool generic = !user && !pdb && !guessed &&
             item.rawName.rfind("sub_", 0) == 0;
         if (!lower && fnCategory_) {
-            const int category = user ? 1 : guessed ? 3 : generic ? 4 : 2;
+            const int category = user ? 1 : item.analyzed && item.analyzed->libraryMatched ? 5 :
+                guessed ? 3 : generic ? 4 : 2;
             if (category != fnCategory_) return;
         }
         if (!filter.empty()) {
@@ -244,6 +245,9 @@ void BinaryViewTab::renderWorkflowContext(AppContext& ctx, bool compactMenu) {
         lowerDockCollapsed_ = false;
     }
     ui::ItemTooltip("Show live registers. Double-click a value to edit while paused.");
+    nextSmallButton("Returns");
+    if (ImGui::SmallButton("Returns")) showBacktrace();
+    ui::ItemTooltip("Follow observed CALL / RET chains in Call Stack, including each return's matching call.\nStepping and Record retain bounded history; unobserved callers remain unknown.");
     nextSmallButton(evidenceInspectorCollapsed_ && lowerDockCollapsed_ ? "Expand panes" : "Focus code");
     if (ImGui::SmallButton(evidenceInspectorCollapsed_ && lowerDockCollapsed_ ? "Expand panes" : "Focus code")) {
         const bool collapse = !(evidenceInspectorCollapsed_ && lowerDockCollapsed_);
@@ -286,6 +290,24 @@ void BinaryViewTab::renderWorkflowContext(AppContext& ctx, bool compactMenu) {
         if (const Func* function = funcContaining(fileVA); function && function->contains(fileVA)) {
             std::string name = annName(ctx, function->address);
             detail += " / " + (name.empty() ? function->name : name);
+        }
+    }
+    if (live && frameSnap_) {
+        for (auto it = frameSnap_->returns.rbegin(); it != frameSnap_->returns.rend(); ++it) {
+            if (it->tid != frameSnap_->activeTid) continue;
+            char returned[192];
+            if (it->callSequence)
+                std::snprintf(returned, sizeof(returned), "CALL #%llu at 0x%llX / RET 0x%llX -> 0x%llX / ",
+                    static_cast<unsigned long long>(it->callSequence),
+                    static_cast<unsigned long long>(it->callSource),
+                    static_cast<unsigned long long>(it->source),
+                    static_cast<unsigned long long>(it->destination));
+            else
+                std::snprintf(returned, sizeof(returned), "Unmatched RET 0x%llX -> 0x%llX / ",
+                    static_cast<unsigned long long>(it->source),
+                    static_cast<unsigned long long>(it->destination));
+            detail = returned + detail;
+            break;
         }
     }
     char addressText[64];

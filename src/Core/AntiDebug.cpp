@@ -336,7 +336,11 @@ AntiDebugCapabilityReport BuildAntiDebugCapabilityReport(const AntiDebugPolicy& 
     if (!p.enabled()) {
         r.userModeCoverage.push_back("concealment is off (default)");
     } else {
-        if (p.normalizePeb) r.userModeCoverage.push_back("reversible PEB debug-field normalization");
+        if (p.normalizePeb) {
+            r.userModeCoverage.push_back("reversible PEB.NtGlobalFlag normalization");
+            r.userModeCoverage.push_back(
+                "PEB.BeingDebugged remains visible to preserve Windows initial-break/Pause/Detach controls");
+        }
         if (p.normalizeProcessHeap) r.userModeCoverage.push_back("reversible process-heap debug-flag normalization");
         if (p.hideProcessDebugQueries || p.hideKernelDebuggerQuery || p.acceptThreadHideRequests ||
             p.neutralizeInvalidHandleClose)

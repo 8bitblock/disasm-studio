@@ -1,3 +1,42 @@
+static void checkPaletteByteOffsetNavigation(const std::string& path) { ds::WorkbenchUiFixtureAccess::checkPaletteByteOffsetNavigation(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkPaletteByteOffsetNavigation(const std::string& path) {
+    Fixture f(path);
+    ImGuiIO& io = ImGui::GetIO();
+    for (uint64_t offset : {uint64_t(0), uint64_t(17)}) {
+        ImGui::ClosePopupsOverWindow(nullptr, false);
+        ImGui::ClearActiveID();
+        io.ClearInputKeys(); io.ClearInputMouse();
+        InvestigationService service;
+        auto snapshot = std::make_shared<InvestigationSnapshot>();
+        snapshot->byteResults.push_back({{InvestigationIdentity::File, false, 0},
+            "overlayneedle", "authored file-only byte match", offset, true});
+        CHECK(service.beginSession(41, snapshot) != 0);
+        ui::CommandPalette palette;
+        palette.open({}, &service, 41, {}, {});
+        auto paint = [&] {
+            io.DisplaySize = ImVec2(1000, 700);
+            ImGui::NewFrame(); palette.render(f.ctx); ImGui::Render();
+        };
+        paint(); paint();
+        io.AddInputCharactersUTF8("overlayneedle");
+        paint(); paint();
+        for (int retry = 0; retry < 1000 && !service.latestSearch(); ++retry) Sleep(1);
+        CHECK(service.latestSearch() != nullptr);
+        paint();
+        io.AddKeyEvent(ImGuiKey_Enter, true); paint();
+        io.AddKeyEvent(ImGuiKey_Enter, false); paint();
+        CHECK(!palette.isOpen());
+        CHECK(f.ctx.requestedGoto.valid() && f.ctx.requestedGoto.addressSpace() == DocumentAddressSpace::FileOffset && f.ctx.requestedGoto.va() == offset);
+        f.assemblyFrame(true);
+        CHECK(f.tab->mainView_ == 2 && f.tab->hexCursorOff_ == offset);
+        CHECK(f.tab->navigation_->current().addressSpace() == DocumentAddressSpace::FileOffset);
+        CHECK(f.tab->navigation_->current().valid() && f.tab->navigation_->current().va() == offset);
+        service.cancelAndWaitIdle();
+    }
+    io.ClearInputKeys(); io.ClearInputMouse();
+}
+
 // Public production-palette and shell interactions. No process is attached,
 // launched, or written; injected search work only controls publication timing.
 #include <atomic>

@@ -213,6 +213,7 @@ DecompileNameMap CompleteNames(const CodeExportRequest& req) {
                 names[im.iatVA] = im.dll + "." + DemangleForLabel(im.name);
     }
     for (const auto& f : req.functions) if (!f.name.empty()) names[f.address] = f.name;
+    for (const auto& global : req.typeRegistry.applications) names[global.address] = global.name;
     for (const auto& n : req.names) if (!n.second.empty()) names[n.first] = n.second;
     return names;
 }
@@ -1591,7 +1592,7 @@ CodeExportResult GenerateC(const CodeExportRequest& req, IDisassembler& dis,
                 *req.binary, dis, decoderConfig, f.address, end,
                 &readableNames, f.signature, noreturn, &f.chunks,
                 f.ownershipTruncated, f.callingConvention,
-                DecompileRepresentationLevel::High, f.prototype);
+                DecompileRepresentationLevel::High, f.prototype, {}, {}, &req.typeRegistry);
             if (python) d = DecompileToPython(d);
             w.line(python ? "# -----------------------------------------------------------------------------"
                           : "// -----------------------------------------------------------------------------");
@@ -1773,6 +1774,19 @@ CodeExportResult GenerateReport(const CodeExportRequest& req, IDisassembler& dis
         rendered.signature = f.prototype
             ? FormatFunctionPrototype(*f.prototype, rendered.name)
             : f.signature;
+        if (const auto* signature = FindFunctionType(req.typeRegistry, f.address)) {
+            const auto typeName = [&](TypeId id) {
+                const auto* type = FindType(req.typeRegistry, id);
+                return type ? RenderTypeIdentifier(type->name) : std::string("void");
+            };
+            rendered.signature = typeName(signature->returnType) + " " + rendered.name + "(";
+            for (size_t parameter = 0; parameter < signature->parameters.size(); ++parameter) {
+                if (parameter) rendered.signature += ", ";
+                const auto& value = signature->parameters[parameter];
+                rendered.signature += typeName(value.typeId) + " " + RenderTypeIdentifier(value.name);
+            }
+            rendered.signature += ")";
+        }
 
         const uint64_t span = FunctionSpan(*req.binary, f, all);
         uint64_t end = 0;
@@ -1781,7 +1795,7 @@ CodeExportResult GenerateReport(const CodeExportRequest& req, IDisassembler& dis
                 *req.binary, dis, decoderConfig, f.address, end, &names,
                 f.signature, noreturn, &f.chunks, f.ownershipTruncated,
                 f.callingConvention, DecompileRepresentationLevel::High,
-                f.prototype);
+                f.prototype, {}, {}, &req.typeRegistry);
             rendered.pseudocode = std::move(d.text);
         } else {
             rendered.pseudocode = "// Function is not backed by a valid image extent.";

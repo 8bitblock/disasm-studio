@@ -1013,6 +1013,28 @@ CortexReport BuildCortexReport(const CortexInput& in) {
 
     // ---- Publish behaviours (byCat is no longer read after this) ----
     for (auto& kv : byCat) rep.behaviors.push_back(std::move(kv.second));
+    if (in.behaviorFacts) {
+        size_t shown = 0;
+        for (const auto& fact : in.behaviorFacts->facts) {
+            if (!fact.instructionValid || fact.subject.empty()) continue;
+            if (++shown > 64) break;
+            CortexBehavior behavior;
+            behavior.category = "field-effect";
+            behavior.title = BehaviorSummary(fact);
+            behavior.confidence = 0.75f;
+            behavior.explanation = fact.analystNamed
+                ? "Decoded static operation using an analyst-named field. The field name does not establish gameplay meaning."
+                : "Decoded static operation. Its gameplay meaning has not been established.";
+            behavior.evidence = fact.evidence;
+            behavior.specifics.push_back("Function " + hex(fact.functionVA));
+            behavior.specifics.push_back(in.behaviorFacts->scope);
+            behavior.addresses.push_back(fact.instructionVA);
+            rep.behaviors.push_back(std::move(behavior));
+        }
+        rep.facts.push_back(std::to_string(in.behaviorFacts->facts.size()) +
+            " named field effects across " + std::to_string(in.behaviorFacts->analyzedFunctions) +
+            " decoded functions (bounded static scope)");
+    }
     std::sort(rep.behaviors.begin(), rep.behaviors.end(),
               [](const CortexBehavior& a, const CortexBehavior& b) { return a.confidence > b.confidence; });
 
@@ -1067,25 +1089,173 @@ std::string functionsWithTag(const CortexReport& rep, const char* tag) {
     if (names.empty()) return {};
     return joinList(names, 12);
 }
+std::string functionAnswer(const CortexFuncBrief& function) {
+    std::string answer = function.name + " @ " + hex(function.address) + " — " + function.brief;
+    if (!function.convention.empty()) answer += " Calling convention: " + function.convention + ".";
+    if (!function.tags.empty()) {
+        answer += " Tags: ";
+        for (size_t i = 0; i < function.tags.size(); ++i) { if (i) answer += ", "; answer += function.tags[i]; }
+        answer += ".";
+    }
+    if (!function.basis.empty()) answer += "  (" + function.basis + ")";
+    return answer;
+}
 
 } // namespace
 
+namespace {
+struct FieldQuestion {
+    enum class Intent { Any, Read, Write, Increase, Decrease, Check, Set, Clear } intent = Intent::Any;
+    std::vector<std::string> terms;
+    bool explicitIntent = false;
+};
+FieldQuestion parseFieldQuestion(const std::string& question) {
+    FieldQuestion result;
+    const auto q = lower(question);
+    std::vector<std::string> words;
+    std::string word;
+    for (unsigned char c : q) {
+        if (std::isalnum(c)) word += static_cast<char>(c);
+        else if (!word.empty()) { words.push_back(std::move(word)); word.clear(); }
+    }
+    if (!word.empty()) words.push_back(std::move(word));
+    static const std::unordered_map<std::string, std::string> inflections = {
+        {"added", "add"}, {"increased", "increase"}, {"incremented", "increment"}, {"granted", "grant"},
+        {"subtracted", "subtract"}, {"decreased", "decrease"}, {"decremented", "decrement"}, {"consumed", "consume"}, {"spent", "spend"},
+        {"disabled", "disable"}, {"cleared", "clear"}, {"enabled", "enable"}, {"selected", "select"},
+        {"written", "write"}, {"changed", "change"}, {"updated", "update"},
+        {"checked", "check"}, {"compared", "compare"}, {"tested", "test"}};
+    for (auto& token : words) if (const auto it = inflections.find(token); it != inflections.end()) token = it->second;
+    const auto hasWord = [&](std::initializer_list<const char*> values) {
+        for (const auto* value : values) if (std::find(words.begin(), words.end(), value) != words.end()) return true;
+        return false;
+    };
+    if (hasWord({"adds", "add", "increases", "increase", "increments", "increment", "grants", "grant"})) result.intent = FieldQuestion::Intent::Increase;
+    else if (hasWord({"subtracts", "subtract", "decreases", "decrease", "decrements", "decrement", "consumes", "consume", "spends", "spend"})) result.intent = FieldQuestion::Intent::Decrease;
+    else if (hasWord({"disables", "disable", "clears", "clear"})) result.intent = FieldQuestion::Intent::Clear;
+    else if (hasWord({"enables", "enable", "sets", "set", "selects", "select"})) result.intent = FieldQuestion::Intent::Set;
+    else if (hasWord({"writes", "write", "changes", "change", "updates", "update"})) result.intent = FieldQuestion::Intent::Write;
+    else if (hasWord({"checks", "check", "compares", "compare", "tests", "test"})) result.intent = FieldQuestion::Intent::Check;
+    else if (hasWord({"reads", "read"})) result.intent = FieldQuestion::Intent::Read;
+    result.explicitIntent = result.intent == FieldQuestion::Intent::Increase || result.intent == FieldQuestion::Intent::Decrease ||
+        result.intent == FieldQuestion::Intent::Clear || result.intent == FieldQuestion::Intent::Set ||
+        hasWord({"field", "fields", "effects", "behavior", "behaviors"});
+    static const std::unordered_set<std::string> stop = {
+        "what","where","which","who","how","does","do","is","are","the","a","an","it","this","that","to","in","of","on","for","from","and","or","can","i",
+        "show","find","me","all","when","function","functions","code","field","fields","value","values","effect","effects","behavior","behaviors","game","gameplay",
+        "adds","add","increases","increase","increments","increment","grants","grant","subtracts","subtract","decreases","decrease","decrements","decrement","consumes","consume","spends","spend",
+        "disables","disable","clears","clear","enables","enable","sets","set","selects","select","writes","write","changes","change","updates","update","checks","check","compares","compare","tests","test","reads","read"};
+    for (auto& token : words) if (!stop.count(token)) result.terms.push_back(std::move(token));
+    return result;
+}
+std::string compactFieldText(const std::string& text) {
+    std::string compact;
+    for (unsigned char c : text) if (std::isalnum(c)) compact += static_cast<char>(std::tolower(c));
+    return compact;
+}
+bool fieldIntentMatches(const FieldQuestion& query, const BehaviorFact& fact) {
+    using I = FieldQuestion::Intent;
+    using O = BehaviorFieldOperation;
+    switch (query.intent) {
+        case I::Read: return fact.operation == O::Read;
+        case I::Write: return fact.operation == O::Assign || fact.operation == O::Increase || fact.operation == O::Decrease || fact.operation == O::SetBits || fact.operation == O::ClearBits;
+        case I::Increase: return fact.operation == O::Increase;
+        case I::Decrease: return fact.operation == O::Decrease;
+        case I::Check: return fact.operation == O::Compare || fact.operation == O::Test;
+        case I::Set: return fact.operation == O::Assign || fact.operation == O::SetBits;
+        case I::Clear: return fact.operation == O::ClearBits || (fact.operation == O::Assign && (fact.value == "0" || fact.value == "false" || fact.value == "0x0"));
+        default: return true;
+    }
+}
+bool fieldSubjectMatches(const FieldQuestion& query, const BehaviorFact& fact) {
+    const auto subject = compactFieldText(fact.subject);
+    for (const auto& term : query.terms) if (subject.find(term) == std::string::npos) return false;
+    return true;
+}
+bool zenChargeAlias(const FieldQuestion& original, FieldQuestion& alias) {
+    alias = original;
+    bool replaced = false;
+    for (size_t i = 0; i < alias.terms.size(); ++i) {
+        if (alias.terms[i] == "zenball") {
+            alias.terms[i] = "zencharges";
+            replaced = true;
+        } else if (alias.terms[i] == "zen" && i + 1 < alias.terms.size() && alias.terms[i + 1] == "ball") {
+            alias.terms[i] = "zencharges";
+            alias.terms.erase(alias.terms.begin() + i + 1);
+            replaced = true;
+        }
+    }
+    return replaced;
+}
+bool hasNamedZenChargeField(const BehaviorFact& fact) {
+    // This is a query vocabulary alias for an existing named field, never a
+    // new field identity or a claim that the charge counter is active-ball state.
+    const auto subject = lower(fact.subject);
+    constexpr std::string_view name = "zen_charges";
+    const auto identifier = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+    for (size_t at = subject.find(name); at != std::string::npos; at = subject.find(name, at + 1)) {
+        const size_t end = at + name.size();
+        if ((!at || !identifier(subject[at - 1])) &&
+            (end == subject.size() || !identifier(subject[end]))) return true;
+    }
+    return false;
+}
+std::vector<size_t> matchFieldQuestion(const BehaviorFactReport& report, const FieldQuestion& query, bool chargeAlias) {
+    std::vector<size_t> matches;
+    for (size_t i = 0; i < report.facts.size() && i < kMaxBehaviorReportFacts; ++i) {
+        const auto& fact = report.facts[i];
+        if (fact.instructionValid && !fact.subject.empty() && fieldIntentMatches(query, fact) &&
+            fieldSubjectMatches(query, fact) && (!chargeAlias || hasNamedZenChargeField(fact))) {
+            matches.push_back(i);
+            if (matches.size() == 12) break;
+        }
+    }
+    return matches;
+}
+}
+
+std::vector<size_t> MatchCortexBehaviorQuestion(const BehaviorFactReport& report, const std::string& question) {
+    const auto query = parseFieldQuestion(question);
+    if (!query.explicitIntent && query.terms.empty()) return {};
+    auto matches = matchFieldQuestion(report, query, false);
+    if (!matches.empty()) return matches; // A directly named zen_ball keeps its own identity.
+    FieldQuestion alias;
+    return zenChargeAlias(query, alias) ? matchFieldQuestion(report, alias, true) : matches;
+}
+
 std::string AskCortex(const CortexReport& rep, const CortexInput& in, const std::string& question) {
     std::string q = lower(question);
+    // Explicit function explanations retain precedence over action tokens in
+    // names such as set_score/add_points, including an exact address request.
+    const CortexFuncBrief* namedFunction = findFunctionInQuestion(rep, q);
+    if (namedFunction && (hasAny(q, {"explain", "function", "what does", "tell me about", "0x"}) ||
+                          q == lower(namedFunction->name))) return functionAnswer(*namedFunction);
+    const auto fieldQuery = parseFieldQuestion(question);
+    const auto fieldMatches = in.behaviorFacts ? MatchCortexBehaviorQuestion(*in.behaviorFacts, question) : std::vector<size_t>{};
+    if (fieldQuery.explicitIntent || !fieldMatches.empty()) {
+        if (fieldMatches.empty()) return "No matching named field operation is established in the current bounded report. "
+            "In Binary View > Types, use Recognize game fields > Scan for a supported layout, or name the relevant object/field and bind it to the function value. Review and apply the metadata, then refresh Cortex. "
+            "A nearby game string alone does not prove what a field does.";
+        std::string answer = "Up to 12 matching decoded field operations (static evidence; names may be analyst supplied):";
+        if (std::any_of(fieldMatches.begin(), fieldMatches.end(), [&](size_t index) {
+            return !fieldSubjectMatches(fieldQuery, in.behaviorFacts->facts[index]);
+        })) answer += "\nQuery alias: 'Zen Ball' refers here to the named zen_charges field. This concerns charge availability and does not prove active-ball state.";
+        for (const size_t index : fieldMatches) {
+            const auto& fact = in.behaviorFacts->facts[index];
+            answer += "\n- " + BehaviorSummary(fact) + " at FILE:" + hex(fact.instructionVA) +
+                " (function " + hex(fact.functionVA) + ").";
+            if (!fact.evidence.empty()) answer += " " + fact.evidence;
+        }
+        answer += "\n" + in.behaviorFacts->scope;
+        if (!in.behaviorFacts->complete) answer += " Partial scope; other relevant operations may be missing.";
+        if (fieldQuery.intent == FieldQuestion::Intent::Set || fieldQuery.intent == FieldQuestion::Intent::Decrease)
+            answer += " These operations do not by themselves prove that an ability activates or a shot consumes it.";
+        return answer;
+    }
 
     // Resolve a named/addressed function before broad intent phrases such as
     // "explain this"; otherwise that question returns the whole-binary verdict.
-    if (const CortexFuncBrief* f = findFunctionInQuestion(rep, q)) {
-        std::string a = f->name + " @ " + hex(f->address) + " — " + f->brief;
-        if (!f->convention.empty()) a += " Calling convention: " + f->convention + ".";
-        if (!f->tags.empty()) {
-            a += " Tags: ";
-            for (size_t i = 0; i < f->tags.size(); ++i) { if (i) a += ", "; a += f->tags[i]; }
-            a += ".";
-        }
-        if (!f->basis.empty()) a += "  (" + f->basis + ")";
-        return a;
-    }
+    if (namedFunction) return functionAnswer(*namedFunction);
 
     // Overview / purpose.
     if (hasAny(q, { "what does it do", "what is this", "overview", "summary", "purpose",

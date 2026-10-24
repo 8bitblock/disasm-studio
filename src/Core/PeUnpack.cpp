@@ -1,6 +1,7 @@
 #include "PeUnpack.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <limits>
@@ -15,11 +16,14 @@ constexpr size_t kMaxCapture = 512u * 1024u * 1024u;
 constexpr uint16_t kMaxSections = 96;
 constexpr size_t kMaxImports = 16384;
 constexpr size_t kMaxName = 512;
+constexpr size_t kMaxRelocationEntries = 1u << 20;
 constexpr uint32_t kSectionHeaderSize = 40;
 constexpr uint32_t kImportDescriptorSize = 20;
 constexpr uint32_t kPageSize = 0x1000;
 constexpr uint32_t kMinFileAlignment = 0x200;
 constexpr uint32_t kMaxFileAlignment = 0x10000;
+constexpr std::array<uint32_t, 4> kLoadConfigPointerOffsets64{0x58, 0x70, 0x78, 0x80};
+constexpr std::array<uint32_t, 4> kLoadConfigPointerOffsets32{0x3c, 0x48, 0x4c, 0x50};
 
 template <class T>
 bool get(const std::vector<uint8_t>& b, uint64_t off, T& out) {
@@ -247,6 +251,112 @@ std::vector<Sec> parseSections(const std::vector<uint8_t>& b, const Header& h,
     return out;
 }
 
+// Diagnose retained TLS metadata without changing it or claiming loader/startup
+// validity. Reads below model the bytes the disk writer emitted, including
+// virtual zero storage which need not have been present in a short capture.
+void diagnoseRetainedTls(const std::vector<uint8_t>& work, const Header& h,
+                        const std::vector<Sec>& secs, PeUnpackResult& r) {
+    uint32_t tlsRva = 0, tlsSize = 0;
+    if (!dataDir(r.image, h, 9, tlsRva, tlsSize) || (!tlsRva && !tlsSize)) return;
+    constexpr size_t kMaxTlsCallbackSlots = 256;
+    struct Span { uint64_t begin, end, rawOffset, rawSize; };
+    std::vector<Span> spans;
+    spans.reserve(secs.size() + 1);
+    if (h.sectionAlign < kPageSize) {
+        // The flat writer retains the whole image, including captured gaps.
+        // TLS storage in those gaps has the same file offset and RVA.
+        uint32_t imageSize = 0;
+        if (!get(r.image, h.opt + 56, imageSize)) return;
+        const uint64_t extent = std::min<uint64_t>(imageSize, r.image.size());
+        spans.push_back({0, extent, 0, extent});
+    } else {
+        uint32_t headers = 0;
+        if (!get(r.image, h.opt + 60, headers)) return;
+        spans.push_back({0, headers, 0, headers});
+        for (const auto& s : secs) {
+            const uint64_t extent = std::max(s.virtualSize, s.newRawSize);
+            spans.push_back({s.rva, static_cast<uint64_t>(s.rva) + extent, s.newRawOff, s.newRawSize});
+        }
+    }
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.begin < b.begin; });
+    auto mapped = [&](uint64_t begin, uint64_t count) {
+        uint64_t end = 0;
+        if (!add64(begin, count, end) || end > UINT32_MAX) return false;
+        for (const auto& span : spans) {
+            if (begin < span.begin) return false;
+            if (begin > span.end || (count && begin == span.end)) continue;
+            if (end <= span.end) return true;
+            begin = span.end;
+        }
+        return false;
+    };
+    auto vaRange = [&](uint64_t va, uint64_t count, uint64_t& rva) {
+        if (va < r.outputImageBase) return false;
+        rva = va - r.outputImageBase;
+        return mapped(rva, count);
+    };
+    auto emittedPointer = [&](uint64_t at, uint32_t width, uint64_t& value) {
+        if (!mapped(at, width)) return false;
+        value = 0;
+        for (uint32_t byte = 0; byte < width; ++byte) {
+            const uint64_t address = at + byte;
+            for (const auto& span : spans) {
+                if (address < span.begin || address >= span.end) continue;
+                const uint64_t offset = address - span.begin;
+                const uint64_t raw = span.rawOffset + offset;
+                if (offset < span.rawSize && raw < r.image.size())
+                    value |= static_cast<uint64_t>(r.image[static_cast<size_t>(raw)]) << (byte * 8);
+                break;
+            }
+        }
+        return true;
+    };
+    const uint32_t width = h.is64 ? 8u : 4u;
+    const uint32_t structureSize = h.is64 ? 40u : 24u;
+    if (!tlsRva || tlsSize < structureSize || !mappedSpan(work, tlsRva, structureSize) ||
+        !mapped(tlsRva, tlsSize)) {
+        issue(r, PeUnpackSeverity::Warning, "tls-directory-invalid",
+              "Retained TLS directory is truncated, uncaptured, or outside declared emitted section/header storage; its bytes were not repaired.");
+        return;
+    }
+    uint64_t start = 0, end = 0, index = 0, callbacks = 0;
+    emittedPointer(tlsRva, width, start);
+    emittedPointer(static_cast<uint64_t>(tlsRva) + width, width, end);
+    emittedPointer(static_cast<uint64_t>(tlsRva) + 2 * width, width, index);
+    emittedPointer(static_cast<uint64_t>(tlsRva) + 3 * width, width, callbacks);
+    uint64_t unused = 0;
+    if ((start || end) && (!start || !end || end < start || !vaRange(start, end - start, unused)))
+        issue(r, PeUnpackSeverity::Warning, "tls-template-invalid",
+              "Retained TLS template VA range is not covered by declared emitted section/header storage at the output base; no pointer repair was inferred.");
+    if (!index || !vaRange(index, 4, unused))
+        issue(r, PeUnpackSeverity::Warning, "tls-index-invalid",
+              "Retained TLS index VA does not address a complete DWORD in declared emitted section/header storage; no pointer repair was inferred.");
+    if (!callbacks) return;
+    uint64_t list = 0;
+    if (!vaRange(callbacks, width, list)) {
+        issue(r, PeUnpackSeverity::Warning, "tls-callbacks-invalid",
+              "Retained TLS callback-list VA is outside declared emitted section/header storage at the output base.");
+        return;
+    }
+    bool warnedTarget = false;
+    for (size_t i = 0; i < kMaxTlsCallbackSlots; ++i) {
+        uint64_t callback = 0;
+        if (!emittedPointer(list + i * width, width, callback)) {
+            issue(r, PeUnpackSeverity::Warning, "tls-callbacks-invalid",
+                  "Retained TLS callback list leaves declared emitted section/header storage before a null terminator.");
+            return;
+        }
+        if (!callback) return;
+        if (!vaRange(callback, 1, unused) && !warnedTarget) {
+            warnedTarget = true;
+            issue(r, PeUnpackSeverity::Warning, "tls-callback-target-invalid",
+                  "A retained TLS callback VA is outside declared emitted section/header storage at the output base; its target was not executed or repaired.");
+        }
+    }
+    issue(r, PeUnpackSeverity::Warning, "tls-callback-cap",
+          "Retained TLS callback validation stopped at the 256-slot bound without finding a null terminator.");
+}
+
 uint64_t ptrValue(const std::vector<uint8_t>& b, uint32_t rva, bool is64) {
     uint64_t v = 0;
     if (is64) get(b, rva, v);
@@ -259,19 +369,70 @@ bool putPtr(std::vector<uint8_t>& b, uint32_t rva, bool is64, uint64_t v) {
     return is64 ? put<uint64_t>(b, rva, v) : put<uint32_t>(b, rva, static_cast<uint32_t>(v));
 }
 
+struct LoadConfigRelocationProof {
+    uint32_t directoryRva = 0;
+    uint8_t pointerMask = 0;
+};
+
 bool normalizeRelocs(std::vector<uint8_t>& work, const Header& h, uint64_t runtimeBase,
-                     PeUnpackResult& r) {
+                     PeUnpackResult& r, LoadConfigRelocationProof& loadConfigProof) {
+    loadConfigProof = {};
     if (runtimeBase == h.preferredBase) return true;
     uint32_t rrva = 0, rsize = 0;
-    if (!dataDir(work, h, 5, rrva, rsize) || !rrva || rsize < 8 || !mappedSpan(work, rrva, rsize)) {
+    if (!dataDir(work, h, 5, rrva, rsize) || !rrva || rsize < 8 ||
+        rrva >= h.sizeImage || rsize > h.sizeImage - rrva || !mappedSpan(work, rrva, rsize)) {
         issue(r, PeUnpackSeverity::Warning, "relocs-missing",
               "Relocations were unavailable; the output remains based at the captured runtime address.");
         return false;
     }
     const uint64_t delta = runtimeBase - h.preferredBase; // unsigned subtraction is deliberate modulo pointer width
+    uint32_t loadConfigRva = 0, loadConfigSize = 0, loadConfigUsable = 0;
+    const bool hasLoadConfigDirectory = dataDir(work, h, 10, loadConfigRva, loadConfigSize);
+    const bool hasLoadConfigDeclaredSize = hasLoadConfigDirectory && loadConfigRva &&
+                                           mappedSpan(work, loadConfigRva, 4);
+    if (hasLoadConfigDeclaredSize && loadConfigSize >= 4) {
+        uint32_t declared = 0;
+        get(work, loadConfigRva, declared);
+        const uint32_t usable = std::min(declared, loadConfigSize);
+        if (usable >= (h.is64 ? 0x60u : 0x40u) && mappedSpan(work, loadConfigRva, usable))
+            loadConfigUsable = usable;
+    }
+    const auto& loadConfigOffsets = h.is64 ? kLoadConfigPointerOffsets64 : kLoadConfigPointerOffsets32;
+    uint8_t pendingLoadConfigMask = 0;
+    bool overlappingLoadConfigRelocation = false;
+    bool relocatedLoadConfigMetadata = false;
+    auto rememberLoadConfigRelocation = [&](uint32_t target, uint32_t width) {
+        const uint32_t pointerWidth = h.is64 ? 8u : 4u;
+        const auto overlaps = [&](uint64_t begin, uint32_t size) {
+            return static_cast<uint64_t>(target) + width > begin && target < begin + size;
+        };
+        if ((hasLoadConfigDirectory && overlaps(static_cast<uint64_t>(h.dirOff) + 10 * 8, 8)) ||
+            (hasLoadConfigDeclaredSize && overlaps(loadConfigRva, 4))) {
+            relocatedLoadConfigMetadata = true;
+            return false;
+        }
+        for (size_t i = 0; i < loadConfigOffsets.size(); ++i) {
+            if (loadConfigOffsets[i] + pointerWidth > loadConfigUsable) continue;
+            const uint64_t field = static_cast<uint64_t>(loadConfigRva) + loadConfigOffsets[i];
+            if (static_cast<uint64_t>(target) + width <= field || target >= field + pointerWidth) continue;
+            if (target != field || width != pointerWidth || (pendingLoadConfigMask & (1u << i))) {
+                overlappingLoadConfigRelocation = true;
+                return false;
+            }
+            pendingLoadConfigMask |= static_cast<uint8_t>(1u << i);
+        }
+        return true;
+    };
+    // Read every entry before changing any bytes. A relocation may otherwise
+    // overwrite a later block/entry, or undo overlapping pointer writes in the
+    // wrong order. Such captures remain at their runtime base transactionally.
+    struct Target { uint32_t rva, width; };
+    std::vector<Target> targets;
     uint64_t at = rrva, end = static_cast<uint64_t>(rrva) + rsize;
-    uint32_t fixed = 0;
+    size_t entriesExamined = 0;
     bool unsupported = false;
+    bool relocatedMetadata = false;
+    const uint64_t sectionTableEnd = static_cast<uint64_t>(h.sec) + h.sectionCount * 40ull;
     while (at + 8 <= end) {
         uint32_t page = 0, block = 0;
         if (!get(work, at, page) || !get(work, at + 4, block) || block < 8 || (block & 1) || block > end - at) {
@@ -279,6 +440,15 @@ bool normalizeRelocs(std::vector<uint8_t>& work, const Header& h, uint64_t runti
             return false;
         }
         const uint32_t count = (block - 8) / 2;
+        // Charge empty blocks too, so a long sequence of zero-entry blocks
+        // cannot evade the same bounded-work policy as ABSOLUTE padding.
+        const size_t cost = std::max<size_t>(count, 1);
+        if (cost > kMaxRelocationEntries - entriesExamined) {
+            issue(r, PeUnpackSeverity::Warning, "relocs-entry-cap",
+                  "Relocation validation exceeded its bounded entry budget; runtime-base fallback was used.");
+            return false;
+        }
+        entriesExamined += cost;
         for (uint32_t i = 0; i < count; ++i) {
             uint16_t e = 0;
             get(work, at + 8 + i * 2ull, e);
@@ -287,12 +457,20 @@ bool normalizeRelocs(std::vector<uint8_t>& work, const Header& h, uint64_t runti
             if (type == 0) continue;
             if (target64 > UINT32_MAX) { unsupported = true; continue; }
             const uint32_t target = static_cast<uint32_t>(target64);
-            if (h.is64 && type == 10 && mappedSpan(work, target, 8)) {
-                uint64_t v = 0; get(work, target, v); put<uint64_t>(work, target, v - delta); ++fixed;
-            } else if (!h.is64 && type == 3 && mappedSpan(work, target, 4)) {
-                uint32_t v = 0; get(work, target, v);
-                put<uint32_t>(work, target, v - static_cast<uint32_t>(delta)); ++fixed;
-            } else unsupported = true;
+            const uint32_t width = h.is64 && type == 10 ? 8u : (!h.is64 && type == 3 ? 4u : 0u);
+            if (!width || !mappedSpan(work, target, width) ||
+                target64 + width > h.sizeImage) { unsupported = true; continue; }
+            if (!rememberLoadConfigRelocation(target, width)) continue;
+            const auto overlaps = [&](uint64_t begin, uint64_t stop) {
+                return target64 < stop && target64 + width > begin;
+            };
+            // Preserve parser inputs and structural headers. Header slack can
+            // still contain valid VA data, so do not reject all header storage.
+            if (overlaps(rrva, end) || overlaps(0, 0x40) || overlaps(h.pe, sectionTableEnd)) {
+                relocatedMetadata = true;
+                continue;
+            }
+            targets.push_back({target, width});
         }
         at += block;
     }
@@ -301,16 +479,54 @@ bool normalizeRelocs(std::vector<uint8_t>& work, const Header& h, uint64_t runti
               "The relocation directory has trailing partial data; runtime-base fallback was used.");
         return false;
     }
+    if (relocatedLoadConfigMetadata) {
+        issue(r, PeUnpackSeverity::Warning, "relocs-load-config-metadata",
+              "A relocation targets load-config directory metadata; runtime-base fallback was used.");
+        return false;
+    }
+    if (overlappingLoadConfigRelocation) {
+        issue(r, PeUnpackSeverity::Warning, "relocs-load-config-overlap",
+              "Duplicate or partial relocations overlap a load-config pointer; runtime-base fallback was used.");
+        return false;
+    }
+    if (relocatedMetadata) {
+        issue(r, PeUnpackSeverity::Warning, "relocs-metadata-overlap",
+              "A relocation overlaps the relocation directory or structural PE headers; runtime-base fallback was used.");
+        return false;
+    }
     if (unsupported) {
         issue(r, PeUnpackSeverity::Warning, "relocs-unsupported",
               "Unsupported or out-of-range relocation entries forced runtime-base fallback.");
         return false;
     }
-    r.repairs.relocationEntriesNormalized = fixed;
-    if (!fixed) {
+    if (targets.empty()) {
         issue(r, PeUnpackSeverity::Warning, "relocs-empty", "No applicable relocation entries were normalized; runtime-base fallback was used.");
         return false;
     }
+    std::sort(targets.begin(), targets.end(), [](const Target& a, const Target& b) {
+        return a.rva < b.rva;
+    });
+    for (size_t i = 1; i < targets.size(); ++i) {
+        if (static_cast<uint64_t>(targets[i - 1].rva) + targets[i - 1].width > targets[i].rva) {
+            issue(r, PeUnpackSeverity::Warning, "relocs-target-overlap",
+                  "Relocation target ranges overlap; runtime-base fallback preserves the captured pointer bytes.");
+            return false;
+        }
+    }
+    for (const Target& target : targets) {
+        if (target.width == 8) {
+            uint64_t value = 0;
+            get(work, target.rva, value);
+            put<uint64_t>(work, target.rva, value - delta);
+        } else {
+            uint32_t value = 0;
+            get(work, target.rva, value);
+            put<uint32_t>(work, target.rva, value - static_cast<uint32_t>(delta));
+        }
+    }
+    r.repairs.relocationEntriesNormalized = static_cast<uint32_t>(targets.size());
+    // Publish provenance only with the completed transactional normalization.
+    loadConfigProof = {loadConfigRva, pendingLoadConfigMask};
     return true;
 }
 
@@ -409,7 +625,8 @@ void clearGuardCf(std::vector<uint8_t>& work, const Header& h) {
 }
 
 void repairLoadConfig(std::vector<uint8_t>& work, const Header& h, uint64_t runtimeBase,
-                      uint64_t outputBase, PeUnpackResult& r) {
+                      uint64_t outputBase, const LoadConfigRelocationProof& loadConfigProof,
+                      PeUnpackResult& r) {
     uint32_t lrva = 0, lsize = 0;
     if (!dataDir(work, h, 10, lrva, lsize) || (!lrva && !lsize)) return;
     if (!lrva || lsize < 4 || !mappedSpan(work, lrva, 4)) {
@@ -426,20 +643,23 @@ void repairLoadConfig(std::vector<uint8_t>& work, const Header& h, uint64_t runt
         issue(r, PeUnpackSeverity::Warning, "load-config-invalid", "An invalid load-config directory was cleared.");
         return;
     }
-    struct Field { uint32_t off; bool count; };
-    const Field fields64[] = {{0x58,false},{0x70,false},{0x78,false},{0x80,false},{0x88,true}};
-    const Field fields32[] = {{0x3c,false},{0x48,false},{0x4c,false},{0x50,false},{0x54,true}};
-    const Field* fields = h.is64 ? fields64 : fields32;
-    const size_t fieldCount = 5;
+    const auto& offsets = h.is64 ? kLoadConfigPointerOffsets64 : kLoadConfigPointerOffsets32;
     bool cfgInvalid = false;
-    for (size_t i = 0; i < fieldCount; ++i) {
+    for (size_t i = 0; i < offsets.size(); ++i) {
         const uint32_t width = h.is64 ? 8u : 4u;
-        if (fields[i].off + width > usable) continue;
-        if (fields[i].count) continue;
-        const uint32_t at = lrva + fields[i].off;
+        if (offsets[i] + width > usable) continue;
+        const uint32_t at = lrva + offsets[i];
         const uint64_t old = ptrValue(work, at, h.is64);
         bool repaired = false, valid = false;
-        const uint64_t now = repairedImagePointer(old, runtimeBase, outputBase, h.sizeImage, repaired, valid);
+        uint64_t now = old;
+        if (loadConfigProof.directoryRva == lrva && (loadConfigProof.pointerMask & (1u << i))) {
+            // Preferred/runtime ranges can overlap. Exact relocation provenance
+            // keeps a normalized pointer from being mistaken for a runtime VA
+            // and rebased twice; address-range ordering cannot distinguish it.
+            valid = !old || (old >= outputBase && old - outputBase < h.sizeImage);
+        } else {
+            now = repairedImagePointer(old, runtimeBase, outputBase, h.sizeImage, repaired, valid);
+        }
         if (!valid) { putPtr(work, at, h.is64, 0); ++r.repairs.loadConfigPointersCleared; if (i >= 1) cfgInvalid = true; }
         else if (repaired && putPtr(work, at, h.is64, now)) ++r.repairs.loadConfigPointersRepaired;
     }
@@ -475,16 +695,26 @@ bool validImportText(const std::string& text, bool allowEmpty = false) {
     });
 }
 
-bool validImport(const PeUnpackImport& im, uint64_t base, const Header& h,
+bool validImportSlot(const PeUnpackImport& im, uint64_t base, const Header& h,
                  const std::vector<uint8_t>& work, const std::vector<Sec>& secs) {
     const uint32_t ptr = h.is64 ? 8u : 4u;
-    if (!validImportText(im.dll) || !validImportText(im.name, im.byOrdinal) ||
-        (!im.byOrdinal && im.name.empty()) || im.slotVA < base) return false;
+    if (im.slotVA < base) return false;
     const uint64_t rva64 = im.slotVA - base;
     if (rva64 > UINT32_MAX || rva64 >= h.sizeImage || ptr > h.sizeImage - rva64 ||
         (rva64 & (ptr - 1)) != 0) return false;
     const uint32_t rva = static_cast<uint32_t>(rva64);
     return mappedSpan(work, rva, ptr) && sectionBackedSpan(secs, rva, ptr);
+}
+
+template <class A, class B>
+bool sameImportIdentity(const A& a, const B& b) {
+    return lower(a.dll) == lower(b.dll) && a.byOrdinal == b.byOrdinal &&
+        (a.byOrdinal ? a.ordinal == b.ordinal : a.name == b.name);
+}
+
+template <class T>
+bool validImportIdentity(const T& im) {
+    return validImportText(im.dll) && validImportText(im.name, im.byOrdinal);
 }
 
 struct ImportRun {
@@ -548,27 +778,83 @@ std::vector<ImportRun> makeRuns(const PeUnpackOptions& o, const Header& h,
                                 const std::vector<Sec>& secs,
                                 const std::vector<ExistingImportDesc>& existing,
                                 PeUnpackResult& r) {
-    std::vector<PeUnpackImport> imports;
-    imports.reserve(std::min(o.observedImports.size(), kMaxImports));
+    // A truncated observation list might conceal a conflicting record for an
+    // earlier slot. Do not publish a prefix as if its identities were complete.
+    if (o.observedImports.size() > kMaxImports) {
+        issue(r, PeUnpackSeverity::Warning, "import-incomplete",
+              "Observed imports exceed the bounded identity check; no new imports were rebuilt.");
+        return {};
+    }
+    struct SlotEvidence { PeUnpackImport selected; bool rejected = false; };
+    std::map<uint64_t, SlotEvidence> slots;
     const uint32_t ptr = h.is64 ? 8u : 4u;
     for (const auto& im : o.observedImports) {
-        if (imports.size() >= kMaxImports) break;
-        if (!validImport(im, o.runtimeImageBase, h, work, secs)) {
-            issue(r, PeUnpackSeverity::Warning, "import-rejected", "An observed import with invalid bounds, captured backing, or naming was ignored.");
+        if (!validImportSlot(im, o.runtimeImageBase, h, work, secs)) {
+            issue(r, PeUnpackSeverity::Warning, "import-rejected", "An observed import with invalid bounds or captured backing was ignored.");
             continue;
         }
         const uint32_t slot = static_cast<uint32_t>(im.slotVA - o.runtimeImageBase);
-        if (!coveredByExisting(slot, existing, ptr)) imports.push_back(im);
+        // The intact ILT records the loader's actual identity and outranks an
+        // address-only export observation, including ambiguous observations.
+        if (coveredByExisting(slot, existing, ptr)) continue;
+        auto& evidence = slots[im.slotVA];
+        auto reject = [&](const char* code, const char* message) {
+            evidence.rejected = true;
+            issue(r, PeUnpackSeverity::Warning, code, message);
+        };
+        if (!im.alternativesComplete || im.alternatives.size() > kPeUnpackMaxImportAlternatives) {
+            reject("import-incomplete", "An observed import has incomplete export-identity evidence; its slot was left unresolved.");
+            continue;
+        }
+        const PeUnpackImportAlternative* identity = nullptr;
+        bool invalid = false, ambiguous = false;
+        for (const auto& alternative : im.alternatives) {
+            if (!validImportIdentity(alternative)) { invalid = true; break; }
+            if (!identity) identity = &alternative;
+            else if (!sameImportIdentity(*identity, alternative)) ambiguous = true;
+        }
+        if (invalid) {
+            reject("import-rejected", "An observed import has invalid export-identity text; its slot was left unresolved.");
+            continue;
+        }
+        if (ambiguous) {
+            reject("import-ambiguous", "Several export identities share an observed address; its slot was left unresolved.");
+            continue;
+        }
+        const bool hasScalar = !im.dll.empty() || !im.name.empty() || im.byOrdinal || im.ordinal;
+        if (hasScalar && !validImportIdentity(im)) {
+            reject("import-rejected", "An observed import's selected identity has invalid naming; its slot was left unresolved.");
+            continue;
+        }
+        if (identity && hasScalar && !sameImportIdentity(im, *identity)) {
+            reject("import-conflict", "An observed import's selected identity contradicts its export evidence; its slot was left unresolved.");
+            continue;
+        }
+        if (!identity && !validImportIdentity(im)) {
+            reject("import-rejected", "An observed import with invalid naming was ignored.");
+            continue;
+        }
+        PeUnpackImport selected;
+        selected.slotVA = im.slotVA;
+        selected.resolvedVA = im.resolvedVA;
+        selected.dll = identity ? identity->dll : im.dll;
+        selected.name = identity ? identity->name : im.name;
+        selected.ordinal = identity ? identity->ordinal : im.ordinal;
+        selected.byOrdinal = identity ? identity->byOrdinal : im.byOrdinal;
+        if (!evidence.selected.dll.empty() &&
+            (!sameImportIdentity(evidence.selected, selected) ||
+             (evidence.selected.resolvedVA && selected.resolvedVA &&
+              evidence.selected.resolvedVA != selected.resolvedVA))) {
+            reject("import-conflict", "Conflicting observations describe the same import slot; it was left unresolved.");
+            continue;
+        }
+        if (evidence.selected.dll.empty()) evidence.selected = std::move(selected);
+        else if (!evidence.selected.resolvedVA) evidence.selected.resolvedVA = selected.resolvedVA;
     }
-    std::sort(imports.begin(), imports.end(), [](const auto& a, const auto& b) {
-        if (a.slotVA != b.slotVA) return a.slotVA < b.slotVA;
-        return lower(a.dll) < lower(b.dll);
-    });
-    imports.erase(std::unique(imports.begin(), imports.end(), [](const auto& a, const auto& b) {
-        return a.slotVA == b.slotVA;
-    }), imports.end());
     std::vector<ImportRun> runs;
-    for (const auto& im : imports) {
+    for (const auto& [address, evidence] : slots) {
+        if (evidence.rejected) continue;
+        const auto& im = evidence.selected;
         const uint32_t slot = static_cast<uint32_t>(im.slotVA - o.runtimeImageBase);
         if (runs.empty() || lower(runs.back().dll) != lower(im.dll) ||
             runs.back().imports.back().slotVA + ptr != im.slotVA) {
@@ -578,11 +864,102 @@ std::vector<ImportRun> makeRuns(const PeUnpackOptions& o, const Header& h,
     return runs;
 }
 
+// Windows uses the IAT directory when changing import-page protections. A
+// min/max span across unrelated sections can make writable data read-only or
+// remove code execution rights, as demonstrated by authored loader fixtures.
+// Thunks already in proven writable pages need no such range.
+bool importIatRange(const std::vector<uint8_t>& work, const std::vector<Sec>& secs,
+                    const Header& h, const std::vector<ExistingImportDesc>& existing,
+                    const std::vector<ImportRun>& runs, uint32_t& iatRva,
+                    uint32_t& iatSize, PeUnpackResult& r) {
+    constexpr uint32_t read = 0x40000000u, write = 0x80000000u, execute = 0x20000000u;
+    const uint32_t ptr = h.is64 ? 8u : 4u;
+    auto owner = [&](uint32_t start, uint64_t size) -> const Sec* {
+        if (!size || start >= h.sizeImage || size > h.sizeImage - start ||
+            !mappedSpan(work, start, size)) return nullptr;
+        const Sec* found = nullptr;
+        for (const Sec& s : secs) {
+            if (start < s.rva) continue;
+            const uint64_t offset = static_cast<uint64_t>(start) - s.rva;
+            if (offset > s.copySize || size > static_cast<uint64_t>(s.copySize) - offset) continue;
+            if (found) return nullptr;
+            found = &s;
+        }
+        return found;
+    };
+    auto pageOwner = [&](uint32_t start, uint64_t size) -> const Sec* {
+        const Sec* s = owner(start, size);
+        if (!s || !(s->characteristics & read)) return nullptr;
+        const uint64_t firstPage = start & ~(static_cast<uint64_t>(kPageSize) - 1);
+        uint64_t pageEnd = 0, sectionEnd = 0;
+        if (firstPage < s->rva || firstPage < h.sizeHeaders ||
+            !alignUp(static_cast<uint64_t>(start) + size, kPageSize, pageEnd) ||
+            !alignUp(static_cast<uint64_t>(s->rva) + std::max(s->virtualSize, s->oldRawSize),
+                     kPageSize, sectionEnd) || pageEnd > sectionEnd || pageEnd > h.sizeImage)
+            return nullptr;
+        for (const Sec& other : secs) {
+            if (&other == s) continue;
+            const uint64_t otherEnd = static_cast<uint64_t>(other.rva) +
+                                     std::max(other.virtualSize, other.oldRawSize);
+            if (otherEnd > firstPage && other.rva < pageEnd) return nullptr;
+        }
+        return s;
+    };
+    uint32_t requiredStart = UINT32_MAX;
+    uint64_t requiredEnd = 0;
+    auto include = [&](uint32_t start, size_t count) {
+        if (count > kMaxImports || (start & (ptr - 1))) return false;
+        const uint64_t size = (static_cast<uint64_t>(count) + 1) * ptr;
+        // The terminating slot must also be captured in one section, even when
+        // a separate descriptor uses that slot as its own first thunk.
+        const Sec* s = pageOwner(start, size);
+        if (!s || !(s->characteristics & read)) return false;
+        if (!(s->characteristics & write)) {
+            requiredStart = std::min(requiredStart, start);
+            requiredEnd = std::max(requiredEnd, static_cast<uint64_t>(start) + size);
+        }
+        return true;
+    };
+    bool valid = true;
+    for (const auto& d : existing) valid = include(d.firstThunk, d.thunkCount) && valid;
+    for (const auto& run : runs) valid = include(run.firstThunk, run.imports.size()) && valid;
+    if (!valid) {
+        issue(r, PeUnpackSeverity::Warning, "import-iat-backing",
+              "Observed imports were not rebuilt because an IAT run or its terminating slot lacks unambiguous captured section and page ownership.");
+        return false;
+    }
+    uint32_t originalRva = 0, originalSize = 0;
+    dataDir(work, h, 12, originalRva, originalSize);
+    const Sec* originalOwner = !(originalRva & (ptr - 1)) && !(originalSize & (ptr - 1))
+        ? pageOwner(originalRva, originalSize) : nullptr;
+    if (originalOwner && (requiredStart == UINT32_MAX ||
+        (originalRva <= requiredStart && static_cast<uint64_t>(originalRva) + originalSize >= requiredEnd))) {
+        iatRva = originalRva;
+        iatSize = originalSize;
+        return true;
+    }
+    iatRva = iatSize = 0;
+    if (requiredStart == UINT32_MAX) return true;
+    const uint64_t size = requiredEnd - requiredStart;
+    const Sec* requiredOwner = pageOwner(requiredStart, size);
+    if (h.physicalDirs <= 12 || !requiredOwner ||
+        (requiredOwner->characteristics & (read | write | execute)) != read) {
+        issue(r, PeUnpackSeverity::Warning, "import-iat-protection",
+              "Observed imports were not rebuilt because their non-writable IAT pages cannot be covered by one bounded read-only, non-executable section without changing unrelated page protections.");
+        return false;
+    }
+    iatRva = requiredStart;
+    iatSize = static_cast<uint32_t>(size);
+    return true;
+}
+
 bool addImportSection(std::vector<uint8_t>& work, std::vector<Sec>& secs, Header& h,
                       const PeUnpackOptions& o, PeUnpackResult& r) {
     const std::vector<ExistingImportDesc> existing = existingImportDescriptors(work, h, secs);
     std::vector<ImportRun> runs = makeRuns(o, h, work, secs, existing, r);
     if (runs.empty()) return true;
+    uint32_t iatRva = 0, iatSize = 0;
+    if (!importIatRange(work, secs, h, existing, runs, iatRva, iatSize, r)) return false;
     if (h.physicalDirs < 2) {
         issue(r, PeUnpackSeverity::Warning, "import-no-directory-room",
               "Observed imports could not be rebuilt because the optional header has no import-directory slot.");
@@ -706,27 +1083,17 @@ bool addImportSection(std::vector<uint8_t>& work, std::vector<Sec>& secs, Header
     const uint64_t dd = static_cast<uint64_t>(h.dirOff) + 8;
     put<uint32_t>(work, dd, sectionRva);
     put<uint32_t>(work, dd + 4, static_cast<uint32_t>((existing.size() + runs.size() + 1) * 20));
-    uint32_t minIat = UINT32_MAX;
-    uint64_t maxIat = 0;
-    for (const auto& d : existing) {
-        minIat = std::min(minIat, d.firstThunk);
-        maxIat = std::max(maxIat, static_cast<uint64_t>(d.firstThunk) +
-                         static_cast<uint64_t>(d.thunkCount + 1) * ptr);
-    }
     for (const auto& run : runs) {
-        minIat = std::min(minIat, run.firstThunk);
-        maxIat = std::max(maxIat, static_cast<uint64_t>(run.firstThunk) +
-                         static_cast<uint64_t>(run.imports.size() + 1) * ptr);
         r.repairs.importsRebuilt += static_cast<uint32_t>(run.imports.size());
     }
-    if (h.physicalDirs > 12 && minIat != UINT32_MAX && maxIat <= UINT32_MAX && maxIat >= minIat) {
-        if (h.numberDirs < 13) {
+    if (h.physicalDirs > 12) {
+        if (iatSize && h.numberDirs < 13) {
             h.numberDirs = 13;
             put<uint32_t>(work, h.is64 ? h.opt + 108 : h.opt + 92, h.numberDirs);
         }
         const uint64_t iatdd = static_cast<uint64_t>(h.dirOff) + 12 * 8ull;
-        put<uint32_t>(work, iatdd, minIat);
-        put<uint32_t>(work, iatdd + 4, static_cast<uint32_t>(maxIat - minIat));
+        put<uint32_t>(work, iatdd, iatRva);
+        put<uint32_t>(work, iatdd + 4, iatSize);
     }
     r.repairs.importRunsRebuilt = static_cast<uint32_t>(runs.size());
     return true;
@@ -737,23 +1104,47 @@ bool diskLayout(const std::vector<uint8_t>& work, const Header& h,
     uint64_t headers = 0;
     const uint64_t minHeaders = static_cast<uint64_t>(h.sec) + h.sectionCount * 40ull;
     if (!alignUp(std::max<uint64_t>(h.sizeHeaders, minHeaders), h.fileAlign, headers) || headers > kMaxCapture) return false;
-    uint64_t cursor = headers;
+    const bool flatImageLayout = h.sectionAlign < kPageSize;
+    // Flat mappings also retain captured bytes after the final section, up to
+    // the original SizeOfImage. Check the full output budget before allocation.
+    uint64_t cursor = flatImageLayout ? std::max<uint64_t>(headers, h.sizeImage) : headers;
+    if (cursor > kMaxCapture) return false;
+    if (flatImageLayout)
+        issue(r, PeUnpackSeverity::Info, "low-alignment-layout",
+              "Sub-page section alignment retains section RVAs as file offsets and materializes their full mapped extents.");
     for (Sec& s : secs) {
-        uint32_t used = s.copySize;
-        if (o.trimZeroTails && used && mappedSpan(work, s.rva, used)) {
+        // Sub-page-aligned images have a flat file/memory layout. Windows also
+        // requires raw backing for their virtual zero tails; merely retaining
+        // PointerToRawData == RVA with a zero raw size is insufficient.
+        uint32_t used = flatImageLayout ? std::max(s.virtualSize, s.oldRawSize) : s.copySize;
+        if (!flatImageLayout && o.trimZeroTails && used && mappedSpan(work, s.rva, used)) {
             while (used && work[static_cast<size_t>(s.rva) + used - 1] == 0) --used;
         }
         uint64_t raw = 0;
         if (used && (!alignUp(used, h.fileAlign, raw) || raw > UINT32_MAX)) return false;
-        if (cursor > UINT32_MAX || cursor + raw > kMaxCapture) return false;
-        s.newRawOff = used ? static_cast<uint32_t>(cursor) : 0;
+        const uint64_t rawOffset = flatImageLayout ? s.rva : (used ? cursor : 0);
+        if (rawOffset > UINT32_MAX || rawOffset + raw > kMaxCapture) return false;
+        s.newRawOff = static_cast<uint32_t>(rawOffset);
         s.newRawSize = static_cast<uint32_t>(raw);
-        cursor += raw;
+        // Raw size can exceed VirtualSize (including a zero VirtualSize).
+        // Removing zero bytes from disk must not remove their mapped storage:
+        // loader data, TLS templates and index slots can still address it.
+        const uint32_t originalSpan = std::max(s.virtualSize, s.oldRawSize);
+        if (originalSpan > std::max(s.virtualSize, s.newRawSize)) {
+            s.virtualSize = originalSpan;
+            issue(r, PeUnpackSeverity::Info, "section-span-preserved",
+                  std::string("Section ") + s.name +
+                  " retains its original mapped extent as virtual zero-filled storage after raw-data trimming.");
+        }
+        cursor = std::max(cursor, rawOffset + raw);
     }
     r.image.assign(static_cast<size_t>(cursor), 0);
-    const size_t headerCopy = std::min<size_t>(r.image.size(), std::min<size_t>(work.size(), static_cast<size_t>(headers)));
-    std::copy_n(work.begin(), headerCopy, r.image.begin());
-    uint64_t imageEnd = headers;
+    // In a flat image, captured inter-section bytes remain mapped at their
+    // file offsets too. Preserve them rather than manufacturing zero gaps.
+    const size_t initialCopy = std::min<size_t>(r.image.size(), std::min<size_t>(work.size(),
+        flatImageLayout ? work.size() : static_cast<size_t>(headers)));
+    std::copy_n(work.begin(), initialCopy, r.image.begin());
+    uint64_t imageEnd = flatImageLayout ? std::max<uint64_t>(headers, h.sizeImage) : headers;
     uint64_t codeSize = 0, initializedSize = 0, uninitializedSize = 0;
     for (const Sec& s : secs) {
         put<uint32_t>(r.image, s.headerOff + 8, s.virtualSize);
@@ -791,6 +1182,7 @@ std::string makeReport(const PeUnpackResult& r) {
     std::ostringstream s;
     s << "DisasmStudio adaptive PE unpack report\n"
       << "result: " << (r.success ? "reconstructed" : "failure artifact only") << "\n"
+      << "runtime startup: UNVERIFIED (PE structure and entry selection do not verify a fresh launch)\n"
       << "architecture: " << (r.is64 ? "PE32+" : "PE32") << "\n"
       << "preferred base: 0x" << std::hex << r.preferredImageBase << "\n"
       << "output base: 0x" << r.outputImageBase << "\n"
@@ -890,6 +1282,7 @@ PeUnpackResult RebuildMappedPe(const std::vector<uint8_t>& mappedImage,
     }
 
     bool normalized = false;
+    LoadConfigRelocationProof loadConfigProof;
     if (options.normalizeRelocations) {
         if (options.runtimeImageBase == h.preferredBase) {
             // No relocation mutation is required, so avoid an image-sized
@@ -900,7 +1293,7 @@ PeUnpackResult RebuildMappedPe(const std::vector<uint8_t>& mappedImage,
             // Normalize transactionally so runtime-base fallback never retains a
             // half-normalized image.
             std::vector<uint8_t> relocated = work;
-            normalized = normalizeRelocs(relocated, h, options.runtimeImageBase, r);
+            normalized = normalizeRelocs(relocated, h, options.runtimeImageBase, r, loadConfigProof);
             if (normalized) work.swap(relocated);
             else r.repairs.relocationEntriesNormalized = 0;
         }
@@ -914,7 +1307,8 @@ PeUnpackResult RebuildMappedPe(const std::vector<uint8_t>& mappedImage,
         if (get(work, h.opt + 70, dllChars)) put<uint16_t>(work, h.opt + 70, static_cast<uint16_t>(dllChars & ~0x40u));
     }
     if (options.restoreIntactImports) restoreImports(work, h, secs, r);
-    if (options.repairLoadConfig) repairLoadConfig(work, h, options.runtimeImageBase, r.outputImageBase, r);
+    if (options.repairLoadConfig) repairLoadConfig(work, h, options.runtimeImageBase, r.outputImageBase,
+                                                loadConfigProof, r);
 
     if (options.rebuildObservedImports && !options.observedImports.empty()) {
         // The synthetic section also rewrites live IAT slots. Stage every byte
@@ -923,11 +1317,15 @@ PeUnpackResult RebuildMappedPe(const std::vector<uint8_t>& mappedImage,
         std::vector<uint8_t> importWork = work;
         std::vector<Sec> importSecs = secs;
         Header importHeader = h;
+        const uint32_t previousImports = r.repairs.importsRebuilt;
+        const uint32_t previousRuns = r.repairs.importRunsRebuilt;
         if (addImportSection(importWork, importSecs, importHeader, options, r)) {
             work.swap(importWork);
             secs.swap(importSecs);
             h = importHeader;
         } else {
+            r.repairs.importsRebuilt = previousImports;
+            r.repairs.importRunsRebuilt = previousRuns;
             issue(r, PeUnpackSeverity::Warning, "imports-partial", "The PE was dumped, but observed-import reconstruction was incomplete.");
         }
     }
@@ -968,6 +1366,7 @@ PeUnpackResult RebuildMappedPe(const std::vector<uint8_t>& mappedImage,
         issue(r, PeUnpackSeverity::Error, "disk-layout", "The rebuilt disk layout would overflow a PE field or the safety cap.");
         r.report = makeReport(r); return r;
     }
+    diagnoseRetainedTls(work, h, secs, r);
     r.success = true;
     r.repairs.failureArtifactOnly = false;
     r.report = makeReport(r);

@@ -11,6 +11,7 @@ public:
     bool beginOut(DebugThreadIdentity thread,uint64_t capturedStackPointer) noexcept {return begin(thread,capturedStackPointer,StepExecutionPhase::SeekingFrameExit);}
     explicit operator bool() const noexcept {return owner_.has_value();}
     bool matches(DebugThreadIdentity thread) const noexcept {return owner_ && *owner_==thread;}
+    std::optional<DebugThreadIdentity> thread() const noexcept {return owner_;}
     StepExecutionPhase phase() const noexcept {return phase_;}
     bool single() const noexcept {return phase_==StepExecutionPhase::SingleInstruction;}
     bool seeking() const noexcept {return phase_==StepExecutionPhase::SeekingFrameExit;}

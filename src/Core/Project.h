@@ -145,8 +145,9 @@ struct PjDataOverride {
 struct ProjectAnalysisOverrides {
     std::vector<PjFunctionOverride> functions;
     std::vector<PjDataOverride>     data;
+    TypeRegistry types;
 
-    bool empty() const { return functions.empty() && data.empty(); }
+    bool empty() const { return functions.empty() && data.empty() && types.empty(); }
 };
 
 // Make `cur` (the bytes currently at [va, va+cur.size()), as read from the patched
@@ -259,7 +260,7 @@ struct ProjectState {
     }
 
     ProjectAnalysisOverrides analysisOverrides() const {
-        return { functionOverrides, dataOverrides };
+        return { functionOverrides, dataOverrides, typeRegistry };
     }
 };
 

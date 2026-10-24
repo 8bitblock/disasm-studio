@@ -1,7 +1,10 @@
 #include "SignatureScanService.h"
 #include "FunctionAnalyzer.h"
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 
 namespace ds {
@@ -10,6 +13,46 @@ constexpr size_t kResultCap=4096, kHealthCountCap=100000, kScanChunk=4u<<20;
 static bool parsePattern(const std::string& in,SigPattern& pat) { return ParseSignature(in,pat); }
 static std::string healthFromCount(int count) {
     return count<0 ? "malformed" : count==0 ? "none" : count==1 ? "unique" : "multiple";
+}
+static bool librarySourceCurrent(const BinaryFile& binary, std::stop_token stop,
+                                 std::string& error) {
+    // Learning writes durable analyst metadata. Check the pristine disk identity
+    // on the worker, then decode the owned snapshot (including its active patches).
+    const std::u8string sourcePath(binary.path().begin(), binary.path().end());
+    std::ifstream input(std::filesystem::path(sourcePath), std::ios::binary);
+    if (!input) {
+        error = "the source file could not be reopened before learning";
+        return false;
+    }
+    uint64_t hash = 1469598103934665603ull;
+    size_t total = 0;
+    std::array<char, 64u * 1024u> chunk{};
+    while (!stop.stop_requested()) {
+        input.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        const auto count = static_cast<size_t>(input.gcount());
+        if (count > binary.bytes().size() - total) {
+            error = "the source file changed while the learning request was queued";
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            hash ^= static_cast<uint8_t>(chunk[i]);
+            hash *= 1099511628211ull;
+        }
+        total += count;
+        if (input.eof()) break;
+        if (!input) {
+            error = "the source file could not be read completely before learning";
+            return false;
+        }
+    }
+    if (stop.stop_requested()) return false;
+    hash ^= total;
+    hash *= 1099511628211ull;
+    if (total != binary.bytes().size() || hash != binary.contentHash()) {
+        error = "the source file changed while the learning request was queued";
+        return false;
+    }
+    return true;
 }
 static bool loadWorkerImage(const SignatureScanService::Image& spec,
     const SignatureScanService::Reader& reader, BinaryFile& mapped,
@@ -330,17 +373,12 @@ SignatureScanService::WorkerResult SignatureScanService::execute(
                 progress,
                 [&](size_t offset) {
                     uint64_t address = 0;
-                    if (binary.offsetToVA(offset, address)) {
-                        result.results.push_back({ address, patternText,
-                                                   binary.path(), false });
-                    }
+                    const bool hasVA = binary.offsetToVA(offset, address);
+                    result.results.push_back({ address, patternText,
+                        binary.path(), false, offset, true, hasVA });
                     return !stop.stop_requested() &&
                            result.results.size() <= kResultCap;
-                }, limitReached,
-                [&](size_t offset) {
-                    uint64_t address = 0;
-                    return binary.offsetToVA(offset, address);
-                });
+                }, limitReached);
             if (stop.stop_requested()) return result;
             result.truncated = result.results.size() > kResultCap || limitReached;
             if (result.results.size() > kResultCap)
@@ -425,8 +463,11 @@ SignatureScanService::WorkerResult SignatureScanService::execute(
                 if (stop.stop_requested()) return result;
                 result.functions.reserve(discovered.size());
                 for (const DiscoveredFunction& function : discovered) {
+                    const bool complete = !function.ownershipTruncated && function.chunks.size() == 1 &&
+                        function.chunks.front().address == function.address &&
+                        function.chunks.front().size == function.size;
                     result.functions.push_back(
-                        { function.address, function.name, function.size });
+                        { function.address, function.name, function.size, complete });
                 }
                 result.summary = analyzer.lastSummary();
                 result.truncated = result.summary.find("truncated") != std::string::npos;
@@ -434,6 +475,57 @@ SignatureScanService::WorkerResult SignatureScanService::execute(
             }
         }
 
+        break;
+    }
+    case WorkerKind::LibraryCapture: {
+        if (spec.mapped || !spec.snapshot) {
+            result.error = "Learning requires an owned disk-backed FILE image.";
+            break;
+        }
+        BinaryFile mapped;
+        const BinaryFile* captured = nullptr;
+        const auto progress = [](uint64_t, uint64_t) {};
+        if (loadWorkerImage(spec, reader, mapped, captured, stop, progress, result.error, result.moduleValidationUnavailable)) {
+            const auto& binary = *captured;
+            if (!librarySourceCurrent(binary, stop, result.error)) break;
+            const uint64_t address = input.codeAddress;
+            const uint32_t size = input.codeSize;
+            size_t available = 0;
+            const uint8_t* bytes = binary.ptrFromVA(address, available);
+            bool executable = false;
+            for (const auto& section : binary.sections()) {
+                if (!section.executable || section.virtualAddress > UINT64_MAX - binary.imageBase()) continue;
+                const uint64_t base = binary.imageBase() + section.virtualAddress;
+                const uint64_t backed = std::min(section.rawSize, section.virtualSize);
+                if (address >= base && address - base < backed && size <= backed - (address - base)) {
+                    executable = true;
+                    break;
+                }
+            }
+            auto decoder = reader.decoder ? reader.decoder(spec.decoder) : nullptr;
+            if (!size || size > LibraryCodeMaxBodyBytes || !bytes || available < size || !executable) {
+                result.error = "Learning requires one fully FILE-backed executable function of at most 4096 bytes.";
+            } else if (!decoder || !decoder->ready()) {
+                result.error = "The captured FILE decoder is unavailable.";
+            } else {
+                std::vector<Instruction> instructions;
+                size_t offset = 0;
+                while (offset < size && !stop.stop_requested()) {
+                    Instruction instruction;
+                    if (!decoder->decodeOne(bytes + offset, size - offset, address + offset, instruction) ||
+                        !instruction.length || instruction.length > size - offset) break;
+                    offset += instruction.length;
+                    instructions.push_back(std::move(instruction));
+                }
+                if (stop.stop_requested()) return result;
+                if (ValidateLibraryCodeCapture(spec.decoder.arch, address, size, instructions, result.error)) {
+                    input.codeSignature.bytes.assign(bytes, bytes + size);
+                    result.error = ValidateLibraryCodeSignature(input.codeSignature);
+                    if (result.error.empty()) result.learnedCode = std::move(input.codeSignature);
+                }
+            }
+        }
+        state->done.store(1, std::memory_order_release);
         break;
     }
     case WorkerKind::None: result.failure = WorkerResult::Failure::Invalid; break;
@@ -455,6 +547,11 @@ bool SignatureScanService::inputFits(const Request& input) const noexcept {
         !add(input.image.label.capacity()) || !add(1) ||
         !add(input.patterns.capacity(),sizeof(std::string)) ||
         !add(input.image.patches.capacity(),sizeof(PjPatch))) return false;
+    const auto& code = input.codeSignature;
+    if (!add(code.functionName.capacity()) || !add(code.library.capacity()) ||
+        !add(code.variant.capacity()) || !add(code.abi.capacity()) ||
+        !add(code.provenance.capacity()) || !add(code.sourceHash.capacity()) ||
+        !add(code.bytes.capacity()) || !add(code.mask.capacity())) return false;
     for (const auto& text:input.patterns) if(!add(text.capacity())||!add(1))return false;
     for (const auto& patch:input.image.patches)
         if(!add(patch.orig.capacity())||!add(patch.bytes.capacity()))return false;
@@ -467,7 +564,10 @@ bool SignatureScanService::submit(Request input) noexcept {
     try {
         static_assert(std::is_nothrow_move_constructible_v<Request>);
         static_assert(std::is_nothrow_move_constructible_v<WorkerResult>);
-        if (!input.request || input.kind<WorkerKind::StaticScan || input.kind>WorkerKind::Functions) return false;
+        if (!input.request || input.kind<WorkerKind::StaticScan || input.kind>WorkerKind::LibraryCapture) return false;
+        if (input.kind == WorkerKind::LibraryCapture &&
+            (!input.codeSize || input.codeSize > LibraryCodeMaxBodyBytes || input.image.mapped ||
+             input.codeSignature.arch != input.image.decoder.arch)) return false;
         if (input.patternText.size()>32767 || input.patterns.size()>1024) return false;
         size_t patternBytes=0;
         for (const auto& text : input.patterns) {
@@ -483,6 +583,7 @@ bool SignatureScanService::submit(Request input) noexcept {
         owner.mappedOwner=input.image.mappedOwner;
         owner.livePid=input.target.pid; owner.liveGeneration=input.target.sessionGeneration;
         uint64_t total=input.kind==WorkerKind::Functions ? 3 : input.image.mappedSize;
+        if (input.kind == WorkerKind::LibraryCapture) total = 1;
         if (input.kind==WorkerKind::Health) total=saturatingMultiply(total,input.patterns.size());
         state->total.store(std::max<uint64_t>(1,total));
         Prepared next{std::move(input),state};

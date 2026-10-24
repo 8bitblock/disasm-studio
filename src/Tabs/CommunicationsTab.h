@@ -34,10 +34,12 @@ public:
 
 private:
     void refreshProcesses();
+    void pumpProcesses();
     void renderProcesses(AppContext& ctx);
     void renderModules();
     void renderConnections(AppContext& ctx);
     void renderJdwp(AppContext& ctx);         // Java debug (JDWP) console
+    void renderManaged(AppContext& ctx);      // .NET / C# source debugger
     void renderJdwpConsole(AppContext& ctx, const JdwpSnapshot& snap);
     void renderGameMaker(AppContext& ctx);
     void renderGameMakerSession(AppContext& ctx, const DbgSnapshot& native,
@@ -67,6 +69,8 @@ private:
     void connectionWorkerLoop(std::stop_token stop);
 
     ProcessManager           pm_;
+    ProcessCatalog           processCatalog_;
+    std::string              processStatus_;
     std::vector<ProcessInfo> procs_;
     std::vector<ModuleInfo>  mods_;
     bool                     enumerated_ = false;
@@ -85,13 +89,13 @@ private:
     bool                     connShowTcp_ = true;
     bool                     connShowUdp_ = true;
     char                     connFilter_[96] = "";
-    char filter_[64] = "";
+    char filter_[160] = "";
 
     // Communications is the single home for process attach, system-wide network
     // activity, and JVM/JDWP work.  Keeping these as internal workspaces matches
     // the fixed nine-section shell and avoids spending permanent top-level
     // navigation on a second communications surface.
-    int                      workspaceView_ = 0; // 0 native, 1 network, 2 Java/JDWP, 3 GameMaker
+    int                      workspaceView_ = 0; // 0 native, 1 network, 2 Java/JDWP, 3 GameMaker, 4 .NET/C#
     float                    processPaneWidth_ = 0.0f;
     std::string              gmlStatus_;
     bool                     gmlAllowUnverified_ = false; // explicit opt-in for a discovered adapter
@@ -143,6 +147,34 @@ private:
     std::shared_ptr<const std::vector<JdwpClassRow>> jdwpClassesRef_;
     std::string jdwpFilterCache_ = "\x01";         // never matches a real filter initially
     std::vector<int> jdwpFiltered_;                // indices into *jdwpClassesRef_
+
+    // Managed source debugging stays inside Communications. Adapter work,
+    // source reads and protocol traffic belong to ManagedDebugger's worker.
+    struct ManagedBreakpointDraft {
+        std::string path;
+        std::vector<int> lines;
+    };
+    char managedAdapterPath_[2048] = "";
+    char managedProgram_[2048] = "";
+    char managedCwd_[2048] = "";
+    char managedArgs_[8192] = "";
+    char managedBreakpointPath_[2048] = "";
+    int managedPid_ = 0;
+    int managedBreakpointLine_ = 1;
+    bool managedAttachMode_ = false;
+    bool managedStopAtEntry_ = true;
+    bool managedHadActiveSession_ = false;
+    std::vector<ManagedBreakpointDraft> managedBreakpointDrafts_;
+    std::string managedUiStatus_;
+    uint64_t managedSeenSession_ = 0;
+    uint64_t managedSeenStop_ = 0;
+    int managedSelectedFrame_ = 0;
+    int managedRequestedView_ = -1;
+    std::vector<int> managedVariableParents_;
+    std::string managedVariableLocation_;
+    std::string managedSourceCache_;
+    std::vector<size_t> managedSourceLineOffsets_;
+    bool managedSourceScrollToLine_ = false;
 };
 
 } // namespace ds

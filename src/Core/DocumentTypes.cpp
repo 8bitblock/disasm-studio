@@ -29,6 +29,9 @@ size_t storage(const TypeDefinition& type) {
     return bytes;
 }
 size_t storage(const TypeApplication& value) { return value.name.capacity() + 1; }
+size_t storage(const TypeBinding& value) { return value.name.capacity() + value.location.capacity() + 2; }
+size_t storage(const TypeFunctionApplication&) { return 0; }
+size_t storage(const TypeVariableAnnotation& value) { return value.name.capacity() + value.registerName.capacity() + 2; }
 template<class Row> size_t storage(const std::vector<Change<Row>>& rows) {
     size_t bytes = rows.capacity() * sizeof(Change<Row>);
     for (const auto& row : rows) {
@@ -39,7 +42,8 @@ template<class Row> size_t storage(const std::vector<Change<Row>>& rows) {
 }
 template<class Row, class Key> void changes(const std::vector<Row>& before,
     const std::vector<Row>& after, std::vector<Change<Row>>& out, Key key) {
-    std::unordered_map<uint64_t,size_t> indices; indices.reserve(before.size());
+    using KeyType = std::decay_t<decltype(key(std::declval<const Row&>()))>;
+    std::unordered_map<KeyType,size_t> indices; indices.reserve(before.size());
     for (size_t i=0;i<before.size();++i) indices.emplace(key(before[i]),i);
     std::vector<bool> retained(before.size(),false);
     for (size_t i=0;i<after.size();++i) {
@@ -110,6 +114,19 @@ void validate(const TypeRegistry& registry,const BinaryFile& image,bool allBacke
         if(found==types.end()||!image.ptrFromVA(application.address,available)||found->second->sizeBytes>available)
             throw std::invalid_argument("The complete type must fit in backed FILE memory at each applied location.");
     }
+    if (allBacked) {
+        const auto requireLocation = [&](uint64_t address) {
+            size_t available = 0;
+            if (!image.ptrFromVA(address, available) || !available)
+                throw std::invalid_argument("The annotated function or instruction must have backed FILE memory.");
+        };
+        for (const auto& binding : registry.bindings) {
+            requireLocation(binding.functionVA);
+            if (binding.definitionValid) requireLocation(binding.definitionVA);
+        }
+        for (const auto& function : registry.functions) requireLocation(function.address);
+        for (const auto& variable : registry.variables) requireLocation(variable.functionAddress);
+    }
 }
 void presets(TypeRegistry& registry) {
     constexpr const char* names[]={"uint8_t","uint16_t","uint32_t","uint64_t","int8_t","int16_t","int32_t","int64_t","float32","float64"};
@@ -128,6 +145,9 @@ struct PreparedDocumentTypes::State {
     DocumentEditTicket ticket;
     PreparedRows<TypeDefinition> types;
     PreparedRows<TypeApplication> applications;
+    PreparedRows<TypeBinding> bindings;
+    PreparedRows<TypeFunctionApplication> functions;
+    PreparedRows<TypeVariableAnnotation> variables;
     std::list<DocumentProjectEdit> history;
     std::optional<ProjectState> durableSnapshot;
     std::string staleError="The project changed. Review the current document and retry the Types edit.";
@@ -137,7 +157,10 @@ struct PreparedDocumentTypes::State {
     bool replay=false,redo=false,barrier=false;
     bool prepare(const TypeRegistry& registry,const DocumentProjectEdit& edit,bool forward) {
         return types.prepare(registry.types,edit.typeChanges,forward,kMaxTypeDefinitions)&&
-            applications.prepare(registry.applications,edit.typeApplicationChanges,forward,kMaxTypeApplications);
+            applications.prepare(registry.applications,edit.typeApplicationChanges,forward,kMaxTypeApplications)&&
+            bindings.prepare(registry.bindings,edit.typeBindingChanges,forward,kMaxTypeBindings)&&
+            functions.prepare(registry.functions,edit.typeFunctionChanges,forward,kMaxTypeFunctionApplications)&&
+            variables.prepare(registry.variables,edit.typeVariableChanges,forward,kMaxTypeVariableAnnotations);
     }
     TypeRegistry prospective(const TypeRegistry& registry)const {
         TypeRegistry result;
@@ -145,6 +168,12 @@ struct PreparedDocumentTypes::State {
         else result.types=registry.types;
         if(applications.changed) {result.applications.reserve(applications.rows.size());for(size_t i=0;i<applications.rows.size();++i)result.applications.push_back(applications.get(i,registry.applications));}
         else result.applications=registry.applications;
+        if(bindings.changed) {result.bindings.reserve(bindings.rows.size());for(size_t i=0;i<bindings.rows.size();++i)result.bindings.push_back(bindings.get(i,registry.bindings));}
+        else result.bindings=registry.bindings;
+        if(functions.changed) {result.functions.reserve(functions.rows.size());for(size_t i=0;i<functions.rows.size();++i)result.functions.push_back(functions.get(i,registry.functions));}
+        else result.functions=registry.functions;
+        if(variables.changed) {result.variables.reserve(variables.rows.size());for(size_t i=0;i<variables.rows.size();++i)result.variables.push_back(variables.get(i,registry.variables));}
+        else result.variables=registry.variables;
         return result;
     }
 };
@@ -168,6 +197,10 @@ PreparedDocumentTypes DocumentContext::prepareTypesEdit(const DocumentEditTicket
             throw std::invalid_argument("The Types definition exceeds the existing name or member limits.");
         if(const auto* apply=std::get_if<ApplyDocumentType>(&command);apply&&apply->name.size()>96)
             throw std::invalid_argument("The global name exceeds the existing 96-byte identifier limit.");
+        if(const auto* upsert=std::get_if<UpsertDocumentTypeMetadata>(&command);upsert&&upsert->definition&&!bounded(*upsert->definition))
+            throw std::invalid_argument("The Types definition exceeds the existing name or member limits.");
+        if(const auto* replace=std::get_if<ReplaceDocumentTypeMetadata>(&command);replace&&!ValidateTypeRegistry(replace->registry))
+            throw std::invalid_argument("The proposed Types metadata is invalid or exceeds its limits.");
         std::string validation;
         if(!ValidateTypeRegistry(project_.typeRegistry,&validation))throw std::invalid_argument(validation);
         TypeRegistry proposed=project_.typeRegistry;
@@ -183,6 +216,20 @@ PreparedDocumentTypes DocumentContext::prepareTypesEdit(const DocumentEditTicket
                 TypeApplication row{value.address.value(),value.type,value.name};
                 if(found==proposed.applications.end()) {if(proposed.applications.size()==kMaxTypeApplications)throw std::invalid_argument("Type application limit exceeded.");proposed.applications.push_back(std::move(row));}
                 else *found=std::move(row);
+            } else if constexpr(std::is_same_v<T,UpsertDocumentTypeMetadata>) {
+                if(value.definition) {
+                    if(auto* old=FindType(proposed,value.definition->id))*old=*value.definition;
+                    else proposed.types.push_back(*value.definition);
+                    if(!RecomputeTypeArraySizes(proposed,&validation))throw std::invalid_argument(validation);
+                }
+                if(value.binding) {
+                    const auto found=std::find_if(proposed.bindings.begin(),proposed.bindings.end(),[&](const auto& row){return row.id==value.binding->id;});
+                    if(found==proposed.bindings.end())proposed.bindings.push_back(*value.binding);
+                    else *found=*value.binding;
+                }
+            } else if constexpr(std::is_same_v<T,ReplaceDocumentTypeMetadata>) {
+                proposed=value.registry;
+                if(!RecomputeTypeArraySizes(proposed,&validation))throw std::invalid_argument(validation);
             } else {
                 const auto found=std::find(proposed.applications.begin(),proposed.applications.end(),value.expected);
                 if(found==proposed.applications.end())throw std::invalid_argument("The selected type application changed; select it again before removing it.");
@@ -190,12 +237,19 @@ PreparedDocumentTypes DocumentContext::prepareTypesEdit(const DocumentEditTicket
             }
         },command);
         const auto* applied=std::get_if<ApplyDocumentType>(&command);
-        validate(proposed,binary_,std::holds_alternative<UpsertDocumentTypeDefinition>(command),
+        validate(proposed,binary_,std::holds_alternative<UpsertDocumentTypeDefinition>(command)||
+            std::holds_alternative<UpsertDocumentTypeMetadata>(command)||
+            std::holds_alternative<ReplaceDocumentTypeMetadata>(command),
             applied?std::optional<uint64_t>(applied->address.value()):std::nullopt);
         prepared.state_=std::make_unique<PreparedDocumentTypes::State>();auto& state=*prepared.state_;state.ticket=ticket;
         DocumentProjectEdit edit;edit.kind=DocumentEditKind::Types;edit.typesTransaction=true;edit.label=std::move(label);
         changes(project_.typeRegistry.types,proposed.types,edit.typeChanges,[](const auto& row){return row.id;});
         changes(project_.typeRegistry.applications,proposed.applications,edit.typeApplicationChanges,[](const auto& row){return row.address;});
+        changes(project_.typeRegistry.bindings,proposed.bindings,edit.typeBindingChanges,[](const auto& row){return row.id;});
+        changes(project_.typeRegistry.functions,proposed.functions,edit.typeFunctionChanges,[](const auto& row){return row.address;});
+        changes(project_.typeRegistry.variables,proposed.variables,edit.typeVariableChanges,[](const auto& row){
+            return std::to_string(row.functionAddress)+":"+std::to_string(static_cast<unsigned>(row.kind))+":"+
+                row.registerName+":"+std::to_string(row.offset);});
         if(!state.prepare(project_.typeRegistry,edit,true))throw std::invalid_argument("The type registry changed during preparation.");
         if(durable) {
             // Construct the destination during preparation, then use the
@@ -204,11 +258,13 @@ PreparedDocumentTypes DocumentContext::prepareTypesEdit(const DocumentEditTicket
             *state.durableSnapshot=saveSnapshot();
             state.durableSnapshot->typeRegistry=std::move(proposed);
         }
-        const bool changed=!edit.typeChanges.empty()||!edit.typeApplicationChanges.empty();
+        const bool changed=!edit.typeChanges.empty()||!edit.typeApplicationChanges.empty()||
+            !edit.typeBindingChanges.empty()||!edit.typeFunctionChanges.empty()||!edit.typeVariableChanges.empty();
         prepared.result_.status=changed?DocumentEditStatus::Applied:DocumentEditStatus::Unchanged;
         if(!changed)return prepared;
         prepared.result_.domains=DocumentTypes;
-        edit.retainedBytes=sizeof(edit)+2*sizeof(void*)+edit.label.capacity()+1+storage(edit.typeChanges)+storage(edit.typeApplicationChanges);
+        edit.retainedBytes=sizeof(edit)+2*sizeof(void*)+edit.label.capacity()+1+storage(edit.typeChanges)+storage(edit.typeApplicationChanges)+
+            storage(edit.typeBindingChanges)+storage(edit.typeFunctionChanges)+storage(edit.typeVariableChanges);
         state.barrier=edit.retainedBytes>kDocumentHistoryBytes;prepared.result_.historyBarrier=state.barrier;
         if(!state.barrier)state.history.push_back(std::move(edit));
     } catch(const std::bad_alloc&) {prepared.state_.reset();prepared.result_={};prepared.result_.error="Insufficient memory to prepare the Types edit; the previous registry and draft were kept.";}
@@ -245,6 +301,9 @@ DocumentEditResult DocumentContext::commitTypesEdit(PreparedDocumentTypes&& prep
     }
     state.types.commit(project_.typeRegistry.types);
     state.applications.commit(project_.typeRegistry.applications);
+    state.bindings.commit(project_.typeRegistry.bindings);
+    state.functions.commit(project_.typeRegistry.functions);
+    state.variables.commit(project_.typeRegistry.variables);
     if(prepared.result_.applied()) {
         if(state.replay) {
             auto& source=state.redo?projectRedo_:projectUndo_;auto& destination=state.redo?projectUndo_:projectRedo_;

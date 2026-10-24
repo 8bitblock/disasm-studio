@@ -4,8 +4,10 @@
 #include "../Core/SignatureScanService.h"
 #include "../Core/OwnedModuleRead.h"
 #include "../Core/SignatureLibrary.h"
+#include "../Core/LibraryCodeDatabase.h"
 #include <atomic>
 #include <functional>
+#include <future>
 #include "../Core/OwnedTask.h"
 #include <optional>
 #include <stop_token>
@@ -53,6 +55,12 @@ private:
     void exportLibrary();
     void startLibraryImport(const std::filesystem::path& path);
     void startLibraryExport(const std::filesystem::path& path);
+    void pollCodeDatabase(AppContext& ctx);
+    void saveCodeDatabase(LibraryCodeDatabase candidate, std::string success);
+    void importCodeDatabase();
+    void exportCodeDatabase();
+    void captureLibraryCode(AppContext& ctx);
+    void renderCodeDatabase(AppContext& ctx);
 
     struct Sig : LibrarySignature {
         std::string health = "n/a";
@@ -99,6 +107,28 @@ private:
     std::optional<LibraryIoResult> libraryReadyResult_;
     bool libraryBusy() const { return libraryIo_.valid() || libraryReadyResult_.has_value(); }
     bool libraryAdmissionAvailable();
+    LibraryCodeDatabase codeDatabase_;
+    bool codeDatabaseStarted_ = false;
+    bool codeDatabaseReady_ = false;
+    bool codeDatabaseFailed_ = false;
+    std::string codeDatabaseStatus_;
+    std::optional<LibraryCodeDatabase> codeDatabaseRetry_;
+    struct CodeDatabaseIoResult {
+        bool publish = false;
+        bool refresh = false;
+        bool failed = false;
+        LibraryCodeDatabase database;
+        std::optional<LibraryCodeDatabase> retry;
+        std::string status;
+    };
+    std::future<CodeDatabaseIoResult> codeDatabaseIo_;
+    bool codeFunctionSelected_ = false;
+    uint64_t codeFunctionAddress_ = 0;
+    uint32_t codeFunctionSize_ = 0;
+    bool codeFunctionComplete_ = false;
+    char codeFunctionName_[256] = "";
+    char codeLibraryName_[256] = "My library";
+    char codeAbi_[128] = "unspecified";
     std::vector<Result>   results_;
     bool                  resultsLive_ = false;
     uint32_t              resultsLivePid_ = 0;

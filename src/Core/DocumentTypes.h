@@ -5,11 +5,17 @@
 
 namespace ds {
 struct UpsertDocumentTypeDefinition { TypeDefinition definition; };
+struct UpsertDocumentTypeMetadata {
+    std::optional<TypeDefinition> definition;
+    std::optional<TypeBinding> binding;
+};
+struct ReplaceDocumentTypeMetadata { TypeRegistry registry; };
 struct AddDocumentScalarTypes {};
 struct ApplyDocumentType { ImageVA address; TypeId type = 0; std::string name; };
 struct RemoveDocumentTypeApplication { TypeApplication expected; };
 using DocumentTypesCommand = std::variant<UpsertDocumentTypeDefinition,
-    AddDocumentScalarTypes, ApplyDocumentType, RemoveDocumentTypeApplication>;
+    AddDocumentScalarTypes, ApplyDocumentType, RemoveDocumentTypeApplication,
+    UpsertDocumentTypeMetadata, ReplaceDocumentTypeMetadata>;
 struct DocumentTypeDraftSource {
     DocumentEditTicket ticket;
     TypeId type = 0;

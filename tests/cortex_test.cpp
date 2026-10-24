@@ -513,6 +513,75 @@ int main() {
         std::filesystem::remove(path, ignored);
     }
 
+    // Field questions use decoded operations and exact subject identities.
+    // A game word by itself must never invent a field, setter or runtime event.
+    {
+        BehaviorFactReport fields;
+        fields.analyzedFunctions = 1;
+        fields.scope = "Fixture: one decoded function; no gameplay executed.";
+        fields.complete = false;
+        BehaviorFact fact;
+        fact.functionVA = 0x100; fact.instructionVA = 0; fact.instructionValid = true;
+        fact.subject = "logic.zen_ball"; fact.value = "1";
+        fact.operation = BehaviorFieldOperation::Assign;
+        fact.evidence = "Exact byte store through an analyst-bound pointer.";
+        fields.facts.push_back(fact);
+        fact.instructionVA = 0x110; fact.subject = "logic.zen_charges[player]";
+        fact.operation = BehaviorFieldOperation::Increase;
+        fields.facts.push_back(fact);
+        fact.instructionVA = 0x120; fact.operation = BehaviorFieldOperation::Compare; fact.value = "0";
+        fields.facts.push_back(fact);
+        fact.instructionVA = 0x130; fact.operation = BehaviorFieldOperation::Decrease; fact.value = "1";
+        fields.facts.push_back(fact);
+        fact.instructionValid = false; fields.facts.push_back(fact);
+        CortexInput fieldInput; fieldInput.behaviorFacts = &fields;
+        const auto fieldReport = BuildCortexReport(fieldInput);
+        CHECK(MatchCortexBehaviorQuestion(fields, "what sets zenball?") == std::vector<size_t>{0});
+        CHECK(MatchCortexBehaviorQuestion(fields, "where is Zen Ball set?") == std::vector<size_t>{0});
+        CHECK(MatchCortexBehaviorQuestion(fields, "where is Zen Ball enabled?") == std::vector<size_t>{0});
+        CHECK(MatchCortexBehaviorQuestion(fields, "what adds zen charges?") == std::vector<size_t>{1});
+        CHECK(MatchCortexBehaviorQuestion(fields, "what checks zen charges?") == std::vector<size_t>{2});
+        CHECK(MatchCortexBehaviorQuestion(fields, "what consumes zen charges?") == std::vector<size_t>{3});
+        CHECK(MatchCortexBehaviorQuestion(fields, "where are zen charges consumed?") == std::vector<size_t>{3});
+        CHECK(MatchCortexBehaviorQuestion(fields, "where are zen charges increased?") == std::vector<size_t>{1});
+        CHECK(MatchCortexBehaviorQuestion(fields, "where is Zen Ball cleared?").empty());
+        auto clearedFields = fields; clearedFields.facts[0].value = "0";
+        CHECK(MatchCortexBehaviorQuestion(clearedFields, "where is Zen Ball cleared?") == std::vector<size_t>{0});
+        CHECK(MatchCortexBehaviorQuestion(fields, "what adds score?").empty());
+        const auto answer = AskCortex(fieldReport, fieldInput, "what sets zenball?");
+        CHECK(has(answer, "Sets logic.zen_ball to 1"));
+        CHECK(has(answer, "FILE:0x0"));
+        CHECK(has(answer, "Partial scope"));
+        CHECK(has(answer, "do not by themselves prove"));
+        CHECK(!has(answer, "Query alias"));
+        auto namedReport = fieldReport;
+        CortexFuncBrief setter; setter.address = 0x500; setter.name = "set_score"; setter.brief = "Fixture function description.";
+        namedReport.functions.push_back(setter);
+        setter.address = 0x600; setter.name = "add_points"; namedReport.functions.push_back(setter);
+        CHECK(has(AskCortex(namedReport, fieldInput, "explain set_score"), "Fixture function description"));
+        CHECK(has(AskCortex(namedReport, fieldInput, "explain add_points"), "Fixture function description"));
+        CHECK(has(AskCortex(namedReport, fieldInput, "what does set_score do?"), "Fixture function description"));
+        CHECK(has(AskCortex(namedReport, fieldInput, "explain 0x500"), "set_score @ 0x500"));
+        CHECK(MatchCortexBehaviorQuestion(fields, "what checks Zen Ball?") == std::vector<size_t>{2});
+        const auto chargeAnswer = AskCortex(fieldReport, fieldInput, "what checks zenball?");
+        CHECK(has(chargeAnswer, "zen_charges[player]"));
+        CHECK(has(chargeAnswer, "charge availability"));
+        CHECK(has(chargeAnswer, "does not prove active-ball state"));
+        CHECK(has(chargeAnswer, "Query alias"));
+        BehaviorFactReport profileOnly = fields;
+        profileOnly.facts.erase(profileOnly.facts.begin());
+        CHECK(MatchCortexBehaviorQuestion(profileOnly, "what adds Zen Ball?") == std::vector<size_t>{0});
+        CHECK(MatchCortexBehaviorQuestion(profileOnly, "what sets zenball?").empty()); // no setter was decoded
+        CHECK(MatchCortexBehaviorQuestion(profileOnly, "what adds zenball health?").empty());
+        profileOnly.facts[0].subject = "logic.not_zen_charges";
+        CHECK(MatchCortexBehaviorQuestion(profileOnly, "what adds zenball?").empty());
+        CHECK(ihas(AskCortex(fieldReport, fieldInput, "what enables health?"), "No matching named field operation"));
+        CHECK(ihas(AskCortex(fieldReport, fieldInput, "what network apis does it use?"), "network"));
+        CHECK(std::count_if(fieldReport.behaviors.begin(), fieldReport.behaviors.end(), [](const auto& item) {
+            return item.category == "field-effect";
+        }) == 4);
+    }
+
     // ---- Markdown render ----
     std::string md = RenderCortexMarkdown(rep);
     CHECK(has(md, "# Cortex analysis"));

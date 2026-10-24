@@ -44,7 +44,7 @@ static bool isRet(const Instruction& in) {
              in.mnemonic == "retf"));
 }
 static bool isUncondJmp(const Instruction& in) {
-    if (InstructionIsUnconditionalBranch(in)) return true;
+    if (in.flow.kind != FlowKind::None) return InstructionIsUnconditionalBranch(in);
     return in.mnemonic == "jmp" || in.mnemonic == "jmpq" ||
            in.mnemonic == "goto" || in.mnemonic == "goto_w" || // JVM unconditionals
            in.mnemonic == "b" || in.mnemonic == "b.w" ||       // ARM/Thumb/AArch64

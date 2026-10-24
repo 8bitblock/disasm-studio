@@ -11,6 +11,9 @@ struct CortexUiFixtureAccess {
     static void checkCortexProductionUi(const std::string& path);
 };
 struct SignatureUiFixtureAccess {
+    static void checkSigScannerFileOnlyWorker(const std::string&);
+    static void checkLibraryCodeProductionUi(const std::string& rootPath);
+    static void captureLibraryCodePages(const std::string& rootPath, const std::filesystem::path& outputDirectory);
     static void checkSigScannerLivePatternCore();
     static void checkSigScannerOwnedImage();
     static void checkSigScannerValidationFailure();
@@ -29,6 +32,10 @@ struct RuntimeLayoutUiFixtureAccess {
     static void checkResponsiveFeatureTools();
 };
 struct CommunicationsUiFixtureAccess {
+    static void checkManagedDebuggerSetupUi();
+    static void checkManagedDebuggerPausedUi(const std::string& program,
+        const std::string& source, const std::string& adapter,
+        const std::filesystem::path& captureDirectory);
     static void checkAxiomCommunicationsUi();
     static void captureAxiomCommunicationsPages(const std::filesystem::path& captureDirectory);
     static void checkNetworkFilterRecovery();
@@ -41,6 +48,7 @@ struct ProjectsUiFixtureAccess {
     static void checkProjectsProductionUi();
 };
 struct MemoryToolsUiFixtureAccess {
+    static void captureBeginnerMemoryAccessPages(const std::filesystem::path& directory);
     static void checkGmlMemoryToolsHandoff();
     static void checkMemoryViewerProductionUi();
 };

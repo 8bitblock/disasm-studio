@@ -55,6 +55,7 @@ private:
     std::vector<CortexFuncInfo> funcInfo_;   // per-function annotation facts (FuncAnnotate)
     XrefIndex                   xref_;
     CrackmeTriageReport         crackmeTriage_;
+    BehaviorFactReport             behaviorFacts_;
     CortexReport                rep_;
 
     bool     analyzed_     = false;
@@ -66,6 +67,7 @@ private:
     int      behSel_       = -1;
     char     input_[512]   = "";
     std::vector<std::pair<std::string, std::string>> chat_;   // (question, answer)
+    std::vector<std::vector<size_t>> chatBehaviorLinks_; // retained report indices, never recomputed per frame
     bool     scrollChat_   = false;
     bool     focusQuestion_ = false;
     char     functionFilter_[192] = "";

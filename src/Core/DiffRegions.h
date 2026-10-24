@@ -26,6 +26,7 @@ struct ByteDiffScanResult {
     std::vector<ByteDifference> samples;
     std::vector<ByteDiffRegion> regions;
     uint64_t totalDiff = 0;
+    bool regionsTruncated = false;
     bool cancelled = false;
 };
 
@@ -51,6 +52,7 @@ inline bool ScanByteDifferences(const uint8_t* a, size_t na, const uint8_t* b, s
     auto flush = [&]() {
         if (!open) return;
         if (out.regions.size() < maxRegions) out.regions.push_back({ start, end });
+        else out.regionsTruncated = true;
         open = false;
     };
 

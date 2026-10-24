@@ -6,6 +6,9 @@
 
 namespace ds {
 struct ListingUiFixtureAccess {
+    static void checkInitialListingAdoption(const std::string& path);
+    static void checkDirectByteSearchFileOffsets(const std::string& rawPath);
+    static void checkStringByteSearchWorkflow(const std::string& path);
     struct Fixture;
     static void checkInstructionCopy(const std::string& path);
     static ImGuiTable* liveScrollTable();
@@ -27,6 +30,7 @@ using Fixture = ds::ListingUiFixtureAccess::Fixture;
 
 namespace ds {
 struct NavigationUiFixtureAccess {
+    static void checkStaticFollowWorkflow(const std::string& originalPath);
     static void checkNavigationSignatures();
     static void checkFunctionNavigator(const std::string& path);
     static void checkLiveGotoWorkflow(Fixture& f);
@@ -76,6 +80,7 @@ struct PatchUiFixtureAccess {
     static void checkLiveWorkflowSelectionNops(Fixture& f, uint64_t scratch);
 };
 struct AnnotationUiFixtureAccess {
+    static void checkTypeAnnotationsWorkbench(const std::string& path);
     static void checkNotesEditorBoundaries();
     static void checkMetadataEditors(const std::string& path);
     static void checkDocumentSynthesisIntent(const std::string& path);
@@ -91,11 +96,20 @@ struct GameMakerUiFixtureAccess {
     static void checkGameMakerActions(const std::string& directory);
 };
 struct DecompilerUiFixtureAccess {
+    static void checkNamingEvidenceWorkbench(const std::string& path);
+    static void checkNativePersistentTypes(const std::string& path);
+    static void checkNativePseudocodeFormatting(const std::string& path);
+    static void checkPseudocodeSourceScroll(const std::string& path);
+    static void checkBehaviorSearchWorkbench(const std::string& path);
+    static void checkBeginnerBehaviorGuide(const std::string& path);
+    static void checkBeginnerBehavior(const std::string& path);
     static void checkDecompilerGuidedWorkbench(const std::string& path);
     static void captureDecompilerGuidedWorkbench(const std::string& path);
     static void checkStringTraceWorkbench(const std::string& path);
 };
 struct DebuggerViewUiFixtureAccess {
+    static float listingViewportHeight(const ListingTopologyController&);
+    static uint64_t listingViewportAnchor(const ListingTopologyController&);
     static void checkLivePseudocodeOwner(Fixture& fixture);
     static void checkBacktraceWorkbench(const std::string& path);
     static void checkBehaviorWorkbench(const std::string& path);
@@ -107,6 +121,8 @@ struct DebuggerViewUiFixtureAccess {
     static void checkTraceWorkflow(const std::string& path);
 };
 struct WorkbenchUiFixtureAccess {
+    static void checkListingScaleViewport(const std::string& path);
+    static void checkPaletteByteOffsetNavigation(const std::string& path);
     static void checkAxiomThemeRetainedDraft(const std::string& path);
     static void checkAxiomReferenceBreakpoints(const std::string& path);
     static void checkAxiomBreakpointEnableUi(const std::string& path);

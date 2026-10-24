@@ -432,6 +432,15 @@ class Builder {
             budget.retain(result.valueNames[value.id].capacity() + 1);
         }
         if (result.options.prettyNames) {
+            for (const auto& operation : producers.operations) {
+                budget.tick();
+                if (operation.call && !operation.call->resultRole.empty() && operation.call->result) {
+                    const auto& call=*operation.call;
+                    auto role="v"+std::to_string(call.result)+"_"+call.resultRole;
+                    budget.retain(role.capacity()+1);
+                    result.valueNames[call.result]=std::move(role);
+                }
+            }
             std::vector<DecompileIRValueId> counterValues;
             std::vector<size_t> definition(ir.values.size() + 1, SIZE_MAX);
             budget.retain(definition.size() * sizeof(size_t));
@@ -863,7 +872,8 @@ bool detail::TryDecompileGeneralWithMapPrepared(const ControlFlowGraph &graph,
         DataFlowTypedResult typed;
         if (!detail::TryAnalyzeDataFlowTypedPrepared(graph, options.target, std::move(normalizedIR),
                                      typed, status, stage, options.nameFor,
-                                     options.dataRefFor, options.callArgs, prototype.get()))
+                                     options.dataRefFor, options.callArgs, prototype.get(), {},
+                                     options.callContractFor, options.splitValueLifetimes))
             return false;
         std::shared_ptr<const DataFlowControlModel> flow;
         if (!TryBuildDataFlowControl(typed.model, flow, status, stage))

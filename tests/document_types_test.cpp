@@ -92,6 +92,27 @@ int main(int argc,char** argv){
     const auto presetRevision=document.revision();assert(document.editTypes(document.editTicket(),AddDocumentScalarTypes{},"presets").status==DocumentEditStatus::Unchanged);
     assert(document.revision()==presetRevision&&document.replayProjectEdit(document.editTicket(),false).applied());
     assert(document.project().typeRegistry==initial.typeRegistry);
+    // All merged metadata families share the same checked transaction/history.
+    auto metadata = initial.typeRegistry;
+    TypeDefinition pointer; pointer.id=4; pointer.name="IntegerPtr";
+    pointer.kind=TypeKind::Pointer; pointer.sizeBytes=8; pointer.targetType=1;
+    TypeDefinition signature; signature.id=5; signature.name="ReadInteger";
+    signature.kind=TypeKind::Function; signature.sizeBytes=0; signature.returnType=1;
+    signature.callingConvention="win64"; signature.parameters={{11,"value",4,0}};
+    metadata.types.push_back(pointer); metadata.types.push_back(signature);
+    metadata.bindings={{1,0,TypeBindingKind::Argument,"1",4,"input",0,false}};
+    metadata.functions={{0,5}};
+    metadata.variables={{0,TypeVariableKind::EntryRegister,"edx",0,1,"count"}};
+    assert(document.editTypes(document.editTicket(),ReplaceDocumentTypeMetadata{metadata},"metadata").applied());
+    auto renamed=pointer; renamed.name="RenamedIntegerPtr";
+    assert(document.editTypes(document.editTicket(),UpsertDocumentTypeDefinition{renamed},"rename").applied());
+    assert(document.project().typeRegistry.bindings==metadata.bindings &&
+           document.project().typeRegistry.functions==metadata.functions &&
+           document.project().typeRegistry.variables==metadata.variables);
+    assert(document.replayProjectEdit(document.editTicket(),false).applied()&&document.project().typeRegistry==metadata);
+    assert(document.replayProjectEdit(document.editTicket(),false).applied()&&document.project().typeRegistry==initial.typeRegistry);
+    metadata.bindings[0].functionVA=131072;
+    assert(!document.editTypes(document.editTicket(),ReplaceDocumentTypeMetadata{metadata},"outside FILE").accepted());
     prepared=document.prepareTypesEdit(document.editTicket(),command,std::string(kDocumentHistoryBytes,'L'));
     assert(prepared.ready()&&prepared.preview().historyBarrier);allocationFailure=0;result=document.commitTypesEdit(std::move(prepared));
     assert(allocationFailure==0);allocationFailure=-1;assert(result.applied()&&document.projectUndoCount()==0);

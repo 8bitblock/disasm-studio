@@ -5,6 +5,7 @@
 #include "../Ui/Theme.h"
 #include "../Ui/Fonts.h"
 #include "../Ui/Widgets.h"
+#include "../Ui/CodeText.h"
 #include "imgui.h"
 
 #include <algorithm>
@@ -271,6 +272,12 @@ void BinaryViewTab::renderDecompileSource(AppContext& ctx, bool lineNumbers) {
         ImGui::SetScrollY((std::max)(0.0f, decompScrollLine_ * rowHeight - 3.0f * rowHeight));
         decompScrollLine_ = -1;
     }
+    auto& consumed = lineNumbers ? decompSplitScrollConsumed_ : decompPseudoScrollConsumed_;
+    const int sourceScrollLine = consumed != decompScrollGeneration_ ? decompSourceScrollLine() : -1;
+    if (sourceScrollLine >= 0) {
+        ImGui::SetScrollY((std::max)(0.0f, sourceScrollLine * rowHeight - 3.0f * rowHeight));
+        consumed = decompScrollGeneration_;
+    }
     // Keyboard selection follows actual lines and never runs the debuggee.
     if (ImGui::IsWindowFocused() && !ImGui::GetIO().WantTextInput && !decompLines_.empty()) {
         int delta = ImGui::IsKeyPressed(ImGuiKey_DownArrow) ? 1 : ImGui::IsKeyPressed(ImGuiKey_UpArrow) ? -1 : 0;
@@ -340,7 +347,10 @@ void BinaryViewTab::renderDecompileSource(AppContext& ctx, bool lineNumbers) {
             draw->AddText(ImVec2(x, position.y), tokenColor(token.kind), line.data() + col, line.data() + col + token.byteLength);
             x += tokenWidth; offset = col + token.byteLength;
         }
-        if (offset < line.size()) draw->AddText(ImVec2(x, position.y), ImGui::GetColorU32(ImGuiCol_Text), line.data() + offset, line.data() + line.size());
+        if (begin == end)
+            ui::DrawCodeText(draw, position, decompText_, decompLineTextOffsets_[i], line.size(), decompSyntax_.spans);
+        else if (offset < line.size())
+            draw->AddText(ImVec2(x, position.y), ImGui::GetColorU32(ImGuiCol_Text), line.data() + offset, line.data() + line.size());
         if (rowHovered) {
             if (static_cast<size_t>(i) < decompDisplay_.lineOriginSets.size())
                 for (const auto& source : decompDisplay_.lineOriginSets[i]) addOrigin(hovered, source);
@@ -352,8 +362,8 @@ void BinaryViewTab::renderDecompileSource(AppContext& ctx, bool lineNumbers) {
                         value->analystNamed ? "Your label" : value->knownNamed ? "Known name" : "Value",
                         value->displayName.c_str(), value->storage.name.c_str(), value->storage.widthBits);
                 }
-            } else if (origin.valid) ImGui::SetTooltip("FILE 0x%llX / %zu contributing instruction(s)",
-                static_cast<unsigned long long>(origin.va), hovered.size());
+            } else if (origin.valid) renderBehaviorTooltip(origin.va,
+                origin.granularity == SourceOriginGranularity::Instruction);
         }
         if (clicked) {
             decompSelectedLine_ = i;
@@ -420,6 +430,11 @@ void BinaryViewTab::renderDecompileAssembly(AppContext& ctx) {
     ui::PushMono();
     ImGui::BeginChild("##decasm", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
     const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
+    if (decompScrollValid_ && decompAsmScrollConsumed_ != decompScrollGeneration_) {
+        decompScrollAssemblyVA_ = decompScrollVA_;
+        decompScrollAssembly_ = true;
+        decompAsmScrollConsumed_ = decompScrollGeneration_;
+    }
     if (decompScrollAssembly_) {
         const auto it = std::lower_bound(instructions.begin(), instructions.end(), decompScrollAssemblyVA_,
             [](const auto& instruction, uint64_t address) { return instruction.address < address; });

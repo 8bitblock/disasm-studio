@@ -4,6 +4,7 @@
 #include "../Core/DocumentResultIdentity.h"
 #include "../Core/SemanticDiff.h"
 #include "../Core/DocumentSemanticTransfer.h"
+#include "../Core/SectionDiff.h"
 #include "../Disasm/IDisassembler.h"
 #include <atomic>
 #include <condition_variable>
@@ -47,30 +48,27 @@ private:
     static bool queryFileIdentity(const std::string& path, FileIdentity& out);
     static bool sameIdentity(const FileIdentity& a, const FileIdentity& b);
     void gotoRegion(int idx);    // select region idx and scroll both panes to it
+    void selectSection(int idx); // -1 returns to whole-file byte comparison
+    const SectionByteDiff* selectedSection() const;
+    const std::vector<ByteDiffRegion>& visibleRegions() const;
     void ensureDecoders();       // (re)build a per-binary decoder when its arch changes
     void renderDiffAsm();        // side-by-side disassembly of the selected region
     void renderLoadZone(AppContext& ctx);
     void renderSemantic(AppContext& ctx);
     void applySelectedSemanticTransfers(AppContext& ctx);
     void renderPane(const char* id, const BinaryFile& self, const BinaryFile& other,
-                    int rows, bool master, float& scrollOut, bool& hoveredOut, bool forceScroll);
+                    int rows, bool master, float& scrollOut, bool& hoveredOut, bool forceScroll,
+                    bool leftSide);
 
     struct DiffRow { uint64_t offset; uint8_t a; uint8_t b; };
 
     // A run of differing file offsets, coalesced across small gaps so one changed
     // instruction is a single navigable unit. Used by Prev/Next and the ASM panel.
-    struct DiffRegion { uint64_t start = 0, end = 0; };
+    using DiffRegion = ByteDiffRegion;
 
-    // One aligned section pair (section-aware mode). `lOff`/`rOff` are the raw
-    // file offsets of the section in each binary; `len` is the overlap compared.
-    struct SecDiff {
-        std::string name;
-        uint64_t    lOff = 0, rOff = 0;   // raw file offset of the section in each file
-        uint64_t    rva  = 0;             // section RVA (shared key when names collide)
-        size_t      len  = 0;             // bytes compared (min of the two raw sizes)
-        size_t      diffBytes = 0;        // differing bytes within `len`
-        bool        matched = false;      // a same-named/RVA section existed on both sides
-    };
+    // One aligned section pair, or an explicitly unmatched side, with bounded
+    // file backing and section-relative navigation regions.
+    using SecDiff = SectionByteDiff;
 
     enum class DiffPhase : uint8_t {
         Idle,
@@ -114,6 +112,7 @@ private:
         std::vector<DiffRegion> regions;
         std::vector<SecDiff> sections;
         uint64_t totalDiff = 0;
+        bool regionsTruncated = false;
         uint64_t sectionTotalDiff = 0;
         size_t sectionUnmatched = 0;
         BinaryFile leftBinary;
@@ -137,6 +136,7 @@ private:
     std::vector<DiffRow> diffs_;
     bool                 computed_ = false;
     size_t               totalDiff_ = 0;
+    bool                 regionsTruncated_ = false;
     char                 jump_[32] = "";
 
     // Section-aware alignment: when on, diffs are computed per matching section
@@ -149,6 +149,7 @@ private:
     std::vector<SecDiff>    secDiffs_;
     size_t                  secTotalDiff_ = 0;
     size_t                  secUnmatched_ = 0;   // sections present on only one side
+    int                     selectedSection_ = -1;
 
     // Synchronized side-by-side scrolling: the hovered pane drives the shared
     // scroll position; the other pane follows.

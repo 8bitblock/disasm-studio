@@ -5,7 +5,13 @@
 // This is the native-process backend for the Communications + Memory tabs.
 //
 #include <cstdint>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace ds {
@@ -14,9 +20,23 @@ struct ProcessInfo {
     uint32_t    pid    = 0;
     uint32_t    ppid   = 0;
     std::string name;
-    bool        is64   = true;   // best-effort; WOW64 => 32-bit
+    bool        is64   = false;  // meaningful only when bitnessKnown
     bool        canOpen = false; // had rights to open for query
+    bool        bitnessKnown = false;
+    uint16_t    machine = 0;     // IMAGE_FILE_MACHINE_*; zero means unknown
+    uint64_t    creationTime = 0; // FILETIME identity, zero means unavailable
+    uint32_t    queryError = 0;
+    std::string path;
+    std::string windowTitle;     // visible top-level titles, bounded
+    std::string parentName;      // present only when creation times prove no PID reuse
 };
+
+bool MatchProcessFilter(const ProcessInfo& process, std::string_view query);
+const char* ProcessArchitectureLabel(const ProcessInfo& process);
+std::string ProcessDescription(const ProcessInfo& process);
+bool SameProcessSelection(const ProcessInfo& previous, const ProcessInfo& current);
+// Recheck the captured PID/creation identity immediately before an explicit action.
+bool ValidateProcessSelection(const ProcessInfo& process, std::string& error);
 
 struct ModuleInfo {
     std::string name;
@@ -32,8 +52,9 @@ class ProcessManager {
 public:
     ~ProcessManager();
 
-    // Snapshot all processes (Toolhelp32). Cheap enough to call on demand.
-    std::vector<ProcessInfo> enumerate() const;
+    // Worker-only bounded snapshot. Metadata failures remain explicit per row.
+    std::vector<ProcessInfo> enumerate(std::string* status = nullptr,
+                                       std::stop_token stop = {}) const;
 
     // List loaded modules for a pid (Toolhelp32 module snapshot).
     std::vector<ModuleInfo> modules(uint32_t pid) const;
@@ -60,6 +81,26 @@ private:
     uint32_t   attachedPid_ = 0;
     void*      hProcess_    = nullptr; // HANDLE
     std::string lastError_;
+};
+
+// Reusable asynchronous catalog for process pickers. One pending refresh at most;
+// callers keep the last list visible until poll() publishes a complete snapshot.
+class ProcessCatalog {
+public:
+    ProcessCatalog();
+    ~ProcessCatalog();
+    void requestRefresh();
+    bool poll(std::vector<ProcessInfo>& processes, std::string& status);
+    bool busy() const { return busy_.load(std::memory_order_acquire); }
+private:
+    struct Result { std::vector<ProcessInfo> processes; std::string status; };
+    void run(std::stop_token stop);
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool requested_ = false;
+    std::optional<Result> ready_;
+    std::atomic<bool> busy_{false};
+    std::jthread worker_;
 };
 
 } // namespace ds

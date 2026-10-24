@@ -1,101 +1,106 @@
 #pragma once
-//
-// FunctionOwnershipIndex.h
-// Exact, dependency-light lookup for non-contiguous function ownership.
-// Logical entries are deliberately separate from owned ranges: a compiler may
-// place a cold chunk below the function entry, so an entry-only binary search
-// cannot answer containment correctly.
-//
-
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace ds {
 
+// UI-owned address index over explicit entries and actual function chunks.
+// A function's entry need not precede every block it owns. The balanced interval
+// tree also prunes gaps instead of scanning all earlier function entries.
 class FunctionOwnershipIndex {
 public:
     static constexpr size_t kNoOwner = (std::numeric_limits<size_t>::max)();
-
-    void clear() {
-        ranges_.clear();
-        prefixMaxLast_.clear();
+    void clear() { ranges_.clear(); subtreeLast_.clear(); }
+    void reserve(size_t count) { ranges_.reserve(count); }
+    void add(size_t ownerIndex, uint64_t logicalEntry, uint64_t start, uint64_t count) {
+        if (count) ranges_.push_back({start, count, logicalEntry, ownerIndex});
     }
-
-    void reserve(size_t rangeCount) { ranges_.reserve(rangeCount); }
-
-    void add(size_t owner, uint64_t logicalEntry,
-             uint64_t rangeStart, uint64_t byteCount) {
-        if (!byteCount) return;
-        const uint64_t delta = byteCount - 1;
-        const uint64_t room = (std::numeric_limits<uint64_t>::max)() - rangeStart;
-        const uint64_t last = delta > room
-            ? (std::numeric_limits<uint64_t>::max)()
-            : rangeStart + delta;
-        ranges_.push_back({rangeStart, last, byteCount, logicalEntry, owner});
-    }
-
-    void finalize() {
-        std::sort(ranges_.begin(), ranges_.end(), [](const Range& left,
-                                                     const Range& right) {
-            if (left.start != right.start) return left.start < right.start;
-            if (left.last != right.last) return left.last < right.last;
-            if (left.logicalEntry != right.logicalEntry)
-                return left.logicalEntry < right.logicalEntry;
-            return left.owner < right.owner;
-        });
-        prefixMaxLast_.resize(ranges_.size());
-        uint64_t maximum = 0;
-        for (size_t i = 0; i < ranges_.size(); ++i) {
-            maximum = (std::max)(maximum, ranges_[i].last);
-            prefixMaxLast_[i] = maximum;
-        }
-    }
-
-    // Ambiguous overlapping ownership preserves Binary View's historical rule:
-    // prefer the greatest logical function entry, then the greatest stable input
-    // index for duplicate entries. The result is independent of range sort order.
+    void finalize() { reset(std::move(ranges_)); }
     size_t owner(uint64_t address) const {
-        size_t position = static_cast<size_t>(std::upper_bound(
-            ranges_.begin(), ranges_.end(), address,
-            [](uint64_t value, const Range& range) {
-                return value < range.start;
-            }) - ranges_.begin());
-
-        size_t bestOwner = kNoOwner;
-        uint64_t bestEntry = 0;
-        while (position) {
-            --position;
-            const Range& range = ranges_[position];
-            const bool contains = address >= range.start &&
-                address - range.start < range.byteCount;
-            if (contains &&
-                (bestOwner == kNoOwner || range.logicalEntry > bestEntry ||
-                 (range.logicalEntry == bestEntry && range.owner > bestOwner))) {
-                bestOwner = range.owner;
-                bestEntry = range.logicalEntry;
-            }
-            if (!position || prefixMaxLast_[position - 1] < address) break;
-        }
-        return bestOwner;
+        size_t result = kNoOwner;
+        find(address, result);
+        return result;
     }
-
     size_t rangeCount() const { return ranges_.size(); }
-
-private:
     struct Range {
-        uint64_t start = 0;
-        uint64_t last = 0;
-        uint64_t byteCount = 0;
-        uint64_t logicalEntry = 0;
-        size_t owner = kNoOwner;
+        uint64_t address = 0;
+        uint64_t byteSize = 0;
+        uint64_t functionEntry = 0;
+        size_t functionIndex = 0;
     };
 
+    // Callers supply an entry-sized range even for an otherwise empty function,
+    // then its chunks, or its contiguous extent when no chunks are available.
+    void reset(std::vector<Range> ranges) {
+        ranges.erase(std::remove_if(ranges.begin(), ranges.end(),
+            [](const Range& range) { return range.byteSize == 0; }), ranges.end());
+        std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) {
+            if (a.address != b.address) return a.address < b.address;
+            if (a.functionEntry != b.functionEntry) return a.functionEntry < b.functionEntry;
+            if (a.functionIndex != b.functionIndex) return a.functionIndex < b.functionIndex;
+            return a.byteSize < b.byteSize;
+        });
+        ranges_ = std::move(ranges);
+        subtreeLast_.resize(ranges_.size());
+        if (!ranges_.empty()) build(0, ranges_.size());
+    }
+
+    // Prefer an exact entry, then the greatest owning function entry, then the
+    // greatest original index. The final tie preserves duplicate-entry lookup.
+    // Optional visitedNodes exposes deterministic work bounds to pure tests.
+    bool find(uint64_t address, size_t& functionIndex, size_t* visitedNodes = nullptr) const {
+        if (visitedNodes) *visitedNodes = 0;
+        const Range* best = nullptr;
+        query(0, ranges_.size(), address, best, visitedNodes);
+        if (!best) return false;
+        functionIndex = best->functionIndex;
+        return true;
+    }
+
+private:
+    static uint64_t lastAddress(const Range& range) {
+        return range.address + (std::min)(range.byteSize - 1, UINT64_MAX - range.address);
+    }
+
+    uint64_t build(size_t begin, size_t end) {
+        const size_t middle = begin + (end - begin) / 2;
+        uint64_t last = lastAddress(ranges_[middle]);
+        if (begin < middle) last = (std::max)(last, build(begin, middle));
+        if (middle + 1 < end) last = (std::max)(last, build(middle + 1, end));
+        return subtreeLast_[middle] = last;
+    }
+
+    static bool preferred(const Range& candidate, const Range& current, uint64_t address) {
+        const bool exactCandidate = candidate.functionEntry == address;
+        const bool exactCurrent = current.functionEntry == address;
+        if (exactCandidate != exactCurrent) return exactCandidate;
+        if (candidate.functionEntry != current.functionEntry)
+            return candidate.functionEntry > current.functionEntry;
+        return candidate.functionIndex > current.functionIndex;
+    }
+
+    void query(size_t begin, size_t end, uint64_t address, const Range*& best,
+               size_t* visitedNodes) const {
+        if (begin == end) return;
+        if (visitedNodes) ++*visitedNodes;
+        const size_t middle = begin + (end - begin) / 2;
+        if (ranges_[begin].address > address || subtreeLast_[middle] < address) return;
+        const Range& range = ranges_[middle];
+        if (address >= range.address && address - range.address < range.byteSize &&
+            (!best || preferred(range, *best, address)))
+            best = &range;
+        query(begin, middle, address, best, visitedNodes);
+        if (range.address <= address)
+            query(middle + 1, end, address, best, visitedNodes);
+    }
+
     std::vector<Range> ranges_;
-    std::vector<uint64_t> prefixMaxLast_;
+    std::vector<uint64_t> subtreeLast_;
 };
 
 } // namespace ds

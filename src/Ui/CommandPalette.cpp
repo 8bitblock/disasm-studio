@@ -552,6 +552,20 @@ void CommandPalette::render(AppContext& ctx) {
                 }
                 return;
             }
+            if (hit.category == InvestigationCategory::ByteResult &&
+                hit.location.identity == InvestigationIdentity::File &&
+                !hit.location.valid && hit.fileOffsetValid) {
+                const std::string executedQuery = query_;
+                const auto owner = MakeDocumentResultIdentity(
+                    ctx.staticDocumentId(), ctx.staticImageGeneration(),
+                    ctx.staticBinary().loaded(), ctx.staticBinary().contentHash(),
+                    ctx.staticBinary().imageRevision());
+                RememberQuery remember = rememberQuery_;
+                close();
+                if (remember) remember(executedQuery, InvestigationIdentity::File);
+                ctx.gotoFileOffset(FileOffset{hit.fileOffset}, owner);
+                return;
+            }
             if (!hit.location.valid) {
                 ui::Toast(ui::ToastKind::Info,
                           "This result has no validated address to open.");

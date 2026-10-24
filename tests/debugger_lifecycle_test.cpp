@@ -1603,6 +1603,31 @@ int main() {
               "a failed mutation must cancel an earlier queued Continue and permit an explicit later retry");
         debugger_detail::LifecycleTestAccess::syntheticSession(debugger, false);
         check(debugger.requestAttach(0) == 0, "invalid PID must be rejected immediately");
+        {
+            // A real query handle with deliberately wrong creation identity
+            // must be rejected by the queued worker before native attachment
+            // or teardown of the earlier session. No target is executed.
+            FILETIME created{}, exited{}, kernel{}, user{};
+            check(GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) != FALSE,
+                  "self process creation time was unavailable");
+            const uint64_t creation = (uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime;
+            debugger_detail::LifecycleTestAccess::syntheticSession(debugger, true);
+            uint64_t staleRequest = 0;
+            {
+                auto owner = debugger_detail::LifecycleTestAccess::holdOwner(debugger);
+                staleRequest = debugger.requestAttach(GetCurrentProcessId(), creation + 1);
+                check(staleRequest != 0 && debugger.lifecycleSnapshot().expectedCreationTime == creation + 1,
+                      "queued picker request did not retain its exact process identity");
+            }
+            waitUntil([&] { return !debugger.lifecycleSnapshot().busy; }, "identity rejection did not finish");
+            const auto rejected = debugger.lifecycleSnapshot();
+            check(rejected.requestId == staleRequest && !rejected.succeeded && !rejected.target.valid() &&
+                  rejected.error.find("PID was reused") != std::string::npos,
+                  "stale queued process identity must be refused before native attach");
+            check(debugger.snapshot().state == DbgState::Paused && debugger.snapshot().pid == 17,
+                  "identity rejection replaced the previous debugger session");
+            debugger_detail::LifecycleTestAccess::syntheticSession(debugger, false);
+        }
         uint64_t cancelledRequest = 0;
         {
             // Keep the owner busy without invoking Windows: request/cancel/poll

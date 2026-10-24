@@ -42,6 +42,38 @@ template<class T> size_t outputBytes(const T& result) {
         }
     }
     }
+    if constexpr (requires { result.behaviorSearch; }) {
+        if (result.behaviorSearch) {
+            const auto& report = *result.behaviorSearch;
+            bytes = addBytes(bytes, sizeof(report) + report.query.capacity() + report.status.capacity());
+            for (const auto& value : report.limitations) bytes = addBytes(bytes, sizeof(value) + value.capacity());
+            for (const auto& candidate : report.candidates) {
+                bytes = addBytes(bytes, sizeof(candidate) + candidate.apiName.capacity() + candidate.matchedText.capacity() +
+                    candidate.instruction.capacity() + candidate.explanation.capacity() + candidate.targetExpression.capacity() +
+                    candidate.valueExpression.capacity() + candidate.pythonPreview.capacity());
+                for (const auto& step : candidate.path) bytes = addBytes(bytes, sizeof(step) + step.label.capacity());
+            }
+        }
+    }
+    if constexpr (requires { result.gameKnowledge; }) {
+        if (result.gameKnowledge) {
+            const auto& report = *result.gameKnowledge;
+            bytes = addBytes(bytes, sizeof(report) + report.title.capacity() + report.status.capacity());
+            for (const auto& value : report.evidence) bytes = addBytes(bytes, sizeof(value) + value.capacity());
+            // Recognizer output is bounded by TypeRegistry limits. Account every
+            // retained field/name in addition to the fixed vectors.
+            for (const auto& type : report.proposedTypes.types) {
+                bytes = addBytes(bytes, sizeof(type) + type.name.capacity() + type.callingConvention.capacity());
+                for (const auto& field : type.fields) bytes = addBytes(bytes, sizeof(field) + field.name.capacity());
+                for (const auto& field : type.parameters) bytes = addBytes(bytes, sizeof(field) + field.name.capacity());
+                for (const auto& value : type.enumValues) bytes = addBytes(bytes, sizeof(value) + value.name.capacity());
+            }
+            for (const auto& value : report.proposedTypes.applications) bytes = addBytes(bytes, sizeof(value) + value.name.capacity());
+            for (const auto& value : report.proposedTypes.bindings) bytes = addBytes(bytes, sizeof(value) + value.name.capacity() + value.location.capacity());
+            bytes = addBytes(bytes, report.proposedTypes.functions.capacity() * sizeof(TypeFunctionApplication));
+            for (const auto& value : report.proposedTypes.variables) bytes = addBytes(bytes, sizeof(value) + value.name.capacity() + value.registerName.capacity());
+        }
+    }
     if constexpr (requires { result.strings; }) {
     bytes = addBytes(bytes, result.strings.size() * sizeof(StrResult));
     for (const StrResult& item : result.strings) bytes = addBytes(bytes, item.text.size());
@@ -54,6 +86,8 @@ template<class T> size_t outputBytes(const T& result) {
         bytes = addBytes(bytes, item.callingConvention.size());
         bytes = addBytes(bytes, item.prototype.size());
         bytes = addBytes(bytes, item.chunks.size() * sizeof(FunctionChunk));
+        bytes = addBytes(bytes, multiplyBytes(item.nameEvidence.observations.capacity(), sizeof(NameEvidenceObservation)));
+        for (const auto& observation : item.nameEvidence.observations) bytes = addBytes(bytes, observation.text.capacity() + 1);
     }
     }
     if constexpr (requires { result.summary; }) {
@@ -455,6 +489,8 @@ size_t EstimateAnalysisOutputBytes(const DecompileAnalysisOutput& value) { retur
 size_t EstimateAnalysisOutputBytes(const ValueOriginAnalysisOutput& value) { return outputBytes(value); }
 size_t EstimateAnalysisOutputBytes(const StringActionAnalysisOutput& value) { return outputBytes(value); }
 size_t EstimateAnalysisOutputBytes(const BehaviorAnalysisOutput& value) { return outputBytes(value); }
+size_t EstimateAnalysisOutputBytes(const GameKnowledgeAnalysisOutput& value) { return outputBytes(value); }
+size_t EstimateAnalysisOutputBytes(const BehaviorSearchAnalysisOutput& value) { return outputBytes(value); }
 size_t EstimateAnalysisOutputBytes(const AnalysisFailure& value) { return outputBytes(value); }
 size_t EstimateAnalysisResultBytes(const AnalysisResult& result) {
     return addBytes(sizeof(AnalysisResult), std::visit([](const auto& value) -> size_t {

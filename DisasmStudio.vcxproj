@@ -84,7 +84,7 @@
     </Link>
     <ResourceCompile>
       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <AdditionalInputs>$(ProjectDir)build\$(Configuration)\GameMakerHelper.dll;%(AdditionalInputs)</AdditionalInputs>
+      <AdditionalInputs>$(ProjectDir)build\$(Configuration)\GameMakerHelper.dll;$(IntDir)ManagedDebuggerResource.rc;%(AdditionalInputs)</AdditionalInputs>
     </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -430,6 +430,15 @@
                       Encoding="UTF-8" Overwrite="true" WriteOnlyWhenDifferent="true" />
     <ItemGroup><FileWrites Include="$(IntDir)GameMakerHelperResource.rc" /></ItemGroup>
   </Target>
+  <Target Name="DsPrepareManagedDebuggerResource" BeforeTargets="ResourceCompile" Condition="'$(DsRuntimeBuild)' != 'true'">
+    <PropertyGroup><DsPowerShell Condition="'$(DsPowerShell)' == ''">powershell</DsPowerShell></PropertyGroup>
+    <Exec Command="&quot;$(DsPowerShell)&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tools\prepare_managed_debugger.ps1&quot; -ResourceFile &quot;$(IntDir)ManagedDebuggerResource.rc&quot;" />
+    <ItemGroup><FileWrites Include="$(IntDir)ManagedDebuggerResource.rc" /></ItemGroup>
+  </Target>
+  <Target Name="DsVerifyManagedDebuggerResource" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true' and '$(DsRuntimeBuild)' != 'true'">
+    <PropertyGroup><DsPowerShell Condition="'$(DsPowerShell)' == ''">powershell</DsPowerShell></PropertyGroup>
+    <Exec Command="&quot;$(DsPowerShell)&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tests\verify_managed_debugger_resource.ps1&quot; -Executable &quot;$(TargetPath)&quot;" />
+  </Target>
   <Target Name="DsVerifyGameMakerHelperResource" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true' and '$(DsRuntimeBuild)' != 'true'">
     <PropertyGroup><DsPowerShell Condition="'$(DsPowerShell)' == ''">powershell</DsPowerShell></PropertyGroup>
     <Exec Command="&quot;$(DsPowerShell)&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tests\verify_gamemaker_helper_resource.ps1&quot; -Executable &quot;$(TargetPath)&quot; -HelperDll &quot;$(_DsGameMakerHelperPath)&quot;" />
@@ -502,5 +511,32 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\Core\DataFlowPresentation.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Core\BehaviorFacts.h" />
+    <ClInclude Include="src\Core\GameKnowledge.h" />
+    <ClInclude Include="src\Core\MemoryAccessCapture.h" />
+    <ClInclude Include="src\Core\DecompileCallContract.h" />
+    <ClInclude Include="src\Core\DecompileImportContracts.h" />
+    <ClInclude Include="src\Core\BehaviorSearch.h" />
+    <ClInclude Include="src\Core\BehaviorSearchNamedWrites.h" />
+    <ClInclude Include="src\Core\LibraryCode.h" />
+    <ClInclude Include="src\Core\LibraryCodeDatabase.h" />
+    <ClInclude Include="src\Core\LibraryCodeMsvcCatalog.inc" />
+    <ClInclude Include="src\Core\SectionDiff.h" />
+    <ClInclude Include="src\Core\JavaScriptPackage.h" />
+    <ClInclude Include="src\Core\JavaScriptSource.h" />
+    <ClInclude Include="src\Core\JavaScriptAst.h" />
+    <ClInclude Include="src\Core\CodeBeautifier.h" />
+    <ClInclude Include="src\Core\CodeSyntaxHighlight.h" />
+    <ClInclude Include="src\Ui\CodeText.h" />
+    <ClInclude Include="src\Core\JavaScriptBindings.h" />
+    <ClInclude Include="src\Core\JavaScriptSyntax.h" />
+    <ClInclude Include="src\Tabs\SourcesTab.h" />
+    <ClInclude Include="src\Core\DebuggerHeapInventory.h" />
+    <ClInclude Include="src\Core\DebuggerThreadControl.h" />
+    <ClInclude Include="src\Core\PeArtifactType.h" />
+    <ClInclude Include="src\Core\PeEntryRecovery.h" />
+    <ClInclude Include="src\Core\ReturnHistory.h" />
   </ItemGroup>
 </Project>

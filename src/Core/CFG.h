@@ -23,7 +23,9 @@ enum class DecompileABI : uint8_t {
     X86Cdecl,
     X86Stdcall,
     Win64,
-    SysV64
+    SysV64,
+    X86Thiscall,
+    X86Fastcall
 };
 
 struct BasicBlock {

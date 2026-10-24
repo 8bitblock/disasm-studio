@@ -10,6 +10,7 @@
 #include "../Core/InstructionExplanation.h"
 #include "../Core/Decompiler.h"
 #include "../Core/FunctionPrototype.h"
+#include "../Core/CodeBeautifier.h"
 #include "../Core/Demangle.h"
 #include "../Core/AnalysisService.h"
 #include "../Core/AddressSpan.h"
@@ -35,6 +36,7 @@
 #include "../Disasm/Assembler.h"
 #include "DataRef.h"
 #include "../Ui/Fonts.h"
+#include "../Ui/CodeText.h"
 #include "../Ui/Icons.h"   // DS_ICON_FOLDER for the archive banner
 #include "../Ui/Theme.h"
 #include "../Ui/Widgets.h"   // ui::Toast for one-shot patch/revert results
@@ -64,6 +66,83 @@
 #include <utility>
 
 namespace ds {
+
+static DecompResult formatDecompPresentation(DecompResult result, bool beautify,
+    CodeFormatLanguage language, std::string* diagnostic = nullptr) {
+    if (diagnostic) diagnostic->clear();
+    if (!beautify) return result;
+    auto formatted = BeautifyPseudocode(result.text, language);
+    if (!formatted.complete) {
+        if (diagnostic) *diagnostic = std::move(formatted.diagnostic);
+        return result;
+    }
+    // Formatting transports the exact semantic spans. A syntax rescan must
+    // never invent value identities or silently leave old byte coordinates.
+    std::vector<size_t> outputLines{0};
+    for (size_t i = 0; i < formatted.text.size(); ++i)
+        if (formatted.text[i] == '\n' && i + 1 < formatted.text.size()) outputLines.push_back(i + 1);
+    auto mapRange = [&](size_t offset, size_t length, size_t& mapped) {
+        if (!length || offset > result.text.size() || length > result.text.size() - offset) return false;
+        mapped = CodeFormatOutputOffset(formatted, offset);
+        const size_t last = CodeFormatOutputOffset(formatted, offset + length - 1);
+        return mapped <= formatted.text.size() && length <= formatted.text.size() - mapped &&
+            last == mapped + length - 1 &&
+            result.text.compare(offset, length, formatted.text, mapped, length) == 0;
+    };
+    auto tokens = result.tokenRanges;
+    for (auto& token : tokens) {
+        size_t mapped = 0;
+        if (!mapRange(token.byteOffset, token.byteLength, mapped)) {
+            if (diagnostic) *diagnostic = "Original layout retained because formatting could not preserve an exact value span.";
+            return result;
+        }
+        token.byteOffset = mapped;
+        token.line = static_cast<size_t>(std::upper_bound(outputLines.begin(), outputLines.end(), mapped) - outputLines.begin() - 1);
+        token.column = mapped - outputLines[token.line];
+    }
+    auto callees = result.calleeLinks;
+    for (auto& callee : callees) {
+        size_t mapped = 0;
+        if (!mapRange(callee.byteOffset, callee.byteLength, mapped)) {
+            if (diagnostic) *diagnostic = "Original layout retained because formatting could not preserve an exact call link.";
+            return result;
+        }
+        callee.byteOffset = mapped;
+    }
+    std::vector<uint64_t> addresses;
+    std::vector<SourceOrigin> origins;
+    std::vector<std::vector<SourceOrigin>> originSets;
+    addresses.reserve(formatted.lineSource.size());
+    origins.reserve(formatted.lineSource.size());
+    for (uint32_t sourceLine : formatted.lineSource) {
+        const size_t index = sourceLine ? size_t(sourceLine - 1) : size_t(-1);
+        const uint64_t va = index < result.lineVA.size() ? result.lineVA[index] : 0;
+        addresses.push_back(va);
+        // An explicit origin remains authoritative even at VA zero. Only old
+        // callers without origin entries receive the legacy nonzero fallback.
+        origins.push_back(index < result.lineOrigins.size() ? result.lineOrigins[index] :
+            SourceOrigin{va, va != 0, va ? SourceOriginGranularity::Instruction : SourceOriginGranularity::Synthetic});
+        originSets.push_back(index < result.lineOriginSets.size() ? result.lineOriginSets[index]
+            : std::vector<SourceOrigin>{origins.back()});
+    }
+    for (const auto& token : tokens) {
+        if (token.line >= originSets.size()) continue;
+        auto& set = originSets[token.line];
+        for (const auto& origin : token.origins) {
+            if (!origin.valid) continue;
+            if (std::none_of(set.begin(), set.end(), [&](const auto& old) {
+                return old.va == origin.va && old.valid == origin.valid && old.granularity == origin.granularity;
+            })) set.push_back(origin);
+        }
+    }
+    result.text = std::move(formatted.text);
+    result.lineVA = std::move(addresses);
+    result.lineOrigins = std::move(origins);
+    result.lineOriginSets = std::move(originSets);
+    result.tokenRanges = std::move(tokens);
+    result.calleeLinks = std::move(callees);
+    return result;
+}
 
 // Stable table IDs retain user widths/visibility in the existing ImGui settings.
 // Navigation and execution gutters cannot be hidden; analyst text columns can.
@@ -1008,17 +1087,37 @@ static bool makeLiveSearchPattern(std::string_view query, int kind,
         return true;
     }
 
-    if (kind == 0 || kind == 1) {
-        pattern.bytes.reserve(query.size() * (kind == 1 ? 2u : 1u));
-        pattern.mask.reserve(pattern.bytes.capacity());
-        for (unsigned char byte : query) {
-            pattern.bytes.push_back(byte);
-            pattern.mask.push_back(true);
-            if (kind == 1) {
-                pattern.bytes.push_back(0);
-                pattern.mask.push_back(true);
-            }
+    if (kind == 0) {
+        pattern.bytes.assign(query.begin(), query.end());
+        pattern.mask.assign(pattern.bytes.size(), true);
+        return true;
+    }
+
+    if (kind == 1) {
+        // ImGui input is UTF-8. Widening each source byte misses non-ASCII text
+        // and supplementary characters; convert complete Unicode scalar values.
+        if (query.size() > static_cast<size_t>(INT_MAX)) {
+            error = "The search text is too long.";
+            return false;
         }
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            query.data(), static_cast<int>(query.size()), nullptr, 0);
+        if (!count) {
+            error = "UTF-16 search requires valid UTF-8 input.";
+            return false;
+        }
+        std::wstring wide(static_cast<size_t>(count), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            query.data(), static_cast<int>(query.size()), wide.data(), count) != count) {
+            error = "Could not encode the search text as UTF-16.";
+            return false;
+        }
+        pattern.bytes.reserve(wide.size() * 2);
+        for (wchar_t unit : wide) {
+            pattern.bytes.push_back(static_cast<uint8_t>(unit & 0xFF));
+            pattern.bytes.push_back(static_cast<uint8_t>(unit >> 8));
+        }
+        pattern.mask.assign(pattern.bytes.size(), true);
         return true;
     }
 
@@ -1607,6 +1706,7 @@ void BinaryViewTab::listingLayoutChanged(AppContext& ctx) {
 // for changed functions, classification, strings, xrefs, and call edges.
 void BinaryViewTab::invalidatePatchedListingSpan(AppContext& ctx, uint64_t address,
     size_t byteCount, bool invalidateAuthority) {
+    retireLibraryCodeNames(ctx);
     if (listingTopology_.invalidatePatchedSpan(listingTopologyOwner(ctx), address, byteCount))
         listingTopology_.acknowledgeBuild(listingSig(ctx));
     asmWindowBoundaryExact_ = false;
@@ -1768,6 +1868,79 @@ bool BinaryViewTab::acceptListingInstructionBoundary(AppContext& ctx, uint64_t a
     }
     ui::Toast(ui::ToastKind::Warn, error);
     return false;
+}
+
+bool BinaryViewTab::staticInstructionFollowDestination(
+    AppContext& ctx, const Instruction& instruction, DocumentLocation& destination,
+    std::string& error) const {
+    destination = {};
+    error.clear();
+    uint64_t target = 0;
+    // Decoder control flow (including a resolved real-mode far transfer) wins
+    // over any memory operand. Do not reinterpret an unresolved far pointer.
+    if (ctx.staticBinary().resolveInstructionTarget(instruction, target)) {
+        destination = DocumentLocation{ImageVA{target}, DocumentView::Assembly};
+        return true;
+    }
+    if (instruction.farTarget.valid) {
+        error = "The segment:offset target has no mapped alias in this image.";
+        return false;
+    }
+
+    bool found = false;
+    for (const TypedOperand& operand : instruction.typedOperands) {
+        uint64_t candidate = 0;
+        if (operand.kind == OperandKind::Memory) {
+            if (!TryGetStaticMemoryAddress(instruction, operand, candidate)) {
+                error = "The memory operand needs runtime registers or has no exact static address.";
+                return false;
+            }
+        } else if (operand.kind == OperandKind::Pointer && !operand.pcRelative &&
+                   !instruction.isBranch && !instruction.isCall &&
+                   instruction.flow.kind == FlowKind::None) {
+            candidate = operand.immediate;
+        } else continue; // Ordinary immediates are values, not proved pointers.
+        if (found && target != candidate) {
+            error = "This instruction has more than one static operand target. Choose an address explicitly.";
+            return false;
+        }
+        target = candidate;
+        found = true;
+    }
+    if (!found) {
+        error = "This instruction has no resolved control-flow or typed static operand target.";
+        return false;
+    }
+    size_t available = 0;
+    if (!ctx.staticBinary().ptrFromVA(target, available) || !available) {
+        error = "The operand target is not backed by bytes in this FILE image.";
+        return false;
+    }
+    // This is an address handoff only: never read the operand's pointer value,
+    // and never infer that a LEA or decoder-proven pointer dereferences memory.
+    destination = DocumentLocation{ImageVA{target}, DocumentView::Hex};
+    return true;
+}
+
+bool BinaryViewTab::followStaticInstruction(AppContext& ctx, uint64_t address) {
+    Instruction instruction;
+    DocumentLocation destination;
+    std::string error;
+    if (!listingActionInstruction(ctx, address, instruction, error) ||
+        !validateListingInstructionBoundary(ctx, address, error) ||
+        !staticInstructionFollowDestination(ctx, instruction, destination, error)) {
+        ui::Toast(ui::ToastKind::Warn, "Follow refused: " + error);
+        return false;
+    }
+    // Preserve the chosen instruction as the back-history anchor even when its
+    // context menu was opened without first moving the existing cursor.
+    setStaticCursor(ImageVA{address});
+    // An explicit follow must reveal the operand again even when Hex last
+    // visited the same VA and the analyst subsequently panned its viewport.
+    if (destination.view == DocumentView::Hex) hexLastScrollValid_ = false;
+    navigateToStaticView(ImageVA{destination.va()}, destination.view);
+    staticInstructionFollowFrame_ = ImGui::GetFrameCount();
+    return true;
 }
 
 bool BinaryViewTab::validateListingInstructionBoundary(AppContext& ctx, uint64_t address, std::string& error) {
@@ -1954,6 +2127,17 @@ bool BinaryViewTab::contextualActionAvailable(AppContext& ctx, ContextAction act
         reason = "The selected document, image, or decoder changed. Select its current address again.";
     if (!reason.empty()) return false;
 
+    if (action == ContextAction::TraceBehavior) {
+        if (!target.instruction) {
+            reason = "Behavior tracing requires an exact instruction start.";
+            return false;
+        }
+        if (!ArchIsX86_32Or64(ctx.staticArch())) {
+            reason = "Behavior tracing currently supports x86 and x64 instructions.";
+            return false;
+        }
+    }
+
     const DbgSnapshot fallback = ctx.frameDebugSnapshot || frameSnap_ ? DbgSnapshot{} : ctx.debug.snapshot();
     const DbgSnapshot& snap = ctx.frameDebugSnapshot ? *ctx.frameDebugSnapshot : frameSnap_ ? *frameSnap_ : fallback;
     const bool requiresLive = target.live || action == ContextAction::ShowLive ||
@@ -2044,6 +2228,9 @@ bool BinaryViewTab::dispatchContextAction(AppContext& ctx, ContextAction action,
         }
     }
     switch (action) {
+    case ContextAction::TraceBehavior:
+        requestStringActionTrace(ctx, target.address, "Selected instruction", target.live, true);
+        break;
     case ContextAction::Rename: {
         annPopupVA_ = fileVA;
         const std::string name = annName(ctx, fileVA);
@@ -2100,9 +2287,20 @@ void BinaryViewTab::renderContextActionMenu(AppContext& ctx, const ContextAction
             ImGui::SetTooltip("%s", reason.c_str());
     };
     if (annotations) {
+        item("Trace behavior from here", ContextAction::TraceBehavior);
         item("Rename symbol...", ContextAction::Rename);
         item("Set comment...", ContextAction::Comment);
         item("Add bookmark here", ContextAction::Bookmark);
+        if (!target.live) {
+            std::string reason;
+            const bool available = ArchSupportsDecompiler(ctx.staticArch()) &&
+                contextualActionAvailable(ctx, ContextAction::Comment, target, reason);
+            if (ImGui::MenuItem("Explain field behavior in Python", nullptr, false, available)) {
+                pseudoLang_ = 1;
+                behaviorOpenRequested_ = true;
+                navigateToStaticView(ImageVA{target.address}, DocumentView::Pseudocode);
+            }
+        }
     }
     if (debugging) {
         item(target.live ? "Show this address in Assembly" : "Show this address in Live Assembly",
@@ -2177,7 +2375,7 @@ void BinaryViewTab::renderAsmFuncHeader(AppContext& ctx, uint64_t addr) {
         (void)exactLiveToStaticVA(ctx,addr,canonical);
         if(const auto index=liveListingDividers_.owner(RuntimeVA{addr});index && *index<functions_.size())
             metadata=&functions_[*index];
-    } else for(const Func& function:functions_)if(function.address==addr){metadata=&function;break;}
+    } else metadata = funcAt(addr);
     const std::string analystName=annName(ctx,canonical);
     std::string nm=symbolFor(ctx,addr,renderingLiveListing_);
     if (nm.empty() || nm.find("+0x") != std::string::npos) { char b[28]; std::snprintf(b, sizeof(b), "sub_%llX", (unsigned long long)addr); nm = b; }
@@ -2191,10 +2389,10 @@ void BinaryViewTab::renderAsmFuncHeader(AppContext& ctx, uint64_t addr) {
                        "%s:", nm.c_str());
     if (guessedName) {
         ImGui::SameLine(0.0f, 7.0f * theme::UiScale());
-        ui::Badge("guessed", theme::col::warn());
+        ui::Badge(metadata->libraryMatched ? "library signature" : "guessed", theme::col::warn());
         if (ImGui::IsItemHovered()) {
             auto reason = guessReason_.find(addr);
-            ImGui::SetTooltip("Heuristic name - %s",
+            ImGui::SetTooltip("%s - %s", metadata->libraryMatched ? "Library signature" : "Heuristic name",
                               reason != guessReason_.end()
                                   ? reason->second.c_str() : "evidence-based guess");
         }
@@ -8036,8 +8234,12 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
     else if (analystBoundary && ImGui::IsItemHovered())
         ImGui::SetTooltip("! analyst-selected instruction boundary");
     if (boundaryActionable && ImGui::IsItemHovered() &&
-        ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && staticTargetValid)
-        navigateTo(ds::ImageVA{staticTarget});
+        ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        DocumentLocation destination;
+        std::string error;
+        if (staticInstructionFollowDestination(ctx, in, destination, error))
+            followStaticInstruction(ctx, in.address);
+    }
     ImGui::PopStyleColor();
     if (autoScrollHere && cursorValid_ && in.address == cursorVA_ &&
         (!lastAsmScrollValid_ || cursorVA_ != lastAsmScroll_)) {
@@ -8149,9 +8351,13 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
             ImGui::SetClipboardText(text.c_str());
         }
         uint64_t directTarget = staticTarget;
-        if (staticTargetValid &&
-            ImGui::MenuItem("Follow target", nullptr, false, boundaryActionable))
-            navigateTo(ds::ImageVA{directTarget});
+        DocumentLocation followDestination;
+        std::string followError;
+        if (staticInstructionFollowDestination(ctx, in, followDestination, followError) &&
+            ImGui::MenuItem(followDestination.view == DocumentView::Hex
+                                ? "Follow operand in Hex" : "Follow target",
+                            "Enter", false, boundaryActionable))
+            followStaticInstruction(ctx, in.address);
         // In-encoding switch cases (JVM tableswitch/lookupswitch): jump to any case.
         const bool structuredSwitch = !in.switchInfo.cases.empty() ||
                                       in.switchInfo.defaultTargetValid;
@@ -8384,7 +8590,8 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
             else
                 ImGui::SetTooltip("The segment:offset target has no mapped alias in this image.");
         }
-        if (boundaryActionable && staticTargetValid && ImGui::IsItemClicked()) navigateTo(ds::ImageVA{staticTarget});
+        if (boundaryActionable && staticTargetValid && ImGui::IsItemClicked())
+            followStaticInstruction(ctx, in.address);
         if (showNames_ && staticTargetValid) {
             std::string nm = symbolFor(ctx, staticTarget);
             if (!nm.empty()) {
@@ -8403,7 +8610,7 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
                     if (boundaryActionable) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                     else ImGui::SetTooltip("Following a target requires a proven or analyst-selected instruction boundary.");
                 }
-                if (boundaryActionable && ImGui::IsItemClicked()) navigateTo(ds::ImageVA{staticTarget});
+                if (boundaryActionable && ImGui::IsItemClicked()) followStaticInstruction(ctx, in.address);
                 if (showHints_ && functionTarget) {
                     calleeIntent = FunctionNameIntent(nm);
                     if (guessedTarget) {
@@ -8485,14 +8692,23 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
     }
     // Branch outcomes stay visible alongside strings and decoder annotations.
     // A detailed branch note already supplies both paths, so avoid repeating it.
+    const auto namedBehavior = decompBehaviorByVA_.find(in.address);
+    const bool showNamedBehavior = showHints_ && decompValid_ && !decompPending_ &&
+        !functionsDirty_ && namedBehavior != decompBehaviorByVA_.end();
     const bool branchHint = in.isBranch && !in.isCall && !in.isRet && ctx.staticArch() != Arch::JVM;
-    if (!gmlInstruction && showHints_ && (branchHint ? !branchExplained : (!dataComment && !annShown))) {
+    if (!gmlInstruction && showHints_ && !showNamedBehavior && (branchHint ? !branchExplained : (!dataComment && !annShown))) {
         std::string g = instrGloss(in, ctx.staticArch());
         if (!g.empty()) {
             appendComment();
             ImGui::TextColored(theme::col::commentText(), "; %s", g.c_str());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", g.c_str());
         }
+    }
+    if (showNamedBehavior) {
+        appendComment();
+        const auto summary = BehaviorSummary(decompBehaviors_[namedBehavior->second]);
+        ImGui::TextColored(theme::col::commentText(), "; %s", summary.c_str());
+        if (ImGui::IsItemHovered()) renderBehaviorTooltip(in.address);
     }
     // JVM bytecode: plain-language stack effect / branch meaning (JvmAnnotate).
     // The CP-resolved comment already occupies the dataComment channel, so this
@@ -8635,6 +8851,12 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
 
+        // Zoom, DPI and density changes rebuild fonts/metrics while ImGui keeps
+        // the table's pixel scroll. Recover the last visible address before that
+        // old pixel offset can be interpreted using a different row height.
+        const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
+        listingTopology_.reflowRows(rowHeight);
+
         // Jump to the cursor's row when navigation moved it (goto, xref, etc.).
         uint64_t scrollToRow = UINT64_MAX;
         bool restoringAnchor = false;
@@ -8689,7 +8911,6 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
         // mutation, then reconcile that location against the new index.
         ListingVirtualIndex::Location preflightAnchor;
         bool preflightAnchorValid = false;
-        const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
         const uint64_t rowsBeforePreflight = listingTopology_.index().totalRows();
         if (rowsBeforePreflight && rowHeight > 0.0f) {
             const double rawTop = std::max(0.0, (double)ImGui::GetScrollY()) /
@@ -9478,7 +9699,7 @@ void BinaryViewTab::invalidatePatchSetImage(
     // data references; semantic products still retire together until rebuilt.
     patchRefresh_.noteUnknown(PatchRefreshDebouncer::Clock::now(),
                               std::chrono::milliseconds(200));
-    livePseudocode_.retire();
+    retireLivePseudocode();
     decompVA_ = 0;
     decompValid_ = false;
     decompPending_ = false;
@@ -9659,7 +9880,7 @@ void BinaryViewTab::retirePatchPublicationAuthority() noexcept {
     asmWindowBoundaryExact_ = false;
     staticDecompile_.ownershipAvailable(false);
     retireStaticDecompilation();
-    livePseudocode_.retire();
+    retireLivePseudocode();
     functionsDirty_ = true; xrefIndex_.clear(); xrefIndexSig_ = ~0ull;
     algos_.clear(); algosScanned_ = false; algoSel_ = -1;
     crackmeTriageValid_ = false; crackmeTriagePending_ = true;
@@ -10222,6 +10443,7 @@ void BinaryViewTab::revertPatchAt(AppContext& ctx, uint64_t va,
 // Shared by the "Analyze" buttons and the auto-analysis on binary load.
 void BinaryViewTab::analyzeFunctions(AppContext& ctx) {
     if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) return;
+    retireLibraryCodeNames(ctx);
     // The ordinary dirty path owns discovery, code/data classification, and
     // authoritative override application on the analysis pool. This also keeps
     // the explicit Analyze action from running a whole-image scan in render().
@@ -10237,13 +10459,16 @@ void BinaryViewTab::analyzeFunctions(AppContext& ctx) {
 // so the side panel can colour them; they are recomputed each analyze and never
 // persisted (user renames still win and are saved separately). See FunctionNamer.
 void BinaryViewTab::guessFunctionNames(AppContext& ctx) {
-    guessReason_.clear();
-    for (auto& f : functions_) f.guessed = false;
+    nameEvidence_.clear();
+    for (auto& f : functions_)
+        if (!f.libraryMatched) { f.guessed = false; guessReason_.erase(f.address); }
     if (!guessNames_ || !ctx.staticBinary().loaded() || !ctx.staticDisassembler() || functions_.empty()) return;
 
     std::vector<NamerInput> in;
     in.reserve(functions_.size());
-    for (auto& f : functions_) in.push_back({ f.address, f.size, f.isExport, f.name });
+    for (auto& f : functions_)
+        in.push_back({ f.address, f.size, f.isExport || f.libraryMatched, f.name,
+                       f.ownershipTruncated || f.chunks.size() > 1 });
 
     // Imports: an IAT-slot / import-target VA -> "dll.func". Restricted to the
     // import map so the guesser never recurses into the sub_ names we're replacing.
@@ -10270,6 +10495,9 @@ void BinaryViewTab::guessFunctionNames(AppContext& ctx) {
 
     int n = 0;
     for (size_t i = 0; i < functions_.size() && i < guesses.size(); ++i) {
+        if (guesses[i].evidence.sampledInstructionCount ||
+            !guesses[i].evidence.observations.empty())
+            nameEvidence_[functions_[i].address] = std::move(guesses[i].evidence);
         if (!guesses[i].guessed) continue;
         functions_[i].name    = guesses[i].name;
         functions_[i].guessed = true;
@@ -10317,6 +10545,14 @@ void BinaryViewTab::rebuildFunctionIndexes() {
 // Function containing `addr`, resolved against exact owned chunks. The interval
 // index keeps ordinary lookups logarithmic while still finding a cold chunk below
 // its logical function entry. Returns nullptr when no function owns the address.
+const BinaryViewTab::Func* BinaryViewTab::funcAt(uint64_t address) {
+    rebuildFunctionIndexes();
+    auto it = std::upper_bound(funcIndex_.begin(), funcIndex_.end(), address,
+        [](uint64_t value, const auto& row) { return value < row.first; });
+    return it != funcIndex_.begin() && std::prev(it)->first == address
+        ? &functions_[static_cast<size_t>(std::prev(it)->second)] : nullptr;
+}
+
 const BinaryViewTab::Func* BinaryViewTab::funcContaining(uint64_t addr) {
     if (functions_.empty()) return nullptr;
     rebuildFunctionIndexes();
@@ -10349,6 +10585,8 @@ void BinaryViewTab::scanStrings(AppContext& ctx) {
     stringsScanned_ = false;
     stringsScanning_ = false;
     stringsTruncated_ = false;
+    stringsCoverageIncomplete_ = false;
+    stringsLiveStatus_.clear();
     stringsToken_ = 0; // any older live result can no longer match
     stringsLiveOwner_ = {};
 
@@ -10406,6 +10644,32 @@ void BinaryViewTab::scanStrings(AppContext& ctx) {
             .revision = listingTopology_.layoutRevision()}});
 }
 
+void BinaryViewTab::searchStringBytes(AppContext& ctx, bool wide) {
+    SigPattern pattern;
+    std::string error;
+    if (!makeLiveSearchPattern(strFilter_, wide ? 1 : 0, pattern, error)) {
+        ui::Toast(ui::ToastKind::Warn, error);
+        return;
+    }
+    // Use the existing owned-input worker and result navigation. The query is
+    // literal and independent of the inventory's count and preview limits.
+    static constexpr char digits[] = "0123456789ABCDEF";
+    std::string signature;
+    signature.reserve(pattern.bytes.size() * 3);
+    for (uint8_t byte : pattern.bytes) {
+        if (!signature.empty()) signature.push_back(' ');
+        signature.push_back(digits[byte >> 4]);
+        signature.push_back(digits[byte & 15]);
+    }
+    if (stringsLive_) {
+        if (!frameSnap_) return;
+        handoffLiveSignature(ctx, std::move(signature),
+            {frameSnap_->pid, frameSnap_->sessionGeneration});
+    } else if (ctx.staticBinary().loaded()) {
+        handoffStaticSignature(ctx, std::move(signature));
+    }
+}
+
 void BinaryViewTab::invalidateArchitectureAnalysis(AppContext& ctx) {
     // The bytes/project annotations remain valid, but every decoded or
     // architecture-inferred artifact must disappear immediately. The normal
@@ -10413,7 +10677,7 @@ void BinaryViewTab::invalidateArchitectureAnalysis(AppContext& ctx) {
     patchRefresh_.reset();
     cancelTraceSeedPlan(ctx, true);
     ctx.staticCodeExport().cancel();
-    functions_.clear(); guessReason_.clear(); fnSummary_.clear();
+    functions_.clear(); guessReason_.clear(); nameEvidence_.clear(); fnSummary_.clear();
     codeDataMap_.reset();
     ++functionsGen_; funcIndex_.clear(); funcIndexDirty_ = true;
     invalidateNameDependentCaches();
@@ -10494,7 +10758,7 @@ void BinaryViewTab::retireUnloadedImage(AppContext& ctx) {
     patchInstructionRecords_.clear();
     condBuf_.clear(); everyNBuf_.clear(); watches_.clear();
     watchProgs_.clear(); watchOk_.clear();
-    functions_.clear(); guessReason_.clear(); fnSummary_.clear(); ++functionsGen_;
+    functions_.clear(); guessReason_.clear(); nameEvidence_.clear(); fnSummary_.clear(); ++functionsGen_;
     funcIndex_.clear(); funcOwnershipIndex_.clear(); funcIndexDirty_ = true;
     strings_.clear(); ++stringsGen_;
     stringsAutoPid_ = 0; stringsAutoSessionGeneration_ = 0;
@@ -10563,7 +10827,7 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
     liveWindowScrollSampleValid_ = false;
     followLiveRip_ = true;
     liveTextInspection_.reset();
-    livePseudocode_.retire();
+    retireLivePseudocode();
     callStack_.clear(); callStackCacheValid_ = false; callStackReal_ = false;
     callStackStop_ = {}; callStackStatus_.clear(); callStackScanRequested_ = false;
     lastScrolledRip_ = 0; lastScrolledRipValid_ = false;
@@ -10598,6 +10862,8 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
         strings_.clear(); ++stringsGen_;
         stringsScanned_ = false; stringsScanning_ = false;
         stringsTruncated_ = false;
+        stringsCoverageIncomplete_ = false;
+        stringsLiveStatus_.clear();
         stringsToken_ = 0;
     }
     if (stringsScanLive_) stringsScanning_ = false;
@@ -10682,7 +10948,7 @@ BinaryViewTab::paletteSymbols(AppContext& ctx) {
 bool BinaryViewTab::prepareDocumentTransition(AppContext& ctx, bool closing,
                                               std::string& error) {
     error.clear();
-    if (closing && typeDraftDirty_) {
+    if (closing && hasUnsavedTypeDraft()) {
         ctx.setTypeDraftPending(documentId_, true);
         error = "Save or discard the unsaved Types draft before closing this document.";
         return false;
@@ -11000,13 +11266,16 @@ void BinaryViewTab::advanceInvestigationSnapshot(
             }
             const size_t end = std::min<size_t>(searchHits_.size(), 50000);
             while (investigationCollectIndex_ < end && canCopy()) {
-                const uint64_t hit = searchHits_[investigationCollectIndex_++];
+                const ByteSearchHit& hit = searchHits_[investigationCollectIndex_++];
                 investigationCollecting_->byteResults.push_back({
-                    location(true, hit, liveResult ? InvestigationIdentity::Live
-                                                   : InvestigationIdentity::File),
+                    location(hit.hasVA, hit.address, liveResult ? InvestigationIdentity::Live
+                                                              : InvestigationIdentity::File),
                     investigationText(byteSearchResultQuery_.empty()
                                       ? "byte-pattern hit" : byteSearchResultQuery_),
-                    "byte-pattern search result at " + investigationHex(hit) });
+                    std::string(hit.hasVA ? "byte-pattern search result at "
+                                         : "byte-pattern search result at file offset ") +
+                        investigationHex(hit.hasVA ? hit.address : hit.fileOffset),
+                    hit.fileOffset, !liveResult && hit.hasFileOffset });
                 ++copied;
             }
             if (investigationCollectIndex_ >= end)
@@ -11639,6 +11908,8 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     stringsAutoPid_ = 0; stringsAutoSessionGeneration_ = 0;
     std::vector<Strng>().swap(retainedListingStrings_); listingUsesRetainedStrings_ = false;
     stringsScanned_ = false; stringsLive_ = false; stringsTruncated_ = false;
+    stringsCoverageIncomplete_ = false;
+    stringsLiveStatus_.clear();
     stringsScanning_ = false; stringsScanLive_ = false; xrefScanning_ = false;
     textHits_.clear(); textStatus_.clear(); textSearchActive_ = false;
     textSearchSpans_.clear(); textSearchLiveBuffer_.clear();
@@ -11648,7 +11919,7 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     stringsToken_ = 0; xrefToken_ = 0;                                 // ignore any of their late results (tokens are >= 1)
     functions_.clear(); ++functionsGen_;
     codeDataMap_.reset();
-    funcIndexDirty_ = true; guessReason_.clear(); fnSummary_.clear();
+    funcIndexDirty_ = true; guessReason_.clear(); nameEvidence_.clear(); fnSummary_.clear();
     xrefIndex_.clear(); xrefIndexSig_ = xrefRequestedSig_ = ~0ull;
     xrefHits_.clear(); xrefFileHits_.reset(); xrefStatus_.clear();
     bumpInvestigationSerial(investigationXrefSerial_);
@@ -11691,7 +11962,7 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     retireUnavailableDecompOwnership();
     listingTopology_.clear(listingTopologyOwner(ctx), true);
     resetListingVirtualIndex(ctx, true);
-    
+
 
     // Filtered-row vectors contain indices into image-owned tables. BinaryFile
     // replacement can restart imageRevision() at the same value, so revision-only
@@ -11732,6 +12003,10 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     // on the main rail, and never intercepts a saved cursor or a live handoff.
     mainView_ = 0;
     overviewSideRequest_ = 0;
+    behaviorGuideOpen_ = behaviorGuideFocus_ = false;
+    behaviorGuideQuery_[0] = 0;
+    behaviorGuideResults_.clear();
+    behaviorGuideImage_ = ~0ull;
     overviewImportsRequest_ = false;
     overviewFunctions_.reset();
     overviewImageSerial_ = 0;
@@ -13288,6 +13563,15 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
         mix(frameTarget.pid);
         mix(frameTarget.sessionGeneration);
         mix(attached ? debugModuleSignature(*frameSnap_) : 0);
+        // Matching-file validation can grant FILE -> LIVE authority after this
+        // sweep already finished, without changing the image or debug modules.
+        // Retry on that exact validated mapping transition; an untrusted or
+        // stale document stamp must not authorize an add by itself.
+        uint64_t runtimeBase = 0, runtimeSize = 0;
+        const bool runtimeImage = attached &&
+            ctx.debuggerRuntimeImage(*frameSnap_, runtimeBase, runtimeSize);
+        mix(runtimeImage);
+        if (runtimeImage) { mix(runtimeBase); mix(runtimeSize); }
         // Presence/installation changes acknowledge asynchronous commands. Hit
         // counts and conditions intentionally do not restart validation sweeps.
         if (attached) {
@@ -13557,9 +13841,23 @@ void BinaryViewTab::renderLiveAssembly(AppContext& ctx) {
 }
 
 void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, uint64_t base) {
+    // A frame snapshot can predate an edit in another pane. Validate cache
+    // hits without blocking the UI on the debugger's event-owner lock.
+    const uint64_t viewBase = liveBrowseValid_ ? liveBrowseVA_ : base;
+    const auto frameScope = liveListingScope(ctx, snap, RuntimeVA{viewBase}, 1);
+    const auto frameOwnership = frameScope.valid()
+        ? ctx.debug.inspectLiveListingObservation(frameScope.read) : LiveCodeObservationState::Retired;
+    if (frameOwnership == LiveCodeObservationState::Busy) {
+        ctx.wantContinuousRedraw = true;
+        ImGui::TextDisabled("Checking LIVE listing ownership...");
+        return;
+    }
+    if (frameOwnership != LiveCodeObservationState::Current) {
+        ImGui::TextColored(theme::col::warn(), "Live observation changed. Refreshing...");
+        return;
+    }
     const DebugTargetIdentity frameTarget{ snap.pid, snap.sessionGeneration };
     const uint64_t rip = snap.regs.rip;
-    const uint64_t viewBase = liveBrowseValid_ ? liveBrowseVA_ : base;
     uint64_t exactRuntimeBase = 0, exactRuntimeSize = 0;
     const bool exactRuntimeImage =
         ctx.debuggerRuntimeImage(snap, exactRuntimeBase, exactRuntimeSize);
@@ -14089,7 +14387,8 @@ uint64_t BinaryViewTab::liveStopKey(const DbgSnapshot& snap) const {
     const Registers& rr = snap.regs;
     uint64_t key = 1469598103934665603ull;
     auto mix = [&key](uint64_t x) { key = (key ^ x) * 1099511628211ull; };
-    mix(snap.sessionGeneration); mix(snap.stopGeneration);
+    mix(snap.pid); mix(snap.sessionGeneration); mix(snap.stopGeneration);
+    mix(snap.observationRevision); mix(snap.tid); mix(snap.activeTid); mix(snap.is32); mix(debugModuleSignature(snap));
     mix(rr.rip); mix(rr.rsp); mix(rr.rbp); mix(rr.rflags);
     mix(rr.rax); mix(rr.rbx); mix(rr.rcx); mix(rr.rdx); mix(rr.rsi); mix(rr.rdi);
     mix(rr.r8);  mix(rr.r9);  mix(rr.r10); mix(rr.r11);
@@ -14531,10 +14830,10 @@ void BinaryViewTab::pumpLivePseudocode(AppContext& ctx,const DbgSnapshot& snap) 
     if(!expected.valid())return;
     const auto current=livePseudocodeScope(ctx,snap,expected.read.address,expected.read.bytes,
         expected.extentKnown,expected.extentClipped);
-    if(current!=expected){livePseudocode_.retire();return;}
+    if(current!=expected){retireLivePseudocode();return;}
     const auto ownership=ctx.debug.inspectLiveCodeObservation(current.read);
     if(ownership==LiveCodeObservationState::Busy){ctx.wantContinuousRedraw=true;return;}
-    if(ownership!=LiveCodeObservationState::Current){livePseudocode_.retire();return;}
+    if(ownership!=LiveCodeObservationState::Current){retireLivePseudocode();return;}
     if(livePseudocode_.token()) try {
         LiveScanResult result;
         if(ctx.livescan.tryTakeDecompile(livePseudocode_.token(),result)) {
@@ -14542,13 +14841,54 @@ void BinaryViewTab::pumpLivePseudocode(AppContext& ctx,const DbgSnapshot& snap) 
             if(after==LiveCodeObservationState::Current)
                 (void)livePseudocode_.accept(result,current,ctx.livescan.epoch(),ImGui::GetTime());
             else if(after==LiveCodeObservationState::Busy)livePseudocode_.defer();
-            else livePseudocode_.retire();
+            else retireLivePseudocode();
         }
     } catch(...) {livePseudocode_.fail();}
     livePseudocode_.checkTerminal(ctx.livescan.epoch());
 }
 
+void BinaryViewTab::retireLivePseudocode() {
+    livePseudocode_.retire();
+    livePresentationObservation_.reset();
+    pseudoText_.clear(); pseudoFormatDiagnostic_.clear();
+    pseudoOrigins_.clear(); pseudoLines_.clear(); pseudoLineOffsets_.clear();
+    pseudoSyntax_ = {};
+}
+
+void BinaryViewTab::refreshLivePseudocodePresentation() {
+    if (!livePresentationObservation_) return;
+    auto display = formatDecompPresentation(livePresentationObservation_->result, pseudoBeautify_, CodeFormatLanguage::PseudoC, &pseudoFormatDiagnostic_);
+    pseudoText_ = std::move(display.text);
+    pseudoOrigins_ = std::move(display.lineOrigins);
+    pseudoLines_.clear();
+    pseudoLineOffsets_.clear();
+    pseudoSyntax_ = ScanCodeSyntax(pseudoText_, CodeLanguage::PseudoC);
+    for (size_t begin = 0; begin < pseudoText_.size();) {
+        const size_t end = pseudoText_.find('\n', begin);
+        pseudoLineOffsets_.push_back(begin);
+        pseudoLines_.push_back(pseudoText_.substr(begin, end == std::string::npos ? end : end - begin));
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+}
+
 void BinaryViewTab::renderLivePseudocode(AppContext& ctx, const DbgSnapshot& snap, uint64_t start) {
+    // Retained text and Copy must share current debugger ownership even when
+    // the supplied frame snapshot still matches the cached observation. A busy
+    // event owner suppresses actions without blocking or retiring its result.
+    const auto frameScope = livePseudocodeScope(ctx, snap, RuntimeVA{start}, 1, false, false);
+    const auto frameOwnership = frameScope.valid()
+        ? ctx.debug.inspectLiveCodeObservation(frameScope.read) : LiveCodeObservationState::Retired;
+    if (frameOwnership == LiveCodeObservationState::Busy) {
+        ctx.wantContinuousRedraw = true;
+        ImGui::TextDisabled("Checking live pseudocode ownership...");
+        return;
+    }
+    if (frameOwnership != LiveCodeObservationState::Current) {
+        retireLivePseudocode();
+        ImGui::TextColored(theme::col::warn(), "Live observation changed. Refreshing...");
+        return;
+    }
     // Scope to the function enclosing `start`. Analyzed function bounds are file-base
     // VAs, so translate them to the runtime base (ASLR) to pick the right function and
     // decompile exactly it - not an open-ended window that runs into the next function.
@@ -14581,6 +14921,7 @@ void BinaryViewTab::renderLivePseudocode(AppContext& ctx, const DbgSnapshot& sna
         if (nm.empty()) { char b[28]; std::snprintf(b, sizeof(b), "sub_%llX", (unsigned long long)fnStartLive); nm = b; }
         ImGui::TextDisabled("%s", nm.c_str());
     }
+    renderBeautifyControl(true);
     ImGui::SameLine();
     const uint32_t window=fnSize?(std::min)(fnSize,16384u):4096u;
     const auto scope=livePseudocodeScope(ctx,snap,RuntimeVA{fnStartLive},window,fnSize!=0,fnSize>window);
@@ -14591,13 +14932,16 @@ void BinaryViewTab::renderLivePseudocode(AppContext& ctx, const DbgSnapshot& sna
     const bool available=ownership==LiveCodeObservationState::Current;
     const auto prior=livePseudocode_.current();
     if (ImGui::SmallButton("Copy") && available && prior && !prior->result.text.empty() &&
-        ctx.debug.liveCodeObservationCurrent(prior->scope.read)) ImGui::SetClipboardText(prior->result.text.c_str());
+        ctx.debug.liveCodeObservationCurrent(prior->scope.read)) {
+        if (livePresentationObservation_ != prior) { livePresentationObservation_ = prior; refreshLivePseudocodePresentation(); }
+        ImGui::SetClipboardText(pseudoText_.c_str());
+    }
     ImGui::Separator();
     if(ownership==LiveCodeObservationState::Busy) {
         ctx.wantContinuousRedraw=true;ImGui::TextDisabled("Checking live pseudocode ownership...");return;
     }
     if(!available) {
-        livePseudocode_.retire();
+        retireLivePseudocode();
         ImGui::TextDisabled("Pause the debuggee to capture identity-checked live pseudocode.");return;
     }
     const double now=ImGui::GetTime();
@@ -14633,8 +14977,12 @@ void BinaryViewTab::renderLivePseudocode(AppContext& ctx, const DbgSnapshot& sna
     }
     if(*livePseudocode_.diagnostic())ImGui::TextColored(theme::col::warn(),"%s",livePseudocode_.diagnostic());
     if(!observation)return;
-    const auto& pseudoLines=observation->lines;
-    const auto& pseudoOrigins=observation->result.lineOrigins;
+    if (livePresentationObservation_ != observation) {
+        livePresentationObservation_ = observation;
+        refreshLivePseudocodePresentation();
+    }
+    const auto& pseudoLines=pseudoLines_;
+    const auto& pseudoOrigins=pseudoOrigins_;
     const auto observedTarget=observation->scope.read.stop.session.target;
 
     ui::PushMono();
@@ -14672,7 +15020,8 @@ void BinaryViewTab::renderLivePseudocode(AppContext& ctx, const DbgSnapshot& sna
         // visible instead of being interpreted as an ID suffix.
         ImGui::SetCursorScreenPos(sourcePos);
         const std::string& sourceLine = pseudoLines[i];
-        ImGui::TextUnformatted(sourceLine.empty() ? " " : sourceLine.c_str());
+        ImGui::Dummy(ImVec2(ImGui::CalcTextSize(sourceLine.c_str()).x, ImGui::GetTextLineHeight()));
+        ui::DrawCodeText(ImGui::GetWindowDrawList(), sourcePos, pseudoText_, pseudoLineOffsets_[i], sourceLine.size(), pseudoSyntax_.spans);
         ImGui::PopID();
     }
     ImGui::EndChild();
@@ -15620,6 +15969,52 @@ void BinaryViewTab::renderAnalystOverridePopup(AppContext& ctx) {
     ImGui::EndPopup();
 }
 
+void BinaryViewTab::refreshTypeAnnotations(AppContext& ctx, bool force) {
+    // Closing an inactive document may commit its type draft through the active
+    // AppContext facade. Retire that child's cache without borrowing its neighbor.
+    if (!documentMatches(ctx)) {
+        decompTypesSnapshot_.reset();
+        typeGlobalNames_.clear();
+        decompTypesRevision_ = decompTypesImage_ = ~0ull;
+        invalidateNameDependentCaches();
+        return;
+    }
+    const uint64_t revision = ctx.staticProjectRevision();
+    const uint64_t image = ctx.staticImageGeneration();
+    if (!force && decompTypesSnapshot_ && decompTypesRevision_ == revision &&
+        decompTypesImage_ == image) return;
+    const auto& registry = ctx.staticProject().typeRegistry;
+    const uint64_t digest = TypeRegistryDigest(registry);
+    const bool changed = !decompTypesSnapshot_ || decompTypesImage_ != image ||
+                         decompTypesDigest_ != digest;
+    decompTypesRevision_ = revision;
+    decompTypesImage_ = image;
+    if (!changed) return;
+    decompTypesDigest_ = digest;
+    decompTypesSnapshot_ = std::make_shared<const TypeRegistry>(registry);
+    typeGlobalNames_.clear();
+    for (const auto& application : registry.applications)
+        typeGlobalNames_.emplace(application.address, application.name);
+    invalidateNameDependentCaches();
+}
+
+void BinaryViewTab::retireLibraryCodeNames(AppContext& ctx) {
+    bool changed = false;
+    for (auto& function : functions_) {
+        if (!function.libraryMatched) continue;
+        char name[32];
+        std::snprintf(name, sizeof(name), "sub_%llX", static_cast<unsigned long long>(function.address));
+        function.name = name;
+        function.libraryMatched = function.guessed = false;
+        guessReason_.erase(function.address);
+        changed = true;
+    }
+    if (!changed) return;
+    ctx.staticAnalysisCache().functions.reset();
+    ++functionsGen_;
+    invalidateNameDependentCaches();
+}
+
 void BinaryViewTab::invalidateNameDependentCaches() {
     // Name-bearing output is cached in several independent views. Keep the
     // generation monotone so a running decompile can be rejected when it returns
@@ -15629,7 +16024,7 @@ void BinaryViewTab::invalidateNameDependentCaches() {
     symbolIndexSig_ = ~0ull;
     retireStaticDecompilation();
     staticDecompile_.retireNames();
-    livePseudocode_.retire();
+    retireLivePseudocode();
     annLru_.clear();
     annSig_ = {};
     callStack_.clear();
@@ -15801,16 +16196,12 @@ uint64_t BinaryViewTab::liveMainBase(AppContext& ctx) {
 // debugger only ever drives x86/x64 targets, so this is X86 (WOW64) or X64; for
 // any other case it falls back to the static engine.
 IDisassembler* BinaryViewTab::liveDecoder(AppContext& ctx, bool is32) {
-    Arch want = is32 ? Arch::X86 : Arch::X64;
-    // Key on BOTH bitness and engine: a Disassembler-menu engine switch must not
-    // keep decoding live memory with the previously built backend.
-    if (!liveDisasm_ || liveDisasmArch_ != (int)want || liveDisasmEngine_ != (int)ctx.staticEngine()) {
-        DecoderConfig liveConfig = ctx.staticDecoderConfig();
-        liveConfig.arch = want;
-        liveConfig.byteOrder = ByteOrder::Little;
+    DecoderConfig liveConfig = ctx.staticDecoderConfig();
+    liveConfig.arch = is32 ? Arch::X86 : Arch::X64;
+    liveConfig.byteOrder = ByteOrder::Little;
+    if (!liveDisasm_ || liveDisasmConfig_ != liveConfig) {
         liveDisasm_ = MakeDisassembler(liveConfig);
-        liveDisasmArch_   = (int)want;
-        liveDisasmEngine_ = (int)ctx.staticEngine();
+        liveDisasmConfig_ = liveConfig;
     }
     return liveDisasm_ ? liveDisasm_.get() : ctx.staticDisassembler();
 }
@@ -16638,6 +17029,8 @@ std::string BinaryViewTab::symbolFor(AppContext& ctx, uint64_t addr, bool live) 
     if (canonicalOwned) {
         if (auto it = names_.find(canonical); it != names_.end() && !it->second.empty())
             return it->second;
+        if (auto it = typeGlobalNames_.find(canonical); it != typeGlobalNames_.end())
+            return it->second;
         // An IAT slot resolves to its imported API name.
         if (auto it = importMap_.find(canonical); it != importMap_.end())
             return it->second;
@@ -16921,6 +17314,367 @@ void BinaryViewTab::renderCallStack(AppContext& ctx) {
     computeCallStack(ctx, snap);
     if (!snap.attached()) { ui::EmptyState(nullptr, "No backtrace", "Attach and pause a process to see which calls led here. FILE references show possible callers."); return; }
     if (!BacktracePaused(snap)) { ui::EmptyState(nullptr, "Backtrace is unavailable", "Pause the process to inspect the active thread's callers."); return; }
+
+    if (ImGui::CollapsingHeader("Observed calls / returns", ImGuiTreeNodeFlags_DefaultOpen)) {
+        // Keep this choice local to the view without extending durable project
+        // state: these observations belong exclusively to the debug session.
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        const ImGuiID modeId = ImGui::GetID("observed_chain_mode");
+        int mode = storage->GetInt(modeId, 2);
+        if (ImGui::RadioButton("Tree", mode == 2)) mode = 2;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Calls", mode == 0)) mode = 0;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Returns", mode == 1)) mode = 1;
+        storage->SetInt(modeId, mode);
+        ui::SameLineIfFits(260 * theme::UiScale());
+        ImGui::TextDisabled("%zu calls / %zu returns | stepping and Record", snap.calls.size(), snap.returns.size());
+        ui::ItemTooltip("Observed CALL entries and near-RET transitions. Tree children follow call order.\n"
+            "A matched return has the same thread, return slot and continuation as its call.\n"
+            "Parent ? means the caller was not observed; depth counts only observed nesting.\n"
+            "Continue and calls skipped by Step Over leave gaps. Interrupted calls have no proved return.\n"
+            "History is bounded and clears when target ownership changes. Browsing never executes the target.");
+        const auto targetMatches = [&](const DbgSnapshot& current) {
+            return current.state == DbgState::Paused && current.pid == snap.pid &&
+                current.sessionGeneration == snap.sessionGeneration && current.is32 == snap.is32 &&
+                current.modules.size() == snap.modules.size() &&
+                std::equal(current.modules.begin(), current.modules.end(), snap.modules.begin(),
+                    [](const DbgModule& a, const DbgModule& b) {
+                        return a.base == b.base && a.size == b.size && a.loadGeneration == b.loadGeneration;
+                    });
+        };
+        const auto describeCall = [](uint64_t sequence, uint64_t parent, unsigned depth) {
+            if (parent) ImGui::TextDisabled("#%llu < #%llu / d%u",
+                static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(parent), depth);
+            else ImGui::TextDisabled("#%llu / parent ? / d%u",
+                static_cast<unsigned long long>(sequence), depth);
+        };
+        if (mode == 2) {
+            std::vector<BacktraceStop::Module> modules;
+            for (const auto& module : snap.modules)
+                modules.push_back({module.base, module.size, module.loadGeneration});
+            if (!DebugTargetIdentityMatches(callTreeTarget_, {snap.pid, snap.sessionGeneration}) ||
+                callTreeModules_ != modules) {
+                callTreeExpansion_ = {};
+                callTreeCurrentCall_ = {};
+                callTreeFollowStop_ = {};
+                callTreeTarget_ = {snap.pid, snap.sessionGeneration};
+                callTreeModules_ = std::move(modules);
+            }
+            const auto sameInvocation = [](const CallObservation& a, const CallObservation& b) {
+                return a.sequence == b.sequence && a.tid == b.tid && a.source == b.source &&
+                    a.callee == b.callee && a.parentSequence == b.parentSequence &&
+                    a.depth == b.depth && a.continuation == b.continuation &&
+                    a.returnSlot == b.returnSlot && a.returnWidth == b.returnWidth &&
+                    a.parentCallSource == b.parentCallSource && a.parentCallee == b.parentCallee;
+            };
+            // Reuse only 128 ImGui IDs and expansion records. Names may arrive
+            // asynchronously, so neither names nor vector positions own state.
+            const size_t count = std::min(snap.calls.size(), ReturnHistory::capacity);
+            std::array<bool, ReturnHistory::capacity> occupied{};
+            for (size_t i = 0; i < count; ++i) {
+                const auto& call = snap.calls[i];
+                const size_t slot = call.sequence % ReturnHistory::capacity;
+                occupied[slot] = true;
+                auto& expansion = callTreeExpansion_[slot];
+                if (!sameInvocation(expansion.call, call)) expansion = {call, true};
+            }
+            for (size_t i = 0; i < occupied.size(); ++i)
+                if (!occupied[i]) callTreeExpansion_[i] = {};
+            const bool followEnabled = ImGui::Checkbox("Follow current call", &callTreeFollow_) && callTreeFollow_;
+            ui::ItemTooltip("Expand and reveal the active call for the selected thread at each debugger stop.\n"
+                "After a matched RET, follow its recorded caller. Manual collapse lasts until the next step.\n"
+                "Turn off to browse without automatic expansion or scrolling; the current-call highlight stays accurate.");
+            size_t currentIndex = count;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& call = snap.calls[i];
+                if (call.tid == snap.activeTid && call.state == CallObservation::State::Active &&
+                    (currentIndex == count || call.sequence > snap.calls[currentIndex].sequence)) currentIndex = i;
+            }
+            // A stack already above the newest frame cannot still belong to it.
+            // Do not fall back to an older call when continuity is unproved.
+            if (currentIndex != count && snap.regs.rsp > snap.calls[currentIndex].returnSlot) currentIndex = count;
+            const CallObservation currentCall = currentIndex == count ? CallObservation{} : snap.calls[currentIndex];
+            const bool revealCurrent = callTreeFollow_ && currentIndex != count &&
+                (followEnabled || !sameInvocation(callTreeCurrentCall_, currentCall) ||
+                 !BacktraceStopMatches(callTreeFollowStop_, snap));
+            callTreeCurrentCall_ = currentCall;
+            callTreeFollowStop_ = CaptureBacktraceStop(snap);
+            if (currentIndex == count) {
+                ui::SameLineIfFits(ImGui::CalcTextSize("Current call not recorded").x);
+                ImGui::TextDisabled("Current call not recorded");
+            }
+            if (!count) ImGui::TextDisabled("Step into a CALL or Record to build the call / return tree.");
+            else {
+                std::vector<std::vector<size_t>> children(count);
+                std::vector<size_t> parents(count, count);
+                std::vector<size_t> roots;
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& call = snap.calls[i];
+                    size_t parent = count;
+                    for (size_t j = 0; j < count; ++j)
+                        if (call.parentSequence && snap.calls[j].sequence == call.parentSequence &&
+                            snap.calls[j].sequence < call.sequence && snap.calls[j].tid == call.tid) {
+                            parent = j; break;
+                        }
+                    if (parent == count) roots.push_back(i);
+                    else { children[parent].push_back(i); parents[i] = parent; }
+                }
+                if (revealCurrent)
+                    for (size_t i = currentIndex; i != count; i = parents[i])
+                        callTreeExpansion_[snap.calls[i].sequence % ReturnHistory::capacity].open = true;
+                if (ImGui::SmallButton("Expand all"))
+                    for (auto& expansion : callTreeExpansion_) expansion.open = true;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Collapse all"))
+                    for (auto& expansion : callTreeExpansion_) expansion.open = false;
+                struct TreeRow { size_t index; unsigned depth; bool detail, root; };
+                std::vector<TreeRow> rows;
+                rows.reserve(count * 2);
+                unsigned maxDepth = 0;
+                const auto append = [&](auto&& self, size_t index, unsigned depth, bool root) -> void {
+                    rows.push_back({index, depth, false, root});
+                    maxDepth = std::max(maxDepth, depth + 1);
+                    if (!callTreeExpansion_[snap.calls[index].sequence % ReturnHistory::capacity].open) return;
+                    for (size_t child : children[index]) self(self, child, depth + 1, false);
+                    rows.push_back({index, depth + 1, true, false});
+                };
+                for (size_t root : roots) append(append, root, 0, true);
+                const float indent = ImGui::GetStyle().IndentSpacing;
+                const float nameWidth = 380 * theme::UiScale() + maxDepth * indent;
+                if (ui::BeginDataTable("observed_call_tree", 4,
+                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable,
+                        ImVec2(0, 180 * theme::UiScale()), nameWidth + 500 * theme::UiScale())) {
+                    ImGui::TableSetupColumn("Function / call chain", ImGuiTableColumnFlags_WidthFixed, nameWidth);
+                    ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 120 * theme::UiScale());
+                    ImGui::TableSetupColumn("CALL / RET", ImGuiTableColumnFlags_WidthFixed, 150 * theme::UiScale());
+                    ImGui::TableSetupColumn("Destination", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableHeadersRow();
+                    const auto addressLink = [&](const CallObservation& entry, uint64_t address) {
+                        char label[32];
+                        std::snprintf(label, sizeof(label), "0x%llX", static_cast<unsigned long long>(address));
+                        if (ImGui::Selectable(label)) {
+                            const auto current = ctx.debug.snapshot();
+                            const bool retained = std::any_of(current.calls.begin(), current.calls.end(),
+                                [&](const CallObservation& c) { return sameInvocation(c, entry) &&
+                                    c.state == entry.state && c.retSource == entry.retSource &&
+                                    c.destination == entry.destination && c.returnSequence == entry.returnSequence; });
+                            if (targetMatches(current) && retained) {
+                                liveNavigate(RuntimeVA{address}, {current.pid, current.sessionGeneration});
+                                followLiveRip_ = false;
+                                callStackStatus_.clear();
+                            } else callStackStatus_ = "Call navigation retired: debugger context changed.";
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            const auto name = symbolFor(ctx, address, true);
+                            ImGui::SetTooltip("%s\nClick to inspect current LIVE memory.",
+                                name.empty() ? "Unknown function" : name.c_str());
+                        }
+                    };
+                    ImGuiListClipper clipper;
+                    clipper.Begin(static_cast<int>(rows.size()));
+                    if (revealCurrent)
+                        for (size_t r = 0; r < rows.size(); ++r)
+                            if (!rows[r].detail && rows[r].index == currentIndex) {
+                                clipper.IncludeItemByIndex(static_cast<int>(r)); break;
+                            }
+                    while (clipper.Step()) for (int r = clipper.DisplayStart; r < clipper.DisplayEnd; ++r) {
+                        const auto& row = rows[r];
+                        const auto& entry = snap.calls[row.index];
+                        auto& expansion = callTreeExpansion_[entry.sequence % ReturnHistory::capacity];
+                        const bool returned = entry.state == CallObservation::State::Returned;
+                        const bool current = !row.detail && row.index == currentIndex;
+                        ImGui::PushID("call_tree");
+                        ImGui::PushID(static_cast<int>(entry.sequence % ReturnHistory::capacity));
+                        ImGui::PushID(row.detail ? "return" : "call");
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        const float padding = row.depth * indent;
+                        if (padding > 0) ImGui::Indent(padding);
+                        std::string name = symbolFor(ctx, row.detail && returned ? entry.destination : entry.callee, true);
+                        if (name.empty()) name = "Unknown function";
+                        if (!row.detail) {
+                            std::string label = name + "  #" + std::to_string(entry.sequence);
+                            if (row.root) label += entry.parentSequence ?
+                                " [parent #" + std::to_string(entry.parentSequence) + " not retained]" : " [parent unknown]";
+                            if (current) {
+                                auto accent = theme::col::accent();
+                                ImGui::PushStyleColor(ImGuiCol_Text, accent);
+                                accent.w = 0.18f;
+                                ImGui::PushStyleColor(ImGuiCol_Header, accent);
+                            }
+                            ImGui::SetNextItemOpen(expansion.open, ImGuiCond_Always);
+                            expansion.open = ImGui::TreeNodeEx("node",
+                                ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_OpenOnArrow |
+                                ImGuiTreeNodeFlags_OpenOnDoubleClick | ImGuiTreeNodeFlags_NoAutoOpenOnLog |
+                                (current ? ImGuiTreeNodeFlags_Selected : 0),
+                                "%s", label.c_str());
+                            if (current) ImGui::PopStyleColor(2);
+                            if (current && revealCurrent) {
+                                ImGui::SetScrollHereY(0.5f);
+                                // Keep surrounding callers visible when the current name
+                                // already fits. Deep nesting still follows in both axes.
+                                const auto visible = ImGui::GetCurrentWindow()->ClipRect;
+                                const float left = ImGui::GetItemRectMin().x;
+                                const float prefixWidth = std::min(160 * theme::UiScale(), visible.GetWidth());
+                                if (left < visible.Min.x || left + prefixWidth > visible.Max.x)
+                                    ImGui::SetScrollHereX(0.0f);
+                            }
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+                                "%s\nCall #%llu / TID %u / observed depth %u\nExpand to see nested calls and the observed return.",
+                                label.c_str(), static_cast<unsigned long long>(entry.sequence), entry.tid, entry.depth);
+                        } else {
+                            ImGui::TextDisabled("%s", returned ? ("Return to " + name).c_str() :
+                                entry.state == CallObservation::State::Active ? "Awaiting return" : "Return not observed (gap)");
+                        }
+                        if (padding > 0) ImGui::Unindent(padding);
+                        ImGui::TableSetColumnIndex(1);
+                        if (current) ImGui::PushStyleColor(ImGuiCol_Text, theme::col::accent());
+                        ImGui::Text("%u / %s", entry.tid, row.detail ? (returned ? "RET" : "Unknown") :
+                            current ? "Current" : returned ? "Returned" :
+                            entry.state == CallObservation::State::Active ? "Open" : "Interrupted");
+                        if (current) ImGui::PopStyleColor();
+                        for (int column = 2; column <= 3; ++column) {
+                            ImGui::TableSetColumnIndex(column);
+                            ImGui::PushID(column);
+                            if (row.detail && !returned) ImGui::TextDisabled("--");
+                            else addressLink(entry, row.detail ? (column == 2 ? entry.retSource : entry.destination) :
+                                (column == 2 ? entry.source : entry.callee));
+                            ImGui::PopID();
+                        }
+                        ImGui::PopID(); ImGui::PopID(); ImGui::PopID();
+                    }
+                    ui::EndDataTable();
+                }
+            }
+        }
+        if (mode == 0 && snap.calls.empty())
+            ImGui::TextDisabled("Step into a CALL or Record to follow its observed return chain.");
+        else if (mode == 0 && ui::BeginDataTable("observed_calls", 6,
+                ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable,
+                ImVec2(0, 144 * theme::UiScale()), 900 * theme::UiScale())) {
+            ImGui::TableSetupColumn("Call / parent", ImGuiTableColumnFlags_WidthFixed, 160 * theme::UiScale());
+            ImGui::TableSetupColumn("Thread / state", ImGuiTableColumnFlags_WidthFixed, 110 * theme::UiScale());
+            ImGui::TableSetupColumn("CALL from");
+            ImGui::TableSetupColumn("Entered");
+            ImGui::TableSetupColumn("RET from");
+            ImGui::TableSetupColumn("Returned to");
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableHeadersRow();
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(snap.calls.size()));
+            while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const auto& entry = snap.calls[snap.calls.size() - 1 - row];
+                ImGui::PushID(row);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                describeCall(entry.sequence, entry.parentSequence, static_cast<unsigned>(entry.depth));
+                ui::ItemTooltip("< identifies the observed parent call; d is observed nesting depth.\nA missing parent is unknown, not proof that this was the first call.");
+                ImGui::TableSetColumnIndex(1);
+                const bool returned = entry.state == CallObservation::State::Returned;
+                ImGui::Text("%u / %s", entry.tid, returned ? "Returned" :
+                    entry.state == CallObservation::State::Active ? "Open" : "Interrupted");
+                for (int column = 2; column <= 5; ++column) {
+                    ImGui::TableSetColumnIndex(column);
+                    if (column >= 4 && !returned) { ImGui::TextDisabled("--"); continue; }
+                    ImGui::PushID(column);
+                    const uint64_t address = column == 2 ? entry.source : column == 3 ? entry.callee :
+                        column == 4 ? entry.retSource : entry.destination;
+                    char label[32];
+                    std::snprintf(label, sizeof(label), "0x%llX", static_cast<unsigned long long>(address));
+                    if (ImGui::Selectable(label)) {
+                        const auto current = ctx.debug.snapshot();
+                        const bool retained = std::any_of(current.calls.begin(), current.calls.end(),
+                            [&](const CallObservation& c) { return c.sequence == entry.sequence &&
+                                c.parentSequence == entry.parentSequence && c.depth == entry.depth &&
+                                c.tid == entry.tid && c.source == entry.source && c.callee == entry.callee &&
+                                c.continuation == entry.continuation && c.returnSlot == entry.returnSlot &&
+                                c.parentCallSource == entry.parentCallSource && c.parentCallee == entry.parentCallee &&
+                                c.returnWidth == entry.returnWidth && c.state == entry.state &&
+                                c.returnSequence == entry.returnSequence && c.retSource == entry.retSource &&
+                                c.destination == entry.destination; });
+                        if (targetMatches(current) && retained) {
+                            liveNavigate(RuntimeVA{address}, {current.pid, current.sessionGeneration});
+                            followLiveRip_ = false;
+                            callStackStatus_.clear();
+                        } else callStackStatus_ = "Call navigation retired: debugger context changed.";
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        const std::string name = symbolFor(ctx, address, true);
+                        ImGui::SetTooltip("%s\nObserved CALL #%llu / TID %u\nContinuation: 0x%llX / return slot: 0x%llX",
+                            name.empty() ? "Unknown symbol" : name.c_str(),
+                            static_cast<unsigned long long>(entry.sequence), entry.tid,
+                            static_cast<unsigned long long>(entry.continuation),
+                            static_cast<unsigned long long>(entry.returnSlot));
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+            }
+            ui::EndDataTable();
+        }
+        if (mode == 1 && snap.returns.empty())
+            ImGui::TextDisabled("Step through a RET, use Step Out, or Record to retain return context.");
+        else if (mode == 1 && ui::BeginDataTable("observed_returns", 4,
+                ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable,
+                ImVec2(0, 144 * theme::UiScale()), 700 * theme::UiScale())) {
+            ImGui::TableSetupColumn("Thread", ImGuiTableColumnFlags_WidthFixed, 70 * theme::UiScale());
+            ImGui::TableSetupColumn("CALL from");
+            ImGui::TableSetupColumn("RET from");
+            ImGui::TableSetupColumn("Returned to");
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableHeadersRow();
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(snap.returns.size()));
+            while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const auto& entry = snap.returns[snap.returns.size() - 1 - row];
+                ImGui::PushID(row);
+                ImGui::TableNextRow(ImGuiTableRowFlags_None,
+                    2 * ImGui::GetTextLineHeightWithSpacing() + 2 * ImGui::GetStyle().CellPadding.y);
+                ImGui::TableSetColumnIndex(0);
+                ImGui::Text("%u", entry.tid);
+                for (int column = 1; column <= 3; ++column) {
+                    ImGui::TableSetColumnIndex(column);
+                    if (column == 1 && !entry.callSequence) { ImGui::TextDisabled("Unmatched"); continue; }
+                    ImGui::PushID(column);
+                    const uint64_t address = column == 1 ? entry.callSource : column == 2 ? entry.source : entry.destination;
+                    char label[32];
+                    std::snprintf(label, sizeof(label), "0x%llX", static_cast<unsigned long long>(address));
+                    if (ImGui::Selectable(label)) {
+                        const auto current = ctx.debug.snapshot();
+                        const bool retained = std::any_of(current.returns.begin(), current.returns.end(),
+                            [&](const ReturnObservation& r) { return r.sequence == entry.sequence &&
+                                r.tid == entry.tid && r.source == entry.source && r.destination == entry.destination &&
+                                r.stackBefore == entry.stackBefore && r.stackAfter == entry.stackAfter &&
+                                r.callSequence == entry.callSequence && r.parentCallSequence == entry.parentCallSequence &&
+                                r.callDepth == entry.callDepth && r.callSource == entry.callSource &&
+                                r.parentCallSource == entry.parentCallSource && r.parentCallee == entry.parentCallee &&
+                                r.callee == entry.callee && r.continuation == entry.continuation; });
+                        if (targetMatches(current) && retained) {
+                            liveNavigate(RuntimeVA{address}, {current.pid, current.sessionGeneration});
+                            followLiveRip_ = false;
+                            callStackStatus_.clear();
+                        } else callStackStatus_ = "Return navigation retired: debugger context changed.";
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        const std::string name = symbolFor(ctx, address, true);
+                        ImGui::SetTooltip("%s\nObserved RET #%llu / TID %u\nStack: 0x%llX -> 0x%llX\n%s",
+                            name.empty() ? "Unknown symbol" : name.c_str(),
+                            static_cast<unsigned long long>(entry.sequence), entry.tid,
+                            static_cast<unsigned long long>(entry.stackBefore),
+                            static_cast<unsigned long long>(entry.stackAfter),
+                            entry.callSequence ? "Matched to an observed CALL entry." : "No matching CALL was observed; caller remains unknown.");
+                    }
+                    if (column == 1)
+                        describeCall(entry.callSequence, entry.parentCallSequence, static_cast<unsigned>(entry.callDepth));
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+            }
+            ui::EndDataTable();
+        }
+    }
 
     ui::Badge("LIVE", theme::col::accent());
     ImGui::SameLine();
@@ -18360,6 +19114,7 @@ void BinaryViewTab::requestFunctionDecompile(AppContext& ctx, uint64_t fnStart,
                                              uint32_t fnSize, size_t availableBytes,
                                              bool boundedRange) {
     try {
+        refreshTypeAnnotations(ctx);
         staticDecompile_.synchronize(staticDecompileOwner(ctx));
         if (!staticDecompile_.captureNames(functionsGen_,namesGen_,[&](auto& builder) {
             for(const auto& [va,name]:importMap_)builder.add(va,name);
@@ -18367,6 +19122,7 @@ void BinaryViewTab::requestFunctionDecompile(AppContext& ctx, uint64_t fnStart,
                 builder.add(function.address,function.name);
                 if(function.noreturnValid&&function.noreturn)builder.noreturn(function.address);
             }
+            for(const auto& [va,name]:typeGlobalNames_)builder.add(va,name);
             for(const auto& [va,name]:staticFunctionNames_)builder.add(va,name);
             for(const auto& [va,name]:names_)builder.add(va,name);
         })) {retireStaticDecompileDisplay();return;}
@@ -18393,7 +19149,8 @@ void BinaryViewTab::requestFunctionDecompile(AppContext& ctx, uint64_t fnStart,
                 .orderedPatchDigest=projectPatchDigest(ctx.staticProject()),
                 .noreturnTargets=staticDecompile_.noreturnTargets()},
             .inputs={.names=staticDecompile_.names(),.prototype=prototype,
-                .bindings=staticDecompile_.metadata().bindings}};
+                .bindings=staticDecompile_.metadata().bindings,
+                .typeRegistry=decompTypesSnapshot_}};
         retireStaticDecompileDisplay();decompVA_=fnStart;
         (void)staticDecompile_.request(std::move(scope),std::move(request),[&](auto value){ctx.staticAnalysis().requestDecompile(std::move(value));});
         decompPending_=staticDecompile_.pending();publishStaticDecompileDisplay();
@@ -18643,6 +19400,9 @@ void BinaryViewTab::startCodeExport(AppContext& ctx) {
     // analyst names as the authoritative final layer.
     for (const auto& [va, name] : importMap_) if (!name.empty()) req.names[va] = name;
     for (const CodeExportFunction& f : req.functions) if (!f.name.empty()) req.names[f.address] = f.name;
+    req.typeRegistry = ctx.staticProject().typeRegistry;
+    for (const auto& application : req.typeRegistry.applications)
+        req.names[application.address] = application.name;
     for (const auto& [va, name] : staticFunctionNames_) if (!name.empty()) req.names[va] = name;
     for (const auto& [va, name] : names_)     if (!name.empty()) req.names[va] = name;
     req.comments = comments_;
@@ -18901,6 +19661,7 @@ bool BinaryViewTab::prepareStaticDecompileView(AppContext& ctx) {
                                best ? best->boundaryConfidence
                                     : FunctionBoundaryConfidence::Heuristic,
                                !best);
+    if (best) renderFunctionNameEvidence(ctx, fnStart);
 
     staticDecompile_.boundedAuthorized(fileCursorVA,best!=nullptr);
     if(!p) {
@@ -18918,7 +19679,86 @@ bool BinaryViewTab::prepareStaticDecompileView(AppContext& ctx) {
     return true;
 }
 
+void BinaryViewTab::renderFunctionNameEvidence(AppContext& ctx, uint64_t functionVA) {
+    if (!pseudoEvidence_ || functionsDirty_ || staticDecompile_.waitingForOwnership() ||
+        !staticDecompile_.hasOwnership()) return;
+    const Func* function = funcContaining(functionVA);
+    if (!function || function->address != functionVA) return;
+    if (!ImGui::CollapsingHeader("Behavior evidence")) return;
+    const auto found = nameEvidence_.find(functionVA);
+    if (found == nameEvidence_.end()) {
+        ImGui::TextWrapped("No naming observations are available for this function. Guess collects evidence for anonymous functions during analysis; existing symbols and analyst names retain their authority.");
+        return;
+    }
+    const NameEvidenceReport& report = found->second;
+    const bool inferred = function->guessed && annName(ctx, functionVA).empty();
+    if (inferred) {
+        ImGui::TextColored(theme::col::warn(), "Inferred role: %s (%s confidence)",
+                           function->name.c_str(), NameConfidenceLabel(report.confidence));
+        const auto reason = guessReason_.find(functionVA);
+        if (reason != guessReason_.end()) ImGui::TextWrapped("%s", reason->second.c_str());
+    } else {
+        ImGui::TextDisabled("Observed behavior; the current name is not a naming inference.");
+    }
+    ImGui::TextWrapped("FILE analysis: %u decoded instructions; %s. These observations describe possible behavior, not an observed execution.",
+                       report.sampledInstructionCount,
+                       report.bodySampled ? "partial body; additional behavior is unknown"
+                                          : "bounded entry-reachable body");
+    if (report.evidenceTruncated)
+        ImGui::TextColored(theme::col::warn(), "Evidence list capped; some observations or text were omitted.");
+    if (report.observations.empty()) {
+        ImGui::TextDisabled("No supported behavior observation was recovered in this scope.");
+        return;
+    }
+    const float height = std::min(6.0f, static_cast<float>(report.observations.size() + 1)) *
+                         ImGui::GetTextLineHeightWithSpacing() + 10.0f * theme::UiScale();
+    if (ui::BeginDataTable("##name_evidence", 3,
+            ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
+            ImVec2(0, height))) {
+        ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthFixed, 112.0f * theme::UiScale());
+        ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 110.0f * theme::UiScale());
+        ImGui::TableSetupColumn("Observation");
+        ImGui::TableHeadersRow();
+        for (size_t i = 0; i < report.observations.size(); ++i) {
+            const auto& observation = report.observations[i];
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            if (observation.instructionVAValid) {
+                char address[32];
+                std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(observation.instructionVA));
+                if (ImGui::Selectable(address))
+                    navigateToStaticView(ImageVA{observation.instructionVA}, DocumentView::Assembly);
+                ui::ItemTooltip("Open the supporting instruction in FILE Assembly.");
+            } else ImGui::TextDisabled("metadata");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(NameEvidenceKindLabel(observation.kind));
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(observation.text.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(480.0f * theme::UiScale());
+                ImGui::TextUnformatted(observation.text.c_str());
+                ImGui::Text("Observation confidence: %s", NameConfidenceLabel(observation.confidence));
+                if (observation.relatedVAValid)
+                    ImGui::Text("Related FILE address: 0x%llX", static_cast<unsigned long long>(observation.relatedVA));
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            ImGui::PopID();
+        }
+        ui::EndDataTable();
+    }
+}
+
 void BinaryViewTab::renderPseudocode(AppContext& ctx) {
+    renderBehaviorSearchContext(ctx);
+    const bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
+    const uint64_t fileCursorVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
+    observeDecompSourceSelection(fileCursorVA, fileCursorValid);
+    if (decompPseudoLastFrame_ < ImGui::GetFrameCount() - 1)
+        requestDecompSourceScroll(fileCursorVA, fileCursorValid);
+    decompPseudoLastFrame_ = ImGui::GetFrameCount();
     if (!ArchSupportsDecompiler(ctx.staticArch())) {
         ImGui::TextColored(theme::col::warn(), "Pseudocode is unavailable for %s.", ArchName(ctx.staticArch()));
         ImGui::TextWrapped("Use the target's native instruction and explanation views; Assembly, Hex, CFG, Call Graph, strings, imports, xrefs, and patch bytes remain available.");
@@ -18941,6 +19781,8 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
     if (renderDecompileRepresentationPicker("##pseudolevel", decompRepresentation_))
         retireStaticDecompilation();
     renderDecompileGuidedControls(ctx);
+    renderBeautifyControl();
+    renderPseudocodeEvidenceControl();
     if (pseudoLang_ == 1) renderPythonApproximationBadge();
     ImGui::SameLine();
     if (ImGui::SmallButton("Refresh")) {
@@ -18953,6 +19795,11 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Copy") && !decompText_.empty()) ImGui::SetClipboardText(decompText_.c_str());
+    ui::SameLineIfFits(150.0f * theme::UiScale());
+    ImGui::BeginDisabled(!fileCursorValid || !decompValid_);
+    if (ImGui::SmallButton("Jump to selected code"))
+        requestDecompSourceScroll(fileCursorVA, fileCursorValid);
+    ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("(?)");
     ui::ItemTooltip("Structured if/else and while recovery; goto fallback for irreducible flow. Click a line to show its source instruction in the listing.");
@@ -18969,6 +19816,7 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
                                                            : decompIncompleteReason_.c_str());
     }
     renderDecompileDiagnostics(decompDiagnostics_);
+    renderBehaviorSummary(ctx);
 
     ui::PushMono();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
@@ -18988,6 +19836,13 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
 // pseudo line (carrying a source VA) cross-highlights the matching asm row and vice
 // versa via decompHoverVA_; clicking either navigates the main listing.
 void BinaryViewTab::renderDecompiler(AppContext& ctx) {
+    renderBehaviorSearchContext(ctx);
+    const bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
+    const uint64_t fileCursorVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
+    observeDecompSourceSelection(fileCursorVA, fileCursorValid);
+    if (decompSplitLastFrame_ < ImGui::GetFrameCount() - 1)
+        requestDecompSourceScroll(fileCursorVA, fileCursorValid);
+    decompSplitLastFrame_ = ImGui::GetFrameCount();
     if (!ArchSupportsDecompiler(ctx.staticArch())) {
         ImGui::TextColored(theme::col::warn(), "Decompiler is unavailable for %s.", ArchName(ctx.staticArch()));
         ImGui::TextWrapped("Use the target's native instruction and explanation views for this architecture.");
@@ -19010,6 +19865,8 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     if (renderDecompileRepresentationPicker("##declevel", decompRepresentation_))
         retireStaticDecompilation();
     renderDecompileGuidedControls(ctx);
+    renderBeautifyControl();
+    renderPseudocodeEvidenceControl();
     if (pseudoLang_ == 1) renderPythonApproximationBadge();
     ImGui::SameLine();
     if (ImGui::SmallButton("Refresh")) {
@@ -19018,6 +19875,11 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Copy") && !decompText_.empty()) ImGui::SetClipboardText(decompText_.c_str());
+    ui::SameLineIfFits(150.0f * theme::UiScale());
+    ImGui::BeginDisabled(!fileCursorValid || !decompValid_);
+    if (ImGui::SmallButton("Jump to selected code"))
+        requestDecompSourceScroll(fileCursorVA, fileCursorValid);
+    ImGui::EndDisabled();
     ImGui::Separator();
     if (!prepareStaticDecompileView(ctx)) return;
 
@@ -19031,6 +19893,7 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
                                                            : decompIncompleteReason_.c_str());
     }
     renderDecompileDiagnostics(decompDiagnostics_);
+    renderBehaviorSummary(ctx);
 
     const float kS = theme::UiScale();
     const float splitWidth = 6.0f * kS;
@@ -19072,11 +19935,58 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
 // (DecompileToPython preserves the per-line VA map), so switching languages is
 // instant and never re-decompiles.
 void BinaryViewTab::applyDecompLang(const DecompResult& c) {
-    if (pseudoLang_ == 1) {
-        setDecompContent(DecompileToPython(c));
-    } else {
-        setDecompContent(c);
+    auto display = pseudoLang_ == 1 ? DecompileToPython(c, {pseudoEvidence_}) : c;
+    display = formatDecompPresentation(std::move(display), pseudoBeautify_,
+        pseudoLang_ == 1 ? CodeFormatLanguage::Python : CodeFormatLanguage::PseudoC, &decompFormatDiagnostic_);
+    setDecompContent(std::move(display));
+}
+
+void BinaryViewTab::refreshDecompPresentation() {
+    decompProjectedLanguage_ = -1;
+    publishStaticDecompileDisplay();
+}
+void BinaryViewTab::renderBeautifyControl(bool live) {
+    ui::SameLineIfFits(95.0f * theme::UiScale());
+    if (ImGui::Checkbox("Beautify##native_pseudocode", &pseudoBeautify_)) {
+        refreshDecompPresentation();
+        refreshLivePseudocodePresentation();
     }
+    ui::ItemTooltip("Format spacing, indentation and long expressions while preserving exact source and value links.");
+    const auto& diagnostic = live ? pseudoFormatDiagnostic_ : decompFormatDiagnostic_;
+    if (pseudoBeautify_ && !diagnostic.empty()) { ImGui::SameLine(); ImGui::TextDisabled("(?)"); ui::ItemTooltip(diagnostic.c_str()); }
+}
+void BinaryViewTab::renderPseudocodeEvidenceControl() {
+    ui::SameLineIfFits(100.0f * theme::UiScale());
+    if (ImGui::Checkbox("Evidence", &pseudoEvidence_)) refreshDecompPresentation();
+    ui::ItemTooltip("Show the static observations behind inferred names and modeled Python operations. Guesses remain reviewable hypotheses.");
+}
+
+void BinaryViewTab::requestDecompSourceScroll(uint64_t va, bool valid) {
+    decompScrollVA_ = va;
+    decompScrollValid_ = valid;
+    if (++decompScrollGeneration_ == 0) {
+        decompScrollGeneration_ = 1;
+        decompPseudoScrollConsumed_ = decompSplitScrollConsumed_ = decompAsmScrollConsumed_ = 0;
+    }
+}
+
+void BinaryViewTab::observeDecompSourceSelection(uint64_t va, bool valid) {
+    if (valid != decompScrollValid_ || (valid && va != decompScrollVA_))
+        requestDecompSourceScroll(va, valid);
+}
+
+int BinaryViewTab::decompSourceScrollLine() const {
+    if (!decompScrollValid_) return -1;
+    int nearest = -1;
+    uint64_t distance = UINT64_MAX;
+    for (size_t i = 0; i < decompLineOrigins_.size() && i < decompLines_.size(); ++i) {
+        const auto& origin = decompLineOrigins_[i];
+        if (!origin.valid) continue;
+        const uint64_t delta = origin.va >= decompScrollVA_ ? origin.va - decompScrollVA_ : decompScrollVA_ - origin.va;
+        if (delta == 0 && origin.granularity == SourceOriginGranularity::Instruction) return static_cast<int>(i);
+        if (nearest < 0 || delta < distance) { nearest = static_cast<int>(i); distance = delta; }
+    }
+    return nearest;
 }
 
 // Set the Pseudocode view's content: the raw text plus its per-line source-VA
@@ -19085,7 +19995,8 @@ void BinaryViewTab::applyDecompLang(const DecompResult& c) {
 void BinaryViewTab::setDecompContent(std::string text, std::vector<uint64_t> lineVA,
                                      std::vector<SourceOrigin> origins,
                                      bool complete, std::string incompleteReason,
-                                     std::vector<DecompileDiagnostic> diagnostics) {
+                                     std::vector<DecompileDiagnostic> diagnostics,
+                                     std::vector<BehaviorFact> behaviors) {
     DecompResult result;
     result.text = std::move(text);
     result.lineVA = std::move(lineVA);
@@ -19093,6 +20004,7 @@ void BinaryViewTab::setDecompContent(std::string text, std::vector<uint64_t> lin
     result.complete = complete;
     result.incompleteReason = std::move(incompleteReason);
     result.diagnostics = std::move(diagnostics);
+    result.behaviors = std::move(behaviors);
     setDecompContent(std::move(result));
 }
 
@@ -19107,19 +20019,31 @@ void BinaryViewTab::setDecompContent(DecompResult result) {
         bool decompComplete_{};
         std::string decompIncompleteReason_{};
         std::vector<DecompileDiagnostic> decompDiagnostics_{};
+        std::vector<BehaviorFact> decompBehaviors_;
+        std::unordered_map<uint64_t,size_t> decompBehaviorByVA_;
         std::unordered_map<uint64_t, std::vector<uint32_t>> decompAddressValues_{};
         std::vector<std::string> decompAssemblyExplanations_{};
         std::vector<std::string> decompLines_{};
         std::vector<size_t> decompLineTextOffsets_{};
         std::vector<size_t> decompLineTokenBegin_{};
+        CodeSyntaxResult syntax;
     } prepared;
     prepared.decompDisplay_ = std::move(result);
     prepared.decompText_ = prepared.decompDisplay_.text;
+    prepared.syntax = ScanCodeSyntax(prepared.decompText_,
+        pseudoLang_ == 1 ? CodeLanguage::Python : CodeLanguage::PseudoC);
     prepared.decompLineVA_ = prepared.decompDisplay_.lineVA;
     prepared.decompLineOrigins_ = prepared.decompDisplay_.lineOrigins;
     prepared.decompComplete_ = prepared.decompDisplay_.complete;
     prepared.decompIncompleteReason_ = prepared.decompDisplay_.incompleteReason;
     prepared.decompDiagnostics_ = prepared.decompDisplay_.diagnostics;
+    prepared.decompBehaviors_ = prepared.decompDisplay_.behaviors;
+    for (size_t i=0;i<prepared.decompBehaviors_.size();++i) {
+        const auto& fact=prepared.decompBehaviors_[i];
+        if(!fact.instructionValid) continue;
+        auto [it,inserted]=prepared.decompBehaviorByVA_.emplace(fact.instructionVA,i);
+        if(!inserted && prepared.decompBehaviors_[it->second].operation==BehaviorFieldOperation::Read) it->second=i;
+    }
     prepared.decompAddressValues_.clear();
     for (const auto& value : prepared.decompDisplay_.values) {
         for (const auto& origin : value.definitions)
@@ -19194,11 +20118,14 @@ void BinaryViewTab::setDecompContent(DecompResult result) {
     decompComplete_ = prepared.decompComplete_;
     std::swap(decompIncompleteReason_, prepared.decompIncompleteReason_);
     std::swap(decompDiagnostics_, prepared.decompDiagnostics_);
+    std::swap(decompBehaviors_,prepared.decompBehaviors_);
+    std::swap(decompBehaviorByVA_,prepared.decompBehaviorByVA_);
     std::swap(decompAddressValues_, prepared.decompAddressValues_);
     std::swap(decompAssemblyExplanations_, prepared.decompAssemblyExplanations_);
     std::swap(decompLines_, prepared.decompLines_);
     std::swap(decompLineTextOffsets_, prepared.decompLineTextOffsets_);
     std::swap(decompLineTokenBegin_, prepared.decompLineTokenBegin_);
+    std::swap(decompSyntax_,prepared.syntax);
     if (!++decompDisplaySerial_) ++decompDisplaySerial_;
     decompSelectedValue_ = 0;
     decompSelectedLine_ = -1;
@@ -19207,6 +20134,9 @@ void BinaryViewTab::setDecompContent(DecompResult result) {
     decompScrollLine_ = -1;
     decompScrollAssembly_ = false;
     decompValueNameStatus_.clear();
+    if (!decompLines_.empty())
+        requestDecompSourceScroll(cursorLive_ ? staticCursorVA_ : cursorVA_,
+            cursorLive_ ? staticCursorValid_ : cursorValid_);
 }
 
 // Retire only static pseudocode state. Ownership/name invalidations use this instead
@@ -19215,6 +20145,7 @@ void BinaryViewTab::setDecompContent(DecompResult result) {
 void BinaryViewTab::retireStaticDecompilation() noexcept {
     staticDecompile_.retire();
     retireStaticDecompileDisplay();
+    requestDecompSourceScroll(0, false);
 }
 void BinaryViewTab::retireStaticDecompileDisplay() noexcept {
     decompVA_=0;decompValid_=false;decompPending_=false;
@@ -19231,6 +20162,8 @@ void BinaryViewTab::retireStaticDecompileDisplay() noexcept {
     decompDisplay_.outputTokensOwned = false;
     decompDisplay_.branchExplanations.clear(); decompDisplay_.values.clear(); decompDisplay_.instructions.clear();
     decompDisplay_.registerNames.clear(); decompDisplay_.unannotated.reset();
+    decompDisplay_.behaviors.clear(); decompDisplay_.explicitTypeNames.clear();
+    decompBehaviors_.clear(); decompBehaviorByVA_.clear();
     decompText_.clear(); decompLineVA_.clear(); decompLineOrigins_.clear();
     decompComplete_ = true; decompIncompleteReason_.clear(); decompDiagnostics_.clear();
     decompSelectedValue_ = 0; decompSelectedLine_ = -1;
@@ -19736,6 +20669,9 @@ void BinaryViewTab::renderCallGraph(AppContext& ctx) {
 // value is moved into rax/eax (return). Heuristic - clearly labelled as such.
 std::shared_ptr<const FunctionPrototype> BinaryViewTab::guessPrototype(
     AppContext& ctx, uint64_t fnStart, uint32_t fnSize) {
+    // The analyst's registry signature is rendered with its stable type IDs by
+    // the decompiler. A cached or inferred prototype must not override it.
+    if (FindFunctionType(ctx.staticProject().typeRegistry, fnStart)) return {};
     for (const Func& function : functions_)
         if (function.address == fnStart && function.parsedPrototype)
             return function.parsedPrototype;
@@ -20565,20 +21501,67 @@ void BinaryViewTab::runByteSearch(AppContext& ctx) {
     while (from + pat.size() <= d.size()) {
         const size_t at = FindFirstMasked(d.data(), d.size(), pat, from);
         if (at == SIZE_MAX) break;
-        uint64_t va = 0;
-        if (ctx.staticBinary().offsetToVA(at, va)) {
-            if (searchHits_.size() == 1024) {
-                capped = true;
-                break;
-            }
-            searchHits_.push_back(va);
+        if (searchHits_.size() == 1024) {
+            capped = true;
+            break;
         }
+        ByteSearchHit hit;
+        hit.fileOffset = at;
+        hit.hasFileOffset = true;
+        hit.hasVA = ctx.staticBinary().offsetToVA(at, hit.address);
+        searchHits_.push_back(hit);
         from = at + 1; // preserve overlapping-match behavior
     }
     char status[96];
     std::snprintf(status, sizeof(status), "%zu match(es)%s",
                   searchHits_.size(), capped ? "; showing first 1024" : "");
     byteSearchStatus_ = status;
+}
+
+void BinaryViewTab::navigateByteSearchHit(AppContext& ctx, const ByteSearchHit& hit) {
+    if (byteSearchSessionGeneration_ != 0) {
+        const DbgSnapshot current = ctx.debug.snapshot();
+        if (!hit.hasVA || !current.attached() || current.pid != byteSearchPid_ ||
+            current.sessionGeneration != byteSearchSessionGeneration_) {
+            ui::Toast(ui::ToastKind::Warn, "Byte-search navigation discarded: the debugger session changed.");
+            return;
+        }
+        liveNavigate(RuntimeVA{hit.address}, {byteSearchPid_, byteSearchSessionGeneration_});
+        return;
+    }
+    if (!documentMatches(ctx) || !observedImageGenerationValid_ ||
+        observedImageGeneration_ != ctx.staticImageGeneration() ||
+        !ctx.staticBinary().loaded() || !byteSearchImageSerial_ ||
+        byteSearchImageSerial_ != investigationImageSerial_ ||
+        byteSearchImageRevision_ != ctx.staticBinary().imageRevision()) {
+        ui::Toast(ui::ToastKind::Warn, "Byte-search navigation discarded: the source image changed.");
+        return;
+    }
+    if (hit.hasVA) gotoStatic(ctx, ImageVA{hit.address});
+    else if (hit.hasFileOffset && hit.fileOffset < ctx.staticBinary().bytes().size())
+        navigateToFileOffset(ctx, FileOffset{hit.fileOffset});
+}
+
+void BinaryViewTab::renderByteSearchHit(AppContext& ctx, const ByteSearchHit& hit,
+                                      bool spanAllColumns) {
+    char label[32];
+    std::snprintf(label, sizeof(label), hit.hasVA ? "0x%llX" : "File +0x%llX",
+        (unsigned long long)(hit.hasVA ? hit.address : hit.fileOffset));
+    if (ImGui::Selectable(label, false,
+            spanAllColumns ? ImGuiSelectableFlags_SpanAllColumns : 0))
+        navigateByteSearchHit(ctx, hit);
+    if (ImGui::BeginPopupContextItem("byte_search_hit_actions")) {
+        if (ImGui::MenuItem(hit.hasVA ? "Go to address" : "Open file offset in Hex"))
+            navigateByteSearchHit(ctx, hit);
+        ImGui::Separator();
+        if (hit.hasVA && ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(label);
+        if (hit.hasFileOffset && ImGui::MenuItem("Copy file offset")) {
+            char offset[24];
+            std::snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)hit.fileOffset);
+            ImGui::SetClipboardText(offset);
+        }
+        ImGui::EndPopup();
+    }
 }
 
 void BinaryViewTab::renderSidePanel(AppContext& ctx) {
@@ -20652,7 +21635,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             ImGui::SameLine();
             if (ImGui::Checkbox("Guess", &guessNames_)) analyzeFunctions(ctx);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Heuristically name unknown functions\n(read_file, net_send, j_CreateFileW, start, ...)");
+                ImGui::SetTooltip("Heuristically name unknown functions\n(read_file, net_send, j_CreateFileW, start, ...)\nFull-body library signature matching remains automatic.");
             if (ImGui::BeginMenu("Columns")) {
                 if (ImGuiTable* table = ImGui::TableFindByID(functionTableId); table && table->ColumnsCount == 3) {
                     if (ImGui::MenuItem("Address", nullptr, table->Columns[1].IsUserEnabled))
@@ -20674,10 +21657,10 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             ui::ItemTooltip("Case-insensitive name or hex address. All terms must match; use -term to exclude and quotes for phrases. Example: read -thunk");
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 999.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * sideScale, 2.0f * sideScale));
-            const char* categories[] = {"ALL", "USR", "SYM", "?", "SUB"};
+            const char* categories[] = {"ALL", "USR", "SYM", "?", "SUB", "LIB"};
             const char* categoryHints[] = {"All functions", "User-named functions", "Known or discovered symbols",
-                "Heuristically guessed names", "Generated address names"};
-            for (int category = 0; category < 5; ++category) {
+                "Heuristically guessed names", "Generated address names", "Library signature matches"};
+            for (int category = 0; category < 6; ++category) {
                 ImGui::PushID(category);
                 if (category) ui::SameLineIfFits(ImGui::CalcTextSize(categories[category]).x + 12.0f * sideScale);
                 ImGui::PushStyleColor(ImGuiCol_Button, fnCategory_ == category
@@ -20870,7 +21853,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             char count[48]; std::snprintf(count, sizeof(count), "%zu%s", strings_.size(), stringsTruncated_ ? "+" : "");
             const ImVec4 stringInk = theme::col::stringText();
             const ImVec2 stringHeading = ImGui::GetCursorScreenPos();
-            ui::PaneHeading("Strings", stringsTruncated_ ? "partial" : nullptr,
+            ui::PaneHeading("Strings", (stringsTruncated_ || (stringsLive_ && stringsCoverageIncomplete_)) ? "partial" : nullptr,
                 static_cast<int>(strings_.size()), &stringInk);
             const ImVec2 afterStringHeading = ImGui::GetCursorScreenPos();
             const DbgSnapshot& ssnap = *frameSnap_;
@@ -20910,13 +21893,19 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 // an actionable empty state when no process/file is available.
                 scanStrings(ctx);
             }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scan the attached process's memory instead of the file on disk.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scan loaded module images in the attached process. Search bytes also searches readable heap and stack regions.");
             ImGui::SameLine();
             ImGui::TextDisabled(stringsLive_ ? "LIVE" : "FILE");
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("ASCII/UTF-8 and UTF-16LE. %s",
                     stringsTruncated_ ? "A scan safety limit was reached; results may be incomplete."
                                       : "Addresses belong to the displayed FILE or LIVE source.");
+            if (stringsLive_) {
+                ImGui::TextWrapped("Module strings are a snapshot. Scan again after execution to refresh them.");
+                if (!stringsLiveStatus_.empty()) ImGui::TextWrapped("%s", stringsLiveStatus_.c_str());
+            } else {
+                ImGui::TextWrapped("Collected strings from mapped file bytes. Search bytes includes file-only data and overlays.");
+            }
             if (ImGui::MenuItem("Navigator tools and analysis queue")) openNavigatorTools = true;
             ImGui::EndPopup();
             }
@@ -20927,6 +21916,15 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             ui::SearchBox("##strf", "Filter strings", strFilter_, sizeof(strFilter_), 0.0f);
             ImGui::PopStyleVar();
             ui::ItemTooltip("Case-insensitive text search. Press Escape to clear the filter.");
+            if (!stringsLive_ && strFilter_[0]) {
+                if (ImGui::Button("Find code that changes this", ImVec2(-1, 0))) {
+                    std::snprintf(behaviorGuideQuery_, sizeof(behaviorGuideQuery_), "%s", strFilter_);
+                    behaviorGuideOpen_ = true; behaviorSearchFilter_ = 0;
+                    behaviorSearchChangedAt_ = -1.0;
+                    requestBehaviorSearch(ctx, true);
+                }
+                ui::ItemTooltip("Search matching text, rank stored-value changes before checks, and open the best Python result. Spaces and identifier separators are ignored.");
+            }
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 999.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * sideScale, 2.0f * sideScale));
             const char* encodings[] = {"ALL", "ASCII", "UTF-16"};
@@ -20942,6 +21940,21 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 ImGui::PopID();
             }
             ImGui::PopStyleVar(2);
+
+            if (strFilter_[0]) {
+                if (ImGui::SmallButton("Search bytes...")) ImGui::OpenPopup("string_byte_search");
+                ui::ItemTooltip("Search this text directly in FILE bytes or readable LIVE memory, including text missing from the collected list.");
+                if (ImGui::BeginPopup("string_byte_search")) {
+                    ImGui::TextDisabled(stringsLive_ ? "Readable process memory" : "Whole file, including overlays");
+                    ImGui::TextDisabled("Exact text; case-sensitive.");
+                    const bool available = stringsLive_ ? ssnap.attached() : ctx.staticBinary().loaded();
+                    if (ImGui::MenuItem("Search UTF-8 bytes", nullptr, false, available))
+                        searchStringBytes(ctx, false);
+                    if (ImGui::MenuItem("Search UTF-16 bytes", nullptr, false, available))
+                        searchStringBytes(ctx, true);
+                    ImGui::EndPopup();
+                }
+            }
 
             // Refresh only when the query or published strings change. Counts and
             // empty/scan feedback belong above the fill-height scrolling table,
@@ -20971,6 +21984,8 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     fraction = (float)(time - std::floor(time));
                 }
                 ImGui::ProgressBar(fraction, ImVec2(-FLT_MIN, 4.0f * sideScale), "");
+            } else if (stringsLive_ && stringsCoverageIncomplete_ && !stringsLiveStatus_.empty()) {
+                ImGui::TextColored(theme::col::warn(), "%s", stringsLiveStatus_.c_str());
             } else if (stringsScanned_ && strings_.empty()) {
                 ImGui::TextDisabled(stringsLive_ ? "No strings found in process memory." : "No strings found in this file.");
             } else if (!stringsScanned_) {
@@ -20980,7 +21995,9 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             } else if (strVisible_.empty()) {
                 ImGui::TextDisabled("No matches. Clear or change the filter.");
             }
-            if (stringsTruncated_)
+            if (stringsLive_ && stringsCoverageIncomplete_)
+                ImGui::TextColored(theme::col::warn(), "Partial results: some memory was not scanned.");
+            else if (stringsTruncated_)
                 ImGui::TextColored(theme::col::warn(), "Partial results: scan limit reached.");
             ImGui::PopTextWrapPos();
 
@@ -21043,6 +22060,8 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                         }
                         if (ImGui::MenuItem("Find references (where used)"))
                             startXrefSearch(ctx, s.address, stringsLive_);
+                        if (ImGui::MenuItem("Trace behavior from this string"))
+                            requestStringActionTrace(ctx, s.address, s.text, stringsLive_);
                         if (ImGui::MenuItem("Trace related value changes"))
                             requestStringActionTrace(ctx, s.address, s.text, stringsLive_);
                         if (ImGui::MenuItem("Discover behavior")) {
@@ -21311,7 +22330,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             } else if (ui::BeginDataTable("byte_search_hits", 1,
                        ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
                        ImGuiTableFlags_BordersInnerH)) {
-                ImGui::TableSetupColumn("Address");
+                ImGui::TableSetupColumn("Address / file offset");
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableHeadersRow();
                 ImGuiListClipper hitClip;
@@ -21319,19 +22338,10 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     searchHits_.size(), (size_t)(std::numeric_limits<int>::max)()));
                 while (hitClip.Step())
                     for (int i = hitClip.DisplayStart; i < hitClip.DisplayEnd; ++i) {
-                        const uint64_t address = searchHits_[(size_t)i];
                         ImGui::TableNextRow();
                         ImGui::PushID(i);
-                        char label[32];
-                        std::snprintf(label, sizeof(label), "0x%llX",
-                                      (unsigned long long)address);
-                        if (ImGui::Selectable(label)) {
-                            if (byteSearchSessionGeneration_ != 0) {
-                                liveNavigate(RuntimeVA{address}, {byteSearchPid_, byteSearchSessionGeneration_});
-                            } else {
-                                gotoStatic(ctx, ds::ImageVA{address});
-                            }
-                        }
+                        ImGui::TableSetColumnIndex(0);
+                        renderByteSearchHit(ctx, searchHits_[static_cast<size_t>(i)]);
                         ImGui::PopID();
                     }
                 ui::EndDataTable();
@@ -24350,31 +25360,25 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             ImGui::EndTabItem();
         }
         if (lowerPrimary && beginDrawerTab(resultsTabLabel)) {
-            ui::PanelHeader("Byte search results", byteSearchSessionGeneration_ ? "LIVE addresses" : "FILE addresses");
+            ui::PanelHeader("Byte search results", byteSearchSessionGeneration_ ? "LIVE addresses" : "FILE addresses and file offsets");
             if (searchHits_.empty()) {
                 ImGui::TextDisabled("Run a byte search (side panel) to collect hits here.");
             } else {
                 ImGui::BeginChild("resultsHits", ImVec2(0, 0), ImGuiChildFlags_Borders);
                 if (ui::BeginDataTable("results_addresses", 2, ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
-                ImGui::TableSetupColumn("Address");
+                ImGui::TableSetupColumn("Address / file offset");
                 ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthFixed, 72 * lowerScale);
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableHeadersRow();
                 ImGuiListClipper resultsClip;
                 resultsClip.Begin(static_cast<int>(std::min<size_t>(searchHits_.size(), INT_MAX)));
                 while (resultsClip.Step()) for (int index = resultsClip.DisplayStart; index < resultsClip.DisplayEnd; ++index) {
-                    const auto a = searchHits_[static_cast<size_t>(index)];
                     ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
-                    char lbl[32]; std::snprintf(lbl, sizeof(lbl), "0x%llX", (unsigned long long)a);
-                    if (ImGui::Selectable(lbl, false, ImGuiSelectableFlags_SpanAllColumns)) {
-                        if (byteSearchSessionGeneration_ != 0) {
-                            liveNavigate(RuntimeVA{a}, {byteSearchPid_, byteSearchSessionGeneration_});
-                        } else {
-                            gotoStatic(ctx, ds::ImageVA{a});
-                        }
-                    }
+                    ImGui::PushID(index);
+                    renderByteSearchHit(ctx, searchHits_[static_cast<size_t>(index)], true);
                     ImGui::TableSetColumnIndex(1);
                     ImGui::TextDisabled(byteSearchSessionGeneration_ ? "LIVE" : "FILE");
+                    ImGui::PopID();
                 }
                 ui::EndDataTable();
                 }
@@ -24759,7 +25763,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             ImGui::BulletText("Trace         Plant one-shot block sites; executed rows/CFG blocks stay green until Clear Trace");
             ImGui::SeparatorText("Navigation (any view)");
             ImGui::BulletText("Alt+Left / Alt+Right    Back / Forward  (also mouse back/fwd buttons, and the < > toolbar)");
-            ImGui::BulletText("Double-click address    Follow the branch / call target");
+            ImGui::BulletText("Double-click FILE address    Follow code target or static operand in Hex");
             ImGui::BulletText("Click  ; 0xADDR         Follow the target");
             ImGui::BulletText("Ctrl+G                  Goto symbol picker        Ctrl+Shift+F   Search disassembly text");
             ImGui::BulletText("Ctrl+Z / Ctrl+Y         Undo / redo an analyst edit (text editors keep their own undo)");
@@ -24768,7 +25772,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             ImGui::BulletText("B                      Breakpoint at a real Assembly, Pseudocode, Graph or Call Graph source");
             ImGui::SeparatorText("Actions on the cursor instruction (Assembly view)");
             ImGui::BulletText("J / K  Next / previous instruction  (Shift = x16)   Prev/Next buttons in the header");
-            ImGui::BulletText("Enter  Follow target        ;  Add / edit comment        P  Patch this instruction");
+            ImGui::BulletText("Enter  Follow code / static data target (Hex)    ;  Add / edit comment    P  Patch instruction");
             ImGui::BulletText("N      Rename symbol        B  Toggle breakpoint        X  Find references (xrefs)");
             ImGui::BulletText("Right-click  Follow, copy address/bytes/instruction/C-array, breakpoints, rename,");
             ImGui::BulletText("             comment, patch, revert patch, add bookmark, define function, jump table");
@@ -25277,6 +26281,7 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
     }
     if (valueOrigin_.reveal) ImGui::SetNextItemOpen(true);
     if (ImGui::CollapsingHeader("Details##evidence_details")) {
+        renderBehaviorSummary(ctx, true);
         renderValueOriginInspector(ctx);
         ImGui::Spacing();
         ui::PaneHeading("Activation trail", "FILE analysis");
@@ -25305,11 +26310,16 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
 }
 
 void BinaryViewTab::render(AppContext& ctx) {
+    // A popup can close while handling Enter earlier in this render. Retain its
+    // ownership so the same key cannot also navigate the underlying listing.
+    const bool popupOwnedKeyboard = ImGui::IsPopupOpen(nullptr,
+        ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
     // Retained children are never allowed to observe another document through
     // AppContext's active compatibility accessors. Check before touching ImGui,
     // requests, debugger-local caches, or any static-document service.
     if (!synchronizeDocumentImage(ctx)) return;
     traceCommandReceipt_.render(ctx.debug,"Trace");
+    refreshTypeAnnotations(ctx);
     navigatorOptionalMask_ = ctx.navigatorOptionalMask;
     analysisQueueCollapsed_ = ctx.analysisQueueCollapsed;
 
@@ -25526,14 +26536,23 @@ void BinaryViewTab::render(AppContext& ctx) {
     // immutable catalog feeds navigator/search presentation without turning a
     // symbol record into fabricated CFG or decompiler ownership.
     refreshStaticFunctionSymbols(ctx);
+    if (ctx.libraryCodeRefreshRequested) {
+        ctx.libraryCodeRefreshRequested = false;
+        if (ctx.staticBinary().loaded()) analyzeFunctions(ctx);
+    }
 
     if (ctx.requestedLiveAssembly) {
-        mainView_ = 4;
-        focusRegistersTab_ = true;
-        lowerAdvancedMode_ = false;
-        lowerDockCollapsed_ = false;
-        resumeLiveFollow(snap);
+        const auto target = ctx.requestedLiveAssemblyTarget;
         ctx.requestedLiveAssembly = false;
+        ctx.requestedLiveAssemblyTarget = {};
+        if ((snap.state == DbgState::Running || snap.state == DbgState::Paused) &&
+            DebugTargetIdentityMatches(target, {snap.pid, snap.sessionGeneration})) {
+            mainView_ = 4;
+            focusRegistersTab_ = true;
+            lowerAdvancedMode_ = false;
+            lowerDockCollapsed_ = false;
+            resumeLiveFollow(snap);
+        }
     }
 
     if (ctx.requestedExportAnalysis) {
@@ -25637,6 +26656,8 @@ void BinaryViewTab::render(AppContext& ctx) {
     // path below issue one epoch-coherent full rebuild.  Non-x86 backends route
     // to Capstone regardless of the requested engine, so a cosmetic engine-menu
     // toggle there deliberately does not throw away valid ARM analysis.
+    refreshBehaviorMetadata(ctx);
+    advanceBehaviorSearch(ctx);
     const AuthorizationExperimentSnapshot authorizationMutationExperiment =
         authorizationExperiment_.snapshot();
     const bool authorizationMutationLocked =
@@ -25745,7 +26766,22 @@ void BinaryViewTab::render(AppContext& ctx) {
             if (!ar.moduleBase) adoptValueOriginResult(ctx, ar);
             if (!ar.moduleBase) adoptStringActionTraceResult(ctx, ar);
             if (!ar.moduleBase) adoptBehaviorTraceResult(ctx, ar);
+            if (!ar.moduleBase) adoptBehaviorSearchResult(ctx, ar);
+            if (!ar.moduleBase && ar.has<GameKnowledgeAnalysisOutput>() && gameKnowledgePending_ &&
+                ar.epoch == gameKnowledgeEpoch_ && gameKnowledgeImage_ == investigationImageSerial_ &&
+                gameKnowledgeDecoder_ == ctx.staticDecoderConfig()) {
+                const auto& report = ar.as<GameKnowledgeAnalysisOutput>().gameKnowledge;
+                if (report && report->sourceRevision == ctx.staticBinary().imageRevision()) {
+                    gameKnowledgePending_ = false;
+                    gameKnowledge_ = report;
+                    gameKnowledgeStatus_ = report->status;
+                }
+            }
             if (ar.has<AnalysisFailure>()) {
+                if ((ar.kinds & K_GameKnowledge) && ar.epoch == gameKnowledgeEpoch_) {
+                    gameKnowledgePending_ = false;
+                    gameKnowledgeStatus_ = ar.as<AnalysisFailure>().failure;
+                }
                 if (!ar.moduleBase && (ar.kinds & K_Decompile)) {
                     (void)staticDecompile_.accept(ar,staticDecompileOwner(ctx));
                     decompPending_=staticDecompile_.pending();
@@ -25853,12 +26889,14 @@ void BinaryViewTab::render(AppContext& ctx) {
                 functions_.clear();
                 functions_.reserve(ar.as<FunctionsAnalysisOutput>().functions.size());
                 guessReason_.clear();
+                nameEvidence_.clear();
                 for (auto& f : ar.as<FunctionsAnalysisOutput>().functions) {
                     functions_.push_back({ f.address, f.name, f.size, f.guessed, f.isExport,
                                            f.analystDefined, f.noreturnValid, f.noreturn,
                                            f.analystMode, f.callingConvention, f.prototype,
                                            f.chunks, f.ownershipTruncated, f.seedKind,
                                            f.boundaryConfidence });
+                    functions_.back().libraryMatched = f.libraryMatched;
                     if (!f.prototype.empty()) {
                         FunctionPrototype parsed;
                         if (ParseFunctionPrototype(f.prototype, parsed))
@@ -25866,6 +26904,9 @@ void BinaryViewTab::render(AppContext& ctx) {
                                 std::make_shared<const FunctionPrototype>(std::move(parsed));
                     }
                     if (f.guessed && !f.reason.empty()) guessReason_[f.address] = f.reason;
+                    if (f.nameEvidence.sampledInstructionCount ||
+                        !f.nameEvidence.observations.empty())
+                        nameEvidence_[f.address] = std::move(f.nameEvidence);
                 }
                 fnSummary_      = ar.as<FunctionsAnalysisOutput>().summary;
                 funcIndexDirty_ = true;     // function set changed: rebuild the sorted lookup
@@ -25879,7 +26920,8 @@ void BinaryViewTab::render(AppContext& ctx) {
                 completePrefix(ar, &ar.as<ListingPrefixAnalysisOutput>());
             if (ar.has<ListingAnalysisOutput>() && ar.listingRevision == listingTopology_.layoutRevision() &&
                 ar.imageRevision == ctx.staticBinary().imageRevision() &&
-                ar.decoderSignature == AnalysisIsaSignature(ctx.staticDecoderConfig())) {
+                ar.decoderSignature == AnalysisIsaSignature(ctx.staticDecoderConfig()) &&
+                (!ar.as<ListingAnalysisOutput>().initial || listingTopology_.rows().empty())) {
                 auto requested = listingSig(ctx);
                 requested.layout = ar.listingRevision;
                 if (listingTopology_.publish(requested, listingSig(ctx),
@@ -26028,8 +27070,11 @@ void BinaryViewTab::render(AppContext& ctx) {
                 liveFindHits_ = result.complete
                     ? std::move(result.hits) : std::vector<uint64_t>{};
             } else {
-                searchHits_ = result.complete
-                    ? std::move(result.hits) : std::vector<uint64_t>{};
+                searchHits_.clear();
+                if (result.complete) {
+                    searchHits_.reserve(result.hits.size());
+                    for (uint64_t address : result.hits) searchHits_.emplace_back(address);
+                }
                 bumpInvestigationSerial(investigationByteResultsSerial_);
             }
         };
@@ -26058,6 +27103,8 @@ void BinaryViewTab::render(AppContext& ctx) {
                     strings_.push_back({ s.address, s.text, s.wide, s.textTruncated });
                 ++stringsGen_;
                 stringsTruncated_ = lr.truncated;
+                stringsCoverageIncomplete_ = !lr.coverageComplete();
+                stringsLiveStatus_ = FormatLiveStringsStatus(lr);
                 stringsScanned_ = true; stringsScanning_ = false;
                 // scanStrings already removed file-string rows. The generation
                 // changed again on adoption, so restamp rather than rebuilding the
@@ -26153,14 +27200,17 @@ void BinaryViewTab::render(AppContext& ctx) {
         uint64_t g = ctx.requestedGoto.va();
         const DocumentAddressSpace space = ctx.requestedGoto.addressSpace();
         const DebugTargetIdentity gotoTarget = ctx.requestedGoto.target();
+        const auto fileOffsetOwner = ctx.requestedFileOffsetOwner;
         const bool followRip = ctx.requestedFollowRip;
         const bool followStopCurrent = snap.state == DbgState::Paused && !snap.cleanupOnly && snap.registersValid &&
             snap.activeTid == ctx.requestedFollowRipTid && snap.stopGeneration == ctx.requestedFollowRipStop &&
             snap.regs.rip == g;
         ctx.requestedGoto = {};
+        ctx.requestedFileOffsetOwner = {};
         ctx.requestedFollowRip = false;
         if (space == DocumentAddressSpace::FileOffset) {
-            if (ctx.staticBinary().loaded() && g < ctx.staticBinary().bytes().size()) {
+            if (SameDocumentResultImage(fileOffsetOwner, currentSignatureDocument(ctx)) &&
+                ctx.staticBinary().loaded() && g < ctx.staticBinary().bytes().size()) {
                 navigateToFileOffset(ctx, FileOffset{g});
                 hexSelA_ = hexSelB_ = ~uint64_t{0};
             } else {
@@ -26309,6 +27359,12 @@ void BinaryViewTab::render(AppContext& ctx) {
                 }
                 ImGui::SetTooltip("%s", tip.c_str());
             }
+            if (ri.wrapperRuntime.find("Electron") != std::string::npos ||
+                ri.wrapperRuntime.find("Node") != std::string::npos) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Open app sources"))
+                    ctx.requestSourcePath(ctx.staticBinary().path());
+            }
             if (ji.jarSize > 0) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton(ji.isJar ? "Extract JAR..." : "Extract ZIP..."))
@@ -26429,7 +27485,8 @@ void BinaryViewTab::render(AppContext& ctx) {
     ImVec2 hdr = ImGui::GetCursorScreenPos();
     const float representationWidth = ImGui::GetContentRegionAvail().x;
     const float railActionsWidth = ImGui::CalcTextSize("Workspace").x +
-        ImGui::CalcTextSize("Go").x + ImGui::GetStyle().FramePadding.x * 4.0f + 24.0f * kS;
+        ImGui::CalcTextSize("Go").x + ImGui::CalcTextSize("Find behavior").x +
+        ImGui::GetStyle().FramePadding.x * 6.0f + 30.0f * kS;
     ImGuiWindow* representationWindow = ImGui::GetCurrentWindow();
     const float representationWorkMax = representationWindow->WorkRect.Max.x;
     representationWindow->WorkRect.Max.x -= railActionsWidth;
@@ -26458,6 +27515,14 @@ void BinaryViewTab::render(AppContext& ctx) {
     const ImVec2 afterRepresentationRail = ImGui::GetCursorScreenPos();
     ImGui::SetCursorScreenPos(ImVec2(hdr.x + representationWidth - railActionsWidth + 8.0f * kS,
         hdr.y + std::max(0.0f, (31.0f * kS - ImGui::GetFrameHeight()) * 0.5f)));
+    ImGui::BeginDisabled(!loadedB);
+    if (ImGui::SmallButton("Find behavior")) {
+        behaviorGuideOpen_ = true;
+        behaviorGuideFocus_ = true;
+    }
+    ImGui::EndDisabled();
+    ui::ItemTooltip("Find named fields, open Python and follow code explanations (Ctrl+Shift+B).");
+    ImGui::SameLine(0, 6.0f * kS);
     if (ImGui::SmallButton("Go###binary_navigation")) ImGui::OpenPopup("binary_navigation_tools");
     ui::ItemTooltip("Go to address, back/forward history, symbols and text search.");
     ImGui::SameLine(0, 6.0f * kS);
@@ -26465,7 +27530,10 @@ void BinaryViewTab::render(AppContext& ctx) {
     ImGui::SetCursorScreenPos(ImVec2(afterRepresentationRail.x,
         std::max(afterRepresentationRail.y, hdr.y + 31.0f * kS)));
     const bool representationChanged = csel != cactive && cen[csel];
-    if (representationChanged) selectRepresentation(ctx, kCodeId[csel]);
+    if (representationChanged) {
+        behaviorGuideOpen_ = false;
+        selectRepresentation(ctx, kCodeId[csel]);
+    }
     if (mainView_ == 4) restoreLiveCursor(snap);
     else                restoreStaticCursor(ctx);
     if (representationChanged) updateNavigationRepresentation();
@@ -26551,7 +27619,7 @@ void BinaryViewTab::render(AppContext& ctx) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                                 ImVec2(0.0f, 0.0f));
             ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                mainView_ == 7 ? theme::col::panel() : theme::col::code());
+                mainView_ == 7 || behaviorGuideOpen_ ? theme::col::panel() : theme::col::code());
             ImGui::BeginChild("##active_analysis_view", ImVec2(0, bodyH), ImGuiChildFlags_None);
             ImGui::PopStyleColor();
             ImGui::PopStyleVar();
@@ -26563,7 +27631,7 @@ void BinaryViewTab::render(AppContext& ctx) {
             ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,
                                 ImVec2(std::min(viewCells.x, 4.0f * kS),
                                        std::min(viewCells.y, 1.0f * kS)));
-            if (mainView_ != 7) {
+            if (mainView_ != 7 && !behaviorGuideOpen_) {
                 const DocumentLocation selected = navigation_ ? navigation_->current() : DocumentLocation{};
                 const bool locationLive = selected.valid()
                     ? selected.addressSpace() == DocumentAddressSpace::Live : cursorLive_;
@@ -26603,11 +27671,17 @@ void BinaryViewTab::render(AppContext& ctx) {
                             selectedFunction->size, FunctionBoundaryConfidenceName(selectedFunction->boundaryConfidence));
                     else std::snprintf(metadata, sizeof(metadata), "%s boundary / extent unknown",
                             FunctionBoundaryConfidenceName(selectedFunction->boundaryConfidence));
-                    detail = (guessed ? "guessed name / " : "") + std::string(metadata);
+                    detail = (guessed ? (selectedFunction->libraryMatched ? "library signature / " : "guessed name / ") : "") + std::string(metadata);
                     if (selectedFunction->ownershipTruncated) detail += " / ownership partial";
                 } else if (locationOffset) detail = "Raw file bytes";
                 else if (locationLive) detail = "Debugger instruction address";
                 else detail = "Select code to inspect its function";
+                if (const auto* behavior = activeBehaviorCandidate(ctx)) {
+                    title = std::string(BehaviorSearchCandidateName(*behavior)) + ": " + behavior->matchedText;
+                    detail = behavior->evidenceKind == BehaviorSearchEvidenceKind::NamedRegistryWrite
+                        ? "Setting name traced to write API" : "Decoded operation / text-associated path";
+                    guessed = false;
+                }
                 char location[64];
                 if (locationValid) std::snprintf(location, sizeof(location), "%s 0x%llX",
                     locationLive ? "LIVE" : locationOffset ? "FILE offset" : "FILE",
@@ -26630,7 +27704,8 @@ void BinaryViewTab::render(AppContext& ctx) {
                     ImGui::SetCursorScreenPos(afterContext);
                 }
             }
-            switch (mainView_) {
+            if (behaviorGuideOpen_) renderBehaviorGuide(ctx);
+            else switch (mainView_) {
                 case 0: renderAssembly(ctx); break;
                 case 1:
                     if (pseudoPoppedOut_) {
@@ -26736,10 +27811,15 @@ void BinaryViewTab::render(AppContext& ctx) {
     if (shortcutInputFree && kio.KeyCtrl && !kio.KeyAlt) {
         if (ImGui::IsKeyPressed(ImGuiKey_G)) openGotoPopup_ = true;
         if (kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F)) openTextPopup_ = true;
+        if (kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_B) && loadedB) {
+            behaviorGuideOpen_ = true; behaviorGuideFocus_ = true;
+        }
         if (!kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false)) undoProjectEdit(ctx, false);
         if (ImGui::IsKeyPressed(ImGuiKey_Y, false) ||
             (kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false))) undoProjectEdit(ctx, true);
     }
+    if (behaviorGuideOpen_ && ImGui::IsKeyPressed(ImGuiKey_Escape) &&
+        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) behaviorGuideOpen_ = false;
     // History navigation: mouse back/forward buttons + Alt+Left/Right (any view).
     if (shortcutInputFree) {
         if (ImGui::IsMouseClicked(3) || (kio.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)))  navBack();
@@ -26752,7 +27832,7 @@ void BinaryViewTab::render(AppContext& ctx) {
         shortcutSourceValid = shortcutSourceValid && line < decompLineOrigins_.size() &&
             decompLineOrigins_[line].valid && decompLineOrigins_[line].va == cursorVA_;
     }
-    if (shortcutInputFree && !kio.KeyCtrl && !kio.KeyAlt && shortcutSourceValid &&
+    if (shortcutInputFree && !behaviorGuideOpen_ && !kio.KeyCtrl && !kio.KeyAlt && shortcutSourceValid &&
         ctx.staticBinary().loaded() && mainView_ >= 0 && mainView_ <= 5) {
         if ((mainView_ != 2 || !hexAsciiCol_) && ImGui::IsKeyPressed(ImGuiKey_Semicolon))
             dispatchContextAction(ctx, ContextAction::Comment, cursorActionTarget(ctx));
@@ -26805,7 +27885,7 @@ void BinaryViewTab::render(AppContext& ctx) {
         }
     }
     // Per-instruction shortcuts on the assembly views (operate on the cursor row).
-    if (shortcutInputFree && !kio.KeyCtrl && !kio.KeyAlt && cursorValid_ && ctx.staticBinary().loaded() &&
+    if (shortcutInputFree && !behaviorGuideOpen_ && !kio.KeyCtrl && !kio.KeyAlt && cursorValid_ && ctx.staticBinary().loaded() &&
         (mainView_ == 0 || mainView_ == 4)) {
         // Static-view cursor stepping + patch. J/K (vim-style) are used instead of
         // the arrow keys because ImGui keyboard-nav owns the arrows when focus is in
@@ -26821,21 +27901,11 @@ void BinaryViewTab::render(AppContext& ctx) {
         }
         // Enter = follow the target of the cursor instruction (static view; the
         // live view has its own Enter handler against debuggee memory).
-        if (mainView_ == 0 && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
-            if (asmFullProgram_ && !listingInstructionBoundaryExact(cursorVA_)) {
-                ui::Toast(ui::ToastKind::Warn,
-                          "Follow refused: this row has only provisional page alignment.");
-            } else {
-                size_t avail = 0; const uint8_t* p = ctx.staticBinary().ptrFromVA(cursorVA_, avail);
-                Instruction in;
-                uint64_t target = 0;
-                if (p && ctx.staticDisassembler() &&
-                    ctx.staticDisassembler()->decodeOne(p, avail, cursorVA_, in) &&
-                    ctx.staticBinary().resolveInstructionTarget(in, target))
-                    navigateTo(ds::ImageVA{target});
-                else
-                    ui::Toast(ui::ToastKind::Info, "No resolved branch/call target at this instruction.");
-            }
+        if (mainView_ == 0 && !popupOwnedKeyboard &&
+            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
+            staticInstructionFollowFrame_ != ImGui::GetFrameCount() &&
+            (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
+            followStaticInstruction(ctx, cursorVA_);
         }
     }
 

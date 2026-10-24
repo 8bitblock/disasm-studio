@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -66,6 +67,8 @@ enum class PassiveOepTrust {
 enum class PassiveArtifactAssessment {
     RawCaptureOnly,
     RebuiltAnalysisOnly,
+    // Legacy enum name: an analyst-selected entry was validated against the
+    // capture and no disk backfill was used. Runtime startup is NOT verified.
     RebuiltRunnable,
 };
 
@@ -166,6 +169,45 @@ struct PassiveModuleInfo {
     bool mainModule = false;
 };
 
+// Immutable direct-export metadata captured from one module. Name tables are
+// independent of the EAT: several names may refer to the same function index.
+// Forwarders are retained in exportBlob but are not resolved by this model.
+struct PassiveExportSnapshot {
+    PassiveModuleInfo module;
+    std::string dll; // captured module basename; no local DLL loading
+    uint32_t exportRva = 0;
+    uint32_t exportSize = 0;
+    uint32_t ordinalBase = 0;
+    std::vector<uint32_t> functions;
+    std::vector<uint32_t> nameRvas;
+    std::vector<uint16_t> nameOrdinals;
+    std::vector<uint8_t> exportBlob;
+    bool namesComplete = true;
+};
+
+struct PassiveExportAliasGroup {
+    uint64_t resolvedVA = 0;
+    std::vector<PeUnpackImportAlternative> alternatives;
+    // Completeness covers captured direct exports only. Unreadable, malformed
+    // or capped name evidence cannot become a unique ordinal-only import.
+    bool alternativesComplete = true;
+};
+
+struct PassiveExportAliasResult {
+    std::vector<PassiveExportAliasGroup> targets; // sorted by resolvedVA
+    bool truncated = false;
+    bool cancelled = false;
+    uint32_t skippedForwarders = 0;
+    uint32_t invalidNameRecords = 0;
+    std::vector<std::string> warnings;
+};
+
+// Pure, bounded grouping; never reads a process, loads a DLL or selects one
+// name from multiple same-address exports. Cancellation returns no groups.
+PassiveExportAliasResult GroupPassiveExportAliases(
+    const std::vector<PassiveExportSnapshot>& snapshots,
+    const std::function<bool()>& cancelled = {});
+
 struct PassiveCapture {
     uint64_t base = 0;
     std::vector<uint8_t> bytes;
@@ -198,10 +240,10 @@ PassiveOepAssessment AssessPassiveOep(const PassiveCapture& capture,
                                       bool hasManualOep,
                                       uint64_t manualOepVA);
 
-// A rebuilt artifact is runnable only when reconstruction succeeded, the OEP
-// came from a validated analyst address, and every output byte came from the
-// remote capture. Best-effort disk backfill deliberately downgrades the whole
-// artifact even when the OEP itself remains trusted.
+// Classifies reconstruction, entry validation, and capture provenance only.
+// RebuiltRunnable retains its legacy name/value for compatibility; it means a
+// validated analyst entry with no disk backfill, never verified runtime startup.
+// Backfill keeps the artifact analysis-only even when its entry is validated.
 PassiveArtifactAssessment AssessPassiveArtifact(bool rebuildSucceeded,
                                                  PassiveOepTrust oepTrust,
                                                  bool usedDiskBackfill) noexcept;
@@ -258,6 +300,8 @@ struct PassiveDumpResult {
     bool importObservationRequested = false;
     bool importObservationTruncated = false;
     bool importObservationCoherent = false;
+    uint32_t ambiguousImportSlots = 0;
+    uint32_t incompleteImportSlots = 0;
     PassiveWorkerFailure workerFailure = PassiveWorkerFailure::None;
     PassiveOepAssessment oep{};
     PassiveArtifactAssessment artifactAssessment = PassiveArtifactAssessment::RawCaptureOnly;

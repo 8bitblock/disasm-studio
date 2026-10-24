@@ -5,6 +5,7 @@
 #include "OwnedTask.h"
 #include "Project.h"
 #include "SigMatch.h"
+#include "LibraryCodeDatabase.h"
 #include <functional>
 #include <stop_token>
 #include <string_view>
@@ -17,14 +18,17 @@ class SignatureScanService {
     friend struct SignatureScanTestAccess;
     friend struct SignatureUiFixtureAccess;
 public:
-    enum class WorkerKind : uint8_t { None, StaticScan, LiveScan, Health, Functions };
+    enum class WorkerKind : uint8_t { None, StaticScan, LiveScan, Health, Functions, LibraryCapture };
     struct Result   {
         uint64_t address;
         std::string sig;
         std::string module;
         bool live = false; // result ownership is immutable; the toolbar may change later
+        uint64_t fileOffset = 0;
+        bool hasFileOffset = false;
+        bool hasVA = true;
     };
-    struct Function { uint64_t address; std::string name; uint32_t size; };
+    struct Function { uint64_t address; std::string name; uint32_t size; bool completeBody = false; };
 
     struct HealthResult {
         int count = -1;
@@ -43,6 +47,7 @@ public:
         std::vector<Result> results;
         std::vector<HealthResult> health;
         std::vector<Function> functions;
+        std::optional<LibraryCodeSignature> learnedCode;
         std::string summary;
         std::string error;
         enum class Failure { None, Launch, Exception, Invalid };
@@ -115,6 +120,9 @@ public:
         SigPattern pattern;
         std::string patternText;
         std::vector<std::string> patterns;
+        LibraryCodeSignature codeSignature;
+        uint64_t codeAddress = 0;
+        uint32_t codeSize = 0;
     };
     struct Limits {
         size_t requestMetadataBytes = 64u*1024u*1024u;

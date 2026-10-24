@@ -15,6 +15,7 @@
 #include "Core/StaticDecompileController.h"
 #include "AnalysisResultCollection.h"
 #include "Core/AnalysisJobs.h"
+#include "Core/LibraryCode.h"
 #include "Core/BinaryFile.h"
 #include "Core/Project.h"
 #include "Core/XrefIndex.h"
@@ -2196,6 +2197,83 @@ int main() {
     CHECK(bin.machine() == MachineArch::Unknown,
           "raw loader leaves architecture selection to the caller");
 
+    // Full-body library attribution stays inside executable FILE ownership and
+    // retires on patched bytes. It is independent of optional heuristic names.
+    {
+        const auto definitions = BuiltinLibraryCodeSignatures();
+        const auto entry = std::find_if(definitions.begin(), definitions.end(), [](const auto& s) {
+            return s.arch == Arch::X64 && s.abi == "Win64" && s.functionName == "memcpy";
+        });
+        CHECK(entry != definitions.end(), "a Win64 memcpy signature exists");
+        if (entry != definitions.end()) {
+            const std::string fixturePath = path + ".library";
+            {
+                std::ofstream file(fixturePath, std::ios::binary);
+                file.write(reinterpret_cast<const char*>(entry->bytes.data()), entry->bytes.size());
+            }
+            BinaryFile image;
+            CHECK(image.loadRaw(fixturePath, 0), "library fixture loads at address zero");
+            auto inventory = [&] {
+                AnalyzeOut out;
+                out.functions.push_back({0, static_cast<uint32_t>(entry->bytes.size()), "sub_0"});
+                out.functions.front().chunks = {{0, static_cast<uint32_t>(entry->bytes.size())}};
+                return out;
+            };
+            const auto& catalog = BuiltinLibraryCodeCatalog();
+            auto exact = inventory();
+            ApplyLibraryCodeNames(exact, image, Arch::X64, catalog);
+            CHECK(exact.functions[0].name == "memcpy" && exact.functions[0].libraryMatched &&
+                  exact.functions[0].guessed && !exact.functions[0].reason.empty(),
+                  "full body at VA zero receives distinct evidenced library attribution");
+            auto bounded = inventory();
+            bounded.functions[0].size--;
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "short function extent cannot borrow its return");
+            bounded = inventory();
+            bounded.functions.push_back({4, 8, "sub_4"});
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "matching cannot cross another function entry");
+            bounded = inventory(); bounded.functions[0].isExport = true; bounded.functions[0].name = "exported_copy";
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(bounded.functions[0].name == "exported_copy", "loader symbols outrank library names");
+            bounded = inventory(); bounded.functions[0].analystDefined = true;
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "analyst function identity is preserved");
+            bounded = inventory(); bounded.functions[0].ownershipTruncated = true;
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "incomplete ownership cannot support attribution");
+            bounded = inventory();
+            bounded.functions[0].chunks = {{0, 4}, {5, static_cast<uint32_t>(entry->bytes.size() - 5)}};
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "unknown non-padding gap cannot borrow unowned code");
+            bounded = inventory(); bounded.codeDataValid = true;
+            bounded.codeData.spans.push_back({4, 1, CodeDataKind::Data});
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "typed data islands block library attribution");
+            bounded = inventory();
+            ApplyLibraryCodeNames(bounded, image, Arch::X86_16, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "real mode cannot inherit x64 library names");
+            bounded = inventory();
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog, [] { return true; });
+            CHECK(!bounded.functions[0].libraryMatched, "cancelled matching publishes no attribution");
+            auto conflicting = *entry; conflicting.functionName = "different_function";
+            LibraryCodeCatalog ambiguous({*entry, conflicting});
+            bounded = inventory(); ApplyLibraryCodeNames(bounded, image, Arch::X64, ambiguous);
+            CHECK(!bounded.functions[0].libraryMatched && bounded.summary.find("ambiguous") != std::string::npos,
+                  "conflicting full-body names are visible and remain unnamed");
+            StubDisasm decoder;
+            auto automatic = AnalyzeFunctionsNamed(image, decoder, {}, false, Arch::X64);
+            CHECK(!automatic.functions.empty() && automatic.functions[0].libraryMatched &&
+                  automatic.functions[0].name == "memcpy", "library matching runs with heuristic Guess off");
+            const uint8_t changed = static_cast<uint8_t>(entry->bytes[4] ^ 1);
+            CHECK(image.writeImage(4, &changed, 1) == 1, "fixture applies one-byte patch");
+            auto patched = AnalyzeFunctionsNamed(image, decoder, {}, false, Arch::X64);
+            CHECK(!patched.functions.empty() && !patched.functions[0].libraryMatched,
+                  "fresh analysis retires library attribution after a body patch");
+            std::remove(fixturePath.c_str());
+        }
+    }
+
     // Regression for the derived-cache budget: nested trail allocations must
     // count toward the 256-MiB LRU, not merely their top-level row objects.
     {
@@ -2273,6 +2351,45 @@ int main() {
         CHECK(EstimateAnalysisResultBytes(nested) >
                   EstimateAnalysisResultBytes(empty) + 32 * 1024,
               "cache estimate includes nested crackme-triage allocations");
+    }
+
+    // Naming provenance owns nested vectors and strings too. Reserved capacity
+    // must count even when only one of the bounded observation slots is used.
+    {
+        AnalysisResult result;
+        result.set<FunctionsAnalysisOutput>().functions.resize(1);
+        const size_t beforeEvidence = EstimateAnalysisResultBytes(result);
+        auto& observations = result.as<FunctionsAnalysisOutput>().functions.front().nameEvidence.observations;
+        observations.reserve(32);
+        NameEvidenceObservation observation;
+        observation.kind = NameEvidenceKind::ImportCall;
+        observation.instructionVA = 0;
+        observation.instructionVAValid = true;
+        observation.text = "calls kernel32.ReadFile";
+        observation.text.reserve(192);
+        observations.push_back(std::move(observation));
+        const size_t retained = observations.capacity() * sizeof(NameEvidenceObservation)
+                              + observations.front().text.capacity() + 1;
+        CHECK(EstimateAnalysisResultBytes(result) >= beforeEvidence + retained,
+              "cache estimate includes retained naming evidence vector and text capacity");
+    }
+
+    // Query results own their explanatory strings and paths even though they
+    // bypass the derived cache. Account for their nested resident allocations.
+    {
+        AnalysisResult empty, nested;
+        auto report = std::make_shared<BehaviorSearchResult>();
+        report->query.assign(1024, 'Q'); report->status.assign(2048, 'S');
+        report->limitations.emplace_back(4096, 'L');
+        BehaviorSearchCandidate candidate;
+        candidate.matchedText.assign(1024, 'M'); candidate.instruction.assign(1024, 'I');
+        candidate.explanation.assign(4096, 'E'); candidate.targetExpression.assign(2048, 'T');
+        candidate.valueExpression.assign(2048, 'V'); candidate.pythonPreview.assign(4096, 'P');
+        candidate.path.push_back({0, std::string(4096, 'A')});
+        report->candidates.push_back(std::move(candidate));
+        nested.set<BehaviorSearchAnalysisOutput>().behaviorSearch = std::move(report);
+        CHECK(EstimateAnalysisResultBytes(nested) >= EstimateAnalysisResultBytes(empty) + 25 * 1024,
+              "behavior-search estimate includes nested explanation and path allocations");
     }
 
     // Decompiler target selection is derived from the loaded image format, not
@@ -2870,6 +2987,91 @@ int main() {
         overridden.cancelAndWaitIdle();
     }
 
+    // Initial FILE browsing must not wait for whole-image function discovery.
+    // Hold the real service inside its decoder, then inspect publications before
+    // releasing it. This tests ordering independently of image size or timing.
+    for (bool cancel : { false, true }) {
+        auto release = std::make_shared<std::atomic<bool>>(false);
+        auto entered = std::make_shared<std::atomic<int>>(0);
+        AnalysisService initial([release, entered](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            return std::make_unique<GateDisasm>(release, entered);
+        }, 1);
+        struct ReleaseOnExit {
+            std::shared_ptr<std::atomic<bool>> flag;
+            ~ReleaseOnExit() { flag->store(true, std::memory_order_release); }
+        } releaseOnExit{ release };
+        auto decisions = std::make_shared<ProjectAnalysisOverrides>();
+        decisions->data.push_back({ base + 16, 4, PjDataKind::String, "char[4]" });
+        const uint64_t e = initial.epoch();
+        constexpr uint64_t revision = 91;
+        initial.requestImageAnalysis({
+            .source = {.binary = &bin, .decoder = {Engine::Zydis, Arch::X64}, .epoch = e, .authority = decisions},
+            .passes = K_Strings | K_Funcs | K_Listing,
+            .listing = {.layout = std::make_shared<ListingLayout>(MakeDefaultListingLayout(bin)), .revision = revision}});
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!entered->load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(entered->load(std::memory_order_acquire) == 1,
+              "initial-listing fixture holds function analysis before publication");
+        unsigned earlyListings = 0;
+        bool sawStrings = false, sawFunctions = false;
+        AnalysisResult result;
+        while (initial.tryTakeBulk(result)) {
+            if (result.has<StringsAnalysisOutput>()) sawStrings = true;
+            if (result.has<FunctionsAnalysisOutput>()) sawFunctions = true;
+            if (!result.has<ListingAnalysisOutput>()) continue;
+            ++earlyListings;
+            CHECK(result.as<ListingAnalysisOutput>().initial && !sawStrings && !sawFunctions && result.epoch == e &&
+                  result.moduleBase == 0 && result.listingRevision == revision,
+                  "initial listing precedes strings/functions with exact FILE identity");
+            bool header = false, page = false, directive = false, derived = false;
+            for (const auto& row : result.as<ListingAnalysisOutput>().listRows) {
+                header |= row.type == ListingRowType::RegionHeader && row.addr == base;
+                page |= row.type == ListingRowType::CodePage && row.addr == base;
+                directive |= row.type == ListingRowType::DataDirective &&
+                             row.addr == base + 16 && row.dataKind == CodeDataKind::String;
+                derived |= row.divider || row.strData || row.type == ListingRowType::Normal;
+            }
+            CHECK(header && page && directive && !derived && !result.has<FunctionsAnalysisOutput>() && !result.has<StringsAnalysisOutput>(),
+                  "initial layout is lazy, honors analyst data and invents no analysis");
+        }
+        CHECK(earlyListings == 1 && !sawFunctions,
+              "one initial listing arrives while function analysis is still held");
+        if (cancel) {
+            initial.bumpEpoch();
+        } else {
+            // Force the combined job to yield and resume. Its initial layout
+            // must not be emitted twice or consume the final listing pass bit.
+            initial.requestDecompile({.source = {.binary = &bin, .decoder = {Engine::Zydis, Arch::X64}, .epoch = e},
+                                      .region = {base + 4, base + 8, true}});
+        }
+        release->store(true, std::memory_order_release);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (initial.bulkPending() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(!initial.bulkPending(), "initial-listing fixture finishes after release");
+        unsigned finalListings = 0, functions = 0, selectedViews = 0, lateResults = 0;
+        while (initial.tryTakeBulk(result)) {
+            ++lateResults;
+            functions += result.has<FunctionsAnalysisOutput>() ? 1u : 0u;
+            selectedViews += result.has<DecompileAnalysisOutput>() ? 1u : 0u;
+            if (!result.has<ListingAnalysisOutput>()) continue;
+            ++finalListings;
+            CHECK(!result.as<ListingAnalysisOutput>().initial && result.epoch == e && result.listingRevision == revision,
+                  "final classified listing preserves requested identity after yield");
+            bool directive = false;
+            for (const auto& row : result.as<ListingAnalysisOutput>().listRows)
+                directive |= row.type == ListingRowType::DataDirective &&
+                             row.addr == base + 16 && row.dataKind == CodeDataKind::String;
+            CHECK(directive, "final classified layout retains the explicit analyst data override");
+        }
+        CHECK(cancel ? lateResults == 0 :
+              finalListings == 1 && functions == 1 && selectedViews == 1 &&
+                  initial.progress().jobsYielded >= 1,
+              "initial listing survives yield once and cancellation publishes no late results");
+        initial.cancelAndWaitIdle();
+    }
+
     // A listing-only request plans descriptors without invoking the decoder or
     // re-running function discovery. This is the critical fold/rebuild fast path.
     {
@@ -2915,7 +3117,7 @@ int main() {
         run();
         ds::AnalysisResult delivery;
         size_t stringsCount = 0;
-        unsigned received = 0;
+        unsigned received = 0, initialLayouts = 0;
         while (noDecoder.tryTakeBulk(delivery)) {
             CHECK(delivery.pass() != 0 && (delivery.pass() & (delivery.pass() - 1)) == 0,
                   "every completion owns exactly one typed pass");
@@ -2925,10 +3127,12 @@ int main() {
                 stringsCount = delivery.as<StringsAnalysisOutput>().strings.size();
                 delivery.as<StringsAnalysisOutput>().strings.clear();
             }
+            if (delivery.has<ListingAnalysisOutput>() && delivery.as<ListingAnalysisOutput>().initial)
+                ++initialLayouts;
             ++received;
         }
-        CHECK(received == 2 && factories.load() == 0,
-              "Strings and Listing finish without constructing an unavailable decoder");
+        CHECK(received == 3 && initialLayouts == 1 && factories.load() == 0,
+              "Initial layout, Strings and final Listing finish without constructing an unavailable decoder");
         const auto hits = noDecoder.progress().cacheHits;
         run();
         bool restoredStrings = false;
@@ -3004,8 +3208,8 @@ int main() {
         std::remove(prefixPath.c_str());
     }
 
-    // The pool emits ONE result per pass, so drain everything for `wantEpoch` and
-    // merge the per-pass valid flags. Stops early once `done(merged)` holds.
+    // Merge completed passes for `wantEpoch`; the optional initial layout is not
+    // completion of the final classified listing pass.
     auto collect = [&](int ms, uint64_t wantEpoch,
                        const std::function<bool(const AnalysisResultCollection&)>& done) -> AnalysisResultCollection {
         AnalysisResultCollection merged; merged.epoch = wantEpoch;
@@ -3024,7 +3228,7 @@ int main() {
                 }
                 if (tmp.has<FunctionsAnalysisOutput>())   { merged.as<FunctionsAnalysisOutput>().functions = tmp.as<FunctionsAnalysisOutput>().functions; merged.as<FunctionsAnalysisOutput>().summary = tmp.as<FunctionsAnalysisOutput>().summary;
                                         merged.as<FunctionsAnalysisOutput>().codeData = tmp.classification(); merged.as<FunctionsAnalysisOutput>(); }
-                if (tmp.has<ListingAnalysisOutput>()) { merged.as<ListingAnalysisOutput>().listRows = tmp.as<ListingAnalysisOutput>().listRows;
+                if (tmp.has<ListingAnalysisOutput>() && !tmp.as<ListingAnalysisOutput>().initial) { merged.as<ListingAnalysisOutput>().listRows = tmp.as<ListingAnalysisOutput>().listRows;
                                         merged.as<ListingAnalysisOutput>().listingCodeBytes = tmp.as<ListingAnalysisOutput>().listingCodeBytes;
                                         merged.as<ListingAnalysisOutput>().listingCodePages = tmp.as<ListingAnalysisOutput>().listingCodePages;
                                         merged.listingRevision = tmp.listingRevision; merged.as<ListingAnalysisOutput>(); }
@@ -5925,6 +6129,86 @@ int main() {
             "exact static worker failure terminally retires its pending owner");
     }
 
+    // Behavior searches use immutable document inventories, latest-query
+    // supersession and request-specific failure identities without cancelling
+    // unrelated analysis. Gate decoder construction to make the race repeatable.
+    {
+        auto release = std::make_shared<std::atomic<bool>>(false);
+        auto entered = std::make_shared<std::atomic<int>>(0);
+        AnalysisService searches([release, entered](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            entered->fetch_add(1, std::memory_order_acq_rel);
+            while (!release->load(std::memory_order_acquire)) std::this_thread::yield();
+            return std::make_unique<StubDisasm>();
+        }, 1);
+        auto functions = std::make_shared<std::vector<FuncResult>>();
+        auto strings = std::make_shared<std::vector<StrResult>>();
+        auto request = [](uint64_t id, const char* query) {
+            auto value = std::make_shared<BehaviorSearchRequest>();
+            value->requestId = id; value->query = query;
+            value->xrefs = std::make_shared<XrefIndex>();
+            value->cancellation = std::make_shared<std::atomic<bool>>(false);
+            return value;
+        };
+        const uint64_t epoch = searches.epoch();
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            request(201, "First query"), functions, strings);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!entered->load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(entered->load() == 1 && (searches.pendingKinds() & K_BehaviorSearch),
+              "behavior search uses the bounded worker and reports its pending kind");
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            request(202, "Old queued query"), functions, strings);
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            request(203, "Extra Life"), functions, strings);
+        searches.requestImageAnalysis({.source = {.binary = &bin, .decoder = {Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = K_Strings});
+        release->store(true, std::memory_order_release);
+        while (searches.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(!searches.bulkPending(), "superseded behavior searches finish within timeout");
+        AnalysisResult result; int behaviorResults = 0, stringResults = 0;
+        while (searches.tryTakeBulk(result)) {
+            if (result.kinds & K_BehaviorSearch) {
+                ++behaviorResults;
+                CHECK(result.requestId == 203 && result.as<BehaviorSearchAnalysisOutput>().behaviorSearch &&
+                      result.as<BehaviorSearchAnalysisOutput>().behaviorSearch->query == "Extra Life",
+                      "only the newest behavior query publishes its exact request identity");
+            }
+            if (result.has<StringsAnalysisOutput>()) ++stringResults;
+        }
+        CHECK(behaviorResults == 1 && stringResults == 1 && searches.epoch() == epoch &&
+              searches.progress().requestsCoalesced != 0,
+              "query supersession preserves unrelated strings and the document epoch");
+        auto cancelled = request(204, "Cancelled query");
+        cancelled->cancellation->store(true, std::memory_order_release);
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            cancelled, functions, strings);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (searches.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(!searches.bulkPending() && !searches.tryTakeBulk(result),
+              "explicit behavior-query cancellation publishes no stale result");
+        auto truncatedStrings = std::make_shared<std::vector<StrResult>>();
+        truncatedStrings->push_back({base, "ExtraLife", false, true});
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            request(206, "Extra Life"), functions, truncatedStrings);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (searches.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(searches.tryTakeBulk(result) && result.as<BehaviorSearchAnalysisOutput>().behaviorSearch &&
+              !result.as<BehaviorSearchAnalysisOutput>().behaviorSearch->complete &&
+              std::any_of(result.as<BehaviorSearchAnalysisOutput>().behaviorSearch->limitations.begin(), result.as<BehaviorSearchAnalysisOutput>().behaviorSearch->limitations.end(),
+                  [](const std::string& text) { return text.find("retained prefix") != std::string::npos; }),
+              "a truncated input string makes behavior-search coverage visibly partial");
+        searches.cancelAndWaitIdle();
+
+        AnalysisService failed([](Engine, Arch) -> std::unique_ptr<IDisassembler> { return {}; }, 1);
+        failed.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, failed.epoch(),
+            request(205, "Decoder failure"), functions, strings);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (failed.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(failed.tryTakeBulk(result) && result.has<AnalysisFailure>() &&
+              result.requestId == 205 && (result.kinds & K_BehaviorSearch),
+              "behavior-query decoder failure retains the exact pending request identity");
+        failed.cancelAndWaitIdle();
+    }
+
     // cancelAndWaitIdle leaves the pool idle (no pending work, progress back to Idle).
     {
         svc.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = svc.epoch()}, .passes = K_Strings});
@@ -5932,6 +6216,8 @@ int main() {
         CHECK(!svc.bulkPending(), "no pending work after cancelAndWaitIdle");
         CHECK(svc.progress().phase == AnalysisPhase::Idle, "progress phase Idle after cancel");
     }
+
+    #include "type_annotation_service_fixture.inc"
 
     checkBehaviorService(bin, base);
     std::remove(path.c_str());

@@ -2,6 +2,7 @@
 // AnalysisService.cpp — see AnalysisService.h.
 //
 #include "AnalysisExecutor.h"
+#include "LibraryCodeDatabase.h"
 #include "AnalysisDependencies.h"
 #include "AnalysisDigest.h"
 #include "AnalysisTriagePass.h"
@@ -170,6 +171,8 @@ static void applyFunctionOverrides(const BinaryFile& bin,
             it = std::prev(functions.end());
         }
         it->guessed = false;
+        it->libraryMatched = false;
+        it->nameEvidence = {};
         it->reason = "authoritative analyst definition";
         it->analystDefined = true;
         it->seedKind = FunctionSeedKind::Analyst;
@@ -303,6 +306,7 @@ static uint64_t functionInputsDigest(const std::vector<FuncResult>& functions) {
         digest.u32(function.size);
         digest.text(function.name);
         digest.u8(function.guessed ? 1u : 0u);
+        digest.u8(function.libraryMatched ? 1u : 0u);
         digest.u8(function.isExport ? 1u : 0u);
         digest.u8(function.analystDefined ? 1u : 0u);
         digest.u8(static_cast<uint8_t>(function.seedKind));
@@ -381,9 +385,10 @@ static uint64_t decompileInputsDigest(uint64_t lo, uint64_t hi,
                                       bool ownershipTruncated,
                                       const std::vector<uint64_t>* noreturnTargets,
                                       DecompileRepresentationLevel representation,
-                                      const DecompileBindingContext* bindings) {
+                                      const DecompileBindingContext* bindings, const TypeRegistry* types) {
     PassDigest digest;
     digest.u64(bindings ? DecompileBindingContextDigest(*bindings) : 0);
+    digest.u64(types ? TypeRegistryDigest(*types) : 0);
     digest.u64(lo);
     digest.u64(hi);
     digest.u8(static_cast<uint8_t>(representation));
@@ -490,6 +495,110 @@ void ExecuteAnalysisPasses(const AnalysisExecutionRequest& job, AnalysisExecutio
             emit(std::move(result));
         }
         if (job.kinds == K_StringActionTrace) return;
+    }
+
+    if ((job.kinds & K_BehaviorSearch) && job.targetInputs<BehaviorSearchAnalysisInputs>().request) {
+        auto request = *job.targetInputs<BehaviorSearchAnalysisInputs>().request;
+        auto cancelled = [&] {
+            return superseded() || (request.cancellation && request.cancellation->load(std::memory_order_acquire));
+        };
+        // Convert immutable document snapshots on the worker. Neither string
+        // inventories nor owned function chunks are copied by the render loop.
+        const size_t functionLimit = (std::min)(request.limits.maxInputFunctions, size_t{100000});
+        const size_t stringLimit = (std::min)(request.limits.maxInputStrings, size_t{250000});
+        const auto& functions = *job.targetInputs<BehaviorSearchAnalysisInputs>().functions;
+        const auto& strings = *job.targetInputs<BehaviorSearchAnalysisInputs>().strings;
+        request.functions.clear(); request.strings.clear();
+        request.functions.reserve((std::min)(functions.size(), functionLimit));
+        request.strings.reserve((std::min)(strings.size(), stringLimit));
+        bool chunksLimited = false, stringTextLimited = false;
+        for (size_t i = 0; i < (std::min)(functions.size(), functionLimit); ++i) {
+            if (cancelled()) return;
+            const auto& f = functions[i];
+            DiscoveredFunction next;
+            next.address = f.address; next.size = f.size; next.name = f.name;
+            next.isExport = f.isExport; next.noreturn = f.noreturn;
+            const size_t chunks = (std::min)(f.chunks.size(), size_t{256});
+            next.chunks.assign(f.chunks.begin(), f.chunks.begin() + chunks);
+            next.ownershipTruncated = f.ownershipTruncated || chunks != f.chunks.size();
+            chunksLimited |= chunks != f.chunks.size();
+            next.seedKind = f.seedKind; next.boundaryConfidence = f.boundaryConfidence;
+            request.functions.push_back(std::move(next));
+        }
+        for (size_t i = 0; i < (std::min)(strings.size(), stringLimit); ++i) {
+            if (cancelled()) return;
+            stringTextLimited |= strings[i].textTruncated;
+            request.strings.push_back({strings[i].address, strings[i].text});
+        }
+        auto search = BuildBehaviorSearch(*job.bin, workerDecoder(), job.decoder.arch, request, cancelled);
+        if (functions.size() > functionLimit || strings.size() > stringLimit || chunksLimited) {
+            search.complete = false;
+            search.limitations.push_back("Input inventory was bounded on the analysis worker; additional strings, functions or chunks may be omitted.");
+        }
+        if (stringTextLimited) {
+            search.complete = false;
+            search.limitations.push_back("Some scanned strings contain only a retained prefix; text beyond those prefixes was not searched.");
+        }
+        if (!cancelled() && !search.cancelled) {
+            AnalysisResult result; result.set<BehaviorSearchAnalysisOutput>();
+            result.as<BehaviorSearchAnalysisOutput>().behaviorSearch = std::make_shared<const BehaviorSearchResult>(std::move(search));
+            result.requestId = request.requestId;
+            emit(std::move(result));
+        }
+        if (job.kinds == K_BehaviorSearch) return;
+    }
+
+    // FILE's lazy descriptor layout needs neither scanned strings nor discovered
+    // functions. Publish it before those potentially long passes so a newly
+    // opened image remains browsable. ModuleRegistry jobs retain their existing
+    // final-only contract, and consumers retain a richer on-screen layout when
+    // refreshing an already populated document.
+    if (!job.modBase && (job.kinds & K_Listing) &&
+        (job.kinds & (K_Strings | K_Funcs)) &&
+        !superseded()) {
+        setPhase(AnalysisPhase::Listing, 0, job.modBase);
+        std::shared_ptr<const CodeDataMap> initialData;
+        if (job.analysisOverrides && !job.analysisOverrides->data.empty()) {
+            // Apply only explicit analyst decisions. The Unknown base spans
+            // supply no derived classification or function authority. Merge
+            // overlapping section extents before the ordinary override adapter.
+            auto unknown = std::make_shared<CodeDataMap>();
+            unknown->imageRevision = job.bin->imageRevision();
+            for (const auto& region : PlanListingRegions(*job.bin, job.listing.layout.get())) {
+                if (superseded()) return;
+                if (!region.executable || !region.mappedSize) continue;
+                // CodeData spans use representable exclusive ends. A final byte
+                // at UINT64_MAX remains Unknown in BuildListingRows itself.
+                const uint64_t size = std::min(region.mappedSize, UINT64_MAX - region.address);
+                if (!size) continue;
+                if (!unknown->spans.empty()) {
+                    CodeDataSpan& previous = unknown->spans.back();
+                    const uint64_t delta = region.address - previous.address;
+                    if (delta <= previous.size) {
+                        previous.size = std::max(previous.size, delta + size);
+                        continue;
+                    }
+                }
+                CodeDataSpan span;
+                span.address = region.address;
+                span.size = size;
+                unknown->spans.push_back(std::move(span));
+            }
+            initialData = ApplyCodeDataOverrides(*job.bin, job.analysisOverrides->data,
+                                                std::move(unknown));
+        }
+        AnalysisResult initial; initial.set<ListingAnalysisOutput>();
+        auto& output = initial.as<ListingAnalysisOutput>();
+        output.listRows = BuildListingRows(*job.bin, {}, superseded, &context.progress,
+            job.listing.layout.get(), kDefaultListingDataByteCap, initialData.get());
+        if (superseded()) return;
+        for (const auto& row : output.listRows) if (row.type == ListingRowType::CodePage) {
+            ++output.listingCodePages;
+            output.listingCodeBytes = row.aux > UINT64_MAX - output.listingCodeBytes
+                ? UINT64_MAX : output.listingCodeBytes + row.aux;
+        }
+        output.initial = true;
+        emit(std::move(initial)); // uncached: final pass retains its exact inputs/cache key
     }
 
     // Pristine project identity and caller patch history do not prove current
@@ -742,7 +851,17 @@ void ExecuteAnalysisPasses(const AnalysisExecutionRequest& job, AnalysisExecutio
     auto ensureFunctionAnalysis = [&](bool publish) {
         if (dependencies.owner<FunctionsAnalysisOutput>() || superseded()) return;
         setPhase(AnalysisPhase::Functions, 0, job.modBase);
-        const AnalysisCacheKey key = cacheKey(AnalysisCachePass::Functions);
+        // This worker owns I/O and the immutable catalog snapshot. The exact
+        // database digest prevents cached names surviving a catalog edit.
+        LibraryCodeDatabase database;
+        const auto databaseLoad = LoadLibraryCodeDatabaseFile(DefaultLibraryCodeDatabasePath(), database);
+        auto signatures = BuiltinLibraryCodeSignatures();
+        for (const auto& entry : database.entries) signatures.push_back(entry.signature);
+        const LibraryCodeCatalog libraryCatalog(std::move(signatures));
+        PassDigest catalogInputs;
+        catalogInputs.u64(LibraryCodeDatabaseDigest(database));
+        catalogInputs.text(databaseLoad.error);
+        const AnalysisCacheKey key = cacheKey(AnalysisCachePass::Functions, catalogInputs.finish());
         AnalysisResult cached;
         if (cacheLookup(key, cached) && cached.has<FunctionsAnalysisOutput>()) {
             codeData = cached.classification();
@@ -760,8 +879,10 @@ void ExecuteAnalysisPasses(const AnalysisExecutionRequest& job, AnalysisExecutio
                                                  superseded,
                                                  analystFunctionSeeds(*job.bin,
                                                                       job.analysisOverrides),
-                                                 analystNoreturnDecisions(job.analysisOverrides));
+                                                 analystNoreturnDecisions(job.analysisOverrides), &libraryCatalog);
             if (!superseded()) {
+                if (!databaseLoad.error.empty()) a.summary += "; user library catalog: " + databaseLoad.error;
+                if (!libraryCatalog.errors().empty()) a.summary += "; library catalog rejected entries: " + std::to_string(libraryCatalog.errors().size());
                 if (job.analysisOverrides)
                     applyFunctionOverrides(*job.bin, *job.analysisOverrides, a.functions);
                 if (a.codeDataValid)
@@ -785,6 +906,26 @@ void ExecuteAnalysisPasses(const AnalysisExecutionRequest& job, AnalysisExecutio
         else if (prerequisites & K_Strings) ensureStrings(false);
     };
     if ((job.kinds & K_Funcs) && !superseded()) ensureFunctionAnalysis(true);
+
+    if ((job.kinds & K_GameKnowledge) && !superseded()) {
+        ensureFunctionAnalysis(false);
+        if (!superseded()) {
+            AnalysisResult result; result.set<GameKnowledgeAnalysisOutput>();
+            const TypeRegistry empty;
+            const auto& types = job.analysisOverrides ? job.analysisOverrides->types : empty;
+            if (job.decoder.arch == Arch::X86)
+                result.as<GameKnowledgeAnalysisOutput>().gameKnowledge = std::make_shared<GameKnowledgeReport>(
+                    RecognizeGameKnowledge(*job.bin, workerDecoder(), funcs(), types, superseded));
+            else {
+                auto report = std::make_shared<GameKnowledgeReport>();
+                report->sourceRevision = job.bin->imageRevision();
+                report->typeDigest = TypeRegistryDigest(types);
+                report->status = "The available Peggle profile requires an x86 decoder.";
+                result.as<GameKnowledgeAnalysisOutput>().gameKnowledge = std::move(report);
+            }
+            emit(std::move(result));
+        }
+    }
 
     if ((job.kinds & K_Listing) && !superseded()) {
         uint64_t codeBytes = 0;
@@ -1084,6 +1225,8 @@ void ExecuteAnalysisPasses(const AnalysisExecutionRequest& job, AnalysisExecutio
     // current discovered/guessed function names.
     if ((job.kinds & K_Decompile) && !superseded() && job.regionValid &&
         job.regionHi > job.regionLo) {
+        const TypeRegistry* types = job.targetInputs<DecompileAnalysisInputs>().typeRegistry.get();
+        if (!types && job.analysisOverrides) types = &job.analysisOverrides->types;
         const AnalysisCacheKey key = cacheKey(
             AnalysisCachePass::Decompile,
             decompileInputsDigest(job.regionLo, job.regionHi,
@@ -1092,7 +1235,7 @@ void ExecuteAnalysisPasses(const AnalysisExecutionRequest& job, AnalysisExecutio
                                   job.targetInputs<DecompileAnalysisInputs>().chunks.get(),
                                   job.targetInputs<DecompileAnalysisInputs>().ownershipTruncated,
                                   job.noreturnTargets.get(),
-                                  job.targetInputs<DecompileAnalysisInputs>().representation, job.targetInputs<DecompileAnalysisInputs>().bindings.get()));
+                                  job.targetInputs<DecompileAnalysisInputs>().representation, job.targetInputs<DecompileAnalysisInputs>().bindings.get(), types));
         AnalysisResult cached;
         if (!job.targetInputs<DecompileAnalysisInputs>().bypassCache && cacheLookup(key, cached) && cached.has<DecompileAnalysisOutput>()) {
             cached.as<DecompileAnalysisOutput>().decompContext = job.targetInputs<DecompileAnalysisInputs>().context;
@@ -1105,7 +1248,7 @@ void ExecuteAnalysisPasses(const AnalysisExecutionRequest& job, AnalysisExecutio
                 job.targetInputs<DecompileAnalysisInputs>().chunks.get(),
                 job.targetInputs<DecompileAnalysisInputs>().ownershipTruncated,
                 analystCallingConvention(job.analysisOverrides, job.regionLo),
-                job.targetInputs<DecompileAnalysisInputs>().representation, job.targetInputs<DecompileAnalysisInputs>().prototype, job.targetInputs<DecompileAnalysisInputs>().bindings, superseded);
+                job.targetInputs<DecompileAnalysisInputs>().representation, job.targetInputs<DecompileAnalysisInputs>().prototype, job.targetInputs<DecompileAnalysisInputs>().bindings, superseded, types);
             if (!superseded()) {
                 AnalysisResult result; result.set<DecompileAnalysisOutput>();
                 result.as<DecompileAnalysisOutput>().decomp = std::move(t);

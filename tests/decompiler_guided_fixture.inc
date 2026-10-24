@@ -483,6 +483,8 @@ void ds::DecompilerUiFixtureAccess::checkDecompilerGuidedWorkbench(const std::st
             auto poisoned=owned;poisoned.text="invalid C display text";poisoned.tokenRanges.clear();
             const auto expected=DecompileToPython(owned);
             const int language=f.tab->pseudoLang_;
+            const bool beautify=f.tab->pseudoBeautify_;
+            f.tab->pseudoBeautify_=false;
             for(int python=0;python<2;++python) {
                 f.tab->pseudoLang_=python;
                 f.tab->applyDecompLang(python?poisoned:owned);
@@ -495,6 +497,7 @@ void ds::DecompilerUiFixtureAccess::checkDecompilerGuidedWorkbench(const std::st
                 CHECK(f.tab->decompSelectedValue_==id&&!f.tab->decompHighlightOrigins_.empty());
             }
             f.tab->pseudoLang_=language;
+            f.tab->pseudoBeautify_=beautify;
         }
         metadataAllocationFailure=0;f.tab->retireStaticDecompilation();
         CHECK(metadataAllocationFailure==0);metadataAllocationFailure=-1;

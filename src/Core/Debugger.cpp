@@ -5,6 +5,7 @@
 #include "DebuggerStepExecution.h"
 #include "DebuggerInternal.h"
 #include "AddressSpan.h"
+#include "DebuggerHeapInventory.h"
 #include "NetworkApiCatalog.h"
 #include "Cond.h"
 #include "DbgHelpLock.h"      // serialize DbgHelp against the UI thread's SymbolResolver
@@ -12,6 +13,7 @@
 #include "JvmAware.h"         // JVM module detection / JNI_CreateJavaVM resolution
 #include "StepLogic.h"
 #include "DebuggerExecutionPolicy.h"
+#include "DebuggerThreadControl.h"
 #include "../Disasm/IDisassembler.h"
 #include "../Disasm/ZydisDisassembler.h"
 
@@ -35,6 +37,15 @@
 #pragma comment(lib, "dbghelp.lib")
 
 namespace ds {
+
+struct OwnedDebugEventHandle {
+    HANDLE value = nullptr;
+    OwnedDebugEventHandle() = default;
+    OwnedDebugEventHandle(const OwnedDebugEventHandle&) = delete;
+    OwnedDebugEventHandle& operator=(const OwnedDebugEventHandle&) = delete;
+    ~OwnedDebugEventHandle() { if (value) CloseHandle(value); }
+    HANDLE release() { return std::exchange(value,nullptr); }
+};
 
 struct Debugger::ExecutionSampleWork {
     struct Lease { DebugThreadIdentity thread; void* handle = nullptr; bool owed = false; };
@@ -60,6 +71,32 @@ static constexpr size_t   kAntiDebugRdtscPerImageBudget = 50000;
 static constexpr uint64_t kAntiDebugMaxRunIntervalSeconds = 24ull * 60 * 60;
 static constexpr auto     kDebuggerStartupTimeout = std::chrono::seconds(30);
 static constexpr auto     kMemoryWriteTimeout = std::chrono::seconds(10);
+
+static std::string debugWindowsFailure(const char* operation, DWORD error) {
+    std::string text = std::string(operation) + " failed (Windows error " + std::to_string(error) + ")";
+    wchar_t message[512]{};
+    DWORD length = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                  nullptr, error, 0, message, static_cast<DWORD>(std::size(message)), nullptr);
+    while (length && std::iswspace(message[length - 1])) --length;
+    const int bytes = length ? WideCharToMultiByte(CP_UTF8, 0, message, static_cast<int>(length),
+                                                   nullptr, 0, nullptr, nullptr) : 0;
+    if (bytes > 0) {
+        std::string description(static_cast<size_t>(bytes), '\0');
+        if (WideCharToMultiByte(CP_UTF8, 0, message, static_cast<int>(length),
+                                description.data(), bytes, nullptr, nullptr) == bytes)
+            text += ": " + description;
+    }
+    return text;
+}
+
+static std::string processExitMessage(const DebugProcessExitSnapshot& exit) {
+    char message[64]{};
+    if (exit.codeKnown)
+        std::snprintf(message, sizeof(message), "process exited (code 0x%08X)", exit.code);
+    else std::snprintf(message, sizeof(message), "process exited (exit code unavailable)");
+    return std::string(message) + (exit.source == DebugProcessExitSource::ProcessHandle
+        ? " [confirmed by process handle; no exit debug event observed]" : "");
+}
 
 
 static AttachedFileIdentity attachedFileIdentity(HANDLE file) {
@@ -249,7 +286,7 @@ Debugger::~Debugger() {
     if (netLogThread_.joinable()) netLogThread_.join();
 }
 
-uint64_t Debugger::requestAttach(uint32_t pid) {
+uint64_t Debugger::requestAttach(uint32_t pid, uint64_t expectedCreationTime) {
     if (!pid) return 0;
     std::lock_guard lock(lifecycleMtx_);
     if (lifecycleShutdown_ || lifecycle_.busy) return 0;
@@ -257,6 +294,7 @@ uint64_t Debugger::requestAttach(uint32_t pid) {
     lifecycle_.requestId = ++nextLifecycleRequest_;
     if (!lifecycle_.requestId) lifecycle_.requestId = ++nextLifecycleRequest_;
     lifecycle_.requestedPid = pid;
+    lifecycle_.expectedCreationTime = expectedCreationTime;
     lifecycle_.command = DbgLifecycleCommand::Attach;
     lifecycle_.state = DbgLifecycleState::Starting;
     lifecycle_.busy = true;
@@ -415,18 +453,38 @@ void Debugger::lifecycleWorkerLoop() {
         try {
             if (request.command != DbgLifecycleCommand::Detach) {
                 lifecycleAttaching_.store(true);
-                const bool attemptedAttach = !lifecycleCancel_.load();
-                if (attemptedAttach) {
-                    if (request.command == DbgLifecycleCommand::Attach)
-                        succeeded = attach(request.requestedPid, error);
-                    else if (request.command == DbgLifecycleCommand::Launch && launch)
+                bool attemptedAttach = false;
+                if (!lifecycleCancel_.load()) {
+                    if (request.command == DbgLifecycleCommand::Attach) {
+                        // Validate only after acquiring the lifecycle owner.
+                        // Retain the process object until attach has completed:
+                        // an exit cannot free its PID for a replacement between
+                        // this identity check and DebugActiveProcess on the event thread.
+                        const auto closeProcess = [](void* handle) { if (handle) CloseHandle(static_cast<HANDLE>(handle)); };
+                        std::unique_ptr<void, decltype(closeProcess)> selected(nullptr, closeProcess);
+                        bool identityMatches = true;
+                        if (request.expectedCreationTime) {
+                            selected.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, request.requestedPid));
+                            FILETIME created{}, exited{}, kernel{}, user{}; DWORD exitCode = 0;
+                            identityMatches = selected && GetProcessTimes(static_cast<HANDLE>(selected.get()), &created, &exited, &kernel, &user) &&
+                                GetExitCodeProcess(static_cast<HANDLE>(selected.get()), &exitCode) && exitCode == STILL_ACTIVE &&
+                                ((uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime) == request.expectedCreationTime;
+                            if (!identityMatches) error = "Selected process exited, its PID was reused, or its identity is no longer queryable. Refresh and select the current game.";
+                        }
+                        if (identityMatches && !lifecycleCancel_.load()) {
+                            attemptedAttach = true;
+                            succeeded = attach(request.requestedPid, error);
+                        }
+                    } else if (request.command == DbgLifecycleCommand::Launch && launch) {
+                        attemptedAttach = true;
                         succeeded = launchAndAttach(launch->executable, error,
                             launch->breakAtEntry, launch->containedJob,
                             launch->authorizationPlan ? &*launch->authorizationPlan : nullptr,
                             launch->authorizationOptions, launch->prelaunchNetworkObservation);
-                    else if (request.command == DbgLifecycleCommand::LaunchDll && dllLaunch)
+                    } else if (request.command == DbgLifecycleCommand::LaunchDll && dllLaunch) {
+                        attemptedAttach = true;
                         succeeded = launchAndAttachDll(*dllLaunch, error);
-                    else error = "debugger launch request is missing its owned plan";
+                    } else error = "debugger launch request is missing its owned plan";
                 }
                 // Cancellation also covers the race after Win32 succeeded but
                 // before completion publication. Only the owner performs cleanup.
@@ -566,7 +624,7 @@ uint64_t Debugger::beginSessionControl() {
     pendingInstructionRewinds_.clear();
     pendingControlFlagRepairs_.clear();
     pausedUserBpAddr_.reset();
-    runtimeTempBpAddr_.reset();
+    retireRuntimeTempBreakpointLocked();
     startupErr_.clear();
     quit_ = false;
     startupOk_ = false;
@@ -834,7 +892,7 @@ bool Debugger::detach() {
     pendingNetworkSync_ = false;
     pendingInstructionRewinds_.clear();
     pausedUserBpAddr_.reset();
-    runtimeTempBpAddr_.reset();
+    retireRuntimeTempBreakpointLocked();
     traceBps_.clear();
     traceBpAddrs_.clear();
     pendingTraceStart_ = pendingTraceStop_ = false;
@@ -1195,6 +1253,7 @@ void Debugger::enterPausedStateLocked() {
 }
 
 void Debugger::resetExecutionHistoryLocked() {
+    returnHistory_.clear();
     const uint64_t generation = executionHistory_.generation + 1;
     const uint64_t revision = executionHistory_.revision + 1;
     executionHistory_ = {};
@@ -1673,6 +1732,18 @@ bool Debugger::memorySessionMatches(DebugTargetIdentity expected) {
            DebugTargetIdentityMatches(hProcessIdentity_, expected);
 }
 
+bool Debugger::memoryObservationMatches(const DbgSnapshot& expected) {
+    const DebugTargetIdentity target{expected.pid, expected.sessionGeneration};
+    if (!expected.observationRevision || !memorySessionMatches(target)) return false;
+    std::lock_guard<std::mutex> lock(mtx_);
+    return !cleanupOnly_ && (state_ == DbgState::Paused || state_ == DbgState::Running) &&
+           state_ == expected.state &&
+           DebugTargetIdentityMatches({pid_, sessionGeneration_}, target) &&
+           observationRevision_ == expected.observationRevision &&
+           activeTid_ == expected.activeTid && tid_ == expected.tid &&
+           isWow64_.load() == expected.is32;
+}
+
 uint64_t Debugger::processCreationTimeForSession(DebugTargetIdentity expected) {
     if (!expected.valid()) return 0;
     std::lock_guard<std::mutex> lk(hProcMtx_);
@@ -1968,10 +2039,18 @@ size_t Debugger::readMemoryMasked(uint64_t va, void* out, size_t n) {
     return readMemoryMasked(captured, RuntimeVA{va}, {static_cast<uint8_t*>(out), n});
 }
 
+void Debugger::retireRuntimeTempBreakpointLocked() noexcept {
+    runtimeTempBpAddr_.reset(); runtimeTempBpOriginal_ = 0;
+    runtimeTempBpDllOwner_.reset();
+    if (!++runtimeTempBpRevision_) ++runtimeTempBpRevision_;
+}
+
 size_t Debugger::readMemoryMasked(DebugTargetIdentity expected, RuntimeVA address, std::span<uint8_t> output) {
     // Invalid ownership must not select the ambient target or touch the output.
     if (!expected.valid()) return 0;
     const uint64_t va = address.value();
+    uint64_t tempRevision = 0;
+    { std::lock_guard lock(mtx_); tempRevision = runtimeTempBpRevision_; }
     size_t got = readMemory(expected, address, output);
     if (!got) return got;
     uint8_t* p = output.data();
@@ -1984,15 +2063,23 @@ size_t Debugger::readMemoryMasked(DebugTargetIdentity expected, RuntimeVA addres
     }
     if (!DebugTargetIdentityMatches({pid_, sessionGeneration_}, expected))
         return 0;
+    // The owner is published before its physical INT3 is armed and retired
+    // after restoration. Reject a read spanning either transition, including
+    // address reuse, rather than applying a newer original to older bytes.
+    if (tempRevision != runtimeTempBpRevision_) return 0;
     if (bpAddrs_.empty() && traceBpAddrs_.empty() && dllTargetBpAddrs_.empty() &&
         antiTrapAddrs_.empty() && networkProbeBpAddrs_.empty() &&
         networkReturnBpAddrs_.empty() && authorizationBpAddrs_.empty() &&
-        authorizationReturnBpAddrs_.empty()) return got;
+        authorizationReturnBpAddrs_.empty() && !runtimeTempBpAddr_) return got;
     // Binary-search the maintained sorted address list for only the breakpoints that
     // fall inside [va, va+got): the read range, not the whole bp table, drives the
     // work, so a read with no in-range breakpoints does O(log n) and stops.
     auto lo = std::lower_bound(bpAddrs_.begin(), bpAddrs_.end(), va);
     uint64_t end = va + (uint64_t)got;              // got <= n, no overflow vs a real read
+    if (runtimeTempBpAddr_ && *runtimeTempBpAddr_ >= va &&
+        *runtimeTempBpAddr_ < end &&
+        dllTemporaryAccessAllowedLocked(runtimeTempBpDllOwner_, *runtimeTempBpAddr_))
+        p[(size_t)(*runtimeTempBpAddr_ - va)] = runtimeTempBpOriginal_;
     for (auto it = lo; it != bpAddrs_.end() && *it < end; ++it) {
         auto b = bps_.find(*it);
         // Membership is logical ownership.  Mask unconditionally so an RPM
@@ -2208,7 +2295,7 @@ Debugger::DllTargetRetirement Debugger::retireDllTargetModuleLocked(
         [&](uint64_t address) { return !dllTargetBps_.count(address); }), dllTargetBpAddrs_.end());
     if (borrowedTemporary && borrowedTemporary->matches(owner)) {
         borrowedTemporary.reset();
-        runtimeTempBpAddr_.reset();
+        retireRuntimeTempBreakpointLocked();
         result.temporary = true;
     }
     const DllTargetOwner handoff{{pid_, sessionGeneration_},
@@ -2239,6 +2326,7 @@ uint64_t Debugger::allocRemote(size_t n) {
     if (!ownership.prepare(false)) return 0;
     MemoryObservationEditLocked memoryObservation(*this);
     if (!ownership.allocate(n, PAGE_EXECUTE_READWRITE)) return 0;
+    advanceObservationLocked();
     ownership.keepForDebugger();
     return ownership.address().value();
 }
@@ -2253,6 +2341,7 @@ void Debugger::freeRemote(uint64_t addr) {
     MemoryObservationEditLocked memoryObservation(*this);
     if (!VirtualFreeEx((HANDLE)h, (LPVOID)addr, 0, MEM_RELEASE)) return;
     remoteRegisterBuffers_.erase(addr);
+    advanceObservationLocked();
     remoteAllocs_.erase(tracked);
 }
 
@@ -2266,6 +2355,7 @@ void Debugger::freeAllRemote() {
     for (auto it = remoteAllocs_.begin(); it != remoteAllocs_.end(); ) {
         const uint64_t address = *it;
         if (VirtualFreeEx((HANDLE)h, (LPVOID)address, 0, MEM_RELEASE)) {
+            advanceObservationLocked();
             remoteRegisterBuffers_.erase(address);
             it = remoteAllocs_.erase(it);
         } else {
@@ -2283,6 +2373,10 @@ DbgSnapshot Debugger::snapshot() {
     s.sessionGeneration = sessionGeneration_;
     s.stopGeneration = stopGeneration_;
     s.controlEpoch = controlEpoch_;
+    s.observationRevision = observationRevision_;
+    s.processExit = processExit_;
+    s.returns = returnHistory_.entries();
+    s.calls = returnHistory_.calls();
     s.regs = regs_;
     s.registersValid = state_ == DbgState::Paused && registerContextCurrentLocked();
     s.memoryObservationRevision = memoryObservationRevision_;
@@ -2612,7 +2706,134 @@ bool Debugger::verifyAntiDebugSyntheticReturns() {
     return antiDebugCallHooksAllowed_;
 }
 
-bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning) {
+namespace {
+// Toolhelp's remote heap query may need target-side work. Never wait for it
+// while a debug event stops the process. At most one read-only OS query can be
+// outstanding process-wide; a timed-out worker owns only its handle and data.
+std::atomic<bool> heapInventoryJobActive{false};
+
+uint64_t heapInventoryCreationTime(HANDLE process) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0;
+    return (uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime;
+}
+}
+
+std::shared_ptr<const debugger_detail::HeapInventoryEvidence> debugger_detail::CaptureHeapInventory(
+    uint32_t pid, const std::function<bool()>& cancelled) {
+    using Evidence = debugger_detail::HeapInventoryEvidence;
+    auto unavailable = [](const char* reason) {
+        auto evidence = std::make_shared<Evidence>();
+        evidence->unavailable = reason;
+        return std::shared_ptr<const Evidence>(std::move(evidence));
+    };
+    if (cancelled()) return unavailable("OS heap inventory was cancelled");
+    bool idle = false;
+    if (!heapInventoryJobActive.compare_exchange_strong(idle, true))
+        return unavailable("a previous OS heap inventory query is still pending");
+
+    struct Job {
+        HANDLE process = nullptr;
+        uint32_t pid = 0;
+        uint64_t creationTime = 0;
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::shared_ptr<const Evidence> result;
+        bool done = false;
+        ~Job() { if (process) CloseHandle(process); }
+    };
+    std::shared_ptr<Job> job;
+    try {
+        job = std::make_shared<Job>();
+        HANDLE opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+        if (opened) {
+            DuplicateHandle(GetCurrentProcess(), opened, GetCurrentProcess(), &job->process,
+                            0, FALSE, DUPLICATE_SAME_ACCESS);
+            CloseHandle(opened);
+        }
+        if (!job->process || GetProcessId(job->process) != pid ||
+            WaitForSingleObject(job->process, 0) != WAIT_TIMEOUT ||
+            !(job->creationTime = heapInventoryCreationTime(job->process))) {
+            heapInventoryJobActive = false;
+            return unavailable("the exact process identity for OS heap inventory was unavailable");
+        }
+        job->pid = pid;
+        std::thread([job] {
+            std::shared_ptr<const Evidence> result;
+            HANDLE snapshot = INVALID_HANDLE_VALUE;
+            try {
+                auto evidence = std::make_shared<Evidence>();
+                evidence->pid = job->pid;
+                evidence->creationTime = job->creationTime;
+                snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, job->pid);
+                if (snapshot == INVALID_HANDLE_VALUE) {
+                    evidence->unavailable = "the OS heap inventory query failed";
+                } else {
+                    HEAPLIST32 item{};
+                    item.dwSize = sizeof(item);
+                    if (!Heap32ListFirst(snapshot, &item)) {
+                        evidence->unavailable = "the OS heap inventory was unreadable";
+                    } else {
+                        constexpr size_t kHeapListCap = 65536;
+                        for (;;) {
+                            if (item.th32ProcessID != job->pid) {
+                                evidence->unavailable = "the OS heap inventory owner changed";
+                                break;
+                            }
+                            evidence->heaps.push_back(static_cast<uint64_t>(item.th32HeapID));
+                            item.dwSize = sizeof(item);
+                            if (!Heap32ListNext(snapshot, &item)) {
+                                if (GetLastError() != ERROR_NO_MORE_FILES)
+                                    evidence->unavailable = "the OS heap inventory was incomplete";
+                                break;
+                            }
+                            if (evidence->heaps.size() >= kHeapListCap) {
+                                evidence->unavailable = "the OS heap inventory reached its bounded limit";
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (WaitForSingleObject(job->process, 0) != WAIT_TIMEOUT ||
+                    GetProcessId(job->process) != job->pid ||
+                    heapInventoryCreationTime(job->process) != job->creationTime)
+                    evidence->unavailable = "the process ended or changed during OS heap inventory";
+                std::sort(evidence->heaps.begin(), evidence->heaps.end());
+                evidence->heaps.erase(std::unique(evidence->heaps.begin(), evidence->heaps.end()),
+                                      evidence->heaps.end());
+                result = std::move(evidence);
+            } catch (...) {
+                // A null completed result is an explicit unavailable result;
+                // allocation failure must also release the single-worker slot.
+            }
+            if (snapshot != INVALID_HANDLE_VALUE) CloseHandle(snapshot);
+            {
+                std::lock_guard lock(job->mutex);
+                job->result = std::move(result);
+                job->done = true;
+            }
+            heapInventoryJobActive = false;
+            job->ready.notify_all();
+        }).detach();
+    } catch (...) {
+        heapInventoryJobActive = false;
+        return unavailable("the OS heap inventory worker could not start");
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    std::unique_lock lock(job->mutex);
+    for (;;) {
+        if (cancelled()) return unavailable("OS heap inventory was cancelled");
+        if (std::chrono::steady_clock::now() >= deadline)
+            return unavailable("OS heap inventory exceeded 250 ms; one read-only OS query may still be pending");
+        if (job->done) return job->result ? job->result :
+            unavailable("the OS heap inventory worker could not produce a result");
+        job->ready.wait_for(lock, std::chrono::milliseconds(10));
+    }
+}
+
+bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning,
+                    const debugger_detail::HeapInventoryEvidence* heapInventory) {
     if (!hProcess_ || (!activeAntiDebugPolicy_.normalizePeb &&
                        !activeAntiDebugPolicy_.normalizeProcessHeap))
         return true;
@@ -2688,8 +2909,11 @@ bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning) {
     };
 
     if (activeAntiDebugPolicy_.normalizePeb) {
-        const uint8_t zero8 = 0;
-        complete = patchBytes(peb + 2, &zero8, sizeof(zero8), "PEB.BeingDebugged") && complete;
+        // Windows' standard attach/break helper may omit its INT3 when this
+        // flag is clear. Leave it intact so initial stops, Pause, queued
+        // mutations, and running Detach remain usable without custom helpers.
+        addAntiDebugWarning(
+            "PEB.BeingDebugged was left unchanged to preserve Windows initial breaks, Pause, and Detach");
         const uint64_t ntGlobalAddress = peb + (isWow64_.load() ? 0x68u : 0xBCu);
         uint32_t pristine = 0;
         if (readRemoteExact((HANDLE)hProcess_, ntGlobalAddress, &pristine, sizeof(pristine))) {
@@ -2703,34 +2927,26 @@ bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning) {
     }
 
     if (activeAntiDebugPolicy_.normalizeProcessHeap) {
+        // Inventory must finish while an attach target is runnable. Launches
+        // already own a stopped CREATE_PROCESS event, and a late/timed-out job
+        // grants no authority to this or a later debugger session.
+        if (!heapInventory || !heapInventory->unavailable.empty()) {
+            addAntiDebugWarning((heapInventory ? heapInventory->unavailable :
+                "OS heap inventory is unavailable while the launch debug event is held") +
+                std::string("; heap fields were left untouched"));
+            return complete;
+        }
+        if (heapInventory->pid != pid_ || GetProcessId((HANDLE)hProcess_) != heapInventory->pid ||
+            heapInventoryCreationTime((HANDLE)hProcess_) != heapInventory->creationTime) {
+            addAntiDebugWarning("OS heap inventory belongs to a different process instance; heap fields were left untouched");
+            return complete;
+        }
         const uint64_t heapPtrAddress = peb + (isWow64_.load() ? 0x18u : 0x30u);
         uint64_t heap = 0;
         const size_t ptrSize = isWow64_.load() ? 4u : 8u;
         if (readRemoteExact((HANDLE)hProcess_, heapPtrAddress, &heap, ptrSize) && heap) {
-            bool listedHeap = false;
-            bool heapListReadable = false;
-            HANDLE heapSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, pid_);
-            if (heapSnapshot != INVALID_HANDLE_VALUE) {
-                HEAPLIST32 item{};
-                item.dwSize = sizeof(item);
-                if (Heap32ListFirst(heapSnapshot, &item)) {
-                    heapListReadable = true;
-                    constexpr size_t kHeapListCap = 65536;
-                    size_t visited = 0;
-                    do {
-                        if (static_cast<uint64_t>(item.th32HeapID) == heap) {
-                            listedHeap = true;
-                            break;
-                        }
-                        item.dwSize = sizeof(item);
-                    } while (++visited < kHeapListCap && Heap32ListNext(heapSnapshot, &item));
-                }
-                CloseHandle(heapSnapshot);
-            }
-            if (!heapListReadable || !listedHeap) {
-                addAntiDebugWarning(heapListReadable
-                    ? "PEB.ProcessHeap did not match the OS heap list; heap fields were left untouched"
-                    : "could not verify PEB.ProcessHeap against the OS heap list; heap fields were left untouched");
+            if (!std::binary_search(heapInventory->heaps.begin(), heapInventory->heaps.end(), heap)) {
+                addAntiDebugWarning("PEB.ProcessHeap did not match the OS heap list; heap fields were left untouched");
                 return complete;
             }
 
@@ -3823,6 +4039,20 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
         std::lock_guard<std::mutex> lk(mtx_);
         antiDebugStats_.clockQpcFrequency = antiDebugClock_.qpcFrequency();
     }
+    std::shared_ptr<const debugger_detail::HeapInventoryEvidence> heapInventory;
+    if (!launch && activeAntiDebugPolicy_.normalizeProcessHeap) {
+        heapInventory = debugger_detail::CaptureHeapInventory(pid, [this] {
+            return quit_.load() || (lifecycleAttaching_.load() && lifecycleCancel_.load());
+        });
+    }
+    if (quit_.load() || (lifecycleAttaching_.load() && lifecycleCancel_.load())) {
+        std::lock_guard lock(mtx_);
+        startupErr_ = "debugger session was cancelled before native startup";
+        startupOk_ = false;
+        startupDone_ = true;
+        cmdCv_.notify_all();
+        return;
+    }
     HANDLE sandboxJob = nullptr;
     if (launch) {
         // The thread that creates a DEBUG-flagged process must be the same one that
@@ -3842,9 +4072,12 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
                                  workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
                                  &si, &pi);
         if (!ok) {
+            const DWORD error = GetLastError();
             std::lock_guard<std::mutex> lk(mtx_);
-            startupErr_ = "CreateProcess failed (err " + std::to_string(GetLastError()) +
-                          ") - check the path / bitness, or run as Administrator.";
+            startupErr_ = error == ERROR_ELEVATION_REQUIRED
+                ? "This executable requires administrator rights (Windows error 740). Restart DisasmStudio as administrator, then retry the launch."
+                : "CreateProcess failed (err " + std::to_string(error) +
+                  ") - check the path / bitness, or run as Administrator.";
             startupOk_ = false; startupDone_ = true; cmdCv_.notify_all();
             return;
         }
@@ -3894,9 +4127,12 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     } else if (!DebugActiveProcess(pid)) {
+        const DWORD error = GetLastError();
+        std::string message = debugWindowsFailure("DebugActiveProcess", error);
+        if (error == ERROR_ACCESS_DENIED)
+            message += " Check the target's elevation and whether another debugger already owns it.";
         std::lock_guard<std::mutex> lk(mtx_);
-        startupErr_ = "DebugActiveProcess failed (err " + std::to_string(GetLastError()) +
-                      ") - run as Administrator / match bitness.";
+        startupErr_ = std::move(message);
         startupOk_ = false; startupDone_ = true; cmdCv_.notify_all();
         return;
     }
@@ -3910,7 +4146,12 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
     { std::lock_guard<std::mutex> lk(mtx_); pid_ = pid; state_ = DbgState::Running;
       ++sessionGeneration_;
       if (!sessionGeneration_) ++sessionGeneration_;
+      observationRevision_ = 1;
+      processExit_ = {};
       resetExecutionHistoryLocked();
+      memoryAccessCapture_ = {};
+      memoryAccessPrevious_ = {};
+      memoryAccessStep_ = {};
       activeSessionGeneration = sessionGeneration_;
       networkProbeBps_.clear(); networkProbeBpAddrs_.clear();
       networkReturnBps_.clear(); networkReturnBpAddrs_.clear();
@@ -4103,6 +4344,7 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
     debugger_detail::StepSuspensionOwner stepSuspensions(stepSuspensionIo);
 
     bool   firstBreakpoint = true;
+    bool   heldPreTlsInitialStop = false;
     // A WOW64 (32-bit) target raises MORE than one loader breakpoint during startup
     // (the x64 ntdll one, then the 32-bit wow64 ntdll one). They must be swallowed,
     // not passed back as unhandled (which terminates the process). loaderPhase stays
@@ -5088,11 +5330,20 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
                 (!readByteRPM((HANDLE)hProcess_, addr, plan.original) || plan.original == 0xCC))
                 return false;
         }
+        {
+            std::lock_guard lock(mtx_);
+            runtimeTempBpAddr_ = addr; runtimeTempBpOriginal_ = plan.original;
+            runtimeTempBpDllOwner_ = plan.dllOwner;
+            if (!++runtimeTempBpRevision_) ++runtimeTempBpRevision_;
+        }
         uint8_t live = 0;
         const bool armed = inheritedInt3
             ? (readByteRPM((HANDLE)hProcess_, addr, live) && live == 0xCC)
             : replaceByteIfEqual((HANDLE)hProcess_, addr, plan.original, 0xCC);
-        if (!armed) return false;
+        if (!armed) {
+            std::lock_guard lock(mtx_); retireRuntimeTempBreakpointLocked();
+            return false;
+        }
         // Preparation and validation are complete. Adoption cannot allocate;
         // only now may this slot and a shared owner change ownership.
         const bool adopted = temporary.installed(plan);
@@ -5108,7 +5359,6 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
             (void)takeTraceSite(addr, transferred);
             traceCoverage_.markSkipped(trace.generation, addr);
         }
-        { std::lock_guard lock(mtx_); runtimeTempBpAddr_ = addr; }
         return true;
     };
     const auto repairDeferredRearm = [&]() {
@@ -5133,7 +5383,7 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
         const auto command = temporary ? temporary.plan().checkedRunToToken : 0;
         (void)clearForeignTrap();
         temporary.release();
-        { std::lock_guard lock(mtx_); runtimeTempBpAddr_.reset(); }
+        { std::lock_guard lock(mtx_); retireRuntimeTempBreakpointLocked(); }
         if (deferredRearm && expired.module.contains(RuntimeVA{deferredRearm.plan().address}))
             deferredRearm.release(); // exact unload retired the instruction mapping
         else (void)repairDeferredRearm();
@@ -5276,7 +5526,7 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
                 temporary.release();
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
-                    runtimeTempBpAddr_.reset();
+                    retireRuntimeTempBreakpointLocked();
                 }
             } else {
                 // The byte is still, or may still be, our INT3. Keep every
@@ -5411,7 +5661,7 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
     auto stepOutStep = [&](uint32_t tid) -> bool {
         const auto identity=stepThreadIdentity(tid);
         if(!stepExecution.matches(identity)) {recordExecutionFailure("step out: thread incarnation changed; target remains paused");return true;}
-        beginExclusiveStep(tid);
+        endExclusiveStep(); // no displaced instruction is exposed at this Step Out decision
         if(!stepExecution.tick(identity,kStepOutCap)) {setEvent("step out (capped)");return true;}
         const auto current=threads_.find(tid);Registers observed{};
         if(current==threads_.end() || !ctxReadFull(current->second,observed)) {
@@ -5537,6 +5787,26 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
         (void)heldEvent.finishRelease(*ticket,continued); // success alone relinquishes this exact event
         return continued;
     };
+    auto observeProcessHandleExit = [&]() {
+        const HANDLE process = static_cast<HANDLE>(hProcess_);
+        if (!process || GetProcessId(process) != pid ||
+            WaitForSingleObject(process, 0) != WAIT_OBJECT_0) return false;
+        DWORD code = 0;
+        const bool codeKnown = GetExitCodeProcess(process, &code) != FALSE;
+        {
+            std::lock_guard lock(mtx_);
+            // A real exit event is stronger evidence and retains its event TID.
+            if (!processExit_.observed || processExit_.source != DebugProcessExitSource::DebugEvent)
+                processExit_ = {true, {pid, activeSessionGeneration}, 0, code,
+                                DebugProcessExitSource::ProcessHandle, codeKnown};
+            state_ = DbgState::Terminated;
+            failedSoftwareBps_.clear();
+            cancelCheckedRunToLocked("the process exited before the checked RunTo request fired");
+            lastEvent_ = processExitMessage(processExit_);
+        }
+        alive = false;
+        return true;
+    };
     const bool accountAntiDebugRunTime = activeAntiDebugPolicy_.syntheticClock ||
         activeAntiDebugPolicy_.rdtsc != RdtscInterception::Off;
     LARGE_INTEGER antiDebugRunStarted{};
@@ -5546,6 +5816,7 @@ ownerEventPump:
     while (alive) {
         if(!heldEvent.canAcquire()){recordExecutionFailure("A retained native event prevents acquiring another event");break;}
         if (!WaitForDebugEvent(&ev, 100)) {
+            if (observeProcessHandleExit()) break;
             if (!reconcileExecutionSamples()) requestTraceSyncBreak();
             serviceThreadCommands(controlEpoch);
             serviceActionCapture(false);
@@ -5608,6 +5879,12 @@ ownerEventPump:
         }
         if(!heldEvent.acquire({{pid,activeSessionGeneration},controlEpoch},ev.dwProcessId,ev.dwThreadId,ev.dwDebugEventCode))
             throw std::runtime_error("Native event identity could not be retained");
+        if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT && omitNextExitEventForTest_) {
+            omitNextExitEventForTest_ = false;
+            if (!continueHeldEvent(DBG_CONTINUE,EventReleasePurpose::TargetTerminating))
+                throw std::runtime_error("Fixture exit-event acknowledgement failed");
+            continue; // the owned process handle must now prove exit independently
+        }
         // ContinueDebugEvent resumes the target; WaitForDebugEvent stops it again.
         // Advance the virtual clocks only across that interval, before doing any
         // potentially slow debugger-side event processing or waiting for the user.
@@ -5676,8 +5953,21 @@ ownerEventPump:
         bool  pause = false;
         bool  recordingStepCompleted = false;
         bool  commandStepCompleted = false;
+        if (ev.dwThreadId != memoryAccessStep_.tid || ev.dwDebugEventCode != EXCEPTION_DEBUG_EVENT ||
+            (ev.u.Exception.ExceptionRecord.ExceptionCode != EXCEPTION_SINGLE_STEP &&
+             ev.u.Exception.ExceptionRecord.ExceptionCode != kStatusWx86SingleStep)) memoryAccessStep_ = {};
+        if (ev.dwDebugEventCode != EXCEPTION_DEBUG_EVENT ||
+            (ev.u.Exception.ExceptionRecord.ExceptionCode != EXCEPTION_SINGLE_STEP &&
+             ev.u.Exception.ExceptionRecord.ExceptionCode != kStatusWx86SingleStep)) {
+            std::lock_guard lock(mtx_); returnHistory_.cancelPending();
+            if (ev.dwDebugEventCode != EXCEPTION_DEBUG_EVENT ||
+                (ev.u.Exception.ExceptionRecord.ExceptionCode != EXCEPTION_BREAKPOINT &&
+                 ev.u.Exception.ExceptionRecord.ExceptionCode != kStatusWx86Breakpoint)) returnHistory_.invalidateActive();
+        }
+
         bool  gmlEvent = false;
         bool  preserveLoaderPhaseOnPause = false;
+        bool  initialBreakpointForTest = false;
         bool  antiTrapTransitionFailed = false;
         bool  antiTrapFatalFailure = false;
         breakpointTransitionFailed = false;
@@ -5697,8 +5987,25 @@ ownerEventPump:
         }
 
         switch (ev.dwDebugEventCode) {
-            case CREATE_PROCESS_DEBUG_EVENT:
-                hProcess_ = ev.u.CreateProcessInfo.hProcess;
+            case CREATE_PROCESS_DEBUG_EVENT: {
+                OwnedDebugEventHandle retainedProcess, retainedThread;
+                const bool forceProcess = failDebugHandleDuplicationForTest_ == 1;
+                const bool forceThread = failDebugHandleDuplicationForTest_ == 2;
+                if (forceProcess || forceThread) failDebugHandleDuplicationForTest_ = 0;
+                const bool processRetained = !forceProcess && DuplicateHandle(GetCurrentProcess(),ev.u.CreateProcessInfo.hProcess,
+                    GetCurrentProcess(),&retainedProcess.value,0,FALSE,DUPLICATE_SAME_ACCESS);
+                if (!processRetained || forceThread || !DuplicateHandle(GetCurrentProcess(),ev.u.CreateProcessInfo.hThread,
+                    GetCurrentProcess(),&retainedThread.value,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+                    const DWORD error = forceProcess || forceThread ? ERROR_NOT_ENOUGH_MEMORY : GetLastError();
+                    recordExecutionFailure(debugWindowsFailure(processRetained
+                        ? "Retaining the debugger initial thread handle" : "Retaining the debugger process handle",error));
+                    { std::lock_guard lock(mtx_); startupErr_ = mutationError_;
+                      startupOk_ = false; startupDone_ = true; cmdCv_.notify_all(); }
+                    quit_ = true; (void)heldEvent.retainForCleanup();
+                    if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+                    goto ownerCleanup;
+                }
+                hProcess_ = retainedProcess.release();
                 {
                     FILETIME created{}, exited{}, kernel{}, user{};
                     const bool known = GetProcessTimes(static_cast<HANDLE>(hProcess_), &created, &exited, &kernel, &user) != FALSE;
@@ -5706,7 +6013,6 @@ ownerEventPump:
                     nativeMemoryOwner_ = NativeDebugMemoryOwner::acquire({ev.dwProcessId, creation});
                     if (!nativeMemoryOwner_.established()) {
                         if (ev.u.CreateProcessInfo.hFile) { CloseHandle(ev.u.CreateProcessInfo.hFile); ev.u.CreateProcessInfo.hFile = nullptr; }
-                        if (ev.u.CreateProcessInfo.hThread) { CloseHandle(ev.u.CreateProcessInfo.hThread); ev.u.CreateProcessInfo.hThread = nullptr; }
                         { std::lock_guard lock(mtx_); startupErr_ = "native process memory identity or ownership capacity is unavailable"; }
                         throw std::runtime_error("native process memory identity or ownership capacity is unavailable");
                     }
@@ -5724,10 +6030,11 @@ ownerEventPump:
                 { std::lock_guard<std::mutex> lk(mtx_); networkCoverage_.wow64 = isWow64_.load(); }
                 (void)verifyAntiDebugSyntheticReturns();
                 mainTid = ev.dwThreadId;
-                threads_[ev.dwThreadId] = ev.u.CreateProcessInfo.hThread;
+                threads_[ev.dwThreadId] = retainedThread.value;
+                const HANDLE initialThread = retainedThread.release();
                 { std::lock_guard<std::mutex> lk(mtx_);
                   if (nextThreadIncarnation_ == UINT64_MAX) throw std::overflow_error("thread incarnation exhausted");
-                  threadHandles_.push_back({ ev.dwThreadId, ev.u.CreateProcessInfo.hThread, ++nextThreadIncarnation_ });
+                  threadHandles_.push_back({ ev.dwThreadId, initialThread, ++nextThreadIncarnation_ });
                   activeTid_ = tid_ = ev.dwThreadId; }
                 // Program entry for break-at-entry. lpStartAddress is unreliable for
                 // packed/managed images, so prefer the PE AddressOfEntryPoint read from
@@ -5857,7 +6164,7 @@ ownerEventPump:
                     // A freshly created process can report PEB.ProcessHeap == 0
                     // at CREATE_PROCESS. Defer that warning and retry exactly once
                     // at the loader breakpoint, after ntdll initialized the heap.
-                    antiDebugHeapRetryPending = !normalizeAntiDebugEnvironment(true);
+                    antiDebugHeapRetryPending = !normalizeAntiDebugEnvironment(true, heapInventory.get());
                     mainImageBase = main.base;
                     mainImageSize = main.size;
                     mainImageName = main.name;
@@ -5873,24 +6180,57 @@ ownerEventPump:
                     cmdCv_.notify_all();
                 }
                 if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+                // Clearing BeingDebugged before the loader runs can suppress
+                // its optional initial breakpoint. An ordinary launch that
+                // requested the initial stop must therefore retain this real
+                // CREATE_PROCESS event, after source/module publication and
+                // normalization, before a TLS callback can execute. Use the
+                // ordinary paused control epoch; never fabricate an entry RIP
+                // or plant a code breakpoint in an unpacked/empty destination.
+                if (launch && !breakAtEntry && !dllPlan &&
+                    activeAntiDebugPolicy_.normalizePeb && !pause) {
+                    const auto watch = authorizationWatch_.snapshot();
+                    if (!watch.active && !watch.sourceValidationFailed) {
+                        heldPreTlsInitialStop = true;
+                        pause = true;
+                        preserveLoaderPhaseOnPause = true;
+                        breakDisplayTid = mainTid;
+                        setEvent("initial break before TLS (PEB normalization)");
+                    }
+                }
                 break;
-            case CREATE_THREAD_DEBUG_EVENT:
-                threads_[ev.dwThreadId] = ev.u.CreateThread.hThread;
+            }
+            case CREATE_THREAD_DEBUG_EVENT: {
+                OwnedDebugEventHandle retainedThread;
+                const bool forceFailure = failDebugHandleDuplicationForTest_ == 3;
+                if (forceFailure) failDebugHandleDuplicationForTest_ = 0;
+                if (forceFailure || !DuplicateHandle(GetCurrentProcess(), ev.u.CreateThread.hThread,
+                        GetCurrentProcess(), &retainedThread.value, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                    const DWORD error = forceFailure ? ERROR_NOT_ENOUGH_MEMORY : GetLastError();
+                    recordExecutionFailure(debugWindowsFailure("Retaining the debugger thread handle", error));
+                    quit_ = true;
+                    (void)heldEvent.retainForCleanup();
+                    goto ownerCleanup;
+                }
+                threads_[ev.dwThreadId] = retainedThread.value;
+                const HANDLE thread = retainedThread.release();
                 { std::lock_guard<std::mutex> lk(mtx_);
                   auto known = std::find_if(threadHandles_.begin(), threadHandles_.end(),
                       [&](const auto& value) { return value.first == ev.dwThreadId; });
                   if (known != threadHandles_.end()) throw std::runtime_error("duplicate live native thread identity");
                   if (nextThreadIncarnation_ == UINT64_MAX) throw std::overflow_error("thread incarnation exhausted");
-                  threadHandles_.push_back({ ev.dwThreadId, ev.u.CreateThread.hThread, ++nextThreadIncarnation_ }); }
+                  threadHandles_.push_back({ ev.dwThreadId, thread, ++nextThreadIncarnation_ }); }
                 captureInternalWakeThread(ev.dwThreadId,RuntimeVA{reinterpret_cast<uint64_t>(ev.u.CreateThread.lpStartAddress)});
-                if (!applyHwToThread(ev.u.CreateThread.hThread)) {
+                if (!applyHwToThread(thread)) {
                     recordExecutionFailure("hardware breakpoint inheritance failed; required installation retained");
                     pause = true;
                 }
                 if (!quit_ && stepSuspensions.active() && !stepSuspensions.owns(stepThreadIdentity(ev.dwThreadId)))
-                    (void)suspendExclusivePeer(ev.dwThreadId, ev.u.CreateThread.hThread);
+                    (void)suspendExclusivePeer(ev.dwThreadId, thread);
                 break;
+            }
             case EXIT_THREAD_DEBUG_EVENT: {
+                { std::lock_guard lock(mtx_); returnHistory_.clear(); }
                 const auto exitingStepThread=stepThreadIdentity(ev.dwThreadId);
                 stepExecution.observedThreadExit(exitingStepThread);
                 if (temporary && ((temporary.plan().thread && *temporary.plan().thread == exitingStepThread) ||
@@ -6048,6 +6388,7 @@ ownerEventPump:
                 break;
             }
             case LOAD_DLL_DEBUG_EVENT: {
+                { std::lock_guard lock(mtx_); returnHistory_.clear(); }
                 DbgModule m;
                 bool modulePathTrusted = false;
                 m.base = (uint64_t)(uintptr_t)ev.u.LoadDll.lpBaseOfDll;
@@ -6260,7 +6601,7 @@ ownerEventPump:
                     temporary.release();
                     {
                         std::lock_guard<std::mutex> lk(mtx_);
-                        runtimeTempBpAddr_.reset();
+                        retireRuntimeTempBreakpointLocked();
                         if (unloadedCheckedRunToToken &&
                             checkedRunTo_.requestToken ==
                                 unloadedCheckedRunToToken &&
@@ -6281,7 +6622,7 @@ ownerEventPump:
                     temporary.release();
                     {
                         std::lock_guard<std::mutex> lk(mtx_);
-                        runtimeTempBpAddr_.reset();
+                        retireRuntimeTempBreakpointLocked();
                         if (checkedRunTo_.requestToken ==
                                 unloadedCheckedRunToToken &&
                             checkedRunTo_.state ==
@@ -6368,7 +6709,9 @@ ownerEventPump:
                     networkObservationWant_.store(false);
                     networkCoverage_.requested = false;
                     state_ = DbgState::Terminated;
-                    lastEvent_ = "process exited";
+                    processExit_ = {true,{ev.dwProcessId,activeSessionGeneration},ev.dwThreadId,
+                        ev.u.ExitProcess.dwExitCode,DebugProcessExitSource::DebugEvent,true};
+                    lastEvent_ = processExitMessage(processExit_);
                 }
                 alive = false;
                 break;
@@ -6415,21 +6758,81 @@ ownerEventPump:
                         std::lock_guard<std::mutex> lk(mtx_);
                         return antiTraps_.count(addr) != 0;
                     }();
+                    initialBreakpointForTest = firstBreakpoint && !knownAntiTrap &&
+                        static_cast<bool>(initialBreakpointContinueTestBarrier_);
+                    if (firstBreakpoint && !knownAntiTrap && initialBreakpointTestBarrier_) {
+                        auto barrier = std::exchange(initialBreakpointTestBarrier_, {});
+                        barrier();
+                    }
+                    // Once CREATE_PROCESS supplied the initial stop, a later
+                    // loader breakpoint is redundant. Only a trusted ntdll's
+                    // exact exported break site qualifies; an application INT3
+                    // must not be swallowed because the optional loader stop
+                    // never happened. Explicit/internal requested breaks retain
+                    // their own meaning and clear their request flags first.
+                    bool redundantLoaderBreak = false;
+                    bool knownInitialMainLoaderBreak = false;
+                    if (heldPreTlsInitialStop && firstBreakpoint && !knownAntiTrap &&
+                        !breakRequested_.load() && !traceSyncBreakRequested_.load() ||
+                        firstBreakpoint && !knownAntiTrap && (wantEntryBreak || breakRequested_.load())) {
+                        const auto modules = snapshot().modules;
+                        for (const auto& module : modules) {
+                            if (!module.fileIdentity.valid ||
+                                !isTrustedSystemNtdllPath(module.path, isWow64_.load())) continue;
+                            if (ev.dwThreadId == mainTid && addr >= module.base &&
+                                addr - module.base < module.size)
+                                knownInitialMainLoaderBreak = true;
+                            const auto breakpoint = resolveMappedExport(module.base, module.size, "DbgBreakPoint");
+                            const auto userBreakpoint = resolveMappedExport(module.base, module.size, "DbgUserBreakPoint");
+                            if ((breakpoint && breakpoint == addr) || (userBreakpoint && userBreakpoint == addr)) {
+                                redundantLoaderBreak = true;
+                                break;
+                            }
+                        }
+                    }
                     // LOAD_DLL can arm ntdll hooks before the loader's canonical
                     // DbgBreakPoint. A hooked startup call must be mediated first,
                     // never consumed as the positional initial breakpoint.
-                    if (!knownAntiTrap && wantEntryBreak && entryAddr && !temporary) {
+                    if (knownInitialMainLoaderBreak && breakRequested_.exchange(false)) {
+                        // A real primary loader event can satisfy an early Pause.
+                        // Keep the independently verified helper request pending.
+                        firstBreakpoint = false;
+                        if (wantEntryBreak && entryAddr && !temporary) {
+                            wantEntryBreak = false;
+                            if (!setTempBp(entryAddr,TempKind::EntryPoint,mainTid))
+                                recordExecutionFailure("entry breakpoint could not be armed during early Pause");
+                        }
+                        pause = true; breakDisplayTid = mainTid;
+                        preserveLoaderPhaseOnPause = true;
+                        setEvent("paused");
+                    } else if (!knownAntiTrap && wantEntryBreak && entryAddr && !temporary &&
+                               !breakRequested_.load() &&
+                               (!traceSyncBreakRequested_.load() || knownInitialMainLoaderBreak)) {
                         // Arm a one-shot bp at the program entry and continue, landing the
                         // user on their first instruction. Done independently of the
                         // positional `firstBreakpoint` so a stray early int3 (TLS callback /
                         // static initializer) can't consume the chance to arm it.
                         if (antiDebugHeapRetryPending) {
-                            (void)normalizeAntiDebugEnvironment(false);
+                            (void)normalizeAntiDebugEnvironment(false, heapInventory.get());
                             antiDebugHeapRetryPending = false;
                         }
                         firstBreakpoint = false;
                         wantEntryBreak = false;
-                        setTempBp(entryAddr, TempKind::EntryPoint, mainTid);
+                        if (!setTempBp(entryAddr, TempKind::EntryPoint, mainTid)) {
+                            char message[192]{};
+                            std::snprintf(message, sizeof(message),
+                                "entry breakpoint could not be armed at 0x%llX; "
+                                "target remains paused at the current debug event",
+                                static_cast<unsigned long long>(entryAddr));
+                            recordExecutionFailure(message);
+                            pause = true;
+                            // Retain the actual event/context rather than
+                            // silently running past a requested stop. WOW64 may
+                            // still deliver another loader breakpoint after an
+                            // explicit Continue, so preserve startup handling.
+                            preserveLoaderPhaseOnPause = true;
+                            break;
+                        }
                         if (!mainAntiDebugArmed && mainImageBase) {
                             // Plant the requested entry one-shot first.  The RDTSC
                             // scanner then sees that byte as owned and skips it,
@@ -6439,10 +6842,14 @@ ownerEventPump:
                             mainAntiDebugArmed = true;
                         }
                         setEvent("launching");
-                    } else if (!knownAntiTrap && firstBreakpoint) {
+                    } else if (!knownAntiTrap && firstBreakpoint &&
+                               !breakRequested_.load() && !traceSyncBreakRequested_.load() &&
+                               !(temporary && temporary.plan().address.value() == addr) &&
+                               (!heldPreTlsInitialStop || redundantLoaderBreak)) {
                         firstBreakpoint = false; // initial system breakpoint (loader)
+                        initialBreakpointForTest = true;
                         if (antiDebugHeapRetryPending) {
-                            (void)normalizeAntiDebugEnvironment(false);
+                            (void)normalizeAntiDebugEnvironment(false, heapInventory.get());
                             antiDebugHeapRetryPending = false;
                         }
                         if (!mainAntiDebugArmed && mainImageBase) {
@@ -6450,7 +6857,9 @@ ownerEventPump:
                                                  mainImageName, mainImagePath, false);
                             mainAntiDebugArmed = true;
                         }
-                        if (dllPlan) {
+                        if (heldPreTlsInitialStop) {
+                            setEvent("loader breakpoint after pre-TLS initial stop");
+                        } else if (dllPlan) {
                             // Hosted-DLL launches are goal-directed: run through
                             // the host's loader break and stop at DllMain/export.
                             setEvent("waiting for target DLL");
@@ -6571,7 +6980,7 @@ ownerEventPump:
                         }
                         if (sharedTemp) {
                             temporary.release();
-                            { std::lock_guard<std::mutex> lk(mtx_); runtimeTempBpAddr_.reset(); }
+                            { std::lock_guard<std::mutex> lk(mtx_); retireRuntimeTempBreakpointLocked(); }
                             (void)repairDeferredRearm();
                             if (sharedTempKind == TempKind::StepOutSkip) {
                                 userStop = false;
@@ -6681,7 +7090,7 @@ ownerEventPump:
                         const uint64_t hitCheckedRunToToken = hitTemporary.checkedRunToToken;
                         const TempKind tk = hitTemporary.kind;
                         temporary.release();
-                        { std::lock_guard lock(mtx_); runtimeTempBpAddr_.reset(); }
+                        { std::lock_guard lock(mtx_); retireRuntimeTempBreakpointLocked(); }
                         DllTargetBp dllTarget;
                         const bool dllTargetHit = takeDllTarget(hitTemporary.address.value(), dllTarget);
                         // A temp operation may have taken ownership of a planned
@@ -7004,7 +7413,20 @@ ownerEventPump:
                         contStatus = rememberDisposition(DBG_CONTINUE);
                         if (breakRequested_.exchange(false)) {
                             pause=true;
-                            breakDisplayTid=(mainTid && threads_.count(mainTid))?mainTid:ev.dwThreadId;
+                            const auto usable = [&](uint32_t candidate) {
+                                if (!candidate || candidate == ev.dwThreadId) return false;
+                                const auto thread = threads_.find(candidate);
+                                if (thread == threads_.end() || exactThreadHasExited(thread->second,candidate)) return false;
+                                Registers actual; return ctxReadFull(thread->second,actual);
+                            };
+                            uint32_t selected = 0;
+                            { std::lock_guard lock(mtx_); selected = activeTid_; }
+                            if (usable(selected)) breakDisplayTid = selected;
+                            else if (usable(mainTid)) breakDisplayTid = mainTid;
+                            else for (const auto& [candidate,handle] : threads_)
+                                if ((!breakDisplayTid || candidate < breakDisplayTid) && usable(candidate)) breakDisplayTid = candidate;
+                            if (!breakDisplayTid) breakDisplayTid = ev.dwThreadId;
+                            preserveLoaderPhaseOnPause = heldPreTlsInitialStop && firstBreakpoint;
                             setEvent("paused");
                         }
                     } else if (retiredWakeVisibility_.exchange(false) ||
@@ -7035,6 +7457,14 @@ ownerEventPump:
                     }
                     if(dr6ReadOk)(void)captureActionHardwareHits(hardwareCause.actionSlots,ev.dwThreadId);
                     const bool hwHit = hardwareCause.userSlots || hardwareCause.unmatched() || hardwareCause.retained.has_value();
+                    if (dr6ReadOk) captureMemoryAccessHit(ev.dwThreadId, hardwareCause.userSlots);
+                    else memoryAccessStep_ = {};
+                    Registers returned;
+                    const auto returnThread = threads_.find(ev.dwThreadId);
+                    const bool observedReturn = dr6ReadOk && !hwHit && returnThread != threads_.end() &&
+                        ctxReadFull(returnThread->second,returned);
+                    { std::lock_guard lock(mtx_); returnHistory_.complete(ev.dwThreadId,returned.rip,returned.rsp,observedReturn); }
+
                     // Windows can omit DR6.BS from the exposed context. Use the
                     // exact thread-bound TF command/re-arm owner that this loop
                     // itself armed, while hardware hits always remain stops.
@@ -7171,16 +7601,23 @@ ownerEventPump:
                         }
                         const AfterReArm after = stepOff.after();
                         const char* label = stepOff.label();
+                        if (breakpointRearmed && deferredRearm &&
+                            deferredRearm.at(stepOff.address(),stepOff.owner()) &&
+                            deferredRearm.plan().thread == stepOff.plan().thread)
+                            deferredRearm.release(); // CALL completed its short exposure before the callee ran
                         (void)stepOff.rearmAttempted(breakpointRearmed);
                         if (!breakpointRearmed) {
                             breakpointTransitionFailed = true;
                             setEvent("breakpoint re-arm failed");
                             pause = true;
                         } else if (hwHit) {
+                            const bool tempCleared = clearTempBp();
+                            setTrapFlag(ev.dwThreadId,false);
                             stepExecution.cancel();
                             for (int i = 0; i < 4; ++i)
                                 if (((hardwareCause.userSlots >> i) & 1) && hwSlots_[i].used && hwSlots_[i].kind == HwKind::Execute) needResumeFlag = true;
-                            pause = true; setEvent("hw breakpoint");
+                            pause = true;
+                            if (tempCleared) setEvent("hw breakpoint");
                         } else switch (after) {
                             case AfterReArm::Pause:
                                 pause = true; setEvent(label);
@@ -7389,13 +7826,17 @@ ownerEventPump:
             // A source-rejection stop is held on CREATE_PROCESS, before even
             // the canonical loader break. Preserve WOW64 startup handling so
             // an explicit Continue still swallows its later loader INT3s.
-            if (!preserveLoaderPhaseOnPause) loaderPhase = false;
+            if (!preserveLoaderPhaseOnPause) {
+                loaderPhase = false;
+                if (heldPreTlsInitialStop) firstBreakpoint = false;
+            }
             // On a Pause break, present a user thread (not the DebugBreak helper).
             uint32_t showTid = breakDisplayTid ? breakDisplayTid : ev.dwThreadId;
             if (!autoRecordingStep) {
                 captureContext(showTid);
                 refreshThreadList();
                 unwindStack(showTid);   // real DbgHelp StackWalk64 of the stopped thread
+                captureMemoryAccessCaller(showTid);
                 { std::lock_guard<std::mutex> lk(mtx_); enterPausedStateLocked(); tid_ = showTid; activeTid_ = showTid;
                   completeCheckedRunToHitLocked();
                   completeExecutionPauseLocked(commandStepCompleted); }
@@ -7423,6 +7864,7 @@ ownerEventPump:
                 captureContext(showTid);
                 refreshThreadList();
                 unwindStack(showTid);
+                captureMemoryAccessCaller(showTid);
                 { std::lock_guard lock(mtx_);
                   enterPausedStateLocked(); tid_ = showTid; activeTid_ = showTid;
                   completeCheckedRunToHitLocked();
@@ -7515,7 +7957,7 @@ ownerEventPump:
                         (void)retainHeldEvent(contStatus);
                         break;
                     }
-    
+
                     continue;
                 }
                 (void)retainHeldEvent(contStatus);
@@ -7562,7 +8004,7 @@ ownerEventPump:
                     goto waitForPausedCommand;
                 }
                 if (continueHeldEvent(DBG_CONTINUE)) {
-    
+
                     if (accountAntiDebugRunTime && QueryPerformanceCounter(&antiDebugRunStarted))
                         antiDebugRunActive = true;
                 } else {
@@ -7808,8 +8250,9 @@ ownerEventPump:
                         setTrapFlag(tid, true);
                     }   // step the original insn; re-arm + resume on #DB
                 } else {
-                    // TempBpAfter: a call/rep sits directly on the breakpoint. Run over it
-                    // and re-arm the user bp once the temp bp at its return point fires.
+                    // A call/rep sits on the breakpoint. Keep a temporary return
+                    // breakpoint, but close a CALL's exposed-byte window as soon
+                    // as the CALL transfers to its callee, before peers can run.
                     uint64_t continuation = 0;
                     const bool continuationValid = debugger_detail::CheckedInstructionContinuation(
                         A, od.length, od.valid, isWow64_.load(), continuation);
@@ -7824,20 +8267,28 @@ ownerEventPump:
                         const bool prepared = deferredRearm.prepare({stepThreadIdentity(tid),A,resumeOwner});
                         assert(prepared); // empty slot and exact thread were validated before arming
                         beginExclusiveStep(tid);
+                        if (od.isCall) {
+                            if (!stepOff.begin({stepThreadIdentity(tid),A,resumeOwner,AfterReArm::FreeRun}))
+                                recordExecutionFailure("CALL step-off owner could not be retained");
+                            setTrapFlag(tid, true);
+                        } else {
+                            // REP can report #DB with RIP still on the original
+                            // instruction. Retain its lease until completion.
+                            setTrapFlag(tid, false);
+                        }
                     } else {
                         // No instruction ran. Keep the restored-byte ownership
                         // and parked RIP available for a retry of the command.
                         recordExecutionFailure("breakpoint step-off: temporary return breakpoint could not be armed; target remains paused");
                         stepExecution.cancel();
                     }
-                    setTrapFlag(tid, false);
                 }
             } else if (executionFailure_.empty()) {
                 switch (c) {
                     case Cmd::StepInto:
                         stepExecution.cancel();
                         if(!stepExecution.beginSingle(stepThreadIdentity(tid)))recordExecutionFailure("step into thread unavailable");
-                        beginExclusiveStep(tid);setTrapFlag(tid, true);break;
+                        endExclusiveStep();setTrapFlag(tid, true);break;
                     case Cmd::StepOver: {
                         stepExecution.cancel();
                         StepDecode d = decodeAt(commandContext.rip);
@@ -7854,10 +8305,9 @@ ownerEventPump:
                                 recordExecutionFailure("step over: temporary return breakpoint could not be armed; target remains paused");
                                 break;
                             }
-                            beginExclusiveStep(tid);
                             setTrapFlag(tid, false); // run to the return point, don't single-step
                         } else { if(!stepExecution.beginSingle(stepThreadIdentity(tid)))recordExecutionFailure("step over thread unavailable");
-                                 beginExclusiveStep(tid);setTrapFlag(tid, true); }
+                                 endExclusiveStep();setTrapFlag(tid, true); }
                         break;
                     }
                     case Cmd::StepOut:
@@ -7919,6 +8369,84 @@ ownerEventPump:
             (void)retainHeldEvent(contStatus);
             break;
         }
+        // Capture near CALL/RET transitions under a debugger-owned TF.
+        // No additional stepping or breakpoint is introduced by this observer.
+        {
+            std::lock_guard lock(mtx_);
+            returnHistory_.cancelPending();
+        }
+        bool continuousCallObservation = false;
+        const auto stepOwner = stepExecution.thread();
+        const uint32_t stepTid = stepOff ? stepOff.plan().thread.tid : stepOwner ? stepOwner->tid : 0;
+        if (alive && !quit_ && contStatus != DBG_EXCEPTION_NOT_HANDLED && stepTid &&
+            (stepExecution || stepOff)) {
+            Registers before;
+            const auto thread = threads_.find(stepTid);
+            if (thread != threads_.end() && ctxReadFull(thread->second, before) &&
+                (before.rflags & 0x100)) {
+                uint8_t bytes[15]{};
+                const size_t wanted = static_cast<size_t>(std::min<uint64_t>(
+                    sizeof(bytes), UINT64_MAX - before.rip));
+                size_t got = readMemoryMasked(before.rip, bytes, wanted);
+                // A cross-page read may fail; preserve a readable RET prefix.
+                if (!got) for (; got < wanted; ++got)
+                    if (readMemoryMasked(before.rip + got, bytes + got, 1) != 1) break;
+                ZydisDecoder decoder;
+                ZydisDecodedInstruction native{};
+                ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT]{};
+                const bool is32 = isWow64_.load();
+                if (ZYAN_SUCCESS(ZydisDecoderInit(&decoder,
+                        is32 ? ZYDIS_MACHINE_MODE_LEGACY_32 : ZYDIS_MACHINE_MODE_LONG_64,
+                        is32 ? ZYDIS_STACK_WIDTH_32 : ZYDIS_STACK_WIDTH_64)) &&
+                    ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, bytes, got, &native, operands))) {
+                    continuousCallObservation = native.meta.branch_type != ZYDIS_BRANCH_TYPE_FAR;
+                    // These can cross unobserved execution or restore/suppress TF.
+                    switch (native.mnemonic) {
+                    case ZYDIS_MNEMONIC_SYSCALL: case ZYDIS_MNEMONIC_SYSENTER:
+                    case ZYDIS_MNEMONIC_SYSEXIT: case ZYDIS_MNEMONIC_SYSRET:
+                    case ZYDIS_MNEMONIC_INT: case ZYDIS_MNEMONIC_INT1: case ZYDIS_MNEMONIC_INT3:
+                    case ZYDIS_MNEMONIC_IRET: case ZYDIS_MNEMONIC_IRETD: case ZYDIS_MNEMONIC_IRETQ:
+                    case ZYDIS_MNEMONIC_PUSHF: case ZYDIS_MNEMONIC_PUSHFD: case ZYDIS_MNEMONIC_PUSHFQ:
+                    case ZYDIS_MNEMONIC_POPF: case ZYDIS_MNEMONIC_POPFD: case ZYDIS_MNEMONIC_POPFQ:
+                    case ZYDIS_MNEMONIC_LSS: case ZYDIS_MNEMONIC_XBEGIN:
+                        continuousCallObservation = false; break;
+                    default: break;
+                    }
+                    if ((native.mnemonic == ZYDIS_MNEMONIC_MOV || native.mnemonic == ZYDIS_MNEMONIC_POP) &&
+                        native.operand_count_visible && operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                        operands[0].reg.value == ZYDIS_REGISTER_SS)
+                        continuousCallObservation = false;
+                    if (continuousCallObservation && native.meta.branch_type == ZYDIS_BRANCH_TYPE_NEAR) {
+                        std::lock_guard lock(mtx_);
+                        if (native.mnemonic == ZYDIS_MNEMONIC_RET)
+                            returnHistory_.arm(stepTid, before.rip, before.rsp);
+                        else if (native.mnemonic == ZYDIS_MNEMONIC_CALL) {
+                            uint64_t continuation = 0;
+                            if (debugger_detail::CheckedInstructionContinuation(before.rip,
+                                    native.length, true, is32, continuation)) {
+                                // Operand-size-overridden x86 near CALL pushes
+                                // a 16-bit continuation consumed by a 16-bit RET.
+                                if (is32 && native.operand_width == 16) continuation &= 0xffff;
+                                returnHistory_.armCall(stepTid, before.rip, before.rsp,
+                                    continuation, native.operand_width / 8);
+                            }
+                            else continuousCallObservation = false;
+                        }
+                    }
+                }
+            }
+        }
+        {
+            std::lock_guard lock(mtx_);
+            if (!continuousCallObservation) returnHistory_.invalidateActive();
+            else for (const auto& call : returnHistory_.calls())
+                if (call.tid != stepTid && call.state == CallObservation::State::Active)
+                    returnHistory_.invalidateThread(call.tid);
+        }
+        if (initialBreakpointForTest && initialBreakpointContinueTestBarrier_) {
+            auto barrier = std::exchange(initialBreakpointContinueTestBarrier_, {});
+            barrier();
+        }
         if (!continueHeldEvent(contStatus)) {
             recordExecutionFailure("ContinueDebugEvent failed (error " + std::to_string(GetLastError()) + "); closing the held debug session");
             (void)retainHeldEvent(contStatus);
@@ -7941,6 +8469,7 @@ ownerEventPump:
         reportOwnerException("debug event owner failed; retaining cleanup authority");
     }
 
+ownerCleanup:
     // Cleanup has the same event owner as execution. A failed attempt publishes
     // completion to the lifecycle worker but retains every handle and restoration
     // record, so Retry Detach cannot accidentally release an uncertain target.
@@ -7998,7 +8527,7 @@ ownerEventPump:
         return complete;
     };
     for (;;) {
-        alive = alive && !targetExited();
+        if (alive) (void)observeProcessHandleExit();
         serviceMemoryCommands(controlEpoch);
         serviceRegisterCommands(controlEpoch,heldEvent.cleanupHeld());
         serviceHardwareBreakpointCommands(controlEpoch,nullptr,heldEvent.cleanupHeld());
@@ -8163,6 +8692,7 @@ ownerEventPump:
                 (void)heldEvent.retire(debuggerDetached?debugger_detail::HeldDebugReleaseEvidence::DebugObjectReleased:debugger_detail::HeldDebugReleaseEvidence::OriginalProcessExited);
             }
         }
+        if (alive) (void)observeProcessHandleExit();
         if (!alive) {
             stepSuspensions.observedOriginalProcessExit();
             (void)heldEvent.retire(debugger_detail::HeldDebugReleaseEvidence::OriginalProcessExited);
@@ -8245,13 +8775,16 @@ ownerEventPump:
         std::lock_guard lock(mtx_);
         releaseObserverCommandsLocked(!alive);
         threadHandles_.clear(); threadList_.clear(); activeTid_ = 0;
+        memoryAccessCapture_ = {}; memoryAccessPrevious_ = {}; memoryAccessStep_ = {};
+        memoryAccessBreakpoint_ = {};
         retireHardwareCausesLocked();
-        pausedUserBpAddr_.reset(); runtimeTempBpAddr_.reset();
+        pausedUserBpAddr_.reset(); retireRuntimeTempBreakpointLocked();
         suspended_.clear(); pendingInstructionRewinds_.clear();
         nativeWriteRecoveryPending_ = false; // cleanup already proved repair or process exit
         cleanupOnly_ = false;
         if (state_ != DbgState::Terminated) state_ = DbgState::Detached;
-        lastEvent_ = alive ? "Detached after verified cleanup" : "Target exited";
+        lastEvent_ = processExit_.observed ? processExitMessage(processExit_)
+                   : alive ? "Detached after verified cleanup" : "Target exited";
     }
     for (auto& [tid, handle] : threads_) if (handle) CloseHandle((HANDLE)handle);
     threads_.clear();

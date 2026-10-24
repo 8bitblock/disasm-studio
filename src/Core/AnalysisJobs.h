@@ -16,6 +16,7 @@
 #include "Decompiler.h"   // DecompResult (DecompileRegion's text + per-line VA map)
 #include "CodeDataClassifier.h"
 #include "FunctionAnalyzer.h"
+#include "FunctionNamer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -71,6 +72,8 @@ struct FuncResult {
     bool ownershipTruncated = false;
     FunctionSeedKind seedKind = FunctionSeedKind::Prologue;
     FunctionBoundaryConfidence boundaryConfidence = FunctionBoundaryConfidence::Heuristic;
+    NameEvidenceReport nameEvidence; // bounded observations, including unnamed functions
+    bool libraryMatched = false; // exact complete-body library signature attribution
 };
 
 // Code/data decisions are shared by the ordinary worker and Cortex. The digest
@@ -141,7 +144,15 @@ void ScanStringsBuffer(const uint8_t* d, size_t n, uint64_t base,
                        size_t cap = kDefaultStringScanCap,
                        bool* truncated = nullptr);
 
-// Discover functions (FunctionAnalyzer) and, when `guessNames`, apply the heuristic
+class LibraryCodeCatalog;
+// Apply full-body library signatures only to anonymous FILE function entries.
+// Bounds include the executable section, owned entry chunk and next function.
+// Does not mutate bytes, symbols or project metadata. Cancellation publishes no names.
+void ApplyLibraryCodeNames(AnalyzeOut& out, const BinaryFile& bin, Arch arch,
+                           const LibraryCodeCatalog& catalog,
+                           const std::function<bool()>& cancelled = {});
+
+// Discover functions (FunctionAnalyzer), identify library bodies, and, when `guessNames`, apply the heuristic
 // namer (FunctionNamer) using the binary's imports + the provided strings. `strings`
 // must be sorted by address (as ScanStringsImage returns) so the string-reference
 // lookup can binary-search. This convenience form accepts only a structured image
@@ -158,7 +169,8 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
                                  const DecoderConfig& decoder,
                                  const std::function<bool()>& cancelled = {},
                                  const std::vector<uint64_t>& analystSeeds = {},
-                                 const FunctionNoreturnDecisionResolver& noreturnDecision = {});
+                                 const FunctionNoreturnDecisionResolver& noreturnDecision = {},
+                                 const LibraryCodeCatalog* libraryCatalog = nullptr);
 
 // Backward-compatible little-endian/default-feature shorthand. New production
 // callers must use DecoderConfig so Raw byte order and RVC/microMIPS cannot be
@@ -168,7 +180,8 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
                                  Arch arch,
                                  const std::function<bool()>& cancelled = {},
                                  const std::vector<uint64_t>& analystSeeds = {},
-                                 const FunctionNoreturnDecisionResolver& noreturnDecision = {});
+                                 const FunctionNoreturnDecisionResolver& noreturnDecision = {},
+                                 const LibraryCodeCatalog* libraryCatalog = nullptr);
 
 // Build the virtual listing descriptor index from an immutable layout snapshot.
 // Visible regions receive a RegionHeader row. Each unfolded executable section is
@@ -232,6 +245,7 @@ DecompResult DecompileRegion(const BinaryFile& bin, IDisassembler& dis,
                                  DecompileRepresentationLevel::High,
                              std::shared_ptr<const FunctionPrototype> prototype = {},
                              std::shared_ptr<const DecompileBindingContext> bindings = {},
-                             const std::function<bool()>& cancelled = {});
+                             const std::function<bool()>& cancelled = {},
+                             const TypeRegistry* types = nullptr);
 
 } // namespace ds

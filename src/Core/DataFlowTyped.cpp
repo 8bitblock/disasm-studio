@@ -8,6 +8,9 @@
 #include "DecompileOutputWriter.h"
 
 namespace ds {
+std::string DataFlowSnapshotName(const DataFlowSnapshotUse& snapshot, size_t id) {
+    return "s" + std::to_string(id) + (snapshot.role.empty() ? "" : "_" + snapshot.role);
+}
 uint8_t DataFlowConditionFlags(DataFlowCondition condition) {
     using C = DataFlowCondition;
     switch (condition) {
@@ -35,6 +38,14 @@ size_t plus(size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; }
 size_t times(size_t a, size_t b) { return a && b > SIZE_MAX / a ? SIZE_MAX : a * b; }
 size_t textBytes(const std::string &s) { return plus(s.capacity(), 1 + 4 * sizeof(void *)); }
 size_t sliceBytes(const RegisterSlice &s) { return plus(textBytes(s.name), textBytes(s.storage)); }
+bool roleValid(const std::string& role) {
+    if (role.empty() || role.size() > 256) return false;
+    for (size_t i=0;i<role.size();++i) {
+        const auto c=static_cast<unsigned char>(role[i]);
+        if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_'||(i&&c>='0'&&c<='9'))) return false;
+    }
+    return true;
+}
 struct Budget {
     const DataFlowTypedControl &c;
     size_t work = 0;
@@ -62,7 +73,7 @@ size_t measureModel(const DataFlowTypedModel &m, Budget &b) {
     add(times(m.flagProducers.capacity(), sizeof(DataFlowFlagProducer)));
     add(times(m.stackBlocks.capacity(), sizeof(DataFlowTypedModel::StackBlockState)));
     for (const auto& snapshot : m.snapshots) {
-        b.charge(); add(sliceBytes(snapshot.reg));
+        b.charge(); add(sliceBytes(snapshot.reg)); add(textBytes(snapshot.role));
         add(times(snapshot.stores.capacity(), sizeof(DataFlowStoreWitness)));
         add(times(snapshot.predecessors.capacity(), sizeof(DataFlowPredecessorWitness)));
         for (const auto& predecessor : snapshot.predecessors) {
@@ -82,7 +93,11 @@ size_t measureModel(const DataFlowTypedModel &m, Budget &b) {
         for (const auto &effect : x.effects) add(sliceBytes(effect.destination));
         add(times(x.memoryDisplay.capacity(), sizeof(DataFlowMemoryDisplay)));
         for (const auto &display : x.memoryDisplay) { b.charge(); add(textBytes(display.text)); }
-        if (x.call) { add(textBytes(x.call->provider)); add(times(x.call->arguments.capacity(), sizeof(DataFlowSnapshotId))); }
+        if (x.call) {
+            add(textBytes(x.call->provider)); add(times(x.call->arguments.capacity(), sizeof(DataFlowSnapshotId)));
+            add(textBytes(x.call->callableRole));add(textBytes(x.call->resultRole));
+            add(times(x.call->argumentWidths.capacity(),sizeof(uint16_t)));
+        }
         if (x.consumer) add(sliceBytes(x.consumer->destination));
     }
     if (!m.ir)
@@ -331,6 +346,8 @@ void validate(const DataFlowTypedModel &m, Budget &b) {
         if (i && m.flagProducers[i - 1].operation >= flag.operation) refuse(DecompileOutputStatus::InvalidBinding);
     }
     for (const auto& snapshot : m.snapshots) {
+        b.charge(snapshot.role.size());
+        if (!snapshot.role.empty() && !roleValid(snapshot.role)) refuse(DecompileOutputStatus::InvalidBinding);
         b.charge();
         if (snapshot.operation >= m.operations.size() || !width(snapshot.widthBits) ||
             snapshot.kind > DataFlowSnapshotUse::Kind::Unknown)
@@ -549,6 +566,16 @@ void validate(const DataFlowTypedModel &m, Budget &b) {
         if (!x.converted) continue;
         if (x.payload == DataFlowTypedOperation::Payload::Call) {
             const auto& call = *x.call;
+            b.charge(call.callableRole.size()+call.resultRole.size()+call.argumentWidths.size());
+            const bool documented = !call.callableRole.empty();
+            if (documented) {
+                if (!roleValid(call.callableRole) || !roleValid(call.resultRole) ||
+                    call.abi != DecompileABI::Win64 || m.storageBits != 64 ||
+                    (call.resultRoleBits != 32 && call.resultRoleBits != 64) ||
+                    call.argumentWidths.size() != call.arguments.size() || call.arguments.size()>16)
+                    refuse(DecompileOutputStatus::InvalidBinding);
+            } else if (!call.argumentWidths.empty() || !call.resultRole.empty() || call.resultRoleBits)
+                refuse(DecompileOutputStatus::InvalidBinding);
             if (s.machine.opcode != IntermediateOpcode::Call || !s.optimizationBarrier ||
                 !s.machine.unknownRegisterEffects || !s.machine.unknownMemoryEffects || !s.machine.unknownFlagEffects ||
                 call.abi != m.ir->abi || call.returnBits != m.storageBits ||
@@ -601,12 +628,16 @@ void validate(const DataFlowTypedModel &m, Budget &b) {
             const size_t registerCount = call.abi == DecompileABI::SysV64 ? 6 : 4;
             size_t previousPush = operationIndex;
             const DataFlowStackCoordinate* previousStack = nullptr;
+            size_t previousStackArgument = 0;
             for (size_t argument = 0; argument < call.arguments.size(); ++argument) {
                 const auto id = call.arguments[argument];
                 b.charge();
                 if (!id || id > m.snapshots.size() || m.snapshots[id - 1].operation > static_cast<size_t>(&x - m.operations.data()))
                     refuse(DecompileOutputStatus::InvalidBinding);
                 const auto& use = m.snapshots[id - 1];
+                if (documented && (!roleValid(use.role) || !width(call.argumentWidths[argument]) ||
+                    call.argumentWidths[argument]>use.widthBits))
+                    refuse(DecompileOutputStatus::InvalidBinding);
                 if (m.storageBits == 64) {
                     if (use.operation != operationIndex) refuse(DecompileOutputStatus::InvalidBinding);
                     if (argument < registerCount) {
@@ -616,9 +647,12 @@ void validate(const DataFlowTypedModel &m, Budget &b) {
                     } else if (use.kind != DataFlowSnapshotUse::Kind::Unknown) {
                         if (use.kind != DataFlowSnapshotUse::Kind::Stack ||
                             (previousStack && (use.stack.root != previousStack->root ||
-                            use.stack.generation != previousStack->generation || previousStack->offset > INT64_MAX-8 ||
-                            use.stack.offset != previousStack->offset+8))) refuse(DecompileOutputStatus::InvalidBinding);
+                            use.stack.generation != previousStack->generation ||
+                            previousStack->offset > INT64_MAX-static_cast<int64_t>(8*(argument-previousStackArgument)) ||
+                            use.stack.offset != previousStack->offset+static_cast<int64_t>(8*(argument-previousStackArgument)))))
+                            refuse(DecompileOutputStatus::InvalidBinding);
                         previousStack = &use.stack;
+                        previousStackArgument = argument;
                     }
                 } else {
                     const auto& producer = m.operations[use.operation];
@@ -976,11 +1010,12 @@ void DataFlowTypedBuilder::pending(DataFlowPendingKind p) {
         model.operations[current_].pending = p;
 }
 DataFlowSnapshotId DataFlowTypedBuilder::snapshot(DataFlowSnapshotUse snapshot) {
-    charge(snapshot.stores.size() + snapshot.predecessors.size() + 1);
+    charge(snapshot.stores.size() + snapshot.predecessors.size() + snapshot.role.size() + 1);
     if (model.snapshots.size() >= control_.limits.expressions || model.snapshots.size() >= UINT32_MAX)
         refuse(DecompileOutputStatus::ModelLimit);
     snapshot.operation = current_;
     size_t retained = plus(sliceBytes(snapshot.reg), times(snapshot.stores.capacity(), sizeof(DataFlowStoreWitness)));
+    retained=plus(retained,textBytes(snapshot.role));
     retained = plus(retained, times(snapshot.predecessors.capacity(), sizeof(DataFlowPredecessorWitness)));
     for (const auto& predecessor : snapshot.predecessors) {
         charge(predecessor.stores.size() + 1);
@@ -992,8 +1027,9 @@ DataFlowSnapshotId DataFlowTypedBuilder::snapshot(DataFlowSnapshotUse snapshot) 
     retain(times(model.snapshots.capacity() - capacity, sizeof(DataFlowSnapshotUse)));
     return static_cast<DataFlowSnapshotId>(model.snapshots.size());
 }
-DataFlowSnapshotId DataFlowTypedBuilder::registerArgument(const RegisterSlice& slice, uint16_t bits) {
+DataFlowSnapshotId DataFlowTypedBuilder::registerArgument(const RegisterSlice& slice, uint16_t bits, const std::string& role) {
     DataFlowSnapshotUse use;
+    use.role=role;
     use.widthBits = width(bits) ? bits : model.storageBits;
     for (const auto& input : machine_->callInputs) {
         charge();
@@ -1006,7 +1042,7 @@ DataFlowSnapshotId DataFlowTypedBuilder::registerArgument(const RegisterSlice& s
     return snapshot(std::move(use));
 }
 void DataFlowTypedBuilder::call(DataFlowCallEvent call) {
-    charge(call.arguments.size() + call.provider.size() + 1);
+    charge(call.arguments.size() + call.provider.size() + call.callableRole.size() + call.resultRole.size() + 1);
     auto& op = model.operations[current_];
     if (call.kind == DataFlowCallTargetKind::ImportSlot) {
         call.observedImportSlot = call.target;
@@ -1022,6 +1058,7 @@ void DataFlowTypedBuilder::call(DataFlowCallEvent call) {
         if (binding.writes && binding.slice.storage == (model.storageBits == 32 ? "eax" : "rax"))
             call.result = binding.output;
     retain(plus(textBytes(call.provider), times(call.arguments.capacity(), sizeof(DataFlowSnapshotId))));
+    retain(plus(plus(textBytes(call.callableRole),textBytes(call.resultRole)),times(call.argumentWidths.capacity(),sizeof(uint16_t))));
     op.call = std::move(call); op.payload = DataFlowTypedOperation::Payload::Call;
     op.converted = true; op.machineEffectsKnown = false;
 }
@@ -1492,7 +1529,8 @@ DataFlowEvaluationStatus EvaluateDataFlowCall(const DataFlowTypedModel& model, s
             ready.target = *target;
         }
         std::array<std::pair<DataFlowSnapshotId,uint64_t>,22> observed{}; size_t count = 0;
-        for (auto id : call.arguments) {
+        for (size_t argument=0;argument<call.arguments.size();++argument) {
+            const auto id=call.arguments[argument];
             budget.charge(); std::optional<uint64_t> value;
             for (size_t i = 0; i < count; ++i) if (observed[i].first == id) value = observed[i].second;
             if (!value) {
@@ -1500,7 +1538,9 @@ DataFlowEvaluationStatus EvaluateDataFlowCall(const DataFlowTypedModel& model, s
                 if (!value) return DataFlowEvaluationStatus::Unknown;
                 observed[count++] = {id, *value};
             }
-            ready.arguments.push_back(*value & mask(model.snapshots[id - 1].widthBits));
+            const auto bits=call.argumentWidths.empty() ? model.snapshots[id - 1].widthBits :
+                call.argumentWidths[argument];
+            ready.arguments.push_back(*value & mask(bits));
         }
         budget.charge(); result = std::move(ready); return DataFlowEvaluationStatus::Ready;
     } catch (...) { return DataFlowEvaluationStatus::Refused; }
@@ -2189,10 +2229,17 @@ static bool renderDataFlowTyped(const DataFlowTypedModel &m, bool python, Decomp
                         num(snapshot.stack.root) + ", " + num(snapshot.stack.generation) + ", " +
                         num(static_cast<uint64_t>(snapshot.stack.offset)) + ", " + num(snapshot.widthBits) + ")";
                 else rhs = "unknown_snapshot(" + num(snapshotIndex + 1) + ")";
-                line(declaration + std::string("s") + std::to_string(snapshotIndex + 1) + " = " + rhs + (python ? "" : ";"), op, 0, false);
+                line(declaration + DataFlowSnapshotName(snapshot,snapshotIndex+1) + " = " + rhs + (python ? "" : ";"), op, 0, false);
             }
             if (op.call) {
                 const auto& call = *op.call;
+                if (!call.callableRole.empty()) {
+                    const auto detail = "Documented API roles for " + call.callableRole +
+                        "; result " + call.resultRole + " is " + std::to_string(call.resultRoleBits) +
+                        " bits." + (call.resultRoleBits < m.storageBits ? " Upper bits remain unknown." : "") +
+                        " Generated names, not recovered source names.";
+                    line(std::string(python ? "# " : "// ") + detail,op,0,false);
+                }
                 if (!call.provider.empty()) {
                     b.charge(call.provider.size()); b.bytes(plus(retainedBytes, times(call.provider.size(),4)+128));
                     std::string escaped; static constexpr char digits[]="0123456789ABCDEF";
@@ -2220,7 +2267,12 @@ static bool renderDataFlowTyped(const DataFlowTypedModel &m, bool python, Decomp
                     call.kind == DataFlowCallTargetKind::Indirect ? "call_indirect_" : "call_unknown_") + std::to_string(operationIndex);
                 std::string args;
                 if (call.indirect) args = "e" + std::to_string(call.indirect);
-                for (auto argument : call.arguments) { if (!args.empty()) args += ", "; args += "s" + std::to_string(argument); }
+                for (size_t i=0;i<call.arguments.size();++i) {
+                    const auto argument=call.arguments[i];
+                    if (!args.empty()) args += ", ";
+                    const auto snapshot=DataFlowSnapshotName(m.snapshots[argument-1],argument);
+                    args += call.argumentWidths.empty() ? snapshot : narrow(snapshot,call.argumentWidths[i]);
+                }
                 const bool retainResult=call.result&&(call.resultRetained||lineOperations);
                 const auto prefix = retainResult ? declaration + valueName(call.result) + " = " : "";
                 const auto offset = out.text.size() + prefix.size();

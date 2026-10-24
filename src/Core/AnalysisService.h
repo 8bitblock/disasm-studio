@@ -137,6 +137,10 @@ public:
     void requestBehaviorTrace(const BinaryFile* bin, const DecoderConfig& decoder,
         uint64_t epoch, std::shared_ptr<const BehaviorTraceRequest> request,
         std::shared_ptr<const std::vector<FuncResult>> functions);
+    void requestBehaviorSearch(const BinaryFile* bin, const DecoderConfig& decoder,
+        uint64_t epoch, std::shared_ptr<const BehaviorSearchRequest> request,
+        std::shared_ptr<const std::vector<FuncResult>> functions,
+        std::shared_ptr<const std::vector<StrResult>> strings);
 
     // Monotone cancellation token. A result is accepted by the consumer only when
     // result.epoch == epoch(); bumpEpoch() invalidates everything older.
@@ -177,10 +181,12 @@ public:
     void cancelPending();
 
 private:
+    friend struct AnalysisServiceResultTestAccess;
     struct SharedScheduler;
     static SharedScheduler& scheduler();
     struct BulkJob : AnalysisExecutionRequest {
         uint32_t publishedKinds = 0;
+        bool publishedInitialListing = false;
         bool yielded = false;
     };
 
@@ -226,6 +232,7 @@ private:
     std::atomic<bool>            pending_{false};
     std::atomic<uint32_t>        pendingKinds_{0};
     std::atomic<uint64_t>        epoch_{1};
+    std::atomic<uint64_t>        behaviorSearchGeneration_{0};
     std::atomic<uint64_t>        failedJobs_{0};
     std::atomic<uint64_t>        droppedResults_{0};
     std::atomic<uint64_t>        coalescedRequests_{0};

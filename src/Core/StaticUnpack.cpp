@@ -498,12 +498,15 @@ LzmaDecodeResult decodeLzma1(const uint8_t* input, size_t inputSize,
     const uint32_t literalPosMask = (1u << props.lp) - 1;
     const uint64_t dictionary = std::max<uint32_t>(props.dictionary, 4096u);
     uint64_t nextProgress = 0;
+    uint64_t nextCancellationCheck = 0;
 
     auto failBitstream = [&](const char* text) {
         result.status = LzmaStatus::Truncated;
         result.message = text;
         result.consumed = rd.consumed();
-        return result;
+        // Every caller immediately returns this terminal failure. Moving keeps
+        // a large partial decode within the admitted single-block workspace.
+        return std::move(result);
     };
 
     while (true) {
@@ -512,12 +515,11 @@ LzmaDecodeResult decodeLzma1(const uint8_t* input, size_t inputSize,
             result.message = "Decoded the exact declared LZMA output size.";
             break;
         }
-        if (result.output.size() >= outputLimit) {
-            result.status = LzmaStatus::OutputLimit;
-            result.message = "LZMA stream reached the destination limit before an end marker.";
-            break;
-        }
-        if ((result.output.size() & 0xfffu) == 0) {
+        // A raw stream can finish exactly at the destination bound. Decode the
+        // next symbol so its end marker is accepted, but guard every byte-emitting
+        // path below. Reaching the bound alone is never proof of completion.
+        if (result.output.size() >= nextCancellationCheck) {
+            nextCancellationCheck = result.output.size() + 4096;
             if (wasCancelled(cancelled)) {
                 result.status = LzmaStatus::Cancelled;
                 result.message = "Cancelled during LZMA decoding.";
@@ -533,6 +535,11 @@ LzmaDecodeResult decodeLzma1(const uint8_t* input, size_t inputSize,
         unsigned bit = 0;
         if (!rd.bit(isMatch[state][posState], bit)) return failBitstream("Truncated LZMA match model.");
         if (!bit) {
+            if (result.output.size() >= outputLimit) {
+                result.status = LzmaStatus::OutputLimit;
+                result.message = "LZMA literal exceeds the destination bound before an end marker.";
+                break;
+            }
             const uint8_t previous = result.output.empty() ? 0 : result.output.back();
             const uint32_t context =
                 ((static_cast<uint32_t>(result.output.size()) & literalPosMask) << props.lc) |
@@ -607,6 +614,11 @@ LzmaDecodeResult decodeLzma1(const uint8_t* input, size_t inputSize,
                 if (!rd.bit(isRep0Long[state][posState], bit)) return failBitstream("Truncated LZMA short-rep model.");
                 if (!bit) {
                     state = state < 7 ? 9 : 11;
+                    if (result.output.size() >= outputLimit) {
+                        result.status = LzmaStatus::OutputLimit;
+                        result.message = "LZMA short repetition exceeds the destination bound before an end marker.";
+                        break;
+                    }
                     if (rep0 >= result.output.size() || rep0 + 1ull > dictionary) {
                         result.status = LzmaStatus::Invalid;
                         result.message = "LZMA short repetition points outside initialized dictionary history.";
@@ -678,6 +690,23 @@ struct TableCandidate {
     float confidence = 0.0f;
     std::vector<StaticUnpackBlock> blocks;
 };
+
+// Packers can compress SizeOfRawData, including file-alignment padding, while
+// preserving the smaller original VirtualSize in an otherwise empty section.
+// Only a validated table may use that tail; it must fit before every other
+// section and inside SizeOfImage. Manual plans keep their explicit extents.
+uint64_t packedSectionOutputLimit(const PeView& pe, const PeSection& target) {
+    uint64_t rounded = 0;
+    if (!checkedAdd(target.virtualSize, pe.fileAlignment - 1ull, rounded)) return 0;
+    rounded &= ~(static_cast<uint64_t>(pe.fileAlignment) - 1);
+    uint64_t end = 0;
+    if (!checkedAdd(target.rva, rounded, end) || end > pe.sizeImage) return target.virtualSize;
+    for (const auto& other : pe.sections) {
+        if (&other != &target && other.rva >= target.rva && other.rva < end &&
+            std::max(other.virtualSize, other.rawSize)) return target.virtualSize;
+    }
+    return rounded;
+}
 
 bool fillSourceBounds(const std::vector<uint8_t>& input, const PeView& pe,
                       uint64_t tableOffset, uint64_t propertiesOffset,
@@ -761,12 +790,16 @@ std::optional<TableCandidate> recoverPackerInfo(const std::vector<uint8_t>& inpu
             candidate.propertiesOffset = propertiesRaw;
             candidate.confidence = 0.82f + (packerSection ? 0.12f : 0.0f) +
                 (targets.size() > 1 ? 0.04f : 0.0f);
-            for (auto& block : candidate.blocks) {
+            for (size_t i = 0; i < candidate.blocks.size(); ++i) {
+                auto& block = candidate.blocks[i];
                 block.codec = StaticUnpackCodec::Lzma1;
+                block.outputLimit = packedSectionOutputLimit(pe, *targets[i]);
                 block.lzmaProperties = candidate.properties;
                 block.hasLzmaProperties = true;
                 block.confidence = candidate.confidence;
                 block.evidence += "; preceding descriptor resolves to valid five-byte LZMA1 properties";
+                if (block.outputLimit > targets[i]->virtualSize)
+                    block.evidence += "; bounded file-alignment tail admitted beyond VirtualSize";
             }
         }
 
@@ -801,69 +834,123 @@ std::optional<TableCandidate> recoverPackerInfo(const std::vector<uint8_t>& inpu
     return best;
 }
 
-std::optional<StaticUnpackBlock> recoverLzmaAlone(const std::vector<uint8_t>& input,
+std::vector<StaticUnpackBlock> recoverLzmaAlone(const std::vector<uint8_t>& input,
                                                   const PeView& pe,
                                                   const StaticUnpackOptions& options,
                                                   const StaticUnpackCancelFn& cancelled,
                                                   const StaticUnpackProgressFn& progress,
-                                                  float& confidence,
-                                                  uint64_t& headerOffset,
                                                   bool& candidateCapReached) {
     const auto targets = emptyPackedTargets(pe, options);
-    std::optional<StaticUnpackBlock> best;
-    confidence = 0.0f;
-    headerOffset = 0;
+    std::vector<StaticUnpackBlock> candidates;
     candidateCapReached = false;
-    size_t candidates = 0;
-    if (!options.maxLzmaCandidates) return best;
+    if (!options.maxLzmaCandidates) return candidates;
+
+    // Partition file-backed sections into non-overlapping scan spans. Hostile
+    // overlapping raw ranges must not multiply scanning work or candidate slots.
+    // Preserve the established VMP-first search before generic sections/overlay.
+    struct ScanSpan {
+        uint64_t begin = 0, end = 0, sourceEnd = 0;
+        const PeSection* section = nullptr;
+        bool vmp = false;
+    };
+    std::vector<uint64_t> boundaries;
+    uint64_t overlayBegin = pe.sizeHeaders;
     for (const auto& section : pe.sections) {
-        if (!vmpName(section.name) || !section.rawSize) continue;
+        if (!section.rawSize) continue;
         const uint64_t begin = section.rawOffset;
         const uint64_t end = static_cast<uint64_t>(section.rawOffset) + section.rawSize;
-        if (end > input.size() || end < begin + 18) continue;
-        for (uint64_t offset = begin; offset + 18 <= end; ++offset) {
-            if ((offset & 0xffffu) == 0) {
-                if (wasCancelled(cancelled)) return std::nullopt;
-                publish(progress, StaticUnpackPhase::Probing, offset, input.size());
+        boundaries.push_back(begin);
+        boundaries.push_back(end);
+        overlayBegin = std::max(overlayBegin, end);
+    }
+    std::sort(boundaries.begin(), boundaries.end());
+    boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
+    std::vector<ScanSpan> spans;
+    for (size_t i = 1; i < boundaries.size(); ++i) {
+        const uint64_t begin = boundaries[i - 1], end = boundaries[i];
+        const PeSection* owner = nullptr;
+        bool ownerVmp = false;
+        uint64_t ownerEnd = 0;
+        for (const auto& section : pe.sections) {
+            const uint64_t rawEnd = static_cast<uint64_t>(section.rawOffset) + section.rawSize;
+            if (!section.rawSize || begin < section.rawOffset || begin >= rawEnd) continue;
+            const bool vmp = vmpName(section.name);
+            if (!owner || (vmp && !ownerVmp) || (vmp == ownerVmp && rawEnd < ownerEnd)) {
+                owner = &section;
+                ownerVmp = vmp;
+                ownerEnd = rawEnd;
             }
+        }
+        if (owner) spans.push_back({ begin, end, ownerEnd, owner, ownerVmp });
+    }
+    if (overlayBegin < input.size())
+        spans.push_back({ overlayBegin, input.size(), input.size(), nullptr, false });
+    std::stable_sort(spans.begin(), spans.end(), [](const ScanSpan& a, const ScanSpan& b) {
+        return a.vmp > b.vmp;
+    });
+    uint64_t scanned = 0;
+    for (const auto& span : spans) {
+        for (uint64_t offset = span.begin; offset < span.end && offset + 18 <= span.sourceEnd; ++offset) {
+            if ((offset & 0xffffu) == 0) {
+                if (wasCancelled(cancelled)) return {};
+                publish(progress, StaticUnpackPhase::Probing, scanned, input.size());
+            }
+            ++scanned;
             LzmaProperties props;
             if (!parseLzmaProperties(input.data() + offset, 5, options.maxDictionaryBytes, props) ||
                 input[offset + 13] != 0) continue;
             uint64_t outputSize = 0;
             std::memcpy(&outputSize, input.data() + offset + 5, 8);
             if (!outputSize || outputSize == UINT64_MAX || outputSize > options.maxOutputBytes) continue;
-            if (candidates >= options.maxLzmaCandidates) {
+            if (candidates.size() >= options.maxLzmaCandidates) {
                 candidateCapReached = true;
-                return best;
+                break;
             }
-            ++candidates;
             StaticUnpackBlock block;
+            block.descriptorOffset = offset;
             block.sourceOffset = offset + 13;
-            block.compressedSize = end - block.sourceOffset;
+            if (span.section)
+                block.sourceRVA = span.section->rva + static_cast<uint32_t>(block.sourceOffset - span.section->rawOffset);
+            block.compressedSize = span.sourceEnd - block.sourceOffset;
             block.outputLimit = outputSize;
             block.codec = StaticUnpackCodec::Lzma1;
             std::copy_n(input.data() + offset, 5, block.lzmaProperties.begin());
             block.hasLzmaProperties = true;
-            block.confidence = 0.58f;
-            block.evidence = "Finite LZMA-alone header inside VMProtect-named section " + section.name;
+            block.requiresStandalonePe = true;
+            block.confidence = span.vmp ? 0.58f : 0.42f;
+            block.evidence = span.section
+                ? "Finite LZMA-alone candidate in section " + span.section->name
+                : "Finite LZMA-alone candidate in the file overlay";
             if (props.dictionary >= 4096) block.confidence += 0.08f;
             if (input[offset] == 0x5d) block.confidence += 0.08f; // common lc=3/lp=0/pb=2 profile
             if (outputSize >= 256) block.confidence += 0.04f;
-            if (targets.size() == 1 && outputSize <= targets[0]->virtualSize) {
+            if (span.vmp && targets.size() == 1 && outputSize <= targets[0]->virtualSize) {
                 block.destinationRVA = targets[0]->rva;
+                block.requiresStandalonePe = false;
                 block.confidence += 0.12f;
-                block.evidence += "; declared output fits the sole virtual-only target section";
+                block.evidence += "; VMP section context and declared output fit the sole virtual-only target section";
             }
+            if (block.requiresStandalonePe)
+                block.evidence += "; requires an exact complete disk PE payload; no section destination inferred";
             block.confidence = std::min(block.confidence, 0.94f);
-            if (!best || block.confidence > confidence ||
-                (block.confidence == confidence && offset < headerOffset)) {
-                best = block;
-                confidence = block.confidence;
-                headerOffset = offset;
-            }
+            candidates.push_back(std::move(block));
         }
+        if (candidateCapReached) break;
     }
-    return best;
+    std::sort(candidates.begin(), candidates.end(), [](const StaticUnpackBlock& a, const StaticUnpackBlock& b) {
+        if (a.confidence != b.confidence) return a.confidence > b.confidence;
+        return a.descriptorOffset < b.descriptorOffset;
+    });
+    return candidates;
+}
+
+bool lzmaVmProtectContext(const PeView& pe, const StaticUnpackBlock& block) {
+    for (const auto& section : pe.sections) {
+        const uint64_t end = static_cast<uint64_t>(section.rawOffset) + section.rawSize;
+        if (section.rawSize && block.descriptorOffset >= section.rawOffset &&
+            block.descriptorOffset + 18 <= end && vmpName(section.name)) return true;
+    }
+    return false;
 }
 
 bool validateManualBlocks(const std::vector<uint8_t>& input, const PeView& pe,
@@ -930,9 +1017,26 @@ std::string buildReport(const StaticUnpackResult& result) {
       << "disk PE ready: " << (result.diskImageReady ? "yes" : "no") << "\n"
       << "cancelled: " << (result.cancelled ? "yes" : "no") << "\n"
       << "entry RVA: " << hexValue(result.entryRVA) << "\n"
-      << "OEP trust: " << (result.oepTrusted ? "trusted" : "UNVERIFIED") << "\n"
+      << "entry validation: " << (result.oepTrusted ? "validated" : "UNVERIFIED") << "\n"
+      << "runtime launch: UNVERIFIED (static recovery does not execute the reconstructed PE)\n"
       << "OEP assessment: " << (result.oepAssessment.empty() ? "not established" : result.oepAssessment) << "\n"
       << "blocks: " << result.blocks.size() << "\n";
+    s << "entry-candidate scan: " << (result.entryRecoveryAttempted ? "attempted" : "not attempted")
+      << "; runtime functions inspected=" << result.entryRecovery.runtimeFunctionsInspected
+      << "; candidates=" << result.entryRecovery.candidates.size()
+      << "; ambiguous=" << (result.entryRecovery.ambiguous ? "yes" : "no")
+      << "; truncated=" << (result.entryRecovery.truncated ? "yes" : "no") << "\n";
+    for (const auto& candidate : result.entryRecovery.candidates) {
+        s << "  candidate entry RVA=" << hexValue(candidate.entryRva)
+          << "; cookie init=" << hexValue(candidate.cookieInitRva)
+          << "; CRT startup=" << hexValue(candidate.crtStartupRva)
+          << "; security cookie=" << hexValue(candidate.securityCookieRva)
+          << "; runtime-function record=" << hexValue(candidate.runtimeFunctionRecordRva)
+          << "; confidence=" << candidate.confidence << "\n"
+          << "      evidence: " << candidate.evidence << "\n";
+    }
+    for (const auto& diagnostic : result.entryRecovery.diagnostics)
+        s << "  entry-candidate diagnostic: " << diagnostic << "\n";
     if (!result.probe.summary.empty()) s << "detection: " << result.probe.summary << "\n";
     s << "VMProtect attribution: " << (result.probe.likelyVmProtect ? "supported by format evidence" : "not established") << "\n";
     if (result.probe.packerInfoOffset)
@@ -1087,28 +1191,25 @@ StaticUnpackProbe ProbeStaticPackedPe(const std::vector<uint8_t>& input,
         return probe;
     }
 
-    float lzmaConfidence = 0.0f;
-    uint64_t lzmaHeader = 0;
     bool lzmaCandidateCapReached = false;
-    const auto lzma = options.strategy == StaticUnpackStrategy::VmprotectPackerInfo
-        ? std::optional<StaticUnpackBlock>{}
-        : recoverLzmaAlone(input, pe, options, cancelled, progress,
-                           lzmaConfidence, lzmaHeader, lzmaCandidateCapReached);
+    probe.lzmaCandidates = options.strategy == StaticUnpackStrategy::VmprotectPackerInfo
+        ? std::vector<StaticUnpackBlock>{}
+        : recoverLzmaAlone(input, pe, options, cancelled, progress, lzmaCandidateCapReached);
     if (lzmaCandidateCapReached) {
         addIssue(probe.issues, StaticUnpackSeverity::Warning, "lzma-candidate-cap",
                  "Embedded LZMA probing reached the configured plausible-header candidate cap; later candidates were not inspected.");
     }
-    if (lzma) {
+    if (!probe.lzmaCandidates.empty()) {
+        const auto& lzma = probe.lzmaCandidates.front();
         probe.recognized = true;
-        probe.likelyVmProtect = true;
-        probe.confidence = lzmaConfidence;
+        probe.likelyVmProtect = lzmaVmProtectContext(pe, lzma);
+        probe.confidence = lzma.confidence;
         probe.recommended = StaticUnpackStrategy::EmbeddedLzmaAlone;
-        probe.lzmaPropertiesOffset = lzmaHeader;
-        probe.blocks.push_back(*lzma);
+        probe.lzmaPropertiesOffset = lzma.descriptorOffset;
+        probe.blocks.push_back(lzma);
         probe.evidence.push_back({ "lzma-alone",
-            "Finite LZMA-alone container header was found inside a VMProtect-named section.",
-            lzmaHeader, lzmaConfidence });
-        probe.summary = "Embedded bounded LZMA-alone stream is the best available static strategy.";
+            lzma.evidence, lzma.descriptorOffset, lzma.confidence });
+        probe.summary = "Bounded LZMA-alone candidates were found; recovery validates each selected payload independently.";
     } else {
         probe.summary = "No bounded PACKER_INFO table or finite LZMA-alone container was recovered.";
         addIssue(probe.issues, StaticUnpackSeverity::Warning, "no-container",
@@ -1120,7 +1221,8 @@ StaticUnpackProbe ProbeStaticPackedPe(const std::vector<uint8_t>& input,
 static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
                                              const StaticUnpackOptions& options,
                                              const StaticUnpackCancelFn& cancelled,
-                                             const StaticUnpackProgressFn& progress) {
+                                             const StaticUnpackProgressFn& progress,
+                                             const StaticUnpackProbe* selectedProbe = nullptr) {
     StaticUnpackResult result;
     if (!validCaps(options)) {
         addIssue(result.issues, StaticUnpackSeverity::Error, "invalid-caps",
@@ -1137,7 +1239,7 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
         return result;
     }
 
-    result.probe = ProbeStaticPackedPe(input, options, cancelled, progress);
+    result.probe = selectedProbe ? *selectedProbe : ProbeStaticPackedPe(input, options, cancelled, progress);
     if (wasCancelled(cancelled)) {
         result.cancelled = true;
         result.issues = result.probe.issues;
@@ -1158,6 +1260,58 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
         publish(progress, StaticUnpackPhase::Failed);
         result.report = buildReport(result);
         return result;
+    }
+    if (result.strategy == StaticUnpackStrategy::EmbeddedLzmaAlone &&
+        !result.probe.lzmaCandidates.empty()) {
+        // A plausible header is a candidate, not a decode result. Retry the
+        // bounded ranked set independently; a malformed/decoy stream must not
+        // hide a later recoverable payload. No mapped/decoder workspace exists
+        // in this frame, and a failed attempt is destroyed before the next one.
+        std::vector<StaticUnpackIssue> rejected;
+        const size_t count = result.probe.lzmaCandidates.size();
+        for (size_t i = 0; i < count; ++i) {
+            const auto& block = result.probe.lzmaCandidates[i];
+            StaticUnpackProbe chosen = result.probe;
+            chosen.lzmaCandidates.clear(); // the nested attempt cannot recurse
+            chosen.blocks.assign(1, block);
+            chosen.lzmaPropertiesOffset = block.descriptorOffset;
+            chosen.confidence = block.confidence;
+            chosen.likelyVmProtect = lzmaVmProtectContext(pe, block);
+            chosen.evidence.clear();
+            chosen.evidence.push_back({ "lzma-alone", block.evidence,
+                                        block.descriptorOffset, block.confidence });
+            auto attempt = staticUnpackPeImpl(input, options, cancelled, progress, &chosen);
+            if (attempt.cancelled) return attempt;
+            if (attempt.diskImageReady || !attempt.mappedImage.empty()) {
+                for (auto& item : rejected) attempt.issues.push_back(std::move(item));
+                if (i) {
+                    addIssue(attempt.issues, StaticUnpackSeverity::Warning, "lzma-candidate-retry",
+                             "Selected the validated LZMA payload at file " + hexValue(block.descriptorOffset) +
+                             " after rejecting " + std::to_string(i) + " earlier candidate(s).");
+                }
+                if (i + 1 < count) {
+                    addIssue(attempt.issues, StaticUnpackSeverity::Info, "lzma-candidates-untried",
+                             "Selected the first validated candidate; " + std::to_string(count - i - 1) +
+                             " later candidate header(s) were not decoded.");
+                }
+                attempt.probe.lzmaCandidates = std::move(result.probe.lzmaCandidates);
+                attempt.report = buildReport(attempt);
+                return attempt;
+            }
+            const std::string reason = attempt.blocks.empty() || attempt.blocks[0].status.empty()
+                ? (attempt.issues.empty() ? "bounded recovery failed" : attempt.issues.back().message)
+                : attempt.blocks[0].status;
+            addIssue(rejected, StaticUnpackSeverity::Warning, "lzma-candidate-rejected",
+                     "Candidate at file " + hexValue(block.descriptorOffset) + ": " + reason);
+            if (i + 1 == count) {
+                for (auto& item : rejected) attempt.issues.push_back(std::move(item));
+                addIssue(attempt.issues, StaticUnpackSeverity::Error, "lzma-candidates-exhausted",
+                         "None of the " + std::to_string(count) + " bounded LZMA candidate(s) produced a validated payload.");
+                attempt.probe.lzmaCandidates = std::move(result.probe.lzmaCandidates);
+                attempt.report = buildReport(attempt);
+                return attempt;
+            }
+        }
     }
     initializeEntryAssessment(pe, result);
     if (options.hasOep) {
@@ -1280,7 +1434,7 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
             block.status = "copied exact stored extent";
         } else {
             const bool exactOutput = result.strategy == StaticUnpackStrategy::EmbeddedLzmaAlone;
-            const auto lzma = decodeLzma1(input.data() + static_cast<size_t>(block.sourceOffset),
+            auto lzma = decodeLzma1(input.data() + static_cast<size_t>(block.sourceOffset),
                 static_cast<size_t>(block.compressedSize), block.lzmaProperties,
                 options.maxDictionaryBytes, static_cast<size_t>(block.outputLimit),
                 exactOutput ? std::optional<size_t>(static_cast<size_t>(block.outputLimit)) : std::nullopt,
@@ -1303,7 +1457,15 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
                 allBlocks = false;
                 break;
             }
-            decoded = lzma.output;
+            if (exactOutput && lzma.output.size() != block.outputLimit) {
+                block.status = "LZMA end marker preceded the exact declared output size";
+                addIssue(result.issues, StaticUnpackSeverity::Error, "lzma-output-size",
+                         "Block " + std::to_string(i) + " produced " + std::to_string(lzma.output.size()) +
+                         " bytes rather than the declared " + std::to_string(block.outputLimit) + " bytes.");
+                allBlocks = false;
+                break;
+            }
+            decoded = std::move(lzma.output);
             block.status = lzma.message + " Input consumed " + std::to_string(lzma.consumed) +
                 " of bounded " + std::to_string(block.compressedSize) + " bytes.";
         }
@@ -1323,6 +1485,14 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
                 standalone = std::move(decoded);
                 continue;
             }
+            if (block.requiresStandalonePe) {
+                block.complete = false;
+                block.status = "LZMA candidate without a proven destination did not decode to a complete disk PE";
+                addIssue(result.issues, StaticUnpackSeverity::Error, "lzma-payload-not-pe",
+                         "A section/overlay LZMA header alone does not establish a destination; its exact decoded payload must be a complete disk PE.");
+                allBlocks = false;
+                break;
+            }
             if (block.destinationRVA == 0) {
                 standalone = std::move(decoded);
                 continue;
@@ -1336,6 +1506,21 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
                      "Decoded block does not fit its mapped PE destination.");
             allBlocks = false;
             break;
+        }
+        if (result.strategy == StaticUnpackStrategy::VmprotectPackerInfo) {
+            for (size_t sectionIndex = 0; sectionIndex < pe.sections.size(); ++sectionIndex) {
+                const auto& section = pe.sections[sectionIndex];
+                if (section.rva != block.destinationRVA) continue;
+                // Reconstruction uses max(VirtualSize, SizeOfRawData) as its
+                // copy extent. Retain recovered nonzero alignment bytes (often
+                // INT3 padding) without expanding VirtualSize or altering input.
+                if (decoded.size() > section.virtualSize) {
+                    writeLe<uint32_t>(mapped, pe.sectionTable + sectionIndex * 40 + 16,
+                                      static_cast<uint32_t>(decoded.size()));
+                    block.status += " Recovered file-alignment padding retained.";
+                }
+                break;
+            }
         }
         std::copy(decoded.begin(), decoded.end(), mapped.begin() + block.destinationRVA);
     }
@@ -1386,6 +1571,8 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
     std::vector<uint8_t>().swap(result.rawArtifact);
 
     if (!standalone.empty()) {
+        result.entryRecovery.diagnostics.push_back(
+            "Entry-candidate recovery was not attempted for this standalone disk payload; the recognizer requires a complete mapped image.");
         std::vector<StaticUnpackIssue> decodedIssues;
         PeView decodedPe;
         if (!parseDiskPe(standalone, options, decodedPe, decodedIssues)) {
@@ -1445,6 +1632,22 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
 
     assessRecoveredEntry(pe, result.blocks, result);
     result.mappedImage = std::move(mapped);
+    // This analysis uses the existing completed mapping by reference. Candidate
+    // evidence never rewrites the header entry or upgrades entry/runtime trust.
+    publish(progress, StaticUnpackPhase::Probing, 0, result.mappedImage.size(), outputDone,
+            static_cast<uint32_t>(result.blocks.size()), static_cast<uint32_t>(result.blocks.size()));
+    PeEntryRecoveryOptions entryOptions;
+    entryOptions.maxImageBytes = options.maxOutputBytes;
+    result.entryRecoveryAttempted = true;
+    result.entryRecovery = RecoverPeEntryCandidates(result.mappedImage, entryOptions, cancelled);
+    if (result.entryRecovery.cancelled) {
+        result.cancelled = true;
+        addIssue(result.issues, StaticUnpackSeverity::Info, "cancelled",
+                 "Static recovery was cancelled during entry-candidate analysis; the decoded mapping was retained.");
+        publish(progress, StaticUnpackPhase::Cancelled, 0, 0, outputDone);
+        result.report = buildReport(result);
+        return result;
+    }
     if (!options.rebuildDiskPe) {
         result.success = true;
         publish(progress, StaticUnpackPhase::Complete, outputDone, totalOutput, outputDone,
@@ -1459,6 +1662,22 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
     peOptions.runtimeImageBase = options.runtimeImageBase ? options.runtimeImageBase : pe.preferredBase;
     peOptions.hasOep = options.hasOep;
     peOptions.oepVA = options.oepVA;
+    if (options.hasOep) {
+        // Live reconstruction can reflect observed executable protection on a
+        // formerly data-only section. Static recovery has no such observation:
+        // validate against the original decoded layout before that repair path.
+        const uint64_t selectedRva = options.oepVA - peOptions.runtimeImageBase;
+        const PeSection* owner = options.oepVA >= peOptions.runtimeImageBase && selectedRva <= UINT32_MAX
+            ? sectionForRva(pe, static_cast<uint32_t>(selectedRva), false) : nullptr;
+        if (!owner || !(owner->characteristics & kScnExecutable)) {
+            result.oepTrusted = false;
+            result.oepAssessment = "The analyst-selected entry is not inside an executable section of the decoded PE.";
+            addIssue(result.issues, StaticUnpackSeverity::Error, "oep-section", result.oepAssessment);
+            publish(progress, StaticUnpackPhase::Failed, 0, 0, outputDone);
+            result.report = buildReport(result);
+            return result;
+        }
+    }
     peOptions.rebuildObservedImports = false; // static container metadata supplies no resolved live IAT evidence
     peOptions.retainRawMappedImage = false;   // result.mappedImage already owns this failure artifact
     PeUnpackResult rebuilt = RebuildMappedPe(result.mappedImage, peOptions);
@@ -1474,7 +1693,7 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
         }
         if (!result.oepTrusted) {
             addIssue(result.issues, StaticUnpackSeverity::Warning, "oep-unverified",
-                     "The PE was reconstructed for analysis, but its unchanged entry point is not a trusted unpacked OEP. Use a manual OEP or live Adaptive Unpack before calling it runnable/clean.");
+                     "The PE was reconstructed for analysis, but its unchanged entry point has not been tied to recovered code. Entry validation and runtime startup verification remain separate.");
         }
         addIssue(result.issues, StaticUnpackSeverity::Info, "packer-sections-retained",
                  "Packer sections were retained; safe reference-aware stripping is outside this static pass.");

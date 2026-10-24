@@ -109,6 +109,9 @@ $arguments = @(
     "/p:Configuration=$Configuration",
     "/p:Platform=$Platform",
     "/p:VCToolsVersion=$toolsetVersion",
+    # The combined runtime archive exceeds the reliable address space of the
+    # 32-bit librarian/linker; choose the installed x64 host tools up front.
+    '/p:PreferredToolArchitecture=x64',
     "/m:$MaxParallelProjects",
     "/p:CL_MPCount=$MaxCompileProcesses",
     '/nologo',

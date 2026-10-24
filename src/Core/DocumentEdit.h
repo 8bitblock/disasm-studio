@@ -145,6 +145,9 @@ struct DocumentProjectEdit {
     std::vector<DocumentOverrideChange<GmlSavedWatch>> gmlWatchChanges;
     std::vector<DocumentOverrideChange<TypeDefinition>> typeChanges;
     std::vector<DocumentOverrideChange<TypeApplication>> typeApplicationChanges;
+    std::vector<DocumentOverrideChange<TypeBinding>> typeBindingChanges;
+    std::vector<DocumentOverrideChange<TypeFunctionApplication>> typeFunctionChanges;
+    std::vector<DocumentOverrideChange<TypeVariableAnnotation>> typeVariableChanges;
     std::vector<DocumentBreakpointChange> breakpointChanges;
     std::vector<DocumentTextChange> algorithmLabelChanges;
     struct NotesChange { std::string before, after; };

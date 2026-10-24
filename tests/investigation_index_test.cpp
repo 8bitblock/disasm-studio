@@ -44,6 +44,35 @@ void CheckCategory(const InvestigationIndex& index, const char* query,
 }
 
 int main() {
+    {
+        InvestigationSnapshot byteSnapshot;
+        byteSnapshot.byteResults.push_back({ { InvestigationIdentity::File, false, 0 },
+            "overlay needle", "file-only match", 0x401234, true });
+        byteSnapshot.byteResults.push_back({ { InvestigationIdentity::File, false, 0 },
+            "zero offset needle", "header match", 0, true });
+        byteSnapshot.byteResults.push_back({ File(0),
+            "mapped zero needle", "mapped match", 0x200, true });
+        byteSnapshot.byteResults.push_back({ Live(0),
+            "live zero needle", "live match" });
+        const auto byteIndex = InvestigationIndex::Build(byteSnapshot);
+        CHECK(byteIndex.complete && byteIndex.index, "byte coordinate index builds");
+        if (byteIndex.index) {
+            for (const auto& item : byteSnapshot.byteResults) {
+                const auto found = byteIndex.index->search(item.preview);
+                const auto* hit = FindCategory(found, InvestigationCategory::ByteResult);
+                CHECK(hit && hit->location.valid == item.location.valid &&
+                      hit->location.value == item.location.value &&
+                      hit->location.identity == item.location.identity,
+                      "byte matches preserve independent VA validity and scope");
+                CHECK(hit && hit->fileOffsetValid == item.fileOffsetValid &&
+                      hit->fileOffset == item.fileOffset,
+                      "byte matches preserve exact file offsets including zero");
+            }
+            const auto byOffset = byteIndex.index->search("overlay 0x401234");
+            CHECK(FindCategory(byOffset, InvestigationCategory::ByteResult),
+                  "file-only byte match can be found by its offset");
+        }
+    }
     InvestigationSnapshot snapshot;
     snapshot.functions.push_back({ File(0), "CreateFileW", "HANDLE CreateFileW(...) intern", "loader symbol" });
     snapshot.functions.push_back({ File(0x1010), "CreateFileWorker", "void worker()", "analyst name" });

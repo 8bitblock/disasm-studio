@@ -30,6 +30,35 @@ bool chooseType(const char* label, TypeId& id, const TypeRegistry& registry, boo
     }
     return changed;
 }
+bool chooseAnnotationType(const char* label, TypeId& id, const TypeRegistry& registry, bool signature) {
+    const auto* selected = FindType(registry, id);
+    bool changed = false;
+    if (ImGui::BeginCombo(label, selected ? selected->name.c_str() : "Choose a defined type")) {
+        for (const auto& type : registry.types) {
+            if ((type.kind == TypeKind::Function) != signature) continue;
+            ImGui::PushID(static_cast<int>(type.id));
+            if (ImGui::Selectable(type.name.c_str(), id == type.id)) { id = type.id; changed = true; }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    return changed;
+}
+bool sameVariableLocation(const TypeVariableAnnotation& a, const TypeVariableAnnotation& b) {
+    return a.functionAddress == b.functionAddress && a.kind == b.kind &&
+        a.registerName == b.registerName && a.offset == b.offset;
+}
+bool backedExecutableAddress(const BinaryFile& binary, uint64_t address) {
+    size_t available = 0;
+    if (!binary.ptrFromVA(address, available) || !available) return false;
+    for (const auto& section : binary.sections()) {
+        uint64_t start = 0;
+        const uint64_t size = section.virtualSize ? section.virtualSize : section.rawSize;
+        if (CheckedAddressAdd(binary.imageBase(), section.virtualAddress, start) &&
+            address >= start && address - start < size) return section.executable;
+    }
+    return false;
+}
 }
 
 void BinaryViewTab::renderTypedLocation(AppContext& ctx, uint64_t va) {
@@ -47,7 +76,7 @@ void BinaryViewTab::renderTypedLocation(AppContext& ctx, uint64_t va) {
             type->name.c_str(), static_cast<unsigned long long>(offset));
         ui::SameLineIfFits(115.0f * theme::UiScale());
         ImGui::BeginDisabled(typeDraftDirty_);
-        if (ImGui::SmallButton("Open definition")) {
+        if (ImGui::SmallButton("Open definition") && !typeDraftDirty_ && !typeBindingDirty_ && documentMatches(ctx)) {
             if (openTypeDraft(ctx, type->id)) {
                 focusTypesTab_ = lowerAdvancedMode_ = true;
                 lowerDockCollapsed_ = false;
@@ -76,6 +105,15 @@ void BinaryViewTab::renderTypedLocation(AppContext& ctx, uint64_t va) {
 }
 
 bool BinaryViewTab::saveTypeDraft(AppContext& ctx, bool persist, std::string& error) {
+    if (typeBindingDirty_) {
+        if (typeDraftDirty_) { error = "Save or discard the definition before saving its binding."; return false; }
+        if (!ctx.commitTypeEdits(documentId_, typeDraftGeneration_, nullptr, &typeBindingDraft_, persist, error))
+            return false;
+        typeBindingDirty_ = false;
+        ctx.setTypeDraftPending(documentId_, false);
+        try { refreshTypeAnnotations(ctx, true); } catch (...) {}
+        return true;
+    }
     if (!typeDraftDirty_) return true;
     try {
         if (!ctx.commitTypeDefinition(typeDraftSource_, typeDraft_, persist, error)) return false;
@@ -84,7 +122,7 @@ bool BinaryViewTab::saveTypeDraft(AppContext& ctx, bool persist, std::string& er
     // Optional refresh may allocate. It cannot reverse a committed definition
     // or make a successful durable close-save appear rejected to the host.
     typeGeneration_ = ~uint64_t{0};
-    try { openTypeDraft(ctx, typeDraft_.id); } catch (...) {}
+    try { openTypeDraft(ctx, typeDraft_.id); refreshTypeAnnotations(ctx, true); } catch (...) {}
     return true;
 }
 
@@ -114,7 +152,7 @@ bool BinaryViewTab::openTypeDraft(AppContext& ctx, TypeId type, bool create) {
 }
 
 bool BinaryViewTab::syncTypeDraft(AppContext& ctx) {
-    if (typeDraftDirty_) return true;
+    if (typeDraftDirty_ || typeBindingDirty_) return true;
     if (ctx.staticDocumentId() != documentId_) return false;
     const auto ticket = ctx.staticDocumentEditTicket();
     if (!typeDraft_.id) {
@@ -139,7 +177,7 @@ bool BinaryViewTab::applyTypeCommand(AppContext& ctx, const DocumentEditTicket& 
     if (!result.accepted()) { typeStatus_ = std::move(result.error); return false; }
     if (result.applied()) ctx.notifyDocumentProjectEdited();
     typeGeneration_ = ~uint64_t{0};
-    try { syncTypeDraft(ctx); } catch (...) {}
+    try { syncTypeDraft(ctx); refreshTypeAnnotations(ctx, true); } catch (...) {}
     return true;
 }
 
@@ -147,33 +185,263 @@ void BinaryViewTab::discardTypeDraft(AppContext& ctx) {
     typeDraft_ = {};
     typeDraftSource_ = {};
     typeDraftDirty_ = false;
+    typeBindingDraft_ = {}; typeBindingDirty_ = false;
     typeStatus_.clear();
     ctx.setTypeDraftPending(documentId_, false);
+}
+
+bool BinaryViewTab::typeAnnotationTargetValid(AppContext& ctx) {
+    if (!typeAnnotationFunctionValid_ || typeAnnotationGeneration_ != ctx.staticImageGeneration() ||
+        !documentMatches(ctx) || !backedExecutableAddress(ctx.staticBinary(), typeAnnotationFunction_))
+        return false;
+    const auto* function = funcContaining(typeAnnotationFunction_);
+    return function && function->address == typeAnnotationFunction_;
+}
+
+void BinaryViewTab::renderTypeAnnotations(AppContext& ctx) {
+    if (!documentMatches(ctx)) {
+        ImGui::TextDisabled("Activate this FILE document to edit its type annotations.");
+        return;
+    }
+    auto& registry = ctx.staticProject().typeRegistry;
+    const float scale = theme::UiScale();
+    if (!ImGui::CollapsingHeader("Function signatures and variables", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    const auto* selectedFunction = cursorValid_ && !cursorLive_ ? funcContaining(cursorVA_) : nullptr;
+    const bool canSelect = selectedFunction &&
+        backedExecutableAddress(ctx.staticBinary(), selectedFunction->address);
+    auto selectFunction = [&](uint64_t address) {
+        typeAnnotationFunction_ = address;
+        typeAnnotationFunctionValid_ = true;
+        typeAnnotationGeneration_ = ctx.staticImageGeneration();
+        typeSignatureId_ = 0;
+        for (const auto& application : registry.functions)
+            if (application.address == address) { typeSignatureId_ = application.typeId; break; }
+        if (!typeSignatureId_ && !typeDraftDirty_ && typeDraft_.kind == TypeKind::Function)
+            typeSignatureId_ = typeDraft_.id;
+        typeVariableDraft_ = {};
+        typeVariableDraft_.functionAddress = address;
+        typeVariableDraft_.registerName = ctx.staticArch() == Arch::X64 ? "rcx" : "eax";
+        if (!typeDraftDirty_ && typeDraft_.kind != TypeKind::Function)
+            typeVariableDraft_.typeId = typeDraft_.id;
+        typeVariableEditing_ = false;
+        typeStatus_.clear();
+    };
+    ImGui::BeginDisabled(!canSelect || typeDraftDirty_);
+    if (ImGui::Button("Use selected FILE function") && canSelect && !typeDraftDirty_)
+        selectFunction(selectedFunction->address);
+    ImGui::EndDisabled();
+    ui::ItemTooltip("Pin the function owning the FILE cursor. This target stays fixed while you navigate; select another function explicitly to change it.");
+    const bool validTarget = typeAnnotationTargetValid(ctx);
+    if (typeAnnotationFunctionValid_) {
+        const auto* function = validTarget ? funcContaining(typeAnnotationFunction_) : nullptr;
+        ImGui::TextWrapped("FILE function: %s @ 0x%llX", function ? function->name.c_str() : "unavailable in the current image",
+            static_cast<unsigned long long>(typeAnnotationFunction_));
+        if (!validTarget) ImGui::TextColored(theme::col::warn(), "Select a backed FILE function before applying annotations.");
+    } else ImGui::TextDisabled("Select a FILE instruction, then choose its function above.");
+
+    ImGui::BeginDisabled(!validTarget || typeDraftDirty_);
+    ImGui::SetNextItemWidth(std::min(270.0f * scale, ImGui::GetContentRegionAvail().x));
+    chooseAnnotationType("Signature", typeSignatureId_, registry, true);
+    const auto* signature = FindType(registry, typeSignatureId_);
+    ImGui::BeginDisabled(!signature || signature->kind != TypeKind::Function);
+    if (ImGui::Button("Apply signature") && validTarget && !typeDraftDirty_ &&
+        signature && signature->kind == TypeKind::Function) {
+        TypeRegistry proposed = registry;
+        auto found = std::find_if(proposed.functions.begin(), proposed.functions.end(),
+            [&](const auto& a) { return a.address == typeAnnotationFunction_; });
+        const TypeFunctionApplication application{typeAnnotationFunction_, typeSignatureId_};
+        if (found == proposed.functions.end()) proposed.functions.push_back(application);
+        else *found = application;
+        if (typeAnnotationTargetValid(ctx) && ValidateTypeRegistry(proposed, &typeStatus_) &&
+            applyTypeCommand(ctx, ctx.staticDocumentEditTicket(),
+                ReplaceDocumentTypeMetadata{std::move(proposed)}, "edit type annotations")) {
+            refreshTypeAnnotations(ctx, true);
+            typeStatus_ = ctx.staticBinary().isMappedImage() ?
+                "Signature applied to this session. Captured live images do not have durable project files." :
+                "Signature applied. Shared parameter and return types are used by supported FILE analysis.";
+        }
+    }
+    ImGui::EndDisabled();
+    ui::SameLineIfFits(135.0f * scale);
+    const bool hasSignature = std::any_of(registry.functions.begin(), registry.functions.end(),
+        [&](const auto& a) { return a.address == typeAnnotationFunction_; });
+    ImGui::BeginDisabled(!hasSignature);
+    if (ImGui::Button("Remove signature") && validTarget && !typeDraftDirty_ && hasSignature) {
+        TypeRegistry proposed = registry;
+        std::erase_if(proposed.functions, [&](const auto& a) { return a.address == typeAnnotationFunction_; });
+        if (typeAnnotationTargetValid(ctx) && ValidateTypeRegistry(proposed, &typeStatus_) &&
+            applyTypeCommand(ctx, ctx.staticDocumentEditTicket(),
+                ReplaceDocumentTypeMetadata{std::move(proposed)}, "edit type annotations")) {
+            refreshTypeAnnotations(ctx, true);
+            typeSignatureId_ = 0;
+            typeStatus_ = "Signature application removed. The shared definition remains available.";
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("Create a Function definition above to author its return type, parameter names and parameter types. Automatic argument binding uses supported calling conventions.");
+    ImGui::SeparatorText(typeVariableEditing_ ? "Edit variable annotation" : "Add variable annotation");
+    ImGui::SetNextItemWidth(std::min(250.0f * scale, ImGui::GetContentRegionAvail().x));
+    editTypeText("Variable name", typeVariableDraft_.name);
+    ImGui::SetNextItemWidth(std::min(250.0f * scale, ImGui::GetContentRegionAvail().x));
+    chooseAnnotationType("Variable type", typeVariableDraft_.typeId, registry, false);
+    const char* kinds[] = {"Entry register", "Frame relative", "Entry stack relative"};
+    int kind = static_cast<int>(typeVariableDraft_.kind);
+    ImGui::SetNextItemWidth(std::min(250.0f * scale, ImGui::GetContentRegionAvail().x));
+    if (ImGui::Combo("Location", &kind, kinds, 3)) {
+        typeVariableDraft_.kind = static_cast<TypeVariableKind>(kind);
+        typeVariableDraft_.offset = 0;
+        typeVariableDraft_.registerName = kind == 0 ? (ctx.staticArch() == Arch::X64 ? "rcx" : "eax") : "";
+    }
+    ImGui::SetNextItemWidth(std::min(250.0f * scale, ImGui::GetContentRegionAvail().x));
+    if (typeVariableDraft_.kind == TypeVariableKind::EntryRegister) {
+        editTypeText("Register", typeVariableDraft_.registerName);
+        ui::ItemTooltip("Lowercase x86/x64 general-purpose register at function entry, for example rcx or eax. Type width must match the register; pointers require a full machine-width register.");
+        if (hasSignature) ImGui::TextWrapped("Applied signature parameters take precedence on the same entry register. Edit the shared signature to change a parameter's name or type.");
+    } else {
+        ImGui::InputScalar("Signed byte offset", ImGuiDataType_S64, &typeVariableDraft_.offset);
+        ui::ItemTooltip(typeVariableDraft_.kind == TypeVariableKind::FrameRelative ?
+            "Offset from an established RBP/EBP frame. Later changes to the frame register retire that evidence." :
+            "Offset from RSP/ESP at function entry. Stack-pointer changes retire this evidence; this is not an offset from a later current stack pointer.");
+    }
+    ImGui::TextWrapped("x86/x64 variable bindings are analyst assertions. Propagation stops when register, stack or control-flow evidence becomes uncertain; ambiguous union members stay unresolved.");
+    const auto* valueType = FindType(registry, typeVariableDraft_.typeId);
+    ImGui::BeginDisabled(!valueType || valueType->kind == TypeKind::Function ||
+        (ctx.staticArch() != Arch::X86 && ctx.staticArch() != Arch::X64));
+    if (ImGui::Button(typeVariableEditing_ ? "Save variable annotation" : "Add variable annotation") &&
+        validTarget && !typeDraftDirty_ && valueType && valueType->kind != TypeKind::Function &&
+        (ctx.staticArch() == Arch::X86 || ctx.staticArch() == Arch::X64)) {
+        TypeRegistry proposed = registry;
+        bool sourceExists = true;
+        if (typeVariableEditing_) {
+            auto found = std::find_if(proposed.variables.begin(), proposed.variables.end(),
+                [&](const auto& a) { return sameVariableLocation(a, typeVariableOriginal_); });
+            sourceExists = found != proposed.variables.end() && found->typeId == typeVariableOriginal_.typeId &&
+                found->name == typeVariableOriginal_.name;
+            if (sourceExists) proposed.variables.erase(found);
+        }
+        typeVariableDraft_.functionAddress = typeAnnotationFunction_;
+        proposed.variables.push_back(typeVariableDraft_);
+        if (!sourceExists) typeStatus_ = "The original variable annotation changed. Select it again before editing.";
+        else if (typeAnnotationTargetValid(ctx) && ValidateTypeRegistry(proposed, &typeStatus_) &&
+            applyTypeCommand(ctx, ctx.staticDocumentEditTicket(),
+                ReplaceDocumentTypeMetadata{std::move(proposed)}, "edit type annotations")) {
+            refreshTypeAnnotations(ctx, true);
+            typeVariableOriginal_ = typeVariableDraft_;
+            typeVariableEditing_ = true;
+            typeStatus_ = ctx.staticBinary().isMappedImage() ?
+                "Variable annotation applied to this session. Captured live images do not have durable project files." :
+                "Variable annotation applied. Supported FILE analysis uses the shared type definition.";
+        }
+    }
+    ImGui::EndDisabled();
+    ui::SameLineIfFits(115.0f * scale);
+    if (ImGui::Button("New variable") && validTarget && !typeDraftDirty_) {
+        typeVariableDraft_.name.clear();
+        typeVariableEditing_ = false;
+    }
+    ImGui::EndDisabled();
+    if (typeDraftDirty_) ImGui::TextDisabled("Save or discard the definition draft before applying annotations.");
+
+    if (!registry.functions.empty() && ImGui::CollapsingHeader("Applied signatures")) {
+        ImGuiListClipper clip; clip.Begin(static_cast<int>(registry.functions.size()));
+        while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+            const auto& application = registry.functions[i];
+            const auto* type = FindType(registry, application.typeId);
+            char label[300]; std::snprintf(label, sizeof(label), "0x%llX : %s", static_cast<unsigned long long>(application.address),
+                type ? type->name.c_str() : "Missing type");
+            ImGui::PushID(i);
+            ImGui::BeginDisabled(typeDraftDirty_);
+            if (ImGui::Selectable(label) && !typeDraftDirty_) {
+                selectFunction(application.address);
+                navigateToStaticView(ImageVA{application.address}, DocumentView::Assembly);
+            }
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+    }
+    if (!registry.variables.empty() && ImGui::CollapsingHeader("Applied variables", ImGuiTreeNodeFlags_DefaultOpen)) {
+        int remove = -1;
+        ImGuiListClipper clip; clip.Begin(static_cast<int>(registry.variables.size()));
+        while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+            const auto& application = registry.variables[i];
+            const auto* type = FindType(registry, application.typeId);
+            char location[160];
+            if (application.kind == TypeVariableKind::EntryRegister)
+                std::snprintf(location, sizeof(location), "entry %s", application.registerName.c_str());
+            else std::snprintf(location, sizeof(location), "%s %+lld bytes",
+                application.kind == TypeVariableKind::FrameRelative ? "frame" : "entry stack",
+                static_cast<long long>(application.offset));
+            char label[400];
+            std::snprintf(label, sizeof(label), "%s : %s  |  fn 0x%llX  |  %s",
+                application.name.c_str(), type ? type->name.c_str() : "Missing type",
+                static_cast<unsigned long long>(application.functionAddress), location);
+            ImGui::PushID(i);
+            ImGui::BeginDisabled(typeDraftDirty_);
+            if (ImGui::Selectable(label) && !typeDraftDirty_) {
+                const auto saved = application;
+                selectFunction(saved.functionAddress);
+                typeVariableDraft_ = typeVariableOriginal_ = saved;
+                typeVariableEditing_ = true;
+                navigateToStaticView(ImageVA{saved.functionAddress}, DocumentView::Assembly);
+            }
+            if (ImGui::BeginPopupContextItem()) {
+                if (ImGui::IsWindowAppearing()) typeVariablePopupGeneration_ = ctx.staticImageGeneration();
+                const bool canRemove = !typeDraftDirty_ && documentMatches(ctx) &&
+                    typeVariablePopupGeneration_ == ctx.staticImageGeneration();
+                if (ImGui::MenuItem("Remove variable annotation", nullptr, false, canRemove) && canRemove) remove = i;
+                ImGui::EndPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        if (remove >= 0 && !typeDraftDirty_ && documentMatches(ctx) &&
+            typeVariablePopupGeneration_ == ctx.staticImageGeneration() && static_cast<size_t>(remove) < registry.variables.size()) {
+            TypeRegistry proposed = registry;
+            const auto removed = proposed.variables[remove];
+            proposed.variables.erase(proposed.variables.begin() + remove);
+            if (ValidateTypeRegistry(proposed, &typeStatus_) &&
+                applyTypeCommand(ctx, ctx.staticDocumentEditTicket(),
+                    ReplaceDocumentTypeMetadata{std::move(proposed)}, "edit type annotations")) {
+                refreshTypeAnnotations(ctx, true);
+                if (typeVariableEditing_ && sameVariableLocation(removed, typeVariableOriginal_)) typeVariableEditing_ = false;
+                typeStatus_ = "Variable annotation removed.";
+            }
+        }
+    }
 }
 
 void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
     const bool focus = focusTypesTab_;
     if (!ImGui::BeginTabItem("Types", nullptr, focus ? ImGuiTabItemFlags_SetSelected : 0)) return;
     focusTypesTab_ = false;
+    if (!documentMatches(ctx)) {
+        ImGui::TextDisabled("Activate this FILE document to edit its type definitions.");
+        ImGui::EndTabItem();
+        return;
+    }
     if (typeDraftImage_ != investigationImageSerial_) {
         // Decoder/analysis changes may retire presentation state in the same
         // document. Never discard an unsaved definition on that refresh edge.
-        if (!typeDraftDirty_) {
+        if (!typeDraftDirty_ && !typeBindingDirty_) {
             typeDraft_ = {}; typeStatus_.clear();
             typeApplicationName_[0] = 0;
             typeDraftGeneration_ = ctx.staticImageGeneration();
         }
         typeDraftImage_ = investigationImageSerial_;
     }
-    if (!typeDraftDirty_) typeDraftGeneration_ = ctx.staticImageGeneration();
+    if (!typeDraftDirty_ && !typeBindingDirty_) typeDraftGeneration_ = ctx.staticImageGeneration();
     const bool draftCurrent = syncTypeDraft(ctx);
     const auto& registry = ctx.staticProject().typeRegistry;
     const float scale = theme::UiScale();
     ImGui::BeginChild("##type_workbench", ImVec2(0, 0));
-    ImGui::TextDisabled("Shared definitions / FILE memory  |  %zu types, %zu applications", registry.types.size(), registry.applications.size());
-    const bool dirty = typeDraftDirty_;
+    renderGameKnowledge(ctx);
+    ImGui::TextDisabled("FILE annotations  |  %zu types, %zu globals, %zu signatures, %zu variables, %zu bindings",
+        registry.types.size(), registry.applications.size(), registry.functions.size(), registry.variables.size(), registry.bindings.size());
+    if (ctx.staticBinary().isMappedImage())
+        ImGui::TextWrapped("Captured live image: these type annotations belong to this session. Durable annotations require a disk-backed image.");
+    const bool dirty = typeDraftDirty_ || typeBindingDirty_;
     ImGui::BeginDisabled(dirty || registry.types.size() >= kMaxTypeDefinitions);
-    if (ImGui::Button("New type")) {
+    if (ImGui::Button("New type") && !dirty && registry.types.size() < kMaxTypeDefinitions) {
         const auto nextId = NextTypeId(registry);
         if (!nextId) {
             typeStatus_ = "No more type identities are available in this document.";
@@ -185,7 +453,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
     ui::ItemTooltip(dirty ? "Save or discard the current draft before opening another definition." : "Create a reusable definition with a stable identity.");
     ui::SameLineIfFits(130.0f * scale);
     ImGui::BeginDisabled(dirty);
-    if (ImGui::Button("Add scalar types")) {
+    if (ImGui::Button("Add scalar types") && !dirty) {
         applyTypeCommand(ctx, ctx.staticDocumentEditTicket(), AddDocumentScalarTypes{}, "add scalar types");
     }
     ImGui::EndDisabled();
@@ -194,7 +462,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
 
     // Native combo keeps the complete library reachable at short drawer heights.
     ImGui::SetNextItemWidth(-1);
-    ImGui::BeginDisabled(typeDraftDirty_);
+    ImGui::BeginDisabled(dirty);
     if (ImGui::BeginCombo("##type_definition", typeDraft_.id ? typeDraft_.name.c_str() : "Select a definition")) {
         for (const auto& type : registry.types) {
             if (typeFilter_[0] && type.name.find(typeFilter_) == std::string::npos) continue;
@@ -206,7 +474,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
     }
     ImGui::EndDisabled();
     if (typeDraft_.id) {
-        ImGui::BeginDisabled(!draftCurrent);
+        ImGui::BeginDisabled(!draftCurrent || typeBindingDirty_);
         ImGui::Separator();
         ImGui::SetNextItemWidth(240.0f * scale);
         typeDraftDirty_ |= editTypeText("Name", typeDraft_.name);
@@ -259,7 +527,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
         if (aggregate || function) {
             auto& fields = function ? typeDraft_.parameters : typeDraft_.fields;
             ImGui::BeginDisabled(fields.size() >= kMaxTypeMembers);
-            if (ImGui::SmallButton(function ? "Add parameter" : "Add field")) {
+            if (ImGui::SmallButton(function ? "Add parameter" : "Add field") && fields.size() < kMaxTypeMembers) {
                 FieldId next = NextFieldId(registry);
                 for (const auto& field : fields) next = std::max(next, field.id == UINT64_MAX ? 0 : field.id + 1);
                 if (next) fields.push_back({next, (function ? "arg_" : "field_") + std::to_string(fields.size()), 0, 0});
@@ -291,7 +559,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
         }
         if (typeDraft_.kind == TypeKind::Enum) {
             ImGui::BeginDisabled(typeDraft_.enumValues.size() >= kMaxTypeMembers);
-            if (ImGui::SmallButton("Add enum value")) {
+            if (ImGui::SmallButton("Add enum value") && typeDraft_.enumValues.size() < kMaxTypeMembers) {
                 typeDraft_.enumValues.push_back({"value_" + std::to_string(typeDraft_.enumValues.size()), 0});
                 typeDraftDirty_ = true;
             }
@@ -310,7 +578,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
         ImGui::BeginDisabled(!typeDraftDirty_);
         if (ui::AccentButton("Save definition", theme::col::accent())) {
             if (saveTypeDraft(ctx, false, typeStatus_))
-                try { typeStatus_ = "Definition saved. Applied locations use this definition immediately."; } catch (...) {}
+                try { typeStatus_ = ctx.staticBinary().isMappedImage() ? "Definition applied to this session. Captured images have no durable project file." : "Definition saved. Applied locations use this definition immediately."; } catch (...) {}
         }
         ImGui::EndDisabled(); ImGui::SameLine();
         if (ImGui::Button("Discard draft")) {
@@ -329,7 +597,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
         const bool canApply = !typeDraftDirty_ && FindType(registry, typeDraft_.id) &&
             typeDraft_.kind != TypeKind::Function && cursorValid_ && !cursorLive_;
         ImGui::BeginDisabled(!canApply);
-        if (ImGui::Button("Apply at selected address")) {
+        if (ImGui::Button("Apply at selected address") && canApply) {
             bool accepted = false;
             try {
                 accepted = applyTypeCommand(ctx, typeDraftSource_.ticket,
@@ -339,9 +607,77 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
         }
         ImGui::EndDisabled();
         ui::ItemTooltip("Select a backed FILE address, save the definition, and enter a unique global name. This adds analyst metadata without changing bytes or code classification.");
-        if (function) ImGui::TextDisabled("Signature definitions are reusable metadata; assigning arguments and locals is not yet supported.");
         ImGui::EndDisabled();
+        if (ImGui::CollapsingHeader("Function arguments, object roots and locals", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::TextWrapped("Bind a saved type to a function argument, an incoming register value, a stack slot, or a complete signature. A scoped register assertion applies immediately before its instruction and retires when the value is overwritten.");
+            ImGui::PushTextWrapPos();
+            ImGui::TextDisabled("Code names must avoid C/Python keywords. Historical keyword fields retain raw memory expressions.");
+            ImGui::PopTextWrapPos();
+            ImGui::BeginDisabled(typeDraftDirty_ || typeBindingDirty_ || cursorLive_ || !cursorValid_);
+            if (ImGui::Button("New binding at selected function")) {
+                const auto* selectedFunction = funcContaining(cursorVA_);
+                typeBindingDraft_ = {};
+                typeBindingDraft_.id = NextTypeBindingId(registry);
+                typeBindingDraft_.functionVA = selectedFunction ? selectedFunction->address : cursorVA_;
+                typeBindingDraft_.typeId = typeDraft_.id;
+                typeBindingDraft_.kind = function ? TypeBindingKind::Signature : TypeBindingKind::Argument;
+                typeBindingDraft_.name = function ? "signature" : "argument";
+                typeBindingDraft_.location = function ? "signature" : "1";
+                typeDraftGeneration_ = ctx.staticImageGeneration();
+                typeBindingDirty_ = true;
+            }
+            ImGui::EndDisabled();
+            if (typeBindingDraft_.id) {
+                int bindingKind = static_cast<int>(typeBindingDraft_.kind);
+                const char* kinds[] = {"Argument (1-based ABI index)", "Incoming register value", "Stack local (rbp:-16)", "Function signature"};
+                if (ImGui::Combo("Binding kind", &bindingKind, kinds, 4)) {
+                    typeBindingDraft_.kind = static_cast<TypeBindingKind>(bindingKind);
+                    const bool x86 = ctx.staticArch() == Arch::X86;
+                    typeBindingDraft_.location = bindingKind == 0 ? "1" : bindingKind == 1 ? (x86 ? "esi" : "rcx") : bindingKind == 2 ? (x86 ? "ebp:-4" : "rbp:-8") : "signature";
+                    typeBindingDraft_.definitionValid = false; typeBindingDirty_ = true;
+                }
+                typeBindingDirty_ |= editTypeText("Value name", typeBindingDraft_.name);
+                typeBindingDirty_ |= editTypeText("Storage", typeBindingDraft_.location);
+                ui::ItemTooltip("Argument: 1, 2, ... in ABI order. Register: esi or rcx. Stack: ebp:-4 or rbp:-8 (decimal offset). A scoped register names its incoming value BEFORE the selected instruction, not the value assigned by it.");
+                typeBindingDirty_ |= chooseType("Bound type", typeBindingDraft_.typeId, registry, false);
+                typeBindingDirty_ |= ImGui::InputScalar("Function FILE VA", ImGuiDataType_U64, &typeBindingDraft_.functionVA, nullptr, nullptr, "%llX", ImGuiInputTextFlags_CharsHexadecimal);
+                if (typeBindingDraft_.kind == TypeBindingKind::RegisterValue || typeBindingDraft_.kind == TypeBindingKind::StackLocal) {
+                    typeBindingDirty_ |= ImGui::Checkbox("Scope to incoming value at instruction", &typeBindingDraft_.definitionValid);
+                    if (typeBindingDraft_.definitionValid) {
+                        typeBindingDirty_ |= ImGui::InputScalar("Instruction FILE VA", ImGuiDataType_U64, &typeBindingDraft_.definitionVA, nullptr, nullptr, "%llX", ImGuiInputTextFlags_CharsHexadecimal);
+                        if (!cursorLive_ && cursorValid_ && ImGui::SmallButton("Use selected instruction")) { typeBindingDraft_.definitionVA = cursorVA_; typeBindingDirty_ = true; }
+                    }
+                }
+                ImGui::BeginDisabled(!typeBindingDirty_ || typeDraftDirty_);
+                if (ImGui::Button("Save binding")) {
+                    if (saveTypeDraft(ctx, false, typeStatus_)) typeStatus_ = "Binding saved. Pseudocode and behavior facts use the same scoped identity.";
+                }
+                ImGui::EndDisabled(); ImGui::SameLine();
+                if (ImGui::Button("Discard binding draft")) { typeBindingDraft_ = {}; typeBindingDirty_ = false; }
+            }
+            int remove = -1;
+            for (size_t i = 0; i < registry.bindings.size(); ++i) {
+                const auto& binding = registry.bindings[i];
+                ImGui::PushID(static_cast<int>(binding.id));
+                char label[256]; std::snprintf(label, sizeof(label), "%s  [%s]  function 0x%llX", binding.name.c_str(), binding.location.c_str(), static_cast<unsigned long long>(binding.functionVA));
+                ImGui::BeginDisabled(typeBindingDirty_);
+                if (ImGui::Selectable(label)) { typeBindingDraft_ = binding; typeBindingDirty_ = false; typeDraftGeneration_ = ctx.staticImageGeneration(); }
+                if (ImGui::BeginPopupContextItem()) {
+                    if (ImGui::MenuItem("Remove binding")) remove = static_cast<int>(i);
+                    ImGui::EndPopup();
+                }
+                ImGui::EndDisabled(); ImGui::PopID();
+            }
+            if (remove >= 0) {
+                TypeRegistry proposed = registry;
+                proposed.bindings.erase(proposed.bindings.begin() + remove);
+                if (applyTypeCommand(ctx, ctx.staticDocumentEditTicket(),
+                        ReplaceDocumentTypeMetadata{std::move(proposed)}, "remove type binding"))
+                    refreshTypeAnnotations(ctx, true);
+            }
+        }
     }
+    renderTypeAnnotations(ctx);
     if (!typeStatus_.empty()) ImGui::TextWrapped("%s", typeStatus_.c_str());
     if (!registry.applications.empty() && ImGui::CollapsingHeader("Applied locations", ImGuiTreeNodeFlags_DefaultOpen)) {
         int removeApplication = -1;
@@ -368,7 +704,7 @@ void BinaryViewTab::renderTypeWorkbench(AppContext& ctx) {
             typeRemoval_.reset();
         }
     }
-    ctx.setTypeDraftPending(documentId_, typeDraftDirty_);
+    ctx.setTypeDraftPending(documentId_, typeDraftDirty_ || typeBindingDirty_);
     ImGui::EndChild();
     ImGui::EndTabItem();
 }

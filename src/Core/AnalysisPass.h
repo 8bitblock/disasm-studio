@@ -11,7 +11,7 @@ enum BulkKind : uint32_t {
     K_Funcs = 1, K_Strings = 2, K_Listing = 4, K_Xref = 8, K_Intent = 16, K_CallGraph = 32,
     K_Synthesis = 64, K_PathExplore = 128, K_Decompile = 256, K_ListingPrefix = 512,
     K_CrackmeTriage = 1024, K_ValueOrigin = 2048, K_StringActionTrace = 4096,
-    K_Behavior = 8192
+    K_Behavior = 8192, K_GameKnowledge = 16384, K_BehaviorSearch = 32768
 };
 
 enum class AnalysisInputDomain : uint32_t {
@@ -36,7 +36,7 @@ inline constexpr uint32_t kAuthorityInputs = kMachineInputs | AnalysisDomain(Ana
 inline constexpr uint32_t kNamedInputs = kAuthorityInputs | AnalysisDomain(AnalysisInputDomain::NameGuesses);
 inline constexpr uint32_t kFunctionWork = K_Decompile | K_Synthesis | K_PathExplore;
 inline constexpr uint32_t kTargetedAnalysisWork = kFunctionWork | K_ListingPrefix |
-    K_ValueOrigin | K_StringActionTrace | K_Behavior;
+    K_ValueOrigin | K_StringActionTrace | K_Behavior | K_BehaviorSearch;
 
 // Optional caller-supplied listing/string/classification and intent/xref facts
 // are hashed by their consumers; they are not automatic whole-image rescans.
@@ -56,6 +56,8 @@ inline constexpr AnalysisPassDescriptor kAnalysisPasses[] = {
     {K_ValueOrigin, 0, 0, kMachineInputs | AnalysisDomain(AnalysisInputDomain::ExplicitTrace)},
     {K_StringActionTrace, 0, 0, kMachineInputs | AnalysisDomain(AnalysisInputDomain::ExplicitTrace)},
     {K_Behavior, 0, 0, kMachineInputs | AnalysisDomain(AnalysisInputDomain::ExplicitTrace)},
+    {K_GameKnowledge, K_Funcs, 0, kNamedInputs},
+    {K_BehaviorSearch, 0, 0, kMachineInputs | AnalysisDomain(AnalysisInputDomain::ExplicitTrace)},
 };
 
 constexpr uint32_t AnalysisDependencies(uint32_t kinds, bool publishedOnly = false) {

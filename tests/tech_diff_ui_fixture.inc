@@ -296,8 +296,15 @@ void ds::ComparisonUiFixtureAccess::checkTechDiffProductionUi(const std::string&
     diff.selectedLeftPath_ = diff.selectedRightPath_ = path;
     diff.computed_ = true;
     diff.semanticMode_ = false;
-    auto paintBytes = [&] {
-        featureFrame([&] { diff.render(ctx); }, size);
+    auto paintBytes = [&](bool log = false) {
+        featureFrame([&] {
+            if (log) ImGui::LogToBuffer();
+            diff.render(ctx);
+            if (log) {
+                logged = ImGui::GetCurrentContext()->LogBuffer.c_str();
+                ImGui::LogFinish();
+            }
+        }, size);
         CHECK(ImGui::GetCurrentContext()->ErrorCountCurrentFrame == 0);
     };
     paintBytes(); paintBytes(); paintBytes();
@@ -372,6 +379,46 @@ void ds::ComparisonUiFixtureAccess::checkTechDiffProductionUi(const std::string&
         }
         CHECK(completed);
     }
+
+    // Patched/rebuilt sections use different file offsets. Selecting the pair
+    // must inspect its aligned bytes and translate the same relative change
+    // into a separate file offset on each side of the ASM panel.
+    const uint8_t changed = 0x90;
+    CHECK(diff.right_.writeImage(0x201, &changed, 1) == 1);
+    const std::vector<DiffSectionInput> baseline{{".text", 0x1000, 0x100, 32}};
+    const std::vector<DiffSectionInput> candidate{{".text", 0x2000, 0x200, 32}, {".patch", 0x3000, 0x300, 16}};
+    SectionDiffResult sectionResult;
+    CHECK(CompareSectionBytes(diff.left_.bytes(), diff.right_.bytes(), baseline, candidate, sectionResult));
+    diff.secDiffs_ = std::move(sectionResult.sections);
+    diff.secTotalDiff_ = static_cast<size_t>(sectionResult.totalDiff);
+    diff.secUnmatched_ = sectionResult.unmatched;
+    diff.sectionAware_ = true;
+    featureFrame([&] { diff.selectSection(0); diff.render(ctx); }, size);
+    paintBytes(); paintBytes(true);
+    CHECK(diff.selectedSection_ == 0 && diff.curRegion_ == 0);
+    CHECK(diff.visibleRegions().size() == 1 && diff.visibleRegions()[0].start == 1);
+    CHECK(logged.find("Selected section differences: 1") != std::string::npos);
+    CHECK(logged.find("File offset 0x101") != std::string::npos);
+    CHECK(logged.find("File offset 0x201") != std::string::npos);
+    CHECK(logged.find("candidate only") != std::string::npos);
+
+    // Added section inspection retains the candidate byte range and explicitly
+    // renders the missing baseline instead of aliasing unrelated file bytes.
+    featureFrame([&] { diff.selectSection(1); diff.render(ctx); }, size);
+    paintBytes(); paintBytes(true);
+    CHECK(logged.find("Selected section differences: 16") != std::string::npos);
+    CHECK(logged.find("no bytes on this side of the change") != std::string::npos);
+    CHECK(logged.find("File offset 0x300") != std::string::npos);
+    size = ImVec2(560.0f * scale, 850.0f * scale);
+    paintBytes(); paintBytes();
+    leftPane = activeWindow("/Lcont_");
+    rightPane = activeWindow("/Rcont_");
+    CHECK(leftPane && rightPane);
+    if (leftPane && rightPane) CHECK(rightPane->Pos.y >= leftPane->Pos.y + leftPane->Size.y);
+    featureFrame([&] { diff.selectSection(-1); diff.render(ctx); }, size);
+    CHECK(diff.selectedSection() == nullptr);
+    diff.invalidateComparison();
+    CHECK(diff.selectedSection_ == -1 && diff.curRegion_ == -1);
     ImGui::ClearActiveID();
     ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
 }

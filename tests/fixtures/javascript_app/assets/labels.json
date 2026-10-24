@@ -1,0 +1,5 @@
+{
+  "title": "this is some text",
+  "unicode": "café — 日本語",
+  "states": ["ready", "waiting", "complete"]
+}

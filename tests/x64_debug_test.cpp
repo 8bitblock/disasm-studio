@@ -15,6 +15,7 @@
 #include "fixtures/memory_command_fixture.h"
 #include "fixtures/observer_command_fixture.h"
 #include "fixtures/network_http_fixture.h"
+#include "fixtures/native_action_fixture.h"
 
 #include <windows.h>
 #include <cerrno>
@@ -41,6 +42,23 @@ static volatile LONG g_fixtureData = 0;
 static volatile LONG g_fixtureScratch = 0;
 static volatile LONG g_fixtureHits = 0;
 static DWORD g_fixtureWorkerTids[2]{};
+static volatile LONG g_fixtureSecondaryTid = 0;
+static volatile LONG g_fixtureTlsEntries = 0;
+static void NTAPI fixtureTlsCallback(void*, DWORD reason, void*) {
+    if (reason == DLL_PROCESS_ATTACH) InterlockedIncrement(&g_fixtureTlsEntries);
+}
+#pragma section(".CRT$XLB", long, read)
+extern "C" __declspec(allocate(".CRT$XLB")) PIMAGE_TLS_CALLBACK g_fixtureTlsCallback = fixtureTlsCallback;
+#pragma comment(linker, "/include:_tls_used")
+#pragma comment(linker, "/include:g_fixtureTlsCallback")
+
+// Only this dedicated child peer may be terminated by the exclusive-step
+// regression. After publishing ready it owns no locks and calls no APIs.
+static volatile LONG g_exclusivePeerTid = 0;
+static volatile LONG g_exclusivePeerReady = 0;
+static volatile LONG g_exclusivePeerStop = 0;
+
+
 
 #pragma optimize("", off)
 __declspec(noinline) static LONG fixtureLeaf(LONG input) {
@@ -185,6 +203,8 @@ static int fixtureDebuggeeMain() {
         CreateThread(nullptr, 0, fixtureWorker, reinterpret_cast<void*>(1), 0, &g_fixtureWorkerTids[0]),
         singleWorker ? nullptr : CreateThread(nullptr, 0, fixtureWorker, reinterpret_cast<void*>(2), 0, &g_fixtureWorkerTids[1]),
     };
+    InterlockedExchange(&g_fixtureSecondaryTid,
+        workers[1] ? static_cast<LONG>(GetThreadId(workers[1])) : 0);
     char readyName[128]{};
     if (GetEnvironmentVariableA("DS_X64_FIXTURE_READY", readyName,
                                 static_cast<DWORD>(sizeof(readyName)))) {
@@ -205,6 +225,28 @@ static int fixtureDebuggeeMain() {
     for (HANDLE worker : workers)
         if (worker) CloseHandle(worker);
     return 0;
+}
+
+static DWORD WINAPI exclusivePeerWorker(void*) {
+    InterlockedExchange(&g_exclusivePeerTid, static_cast<LONG>(GetCurrentThreadId()));
+    InterlockedExchange(&g_exclusivePeerReady, 1);
+    while (!InterlockedCompareExchange(&g_exclusivePeerStop, 0, 0))
+        YieldProcessor();
+    return 0;
+}
+
+static int exclusivePeerDebuggeeMain() {
+    HANDLE peer = CreateThread(nullptr, 0, exclusivePeerWorker, nullptr, 0, nullptr);
+    if (!peer) return 30;
+    while (!InterlockedCompareExchange(&g_exclusivePeerReady, 0, 0))
+        SwitchToThread();
+    // The parent owns a breakpoint at this function's direct CALL to fixtureLeaf.
+    // Its peer is now exclusively inside the lock-free loop above.
+    (void)fixtureCaller(7);
+    InterlockedExchange(&g_exclusivePeerStop, 1);
+    const DWORD waited = WaitForSingleObject(peer, 5000);
+    CloseHandle(peer);
+    return waited == WAIT_OBJECT_0 ? 0 : 31;
 }
 
 static int crashingDebuggeeMain() {
@@ -363,11 +405,14 @@ static void checkLocalHttpPeerCancellation() {
 }
 
 static bool launchSelf(Debugger& debugger, const char* self, std::string& error,
-                       const char* mode = "1", const char* networkRelease = nullptr) {
+                       const char* mode = "1", bool breakAtEntry = true,
+                       bool containedJob = false, const char* networkRelease = nullptr) {
     SetEnvironmentVariableA("DS_X64_DEBUGGEE", mode);
     SetEnvironmentVariableA("DS_X64_NETWORK_RELEASE", networkRelease);
     DbgLaunchRequest request;
     request.executable = self;
+    request.breakAtEntry = breakAtEntry;
+    request.containedJob = containedJob;
     const ULONGLONG requestedAt = GetTickCount64();
     const uint64_t requestId = debugger.requestLaunch(std::move(request), &error);
     CHECK(GetTickCount64() - requestedAt < 500);
@@ -506,6 +551,186 @@ static bool waitBreakpointEnabled(Debugger& debugger, uint64_t address, bool ena
         Sleep(5);
     }
     return false;
+}
+
+// A held debug event can delay a peer's published exit status. Exercise that
+// state separately from a genuinely live peer that cannot accept another
+// suspension, retaining the production failure and recovery paths in both cases.
+static void checkExclusivePeerFixture(const char* self, bool terminatePeer) {
+    const int failuresBefore = g_fail;
+    Debugger debugger;
+    std::string error;
+    const bool launched = launchSelf(debugger, self, error, "B", true, true);
+    CHECK(launched);
+    if (!launched) {
+        std::printf("[exclusive-peer] launch failed: %s\n", error.c_str());
+        return;
+    }
+    CHECK(waitPaused(debugger, 8000));
+    const DbgSnapshot initial = debugger.snapshot();
+    CHECK(initial.state == DbgState::Paused && initial.containedJob);
+    HANDLE child = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION |
+                               PROCESS_TERMINATE, FALSE, initial.pid);
+    HANDLE peer = nullptr;
+    unsigned externalSuspensions = 0;
+    bool completed = false;
+    do {
+        CHECK(child != nullptr);
+        if (!child || initial.state != DbgState::Paused || !initial.containedJob) break;
+        const DebugTargetIdentity target{initial.pid, initial.sessionGeneration};
+        const uint8_t* localCall = directFixtureCall();
+        const uint64_t callAddress = localCall ? remoteAddress(initial, localCall) : 0;
+        const uint64_t continuation = callAddress + 5;
+        const uint64_t peerTidAddress = remoteAddress(initial,
+            const_cast<const LONG*>(&g_exclusivePeerTid));
+        const uint64_t peerReadyAddress = remoteAddress(initial,
+            const_cast<const LONG*>(&g_exclusivePeerReady));
+        CHECK(callAddress && peerTidAddress && peerReadyAddress);
+        if (!callAddress || !peerTidAddress || !peerReadyAddress) break;
+        CHECK(ds::test::AddBreakpointFixture(debugger, target, callAddress));
+        CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::Continue, target));
+        const bool stopped = waitSoftwareStop(debugger, callAddress, 1, 8000);
+        CHECK(stopped);
+        if (!stopped) break;
+        const DbgSnapshot owner = debugger.snapshot();
+        DWORD peerTid = 0;
+        LONG peerReady = 0;
+        CHECK(ds::test::ReadFixture(debugger, target.pid, target.sessionGeneration,
+            peerTidAddress, &peerTid, sizeof(peerTid)) == sizeof(peerTid));
+        CHECK(ds::test::ReadFixture(debugger, target.pid, target.sessionGeneration,
+            peerReadyAddress, &peerReady, sizeof(peerReady)) == sizeof(peerReady));
+        CHECK(peerReady == 1 && peerTid && peerTid != owner.activeTid);
+        if (peerReady != 1 || !peerTid || peerTid == owner.activeTid) break;
+        peer = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                          THREAD_TERMINATE | SYNCHRONIZE, FALSE, peerTid);
+        CHECK(peer != nullptr);
+        if (!peer) break;
+        CHECK(GetProcessIdOfThread(peer) == target.pid && GetThreadId(peer) == peerTid);
+        CHECK(WaitForSingleObject(peer, 0) == WAIT_TIMEOUT);
+        DWORD exitCode = 0;
+        CHECK(GetExitCodeThread(peer, &exitCode) && exitCode == STILL_ACTIVE);
+        uint8_t continuationByte = 0;
+        CHECK(ds::test::ReadFixture(debugger, target.pid, target.sessionGeneration,
+            continuation, &continuationByte, 1) == 1 && continuationByte != 0xCC);
+
+        if (terminatePeer) {
+            // This exact child peer is in our lock-free spin loop; no thread
+            // from another process or from the debugger is ever terminated.
+            CHECK(TerminateThread(peer, 0x51A7) != FALSE);
+            CHECK(WaitForSingleObject(peer, 0) == WAIT_TIMEOUT);
+            CHECK(GetExitCodeThread(peer, &exitCode) && exitCode == STILL_ACTIVE);
+            const DWORD previous = SuspendThread(peer);
+            const DWORD suspendError = GetLastError();
+            CHECK(previous == DWORD(-1) && suspendError == ERROR_ACCESS_DENIED);
+            if (previous != DWORD(-1)) {
+                CHECK(ResumeThread(peer) == previous + 1);
+                break;
+            }
+        } else {
+            // Debug-event freezing is separate from caller-owned suspend
+            // counts. Fill the real kernel count, then require the debugger to
+            // refuse instead of treating any failed suspend as thread exit.
+            constexpr unsigned maximumSuspendCount = 127;
+            bool reachedLimit = false;
+            for (unsigned attempt = 0; attempt <= maximumSuspendCount; ++attempt) {
+                const DWORD previous = SuspendThread(peer);
+                if (previous == DWORD(-1)) { reachedLimit = true; break; }
+                CHECK(previous == externalSuspensions);
+                ++externalSuspensions;
+            }
+            CHECK(reachedLimit && externalSuspensions == maximumSuspendCount);
+            if (!reachedLimit || externalSuspensions != maximumSuspendCount) break;
+            const DbgSnapshot beforeRefusal = debugger.snapshot();
+            constexpr uint64_t refusedToken = UINT64_C(0xEAC100);
+            const auto refusedCommand = debugger.submit(DebugRunToRequest{
+                ds::test::FixturePause(debugger,target,owner.activeTid),RuntimeVA{continuation},
+                refusedToken,DebugRunToSharing::AllowSupportedOwners});
+            CHECK(refusedCommand);
+            bool refused = false;
+            DbgSnapshot refusal;
+            for (int elapsed = 0; elapsed < 5000; elapsed += 5) {
+                refusal = debugger.snapshot();
+                if (refusal.mutationErrorRevision > beforeRefusal.mutationErrorRevision &&
+                    refusal.state == DbgState::Paused &&
+                    refusal.lastEvent.find("could not suspend peer") != std::string::npos) {
+                    refused = true;
+                    break;
+                }
+                Sleep(5);
+            }
+            CHECK(refused);
+            CHECK(refusal.regs.rip == callAddress && refusal.activeTid == owner.activeTid);
+            CHECK(refusal.lastEvent.find("target remains paused") != std::string::npos);
+            // RunTo had armed its continuation before peer acquisition failed;
+            // verified temporary-breakpoint cleanup preserves the failed
+            // command receipt and restores the continuation byte.
+            CHECK(refusal.checkedRunTo.requestToken == refusedCommand.id &&
+                  refusal.checkedRunTo.state == CheckedRunToState::Failed &&
+                  !refusal.checkedRunTo.error.empty());
+            uint8_t afterRefusal = 0;
+            CHECK(ds::test::ReadFixture(debugger, target.pid, target.sessionGeneration,
+                continuation, &afterRefusal, 1) == 1 && afterRefusal == continuationByte);
+            CHECK(WaitForSingleObject(peer, 0) == WAIT_TIMEOUT);
+            CHECK(GetExitCodeThread(peer, &exitCode) && exitCode == STILL_ACTIVE);
+            // In particular, the first ResumeThread must still return 127:
+            // cleanup must not steal one of the external owner's counts.
+            while (externalSuspensions) {
+                const DWORD previous = ResumeThread(peer);
+                CHECK(previous == externalSuspensions);
+                if (previous == DWORD(-1)) break;
+                --externalSuspensions;
+            }
+            CHECK(externalSuspensions == 0);
+            if (!refused || externalSuspensions) break;
+        }
+
+        constexpr uint64_t successToken = UINT64_C(0xEAC101);
+        error.clear();
+        const auto successCommand = debugger.submit(DebugRunToRequest{
+            ds::test::FixturePause(debugger,target,owner.activeTid),RuntimeVA{continuation},
+            successToken,DebugRunToSharing::AllowSupportedOwners});
+        CHECK(successCommand);
+        const bool arrived = waitPausedAt(debugger, continuation, 8000, owner.activeTid);
+        if (!arrived) {
+            const DbgSnapshot failed = debugger.snapshot();
+            std::printf("[exclusive-peer] terminate=%u state=%u rip=0x%llX event=%s\n",
+                terminatePeer, static_cast<unsigned>(failed.state),
+                static_cast<unsigned long long>(failed.regs.rip), failed.lastEvent.c_str());
+        }
+        CHECK(arrived);
+        if (!arrived) break;
+        const DbgSnapshot arrivedSnapshot = debugger.snapshot();
+        CHECK(arrivedSnapshot.activeTid == owner.activeTid &&
+              arrivedSnapshot.checkedRunTo.requestToken == successCommand.id &&
+              arrivedSnapshot.checkedRunTo.state == CheckedRunToState::Hit);
+        uint8_t raw = 0, logical = 0;
+        CHECK(ds::test::ReadFixture(debugger, target.pid, target.sessionGeneration,
+            callAddress, &raw, 1) == 1 && raw == 0xCC);
+        CHECK(ds::test::ReadMaskedFixture(debugger, target.pid, target.sessionGeneration,
+            callAddress, &logical, 1) == 1 && logical == 0xE8);
+        CHECK(ds::test::RemoveBreakpointFixture(debugger, target, callAddress));
+        CHECK(waitBreakpointCount(debugger, 0, 4000));
+        CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::Continue, target));
+        completed = waitTerminated(debugger, 8000);
+        CHECK(completed);
+        CHECK(WaitForSingleObject(child, 5000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(child, &exitCode) && exitCode == 0);
+        CHECK(WaitForSingleObject(peer, 0) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeThread(peer, &exitCode) &&
+              exitCode == (terminatePeer ? 0x51A7u : 0u));
+    } while (false);
+    while (peer && externalSuspensions) {
+        const DWORD previous = ResumeThread(peer);
+        if (previous == DWORD(-1)) break;
+        --externalSuspensions;
+    }
+    if (child && !completed) (void)TerminateProcess(child, 1);
+    (void)debugger.detach();
+    if (peer) CloseHandle(peer);
+    if (child) { (void)WaitForSingleObject(child, 5000); CloseHandle(child); }
+    std::printf("[%s] exclusive stepping with %s peer\n",
+        failuresBefore == g_fail ? "pass" : "fail",
+        terminatePeer ? "held terminating" : "suspend-count saturated live");
 }
 
 // Breakpoint UI edits must complete while the same debug event remains held.
@@ -875,6 +1100,15 @@ static void checkLiveBreakpointPauseFixture(Debugger& debugger, const char* self
                 CHECK(stepped);
                 for (const auto& bp : debugger.snapshot().breakpoints) if (bp.address == callAddress)
                     CHECK(bp.enabled && bp.armed && bp.hits == heldHits);
+                // Re-enter the identical instruction on the single worker. A
+                // fresh observation cannot be identified by RIP alone.
+                ds::test::ExecuteFixture(debugger, DebugExecutionCommand::Continue, {debugger.snapshot().pid,debugger.snapshot().sessionGeneration});
+                CHECK(waitSoftwareStop(debugger, callAddress, heldHits + 1, 5000));
+                const DbgSnapshot repeated = debugger.snapshot();
+                CHECK(repeated.regs.rip == held.regs.rip && repeated.activeTid == held.activeTid);
+                CHECK(repeated.observationRevision > held.observationRevision);
+                CHECK(!debugger.memoryObservationMatches(held));
+                CHECK(debugger.memoryObservationMatches(repeated));
             }
             if (runningPeers) {
                 const DbgSnapshot firstBreakpointStop = debugger.snapshot();
@@ -894,7 +1128,12 @@ static void checkLiveBreakpointPauseFixture(Debugger& debugger, const char* self
                     CHECK(!bp.enabled && bp.hits == retainedHits && bp.stops == retainedStops);
                 CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,fixtureSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{callAddress}),true}; })));
                 CHECK(waitSoftwareStop(debugger, callAddress, retainedHits + 1, 5000));
-                for (const auto& bp : debugger.snapshot().breakpoints) if (bp.address == callAddress)
+                const DbgSnapshot repeated = debugger.snapshot();
+                CHECK(repeated.regs.rip == firstBreakpointStop.regs.rip);
+                CHECK(repeated.observationRevision > firstBreakpointStop.observationRevision);
+                CHECK(!debugger.memoryObservationMatches(firstBreakpointStop));
+                CHECK(debugger.memoryObservationMatches(repeated));
+                for (const auto& bp : repeated.breakpoints) if (bp.address == callAddress)
                     CHECK(bp.enabled && bp.hits > retainedHits && bp.stops == retainedStops + 1);
             }
             CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,fixtureSession,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointEnabled{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{callAddress}),false}; })));
@@ -1123,6 +1362,11 @@ static void checkExecutionHistoryFixture(const char* self) {
             }
             return static_cast<bool>(result);
         };
+        auto findCall = [](const DbgSnapshot& snapshot, uint64_t sequence) -> const CallObservation* {
+            for (const auto& call : snapshot.calls)
+                if (call.sequence == sequence) return &call;
+            return nullptr;
+        };
         auto waitHistoryStopped = [&](uint64_t previousGeneration,
                                        ExecutionHistorySnapshot& history, int timeoutMs) {
             for (int elapsed = 0; elapsed < timeoutMs; elapsed += 5) {
@@ -1219,6 +1463,185 @@ static void checkExecutionHistoryFixture(const char* self) {
                     CHECK(!debugger.executionHistorySnapshotIfChanged(history));
                     CHECK(debugger.snapshot().regs.rip == held.regs.rip);
                     CHECK(debugger.snapshot().regs.rax == held.regs.rax);
+
+                    // Retain actual destinations after a breakpointed RET,
+                    // Step Out through RET imm16, and a recorded CALL/RET.
+                    const uint64_t caller = start + 256, callee = caller + 8;
+                    const uint64_t returnSite = caller + 5, ret = callee + 5;
+                    const uint8_t callCode[] = {
+                        0xE8, 3, 0, 0, 0, 0x90, 0xEB, 0xFE,
+                        0xB8, 42, 0, 0, 0, 0xC3, 0, 0
+                    };
+                    CHECK(ds::test::WriteFixture(debugger,debugger.snapshot().pid,debugger.snapshot().sessionGeneration,caller, callCode, sizeof(callCode)) == sizeof(callCode));
+                    CHECK(ds::test::AddBreakpointFixture(debugger, target, ret));
+                    CHECK(ds::test::AddBreakpointFixture(debugger, target, returnSite));
+                    CHECK(waitBreakpointCount(debugger, 4, 4000));
+                    CHECK(setRip(caller));
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepInto, target));
+                    CHECK(waitPausedAt(debugger, callee, 5000, owner.activeTid));
+                    const auto enteredCall = debugger.snapshot();
+                    CHECK(!enteredCall.calls.empty());
+                    const uint64_t firstCallSequence = enteredCall.calls.empty() ? 0 : enteredCall.calls.back().sequence;
+                    if (!enteredCall.calls.empty()) {
+                        const auto& call = enteredCall.calls.back();
+                        CHECK(call.state == CallObservation::State::Active);
+                        CHECK(call.source == caller && call.callee == callee && call.continuation == returnSite);
+                        CHECK(call.tid == owner.activeTid && call.returnSlot == enteredCall.regs.rsp);
+                        CHECK(call.returnWidth == 8 && call.depth == 0 && call.parentSequence == 0);
+                    }
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepOut, target));
+                    CHECK(waitPausedAt(debugger, ret, 5000, owner.activeTid));
+                    const auto beforeReturn = debugger.snapshot();
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepInto, target));
+                    CHECK(waitPausedAt(debugger, returnSite, 5000, owner.activeTid));
+                    auto returns = debugger.snapshot().returns;
+                    CHECK(!returns.empty());
+                    if (!returns.empty()) {
+                        CHECK(returns.back().tid == owner.activeTid);
+                        CHECK(returns.back().source == ret && returns.back().destination == returnSite);
+                        CHECK(returns.back().stackBefore == beforeReturn.regs.rsp);
+                        CHECK(returns.back().stackAfter == beforeReturn.regs.rsp + 8);
+                        CHECK(returns.back().callSequence == firstCallSequence && firstCallSequence != 0);
+                        CHECK(returns.back().callSource == caller && returns.back().callee == callee);
+                        CHECK(returns.back().continuation == returnSite);
+                        CHECK(returns.back().parentCallSequence == 0 && returns.back().callDepth == 0);
+                        const auto returned = debugger.snapshot();
+                        const auto* call = findCall(returned, firstCallSequence);
+                        CHECK(call != nullptr);
+                        if (call) {
+                            CHECK(call->state == CallObservation::State::Returned);
+                            CHECK(call->retSource == ret && call->destination == returnSite);
+                            CHECK(call->returnSequence == returns.back().sequence);
+                        }
+                    }
+                    CHECK(ds::test::RemoveBreakpointFixture(debugger, target, ret));
+                    CHECK(waitBreakpointCount(debugger, 3, 4000));
+                    const uint8_t retImmediate[] = {0xC2, 0, 0};
+                    CHECK(ds::test::WriteFixture(debugger,debugger.snapshot().pid,debugger.snapshot().sessionGeneration,ret, retImmediate, sizeof(retImmediate)) == sizeof(retImmediate));
+                    CHECK(setRip(caller));
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepInto, target));
+                    CHECK(waitPausedAt(debugger, callee, 5000, owner.activeTid));
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepOut, target));
+                    CHECK(waitPausedAt(debugger, returnSite, 5000, owner.activeTid));
+                    CHECK(debugger.snapshot().returns.size() == returns.size() + 1);
+                    const auto immediateReturn = debugger.snapshot();
+                    if (!immediateReturn.returns.empty()) {
+                        CHECK(immediateReturn.returns.back().callSequence != 0);
+                        CHECK(immediateReturn.returns.back().callSequence != firstCallSequence);
+                        CHECK(immediateReturn.returns.back().callSource == caller);
+                    }
+                    CHECK(setRip(caller));
+                    const auto returnsGeneration = history.generation;
+                    CHECK(ds::test::RecordFixture(debugger, target, owner.activeTid));
+                    CHECK(waitHistoryStopped(returnsGeneration, history, 10000));
+                    returns = debugger.snapshot().returns;
+                    CHECK(returns.size() >= 3);
+                    if (!returns.empty()) {
+                        CHECK(returns.back().source == ret && returns.back().destination == returnSite);
+                        CHECK(returns.back().callSequence != 0 && returns.back().callSource == caller);
+                    }
+
+                    // A Continue gap cannot preserve observed ancestry even
+                    // when the same thread later reaches the expected RET.
+                    CHECK(ds::test::AddBreakpointFixture(debugger, target, ret));
+                    CHECK(waitBreakpointCount(debugger, 4, 4000));
+                    CHECK(setRip(caller));
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepInto, target));
+                    CHECK(waitPausedAt(debugger, callee, 5000, owner.activeTid));
+                    const auto beforeGap = debugger.snapshot();
+                    CHECK(!beforeGap.calls.empty());
+                    const uint64_t gapCallSequence = beforeGap.calls.empty() ? 0 : beforeGap.calls.back().sequence;
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::Continue, target));
+                    CHECK(waitPausedAt(debugger, ret, 5000, owner.activeTid));
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepInto, target));
+                    CHECK(waitPausedAt(debugger, returnSite, 5000, owner.activeTid));
+                    const auto afterGap = debugger.snapshot();
+                    CHECK(afterGap.returns.size() == beforeGap.returns.size() + 1);
+                    CHECK(!afterGap.returns.empty() && afterGap.returns.back().callSequence == 0);
+                    if (!afterGap.returns.empty())
+                        CHECK(afterGap.returns.back().source == ret && afterGap.returns.back().destination == returnSite);
+                    const auto* gapCall = findCall(afterGap, gapCallSequence);
+                    CHECK(gapCall != nullptr && gapCall->state == CallObservation::State::Interrupted);
+                    CHECK(ds::test::RemoveBreakpointFixture(debugger, target, ret));
+                    CHECK(waitBreakpointCount(debugger, 3, 4000));
+
+                    // Redirecting RIP with the original stack slot intact is
+                    // also a gap, not proof that the observed call returned.
+                    // Remove the source breakpoint first: redirecting onto an
+                    // armed INT3 would stop before the RET actually executes.
+                    CHECK(setRip(caller));
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepInto, target));
+                    CHECK(waitPausedAt(debugger, callee, 5000, owner.activeTid));
+                    const auto beforeRedirect = debugger.snapshot();
+                    CHECK(!beforeRedirect.calls.empty());
+                    const uint64_t redirectedCallSequence = beforeRedirect.calls.empty() ? 0 : beforeRedirect.calls.back().sequence;
+                    CHECK(setRip(ret));
+                    CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepInto, target));
+                    CHECK(waitPausedAt(debugger, returnSite, 5000, owner.activeTid));
+                    const auto afterRedirect = debugger.snapshot();
+                    CHECK(afterRedirect.returns.size() == beforeRedirect.returns.size() + 1);
+                    CHECK(!afterRedirect.returns.empty() && afterRedirect.returns.back().callSequence == 0);
+                    if (!afterRedirect.returns.empty())
+                        CHECK(afterRedirect.returns.back().source == ret && afterRedirect.returns.back().destination == returnSite);
+                    const auto* redirectedCall = findCall(afterRedirect, redirectedCallSequence);
+                    CHECK(redirectedCall != nullptr && redirectedCall->state == CallObservation::State::Interrupted);
+                    CHECK(ds::test::RemoveBreakpointFixture(debugger, target, returnSite));
+                    CHECK(waitBreakpointCount(debugger, 2, 4000));
+
+                    // Record a direct outer CALL and an indirect inner CALL.
+                    // Each RET must close its exact invocation in LIFO order,
+                    // preserving the parent and both real stack return slots.
+                    const uint64_t chain = start + 512;
+                    const uint64_t outerCallee = chain + 16, innerCall = chain + 26;
+                    const uint64_t outerRet = chain + 28, innerCallee = chain + 48, innerRet = chain + 53;
+                    uint8_t chainCode[54]{};
+                    chainCode[0] = 0xE8; chainCode[1] = 11; // call +16
+                    chainCode[5] = 0x90; chainCode[6] = 0xEB; chainCode[7] = 0xFE;
+                    chainCode[16] = 0x48; chainCode[17] = 0xB8; // mov rax,innerCallee
+                    std::memcpy(chainCode + 18, &innerCallee, sizeof(innerCallee));
+                    chainCode[26] = 0xFF; chainCode[27] = 0xD0; // call rax
+                    chainCode[28] = 0xC3;
+                    chainCode[48] = 0xB8; chainCode[49] = 77; chainCode[53] = 0xC3;
+                    CHECK(ds::test::WriteFixture(debugger,debugger.snapshot().pid,debugger.snapshot().sessionGeneration,chain, chainCode, sizeof(chainCode)) == sizeof(chainCode));
+                    CHECK(ds::test::AddBreakpointFixture(debugger, target, chain + 5));
+                    CHECK(waitBreakpointCount(debugger, 3, 4000));
+                    CHECK(setRip(chain));
+                    const auto beforeChain = debugger.snapshot();
+                    const auto chainGeneration = history.generation;
+                    CHECK(ds::test::RecordFixture(debugger, target, owner.activeTid));
+                    CHECK(waitHistoryStopped(chainGeneration, history, 10000));
+                    static constexpr uint64_t chainOffsets[] = {0, 16, 26, 48, 53, 28, 5};
+                    CHECK(history.entries.size() == sizeof(chainOffsets) / sizeof(chainOffsets[0]));
+                    for (size_t i = 0; i < history.entries.size() && i < 7; ++i)
+                        CHECK(history.entries[i].regs.rip == chain + chainOffsets[i]);
+                    const auto chainResult = debugger.snapshot();
+                    CHECK(chainResult.calls.size() == beforeChain.calls.size() + 2);
+                    CHECK(chainResult.returns.size() == beforeChain.returns.size() + 2);
+                    CHECK(chainResult.regs.rip == chain + 5 && chainResult.regs.rsp == beforeChain.regs.rsp);
+                    if (chainResult.calls.size() >= 2 && chainResult.returns.size() >= 2) {
+                        const auto& outer = chainResult.calls[chainResult.calls.size() - 2];
+                        const auto& inner = chainResult.calls.back();
+                        const auto& innerReturn = chainResult.returns[chainResult.returns.size() - 2];
+                        const auto& outerReturn = chainResult.returns.back();
+                        CHECK(outer.source == chain && outer.callee == outerCallee && outer.continuation == chain + 5);
+                        CHECK(inner.source == innerCall && inner.callee == innerCallee && inner.continuation == outerRet);
+                        CHECK(outer.state == CallObservation::State::Returned && inner.state == CallObservation::State::Returned);
+                        CHECK(outer.parentSequence == 0 && outer.depth == 0);
+                        CHECK(inner.parentSequence == outer.sequence && inner.depth == outer.depth + 1);
+                        CHECK(outer.tid == owner.activeTid && inner.tid == owner.activeTid);
+                        CHECK(outer.returnSlot + 8 == beforeChain.regs.rsp && inner.returnSlot + 8 == outer.returnSlot);
+                        CHECK(outer.returnWidth == 8 && inner.returnWidth == 8);
+                        CHECK(innerReturn.callSequence == inner.sequence && outerReturn.callSequence == outer.sequence);
+                        CHECK(innerReturn.parentCallSequence == outer.sequence && innerReturn.callDepth == 1);
+                        CHECK(innerReturn.callSource == innerCall && innerReturn.callee == innerCallee);
+                        CHECK(innerReturn.source == innerRet && innerReturn.destination == outerRet);
+                        CHECK(outerReturn.source == outerRet && outerReturn.destination == chain + 5);
+                        CHECK(inner.retSource == innerRet && outer.retSource == outerRet);
+                        CHECK(inner.returnSequence == innerReturn.sequence && outer.returnSequence == outerReturn.sequence);
+                        CHECK(inner.returnSequence < outer.returnSequence);
+                    }
+                    CHECK(ds::test::RemoveBreakpointFixture(debugger, target, chain + 5));
+                    CHECK(waitBreakpointCount(debugger, 2, 4000));
 
                     // Re-recording replaces the earlier path and pauses at the
                     // hard instruction bound even when RIP repeats forever.
@@ -1335,6 +1758,8 @@ static void checkExecutionHistoryFixture(const char* self) {
     ExecutionHistorySnapshot cleared;
     debugger.executionHistorySnapshotIfChanged(cleared);
     CHECK(cleared.entries.empty() && !cleared.recording);
+    CHECK(debugger.snapshot().returns.empty());
+    CHECK(debugger.snapshot().calls.empty());
     CHECK(cleared.target.pid == 0 && cleared.target.sessionGeneration == 0 && cleared.tid == 0);
     CHECK(!debugger.submit(DebugRecordingRequest{initial.pauseIdentity()}));
     WaitForSingleObject(process, 5000);
@@ -1343,11 +1768,257 @@ static void checkExecutionHistoryFixture(const char* self) {
         failuresBefore == g_fail ? "pass" : "fail");
 }
 
+#include "memory_access_live_fixture.inc"
 #include "backtrace_live_fixture.inc"
 #include "action_capture_live_fixture.inc"
 #include "thread_suspend_live_fixture.inc"
 #include "wake_live_fixture.inc"
 #include "dll_unload_live_fixture.inc"
+
+// The child is this benign test executable and is always contained. The first
+// pass proves a real held event precedes TLS and admits a hardware observation;
+// the second restores only this child's BeingDebugged field before continuing
+// to exercise a possible later loader breakpoint and explicit Pause ownership.
+
+
+// Build a disposable copy of this authored test executable whose entry begins
+// with an unowned INT3. The debugger must refuse to claim that byte as its own
+// temporary breakpoint and retain the actual loader event for inspection.
+static bool writeUnownedEntryFixture(const char* self, char* path, uint32_t& entryRva) {
+    std::ifstream input(self, std::ios::binary);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                std::istreambuf_iterator<char>());
+    if (bytes.size() < sizeof(IMAGE_DOS_HEADER)) return false;
+    IMAGE_DOS_HEADER dos{};
+    std::memcpy(&dos, bytes.data(), sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
+        static_cast<size_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > bytes.size()) return false;
+    IMAGE_NT_HEADERS64 nt{};
+    std::memcpy(&nt, bytes.data() + dos.e_lfanew, sizeof(nt));
+    if (nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt.FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
+        nt.FileHeader.NumberOfSections > 96) return false;
+    entryRva = nt.OptionalHeader.AddressOfEntryPoint;
+    size_t entryOffset = bytes.size();
+    const size_t sectionTable = static_cast<size_t>(dos.e_lfanew) +
+        sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
+    for (uint16_t i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
+        const size_t at = sectionTable + i * sizeof(IMAGE_SECTION_HEADER);
+        if (at + sizeof(IMAGE_SECTION_HEADER) > bytes.size()) return false;
+        IMAGE_SECTION_HEADER section{};
+        std::memcpy(&section, bytes.data() + at, sizeof(section));
+        if (entryRva >= section.VirtualAddress &&
+            entryRva - section.VirtualAddress < section.SizeOfRawData) {
+            entryOffset = static_cast<size_t>(section.PointerToRawData) + entryRva - section.VirtualAddress;
+            break;
+        }
+    }
+    if (entryOffset >= bytes.size() || bytes[entryOffset] == 0xcc) return false;
+    bytes[entryOffset] = 0xcc;
+    char temporaryDirectory[MAX_PATH]{};
+    const DWORD length = GetTempPathA(MAX_PATH, temporaryDirectory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameA(temporaryDirectory, "dse", 0, path)) return false;
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    output.close();
+    return output.good();
+}
+
+static void checkOrdinaryStartupStops(const char* self) {
+    const int failuresBefore = g_fail;
+    char copy[MAX_PATH]{};
+    uint32_t entryRva = 0;
+    const bool copied = writeUnownedEntryFixture(self, copy, entryRva);
+    CHECK(copied);
+    for (const bool failedEntry : {false, true}) {
+        if (failedEntry && !copied) continue;
+        Debugger debugger;
+        std::string error;
+        const bool launched = launchSelf(debugger, failedEntry ? copy : self,
+                                         error, "1", failedEntry, true);
+        CHECK(launched);
+        if (!launched) {
+            std::printf("[diag] ordinary startup launch: %s\n", error.c_str());
+            continue;
+        }
+        const auto owner = debugger.snapshot();
+        const DebugTargetIdentity target{owner.pid, owner.sessionGeneration};
+        HANDLE process = static_cast<HANDLE>(debugger.duplicateProcessHandleForSession(target));
+        CHECK(process != nullptr);
+        const bool paused = waitPaused(debugger, 4000);
+        CHECK(paused);
+        if (!paused) {
+            const auto missed = debugger.snapshot();
+            std::printf("[diag] ordinary startup failedEntry=%u state=%u rip=0x%llX event=%s\n",
+                        failedEntry ? 1u : 0u, static_cast<unsigned>(missed.state),
+                        static_cast<unsigned long long>(missed.regs.rip), missed.lastEvent.c_str());
+        }
+        if (paused) {
+            const auto initial = debugger.snapshot();
+            CHECK(initial.containedJob && !initial.antiDebug.active && !initial.antiDebug.policy.enabled());
+            CHECK(initial.activeTid && initial.regs.rip && initial.regs.rsp);
+            CHECK(!initial.modules.empty() && initial.modules.front().fileIdentity.valid);
+            CHECK(initial.breakpoints.empty() && initial.hwBreakpoints.empty());
+            PausedRegisterSnapshot registers;
+            CHECK(ds::test::ReadRegistersFixture(debugger, target, initial.activeTid, registers, &error));
+            CHECK(registers.regs.rip == initial.regs.rip && registers.regs.rsp == initial.regs.rsp);
+            uint8_t instruction[15]{};
+            CHECK(ds::test::ReadMaskedFixture(debugger, target.pid, target.sessionGeneration,
+                initial.regs.rip, instruction, sizeof(instruction)) > 0);
+            if (failedEntry) {
+                CHECK(initial.lastEvent.find("entry breakpoint could not be armed") != std::string::npos);
+                CHECK(initial.lastEvent.find("target remains paused") != std::string::npos);
+                CHECK(initial.mutationError == initial.lastEvent);
+                const uint64_t entry = initial.modules.empty() ? 0 : initial.modules.front().base + entryRva;
+                CHECK(entry && initial.regs.rip != entry && initial.regs.rip != entry + 1);
+                uint8_t entryByte = 0;
+                CHECK(ds::test::ReadFixture(debugger, target.pid, target.sessionGeneration,
+                    entry, &entryByte, 1) == 1 && entryByte == 0xcc);
+                const uint64_t marker = remoteAddress(initial, const_cast<const LONG*>(&g_fixtureTlsEntries));
+                LONG tlsEntries = -1;
+                CHECK(marker && ds::test::ReadFixture(debugger, target.pid, target.sessionGeneration,
+                    marker, &tlsEntries, sizeof(tlsEntries)) == sizeof(tlsEntries) && tlsEntries == 0);
+                Sleep(30);
+                const auto stillHeld = debugger.snapshot();
+                CHECK(stillHeld.state == DbgState::Paused && stillHeld.regs.rip == initial.regs.rip &&
+                      stillHeld.activeTid == initial.activeTid);
+            } else {
+                CHECK(initial.lastEvent == "initial break");
+                CHECK(initial.mutationError.empty());
+                CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::StepInto, target));
+                bool stepped = false;
+                for (int elapsed = 0; elapsed < 4000; elapsed += 5) {
+                    const auto step = debugger.snapshot();
+                    if (step.state == DbgState::Paused && step.lastEvent == "step" &&
+                        step.regs.rip != initial.regs.rip) { stepped = true; break; }
+                    Sleep(5);
+                }
+                CHECK(stepped);
+                const auto afterStep = debugger.snapshot();
+                CHECK(afterStep.activeTid == initial.activeTid);
+                CHECK(DebugTargetIdentityMatches(target, {afterStep.pid, afterStep.sessionGeneration}));
+                CHECK(ds::test::ReadRegistersFixture(debugger, target, afterStep.activeTid, registers, &error));
+                CHECK(registers.regs.rip == afterStep.regs.rip);
+                CHECK(ds::test::ReadMaskedFixture(debugger, target.pid, target.sessionGeneration,
+                    afterStep.regs.rip, instruction, sizeof(instruction)) > 0);
+            }
+        }
+        if (process) {
+            DWORD exitCode = STILL_ACTIVE;
+            const bool exited = GetExitCodeProcess(process, &exitCode) && exitCode != STILL_ACTIVE;
+            if (!exited) CHECK(TerminateProcess(process, 0) != FALSE);
+        }
+        CHECK(debugger.detachForSession(target));
+        if (process) {
+            CHECK(WaitForSingleObject(process, 2000) == WAIT_OBJECT_0);
+            CloseHandle(process);
+        }
+    }
+    if (copy[0]) CHECK(DeleteFileA(copy) != FALSE);
+    std::printf("[%s] ordinary loader stop/step and refused entry breakpoint retain real context\n",
+                failuresBefore == g_fail ? "pass" : "fail");
+}
+
+// The child is this benign test executable and is always contained. The first
+// pass proves a real held event precedes TLS and admits a hardware observation;
+// the second verifies that BeingDebugged remains intact and that a later
+// loader breakpoint and explicit Pause need no test-side repair.
+static void checkPreTlsInitialStop(const char* self) {
+    for (const bool observeTls : {true, false}) {
+        Debugger debugger;
+        AntiDebugPolicy policy;
+        policy.normalizePeb = true;
+        std::string error;
+        CHECK(debugger.setAntiDebugPolicy(policy, &error));
+        const bool launched = launchSelf(debugger, self, error, "1", false, true);
+        CHECK(launched);
+        if (!launched) { std::printf("[diag] pre-TLS launch: %s\n", error.c_str()); continue; }
+        const auto owner = debugger.snapshot();
+        const DebugTargetIdentity target{owner.pid, owner.sessionGeneration};
+        HANDLE process = static_cast<HANDLE>(debugger.duplicateProcessHandleForSession(target));
+        CHECK(process != nullptr);
+        const bool paused = waitPaused(debugger, 4000);
+        CHECK(paused);
+        if (paused) {
+            const auto initial = debugger.snapshot();
+            CHECK(initial.lastEvent == "initial break before TLS (PEB normalization)");
+            CHECK(initial.containedJob && initial.activeTid != 0 && initial.regs.rip != 0);
+            CHECK(!initial.modules.empty() && initial.modules.front().fileIdentity.valid);
+            CHECK(initial.antiDebug.active && initial.antiDebug.policy.normalizePeb);
+            CHECK(initial.antiDebug.ntdllHooksArmed == 0);
+            CHECK(initial.breakpoints.empty() && initial.hwBreakpoints.empty());
+            const uint64_t marker = remoteAddress(initial, const_cast<const LONG*>(&g_fixtureTlsEntries));
+            const uint64_t callback = remoteAddress(initial, reinterpret_cast<const void*>(&fixtureTlsCallback));
+            LONG entries = -1;
+            CHECK(marker && callback);
+            CHECK(ds::test::ReadMaskedFixture(debugger, target.pid, target.sessionGeneration,
+                marker, &entries, sizeof(entries)) == sizeof(entries) && entries == 0);
+            uint8_t original[16]{}, observed[16]{};
+            std::memcpy(original, reinterpret_cast<const void*>(&fixtureTlsCallback), sizeof(original));
+            CHECK(ds::test::ReadMaskedFixture(debugger, target.pid, target.sessionGeneration,
+                callback, observed, sizeof(observed)) == sizeof(observed));
+            CHECK(std::memcmp(original, observed, sizeof(original)) == 0);
+            if (observeTls) {
+                CHECK(!ds::test::AddHardwareFixture(debugger,
+                    {target.pid, target.sessionGeneration + 1}, callback));
+                CHECK(ds::test::AddHardwareFixture(debugger, target, callback));
+                CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::Continue, target));
+                CHECK(waitPausedAt(debugger, callback, 4000, initial.activeTid));
+                const auto hit = debugger.snapshot();
+                CHECK(hit.lastEvent == "hw breakpoint" && hit.regs.rdx == DLL_PROCESS_ATTACH);
+                entries = -1;
+                CHECK(ds::test::ReadMaskedFixture(debugger, target.pid, target.sessionGeneration,
+                    marker, &entries, sizeof(entries)) == sizeof(entries) && entries == 0);
+                CHECK(ds::test::RemoveHardwareFixture(debugger, target, callback));
+            } else {
+                // Standard Windows break helpers must remain usable without
+                // repairing target memory in the test.
+                using QueryProcess = LONG (NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*);
+                const auto query = reinterpret_cast<QueryProcess>(
+                    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+                struct BasicInfo { void* reserved1; void* peb; void* reserved2[2]; ULONG_PTR pid; void* reserved3; } info{};
+                const bool located = process && query && query(process, 0, &info, sizeof(info), nullptr) >= 0 && info.peb;
+                CHECK(located);
+                if (located) {
+                    uint8_t debugged = 0;
+                    CHECK(ds::test::ReadFixture(debugger, target.pid, target.sessionGeneration,
+                        reinterpret_cast<uintptr_t>(info.peb) + 2, &debugged, 1) == 1 && debugged != 0);
+                }
+            }
+            CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::Continue, target));
+            CHECK(waitRunning(debugger, 1000));
+            bool tlsRan = false;
+            for (int elapsed = 0; elapsed < 1500; elapsed += 5) {
+                entries = -1;
+                if (ds::test::ReadMaskedFixture(debugger, target.pid, target.sessionGeneration,
+                    marker, &entries, sizeof(entries)) == sizeof(entries) && entries == 1) { tlsRan = true; break; }
+                Sleep(5);
+            }
+            CHECK(tlsRan);
+            if (!observeTls) {
+                CHECK(debugger.pauseForSession(target));
+                CHECK(waitPausedEvent(debugger, "paused", 1500));
+                const auto explicitPause = debugger.snapshot();
+                CHECK(explicitPause.activeTid == initial.activeTid);
+                CHECK(explicitPause.lastEvent == "paused");
+                CHECK(DebugTargetIdentityMatches(target, {explicitPause.pid, explicitPause.sessionGeneration}));
+            }
+        }
+        if (process) TerminateProcess(process, 0); // only our exact contained child
+        (void)debugger.detachForSession(target);
+        if (process) { WaitForSingleObject(process, 2000); CloseHandle(process); }
+    }
+}
+
+#include "x64_debug_peer_wait_fixture.inc"
+#include "x64_debug_early_pause_fixture.inc"
+#include "x64_debug_startup_mutation_fixture.inc"
+#include "x64_debug_heap_inventory_fixture.inc"
+#include "x64_debug_peer_exit_fixture.inc"
+#include "x64_debug_peb_controls_fixture.inc"
+#include "x64_debug_exit_fixture.inc"
+#include "x64_debug_handle_exit_fixture.inc"
+#include "x64_debug_pause_thread_fixture.inc"
 
 int main() {
     char marker[8]{};
@@ -1362,6 +2033,11 @@ int main() {
              : marker[0] == '8' ? wakeDebuggeeMain()
              : marker[0] == '9' ? dllUnloadDebuggeeMain()
              : marker[0] == 'A' ? historyDebuggeeMain()
+             : marker[0] == 'B' ? exclusivePeerDebuggeeMain()
+             : marker[0] == 'C' ? peerWaitDebuggeeMain()
+             : marker[0] == 'D' ? exitMetadataDebuggeeMain()
+             : marker[0] == 'E' ? peerExitDebuggeeMain()
+             : marker[0] == 'F' ? pauseSelectionDebuggeeMain()
                                 : debuggeeMain();
 
     std::setvbuf(stdout, nullptr, _IONBF, 0); // retain useful diagnostics if a live check stalls
@@ -1400,6 +2076,83 @@ int main() {
     }
 
     Debugger debugger;
+    char pauseThreadOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_PAUSE_THREAD_ONLY", pauseThreadOnly, sizeof(pauseThreadOnly)) &&
+        pauseThreadOnly[0] == '1') {
+        checkPauseThreadSelection(self);
+        std::printf("x64_debug_test Pause thread selection: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    char handleExitOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_HANDLE_EXIT_ONLY", handleExitOnly, sizeof(handleExitOnly)) &&
+        handleExitOnly[0] == '1') {
+        checkHandleConfirmedExit(self);
+        std::printf("x64_debug_test process-handle exits: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    char peerExitOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_PEER_EXIT_ONLY", peerExitOnly, sizeof(peerExitOnly)) &&
+        peerExitOnly[0] == '1') {
+        checkTerminatingPeerSuspension(self);
+        std::printf("x64_debug_test terminating peers: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    char earlyPauseOnly[2]{};
+    char pebControlsOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_PEB_CONTROLS_ONLY", pebControlsOnly, sizeof(pebControlsOnly)) &&
+        pebControlsOnly[0] == '1') {
+        checkPebControlCompatibility(self);
+        std::printf("x64_debug_test PEB controls: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    char heapInventoryOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_HEAP_INVENTORY_ONLY", heapInventoryOnly, sizeof(heapInventoryOnly)) &&
+        heapInventoryOnly[0] == '1') {
+        checkBoundedHeapInventory(self);
+        std::printf("x64_debug_test heap inventory: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    char exitMetadataOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_EXIT_METADATA_ONLY", exitMetadataOnly, sizeof(exitMetadataOnly)) &&
+        exitMetadataOnly[0] == '1') {
+        checkProcessExitMetadata(self);
+        std::printf("x64_debug_test process exits: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (GetEnvironmentVariableA("DS_X64_EARLY_PAUSE_ONLY", earlyPauseOnly, sizeof(earlyPauseOnly)) &&
+        earlyPauseOnly[0] == '1') {
+        checkEarlyPause(self);
+        std::printf("x64_debug_test early Pause: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    char peerWaitOnly[2]{};
+    char startupMutationOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_STARTUP_MUTATION_ONLY", startupMutationOnly, sizeof(startupMutationOnly)) &&
+        startupMutationOnly[0] == '1') {
+        checkStartupMutationEntry(self);
+        std::printf("x64_debug_test startup mutation: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (GetEnvironmentVariableA("DS_X64_PEER_WAIT_ONLY", peerWaitOnly, sizeof(peerWaitOnly)) &&
+        peerWaitOnly[0] == '1') {
+        checkPeerDependentSteps(self);
+        std::printf("x64_debug_test peer waits: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    char startupOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_STARTUP_ONLY", startupOnly, sizeof(startupOnly)) &&
+        startupOnly[0] == '1') {
+        checkOrdinaryStartupStops(self);
+        std::printf("x64_debug_test ordinary startup: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    char preTlsOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_PRETLS_ONLY", preTlsOnly, sizeof(preTlsOnly)) &&
+        preTlsOnly[0] == '1') {
+        checkPreTlsInitialStop(self);
+        std::printf("x64_debug_test pre-TLS initial stop: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     char dllOwnerOnly[2]{};
     if (GetEnvironmentVariableA("DS_X64_DLL_OWNER_ONLY",dllOwnerOnly,sizeof(dllOwnerOnly)) && dllOwnerOnly[0]=='1') {
         checkDllUnloadFixture(self);
@@ -1419,7 +2172,21 @@ int main() {
         return g_fail ? 1 : 0;
     }
     char historyOnly[2]{};
+    char memoryAccessOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_MEMORY_ACCESS_ONLY", memoryAccessOnly, sizeof(memoryAccessOnly)) && memoryAccessOnly[0] == '1') {
+        checkMemoryAccessLiveFixture(self);
+        std::printf("x64_debug_test memory access: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     char backtraceOnly[2]{};
+    char exclusivePeerOnly[2]{};
+    if (GetEnvironmentVariableA("DS_X64_EXCLUSIVE_PEER_ONLY", exclusivePeerOnly,
+                                sizeof(exclusivePeerOnly)) && exclusivePeerOnly[0] == '1') {
+        checkExclusivePeerFixture(self, true);
+        checkExclusivePeerFixture(self, false);
+        std::printf("x64_debug_test exclusive peer: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (GetEnvironmentVariableA("DS_X64_BACKTRACE_ONLY", backtraceOnly, sizeof(backtraceOnly)) &&
         backtraceOnly[0] == '1') {
         checkBacktraceLiveFixture(self);
@@ -1445,6 +2212,17 @@ int main() {
     checkInternalWakeFixture(self);
     checkThreadSuspendTerminationFixture(self);
     std::string error;
+    checkPreTlsInitialStop(self);
+    checkOrdinaryStartupStops(self);
+    checkEarlyPause(self);
+    checkStartupMutationEntry(self);
+    checkBoundedHeapInventory(self);
+    checkPebControlCompatibility(self);
+    checkTerminatingPeerSuspension(self);
+    checkPeerDependentSteps(self);
+    checkProcessExitMetadata(self);
+    checkHandleConfirmedExit(self);
+    checkPauseThreadSelection(self);
     const bool launched = launchSelf(debugger, self, error);
     if (!launched) {
         std::printf("x64_debug_test: %s (launch failed: %s)\n",
@@ -1458,6 +2236,41 @@ int main() {
         const DbgSnapshot before = debugger.snapshot();
         CHECK(!before.is32);
         CHECK(before.pid != 0 && before.regs.rip != 0 && before.regs.rsp != 0);
+        CHECK(before.observationRevision != 0);
+        CHECK(debugger.memoryObservationMatches(before));
+        CHECK(debugger.snapshot().observationRevision == before.observationRevision);
+        DbgSnapshot wrongObservation = before;
+        ++wrongObservation.sessionGeneration;
+        CHECK(!debugger.memoryObservationMatches(wrongObservation));
+        wrongObservation = before; wrongObservation.observationRevision = 0;
+        CHECK(!debugger.memoryObservationMatches(wrongObservation));
+        wrongObservation = before; wrongObservation.is32 = !before.is32;
+        CHECK(!debugger.memoryObservationMatches(wrongObservation));
+        wrongObservation = before; wrongObservation.activeTid ^= 0x80000000u;
+        CHECK(!debugger.memoryObservationMatches(wrongObservation));
+        wrongObservation = before; wrongObservation.state = DbgState::Running;
+        CHECK(!debugger.memoryObservationMatches(wrongObservation));
+        const uint64_t observationScratch = ds::test::AllocateFixtureMemory(debugger,16);
+        CHECK(observationScratch != 0);
+        if (observationScratch) {
+            const DbgSnapshot allocated = debugger.snapshot();
+            CHECK(allocated.observationRevision > before.observationRevision);
+            CHECK(!debugger.memoryObservationMatches(before));
+            CHECK(debugger.memoryObservationMatches(allocated));
+            ds::test::FreeFixtureMemory(debugger,observationScratch);
+            const DbgSnapshot released = debugger.snapshot();
+            CHECK(released.observationRevision > allocated.observationRevision);
+            CHECK(!debugger.memoryObservationMatches(allocated));
+            CHECK(debugger.memoryObservationMatches(released));
+            ds::test::FreeFixtureMemory(debugger,observationScratch); // rejected duplicate free changes nothing
+            CHECK(debugger.memoryObservationMatches(released));
+            CHECK(ds::test::AllocateFixtureMemory(debugger,16) != 0);
+            const DbgSnapshot beforeReleaseAll = debugger.snapshot();
+            ds::test::FreeAllFixtureMemory(debugger);
+            CHECK(debugger.snapshot().observationRevision > beforeReleaseAll.observationRevision);
+            CHECK(!debugger.memoryObservationMatches(beforeReleaseAll));
+            CHECK(debugger.memoryObservationMatches(debugger.snapshot()));
+        }
 
         // Authorization experiments consume one coherent, identity-bound
         // register observation.  Stale sessions/threads fail closed, and the
@@ -1873,6 +2686,8 @@ int main() {
     CHECK(waitPaused(debugger, 8000));
     const DbgSnapshot generationB = debugger.snapshot();
     CHECK(generationB.sessionGeneration != generationA);
+    CHECK(generationB.observationRevision != 0 && debugger.memoryObservationMatches(generationB));
+    CHECK(!debugger.memoryObservationMatches(protectionOwner));
     CHECK(generationB.breakpoints.empty()); // old-session installation failures are retired
     const std::vector<uint8_t> detachOwnedText{
         's','u','r','v','i','v','e','s',' ','d','e','t','a','c','h',0
@@ -1904,6 +2719,8 @@ int main() {
 
     checkLiveBreakpointPauseFixture(debugger, self, false);
     checkLiveBreakpointPauseFixture(debugger, self, true);
+    checkExclusivePeerFixture(self, true);
+    checkExclusivePeerFixture(self, false);
 
     // Attach to an already-running, genuinely multithreaded target. Both workers
     // execute the same CALL site: Step Over and Step Out must remain owned by the
@@ -1922,6 +2739,27 @@ int main() {
         if (attached && debugger.snapshot().state == DbgState::Paused) {
             const DbgSnapshot initial = debugger.snapshot();
             CHECK(initial.threads.size() >= 3); // main + both hot-loop workers
+            for (const ThreadInfo& thread : initial.threads) {
+                if (thread.tid == initial.activeTid) continue;
+                const bool selected = ds::test::SelectThreadFixture(debugger,
+                    {initial.pid, initial.sessionGeneration}, thread.tid);
+                CHECK(selected);
+                if (selected) {
+                    const DbgSnapshot switched = debugger.snapshot();
+                    CHECK(switched.activeTid == thread.tid);
+                    CHECK(switched.observationRevision > initial.observationRevision);
+                    CHECK(!debugger.memoryObservationMatches(initial));
+                    CHECK(debugger.memoryObservationMatches(switched));
+                    CHECK(ds::test::SelectThreadFixture(debugger,
+                        {initial.pid, initial.sessionGeneration}, initial.activeTid));
+                    const DbgSnapshot restored = debugger.snapshot();
+                    CHECK(restored.activeTid == initial.activeTid);
+                    CHECK(restored.observationRevision > switched.observationRevision);
+                    CHECK(!debugger.memoryObservationMatches(switched));
+                    CHECK(debugger.memoryObservationMatches(restored));
+                }
+                break;
+            }
 
             const uint8_t* localCall = directFixtureCall();
             CHECK(localCall != nullptr);
@@ -2063,7 +2901,9 @@ int main() {
                 CHECK(sharedCompletion.stop == debugger.snapshot().pauseIdentity());
                 CHECK(ds::test::ObserverSucceeded(ds::test::CompleteObserver(debugger,fixtureSession, DebugObserverOperation::TraceStop)));
                 }
-                CHECK(runToPeer.release()); // restore both hot workers for the remaining multithread checks
+                // Keep the explicit peer lease through this success-only Step
+                // Out check; a peer hitting the same leaf breakpoint would
+                // correctly interrupt the command before its chosen return.
 
                 CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{callAddress})}; })));
                 CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{leafAddress}); })));
@@ -2086,6 +2926,7 @@ int main() {
                 CHECK(waitPausedAt(debugger, callReturn, 5000, stepOutOwner));
 
                 CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{leafAddress})}; })));
+                CHECK(runToPeer.release()); // restore both hot workers for the remaining multithread checks
                 const auto hardwareStale=debugger.submit(ds::test::HardwareRequest(debugger,
                     {initial.pid,initial.sessionGeneration+1},[&](const auto& owner){return ds::test::HardwareCreate(owner,RuntimeVA{callAddress});}));
                 CHECK(!hardwareStale&&hardwareStale.error==DebugCommandError::SessionChanged);
@@ -2297,7 +3138,7 @@ int main() {
     error.clear();
     NetworkFixtureRelease sharedNetworkRelease;
     CHECK(sharedNetworkRelease.event != nullptr);
-    CHECK(launchSelf(debugger, self, error, "4", sharedNetworkRelease.name.c_str()));
+    CHECK(launchSelf(debugger, self, error, "4", true, false, sharedNetworkRelease.name.c_str()));
     CHECK(waitPaused(debugger, 8000));
     if (debugger.snapshot().state == DbgState::Paused) {
         const uint64_t sharedWinHttpSend = remoteSystemExport(
@@ -2350,7 +3191,7 @@ int main() {
     NetworkFixtureRelease observedNetworkRelease;
     CHECK(observedNetworkRelease.event != nullptr);
     const auto observationLaunchStarted = GetTickCount64();
-    CHECK(launchSelf(debugger, self, error, "4", observedNetworkRelease.name.c_str()));
+    CHECK(launchSelf(debugger, self, error, "4", true, false, observedNetworkRelease.name.c_str()));
     const bool observationPaused = waitPaused(debugger, 8000);
     if (!observationPaused) {
         const auto failed = debugger.snapshot();
@@ -2756,6 +3597,8 @@ int main() {
     checkFailedDetachRecovery(self);
     checkBacktraceLiveFixture(self);
     checkActionCaptureFixture(self);
+
+    checkMemoryAccessLiveFixture(self);
 
     if (g_fail) {
         std::printf("%d CHECK(s) FAILED\n", g_fail);

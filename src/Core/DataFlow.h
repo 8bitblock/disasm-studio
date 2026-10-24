@@ -14,6 +14,9 @@
 #include "CFG.h"
 #include "InstructionSemantics.h"
 #include "FunctionPrototype.h"
+#include "TypeSystem.h"
+#include "BehaviorFacts.h"
+#include "DecompileCallContract.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -24,6 +27,11 @@
 #include <vector>
 
 namespace ds {
+
+struct TypeRegistry;
+// Preserve keyword-bearing legacy metadata through a deterministic, injective
+// display escape. Normal names remain unchanged; stored metadata is untouched.
+std::string RenderTypeIdentifier(const std::string& name);
 
 // x86 condition flags have independent lifetimes.  In particular INC/DEC
 // preserve CF while replacing ZF/SF/OF, so one aggregate "last comparison"
@@ -209,6 +217,11 @@ struct DataFlowResult {
     // presentation lookup; exact lifetime identity comes from normalized IR.
     std::unordered_map<std::string, std::string> registerNames;
     std::vector<BranchConditionExplanation> branchExplanations;
+    std::vector<BehaviorFact> behaviors;
+    std::unordered_map<std::string, std::string> displayNames; // generated identities only; applied after structuring
+    std::string                           explicitSignature; // authoritative "return-type (typed parameters)"
+    std::vector<std::string>               explicitTypeNames; // aliases actually used in output declarations/header
+    std::vector<std::string>               preservedNames;    // analyst names excluded from presentation renaming/folding
 };
 
 // Analyze a function CFG and produce named, propagated, type-annotated pseudo-C
@@ -232,6 +245,9 @@ DataFlowResult AnalyzeDataFlow(const ControlFlowGraph& g,
                                DecompileABI targetABI = DecompileABI::Auto,
                                const FunctionPrototype* prototype = nullptr,
                                const std::function<bool()>& cancelled = {},
-                               const std::function<std::string(uint64_t, uint16_t)>& typedDataNameFor = {});
+                               const std::function<std::string(uint64_t, uint16_t)>& typedDataNameFor = {},
+                               const TypeRegistry* types = nullptr,
+                               bool splitValueLifetimes = false,
+                               const DecompileCallResolver& callContractFor = {});
 
 } // namespace ds

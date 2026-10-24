@@ -9,12 +9,13 @@
 // Build & run (Windows VS Dev Shell, from project root):
 //   set V=vcpkg_installed\x64-windows-static\x64-windows-static
 //   cl /nologo /std:c++20 /EHsc /MT /I src /I %V%\include ^
-//      tests\xref_arch_test.cpp src\Core\XrefIndex.cpp src\Disasm\ZydisDisassembler.cpp ^
+//      tests\xref_arch_test.cpp src\Core\XrefIndex.cpp src\Core\CFG.cpp src\Disasm\ZydisDisassembler.cpp ^
 //      src\Disasm\CapstoneDisassembler.cpp ^
 //      %V%\lib\Zydis.lib %V%\lib\Zycore.lib %V%\lib\capstone.lib
 //   .\xref_arch_test.exe
 //
 #include "Core/XrefIndex.h"
+#include "Core/CFG.h"
 #include "Core/InstructionReference.h"
 #include "Disasm/CapstoneDisassembler.h"
 #include "Disasm/ZydisDisassembler.h"
@@ -336,6 +337,151 @@ int main() {
             CapstoneDisassembler riscvBase(compressed);
             CHECK(riscvBase.ready());
             CHECK(!riscvBase.decodeOne(compressedChain, 2, 0x3000, in));
+        }
+    }
+
+    // Native control transfers are interpreted from their ISA fields rather
+    // than aliases or generic Capstone groups. Assert targets and real CFG edges.
+    for (Arch arch : {Arch::RISCV32, Arch::RISCV64}) {
+        CapstoneDisassembler dis(arch);
+        Instruction in;
+        const uint8_t call[] = {0xEF, 0x00, 0x80, 0x00}; // jal ra,+8
+        const uint8_t backward[] = {0xEF, 0xF0, 0x9F, 0xFF}; // jal ra,-8
+        CHECK(dis.decodeOne(call, sizeof(call), 0x1000, in));
+        CHECK(in.flow.kind == FlowKind::DirectCall && in.isCall && !in.isRet &&
+              in.flow.directTargetValid && in.flow.directTarget == 0x1008);
+        CHECK(dis.decodeOne(backward, sizeof(backward), 8, in));
+        CHECK(in.flow.directTargetValid && in.flow.directTarget == 0);
+        CHECK(dis.decodeOne(backward, sizeof(backward), 4, in) && !HasBranchTarget(in));
+        CHECK(dis.decodeOne(call, sizeof(call), UINT64_MAX - 3, in) && !HasBranchTarget(in));
+        const uint8_t branch[] = {
+            0x63, 0x04, 0xB5, 0x00, // beq a0,a1,+8
+            0x13, 0x00, 0x00, 0x00, // nop
+            0x67, 0x80, 0x00, 0x00  // ret
+        };
+        auto cfg = BuildCFG(branch, sizeof(branch), 0x1000, dis, 16);
+        CHECK(cfg.blocks.size() == 3 && cfg.blocks[0].succ.size() == 2);
+        CHECK(cfg.blocks.empty() || (!cfg.blocks[0].isUncond &&
+              cfg.blocks[0].insns[0].flow.directTarget == 0x1008));
+        XrefIndex refs;
+        BuildXrefInto(refs, branch, sizeof(branch), 0x1000, dis);
+        FinalizeXrefIndex(refs);
+        CHECK(refs.sources(0x1008) && !refs.sources(8));
+        const uint8_t jump[] = {
+            0x6F, 0x00, 0x80, 0x00, // j +8, encoded JAL x0
+            0x13, 0x00, 0x00, 0x00,
+            0x67, 0x80, 0x00, 0x00
+        };
+        CHECK(dis.decodeOne(jump, sizeof(jump), 0x1000, in));
+        CHECK(in.flow.kind == FlowKind::UnconditionalBranch && !in.isCall && !in.isRet);
+        cfg = BuildCFG(jump, sizeof(jump), 0x1000, dis, 16);
+        CHECK(!cfg.blocks.empty() && cfg.blocks[0].succ.size() == 1);
+        CHECK(cfg.blocks.empty() || cfg.blocks[0].succ.empty() ||
+              cfg.blocks[cfg.blocks[0].succ[0]].start == 0x1008);
+        const uint8_t indirectCall[] = {0xE7, 0x00, 0x85, 0x00}; // jalr ra,a0,8
+        CHECK(dis.decodeOne(indirectCall, sizeof(indirectCall), 0x1000, in));
+        CHECK(in.flow.kind == FlowKind::IndirectCall && in.isCall && !HasBranchTarget(in));
+        const TypedOperand* displacement = operandOfKind(in, OperandKind::Immediate);
+        CHECK(displacement && !displacement->pcRelative);
+        XrefIndex indirectRefs;
+        BuildXrefInto(indirectRefs, indirectCall, sizeof(indirectCall), 0x1000, dis);
+        CHECK(!indirectRefs.sources(8));
+        for (uint8_t link : {uint8_t{1}, uint8_t{5}}) {
+            const uint8_t linkedCall[] = {0xEF, static_cast<uint8_t>(link >> 1), 0x80, 0x00};
+            CHECK(dis.decodeOne(linkedCall, sizeof(linkedCall), 0x1000, in));
+            CHECK(in.flow.kind == FlowKind::DirectCall && in.isCall && !in.isRet &&
+                  in.flow.directTargetValid && in.flow.directTarget == 0x1008);
+            const uint8_t linkedIndirectCall[] = {0xE7, static_cast<uint8_t>(link >> 1), 0x85, 0x00};
+            CHECK(dis.decodeOne(linkedIndirectCall, sizeof(linkedIndirectCall), 0x1000, in));
+            CHECK(in.flow.kind == FlowKind::IndirectCall && in.isCall && !in.isRet &&
+                  !HasBranchTarget(in));
+            // Both conventional link registers work; nonzero return offsets
+            // remain indirect jumps rather than definite procedure returns.
+            uint8_t ret[] = {0x67, static_cast<uint8_t>(link << 7),
+                             static_cast<uint8_t>(link >> 1), 0x00,
+                             0x13, 0x00, 0x00, 0x00};
+            CHECK(dis.decodeOne(ret, sizeof(ret), 0x1000, in));
+            CHECK(in.flow.kind == FlowKind::Return && in.isRet && !in.isCall);
+            cfg = BuildCFG(ret, sizeof(ret), 0x1000, dis, 16);
+            CHECK(!cfg.blocks.empty() && cfg.blocks[0].isReturn &&
+                  cfg.blocks[0].insns.size() == 1 && cfg.blocks[0].succ.empty());
+            ret[2] |= 0x80; // jalr x0,link,8
+            CHECK(dis.decodeOne(ret, sizeof(ret), 0x1000, in));
+            CHECK(in.flow.kind == FlowKind::IndirectBranch && !in.isCall && !in.isRet &&
+                  !HasBranchTarget(in));
+            uint8_t compressedReturn[] = {0x82, static_cast<uint8_t>(0x80 | (link >> 1))};
+            CHECK(dis.decodeOne(compressedReturn, sizeof(compressedReturn), 0x1000, in));
+            CHECK(in.flow.kind == FlowKind::Return && in.isRet && !in.isCall);
+            compressedReturn[1] |= 0x10; // C.JALR writes x1 even when rs1 is x1/x5.
+            CHECK(dis.decodeOne(compressedReturn, sizeof(compressedReturn), 0x1000, in));
+            CHECK(in.flow.kind == FlowKind::IndirectCall && in.isCall && !in.isRet);
+        }
+        const uint8_t compressedJump[] = {0x11, 0xA0}; // c.j +4
+        const uint8_t compressedBranch[] = {0x11, 0xC0}; // c.beqz s0,+4
+        CHECK(dis.decodeOne(compressedJump, sizeof(compressedJump), 0x1000, in));
+        CHECK(in.flow.kind == FlowKind::UnconditionalBranch && in.flow.directTarget == 0x1004);
+        CHECK(dis.decodeOne(compressedBranch, sizeof(compressedBranch), 0x1000, in));
+        CHECK(in.flow.kind == FlowKind::ConditionalBranch && in.flow.directTarget == 0x1004);
+        const uint8_t compressedIndirectJump[] = {0x02, 0x85}; // c.jr a0
+        CHECK(dis.decodeOne(compressedIndirectJump, sizeof(compressedIndirectJump), 0x1000, in));
+        CHECK(in.flow.kind == FlowKind::IndirectBranch && !in.isRet && !in.isCall &&
+              !HasBranchTarget(in));
+        if (arch == Arch::RISCV32) {
+            const uint8_t compressedCall[] = {0x11, 0x20}; // c.jal +4 (RV32 only)
+            CHECK(dis.decodeOne(compressedCall, sizeof(compressedCall), 0x1000, in));
+            CHECK(in.flow.kind == FlowKind::DirectCall && in.flow.directTarget == 0x1004);
+        }
+    }
+    {
+        CapstoneDisassembler arm(Arch::ARM);
+        for (uint8_t source : {uint8_t{0}, uint8_t{14}}) {
+            uint8_t conditional[] = {
+                static_cast<uint8_t>(0x10 | source), 0xFF, 0x2F, 0x01, // bxeq r0/lr
+                0x00, 0x00, 0xA0, 0xE1, // mov r0,r0
+                0x1E, 0xFF, 0x2F, 0xE1  // bx lr
+            };
+            Instruction in;
+            CHECK(arm.decodeOne(conditional, sizeof(conditional), 0x1000, in));
+            CHECK(in.flow.kind == FlowKind::ConditionalBranch && !in.isRet && !in.isCall);
+            auto cfg = BuildCFG(conditional, sizeof(conditional), 0x1000, arm, 16);
+            CHECK(cfg.blocks.size() == 2 && cfg.blocks[0].succ.size() == 1 &&
+                  !cfg.blocks[0].isUncond && cfg.blocks[cfg.blocks[0].succ[0]].start == 0x1004);
+            conditional[3] = 0xE1; // same BX without a condition
+            CHECK(arm.decodeOne(conditional, sizeof(conditional), 0x1000, in));
+            CHECK(in.flow.kind == (source == 14 ? FlowKind::Return : FlowKind::IndirectBranch));
+            conditional[0] = static_cast<uint8_t>(0x20 | source); // conditional BXJ
+            conditional[3] = 0x01;
+            CHECK(arm.decodeOne(conditional, sizeof(conditional), 0x1000, in));
+            CHECK(in.flow.kind == FlowKind::ConditionalBranch && !in.isRet && !in.isCall);
+        }
+    }
+    for (Arch arch : {Arch::PPC, Arch::PPC64}) {
+        for (ByteOrder order : {ByteOrder::Big, ByteOrder::Little}) {
+            DecoderConfig config; config.engine = Engine::Capstone; config.arch = arch;
+            config.byteOrder = order;
+            CapstoneDisassembler dis(config);
+            for (uint32_t word : {0x4E800021u, 0x4E800421u, 0x4D820021u, 0x4D820421u}) {
+                // BLRL, BCTRL, BEQLRL, BEQCTRL: linked LR/CTR branches all call.
+                uint8_t code[8];
+                for (unsigned i = 0; i < 4; ++i) {
+                    const unsigned shift = order == ByteOrder::Big ? (3 - i) * 8 : i * 8;
+                    code[i] = static_cast<uint8_t>(word >> shift);
+                    code[i + 4] = static_cast<uint8_t>(0x4E800020u >> shift); // blr
+                }
+                Instruction in;
+                CHECK(dis.decodeOne(code, sizeof(code), 0x1000, in));
+                CHECK(in.flow.kind == FlowKind::IndirectCall && in.isCall && !in.isRet &&
+                      !HasBranchTarget(in));
+                const auto cfg = BuildCFG(code, sizeof(code), 0x1000, dis, 16);
+                CHECK(cfg.blocks.size() == 1 && cfg.blocks[0].insns.size() == 2 &&
+                      cfg.blocks[0].isReturn);
+                // Clear LK: conditional LR/CTR transfers preserve fallthrough.
+                code[order == ByteOrder::Big ? 3 : 0] &= 0xFE;
+                CHECK(dis.decodeOne(code, sizeof(code), 0x1000, in));
+                const FlowKind expected = (word & 0x01000000) ? FlowKind::ConditionalBranch :
+                    (word & 0x400) ? FlowKind::IndirectBranch : FlowKind::Return;
+                CHECK(in.flow.kind == expected && !in.isCall && !HasBranchTarget(in));
+            }
         }
     }
 

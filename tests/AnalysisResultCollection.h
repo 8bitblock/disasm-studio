@@ -40,7 +40,12 @@ struct AnalysisResultCollection : ds::AnalysisResult {
 };
 inline bool TakeAnalysis(ds::AnalysisService& service, AnalysisResultCollection& output) {
     ds::AnalysisResult result;
-    if (!service.tryTakeBulk(result)) return false;
+    do {
+        if (!service.tryTakeBulk(result)) return false;
+        // Legacy aggregate assertions collect final pass facts. Initial-layout
+        // ordering is tested through the direct publication API.
+    } while (result.has<ds::ListingAnalysisOutput>() &&
+             result.as<ds::ListingAnalysisOutput>().initial);
     if(result.has<ds::TriageAnalysisOutput>()) triage_baseline::Observe(result.as<ds::TriageAnalysisOutput>().crackmeTriage);
     output.replace(std::move(result));
     return true;

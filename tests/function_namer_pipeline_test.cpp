@@ -381,6 +381,96 @@ int main(int argc, char** argv) {
         return {};
     };
 
+    // Provenance keeps the decoded call site, target, literal, branch and return
+    // distinct. The function entry is not a substitute for the actual evidence.
+    {
+        const uint64_t at = base + 0xB00;
+        FunctionNamer n;
+        dis.bodies[at] = {dataRef(at, licenseKeyVA), callMem(at + 1, iatMemcmp),
+            op(at + 2, "test", "eax, eax"), jumpIf(at + 3, "jne", at + 5),
+            ret(at + 4), ret(at + 5)};
+        const std::vector<NamerInput> funcs = {{at, 8, false, "sub_100B00"}};
+        auto result = n.name(bin, dis, funcs, 0, importNameFor, stringRefFor).front();
+        CHECK_EQ(result.name, "licenseValidation");
+        CHECK(result.evidence.confidence == NameConfidence::Medium);
+        CHECK(!result.evidence.bodySampled);
+        CHECK(result.evidence.sampledInstructionCount == 6);
+        const auto observation = [&](NameEvidenceKind kind) -> const NameEvidenceObservation* {
+            for (const auto& item : result.evidence.observations)
+                if (item.kind == kind) return &item;
+            return nullptr;
+        };
+        const auto* reference = observation(NameEvidenceKind::StringReference);
+        CHECK(reference && reference->instructionVAValid && reference->instructionVA == at);
+        CHECK(reference && reference->relatedVAValid && reference->relatedVA == licenseKeyVA);
+        const auto* call = observation(NameEvidenceKind::ImportCall);
+        CHECK(call && call->instructionVAValid && call->instructionVA == at + 1);
+        CHECK(call && call->relatedVAValid && call->relatedVA == iatMemcmp);
+        CHECK(call && call->text == "MSVCRT.memcmp");
+        const auto* decision = observation(NameEvidenceKind::ResultCheck);
+        CHECK(decision && decision->instructionVAValid && decision->instructionVA == at + 3);
+        CHECK(decision && decision->relatedVAValid && decision->relatedVA == at + 1);
+
+        auto scattered = funcs; scattered[0].ownershipIncomplete = true;
+        result = n.name(bin, dis, scattered, 0, importNameFor, stringRefFor).front();
+        CHECK_EQ(result.name, "compare_buffer");
+        CHECK(result.evidence.bodySampled);
+        CHECK(result.evidence.confidence == NameConfidence::Low);
+
+        dis.bodies[at] = {callMem(at, iatRead), op(at + 1, "mov", "ecx, eax"),
+                         callMem(at + 2, iatRead), ret(at + 3)};
+        result = n.name(bin, dis, funcs, 0, importNameFor, stringRefFor).front();
+        const auto* returned = observation(NameEvidenceKind::ResultReturn);
+        CHECK(returned && returned->instructionVA == at + 3 && returned->instructionVAValid);
+        CHECK(returned && returned->relatedVA == at + 2 && returned->relatedVAValid);
+
+        dis.bodies[at] = {ret(at), callMem(at + 1, iatRead), dataRef(at + 2, licenseKeyVA)};
+        result = n.name(bin, dis, funcs, 0, importNameFor, stringRefFor).front();
+        CHECK(result.evidence.sampledInstructionCount == 1);
+        CHECK(!observation(NameEvidenceKind::ImportCall));
+        CHECK(!observation(NameEvidenceKind::StringReference));
+
+        dis.bodies[at] = {dataRef(at, licenseKeyVA), ret(at + 1)};
+        result = n.name(bin, dis, funcs, 0, importNameFor, stringRefFor).front();
+        CHECK(!result.guessed);
+        CHECK(result.evidence.confidence == NameConfidence::None);
+        CHECK(observation(NameEvidenceKind::StringReference));
+        auto named = funcs; named[0].name = "AnalystName";
+        result = n.name(bin, dis, named, 0, importNameFor, stringRefFor).front();
+        CHECK_EQ(result.name, "AnalystName");
+        CHECK(result.evidence.observations.empty());
+        CHECK(result.evidence.sampledInstructionCount == 0);
+    }
+
+    // VA zero is navigable, including a producing call at zero. A long body
+    // clips its displayed evidence independently from analyzed body coverage.
+    {
+        BinaryFile zeroBin;
+        CHECK(zeroBin.loadRaw(path, 0));
+        ScriptDisasm zeroDis;
+        zeroDis.bodies[0] = {callMem(0, 0xE20), ret(1)};
+        FunctionNamer n;
+        const auto importAtZero = [](uint64_t va) -> std::string {
+            return va == 0xE20 ? "KERNEL32.ReadFile" : "";
+        };
+        auto result = n.name(zeroBin, zeroDis, {{0, 2, false, "sub_0"}},
+                             0, false, false, importAtZero, {}).front();
+        CHECK(result.evidence.observations.size() == 2);
+        CHECK(result.evidence.observations[0].instructionVA == 0);
+        CHECK(result.evidence.observations[0].instructionVAValid);
+        CHECK(result.evidence.observations[1].relatedVA == 0);
+        CHECK(result.evidence.observations[1].relatedVAValid);
+        zeroDis.bodies[0].clear();
+        for (uint64_t va = 0; va < 40; ++va) zeroDis.bodies[0].push_back(callMem(va, 0xE20));
+        zeroDis.bodies[0].push_back(ret(40));
+        result = n.name(zeroBin, zeroDis, {{0, 41, false, "sub_0"}},
+                        0, false, false, importAtZero, {}).front();
+        CHECK(result.evidence.observations.size() == 32);
+        CHECK(result.evidence.evidenceTruncated);
+        CHECK(!result.evidence.bodySampled);
+        CHECK(result.evidence.sampledInstructionCount == 41);
+    }
+
     // Only instructions reachable from this function's entry may donate names.
     // Decoders can materialize dead bytes and the next function in a window;
     // ScriptDisasm intentionally ignores the byte limit to test our own bounds.

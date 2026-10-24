@@ -339,7 +339,10 @@ bool Debugger::retryPendingControlFlags() {
 }
 
 bool Debugger::setTrapFlag(uint32_t tid, bool on) {
-    return updateControlFlag(tid, TRAP_FLAG, on, on ? "enable single step" : "disable single step");
+    const bool applied = updateControlFlag(tid, TRAP_FLAG, on, on ? "enable single step" : "disable single step");
+    if (applied && on) captureMemoryAccessStep(tid);
+    else if (memoryAccessStep_.tid == tid) memoryAccessStep_ = {};
+    return applied;
 }
 
 bool Debugger::setResumeFlag(uint32_t tid) {
@@ -348,6 +351,7 @@ bool Debugger::setResumeFlag(uint32_t tid) {
 
 void Debugger::captureContext(uint32_t tid) {
     std::lock_guard<std::mutex> lk(mtx_);
+    advanceObservationLocked();
     auto it = threads_.find(tid);
     Registers r;
     const bool read = it != threads_.end() && ctxReadFull(it->second, r);

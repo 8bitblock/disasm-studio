@@ -280,6 +280,7 @@ void Debugger::serviceRegisterCommands(uint64_t controlEpoch, bool eventHeld, co
             intended.rflags = debugger_detail::CanonicalContextFlags(intended.rflags);
             work.mutation.prepare(request.thread,before,intended);
             retireCallStackLocked();
+            returnHistory_.invalidateThread(request.thread.tid);
             commandJournal_.registerDispatching(work.id);
             const auto result = work.mutation.apply(request.thread,read,write);
             work.failure = result.error;

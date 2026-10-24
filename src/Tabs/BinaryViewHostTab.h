@@ -19,6 +19,7 @@ class BinaryViewHostTab final : public ITab {
     friend struct NavigationUiFixtureAccess;
     friend struct DocumentLifecycleUiFixtureAccess;
     friend struct WorkbenchUiFixtureAccess;
+    friend struct LiveModuleLoadTestAccess;
 public:
     const char* name() const override { return "Binary View"; }
     void render(AppContext& ctx) override;

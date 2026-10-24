@@ -26,6 +26,119 @@ uint64_t HashLiveBytes(const uint8_t* bytes, size_t size) {
 }
 } // namespace
 
+
+namespace {
+
+// Match ScanStringsBuffer's printable UTF-8 / ASCII-only UTF-16LE discovery,
+// retaining only its 512-byte preview. State, not overlapping suffix scans,
+// preserves the original address of arbitrarily long runs across chunk reads.
+class StreamingLiveStrings {
+public:
+    explicit StreamingLiveStrings(std::function<void(StrResult&&)> emit)
+        : emit_(std::move(emit)) {}
+
+    void append(const uint8_t* bytes, size_t size, uint64_t base) {
+        for (size_t i = 0; i < size; ++i) {
+            narrowByte(bytes[i], base + i);
+            wideByte(bytes[i], base + i);
+        }
+    }
+    void finishSpan() {
+        finish(narrow_, false);
+        finish(wide_, true);
+        pendingCount_ = pendingSize_ = 0;
+        wideLowValid_ = false;
+    }
+
+private:
+    struct Run {
+        uint64_t start = 0;
+        size_t characters = 0;
+        std::string text;
+        bool truncated = false;
+    } narrow_, wide_;
+    std::function<void(StrResult&&)> emit_;
+    uint8_t pending_[4]{};
+    size_t pendingCount_ = 0, pendingSize_ = 0;
+    uint64_t pendingAddress_ = 0, wideLowAddress_ = 0;
+    uint8_t wideLow_ = 0;
+    bool wideLowValid_ = false;
+
+    static bool ascii(uint8_t byte) {
+        return (byte >= 0x20 && byte < 0x7f) || byte == '\t';
+    }
+    void finish(Run& run, bool wide) {
+        if (run.characters >= 4)
+            emit_({run.start, std::move(run.text), wide, run.truncated});
+        run = {};
+    }
+    static void unit(Run& run, uint64_t address, const uint8_t* bytes, size_t size) {
+        if (!run.characters) run.start = address;
+        ++run.characters;
+        if (!run.truncated && run.text.size() + size <= 512)
+            run.text.append(reinterpret_cast<const char*>(bytes), size);
+        else run.truncated = true;
+    }
+    void narrowByte(uint8_t byte, uint64_t address) {
+        if (pendingCount_) {
+            if ((byte & 0xc0) == 0x80) {
+                pending_[pendingCount_++] = byte;
+                if (pendingCount_ != pendingSize_) return;
+                uint32_t cp = pending_[0] & (pendingSize_ == 2 ? 0x1f : pendingSize_ == 3 ? 0x0f : 0x07);
+                for (size_t i = 1; i < pendingSize_; ++i) cp = (cp << 6) | (pending_[i] & 0x3f);
+                const bool valid = cp >= (pendingSize_ == 2 ? 0x80u : pendingSize_ == 3 ? 0x800u : 0x10000u) &&
+                    cp >= 0xa0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
+                if (valid) unit(narrow_, pendingAddress_, pending_, pendingSize_);
+                else finish(narrow_, false);
+                pendingCount_ = pendingSize_ = 0;
+                return;
+            }
+            // The incomplete unit is a separator; reconsider this byte so an
+            // ASCII character after an invalid lead can begin the next run.
+            pendingCount_ = pendingSize_ = 0;
+            finish(narrow_, false);
+        }
+        if (ascii(byte)) unit(narrow_, address, &byte, 1);
+        else if (byte >= 0xc2 && byte <= 0xf4) {
+            pending_[0] = byte; pendingCount_ = 1; pendingAddress_ = address;
+            pendingSize_ = byte <= 0xdf ? 2 : byte <= 0xef ? 3 : 4;
+        } else finish(narrow_, false);
+    }
+    void wideByte(uint8_t byte, uint64_t address) {
+        if (wideLowValid_) {
+            wideLowValid_ = false;
+            if (!byte) { unit(wide_, wideLowAddress_, &wideLow_, 1); return; }
+            finish(wide_, true);
+        }
+        if (ascii(byte)) {
+            wideLow_ = byte; wideLowAddress_ = address; wideLowValid_ = true;
+        } else finish(wide_, true);
+    }
+};
+
+} // namespace
+
+std::string FormatLiveStringsStatus(const LiveScanResult& result) {
+    if (!result.complete)
+        return result.error.empty() ? "Live string scan did not complete."
+            : "Live string scan failed: " + result.error;
+    std::string status = std::to_string(result.strings.size()) + " string(s); " +
+        std::to_string(result.scannedBytes) + " of " + std::to_string(result.requestedBytes) +
+        " requested byte(s) read; " + std::to_string(result.completedRanges) + " of " +
+        std::to_string(result.requestedRanges) + " range(s) processed; " +
+        std::to_string(result.readAttempts) + " read attempt(s)";
+    if (result.truncated) status += "; partial coverage: scan limit reached";
+    if (result.scannedBytes < result.attemptedBytes)
+        status += "; partial coverage: " + std::to_string(result.attemptedBytes - result.scannedBytes) +
+            " unreadable byte(s)";
+    if (result.partialChunks || result.unreadableChunks)
+        status += "; " + std::to_string(result.partialChunks) + " short read(s), " +
+            std::to_string(result.unreadableChunks) + " zero-byte read(s), including retries";
+    if (!result.scopeWarning.empty()) status += "; " + result.scopeWarning;
+    if (!result.coverageComplete()) status += ". Missing strings remain unknown.";
+    return status;
+}
+
 std::string FormatLiveXrefStatus(const LiveScanResult& result) {
     if (!result.complete)
         return result.error.empty() ? "Live reference search failed. Refresh to retry."
@@ -537,6 +650,87 @@ void LiveScanService::runJob(const Job& job) {
 
     std::vector<uint8_t> buf;
     size_t scanned = 0;
+
+    if (job.kind == LiveKind::Strings) {
+        constexpr size_t chunkBytes = 64 * 1024;
+        constexpr size_t pageBytes = 4096;
+        for (const LiveRange& range : job.ranges) {
+            if (!range.size) continue;
+            if (range.size - 1 > UINT64_MAX - range.base ||
+                range.size > UINT64_MAX - res.requestedBytes) {
+                res.error = "live string scan range inventory overflows the address space";
+                publish(std::move(res));
+                return;
+            }
+            ++res.requestedRanges;
+            res.requestedBytes += range.size;
+        }
+        buf.resize(chunkBytes);
+        std::unordered_set<uint64_t> stringAddresses;
+        StreamingLiveStrings strings([&](StrResult&& value) {
+            if (stringAddresses.contains(value.address)) return;
+            // Only an additional distinct candidate proves an omitted result.
+            // Retain caller range priority (the UI supplies its main image first).
+            if (res.strings.size() == job.strCap) { res.truncated = true; return; }
+            stringAddresses.insert(value.address);
+            res.strings.push_back(std::move(value));
+        });
+        auto read = [&](uint64_t address, uint8_t* destination, size_t wanted) {
+            ++res.readAttempts;
+            const size_t got = (std::min)(job.reader(address, destination, wanted), wanted);
+            if (!got) ++res.unreadableChunks;
+            else if (got < wanted) ++res.partialChunks;
+            return got;
+        };
+        for (size_t r = 0; r < job.ranges.size(); ++r) {
+            if (superseded()) return;
+            const LiveRange& range = job.ranges[r];
+            if (!range.size) continue;
+            uint64_t offset = 0;
+            while (offset < range.size && res.attemptedBytes < job.byteCap) {
+                if (superseded()) return;
+                const size_t wanted = static_cast<size_t>((std::min<uint64_t>)({
+                    chunkBytes, range.size - offset, job.byteCap - res.attemptedBytes}));
+                const uint64_t address = range.base + offset;
+                res.attemptedBytes += wanted;
+                size_t got = read(address, buf.data(), wanted);
+                if (superseded()) return;
+                if (got) strings.append(buf.data(), got, address);
+                res.scannedBytes += got;
+                size_t covered = got;
+                // A bulk read may return zero across a single inaccessible page.
+                // Retry each remaining page segment once, then explicitly break
+                // text continuity across any still-missing bytes.
+                while (covered < wanted) {
+                    if (superseded()) return;
+                    const uint64_t at = address + covered;
+                    const size_t piece = (std::min)(wanted - covered,
+                        pageBytes - static_cast<size_t>(at & (pageBytes - 1)));
+                    got = read(at, buf.data(), piece);
+                    if (superseded()) return;
+                    if (got) strings.append(buf.data(), got, at);
+                    res.scannedBytes += got;
+                    if (got < piece) strings.finishSpan();
+                    covered += piece;
+                }
+                offset += wanted;
+                if (res.truncated) break;
+            }
+            strings.finishSpan(); // distinct supplied ranges never invent one string
+            if (offset == range.size) ++res.completedRanges;
+            progCur_.store(static_cast<uint32_t>((std::min<size_t>)(r + 1, UINT32_MAX)),
+                std::memory_order_relaxed);
+            if (res.truncated || res.attemptedBytes >= job.byteCap) break;
+        }
+        if (superseded()) return;
+        if (res.attemptedBytes < res.requestedBytes) res.truncated = true;
+        std::sort(res.strings.begin(), res.strings.end(), [](const StrResult& a, const StrResult& b) {
+            return a.address != b.address ? a.address < b.address : a.wide < b.wide;
+        });
+        res.complete = true;
+        publish(std::move(res));
+        return;
+    }
 
     if (job.kind == LiveKind::Pattern) {
         if (job.pattern.empty() || job.pattern.mask.size() != job.pattern.size()) {

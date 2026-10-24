@@ -127,7 +127,7 @@ void ds::CortexUiFixtureAccess::checkCortexDocumentReuse(const std::string& base
         wait(tab);
         CHECK(!tab.analyzed_); // changed owner revision retires an in-flight clone
     }
-    
+
     std::printf("Cortex document reuse: %s (%d new failure(s))\n",
         failures == failuresBefore ? "passed" : "FAILED", failures - failuresBefore);
 }
@@ -295,6 +295,33 @@ void ds::CortexUiFixtureAccess::checkCortexProductionUi(const std::string& path)
     CHECK(tab.input_[0] == 0);
     CHECK(!tab.chat_.back().second.empty());
 
+    // Field answers retain exact clickable instruction locations, including
+    // FILE zero, and do not rerun matching for every painted chat row.
+    BehaviorFact field;
+    field.functionVA = 0; field.instructionVA = 0; field.instructionValid = true;
+    field.subject = "logic.zen_ball"; field.value = "1";
+    field.operation = BehaviorFieldOperation::Assign;
+    tab.behaviorFacts_.facts = {field};
+    tab.behaviorFacts_.scope = "One synthetic named field operation.";
+    tab.chat_.clear();
+    tab.chatBehaviorLinks_.clear();
+    submit("what sets zenball?");
+    paint(true);
+    CHECK(tab.chat_.size() == 1 && tab.chatBehaviorLinks_.size() == 1);
+    CHECK(tab.chatBehaviorLinks_[0] == std::vector<size_t>{0});
+    CHECK(visibleText.find("Sets logic.zen_ball to 1") != std::string::npos);
+    CHECK(visibleText.find("Show FILE:0x0") != std::string::npos);
+    if (ImGuiWindow* history = windowWith("cx_chatlog")) {
+        const int first = 0;
+        const ImGuiID questionSeed = ImHashData(&first, sizeof(first), history->IDStack.back());
+        const ImGuiID factSeed = ImHashData(&first, sizeof(first), questionSeed);
+        ctx.requestedGoto = {};
+        ImGui::FocusWindow(history);
+        ImGui::ActivateItemByID(ImHashStr("Show FILE:0x0", 0, factSeed));
+        paint();
+        CHECK(ctx.requestedGoto.valid() && ctx.requestedGoto.va() == 0 && ctx.requestedGoto.addressSpace() == DocumentAddressSpace::File);
+    } else CHECK(false);
+
     for (const auto palette : {theme::ThemeId::Midnight, theme::ThemeId::Light, theme::ThemeId::Axiom}) {
         for (const float scale : {1.0f, 1.5f, 2.0f}) {
             theme::SetUiScale(scale);
@@ -328,4 +355,44 @@ void ds::CortexUiFixtureAccess::checkCortexProductionUi(const std::string& path)
     CHECK(directPane("cx_hi") == nullptr);
     ImGui::ClearActiveID();
     ImGui::ClosePopupsOverWindow(nullptr, false);
+
+    // End-to-end: the real Cortex worker must decode the analyst-bound field;
+    // injecting BehaviorReport into the UI alone would miss a broken pipeline.
+    {
+        const std::string typedPath = path + ".cortex-field.raw";
+        const unsigned char code[] = {0xC6, 0x43, 0x08, 0x01, 0xC3}; // mov byte [rbx+8],1; ret
+        { std::ofstream file(typedPath, std::ios::binary); file.write(reinterpret_cast<const char*>(code), sizeof(code)); }
+        AppContext typedContext;
+        featureLoadRaw(typedContext, typedPath);
+        auto types = typedContext.staticProject().typeRegistry;
+        auto commitTypes = [&] { CHECK(typedContext.editStaticTypes(typedContext.staticDocumentEditTicket(), ReplaceDocumentTypeMetadata{types}, "authored types").applied()); };
+        TypeDefinition byte; byte.id = 1; byte.name = "u8"; byte.sizeBytes = 1;
+        TypeDefinition logic; logic.id = 2; logic.name = "Logic"; logic.kind = TypeKind::Structure; logic.sizeBytes = 16;
+        logic.fields.push_back({1, "zen_ball", 1, 8});
+        TypeDefinition pointer; pointer.id = 3; pointer.name = "LogicPtr";
+        pointer.kind = TypeKind::Pointer; pointer.sizeBytes = 8; pointer.targetType = 2;
+        types.types = {byte, logic, pointer};
+        TypeBinding binding; binding.id = 1; binding.functionVA = 0;
+        binding.kind = TypeBindingKind::RegisterValue; binding.location = "rbx";
+        binding.typeId = 3; binding.name = "logic";
+        types.bindings.push_back(binding);
+        CHECK(ValidateTypeRegistry(types)); commitTypes();
+        CortexTab actual;
+        featureFrame([&] { actual.render(typedContext); });
+        actual.analyze(typedContext);
+        const ULONGLONG deadline = GetTickCount64() + 10000;
+        while (!actual.analyzed_ && GetTickCount64() < deadline) {
+            featureFrame([&] { actual.render(typedContext); });
+            Sleep(2);
+        }
+        CHECK(actual.analyzed_);
+        CHECK(actual.behaviorFacts_.analyzedFunctions == 1);
+        CHECK(!actual.behaviorFacts_.facts.empty());
+        actual.ask(typedContext, "what sets zenball?");
+        CHECK(!actual.chat_.empty());
+        if (!actual.chat_.empty()) CHECK(actual.chat_.back().second.find("Sets logic.zen_ball to 1") != std::string::npos);
+        types.types[1].fields[0].name = "renamed_zen_ball"; commitTypes();
+        featureFrame([&] { actual.render(typedContext); });
+        CHECK(!actual.analyzed_); // type-name edits retire the old answers
+    }
 }

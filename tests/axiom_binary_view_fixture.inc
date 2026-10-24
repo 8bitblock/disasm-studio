@@ -581,8 +581,8 @@ void ds::WorkbenchUiFixtureAccess::checkAxiomBinaryView(const std::string& path)
     CHECK(text.find("Continue") == std::string::npos && text.find("Step into") == std::string::npos);
     CHECK(text.find("LIVE address") == std::string::npos);
 
-    // A retained live frame may offer a flag hint, but cannot claim a freshly
-    // verified outcome. Both flag values use the actual live row renderer.
+    // Explicit historical rendering retains the authored rows and labels the
+    // captured flags. It grants no native action or current-branch authority.
     const uint8_t branchBytes[] = {0x75, 0x02, 0x90, 0x90, 0xC3};
     live.regs.rip = kTarget;
     LiveListingFixtureAccess::historical(*f.tab,f.ctx.staticDisassembler()->disassemble(branchBytes,sizeof(branchBytes),kTarget,16));
@@ -595,9 +595,13 @@ void ds::WorkbenchUiFixtureAccess::checkAxiomBinaryView(const std::string& path)
             ImGui::LogToBuffer();
             LiveListingFixtureAccess::renderHistorical(*f.tab,f.ctx,live,kTarget);
             text = GImGui->LogBuffer.c_str(); ImGui::LogFinish();
-        }, "Axiom captured flags QA", ImVec2(1440, 600));
-        CHECK(text.find(zero ? "Captured flags: condition false" : "Captured flags: condition true") != std::string::npos);
+        }, "Axiom synthetic live cache QA", ImVec2(1440, 600));
+        CHECK(text.find(zero ? "Captured flags: condition false" :
+                              "Captured flags: condition true") != std::string::npos);
         CHECK(text.find("Jump will") == std::string::npos);
+        Instruction rejected;
+        std::string rejection;
+        CHECK(!f.tab->liveInstructionForCopy(f.ctx, live, kTarget, rejected, rejection));
     }
     f.tab->setStaticCursor(ds::ImageVA{kTarget});
 
@@ -605,6 +609,7 @@ void ds::WorkbenchUiFixtureAccess::checkAxiomBinaryView(const std::string& path)
         Fixture pseudo(path);
         pseudo.tab->functions_ = {{kTarget, "authored_long_line", 32}};
         ++pseudo.tab->functionsGen_; pseudo.tab->funcIndexDirty_ = true;
+        pseudo.tab->refreshTypeAnnotations(pseudo.ctx);
         StaticDecompileUiFixtureAccess::ownership(*pseudo.tab,pseudo.ctx,true);
         // Paired assembly now uses the retained analysis result, so this layout
         // fixture supplies its decoded FILE instructions alongside the long line.
@@ -841,6 +846,114 @@ void ds::WorkbenchUiFixtureAccess::checkAxiomBinaryView(const std::string& path)
     theme::ApplyTheme(originalTheme);
 }
 
+// Run after the default-font fixtures: rebuild the production atlas exactly as
+// the host does when zoom or monitor DPI changes, without navigating again.
+float ds::DebuggerViewUiFixtureAccess::listingViewportHeight(const ListingTopologyController& value) {
+    return value.viewportRowHeight_;
+}
+uint64_t ds::DebuggerViewUiFixtureAccess::listingViewportAnchor(const ListingTopologyController& value) {
+    return value.listingViewportAnchorVA_;
+}
+static void checkListingScaleViewport(const std::string& path) { ds::WorkbenchUiFixtureAccess::checkListingScaleViewport(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkListingScaleViewport(const std::string& path) {
+    ImGuiIO& io = ImGui::GetIO();
+    const float oldScale = theme::UiScale();
+    const float oldFontScale = io.FontGlobalScale;
+    const auto oldTheme = theme::CurrentTheme();
+    ImGui::ClosePopupsOverWindow(nullptr, false);
+    ImGui::ClearActiveID();
+    ImGui::FocusWindow(nullptr);
+    io.ClearInputKeys(); io.ClearInputMouse();
+    auto applyScale = [&](float scale) {
+        io.FontGlobalScale = 1.0f;
+        ui::LoadFonts(scale);
+        unsigned char* pixels = nullptr; int width = 0, height = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+        CHECK(pixels && width > 0 && height > 0);
+        theme::SetUiScale(scale);
+        theme::ApplyTheme(theme::ThemeId::Midnight);
+    };
+    applyScale(1.0f);
+    Fixture f(path);
+    ImGuiID tableId = 0;
+    auto paint = [&] {
+        frame([&] {
+            tableId = ImGui::GetID("asm_full");
+            f.tab->renderAssemblyFull(f.ctx);
+        }, "FILE listing scale viewport QA", ImVec2(1200, 700));
+        CHECK(GImGui->ErrorCountCurrentFrame == 0);
+    };
+    auto settle = [&] { paint(); paint(); paint(); };
+    auto table = [&] { return ImGui::TableFindByID(tableId); };
+    auto visible = [&](uint64_t address) {
+        const ImGuiTable* t = table();
+        if (!t || !t->InnerWindow) return false;
+        const float top = t->InnerWindow->InnerClipRect.Min.y +
+                          t->InstanceDataFirst.LastTopHeadersRowHeight;
+        for (const auto& row : f.tab->asmFlow_)
+            if (row.addr == address && row.y >= top &&
+                row.y < t->InnerWindow->InnerClipRect.Max.y) return true;
+        return false;
+    };
+    auto firstVisible = [&] {
+        for (const auto& row : f.tab->asmFlow_)
+            if (visible(row.addr)) return row.addr;
+        CHECK(false && "FILE listing has no visible instruction");
+        return UINT64_MAX;
+    };
+    settle();
+    const auto history = f.tab->navigation_->backStack();
+    for (float scale : {1.5f, 0.75f, 1.35f, 1.0f}) {
+        const uint64_t anchor = firstVisible();
+        const float previousHeight = DebuggerViewUiFixtureAccess::listingViewportHeight(f.tab->listingTopology_);
+        applyScale(scale);
+        settle();
+        CHECK(DebuggerViewUiFixtureAccess::listingViewportHeight(f.tab->listingTopology_) != previousHeight);
+        CHECK(visible(anchor));
+        CHECK(f.tab->cursorVA_ == kTarget);
+        CHECK(f.tab->navigation_->backStack() == history);
+        CHECK(f.tab->asmFlow_.size() < 128);
+        CHECK(f.tab->listingTopology_.pages().size() <= ListingTopologyLimits{}.pages);
+        const uint64_t settledAnchor = firstVisible();
+        settle();
+        CHECK(firstVisible() == settledAnchor); // no deferred snap-back
+    }
+    // A normal wheel pan after zoom still changes the viewport without moving
+    // the selection. The next scale change preserves that panned address.
+    ImGuiTable* t = table();
+    CHECK(t && t->InnerWindow);
+    if (t && t->InnerWindow) {
+        const uint64_t beforePan = firstVisible();
+        io.AddMousePosEvent(t->InnerWindow->InnerClipRect.Min.x + 220,
+                            t->InnerWindow->InnerClipRect.Min.y + 180);
+        paint();
+        io.AddMouseWheelEvent(0.0f, -12.0f);
+        settle();
+        const uint64_t panned = firstVisible();
+        CHECK(panned > beforePan);
+        CHECK(f.tab->cursorVA_ == kTarget);
+        applyScale(1.5f);
+        settle();
+        CHECK(visible(panned));
+    }
+    // Explicit navigation on the same frame wins over scale recovery and does
+    // not snap back to the prior viewport on a subsequent frame.
+    const uint64_t destination = kTarget + 0x6000;
+    applyScale(0.75f);
+    f.tab->navigateTo(ImageVA{destination});
+    settle();
+    CHECK(f.tab->cursorVA_ == destination);
+    CHECK(visible(destination));
+    settle();
+    CHECK(visible(destination));
+    applyScale(oldScale);
+    io.FontGlobalScale = oldFontScale;
+    theme::ApplyTheme(oldTheme);
+    io.ClearInputKeys(); io.ClearInputMouse();
+    ImGui::ClearActiveID();
+}
+
 // Optional visual QA: real production frames, authored file bytes and retained
 // synthetic debugger observations. These images never imply a real attachment.
 static void captureAxiomBinaryView(const std::string& fixtureArgument0, const std::string& captureDirectory) { return ds::WorkbenchUiFixtureAccess::captureAxiomBinaryView(fixtureArgument0, captureDirectory); }
@@ -938,7 +1051,7 @@ void ds::WorkbenchUiFixtureAccess::captureAxiomBinaryView(const std::string& fix
         capture("binary-shell-midnight-900");
         theme::ApplyTheme(theme::ThemeId::Axiom);
         ctx.staticAnalysis().cancelAndWaitIdle();
-        
+
     }
 
     Fixture f(samplePath.string());
@@ -998,6 +1111,40 @@ void ds::WorkbenchUiFixtureAccess::captureAxiomBinaryView(const std::string& fix
         capture(palette == theme::ThemeId::Midnight ? "binary-reference-saved-file-midnight-1440"
                                                    : "binary-reference-saved-file-light-1440");
     }
+    // Review the unchanged compact composition using the same applied font and
+    // metric scaling as the host, including both supported zoom endpoints.
+    const float captureScale = theme::UiScale();
+    const int captureZoom = theme::UiZoomPercent();
+    struct CaptureScaleCase { int zoom; float dpi; float width; };
+    for (const auto scaling : {CaptureScaleCase{100, 1.0f, 900},
+                               CaptureScaleCase{150, 1.0f, 1440},
+                               CaptureScaleCase{75, 2.0f, 1440},
+                               CaptureScaleCase{90, 1.5f, 1440}}) {
+        const uint64_t anchor = DebuggerViewUiFixtureAccess::listingViewportAnchor(f.tab->listingTopology_);
+        const float scale = scaling.dpi * scaling.zoom / 100.0f;
+        theme::SetUiZoomPercent(scaling.zoom);
+        theme::SetUiScale(scale);
+        ui::LoadFonts(scale);
+        unsigned char* pixels = nullptr; int width = 0, height = 0;
+        ImGui::GetIO().Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+        CHECK(pixels && width > 0 && height > 0);
+        size = ImVec2(scaling.width, 900);
+        for (const auto palette : {theme::ThemeId::Midnight, theme::ThemeId::Light}) {
+            theme::ApplyTheme(palette); settle();
+            CHECK(std::any_of(f.tab->asmFlow_.begin(), f.tab->asmFlow_.end(),
+                [&](const auto& row) { return row.addr == anchor; }));
+            char name[128];
+            std::snprintf(name, sizeof(name), "binary-review-%s-%.0f-zoom%d-dpi%.0f",
+                palette == theme::ThemeId::Midnight ? "midnight" : "light",
+                scaling.width, scaling.zoom, scaling.dpi * 100);
+            capture(name);
+        }
+    }
+    theme::SetUiZoomPercent(captureZoom);
+    theme::SetUiScale(captureScale);
+    ui::LoadFonts(captureScale);
+    unsigned char* restoredPixels = nullptr; int restoredWidth = 0, restoredHeight = 0;
+    ImGui::GetIO().Fonts->GetTexDataAsRGBA32(&restoredPixels, &restoredWidth, &restoredHeight);
     theme::ApplyTheme(theme::ThemeId::Axiom);
     size = ImVec2(1920, 1200);
     f.ctx.navigatorOptionalMask = 0;

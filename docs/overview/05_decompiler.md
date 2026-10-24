@@ -289,6 +289,59 @@ masked for `0xCC` breakpoints and decodes with the debuggee-bitness decoder.
   user renames, imports, and string literals, so renaming a function in the
   listing immediately improves the pseudocode (`decompVA_ = 0` invalidation).
 
+### Python source presentation
+
+The Python language choice uses `DecompileToPython` to turn the cached pseudo-C
+into readable Python pseudocode. For example:
+
+```cpp
+std::string stringsss = "this is some text";
+const std::string &message = stringsss;
+auto count{7};
+```
+
+```python
+stringsss = "this is some text"
+message = stringsss
+count = 7
+```
+
+- Qualified types, nested template types, scalar declarations, references and
+  `auto` lose their declaration syntax while retaining names and initializers.
+  Multiple initialized locals become separate assignments in evaluation order.
+- Ordinary literal-only `std::string text("hello")` and `text{"hello"}` become
+  `text = "hello"`. Other constructors stay explicit, such as
+  `std.string(3, 'x')` and `Widget(7)`; these are pseudocode calls, not Python
+  standard-library functions. Embedded-NUL string construction retains its
+  native constructor rather than silently changing the string length. Other
+  object brace initializers use `list_init("Type", [values])` to keep their
+  distinct constructor-selection meaning visible.
+- Comments become `#` comments; quoted URLs, punctuation and escapes stay in
+  the value. Arrays with explicit aggregate values display as lists. Direct
+  `auto value{7}` stays scalar, while `auto values = {7}` becomes a list.
+- Each resulting line retains its source instruction origin, including multiple
+  assignments from one declaration and a valid instruction address of zero.
+  The cached C output, diagnostics and completeness are unchanged.
+
+This is a presentation transform, not general C++ compilation or recovery of
+original source names and object layouts from a stripped binary. Unknown scalar
+locals gain no invented value, and native width/memory/control-flow intrinsics
+remain when ordinary Python would hide the operation's meaning.
+
+Run `tests/run_core_tests.ps1 decompiler_python_test` to build the text and mapping
+regressions, then `py tests/decompiler_python_source_execution_test.py <test.exe>`
+with the resulting executable to parse and execute the fixed generated fixtures.
+
+### Readable display formatting
+
+The full, split and live pseudocode views default to **Beautify**, with readable
+spacing/indentation, long-expression wrapping and theme-aware syntax colors.
+Python keeps four-space blocks and familiar argument spacing; pseudo-C keeps its
+braces and statements. The toggle restores the raw layout, and copying follows
+the displayed text. Formatting preserves source origins (including valid VA
+zero), diagnostics and the unchanged pseudo-C cache. See
+[code beautification](../CODE_BEAUTIFICATION.md) for mapping and verification.
+
 ### Performance characteristics
 
 All passes are near-linear in instruction count for typical functions: dominators

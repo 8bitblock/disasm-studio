@@ -54,6 +54,172 @@ static const StringActionTraceCandidate* at(const StringActionTraceResult& resul
     for (const auto& candidate : result.candidates) if (candidate.instructionVA == va) return &candidate;
     return nullptr;
 }
+static const StringActionTraceLead* leadAt(const StringActionTraceResult& result, uint64_t va,
+                                          StringActionLeadRole role) {
+    for (const auto& lead : result.leads) if (lead.instructionVA == va && lead.role == role) return &lead;
+    return nullptr;
+}
+
+static void behaviorLeads() {
+    // A label and scalar passed to a routine can be formatting/setup data.
+    // Preserve the observable setup while refusing to assign an ID or trigger.
+    auto scalar = op(0x1000, "push", {immediate(7)});
+    scalar.length = 2; scalar.bytes = "6A 07"; scalar.operands = "7";
+    auto label = op(0x1002, "push", {immediate(0x9000)});
+    label.length = 5; label.bytes = "68 00 90 00 00"; label.operands = "0x9000";
+    auto consume = call(0x1007, 0x2000); consume.length = 5; consume.bytes = "E8 F4 0F 00 00";
+    auto scene = function(0x1000, {block({scalar, label, consume, ret(0x100c)})});
+    for (const char* text : {"ZenBall", "warning", "Enabled", "fast forward", "network profile"}) {
+        const auto report = TraceStringActions({scene}, Arch::X86, 0x9000, text);
+        CHECK(report.valid && report.candidates.empty() && !report.instructionSeed);
+        const auto* input = leadAt(report, 0x1000, StringActionLeadRole::Argument);
+        const auto* reference = leadAt(report, 0x1002, StringActionLeadRole::Reference);
+        const auto* invoke = leadAt(report, 0x1007, StringActionLeadRole::Call);
+        CHECK(input && input->relatedTargetValid && input->relatedTarget == 0x1007);
+        CHECK(input && input->decoded.bytes == "6A 07" && input->signatureContext.size() == 4);
+        CHECK(input && input->evidence.find("not a proved") != std::string::npos);
+        CHECK(reference && reference->relatedTargetValid && reference->relatedTarget == 0x1007);
+        CHECK(invoke && invoke->relatedTargetValid && invoke->relatedTarget == 0x2000);
+    }
+
+    // An arbitrary selected instruction/call is a valid starting point, with
+    // no string xrefs and no string-dependent interpretation.
+    auto report = TraceStringActions({scene}, Arch::X86, 0x1000, "push 7", {}, true);
+    CHECK(report.valid && report.instructionSeed);
+    CHECK(leadAt(report, 0x1000, StringActionLeadRole::Argument));
+    report = TraceStringActions({scene}, Arch::X86, 0x1007, "call", {}, true);
+    CHECK(report.valid && leadAt(report, 0x1002, StringActionLeadRole::Argument));
+    report = TraceStringActions({scene}, Arch::X86, 0x1003, "middle of instruction", {}, true);
+    CHECK(!report.valid && report.leads.empty());
+
+    // The decode snapshot retains signed immediate width, without turning a
+    // push's encoded immediate into an invented semantic selector value.
+    auto negative = scalar;
+    negative.typedOperands[0].widthBits = 8;
+    negative.typedOperands[0].immediate = 0xff;
+    negative.typedOperands[0].immediateSigned = true;
+    scene.graph.blocks[0].insns[0] = negative;
+    report = TraceStringActions({scene}, Arch::X86, 0x9000, "warning");
+    const auto* input = leadAt(report, 0x1000, StringActionLeadRole::Argument);
+    CHECK(input && input->decoded.typedOperands[0].immediateSigned && input->decoded.typedOperands[0].widthBits == 8);
+
+    // Destination metadata on indirect calls must not bless a stale target.
+    scene.graph.blocks[0].insns[2].flow.kind = FlowKind::IndirectCall;
+    report = TraceStringActions({scene}, Arch::X86, 0x9000, "warning");
+    const auto* invoke = leadAt(report, 0x1007, StringActionLeadRole::Call);
+    CHECK(invoke && !invoke->relatedTargetValid);
+    CHECK(leadAt(report, 0x1000, StringActionLeadRole::Argument));
+
+    // Conditions before the label survive, but the opposite conditional arm
+    // is neither a related operation nor a sibling input to the message call.
+    auto compare = op(0x3000, "cmp", {memory("rbx", OperandAccess::Read), immediate(0)});
+    auto branch = op(0x3001, "jle"); branch.flow.kind = FlowKind::ConditionalBranch;
+    branch.flow.directTargetValid = true; branch.flow.directTarget = 0x3040;
+    auto tested = function(0x3000, {block({compare, branch}, {1, 2}),
+        block({op(0x3010, "push", {immediate(7)}), op(0x3011, "push", {immediate(0x9000)}),
+            call(0x3012, 0x5000), ret(0x3013)}),
+        block({op(0x3040, "push", {immediate(42)}), call(0x3041, 0x6000), ret(0x3042)})});
+    report = TraceStringActions({tested}, Arch::X86, 0x9000, "warning");
+    CHECK(leadAt(report, 0x3000, StringActionLeadRole::Condition));
+    CHECK(leadAt(report, 0x3001, StringActionLeadRole::Condition));
+    CHECK(!leadAt(report, 0x3040, StringActionLeadRole::Argument));
+    CHECK(!leadAt(report, 0x3041, StringActionLeadRole::Call));
+    const auto* conditionLead = leadAt(report, 0x3001, StringActionLeadRole::Condition);
+    CHECK(conditionLead && conditionLead->relatedTargetValid && conditionLead->relatedTarget == 0x3040);
+    CHECK(conditionLead && conditionLead->signatureContext.size() == 1);
+
+    // A state load before TEST/branch is itself a useful inspection site. The
+    // route does not prove a data dependency, field name or activation value.
+    auto stateLoad = op(0x5000, "mov", {reg("eax", OperandAccess::Write), memory("esi", OperandAccess::Read)});
+    auto stateTest = op(0x5001, "test", {reg("eax", OperandAccess::Read), reg("eax", OperandAccess::Read)});
+    auto stateBranch = branch; stateBranch.address = 0x5002; stateBranch.flow.directTarget = 0x5040;
+    auto stateRoute = function(0x5000, {block({stateLoad, stateTest, stateBranch}, {1, 2}),
+        block({op(0x5010, "push", {immediate(0x9000)}), call(0x5011, 0x6000), ret(0x5012)}),
+        block({op(0x5040, "mov", {reg("eax", OperandAccess::Write), memory("edi", OperandAccess::Read)}), ret(0x5041)})});
+    report = TraceStringActions({stateRoute}, Arch::X86, 0x9000, "enabled");
+    const auto* read = leadAt(report, 0x5000, StringActionLeadRole::MemoryRead);
+    CHECK(read && !read->relatedTargetValid && read->decoded.typedOperands[1].baseRegister == "esi");
+    CHECK(read && read->evidence.find("remain unproved") != std::string::npos);
+    CHECK(leadAt(report, 0x5001, StringActionLeadRole::Condition));
+    CHECK(!leadAt(report, 0x5040, StringActionLeadRole::MemoryRead));
+    CHECK(!leadAt(TraceStringActions({tested}, Arch::X86, 0x9000, "warning"), 0x3000, StringActionLeadRole::MemoryRead));
+    for (const auto& excluded : {
+        op(0x5000, "lea", {reg("eax", OperandAccess::Write), memory("esi", OperandAccess::Read)}),
+        op(0x5000, "mov", {reg("eax", OperandAccess::Write), memory("esp", OperandAccess::Read)}),
+        op(0x5000, "mov", {reg("eax", OperandAccess::Write), memory("ebp", OperandAccess::Read)}),
+        op(0x5000, "push", {memory("esi", OperandAccess::Read)}),
+        op(0x5000, "mov", {reg("eax", OperandAccess::Write), memory("esi", OperandAccess::Read, 0)})}) {
+        stateRoute.graph.blocks[0].insns[0] = excluded;
+        report = TraceStringActions({stateRoute}, Arch::X86, 0x9000, "enabled");
+        CHECK(!leadAt(report, 0x5000, StringActionLeadRole::MemoryRead));
+    }
+    // Thread-relative loads are observations, never absolute address claims.
+    stateLoad.typedOperands[1].segmentRegister = "fs";
+    stateRoute.graph.blocks[0].insns[0] = stateLoad;
+    report = TraceStringActions({stateRoute}, Arch::X86, 0x9000, "enabled");
+    read = leadAt(report, 0x5000, StringActionLeadRole::MemoryRead);
+    CHECK(read && !read->relatedTargetValid);
+
+    // Register producers need an unchanged full register family until the call.
+    auto regLabel = op(0x4000, "mov", {reg("ecx", OperandAccess::Write), immediate(0x9000)});
+    auto regScalar = op(0x4001, "mov", {reg("edx", OperandAccess::Write), immediate(7)});
+    auto regScene = function(0x4000, {block({regLabel, regScalar, call(0x4002, 0), ret(0x4003)})});
+    report = TraceStringActions({regScene}, Arch::X64, 0x9000, "warning");
+    CHECK(leadAt(report, 0x4000, StringActionLeadRole::Argument));
+    CHECK(leadAt(report, 0x4001, StringActionLeadRole::Argument));
+    invoke = leadAt(report, 0x4002, StringActionLeadRole::Call);
+    CHECK(invoke && invoke->relatedTargetValid && invoke->relatedTarget == 0);
+    for (const auto& clobber : {
+        op(0x4001, "mov", {reg("cl", OperandAccess::Write, 8), immediate(2)}),
+        op(0x4001, "xor", {reg("ecx", OperandAccess::ReadWrite), reg("ecx", OperandAccess::Read)}),
+        op(0x4001, "mov", {memory("rsp", OperandAccess::Write), immediate(1)}),
+        op(0x4001, "add", {reg("rsp", OperandAccess::ReadWrite, 64), immediate(8)}),
+        op(0x4001, "unknown")}) {
+        regScene.graph.blocks[0].insns[1] = clobber;
+        report = TraceStringActions({regScene}, Arch::X64, 0x9000, "warning");
+        CHECK(!leadAt(report, 0x4000, StringActionLeadRole::Argument));
+        const auto* reference = leadAt(report, 0x4000, StringActionLeadRole::Reference);
+        CHECK(reference && !reference->relatedTargetValid);
+    }
+    // An intervening call or basic-block gap never associates two setup sites.
+    regScene.graph.blocks[0].insns[1] = call(0x4001, 0x6000);
+    report = TraceStringActions({regScene}, Arch::X64, 0x9000, "warning");
+    const auto* reference = leadAt(report, 0x4000, StringActionLeadRole::Reference);
+    CHECK(reference && reference->relatedTarget == 0x4001);
+    regScene = function(0x4000, {block({regLabel}, {1}), block({call(0x4001, 0x6000), ret(0x4002)})});
+    report = TraceStringActions({regScene}, Arch::X64, 0x9000, "warning");
+    CHECK(!leadAt(report, 0x4000, StringActionLeadRole::Argument));
+
+    // VA zero, bounded snapshots, cancellation and lead truncation are explicit.
+    auto zero = function(0, {block({op(0, "push", {immediate(0)}), call(1, 0), ret(2)})});
+    report = TraceStringActions({zero}, Arch::X86, 0, "label");
+    CHECK(report.valid && leadAt(report, 0, StringActionLeadRole::Argument));
+    report = TraceStringActions({zero}, Arch::X86, 0, "push", {}, true);
+    CHECK(report.valid && report.instructionSeed);
+    std::vector<Instruction> sequence{op(0x7000, "push", {immediate(0x9000)})};
+    for (uint64_t i = 1; i < 20; ++i) sequence.push_back(op(0x7000 + i, "nop"));
+    report = TraceStringActions({function(0x7000, {block(sequence)})}, Arch::X86, 0x9000, "label");
+    reference = leadAt(report, 0x7000, StringActionLeadRole::Reference);
+    CHECK(reference && reference->signatureContext.size() == 8);
+    sequence.resize(1); sequence[0].length = 5;
+    for (uint64_t i = 0; i < 6; ++i) {
+        auto padding = op(0x7005 + 15 * i, "nop"); padding.length = 15;
+        sequence.push_back(std::move(padding));
+    }
+    report = TraceStringActions({function(0x7000, {block(sequence)})}, Arch::X86, 0x9000, "label");
+    reference = leadAt(report, 0x7000, StringActionLeadRole::Reference);
+    CHECK(reference && reference->signatureContext.size() == 4); // 5 + 3 * 15 <= 64
+    sequence[1].address += 1; // a gap is not filled with guessed bytes
+    report = TraceStringActions({function(0x7000, {block(sequence)})}, Arch::X86, 0x9000, "label");
+    reference = leadAt(report, 0x7000, StringActionLeadRole::Reference);
+    CHECK(reference && reference->signatureContext.size() == 1);
+    StringActionTraceLimits limits; limits.maxLeads = 1;
+    report = TraceStringActions({zero}, Arch::X86, 0, "label", limits);
+    CHECK(report.valid && report.leads.size() == 1 && !report.complete);
+    limits = {}; limits.cancelled = [] { return true; };
+    report = TraceStringActions({zero}, Arch::X86, 0, "label", limits);
+    CHECK(report.cancelled && report.leads.empty());
+}
 
 static void workerAdapter() {
     struct Decoder final : IDisassembler {
@@ -101,9 +267,14 @@ static void workerAdapter() {
     decoder.script[0x1000] = str(0x1000, 0x1208); // stale index must be rechecked
     result = BuildStringActionTrace(bin, decoder, Arch::X64, request, {});
     CHECK(!result.valid && result.candidates.empty());
+    request.instructionSeed = true;
+    request.stringVA = 0x1001; // selected call requires no inbound string xref
+    request.stringText = "call";
+    result = BuildStringActionTrace(bin, decoder, Arch::X64, request, {});
+    CHECK(result.valid && result.instructionSeed && leadAt(result, 0x1001, StringActionLeadRole::Call));
     request.cancellation = std::make_shared<std::atomic<bool>>(true);
     result = BuildStringActionTrace(bin, decoder, Arch::X64, request, {});
-    CHECK(result.cancelled && result.candidates.empty());
+    CHECK(result.cancelled && result.candidates.empty() && result.leads.empty());
     std::error_code ignored; std::filesystem::remove(path, ignored);
 }
 
@@ -217,6 +388,7 @@ int main() {
     CHECK(result.valid && !result.complete && at(result, 0x1000));
 
     workerAdapter();
+    behaviorLeads();
     std::printf("string_action_trace_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

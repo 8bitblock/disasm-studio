@@ -4,6 +4,7 @@
 #include "../Core/BinaryFile.h"
 #include "../Core/CFG.h"
 #include "../Core/FuncAnnotate.h"
+#include "../Core/Decompiler.h"
 #include "../Core/FunctionFilter.h"
 #include "../Core/JumpTableResolver.h"
 #include "../Disasm/DisassemblerFactory.h"
@@ -57,6 +58,7 @@ struct CortexTab::AsyncState {
         BinaryFile image; // owns a COW snapshot of exact current FILE bytes and metadata
         std::vector<PjFunctionOverride> functionOverrides;
         std::vector<PjDataOverride> dataOverrides;
+        TypeRegistry types;
         std::unordered_map<uint64_t, std::string> names;
         std::unordered_map<uint64_t, std::string> algorithmLabels;
         std::shared_ptr<const std::vector<StrResult>> strings;
@@ -78,6 +80,7 @@ struct CortexTab::AsyncState {
         std::vector<CortexFuncInfo> funcInfo;
         XrefIndex xref;
         CrackmeTriageReport crackmeTriage;
+        BehaviorFactReport behaviorFacts;
         CortexReport report;
     };
 
@@ -189,6 +192,7 @@ uint64_t projectKnowledgeSignature(const ProjectState& project) {
         mixString(item, span.type);
         commit(item);
     }
+    commit(TypeRegistryDigest(project.typeRegistry));
     uint64_t h = xorAcc ^ (sumAcc + (project.names.size() * 0xD6E8FEB86659FD93ull)
                          + (project.algorithmLabels.size() * 0xA0761D6478BD642Full)
                          + (project.functionOverrides.size() * 0xE7037ED1A0B428DBull));
@@ -427,7 +431,14 @@ void CortexTab::AsyncState::run(Request request) {
             out.funcs = *request.functions;
             codeData = request.codeData;
         } else {
-            const auto functionSeeds = analystSeeds(bin, request.functionOverrides);
+            auto functionSeeds = analystSeeds(bin, request.functionOverrides);
+            for (const auto& binding : request.types.bindings) {
+                size_t available = 0;
+                if (bin.ptrFromVA(binding.functionVA, available) && available)
+                    functionSeeds.push_back(binding.functionVA);
+            }
+            std::sort(functionSeeds.begin(), functionSeeds.end());
+            functionSeeds.erase(std::unique(functionSeeds.begin(), functionSeeds.end()), functionSeeds.end());
             const auto noreturnDecisions = analystNoreturnDecisions(request.functionOverrides);
             AnalyzeOut functionAnalysis = AnalyzeFunctionsNamed(
                 bin, *dis, out.strings, true, request.key.decoder,
@@ -611,6 +622,13 @@ void CortexTab::AsyncState::run(Request request) {
                 if (ownerFor(source, owner)) addCandidate(owner);
             }
         };
+        std::unordered_set<uint64_t> typedFunctions;
+        for (const auto& binding : request.types.bindings) {
+            typedFunctions.insert(binding.functionVA);
+            addCandidate(binding.functionVA);
+        }
+        for (const auto& application : request.types.applications)
+            addReferenceOwners(application.address, true);
         for (const CrackmeTriageCorrelation& correlation : out.crackmeTriage.correlations)
             if (correlation.functionAddressValid) addCandidate(correlation.functionAddress);
         for (const CrackmeTriageEndpoint& endpoint : out.crackmeTriage.endpoints)
@@ -685,15 +703,31 @@ void CortexTab::AsyncState::run(Request request) {
             options.looksLikeVtable = [](uint64_t) { return false; };
 
             setPhase(Phase::Annotations, annotationCandidates.size());
+            // Prioritize explicit analyst-bound functions so unrelated network
+            // candidates cannot consume the bounded field-effect budget first.
+            std::vector<const FuncResult*> annotationWork;
+            for (const auto& function : out.funcs)
+                if (annotationCandidates.count(function.address)) annotationWork.push_back(&function);
+            std::stable_sort(annotationWork.begin(), annotationWork.end(), [&](const auto* a, const auto* b) {
+                return typedFunctions.count(a->address) > typedFunctions.count(b->address);
+            });
+            out.behaviorFacts.complete = true;
+            out.behaviorFacts.scope = "Bounded static field analysis: up to 128 candidate functions, 2,000 instructions per function and 4,096 facts; no gameplay was executed.";
+            if (typedFunctions.size() > maxCandidates) out.behaviorFacts.complete = false;
             uint32_t annotated = 0;
-            for (const FuncResult& function : out.funcs) {
-                if (!annotationCandidates.count(function.address)) continue;
+            for (const FuncResult* selectedFunction : annotationWork) {
+                const FuncResult& function = *selectedFunction;
                 if (annotated >= maxCandidates) break;
                 if (stopIfCancelled()) return;
-                if (function.size && function.size < 12) continue;
+                if (function.size && function.size < 12 && request.types.empty()) continue;
                 std::vector<FunctionChunk> owned = function.chunks;
-                if (owned.empty()) owned.push_back({function.address,
-                    function.size ? function.size : 4096u});
+                if (owned.empty()) {
+                    uint64_t length = function.size ? function.size : 4096u;
+                    const auto next = std::upper_bound(out.funcs.begin(), out.funcs.end(), function.address,
+                        [](uint64_t va, const FuncResult& item) { return va < item.address; });
+                    if (next != out.funcs.end()) length = std::min(length, next->address - function.address);
+                    owned.push_back({function.address, static_cast<uint32_t>(length)});
+                }
                 std::stable_sort(owned.begin(), owned.end(),
                     [entry = function.address](const FunctionChunk& a, const FunctionChunk& b) {
                         const bool ae = a.size && entry >= a.address && entry - a.address < a.size;
@@ -718,6 +752,25 @@ void CortexTab::AsyncState::run(Request request) {
                     [&bin](const Instruction& instruction, uint64_t& target) {
                         return bin.resolveInstructionTarget(instruction, target);
                     });
+                if (!request.types.empty()) {
+                    if (out.behaviorFacts.analyzedFunctions < 128 &&
+                        out.behaviorFacts.facts.size() < kMaxBehaviorReportFacts) {
+                        DecompileOptions decompile;
+                        decompile.typeRegistry = &request.types;
+                        decompile.target = DecompileTargetForBinary(bin, request.key.decoder.arch, function.callingConvention);
+                        decompile.nameFor = options.nameFor;
+                        const auto decoded = DecompileWithMap(graph, decompile);
+                        ++out.behaviorFacts.analyzedFunctions;
+                        out.behaviorFacts.complete &= decoded.complete && !function.ownershipTruncated &&
+                            decoded.behaviors.size() < kMaxBehaviorFactsPerFunction;
+                        for (const auto& fact : decoded.behaviors) {
+                            if (out.behaviorFacts.facts.size() == kMaxBehaviorReportFacts) {
+                                out.behaviorFacts.complete = false; break;
+                            }
+                            out.behaviorFacts.facts.push_back(fact);
+                        }
+                    } else out.behaviorFacts.complete = false;
+                }
                 FuncAnnotations annotations = AnnotateFunction(graph, options);
                 CortexFuncInfo info;
                 info.address = function.address;
@@ -820,6 +873,8 @@ void CortexTab::AsyncState::run(Request request) {
                 progress.store(annotated, std::memory_order_relaxed);
             }
         }
+        if (out.behaviorFacts.scope.empty()) out.behaviorFacts.scope =
+            "Named field effects currently require an x86/x64 function and explicit type metadata; no gameplay was executed.";
         if (stopIfCancelled()) return;
 
         if (!request.crackmeTriage) {
@@ -839,6 +894,7 @@ void CortexTab::AsyncState::run(Request request) {
         input.strings = &out.strings;
         input.funcInfo = &out.funcInfo;
         input.crackmeTriage = &out.crackmeTriage;
+        input.behaviorFacts = &out.behaviorFacts;
         out.report = BuildCortexReport(input);
         if (stopIfCancelled()) return;
         out.success = true;
@@ -860,6 +916,7 @@ CortexInput CortexTab::inputFor(AppContext& ctx) {
     in.strings      = &strings_;
     in.funcInfo     = &funcInfo_;
     in.crackmeTriage = &crackmeTriage_;
+    in.behaviorFacts = &behaviorFacts_;
     return in;
 }
 
@@ -885,6 +942,7 @@ void CortexTab::analyze(AppContext& ctx) {
         request.algorithmLabels = ctx.staticProject().algorithmLabels;
         request.functionOverrides = ctx.staticProject().functionOverrides;
         request.dataOverrides = ctx.staticProject().dataOverrides;
+        request.types = ctx.staticProject().typeRegistry;
         const auto& cache = ctx.staticAnalysisCache();
         const uint64_t decoder = AnalysisIsaSignature(request.key.decoder);
         const auto overrides = ctx.staticProject().analysisOverrides();
@@ -903,6 +961,11 @@ void CortexTab::analyze(AppContext& ctx) {
             if (cache.triageProvenance.matches(decoder, overrideDigest))
                 request.crackmeTriage = cache.crackmeTriage;
         }
+        if (request.functions && std::any_of(request.types.bindings.begin(), request.types.bindings.end(),
+                [&](const TypeBinding& binding) {
+                    return std::none_of(request.functions->begin(), request.functions->end(),
+                        [&](const auto& function) { return function.address == binding.functionVA; });
+                })) request.functions.reset();
     } catch (const std::exception& e) {
         async_->error = std::string("Unable to snapshot the current document for Cortex: ") + e.what();
         return;
@@ -977,6 +1040,7 @@ void CortexTab::pumpAnalysis(AppContext& ctx) {
     funcInfo_ = std::move(completion.funcInfo);
     xref_ = std::move(completion.xref);
     crackmeTriage_ = std::move(completion.crackmeTriage);
+    behaviorFacts_ = std::move(completion.behaviorFacts);
     rep_ = std::move(completion.report);
     analyzed_ = true;
     analyzedIdentity_ = completion.key.image;
@@ -986,6 +1050,7 @@ void CortexTab::pumpAnalysis(AppContext& ctx) {
     behSel_ = rep_.behaviors.empty() ? -1 : 0;
     functionRowsDirty_ = true;
     chat_.clear();
+    chatBehaviorLinks_.clear();
     async_->notice = "Cortex analysis complete.";
     async_->error.clear();
 }
@@ -996,8 +1061,10 @@ void CortexTab::ask(AppContext& ctx, const std::string& q) {
     const std::string question = q.substr(first, q.find_last_not_of(" \t\r\n") - first + 1);
     std::string a = AskCortex(rep_, inputFor(ctx), question);
     // Keep long sessions bounded without dropping the newest answer.
-    if (chat_.size() >= 64) chat_.erase(chat_.begin());
+    chatBehaviorLinks_.resize(chat_.size());
+    if (chat_.size() >= 64) { chat_.erase(chat_.begin()); chatBehaviorLinks_.erase(chatBehaviorLinks_.begin()); }
     chat_.emplace_back(question, std::move(a));
+    chatBehaviorLinks_.push_back(MatchCortexBehaviorQuestion(behaviorFacts_, question));
     scrollChat_ = true;
 }
 
@@ -1228,6 +1295,16 @@ void CortexTab::renderQuestions(AppContext& ctx) {
             }
             ImGui::EndPopup();
         }
+        if (i < chatBehaviorLinks_.size()) for (const size_t index : chatBehaviorLinks_[i]) {
+            if (index >= behaviorFacts_.facts.size()) continue;
+            const auto& fact = behaviorFacts_.facts[index];
+            ImGui::PushID(static_cast<int>(index));
+            char target[64];
+            std::snprintf(target, sizeof(target), "Show FILE:0x%llX", static_cast<unsigned long long>(fact.instructionVA));
+            if (ImGui::SmallButton(target)) ctx.gotoAddress(ImageVA{fact.instructionVA});
+            ui::ItemTooltip(BehaviorSummary(fact).c_str());
+            ImGui::PopID();
+        }
         ImGui::Spacing();
         if (i + 1 < chat_.size()) ImGui::Separator();
         ImGui::PopID();
@@ -1250,19 +1327,20 @@ void CortexTab::renderQuestions(AppContext& ctx) {
             {"Persistent access", "how is valid user access remembered for the next launch?"},
             {"Packing", "is it packed?"},
             {"Notable strings", "show notable strings"},
+            {"Named field changes", "show field changes"},
             {"Entry point", "where is the entry point?"},
         };
         for (const Topic& topic : topics)
             if (ImGui::MenuItem(topic.label)) ask(ctx, topic.question);
         if (!chat_.empty() && !clearFits) {
             ImGui::Separator();
-            if (ImGui::MenuItem("Clear history")) { chat_.clear(); scrollChat_ = false; }
+            if (ImGui::MenuItem("Clear history")) { chat_.clear(); chatBehaviorLinks_.clear(); scrollChat_ = false; }
         }
         ImGui::EndPopup();
     }
     if (!chat_.empty() && clearFits) {
         ImGui::SameLine();
-        if (ImGui::Button("Clear history")) { chat_.clear(); scrollChat_ = false; }
+        if (ImGui::Button("Clear history")) { chat_.clear(); chatBehaviorLinks_.clear(); scrollChat_ = false; }
         ui::ItemTooltip("Clear this report's question history. Cortex retains the most recent 64 questions.");
     }
     const float askW = std::max(56.0f * scale,
@@ -1300,11 +1378,13 @@ void CortexTab::render(AppContext& ctx) {
         funcInfo_.clear();
         xref_.clear();
         crackmeTriage_ = {};
+        behaviorFacts_ = {};
         rep_ = {};
         analyzed_ = false;
         analyzedIdentity_ = {};
         behSel_ = -1;
         chat_.clear();
+        chatBehaviorLinks_.clear();
         input_[0] = '\0';
         functionFilter_[0] = '\0';
         functionRows_.clear();

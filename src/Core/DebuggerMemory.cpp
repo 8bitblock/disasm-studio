@@ -463,6 +463,7 @@ void Debugger::serviceMemoryCommands(uint64_t controlEpoch, const NativeMemoryAp
             return !scope.work->cancelRequested && !scope.work->retirementRequested && error == DebugCommandError::None;
         }, &scope};
         retireCallStackLocked();
+        returnHistory_.invalidateActive();
         const HANDLE process = static_cast<HANDLE>(hProcess_);
         const bool executable = DebugMemoryPause(work->request.authority).valid();
         lock.unlock();

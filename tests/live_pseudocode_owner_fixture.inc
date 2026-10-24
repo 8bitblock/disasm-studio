@@ -9,10 +9,11 @@ void ds::debugger_detail::LifecycleTestAccess::withLiveCodeOwnershipBusy(
     std::promise<void> locked, release;
     auto held = locked.get_future();
     auto released = release.get_future();
+    bool timedOut = false;
     std::thread holder([&] {
         std::lock_guard lock(debugger.mtx_);
         locked.set_value();
-        released.wait();
+        timedOut = released.wait_for(std::chrono::seconds(5)) != std::future_status::ready;
     });
     const bool ready = held.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     CHECK(ready);
@@ -20,6 +21,11 @@ void ds::debugger_detail::LifecycleTestAccess::withLiveCodeOwnershipBusy(
     catch (...) { release.set_value(); holder.join(); throw; }
     release.set_value();
     holder.join();
+    CHECK(!timedOut); // A blocking UI path must fail without hanging this suite.
+}
+
+static void withLiveFixtureOwnershipBusy(ds::Debugger& debugger, const std::function<void()>& action) {
+    ds::debugger_detail::LifecycleTestAccess::withLiveCodeOwnershipBusy(debugger, action);
 }
 
 void ds::debugger_detail::LifecycleTestAccess::withLiveCodeWitnessChanged(
@@ -96,6 +102,11 @@ void ds::DebuggerViewUiFixtureAccess::checkLivePseudocodeOwner(Fixture& f) {
     } cleanup{f, allocation};
     std::vector<uint8_t> bytes(8192, 0x90);
     bytes[0] = 0xB8; bytes[1] = 7; bytes[2] = bytes[3] = bytes[4] = 0;
+    // Keep the unknown-extent capture at a full page without using thousands
+    // of one-byte statements that intentionally exceed the output-model cap.
+    constexpr uint8_t padding[] = {0x66, 0x0F, 0x1F, 0x84, 0x00, 0, 0, 0, 0};
+    for (size_t offset = 6; offset + sizeof(padding) <= 4095; offset += sizeof(padding))
+        std::copy(std::begin(padding), std::end(padding), bytes.begin() + offset);
     bytes[5] = 0xC3; bytes[4095] = 0xC3;
     CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger,
         ds::test::MemoryAuthority(debugger.snapshot(), owner), RuntimeVA{allocation}, bytes.data(), bytes.size())));
@@ -187,7 +198,8 @@ void ds::DebuggerViewUiFixtureAccess::checkLivePseudocodeOwner(Fixture& f) {
 
     ImGui::SetClipboardText("fixture copy sentinel");
     activate("Copy");
-    CHECK(std::string(ImGui::GetClipboardText()) == accepted->result.text);
+    CHECK(!f.tab->pseudoText_.empty());
+    CHECK(std::string(ImGui::GetClipboardText()) == f.tab->pseudoText_);
     const float delta = ImGui::GetIO().DeltaTime;
     ImGui::GetIO().DeltaTime = 0.6f;
     render(false); // actual view submits; the adoption pump is deliberately later

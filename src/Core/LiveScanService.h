@@ -87,10 +87,10 @@ struct LiveScanResult {
     std::vector<StrResult> strings;   // Strings
     std::vector<uint64_t>  hits;      // Xref instruction addresses / Pattern match addresses
     std::vector<uint8_t>   image;     // ReadImage (the module's mapped bytes)
-    uint64_t attemptedBytes = 0;      // Pattern/Xref: candidate bytes requested within the budget
-    uint64_t scannedBytes = 0;        // Pattern/Xref: bytes actually read (Pattern excludes overlap)
-    size_t unreadableChunks = 0;      // Pattern/Xref: reads which returned no bytes
-    size_t partialChunks = 0;         // Pattern/Xref: nonempty reads shorter than requested
+    uint64_t attemptedBytes = 0;      // Strings/Pattern/Xref: bytes requested within the budget; excludes retry/overlap
+    uint64_t scannedBytes = 0;        // Strings/Pattern/Xref: bytes actually read; excludes retry/overlap
+    size_t unreadableChunks = 0;      // reads which returned no bytes (Strings includes fallback attempts)
+    size_t partialChunks = 0;         // nonempty short reads (Strings includes fallback attempts)
     bool truncated = false;           // hit a cap (strings/hits/bytes)
     bool complete = false;            // false means error describes a failed job
     std::string error;
@@ -107,10 +107,17 @@ struct LiveScanResult {
     std::shared_ptr<const LiveDecompileCapture> decompileCapture;
     std::shared_ptr<const LiveDecompileObservation> decompileObservation;
     std::optional<LiveListingDelivery> listing;
+    uint64_t requestedBytes = 0;      // Strings: full supplied range inventory, before budgets
+    size_t requestedRanges = 0;       // Strings: nonempty supplied ranges
+    size_t completedRanges = 0;       // Strings: ranges fully walked, including unreadable gaps
+    size_t readAttempts = 0;          // Strings: reader calls, including page fallback
 
     // Job completion does not prove an exhaustive search. Partial results stay
-    // useful, but omitted ranges or unreadable bytes cannot prove no references.
+    // useful, but omitted ranges or unreadable bytes cannot prove absence.
     bool coverageComplete() const {
+        if (kind == LiveKind::Strings)
+            return complete && error.empty() && !truncated && scopeWarning.empty() &&
+                scannedBytes == requestedBytes && completedRanges == requestedRanges;
         return (kind == LiveKind::Pattern || kind == LiveKind::Xref) &&
             complete && !truncated && !unreadableChunks && !partialChunks && scopeWarning.empty();
     }
@@ -119,6 +126,7 @@ struct LiveScanResult {
 // Preserve successful partial hits while distinguishing absence from unknown
 // coverage. Shared with the UI so worker regressions verify the actual wording.
 std::string FormatLiveXrefStatus(const LiveScanResult& result);
+std::string FormatLiveStringsStatus(const LiveScanResult& result);
 
 // Lightweight progress for the status-bar bar (lock-free atomic reads).
 struct LiveProgress {
@@ -147,6 +155,9 @@ public:
 
     // Queue a job; returns a token to match its result with. `reader` must stay valid
     // until the job runs (it captures the Debugger, which outlives this service).
+    // Strings read at most 64KiB at once, with one retry per remaining 4KiB page
+    // segment. Missing bytes and separate ranges break string continuity. A zero
+    // byteCap retains the existing no-read semantics (Pattern's zero is uncapped).
     uint64_t requestStrings(std::vector<LiveRange> ranges, MemReader reader, uint64_t epoch,
                             size_t strCap = kDefaultStringScanCap,
                             size_t byteCap = 256ull * 1024 * 1024);

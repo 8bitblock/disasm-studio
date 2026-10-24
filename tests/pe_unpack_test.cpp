@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ds;
@@ -223,6 +224,423 @@ static bool hasIssue(const PeUnpackResult& result, const char* code) {
     return false;
 }
 
+#include "pe_unpack_layout_fixture.inc"
+#include "pe_unpack_tls_fixture.inc"
+#include "pe_unpack_relocation_fixture.inc"
+
+static void testLoadConfigRelocationProvenance() {
+    for (const bool is64 : {false, true}) {
+        for (const bool positiveDelta : {false, true}) {
+            Fixture fixture = buildMappedPe64();
+            if (!is64) {
+                // Convert the authored header to PE32; the fixture's section
+                // RVAs stay unchanged while its directory/header offsets move.
+                std::memmove(fixture.mapped.data() + fixture.opt + 96,
+                             fixture.mapped.data() + fixture.opt + 112, 16 * 8);
+                std::memmove(fixture.mapped.data() + 0x178,
+                             fixture.mapped.data() + fixture.sectionTable, 4 * 40);
+                fixture.sectionTable = 0x178;
+                put<uint16_t>(fixture.mapped, fixture.pe + 4, 0x14c);
+                put<uint16_t>(fixture.mapped, fixture.pe + 20, 0xe0);
+                put<uint16_t>(fixture.mapped, fixture.opt, 0x10b);
+                put<uint32_t>(fixture.mapped, fixture.opt + 24, 0x10000);
+                put<uint32_t>(fixture.mapped, fixture.opt + 92, 16);
+            }
+            fixture.preferredBase = is64 ? 0x140000000ull : 0x400000ull;
+            fixture.runtimeBase = positiveDelta ? fixture.preferredBase + 0x10000
+                                                : fixture.preferredBase - 0x10000;
+            fixture.mapped.resize(0x30000, 0);
+            put<uint32_t>(fixture.mapped, fixture.opt + 56, 0x30000);
+            if (is64) put<uint64_t>(fixture.mapped, fixture.opt + 24, fixture.preferredBase);
+            else put<uint32_t>(fixture.mapped, fixture.opt + 28, static_cast<uint32_t>(fixture.preferredBase));
+            setSection(fixture, 3, ".data", 0x10000, 0x20000, 0xc0000040u);
+            auto directory = [&](uint32_t index, uint32_t rva, uint32_t size) {
+                const size_t at = fixture.opt + (is64 ? 112 : 96) + index * 8;
+                put<uint32_t>(fixture.mapped, at, rva);
+                put<uint32_t>(fixture.mapped, at + 4, size);
+            };
+            auto pointer = [&](uint32_t at, uint64_t value) {
+                if (is64) put<uint64_t>(fixture.mapped, at, value);
+                else put<uint32_t>(fixture.mapped, at, static_cast<uint32_t>(value));
+            };
+            const uint32_t offsets64[] = {0x58, 0x70, 0x78, 0x80};
+            const uint32_t offsets32[] = {0x3c, 0x48, 0x4c, 0x50};
+            const uint32_t* offsets = is64 ? offsets64 : offsets32;
+            const uint32_t normalizedRva = positiveDelta ? 0x21000 : 0x11000;
+            const uint32_t runtimeRva = positiveDelta ? 0x11020 : 0x21020;
+            const uint32_t targets[] = {normalizedRva, normalizedRva + 0x10,
+                                        runtimeRva, normalizedRva + 0x30};
+            const uint32_t loadConfigSize = is64 ? 0x94 : 0x5c;
+            directory(10, 0x2400, loadConfigSize);
+            std::fill(fixture.mapped.begin() + 0x2400, fixture.mapped.begin() + 0x24a0, 0);
+            put<uint32_t>(fixture.mapped, 0x2400, loadConfigSize);
+            for (size_t i = 0; i < 4; ++i)
+                pointer(0x2400 + offsets[i], fixture.runtimeBase + targets[i]);
+            pointer(0x2400 + (is64 ? 0x88 : 0x54), 7);
+            put<uint32_t>(fixture.mapped, 0x2400 + (is64 ? 0x90 : 0x58), 0x500);
+            pointer(0x1100, fixture.runtimeBase + 0x1234);
+
+            // Three load-config pointers participate in relocation. The fourth
+            // remains a runtime VA which also falls in the preferred image's
+            // overlapping range; preferring one address range cannot fix both.
+            const uint16_t type = is64 ? 10u : 3u;
+            directory(5, 0x3000, 28);
+            put<uint32_t>(fixture.mapped, 0x3000, 0x1000);
+            put<uint32_t>(fixture.mapped, 0x3004, 12);
+            put<uint16_t>(fixture.mapped, 0x3008, static_cast<uint16_t>((type << 12) | 0x100));
+            put<uint16_t>(fixture.mapped, 0x300a, 0);
+            put<uint32_t>(fixture.mapped, 0x300c, 0x2000);
+            put<uint32_t>(fixture.mapped, 0x3010, 16);
+            put<uint16_t>(fixture.mapped, 0x3014, static_cast<uint16_t>((type << 12) | (0x400 + offsets[0])));
+            put<uint16_t>(fixture.mapped, 0x3016, static_cast<uint16_t>((type << 12) | (0x400 + offsets[1])));
+            put<uint16_t>(fixture.mapped, 0x3018, static_cast<uint16_t>((type << 12) | (0x400 + offsets[3])));
+            put<uint16_t>(fixture.mapped, 0x301a, 0);
+
+            PeUnpackOptions options;
+            options.runtimeImageBase = fixture.runtimeBase;
+            options.restoreIntactImports = false;
+            options.rebuildObservedImports = false;
+            auto checkPointers = [&](const PeUnpackResult& rebuilt, uint64_t expectedBase) {
+                CHECK(rebuilt.success);
+                CHECK(rebuilt.outputImageBase == expectedBase);
+                if (!rebuilt.success) return;
+                const DiskPe disk(rebuilt.image);
+                const size_t config = disk.rvaToOffset(0x2400);
+                const size_t codePointer = disk.rvaToOffset(0x1100);
+                CHECK(config != static_cast<size_t>(-1));
+                CHECK(codePointer != static_cast<size_t>(-1));
+                if (config != static_cast<size_t>(-1)) {
+                    for (size_t i = 0; i < 4; ++i) {
+                        const uint64_t value = is64 ? get<uint64_t>(rebuilt.image, config + offsets[i])
+                                                   : get<uint32_t>(rebuilt.image, config + offsets[i]);
+                        CHECK(value == expectedBase + targets[i]);
+                    }
+                    CHECK(get<uint32_t>(rebuilt.image, config + (is64 ? 0x90 : 0x58)) == 0x500);
+                }
+                if (codePointer != static_cast<size_t>(-1)) {
+                    const uint64_t value = is64 ? get<uint64_t>(rebuilt.image, codePointer)
+                                               : get<uint32_t>(rebuilt.image, codePointer);
+                    CHECK(value == expectedBase + 0x1234);
+                }
+            };
+            const auto pristine = fixture.mapped;
+            const auto rebuilt = RebuildMappedPe(fixture.mapped, options);
+            checkPointers(rebuilt, fixture.preferredBase);
+            CHECK(rebuilt.repairs.relocationEntriesNormalized == 4);
+            CHECK(rebuilt.repairs.loadConfigPointersRepaired == 1);
+            CHECK(rebuilt.repairs.loadConfigPointersCleared == 0);
+            CHECK(fixture.mapped == pristine);
+
+            // A later bad block rolls back both relocation bytes and their
+            // provenance. The runtime-base fallback must preserve every field.
+            directory(5, 0x3000, 36);
+            put<uint32_t>(fixture.mapped, 0x301c, 0x4000);
+            put<uint32_t>(fixture.mapped, 0x3020, 7);
+            const auto malformed = RebuildMappedPe(fixture.mapped, options);
+            checkPointers(malformed, fixture.runtimeBase);
+            CHECK(hasIssue(malformed, "relocs-malformed"));
+            CHECK(malformed.repairs.relocationEntriesNormalized == 0);
+            CHECK(malformed.repairs.loadConfigPointersRepaired == 0);
+
+            // Repeated or partial-width overlapping relocation writes cannot
+            // justify treating one of these pointer fields as normalized once.
+            directory(5, 0x3000, 28);
+            for (const uint32_t overlap : {0u, is64 ? 4u : 2u}) {
+                put<uint16_t>(fixture.mapped, 0x301a,
+                    static_cast<uint16_t>((type << 12) | (0x400 + offsets[0] + overlap)));
+                const auto duplicate = RebuildMappedPe(fixture.mapped, options);
+                checkPointers(duplicate, fixture.runtimeBase);
+                CHECK(hasIssue(duplicate, "relocs-load-config-overlap"));
+                CHECK(duplicate.repairs.relocationEntriesNormalized == 0);
+                CHECK(duplicate.repairs.loadConfigPointersRepaired == 0);
+            }
+            // Relocations of the directory RVA/size or its declared structure
+            // size would invalidate the field-to-provenance binding. Reject
+            // them transactionally instead of trusting a mask for new fields.
+            put<uint16_t>(fixture.mapped, 0x301a, 0);
+            directory(5, 0x3000, 40);
+            const uint32_t loadConfigDirectory = fixture.opt + (is64 ? 112 : 96) + 10 * 8;
+            for (const uint32_t metadata : {loadConfigDirectory, loadConfigDirectory + 4, 0x2400u}) {
+                put<uint32_t>(fixture.mapped, 0x301c, metadata & ~0xfffu);
+                put<uint32_t>(fixture.mapped, 0x3020, 12);
+                put<uint16_t>(fixture.mapped, 0x3024,
+                    static_cast<uint16_t>((type << 12) | (metadata & 0xfffu)));
+                put<uint16_t>(fixture.mapped, 0x3026, 0);
+                const auto invalidMetadata = RebuildMappedPe(fixture.mapped, options);
+                checkPointers(invalidMetadata, fixture.runtimeBase);
+                CHECK(hasIssue(invalidMetadata, "relocs-load-config-metadata"));
+                CHECK(invalidMetadata.repairs.relocationEntriesNormalized == 0);
+                CHECK(invalidMetadata.repairs.loadConfigPointersRepaired == 0);
+            }
+            // Metadata protection also applies when the original structure is
+            // invalid. A negative delta could turn size0x20 into size0x10020,
+            // making it look valid only after its untracked fields relocated.
+            put<uint32_t>(fixture.mapped, 0x2400, 0x20);
+            const auto initiallyInvalid = RebuildMappedPe(fixture.mapped, options);
+            checkPointers(initiallyInvalid, fixture.runtimeBase);
+            CHECK(hasIssue(initiallyInvalid, "relocs-load-config-metadata"));
+            CHECK(hasIssue(initiallyInvalid, "load-config-invalid"));
+            CHECK(initiallyInvalid.repairs.relocationEntriesNormalized == 0);
+            CHECK(initiallyInvalid.repairs.loadConfigPointersRepaired == 0);
+        }
+    }
+}
+
+static void testObservedImportIdentities() {
+    Fixture fixture = buildMappedPe64();
+    // Isolate a single observation from unrelated nonzero captured pointers.
+    put<uint64_t>(fixture.mapped, 0x4108, 0);
+    put<uint64_t>(fixture.mapped, 0x4110, 0);
+    const auto pristine = fixture.mapped;
+    PeUnpackOptions options;
+    options.runtimeImageBase = fixture.runtimeBase;
+    const auto baseline = RebuildMappedPe(fixture.mapped, options);
+    CHECK(baseline.success);
+    const PeUnpackImport legacy{fixture.runtimeBase + 0x4100,
+        "KERNEL32.dll", "GetProcAddress", 0, false, 0x7fff11111111ull};
+    const PeUnpackImportAlternative named{"KERNEL32.dll", "GetProcAddress", 0, false};
+    const PeUnpackImportAlternative alias{"KERNEL32.dll", "GetProcAddressAlias", 0, false};
+    const PeUnpackImportAlternative ordinal{"KERNEL32.dll", "", 7, true};
+    auto fromAlternatives = [&](std::vector<PeUnpackImportAlternative> alternatives) {
+        PeUnpackImport observation;
+        observation.slotVA = legacy.slotVA;
+        observation.resolvedVA = legacy.resolvedVA;
+        observation.alternatives = std::move(alternatives);
+        return observation;
+    };
+    auto rejected = [&](std::vector<PeUnpackImport> observations, const char* diagnostic) {
+        options.observedImports = std::move(observations);
+        const auto rebuilt = RebuildMappedPe(fixture.mapped, options);
+        CHECK(rebuilt.success);
+        CHECK(hasIssue(rebuilt, diagnostic));
+        CHECK(rebuilt.repairs.importsRebuilt == 0);
+        CHECK(rebuilt.repairs.importRunsRebuilt == 0);
+        CHECK(rebuilt.repairs.importSlotsRestored == baseline.repairs.importSlotsRestored);
+        // No guessed name, terminator write, synthetic section, or directory
+        // mutation may survive a rejected identity.
+        CHECK(rebuilt.image == baseline.image);
+        CHECK(fixture.mapped == pristine);
+    };
+    auto accepted = [&](std::vector<PeUnpackImport> observations,
+                        const char* expectedName, uint16_t expectedOrdinal = 0) {
+        options.observedImports = std::move(observations);
+        const auto rebuilt = RebuildMappedPe(fixture.mapped, options);
+        CHECK(rebuilt.success);
+        CHECK(rebuilt.repairs.importsRebuilt == 1);
+        CHECK(rebuilt.repairs.importRunsRebuilt == 1);
+        CHECK(!hasIssue(rebuilt, "import-ambiguous"));
+        CHECK(!hasIssue(rebuilt, "import-incomplete"));
+        CHECK(!hasIssue(rebuilt, "import-conflict"));
+        CHECK(fixture.mapped == pristine);
+        if (!rebuilt.success) return;
+        const DiskPe disk(rebuilt.image);
+        CHECK(disk.directorySize(1) == 60); // original, new, terminator
+        const size_t iat = disk.rvaToOffset(0x4100);
+        CHECK(iat != static_cast<size_t>(-1));
+        if (iat == static_cast<size_t>(-1)) return;
+        const uint64_t thunk = get<uint64_t>(rebuilt.image, iat);
+        if (expectedName) {
+            CHECK((thunk & 0x8000000000000000ull) == 0);
+            CHECK(disk.rvaString(static_cast<uint32_t>(thunk) + 2) == expectedName);
+        } else {
+            CHECK(thunk == (0x8000000000000000ull | expectedOrdinal));
+        }
+        CHECK(get<uint64_t>(rebuilt.image, iat + 8) == 0);
+    };
+
+    // Address equality is insufficient to choose among distinct export names,
+    // even when the legacy scalar fields happen to select one of the aliases.
+    rejected({fromAlternatives({named, alias})}, "import-ambiguous");
+    auto selectedAlias = legacy;
+    selectedAlias.alternatives = {named, alias};
+    rejected({selectedAlias}, "import-ambiguous");
+
+    // A single result is not unique when enumeration was incomplete. Empty
+    // incomplete evidence also cannot fall back to an apparently unique scalar.
+    auto incomplete = fromAlternatives({named});
+    incomplete.alternativesComplete = false;
+    rejected({incomplete}, "import-incomplete");
+    auto incompleteLegacy = legacy;
+    incompleteLegacy.alternativesComplete = false;
+    rejected({incompleteLegacy}, "import-incomplete");
+    auto overCap = fromAlternatives(std::vector<PeUnpackImportAlternative>(33, named));
+    rejected({overCap}, "import-incomplete");
+
+    // A complete unique alternative must agree with any supplied scalar
+    // identity. Named and ordinal imports are different loader contracts.
+    auto scalarConflict = legacy;
+    scalarConflict.alternatives = {alias};
+    rejected({scalarConflict}, "import-conflict");
+    auto scalarOrdinalConflict = legacy;
+    scalarOrdinalConflict.alternatives = {ordinal};
+    rejected({scalarOrdinalConflict}, "import-conflict");
+    rejected({fromAlternatives({named, ordinal})}, "import-ambiguous");
+    auto otherOrdinal = ordinal;
+    otherOrdinal.ordinal = 8;
+    rejected({fromAlternatives({ordinal, otherOrdinal})}, "import-ambiguous");
+    auto otherDll = named;
+    otherDll.dll = "OTHER.dll";
+    rejected({fromAlternatives({named, otherDll})}, "import-ambiguous");
+    auto differentlyCasedExport = named;
+    differentlyCasedExport.name = "getprocaddress";
+    rejected({fromAlternatives({named, differentlyCasedExport})}, "import-ambiguous");
+
+    // Exact duplicate candidates and observations collapse to one loader
+    // identity. DLL comparison is case-insensitive; export names are not.
+    auto lowerDll = named;
+    lowerDll.dll = "kernel32.DLL";
+    accepted({legacy}, "GetProcAddress");
+    accepted({fromAlternatives({named})}, "GetProcAddress");
+    accepted({fromAlternatives({named, lowerDll, named})}, "GetProcAddress");
+    accepted({fromAlternatives(std::vector<PeUnpackImportAlternative>(32, named))}, "GetProcAddress");
+    accepted({legacy, legacy}, "GetProcAddress");
+    accepted(std::vector<PeUnpackImport>(16384, legacy), "GetProcAddress");
+    auto equivalent = legacy;
+    equivalent.dll = "kernel32.DLL";
+    equivalent.alternatives = {lowerDll, named};
+    accepted({legacy, equivalent}, "GetProcAddress");
+    accepted({fromAlternatives({ordinal, ordinal})}, nullptr, 7);
+    auto legacyOrdinal = legacy;
+    legacyOrdinal.name.clear();
+    legacyOrdinal.ordinal = 7;
+    legacyOrdinal.byOrdinal = true;
+    accepted({legacyOrdinal}, nullptr, 7);
+    // Named import ordinals are metadata, while names attached to ordinal
+    // imports are descriptive metadata. Neither changes the loader identity.
+    auto namedWithHint = named;
+    namedWithHint.ordinal = 19;
+    accepted({fromAlternatives({named, namedWithHint})}, "GetProcAddress");
+    auto ordinalWithName = ordinal;
+    ordinalWithName.name = "DescriptiveExportName";
+    accepted({fromAlternatives({ordinal, ordinalWithName})}, nullptr, 7);
+    auto scalarOrdinalWithName = legacyOrdinal;
+    scalarOrdinalWithName.name = "AnotherDescriptiveName";
+    scalarOrdinalWithName.alternatives = {ordinalWithName};
+    accepted({scalarOrdinalWithName}, nullptr, 7);
+
+    // A unique alternative must not bypass scalar text bounds or validation,
+    // including metadata that is irrelevant to ordinal identity comparison.
+    auto invalidScalarName = legacyOrdinal;
+    invalidScalarName.name = std::string("bad\0name", 8);
+    invalidScalarName.alternatives = {ordinal};
+    rejected({invalidScalarName}, "import-rejected");
+    rejected({legacyOrdinal, invalidScalarName}, "import-rejected");
+    rejected({invalidScalarName, legacyOrdinal}, "import-rejected");
+    invalidScalarName.name.assign(513, 'x');
+    rejected({invalidScalarName}, "import-rejected");
+    auto invalidScalarDll = legacy;
+    invalidScalarDll.dll.assign(513, 'x');
+    invalidScalarDll.alternatives = {named};
+    rejected({invalidScalarDll}, "import-rejected");
+    invalidScalarDll.dll = std::string("KERNEL32.dll\0suffix", 19);
+    rejected({invalidScalarDll}, "import-rejected");
+    auto invalidAlternative = ordinalWithName;
+    invalidAlternative.name = "bad\nname";
+    const auto invalidAlternatives = fromAlternatives({invalidAlternative});
+    rejected({invalidAlternatives, legacyOrdinal}, "import-rejected");
+    rejected({legacyOrdinal, invalidAlternatives}, "import-rejected");
+
+    // Conflicts cannot be hidden by input order or by keeping the first
+    // observation for an IAT slot.
+    auto differentName = legacy;
+    differentName.name = alias.name;
+    rejected({legacy, differentName}, "import-conflict");
+    rejected({differentName, legacy}, "import-conflict");
+    rejected({legacy, legacyOrdinal}, "import-conflict");
+    auto differentAddress = legacy;
+    differentAddress.resolvedVA += 0x100;
+    rejected({legacy, differentAddress}, "import-conflict");
+    rejected({differentAddress, legacy}, "import-conflict");
+    auto missingAddress = legacy;
+    missingAddress.resolvedVA = 0;
+    accepted({missingAddress, legacy}, "GetProcAddress");
+    accepted({legacy, missingAddress}, "GetProcAddress");
+    accepted({missingAddress, missingAddress, legacy}, "GetProcAddress");
+    // Missing address evidence is compatible with a known address, but cannot
+    // reset it and hide a later conflicting nonzero address in any ordering.
+    rejected({missingAddress, legacy, differentAddress}, "import-conflict");
+    rejected({missingAddress, differentAddress, legacy}, "import-conflict");
+    rejected({legacy, missingAddress, differentAddress}, "import-conflict");
+    rejected({legacy, differentAddress, missingAddress}, "import-conflict");
+    rejected({differentAddress, missingAddress, legacy}, "import-conflict");
+    rejected({differentAddress, legacy, missingAddress}, "import-conflict");
+    rejected({legacy, incomplete}, "import-incomplete");
+    rejected({incomplete, legacy}, "import-incomplete");
+    rejected({legacy, selectedAlias}, "import-ambiguous");
+    rejected({selectedAlias, legacy}, "import-ambiguous");
+    // An uninspected observation tail could contradict an otherwise valid
+    // prefix, so exceeding the list cap cannot authorize a prefix-only repair.
+    auto overObservationCap = std::vector<PeUnpackImport>(16385, legacy);
+    overObservationCap.back().name = alias.name;
+    rejected(std::move(overObservationCap), "import-incomplete");
+
+    // An unrelated unique import can still be reconstructed, but must not
+    // replace or zero an adjacent rejected observation's captured slot.
+    {
+        Fixture mixed = fixture;
+        const uint64_t ambiguousAddress = 0x7fff55555555ull;
+        put<uint64_t>(mixed.mapped, 0x4108, ambiguousAddress);
+        const auto before = mixed.mapped;
+        auto adjacentAlias = fromAlternatives({named, alias});
+        adjacentAlias.slotVA = mixed.runtimeBase + 0x4108;
+        adjacentAlias.resolvedVA = ambiguousAddress;
+        options.observedImports = {legacy, adjacentAlias};
+        const auto rebuilt = RebuildMappedPe(mixed.mapped, options);
+        CHECK(rebuilt.success && rebuilt.repairs.importsRebuilt == 1);
+        CHECK(hasIssue(rebuilt, "import-ambiguous"));
+        CHECK(mixed.mapped == before);
+        if (rebuilt.success) {
+            const DiskPe disk(rebuilt.image);
+            const size_t iat = disk.rvaToOffset(0x4100);
+            CHECK(iat != static_cast<size_t>(-1));
+            if (iat != static_cast<size_t>(-1)) {
+                const uint64_t thunk = get<uint64_t>(rebuilt.image, iat);
+                CHECK(disk.rvaString(static_cast<uint32_t>(thunk) + 2) == "GetProcAddress");
+                CHECK(get<uint64_t>(rebuilt.image, iat + 8) == ambiguousAddress);
+            }
+        }
+    }
+
+    // The original intact ILT supplies a real loader identity. Neither an
+    // ambiguous address observation nor a contradictory scalar replaces it.
+    // Also keep this descriptor reachable when another slot is reconstructed.
+    auto coveredAlias = selectedAlias;
+    coveredAlias.slotVA = fixture.runtimeBase + 0x2220;
+    auto coveredIncomplete = incompleteLegacy;
+    coveredIncomplete.slotVA = coveredAlias.slotVA;
+    auto coveredConflict = scalarConflict;
+    coveredConflict.slotVA = coveredAlias.slotVA;
+    for (const bool withNewImport : {false, true}) {
+        options.observedImports = {coveredAlias, coveredIncomplete, coveredConflict};
+        if (withNewImport) options.observedImports.push_back(legacy);
+        const auto rebuilt = RebuildMappedPe(fixture.mapped, options);
+        CHECK(rebuilt.success);
+        CHECK(rebuilt.repairs.importSlotsRestored == 1);
+        CHECK(rebuilt.repairs.importsRebuilt == (withNewImport ? 1u : 0u));
+        CHECK(!hasIssue(rebuilt, "import-ambiguous"));
+        CHECK(!hasIssue(rebuilt, "import-incomplete"));
+        CHECK(!hasIssue(rebuilt, "import-conflict"));
+        CHECK(fixture.mapped == pristine);
+        if (!withNewImport) CHECK(rebuilt.image == baseline.image);
+        if (!rebuilt.success) continue;
+        const DiskPe disk(rebuilt.image);
+        const size_t descriptors = disk.rvaToOffset(disk.directoryRva(1));
+        CHECK(descriptors != static_cast<size_t>(-1));
+        if (descriptors != static_cast<size_t>(-1)) {
+            CHECK(get<uint32_t>(rebuilt.image, descriptors) == 0x2200);
+            CHECK(get<uint32_t>(rebuilt.image, descriptors + 16) == 0x2220);
+            CHECK(disk.rvaString(get<uint32_t>(rebuilt.image, descriptors + 12)) == "KERNEL32.dll");
+        }
+        const size_t iat = disk.rvaToOffset(0x2220);
+        CHECK(iat != static_cast<size_t>(-1));
+        if (iat != static_cast<size_t>(-1)) {
+            CHECK(get<uint64_t>(rebuilt.image, iat) == 0x2250);
+            CHECK(get<uint64_t>(rebuilt.image, iat + 8) == 0);
+        }
+        CHECK(disk.rvaString(0x2252) == "ExitProcess");
+    }
+}
+
 int main() {
     // Runtime base zero is explicit captured address evidence, not an absent
     // value. Normal PE shape/coverage/architecture checks still apply.
@@ -236,6 +654,11 @@ int main() {
         const auto result = RebuildMappedPe(fixture.mapped, options);
         CHECK(result.success && result.outputImageBase == 0 && result.entryRVA == 0x1000);
     }
+    testZeroTailLayoutPreservesMappedExtent();
+    testRetainedTlsDiagnostics();
+    testRelocationIntegrity();
+    testLoadConfigRelocationProvenance();
+    testObservedImportIdentities();
     const Fixture fixture = buildMappedPe64();
     const auto pristine = fixture.mapped;
 
@@ -278,6 +701,7 @@ int main() {
     CHECK(hasIssue(result, "debug-cleared"));
     CHECK(hasIssue(result, "coff-symbols-cleared"));
     CHECK(result.report.find("result: reconstructed") != std::string::npos);
+    CHECK(result.report.find("runtime startup: UNVERIFIED") != std::string::npos);
 
     if (result.success) {
         const DiskPe disk(result.image);
@@ -292,7 +716,7 @@ int main() {
         CHECK(disk.directoryRva(6) == 0 && disk.directorySize(6) == 0);
         CHECK(disk.directoryRva(11) == 0 && disk.directorySize(11) == 0);
         CHECK(disk.directoryRva(1) != 0 && disk.directorySize(1) == 80);
-        CHECK(disk.directoryRva(12) == 0x2220 && disk.directorySize(12) == 0x1f00);
+        CHECK(disk.directoryRva(12) == 0x2220 && disk.directorySize(12) == 0x10);
         CHECK(get<uint32_t>(result.image, disk.coff + 8) == 0);
         CHECK(get<uint32_t>(result.image, disk.coff + 12) == 0);
         CHECK(get<uint32_t>(result.image, disk.opt + 56) == 0x6000);
@@ -495,6 +919,114 @@ int main() {
         }
     }
 
+    // The loader protects the whole IAT-directory range at once. Keep writable
+    // observed slots outside a narrow original IAT so intervening data/code
+    // do not become read-only/non-executable during import initialization.
+    {
+        Fixture narrow = buildMappedPe64();
+        setDirectory(narrow, 12, 0x2220, 0x10);
+        setSection(narrow, 2, ".middle", 0x3000, 0x200, 0x60000020u);
+        PeUnpackOptions opts = options;
+        opts.normalizeRelocations = false;
+        const auto before = narrow.mapped;
+        const auto rebuilt = RebuildMappedPe(narrow.mapped, opts);
+        CHECK(narrow.mapped == before);
+        CHECK(rebuilt.success && rebuilt.repairs.importsRebuilt == 3);
+        if (rebuilt.success) {
+            const DiskPe disk(rebuilt.image);
+            CHECK(disk.directoryRva(12) == 0x2220 && disk.directorySize(12) == 0x10);
+            CHECK(get<uint32_t>(rebuilt.image, disk.section(".middle") + 36) == 0x60000020u);
+            CHECK(get<uint32_t>(rebuilt.image, disk.section(".data") + 36) == 0xc0000040u);
+        }
+        // Repair an already broad directory by deriving just the required
+        // non-writable thunk range, never retaining a mixed-section span.
+        setDirectory(narrow, 12, 0x2220, 0x1f00);
+        const auto shrunk = RebuildMappedPe(narrow.mapped, opts);
+        CHECK(shrunk.success && shrunk.repairs.importsRebuilt == 3);
+        if (shrunk.success) {
+            const DiskPe disk(shrunk.image);
+            CHECK(disk.directoryRva(12) == 0x2220 && disk.directorySize(12) == 0x10);
+        }
+    }
+    // Expansion within one captured read-only section is safe, including both
+    // descriptor terminators. No executable/writable section flags are changed.
+    {
+        Fixture sameSection = buildMappedPe64();
+        setDirectory(sameSection, 12, 0x2220, 0x10);
+        put<uint64_t>(sameSection.mapped, 0x2620, 0x7fff11111111ull);
+        PeUnpackOptions opts;
+        opts.runtimeImageBase = sameSection.runtimeBase;
+        opts.observedImports = {{sameSection.runtimeBase + 0x2620, "KERNEL32.dll", "GetProcAddress"}};
+        const auto rebuilt = RebuildMappedPe(sameSection.mapped, opts);
+        CHECK(rebuilt.success && rebuilt.repairs.importsRebuilt == 1);
+        if (rebuilt.success) {
+            const DiskPe disk(rebuilt.image);
+            CHECK(disk.directoryRva(12) == 0x2220 && disk.directorySize(12) == 0x410);
+            CHECK(get<uint32_t>(rebuilt.image, disk.section(".rdata") + 36) == 0x40000040u);
+        }
+    }
+    auto rejectedImportLayout = [&](Fixture fixture, PeUnpackOptions opts, const char* why, uint32_t slot) {
+        const auto before = fixture.mapped;
+        const auto rebuilt = RebuildMappedPe(fixture.mapped, opts);
+        CHECK(fixture.mapped == before);
+        CHECK(rebuilt.success);
+        CHECK(rebuilt.repairs.importsRebuilt == 0 && rebuilt.repairs.importRunsRebuilt == 0);
+        CHECK(hasIssue(rebuilt, why) && hasIssue(rebuilt, "imports-partial"));
+        if (rebuilt.success) {
+            const DiskPe disk(rebuilt.image);
+            CHECK(disk.sectionCount == 4);
+            CHECK(disk.section(".dsimp") == static_cast<size_t>(-1));
+            const size_t offset = disk.rvaToOffset(slot);
+            CHECK(offset != static_cast<size_t>(-1));
+            if (offset != static_cast<size_t>(-1))
+                CHECK(get<uint64_t>(rebuilt.image, offset) == get<uint64_t>(before, slot));
+        }
+    };
+    {
+        Fixture separateReadOnly = buildMappedPe64();
+        setDirectory(separateReadOnly, 12, 0x2220, 0x10);
+        setSection(separateReadOnly, 3, ".data", 0x4000, 0x200, 0x40000040u);
+        PeUnpackOptions opts = options;
+        rejectedImportLayout(separateReadOnly, opts, "import-iat-protection", 0x4100);
+
+        Fixture executable = buildMappedPe64();
+        setDirectory(executable, 1, 0, 0);
+        opts.normalizeRelocations = false;
+        opts.observedImports = {{executable.runtimeBase + 0x1100, "KERNEL32.dll", "GetProcAddress"}};
+        rejectedImportLayout(executable, opts, "import-iat-protection", 0x1100);
+
+        Fixture missingTerminator = buildMappedPe64();
+        put<uint64_t>(missingTerminator.mapped, 0x41f8, 0x7fff99999999ull);
+        opts.observedImports = {{missingTerminator.runtimeBase + 0x41f8, "KERNEL32.dll", "GetProcAddress"}};
+        rejectedImportLayout(missingTerminator, opts, "import-iat-backing", 0x41f8);
+
+        Fixture sharedPage = buildMappedPe64();
+        put<uint32_t>(sharedPage.mapped, sharedPage.opt + 32, 0x200);
+        setSection(sharedPage, 2, ".middle", 0x2800, 0x200, 0x60000020u);
+        setDirectory(sharedPage, 12, 0x2220, 0x10);
+        opts.observedImports = {{sharedPage.runtimeBase + 0x4100, "KERNEL32.dll", "GetProcAddress"}};
+        rejectedImportLayout(sharedPage, opts, "import-iat-backing", 0x4100);
+
+        Fixture sharedWritablePage = buildMappedPe64();
+        put<uint32_t>(sharedWritablePage.mapped, sharedWritablePage.opt + 32, 0x200);
+        setSection(sharedWritablePage, 2, ".middle", 0x4200, 0x200, 0x60000020u);
+        setDirectory(sharedWritablePage, 12, 0x2220, 0x10);
+        opts.observedImports = {{sharedWritablePage.runtimeBase + 0x4100, "KERNEL32.dll", "GetProcAddress"}};
+        rejectedImportLayout(sharedWritablePage, opts, "import-iat-backing", 0x4100);
+    }
+    // When all retained/new thunks are writable, the optional IAT range is not
+    // required. The loader can populate each descriptor's own FirstThunk.
+    {
+        Fixture writable = buildMappedPe64();
+        setSection(writable, 1, ".rdata", 0x2000, 0x800, 0xc0000040u);
+        const auto rebuilt = RebuildMappedPe(writable.mapped, options);
+        CHECK(rebuilt.success && rebuilt.repairs.importsRebuilt == 3);
+        if (rebuilt.success) {
+            const DiskPe disk(rebuilt.image);
+            CHECK(disk.directoryRva(12) == 0 && disk.directorySize(12) == 0);
+        }
+    }
+
     // A partial relocation-directory tail is malformed, even after a complete
     // valid block, and therefore selects the transactional runtime-base path.
     {
@@ -522,7 +1054,7 @@ int main() {
             const DiskPe disk(rebuilt.image);
             CHECK(get<uint32_t>(rebuilt.image, disk.opt + 108) == 13);
             CHECK(disk.directoryRva(1) != 0 && disk.directorySize(1) == 80);
-            CHECK(disk.directoryRva(12) == 0x2220 && disk.directorySize(12) == 0x1f00);
+            CHECK(disk.directoryRva(12) == 0x2220 && disk.directorySize(12) == 0x10);
             CHECK(disk.sectionCount == 5);
             CHECK(disk.section(".text") != static_cast<size_t>(-1));
             CHECK(disk.section(".dsimp") != static_cast<size_t>(-1));

@@ -66,7 +66,7 @@ const char* artifactName(PassiveArtifactAssessment assessment) {
     switch (assessment) {
         case PassiveArtifactAssessment::RawCaptureOnly: return "raw capture only";
         case PassiveArtifactAssessment::RebuiltAnalysisOnly: return "rebuilt PE (analysis-only)";
-        case PassiveArtifactAssessment::RebuiltRunnable: return "rebuilt PE (runnable OEP trusted)";
+        case PassiveArtifactAssessment::RebuiltRunnable: return "rebuilt PE (entry validated; runtime unverified)";
     }
     return "unknown";
 }
@@ -623,14 +623,7 @@ void backfillDiscardablePages(PassiveCapture& capture, const std::wstring& modul
     } else std::vector<uint8_t>().swap(reconstruction);
 }
 
-struct ExportTarget {
-    uint64_t address = 0;
-    std::string dll;
-    std::string name;
-    uint16_t ordinal = 0;
-    bool byOrdinal = false;
-};
-using ExportMap = std::map<uint64_t, ExportTarget>;
+using ExportMap = std::vector<PassiveExportAliasGroup>;
 
 bool remoteModuleRead(HANDLE process, const PassiveModuleInfo& module,
                       uint64_t rva, void* out, size_t size) {
@@ -643,28 +636,20 @@ bool remoteModuleRead(HANDLE process, const PassiveModuleInfo& module,
                out, size, &got) && got == size;
 }
 
-struct RemoteExportSnapshot {
-    PassiveModuleInfo module;
-    uint32_t exportRva = 0;
-    uint32_t exportSize = 0;
-    IMAGE_EXPORT_DIRECTORY directory{};
-    std::vector<uint32_t> functions;
-    std::vector<uint32_t> nameRvas;
-    std::vector<uint16_t> ordinals;
-    std::vector<uint8_t> exportBlob; // contains strings/forwarders; parsed only after resume
-};
-
-std::vector<RemoteExportSnapshot> captureRemoteExportSnapshots(
+std::vector<PassiveExportSnapshot> captureRemoteExportSnapshots(
         HANDLE process, const std::vector<PassiveModuleInfo>& modules,
-        uint64_t mainBase, bool& truncated, std::vector<std::string>& warnings) {
+        uint64_t mainBase, bool& truncated, std::vector<std::string>& warnings,
+        const std::atomic<bool>& cancelled) {
     constexpr size_t kMaxSnapshots = 256;
     constexpr uint64_t kMaxOneExportBlob = 8ull * 1024 * 1024;
     constexpr uint64_t kMaxExportBlobBytes = 64ull * 1024 * 1024;
-    std::vector<RemoteExportSnapshot> out;
+    std::vector<PassiveExportSnapshot> out;
     out.reserve(std::min(kMaxSnapshots, modules.size()));
     uint64_t blobBytes = 0;
     size_t functionBudget = kMaxRemoteExportTargets;
+    size_t nameBudget = kMaxRemoteExportTargets;
     for (const auto& module : modules) {
+        if (cancelled.load(std::memory_order_acquire)) break;
         if (module.base == mainBase) continue;
         if (out.size() >= kMaxSnapshots) { truncated = true; break; }
         const size_t headerSize = static_cast<size_t>(std::min<uint64_t>(module.size, 64u << 10));
@@ -679,95 +664,55 @@ std::vector<RemoteExportSnapshot> captureRemoteExportSnapshots(
         if (esize > kMaxOneExportBlob || blobBytes > kMaxExportBlobBytes - esize) {
             truncated = true; continue;
         }
-        RemoteExportSnapshot s;
+        PassiveExportSnapshot s;
         s.module = module;
+        s.dll = narrowBaseName(module.name.empty() ? module.path : module.name);
         s.exportRva = erva;
         s.exportSize = esize;
-        if (!remoteModuleRead(process, module, erva, &s.directory, sizeof(s.directory)) ||
-            !s.directory.NumberOfFunctions || s.directory.NumberOfFunctions > 200000 ||
-            s.directory.NumberOfNames > 200000 ||
-            s.directory.NumberOfNames > s.directory.NumberOfFunctions ||
-            s.directory.NumberOfFunctions > functionBudget) {
-            if (s.directory.NumberOfFunctions > functionBudget) truncated = true;
+        IMAGE_EXPORT_DIRECTORY directory{};
+        if (!remoteModuleRead(process, module, erva, &directory, sizeof(directory)) ||
+            !directory.NumberOfFunctions || directory.NumberOfFunctions > 200000 ||
+            directory.NumberOfFunctions > functionBudget) {
+            if (directory.NumberOfFunctions > 200000 || directory.NumberOfFunctions > functionBudget) truncated = true;
             continue;
         }
-        s.functions.resize(s.directory.NumberOfFunctions);
-        s.nameRvas.resize(s.directory.NumberOfNames);
-        s.ordinals.resize(s.directory.NumberOfNames);
-        if (!remoteModuleRead(process, module, s.directory.AddressOfFunctions,
-                              s.functions.data(), s.functions.size() * sizeof(uint32_t)) ||
-            (!s.nameRvas.empty() &&
-             (!remoteModuleRead(process, module, s.directory.AddressOfNames,
-                                s.nameRvas.data(), s.nameRvas.size() * sizeof(uint32_t)) ||
-              !remoteModuleRead(process, module, s.directory.AddressOfNameOrdinals,
-                                s.ordinals.data(), s.ordinals.size() * sizeof(uint16_t)))))
+        s.ordinalBase = directory.Base;
+        s.functions.resize(directory.NumberOfFunctions);
+        if (!remoteModuleRead(process, module, directory.AddressOfFunctions,
+                              s.functions.data(), s.functions.size() * sizeof(uint32_t)))
             continue;
+        if (directory.NumberOfNames > 200000 || directory.NumberOfNames > nameBudget) {
+            s.namesComplete = false;
+            truncated = true;
+        } else if (directory.NumberOfNames) {
+            s.nameRvas.resize(directory.NumberOfNames);
+            s.nameOrdinals.resize(directory.NumberOfNames);
+            if (!remoteModuleRead(process, module, directory.AddressOfNames,
+                                  s.nameRvas.data(), s.nameRvas.size() * sizeof(uint32_t)) ||
+                !remoteModuleRead(process, module, directory.AddressOfNameOrdinals,
+                                  s.nameOrdinals.data(), s.nameOrdinals.size() * sizeof(uint16_t))) {
+                s.namesComplete = false;
+                s.nameRvas.clear();
+                s.nameOrdinals.clear();
+            }
+            nameBudget -= directory.NumberOfNames;
+        }
         s.exportBlob.resize(esize);
-        if (!remoteModuleRead(process, module, erva, s.exportBlob.data(), s.exportBlob.size()))
-            continue;
+        if (!remoteModuleRead(process, module, erva, s.exportBlob.data(), s.exportBlob.size())) {
+            s.namesComplete = false;
+            std::vector<uint8_t>().swap(s.exportBlob);
+        }
         functionBudget -= s.functions.size();
         blobBytes += s.exportBlob.size();
         out.push_back(std::move(s));
     }
-    if (truncated)
-        warnings.push_back("Remote export metadata reached its bounded module/function/blob capture budget.");
+    if (truncated) {
+        // A capture-wide cap may omit aliases that grouping never sees. Do
+        // not promote the retained subset to a complete export identity.
+        for (auto& snapshot : out) snapshot.namesComplete = false;
+        warnings.push_back("Remote export metadata reached its bounded module/function/blob capture budget; retained alias observations are incomplete.");
+    }
     return out;
-}
-
-bool localExportName(const RemoteExportSnapshot& s, uint32_t rva, std::string& out) {
-    out.clear();
-    if (rva < s.exportRva || static_cast<uint64_t>(rva) >=
-        static_cast<uint64_t>(s.exportRva) + s.exportBlob.size()) return false;
-    size_t at = static_cast<size_t>(rva - s.exportRva);
-    for (size_t n = 0; n <= kMaxRemoteExportName && at < s.exportBlob.size(); ++n, ++at) {
-        const uint8_t c = s.exportBlob[at];
-        if (!c) return !out.empty();
-        if (c < 0x20 || c > 0x7e) return false;
-        out.push_back(static_cast<char>(c));
-    }
-    return false;
-}
-
-ExportMap buildExportMap(const std::vector<RemoteExportSnapshot>& snapshots,
-                         bool& truncated, std::vector<std::string>& warnings) {
-    ExportMap targets;
-    for (const auto& s : snapshots) {
-        std::unordered_map<uint32_t, std::string> names;
-        names.reserve(std::min<size_t>(s.nameRvas.size(), 65536));
-        for (size_t i = 0; i < s.nameRvas.size(); ++i) {
-            const uint16_t index = s.ordinals[i];
-            std::string name;
-            if (index >= s.functions.size() || !localExportName(s, s.nameRvas[i], name)) continue;
-            auto it = names.find(index);
-            if (it == names.end() || name < it->second) names[index] = std::move(name);
-        }
-        const std::string dll = narrowBaseName(s.module.name.empty() ? s.module.path : s.module.name);
-        for (size_t i = 0; i < s.functions.size() && targets.size() < kMaxRemoteExportTargets; ++i) {
-            const uint32_t functionRva = s.functions[i];
-            if (!functionRva || functionRva >= s.module.size) continue;
-            const uint64_t exportEnd = static_cast<uint64_t>(s.exportRva) + s.exportSize;
-            if (functionRva >= s.exportRva && functionRva < exportEnd) continue;
-            if (s.module.base > UINT64_MAX - functionRva ||
-                s.directory.Base + static_cast<uint64_t>(i) > 0xffff) continue;
-            ExportTarget target;
-            target.address = s.module.base + functionRva;
-            target.dll = dll;
-            target.ordinal = static_cast<uint16_t>(s.directory.Base + i);
-            auto ni = names.find(static_cast<uint32_t>(i));
-            if (ni == names.end()) target.byOrdinal = true;
-            else target.name = ni->second;
-            auto [at, inserted] = targets.emplace(target.address, target);
-            if (!inserted) {
-                if (at->second.byOrdinal && !target.byOrdinal) at->second = std::move(target);
-                else if (!at->second.byOrdinal && !target.byOrdinal && target.name < at->second.name)
-                    at->second = std::move(target);
-            }
-        }
-        if (targets.size() >= kMaxRemoteExportTargets) { truncated = true; break; }
-    }
-    if (targets.size() >= kMaxRemoteExportTargets)
-        warnings.push_back("Exact-export map reached its 262,144-entry aggregate-memory safety cap.");
-    return targets;
 }
 
 struct ScanRange { uint32_t rva = 0; uint32_t size = 0; bool knownIat = false; };
@@ -775,7 +720,8 @@ struct ScanRange { uint32_t rva = 0; uint32_t size = 0; bool knownIat = false; }
 std::vector<PeUnpackImport> observeImports(const PassiveCapture& c,
                                            const ExportMap& exports,
                                            bool& truncated,
-                                           std::vector<std::string>& warnings) {
+                                           std::vector<std::string>& warnings,
+                                           const std::atomic<bool>& cancelled) {
     PeView p;
     if (!parsePeView(c.bytes, p, false)) return {};
     if (exports.empty()) {
@@ -813,18 +759,42 @@ std::vector<PeUnpackImport> observeImports(const PassiveCapture& c,
 
     const uint32_t ptrSize = p.is64 ? 8u : 4u;
     std::map<uint32_t, PeUnpackImport> found;
+    // The same export address may appear in thousands of slots. Bound the
+    // retained copies independently of the transient export-map budget.
+    size_t alternativesRemaining = 32768;
+    uint64_t stringsRemaining = 16ull * 1024 * 1024;
+    bool aliasCopiesTruncated = false;
     for (const auto& range : ranges) {
-        std::vector<std::pair<uint32_t, ExportTarget>> run;
+        if (cancelled.load(std::memory_order_acquire)) return {};
+        std::vector<std::pair<uint32_t, const PassiveExportAliasGroup*>> run;
         auto flush = [&] {
             if (range.knownIat || run.size() >= 2) {
-                for (const auto& [rva, t] : run) {
+                for (const auto& [rva, target] : run) {
+                    if (found.count(rva) || found.size() >= 16384) continue;
+                    const auto& t = *target;
                     PeUnpackImport i;
+                    if (c.base > UINT64_MAX - rva) continue;
                     i.slotVA = c.base + rva;
-                    i.dll = t.dll;
-                    i.name = t.name;
-                    i.ordinal = t.ordinal;
-                    i.byOrdinal = t.byOrdinal;
-                    i.resolvedVA = t.address;
+                    i.resolvedVA = t.resolvedVA;
+                    i.alternativesComplete = t.alternativesComplete;
+                    for (const auto& alternative : t.alternatives) {
+                        const uint64_t textBytes = alternative.dll.size() + alternative.name.size();
+                        if (!alternativesRemaining || textBytes > stringsRemaining) {
+                            i.alternativesComplete = false;
+                            truncated = aliasCopiesTruncated = true;
+                            break;
+                        }
+                        --alternativesRemaining;
+                        stringsRemaining -= textBytes;
+                        i.alternatives.push_back(alternative);
+                    }
+                    if (i.alternativesComplete && i.alternatives.size() == 1) {
+                        const auto& unique = i.alternatives.front();
+                        i.dll = unique.dll;
+                        i.name = unique.name;
+                        i.ordinal = unique.ordinal;
+                        i.byOrdinal = unique.byOrdinal;
+                    }
                     found.emplace(rva, std::move(i));
                 }
             }
@@ -834,14 +804,16 @@ std::vector<PeUnpackImport> observeImports(const PassiveCapture& c,
             static_cast<uint64_t>(range.rva) + range.size);
         uint64_t at = (static_cast<uint64_t>(range.rva) + ptrSize - 1) & ~(ptrSize - 1ull);
         for (; at + ptrSize <= end && found.size() < 16384; at += ptrSize) {
+            if ((at & 0xfffu) == 0 && cancelled.load(std::memory_order_acquire)) return {};
             if (!pageSpanRemoteValid(c, at, ptrSize)) { flush(); continue; }
             uint64_t value = 0;
             if (p.is64) readAt(c.bytes, at, value);
             else { uint32_t v = 0; readAt(c.bytes, at, v); value = v; }
-            auto target = exports.find(value);
-            if (target == exports.end()) { flush(); continue; }
+            auto target = std::lower_bound(exports.begin(), exports.end(), value,
+                [](const auto& group, uint64_t va) { return group.resolvedVA < va; });
+            if (target == exports.end() || target->resolvedVA != value) { flush(); continue; }
             if (!run.empty() && run.back().first + ptrSize != at) flush();
-            run.emplace_back(static_cast<uint32_t>(at), target->second);
+            run.emplace_back(static_cast<uint32_t>(at), &*target);
             // A hostile all-export-pointer range must not accumulate millions
             // of string-owning candidates before the first flush.
             if (run.size() >= 4096) flush();
@@ -853,6 +825,8 @@ std::vector<PeUnpackImport> observeImports(const PassiveCapture& c,
     std::vector<PeUnpackImport> out;
     out.reserve(found.size());
     for (auto& [_, i] : found) out.push_back(std::move(i));
+    if (aliasCopiesTruncated)
+        warnings.push_back("Passive import alias retention reached its aggregate alternative/string cap; affected slots cannot select a reconstruction name.");
     return out;
 }
 
@@ -934,18 +908,22 @@ std::string buildReport(const PassiveDumpResult& r) {
        << "Disk backfill provenance: "
        << (std::find(r.capture.pageBackfilled.begin(), r.capture.pageBackfilled.end(), uint8_t{1}) !=
            r.capture.pageBackfilled.end()
-           ? "best-effort current-path correlation; artifact cannot be labelled runnable"
+           ? "best-effort current-path correlation; artifact remains analysis-only"
            : "not used") << "\n"
        << "Required file-backed coverage: "
        << (r.capture.completeForDiskRebuild ? "complete" : "incomplete") << "\n"
        << "Exact-export import slots: " << r.observedImports.size()
        << (r.importObservationTruncated ? " (truncated)" : "") << "\n"
+       << "Ambiguous direct-export import slots: " << r.ambiguousImportSlots << "\n"
+       << "Incomplete direct-export import slots: " << r.incompleteImportSlots << "\n"
+       << "Alias scope: captured direct exports; forwarded entries are not resolved.\n"
        << "Import observation coherence: "
        << (!r.importObservationRequested ? "not requested"
            : r.importObservationCoherent ? "remote exports captured in the final suspension window"
                                           : "best-effort live remote export snapshot") << "\n"
-       << "OEP trust: " << oepTrustName(r.oep.trust) << "\n"
+       << "Entry validation: " << oepTrustName(r.oep.trust) << "\n"
        << "Artifact assessment: " << artifactName(r.artifactAssessment) << "\n"
+       << "Runtime startup: UNVERIFIED (capture and reconstruction do not verify a fresh launch)\n"
        << "Estimated aggregate peak / budget: " << r.memory.estimatedPeakBytes
        << " / " << r.memory.budgetBytes << " bytes\n"
        << "Final-capture suspension: "
@@ -977,6 +955,155 @@ std::string buildReport(const PassiveDumpResult& r) {
 #endif
 
 } // namespace
+
+PassiveExportAliasResult GroupPassiveExportAliases(
+        const std::vector<PassiveExportSnapshot>& snapshots,
+        const std::function<bool()>& cancelled) {
+    PassiveExportAliasResult out;
+    constexpr size_t kMaxSnapshots = 256;
+    constexpr uint64_t kMaxBlobBytes = 64ull * 1024 * 1024;
+    constexpr uint64_t kMaxAliasStringBytes = 64ull * 1024 * 1024;
+    std::map<uint64_t, PassiveExportAliasGroup> groups;
+    size_t functionCount = 0, nameCount = 0, nameOrdinalCount = 0, alternativeCount = 0;
+    uint64_t blobBytes = 0, aliasStringBytes = 0;
+    bool globalIncomplete = false, missingNameMetadata = false;
+    auto cancel = [&] {
+        if (!cancelled || !cancelled()) return false;
+        out.cancelled = true;
+        return true;
+    };
+    auto same = [](const PeUnpackImportAlternative& a, const PeUnpackImportAlternative& b) {
+        return a.dll == b.dll && a.byOrdinal == b.byOrdinal &&
+               (a.byOrdinal ? a.ordinal == b.ordinal : a.name == b.name);
+    };
+    auto add = [&](PassiveExportAliasGroup& group, PeUnpackImportAlternative alternative) {
+        auto duplicate = std::find_if(group.alternatives.begin(), group.alternatives.end(),
+                                     [&](const auto& old) { return same(old, alternative); });
+        if (duplicate != group.alternatives.end()) {
+            // The ordinal on a named import is provenance, not its loader
+            // identity. Keep a deterministic hint when duplicate names occur.
+            if (!duplicate->byOrdinal) duplicate->ordinal = std::min(duplicate->ordinal, alternative.ordinal);
+            return;
+        }
+        const uint64_t textBytes = alternative.dll.size() + alternative.name.size();
+        if (group.alternatives.size() >= kPeUnpackMaxImportAlternatives ||
+            alternativeCount >= kMaxRemoteExportTargets ||
+            textBytes > kMaxAliasStringBytes - aliasStringBytes) {
+            group.alternativesComplete = false;
+            out.truncated = true;
+            return;
+        }
+        ++alternativeCount;
+        aliasStringBytes += textBytes;
+        group.alternatives.push_back(std::move(alternative));
+    };
+    if (snapshots.size() > kMaxSnapshots) {
+        out.truncated = true;
+        globalIncomplete = true;
+    }
+    for (size_t si = 0; si < std::min(snapshots.size(), kMaxSnapshots); ++si) {
+        if (cancel()) return out;
+        const auto& s = snapshots[si];
+        if (s.functions.size() > kMaxRemoteExportTargets - functionCount ||
+            s.nameRvas.size() > kMaxRemoteExportTargets - nameCount ||
+            s.nameOrdinals.size() > kMaxRemoteExportTargets - nameOrdinalCount ||
+            s.exportBlob.size() > (8ull << 20) || s.exportBlob.size() > kMaxBlobBytes - blobBytes) {
+            out.truncated = true;
+            globalIncomplete = true;
+            continue;
+        }
+        functionCount += s.functions.size();
+        nameCount += s.nameRvas.size();
+        nameOrdinalCount += s.nameOrdinals.size();
+        blobBytes += s.exportBlob.size();
+        if (!s.module.size || s.module.size > UINT32_MAX ||
+            s.module.base > UINT64_MAX - s.module.size || !s.exportSize ||
+            s.exportRva > s.module.size || s.exportSize > s.module.size - s.exportRva ||
+            s.dll.empty() || s.dll.size() > kMaxRemoteExportName ||
+            !std::all_of(s.dll.begin(), s.dll.end(), [](unsigned char c) { return c >= 0x20 && c <= 0x7e; }) ||
+            s.dll.find_first_of("\\/") != std::string::npos || s.dll.find('\0') != std::string::npos) {
+            globalIncomplete = true;
+            continue;
+        }
+        std::string dll = s.dll;
+        for (char& c : dll) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        bool moduleNamesComplete = s.namesComplete && s.nameRvas.size() == s.nameOrdinals.size() &&
+                                   s.exportBlob.size() == s.exportSize;
+        missingNameMetadata |= !moduleNamesComplete;
+        std::vector<uint8_t> hasName(s.functions.size(), 0), invalidName(s.functions.size(), 0);
+        std::vector<std::pair<uint16_t, std::string>> names;
+        names.reserve(std::min(s.nameRvas.size(), s.nameOrdinals.size()));
+        for (size_t i = 0; i < std::min(s.nameRvas.size(), s.nameOrdinals.size()); ++i) {
+            if ((i & 255u) == 0 && cancel()) return out;
+            const uint16_t index = s.nameOrdinals[i];
+            if (index >= s.functions.size()) {
+                ++out.invalidNameRecords;
+                moduleNamesComplete = false; // cannot associate this lost name with one EAT entry
+                continue;
+            }
+            hasName[index] = 1;
+            const uint32_t rva = s.nameRvas[i];
+            std::string name;
+            bool valid = false;
+            if (rva >= s.exportRva && static_cast<uint64_t>(rva) - s.exportRva < s.exportBlob.size()) {
+                size_t at = static_cast<size_t>(rva - s.exportRva);
+                for (size_t n = 0; n <= kMaxRemoteExportName && at < s.exportBlob.size(); ++n, ++at) {
+                    const uint8_t c = s.exportBlob[at];
+                    if (!c) { valid = !name.empty(); break; }
+                    if (c < 0x20 || c > 0x7e) break;
+                    name.push_back(static_cast<char>(c));
+                }
+            }
+            if (valid) names.emplace_back(index, std::move(name));
+            else { invalidName[index] = 1; ++out.invalidNameRecords; }
+        }
+        std::sort(names.begin(), names.end());
+        size_t nextName = 0;
+        for (size_t i = 0; i < s.functions.size(); ++i) {
+            if ((i & 255u) == 0 && cancel()) return out;
+            const size_t firstName = nextName;
+            while (nextName < names.size() && names[nextName].first == i) ++nextName;
+            const uint32_t rva = s.functions[i];
+            if (!rva || rva >= s.module.size) continue;
+            if (rva >= s.exportRva && static_cast<uint64_t>(rva) < static_cast<uint64_t>(s.exportRva) + s.exportSize) {
+                ++out.skippedForwarders;
+                continue;
+            }
+            auto& group = groups[s.module.base + rva];
+            group.resolvedVA = s.module.base + rva;
+            group.alternativesComplete = group.alternativesComplete && moduleNamesComplete && !invalidName[i];
+            const uint64_t ordinal = static_cast<uint64_t>(s.ordinalBase) + i;
+            if (!hasName[i] && moduleNamesComplete) {
+                if (ordinal > UINT16_MAX) { group.alternativesComplete = false; continue; }
+                add(group, { dll, {}, static_cast<uint16_t>(ordinal), true });
+            } else {
+                // Import-by-name remains representable even when the EAT's
+                // ordinal cannot be encoded in a 16-bit ordinal import.
+                const uint16_t hint = ordinal <= UINT16_MAX ? static_cast<uint16_t>(ordinal) : 0;
+                for (size_t ni = firstName; ni < nextName; ++ni)
+                    add(group, { dll, std::move(names[ni].second), hint, false });
+            }
+        }
+    }
+    if (cancel()) return out;
+    out.targets.reserve(groups.size());
+    size_t published = 0;
+    for (auto& [_, group] : groups) {
+        if ((published++ & 255u) == 0 && cancel()) { out.targets.clear(); return out; }
+        group.alternativesComplete = group.alternativesComplete && !globalIncomplete;
+        std::sort(group.alternatives.begin(), group.alternatives.end(), [](const auto& a, const auto& b) {
+            if (a.dll != b.dll) return a.dll < b.dll;
+            if (a.name != b.name) return a.name < b.name;
+            if (a.ordinal != b.ordinal) return a.ordinal < b.ordinal;
+            return a.byOrdinal < b.byOrdinal;
+        });
+        out.targets.push_back(std::move(group));
+    }
+    if (out.truncated) out.warnings.push_back("Direct-export alias evidence reached a bounded snapshot/name/alternative/string limit; affected observations remain incomplete.");
+    if (globalIncomplete || missingNameMetadata || out.invalidNameRecords) out.warnings.push_back("Malformed or missing direct-export name metadata was retained as incomplete evidence, not an ordinal-only import.");
+    if (out.skippedForwarders) out.warnings.push_back("Forwarded export entries were not resolved; alias completeness covers captured direct exports only.");
+    return out;
+}
 
 PassiveMemoryAssessment EstimatePassiveDumpMemory(uint64_t imageBytes,
                                                    bool rebuildPe,
@@ -1623,7 +1750,7 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
     }
 
     OptionalSuspend suspension;
-    std::vector<RemoteExportSnapshot> finalExportSnapshots;
+    std::vector<PassiveExportSnapshot> finalExportSnapshots;
     if (request.suspendDuringFinalCapture && suspendRight) {
         publish(PassiveDumpPhase::Suspending, "Suspending briefly for a consistent final read...");
         if (suspension.suspend(process.get())) result.suspendedDuringCapture = true;
@@ -1638,7 +1765,7 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
                 "Capturing final remote export metadata for local IAT matching...");
         finalExportSnapshots = captureRemoteExportSnapshots(
             process.get(), modules, result.module.base,
-            result.importObservationTruncated, result.warnings);
+            result.importObservationTruncated, result.warnings, cancel_);
         result.importObservationCoherent = result.suspendedDuringCapture;
     }
     if (result.suspendedDuringCapture && !suspension.resume()) {
@@ -1670,13 +1797,24 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
     if (request.observeExactExportImports) {
         publish(PassiveDumpPhase::ResolvingImports,
                 "Matching the captured IAT locally against final remote exports...");
-        ExportMap finalExports = buildExportMap(finalExportSnapshots,
-                                                result.importObservationTruncated,
-                                                result.warnings);
-        std::vector<RemoteExportSnapshot>().swap(finalExportSnapshots);
-        result.observedImports = observeImports(result.capture, finalExports,
-                                                result.importObservationTruncated, result.warnings);
-        finalExports.clear(); // release the map before PeUnpack's transactional copies
+        auto aliases = GroupPassiveExportAliases(finalExportSnapshots,
+            [&] { return cancel_.load(std::memory_order_acquire); });
+        result.importObservationTruncated |= aliases.truncated;
+        result.warnings.insert(result.warnings.end(), aliases.warnings.begin(), aliases.warnings.end());
+        std::vector<PassiveExportSnapshot>().swap(finalExportSnapshots);
+        result.observedImports = observeImports(result.capture, aliases.targets,
+            result.importObservationTruncated, result.warnings, cancel_);
+        for (const auto& observed : result.observedImports) {
+            if (observed.alternatives.size() > 1) ++result.ambiguousImportSlots;
+            if (!observed.alternativesComplete) ++result.incompleteImportSlots;
+        }
+        if (aliases.cancelled || cancel_.load(std::memory_order_acquire)) {
+            result.observedImports.clear();
+            result.ambiguousImportSlots = result.incompleteImportSlots = 0;
+            result.error = "Passive snapshot cancelled during local import observation.";
+            if (request.terminateLaunchedOnCancel && result.launched) terminateContainedLaunch();
+            finish(PassiveDumpPhase::Cancelled); return;
+        }
     }
 
     if (request.rebuildPe) {
@@ -1686,7 +1824,7 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
             result.rebuilt.issues.push_back({ PeUnpackSeverity::Error, "partial-passive-capture",
                 "One or more required PE pages were unreadable; the exact raw capture remains in PassiveCapture without an image-sized duplicate." });
             result.rebuilt.report = "Passive PE reconstruction refused incomplete required-page coverage; use the retained PassiveCapture bytes as an analysis artifact.";
-            result.error = "The mapped image has unreadable file-backed pages; a runnable PE was not emitted.";
+            result.error = "The mapped image has unreadable file-backed pages; a reconstructed PE was not emitted.";
         } else {
             PeUnpackOptions options;
             options.runtimeImageBase = result.module.base;
@@ -1716,10 +1854,10 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
                     result.rebuilt.issues.push_back({ PeUnpackSeverity::Info, "manual-oep-validated",
                         usedDiskBackfill
                             ? "The analyst OEP is section-backed and its exact captured page was executable; disk-backfilled bytes still make the rebuilt PE analysis-only."
-                            : "The analyst OEP is section-backed and its exact captured page was executable; with no disk-backfilled pages, the rebuilt PE may be treated as runnable." });
+                            : "The analyst OEP is section-backed and its exact captured page was executable; no disk backfill was used. Runtime startup remains unverified." });
                     result.rebuilt.report += usedDiskBackfill
-                        ? "info [manual-oep-validated]: OEP trust retained, but artifact runnability is independently downgraded by disk backfill.\n"
-                        : "info [manual-oep-validated]: exact captured executable page and PE section containment validated; no disk backfill used.\n";
+                        ? "info [manual-oep-validated]: entry validation retained; disk backfill keeps the artifact analysis-only. Runtime startup remains unverified.\n"
+                        : "info [manual-oep-validated]: exact captured executable page and PE section containment validated; no disk backfill used. Runtime startup remains unverified.\n";
                 } else {
                     const char* code = request.hasManualOep ? "manual-oep-rejected" : "oep-unverified";
                     const char* message = request.hasManualOep

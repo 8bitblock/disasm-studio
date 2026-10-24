@@ -323,6 +323,7 @@ void BinaryDiffTab::invalidateComparison() {
     computed_ = false;
     semanticComputed_ = false;
     curRegion_ = -1;
+    selectedSection_ = -1;
     applyScroll_ = false;
     scrollY_ = 0.0f;
     semanticProposalSelected_.clear();
@@ -332,11 +333,31 @@ void BinaryDiffTab::invalidateComparison() {
     semanticFilterDirty_ = true;
 }
 
+const SectionByteDiff* BinaryDiffTab::selectedSection() const {
+    return sectionAware_ && selectedSection_ >= 0 && selectedSection_ < static_cast<int>(secDiffs_.size())
+        ? &secDiffs_[selectedSection_] : nullptr;
+}
+
+const std::vector<ByteDiffRegion>& BinaryDiffTab::visibleRegions() const {
+    const auto* section = selectedSection();
+    return section ? section->bytes.regions : regions_;
+}
+
+void BinaryDiffTab::selectSection(int idx) {
+    if (idx < -1 || idx >= static_cast<int>(secDiffs_.size())) return;
+    selectedSection_ = idx;
+    curRegion_ = -1;
+    scrollY_ = 0.0f;
+    applyScroll_ = true;
+    if (!visibleRegions().empty()) gotoRegion(0);
+}
+
 void BinaryDiffTab::gotoRegion(int idx) {
-    if (idx < 0 || idx >= (int)regions_.size()) return;
+    const auto& regions = visibleRegions();
+    if (idx < 0 || idx >= (int)regions.size()) return;
     curRegion_ = idx;
     // Back up a few rows so the change sits below the top edge with some context.
-    float row = (float)(regions_[idx].start / 16) - 3.0f;
+    float row = (float)(regions[idx].start / 16) - 3.0f;
     if (row < 0) row = 0;
     scrollY_ = row * ImGui::GetTextLineHeightWithSpacing();
     applyScroll_ = true;   // force both panes to this position next render
@@ -477,86 +498,29 @@ void BinaryDiffTab::workerLoop(std::stop_token stop) {
         if (!complete || stale()) continue;
 
         result.totalDiff = flat.totalDiff;
+        result.regionsTruncated = flat.regionsTruncated;
         result.diffs.reserve(flat.samples.size());
         for (const auto& d : flat.samples) result.diffs.push_back({ d.offset, d.a, d.b });
         result.regions.reserve(flat.regions.size());
         for (const auto& r : flat.regions) result.regions.push_back({ r.start, r.end });
 
         if (job.sectionAware) {
-            const auto& rsecs = right.sections();
-            uint64_t sectionWork = 0;
-            for (const auto& ls : left.sections()) {
-                const Section* match = nullptr;
-                for (const auto& rs : rsecs)
-                    if (!rs.name.empty() && rs.name == ls.name) { match = &rs; break; }
-                if (!match) for (const auto& rs : rsecs)
-                    if (rs.virtualAddress == ls.virtualAddress) { match = &rs; break; }
-                if (!match) continue;
-                const uint64_t lAvail = ls.rawOffset < a.size() ? a.size() - ls.rawOffset : 0;
-                const uint64_t rAvail = match->rawOffset < b.size() ? b.size() - match->rawOffset : 0;
-                const uint64_t len = std::min({ ls.rawSize, match->rawSize, lAvail, rAvail });
-                sectionWork = len > UINT64_MAX - sectionWork ? UINT64_MAX : sectionWork + len;
-            }
-
-            uint64_t progressed = 0;
-            setProgress(DiffPhase::ComparingSections, 0, sectionWork);
-            for (const auto& ls : left.sections()) {
-                if (stale()) break;
-                SecDiff sd;
-                sd.name = ls.name;
-                sd.rva = ls.virtualAddress;
-                sd.lOff = ls.rawOffset;
-
-                const Section* match = nullptr;
-                for (const auto& rs : rsecs)
-                    if (!rs.name.empty() && rs.name == ls.name) { match = &rs; break; }
-                if (!match) for (const auto& rs : rsecs)
-                    if (rs.virtualAddress == ls.virtualAddress) { match = &rs; break; }
-                if (!match) {
-                    ++result.sectionUnmatched;
-                    result.sections.push_back(std::move(sd));
-                    continue;
-                }
-
-                sd.matched = true;
-                sd.rOff = match->rawOffset;
-                const uint64_t lAvail = ls.rawOffset < a.size() ? a.size() - ls.rawOffset : 0;
-                const uint64_t rAvail = match->rawOffset < b.size() ? b.size() - match->rawOffset : 0;
-                const uint64_t len64 = std::min({ ls.rawSize, match->rawSize, lAvail, rAvail });
-                sd.len = static_cast<size_t>(len64);
-                for (size_t i = 0; i < sd.len; ++i) {
-                    if ((i % (64u * 1024u)) == 0) {
-                        if (stale()) break;
-                        setProgress(DiffPhase::ComparingSections, progressed + i, sectionWork);
-                    }
-                    if (a[static_cast<size_t>(ls.rawOffset) + i] !=
-                        b[static_cast<size_t>(match->rawOffset) + i]) ++sd.diffBytes;
-                }
-                if (stale()) break;
-                progressed = len64 > UINT64_MAX - progressed ? UINT64_MAX : progressed + len64;
-                const uint64_t lraw = std::min(ls.rawSize, lAvail);
-                const uint64_t rraw = std::min(match->rawSize, rAvail);
-                const uint64_t extra = lraw > rraw ? lraw - rraw : rraw - lraw;
-                if (extra > std::numeric_limits<size_t>::max() - sd.diffBytes)
-                    sd.diffBytes = std::numeric_limits<size_t>::max();
-                else
-                    sd.diffBytes += static_cast<size_t>(extra);
-                result.sectionTotalDiff = sd.diffBytes > UINT64_MAX - result.sectionTotalDiff
-                    ? UINT64_MAX : result.sectionTotalDiff + sd.diffBytes;
-                result.sections.push_back(std::move(sd));
-            }
-            if (stale()) continue;
-
-            // Account for right-only sections using the same name/RVA matching
-            // policy as the historical render-thread implementation.
-            for (const auto& rs : rsecs) {
-                bool inLeft = false;
-                for (const auto& ls : left.sections()) {
-                    if ((!rs.name.empty() && rs.name == ls.name) ||
-                        rs.virtualAddress == ls.virtualAddress) { inLeft = true; break; }
-                }
-                if (!inLeft) ++result.sectionUnmatched;
-            }
+            auto descriptors = [](const BinaryFile& image) {
+                std::vector<DiffSectionInput> sections;
+                sections.reserve(image.sections().size());
+                for (const auto& section : image.sections())
+                    sections.push_back({ section.name, section.virtualAddress, section.rawOffset, section.rawSize });
+                return sections;
+            };
+            SectionDiffResult aligned;
+            setProgress(DiffPhase::ComparingSections, 0, 0);
+            if (!CompareSectionBytes(a, b, descriptors(left), descriptors(right), aligned, stale,
+                    [&](uint64_t current, uint64_t total) {
+                        setProgress(DiffPhase::ComparingSections, current, total);
+                    }) || stale()) continue;
+            result.sections = std::move(aligned.sections);
+            result.sectionTotalDiff = aligned.totalDiff;
+            result.sectionUnmatched = aligned.unmatched;
         }
         }
 
@@ -767,7 +731,9 @@ void BinaryDiffTab::pumpDiffResult() {
     rightDisArch_ = MachineArch::Unknown;
     diffs_ = std::move(ready->diffs);
     regions_ = std::move(ready->regions);
+    regionsTruncated_ = ready->regionsTruncated;
     secDiffs_ = std::move(ready->sections);
+    selectedSection_ = -1;
     totalDiff_ = static_cast<size_t>(std::min<uint64_t>(
         ready->totalDiff, std::numeric_limits<size_t>::max()));
     secTotalDiff_ = static_cast<size_t>(std::min<uint64_t>(
@@ -843,8 +809,8 @@ void BinaryDiffTab::render(AppContext& ctx) {
     ImGui::BeginDisabled(semanticMode_);
     if (ImGui::Checkbox("Section-aware", &sectionAware_)) computeDiff(&ctx);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Align matching sections (by name, else RVA) before diffing,\n"
-                          "instead of comparing by flat file offset.");
+        ImGui::SetTooltip("Align sections one-to-one by name/address, unique name, then unique address.\n"
+                          "Select a section to review aligned bytes. Ambiguous sections remain unmatched.");
     ImGui::EndDisabled();
     ui::SameLineIfFits(ImGui::CalcTextSize("Semantic").x + ImGui::GetFrameHeight() + 12.0f * scale);
     if (ImGui::Checkbox("Semantic", &semanticMode_)) computeDiff(&ctx);
@@ -894,53 +860,75 @@ void BinaryDiffTab::render(AppContext& ctx) {
         return;
     }
 
-    // Section-aware breakdown: a compact per-section diff table above the synced
-    // hex panes (the hex panes still show the flat byte view for navigation).
+    // Select a section to align both inspection panes to their own raw offsets.
+    // Whole-file view remains available for headers, overlays and unmapped bytes.
     if (sectionAware_) {
         size_t matchedCount = 0;
-        for (const auto& sd : secDiffs_) if (sd.matched) ++matchedCount;
-        ImGui::Text("Section-aware: %zu differing byte(s) across %zu matched section(s)",
+        for (const auto& sd : secDiffs_) if (sd.leftPresent && sd.rightPresent) ++matchedCount;
+        ImGui::Text("Section bytes: %zu differences; %zu matched pair(s)",
                     secTotalDiff_, matchedCount);
         if (secUnmatched_) {
             ui::SameLineIfFits(340.0f * scale);
-            ImGui::TextColored(theme::col::warn(), "  %zu section(s) present on only one side", secUnmatched_);
+            ImGui::TextColored(theme::col::warn(), "%zu unmatched section(s)", secUnmatched_);
+            ui::ItemTooltip("Includes added/removed sections and ambiguous identities. Their backed bytes count as differences.");
         }
+        if (ImGui::Button("Whole file")) selectSection(-1);
+        ui::SameLineIfFits(320.0f * scale);
+        ImGui::TextDisabled("Select a section for aligned inspection");
+        ui::ItemTooltip("Whole file includes headers, padding and overlays. Section totals count only file-backed section bytes.");
         float tableH = std::max(1.0f, std::min(ImGui::GetContentRegionAvail().y * 0.35f, 160.0f * scale));
         if (ui::BeginDataTable("secdiff", 5,
                 ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
                 ImVec2(0, tableH))) {
             ImGui::TableSetupColumn("Section", ImGuiTableColumnFlags_WidthFixed, 120.0f * theme::UiScale());
-            ImGui::TableSetupColumn("RVA",     ImGuiTableColumnFlags_WidthFixed, 110.0f * theme::UiScale());
-            ImGui::TableSetupColumn("Compared",ImGuiTableColumnFlags_WidthFixed, 90.0f * theme::UiScale());
+            ImGui::TableSetupColumn("Baseline",ImGuiTableColumnFlags_WidthFixed, 90.0f * theme::UiScale());
+            ImGui::TableSetupColumn("Candidate",ImGuiTableColumnFlags_WidthFixed, 90.0f * theme::UiScale());
             ImGui::TableSetupColumn("Diff",    ImGuiTableColumnFlags_WidthFixed, 90.0f * theme::UiScale());
             ImGui::TableSetupColumn("Status");
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableHeadersRow();
-            for (const auto& sd : secDiffs_) {
+            ImGuiListClipper sectionClip;
+            sectionClip.Begin(static_cast<int>(secDiffs_.size()));
+            while (sectionClip.Step()) for (int row = sectionClip.DisplayStart; row < sectionClip.DisplayEnd; ++row) {
+                const auto& sd = secDiffs_[row];
+                ImGui::PushID(row);
                 ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(sd.name.c_str());
-                ImGui::TableSetColumnIndex(1); ImGui::Text("0x%llX", (unsigned long long)sd.rva);
-                ImGui::TableSetColumnIndex(2); ImGui::Text("%zu B", sd.len);
+                ImGui::TableSetColumnIndex(0);
+                if (ImGui::Selectable(sd.name.empty() ? "(unnamed)" : sd.name.c_str(), selectedSection_ == row,
+                                      ImGuiSelectableFlags_SpanAllColumns)) selectSection(row);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Address/RVA 0x%llX\nBaseline offset 0x%llX; candidate offset 0x%llX",
+                    static_cast<unsigned long long>(sd.address), static_cast<unsigned long long>(sd.leftOffset),
+                    static_cast<unsigned long long>(sd.rightOffset));
+                ImGui::TableSetColumnIndex(1);
+                if (sd.leftPresent) ImGui::Text("%zu B", sd.leftSize); else ImGui::TextDisabled("absent");
+                ImGui::TableSetColumnIndex(2);
+                if (sd.rightPresent) ImGui::Text("%zu B", sd.rightSize); else ImGui::TextDisabled("absent");
                 ImGui::TableSetColumnIndex(3);
-                if (!sd.matched)         ImGui::TextDisabled("-");
-                else if (sd.diffBytes)   ImGui::TextColored(theme::col::bad(),  "%zu", sd.diffBytes);
+                if (sd.bytes.totalDiff)   ImGui::TextColored(theme::col::bad(), "%llu", static_cast<unsigned long long>(sd.bytes.totalDiff));
                 else                     ImGui::TextColored(theme::col::good(), "0");
                 ImGui::TableSetColumnIndex(4);
-                if (!sd.matched)         ImGui::TextColored(theme::col::warn(), "no match (left only)");
-                else if (sd.diffBytes)   ImGui::TextUnformatted("changed");
+                if (sd.backingTruncated) ImGui::TextColored(theme::col::warn(), "incomplete file backing");
+                else if (!sd.leftPresent) ImGui::TextColored(theme::col::warn(), "candidate only");
+                else if (!sd.rightPresent) ImGui::TextColored(theme::col::warn(), "baseline only");
+                else if (sd.bytes.totalDiff) ImGui::TextUnformatted("changed");
                 else                     ImGui::TextDisabled("identical");
+                ImGui::PopID();
             }
             ui::EndDataTable();
         }
         ImGui::Separator();
     }
 
-    const size_t maxN = std::max(left_.bytes().size(), right_.bytes().size());
+    const auto* section = selectedSection();
+    const auto& regions = visibleRegions();
+    const size_t maxN = section ? std::max(section->leftSize, section->rightSize)
+                               : std::max(left_.bytes().size(), right_.bytes().size());
     const uint64_t rowCount = (static_cast<uint64_t>(maxN) + 15) / 16;
     const int rows = static_cast<int>(std::min<uint64_t>(
         rowCount, static_cast<uint64_t>(std::numeric_limits<int>::max())));
 
-    ImGui::Text("Differing bytes: %zu", totalDiff_);
+    ImGui::Text("%s differences: %llu", section ? "Selected section" : "Whole-file",
+        static_cast<unsigned long long>(section ? section->bytes.totalDiff : totalDiff_));
     ui::ItemTooltip("Includes changed bytes in the shared range and bytes present on only one side.");
     ui::SameLineIfFits(ImGui::CalcTextSize("Changed bytes   Selected change").x);
     ImGui::BeginGroup();
@@ -952,7 +940,7 @@ void BinaryDiffTab::render(AppContext& ctx) {
     // Difference navigation: jump between coalesced change regions; F3 / Shift+F3
     // step forward / back while the tab is focused. Selecting a region scrolls both
     // panes to it and drives the side-by-side ASM panel below.
-    const int nReg = (int)regions_.size();
+    const int nReg = (int)regions.size();
     bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
         !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr,
             ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
@@ -965,9 +953,16 @@ void BinaryDiffTab::render(AppContext& ctx) {
     ImGui::EndDisabled();
     ui::SameLineIfFits(300.0f * scale);
     if (nReg && curRegion_ < 0) ImGui::TextDisabled("%d changes; select Prev or Next (F3)", nReg);
-    else if (nReg) ImGui::Text("Change %d / %d  @ 0x%llX", curRegion_ + 1, nReg,
-                          (unsigned long long)(curRegion_ >= 0 ? regions_[curRegion_].start : regions_[0].start));
+    else if (nReg) ImGui::Text("Change %d / %d  %s 0x%llX", curRegion_ + 1, nReg,
+                          section ? "section +" : "@",
+                          (unsigned long long)(curRegion_ >= 0 ? regions[curRegion_].start : regions[0].start));
+    else if (section && section->bytes.totalDiff) ImGui::TextDisabled("No retained change regions");
+    else if (section && (section->backingTruncated || !section->leftPresent || !section->rightPresent))
+        ImGui::TextDisabled("No differing backed bytes");
     else      ui::StatePill("IDENTICAL", theme::col::good());
+    if (section ? section->bytes.regionsTruncated : regionsTruncated_) {
+        ImGui::TextColored(theme::col::warn(), "Change navigation is capped; byte totals include all differences.");
+    }
     if (next && nReg) gotoRegion(curRegion_ + 1 >= nReg ? 0 : curRegion_ + 1);
     if (prev && nReg) gotoRegion(curRegion_ <= 0 ? nReg - 1 : curRegion_ - 1);
 
@@ -991,7 +986,7 @@ void BinaryDiffTab::render(AppContext& ctx) {
     ImGui::BeginChild("Lcont", ImVec2(paneW, paneH), ImGuiChildFlags_Borders);
     ui::PanelHeader("Baseline", baseName(left_.path()).c_str());
     ui::ItemTooltip(left_.path().c_str());
-    renderPane("Lhex", left_, right_, rows, leftMaster_, ls, lhov, force);
+    renderPane("Lhex", left_, right_, rows, leftMaster_, ls, lhov, force, true);
     ImGui::EndChild();
 
     if (!stacked) ImGui::SameLine(0, gap);
@@ -1000,7 +995,7 @@ void BinaryDiffTab::render(AppContext& ctx) {
     ImGui::BeginChild("Rcont", ImVec2(paneW, paneH), ImGuiChildFlags_Borders);
     ui::PanelHeader("Candidate", baseName(right_.path()).c_str());
     ui::ItemTooltip(right_.path().c_str());
-    renderPane("Rhex", right_, left_, rows, !leftMaster_, rs, rhov, force);
+    renderPane("Rhex", right_, left_, rows, !leftMaster_, rs, rhov, force, false);
     ImGui::EndChild();
 
     if (force) {
@@ -1020,21 +1015,24 @@ void BinaryDiffTab::render(AppContext& ctx) {
 // side by side, highlighting the instructions that overlap the changed bytes. A
 // region that falls in a non-executable section is shown as raw bytes instead.
 void BinaryDiffTab::renderDiffAsm() {
-    if (curRegion_ < 0 || curRegion_ >= (int)regions_.size()) return;
+    const auto& regions = visibleRegions();
+    if (curRegion_ < 0 || curRegion_ >= (int)regions.size()) return;
     ensureDecoders();
-    const DiffRegion reg = regions_[curRegion_];
+    const DiffRegion logicalRegion = regions[curRegion_];
+    const auto* section = selectedSection();
 
     ImGui::BeginChild("DiffAsm", ImVec2(0, 0), ImGuiChildFlags_Borders);
     char changeRange[80]{};
-    std::snprintf(changeRange, sizeof(changeRange), "File offsets 0x%llX - 0x%llX",
-                  (unsigned long long)reg.start, (unsigned long long)reg.end);
+    std::snprintf(changeRange, sizeof(changeRange), "%s 0x%llX - 0x%llX",
+                  section ? "Section offsets" : "File offsets",
+                  (unsigned long long)logicalRegion.start, (unsigned long long)logicalRegion.end);
     ui::PanelHeader("Disassembly at change", changeRange);
 
     const float gap   = 12.0f * theme::UiScale();
     const float colW  = std::max(1.0f, (ImGui::GetContentRegionAvail().x - gap) * 0.5f);
 
     auto renderSide = [&](const char* id, const char* label, const BinaryFile& bf,
-                          IDisassembler* dis, const std::string& decoderError) {
+                          IDisassembler* dis, const std::string& decoderError, bool leftSide) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
         ImGui::BeginChild(id, ImVec2(colW, 0), ImGuiChildFlags_Borders,
                           ImGuiWindowFlags_HorizontalScrollbar);
@@ -1047,6 +1045,17 @@ void BinaryDiffTab::renderDiffAsm() {
         ImGui::Separator();
         ui::PushMono();
         const auto& bytes = bf.bytes();
+        const uint64_t origin = section ? (leftSide ? section->leftOffset : section->rightOffset) : 0;
+        const size_t length = section ? (leftSide ? section->leftSize : section->rightSize) : bytes.size();
+        if (logicalRegion.start >= length) {
+            ImGui::TextDisabled("(no bytes on this side of the change)");
+            ui::PopMono();
+            ImGui::EndChild();
+            return;
+        }
+        const DiffRegion reg{ origin + logicalRegion.start,
+                              origin + std::min<uint64_t>(logicalRegion.end, length) };
+        ImGui::TextDisabled("File offset 0x%llX", static_cast<unsigned long long>(reg.start));
         const Section* sec = sectionAtOffset(bf, reg.start);
         if (reg.start >= bytes.size()) {
             ImGui::TextDisabled("(offset past end of this file)");
@@ -1103,9 +1112,9 @@ void BinaryDiffTab::renderDiffAsm() {
         ImGui::EndChild();
     };
 
-    renderSide("AsmL", "Baseline",  left_,  leftDis_.get(), leftDisError_);
+    renderSide("AsmL", "Baseline",  left_,  leftDis_.get(), leftDisError_, true);
     ImGui::SameLine(0, gap);
-    renderSide("AsmR", "Candidate", right_, rightDis_.get(), rightDisError_);
+    renderSide("AsmR", "Candidate", right_, rightDis_.get(), rightDisError_, false);
 
     ImGui::EndChild();
 }
@@ -1677,16 +1686,23 @@ void BinaryDiffTab::renderSemantic(AppContext& ctx) {
 }
 
 void BinaryDiffTab::renderPane(const char* id, const BinaryFile& self, const BinaryFile& other,
-                               int rows, bool master, float& scrollOut, bool& hoveredOut, bool forceScroll) {
+                               int rows, bool master, float& scrollOut, bool& hoveredOut, bool forceScroll,
+                               bool leftSide) {
     const std::vector<uint8_t>& A = self.bytes();
     const std::vector<uint8_t>& B = other.bytes();
+    const auto* section = selectedSection();
+    const auto& regions = visibleRegions();
+    const size_t sizeA = section ? (leftSide ? section->leftSize : section->rightSize) : A.size();
+    const size_t sizeB = section ? (leftSide ? section->rightSize : section->leftSize) : B.size();
+    const uint64_t originA = section ? (leftSide ? section->leftOffset : section->rightOffset) : 0;
+    const uint64_t originB = section ? (leftSide ? section->rightOffset : section->leftOffset) : 0;
     const ImVec4 cDiff = theme::col::bad();
     const ImVec4 cSame = ImGui::GetStyleColorVec4(ImGuiCol_Text);
     const ImVec4 cSameA = theme::col::muted();
     const ImVec4 cCur = theme::col::warn(); // the currently selected change
 
     uint64_t curS = 0, curE = 0;
-    if (curRegion_ >= 0 && curRegion_ < (int)regions_.size()) { curS = regions_[curRegion_].start; curE = regions_[curRegion_].end; }
+    if (curRegion_ >= 0 && curRegion_ < (int)regions.size()) { curS = regions[curRegion_].start; curE = regions[curRegion_].end; }
 
     // Both panes retain horizontal access to complete hex/ASCII rows. Equal
     // scrollbar space also keeps their columns aligned; the follower's vertical
@@ -1714,24 +1730,26 @@ void BinaryDiffTab::renderPane(const char* id, const BinaryFile& self, const Bin
                     ImVec2(row.x + rowWidth, row.y + ImGui::GetTextLineHeight()),
                     ImGui::GetColorU32(highlight));
             }
-            ImGui::TextDisabled("%08llX", (unsigned long long)base);
+            if (base < sizeA) ImGui::TextDisabled("%08llX", (unsigned long long)(originA + base));
+            else ImGui::TextDisabled("--------");
             ImGui::SameLine(0, 10);
             for (int c = 0; c < 16; ++c) {
                 size_t idx = base + c;
                 if (c) ImGui::SameLine(0, 0);
-                if (idx >= A.size()) { ImGui::TextDisabled("   "); continue; }
-                bool diff = (idx >= B.size()) || A[idx] != B[idx];
+                if (idx >= sizeA) { ImGui::TextDisabled("   "); continue; }
+                bool diff = (idx >= sizeB) || A[originA + idx] != B[originB + idx];
                 bool cur  = diff && idx >= curS && idx < curE;
-                ImGui::TextColored(cur ? cCur : diff ? cDiff : cSame, "%02X ", A[idx]);
+                ImGui::TextColored(cur ? cCur : diff ? cDiff : cSame, "%02X ", A[originA + idx]);
             }
             ImGui::SameLine(0, 10);
             for (int c = 0; c < 16; ++c) {
                 size_t idx = base + c;
                 if (c) ImGui::SameLine(0, 0);
-                if (idx >= A.size()) { ImGui::TextDisabled(" "); continue; }
-                bool diff = (idx >= B.size()) || A[idx] != B[idx];
+                if (idx >= sizeA) { ImGui::TextDisabled(" "); continue; }
+                bool diff = (idx >= sizeB) || A[originA + idx] != B[originB + idx];
                 bool cur  = diff && idx >= curS && idx < curE;
-                char ch = (A[idx] >= 32 && A[idx] < 127) ? (char)A[idx] : '.';
+                const uint8_t value = A[originA + idx];
+                char ch = (value >= 32 && value < 127) ? (char)value : '.';
                 ImGui::TextColored(cur ? cCur : diff ? cDiff : cSameA, "%c", ch);
             }
         }

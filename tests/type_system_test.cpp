@@ -22,6 +22,13 @@ static TypeRegistry fixture() {
     overlay.fields = { {4, "integer", 1, 0}, {5, "real", 7, 0} };
     result.types = { integer, record, pointer, array, enumeration, signature, floating, overlay };
     result.applications = { {0, 2, "player"}, {0x100, 4, "players"} };
+    result.functions = { {0, 6}, {UINT64_MAX, 6} };
+    result.variables = {
+        {0, TypeVariableKind::EntryRegister, "rcx", 0, 3, "playerArgument"},
+        {0, TypeVariableKind::FrameRelative, "", -8, 3, "savedPlayer"},
+        {0, TypeVariableKind::StackRelative, "", 40, 1, "status"},
+        {UINT64_MAX, TypeVariableKind::EntryRegister, "eax", 0, 1, "status"}
+    };
     return result;
 }
 
@@ -29,14 +36,48 @@ int main() {
     auto registry = fixture();
     std::string error;
     CHECK(ValidateTypeRegistry(registry, &error) && error.empty());
+    CHECK(FindFunctionType(registry, 0) && FindFunctionType(registry, 0)->id == 6);
+    auto sharedSignature=registry;
+    sharedSignature.bindings.push_back({1,0,TypeBindingKind::Signature,"signature",6,"check",0,false});
+    CHECK(ValidateTypeRegistry(sharedSignature));
+    auto alternate=sharedSignature.types[5]; alternate.id=9; alternate.name="OtherSignature";
+    alternate.parameters.clear();
+    sharedSignature.types.push_back(alternate);
+    sharedSignature.bindings[0].typeId=9;
+    CHECK(!ValidateTypeRegistry(sharedSignature));
+    sharedSignature.functions.erase(sharedSignature.functions.begin());
+    CHECK(ValidateTypeRegistry(sharedSignature) && FindFunctionType(sharedSignature,0)->id==9);
     CHECK(NextTypeId(registry) == 9 && NextFieldId(registry) == 6);
     const auto* field = ResolveTypeFieldAt(registry, 2, 0, 4);
     CHECK(field && field->id == 1 && field->name == "health");
     CHECK(!ResolveTypeFieldAt(registry, 2, 0, 8));
     CHECK(!ResolveTypeFieldAt(registry, 2, 1, 4));
     CHECK(!ResolveTypeFieldAt(registry, 8, 0, 4)); // ambiguous union
+    CHECK(TypeEntryRegisterWidth("rcx") == 8 && TypeEntryRegisterWidth("ecx") == 4);
+    CHECK(TypeEntryRegisterWidth("r15w") == 2 && TypeEntryRegisterWidth("ah") == 1);
+    CHECK(TypeEntryRegisterWidth("") == 0 && TypeEntryRegisterWidth("RCX") == 0 && TypeEntryRegisterWidth("rip") == 0);
+    CHECK(std::string(TypeEntryRegisterFamily("ah")) == "rax" && !TypeEntryRegisterFamily("[rcx]"));
+    const uint64_t originalDigest = TypeRegistryDigest(registry);
+    CHECK(TypeRegistryDigest(fixture()) == originalDigest);
     FindType(registry, 2)->fields[0].name = "hitPoints";
     CHECK(FindField(registry, 1)->name == "hitPoints");
+    CHECK(TypeRegistryDigest(registry) != originalDigest);
+    auto digestChanges = [&](auto mutation) {
+        auto changed = fixture(); mutation(changed);
+        CHECK(TypeRegistryDigest(changed) != originalDigest);
+    };
+    digestChanges([](auto& r) { r.types[1].name = "Character"; });
+    digestChanges([](auto& r) { r.types[5].parameters[0].name = "character"; });
+    digestChanges([](auto& r) { r.types[4].enumValues[0].value = INT64_MIN; });
+    digestChanges([](auto& r) { r.applications[0].name = "hero"; });
+    digestChanges([](auto& r) { r.functions[0].address = 1; });
+    digestChanges([](auto& r) { r.functions[0].typeId = 5; });
+    digestChanges([](auto& r) { r.variables[0].functionAddress = 1; });
+    digestChanges([](auto& r) { r.variables[0].kind = TypeVariableKind::FrameRelative; });
+    digestChanges([](auto& r) { r.variables[0].registerName = "rdx"; });
+    digestChanges([](auto& r) { r.variables[1].offset = -16; });
+    digestChanges([](auto& r) { r.variables[0].typeId = 1; });
+    digestChanges([](auto& r) { r.variables[0].name = "hero"; });
 
     auto rejects = [&](auto mutation) {
         auto changed = fixture(); mutation(changed); error.clear();
@@ -69,6 +110,40 @@ int main() {
     rejects([](auto& r) { r.applications[1].name = "player"; });
     rejects([](auto& r) { r.types[0].kind = static_cast<TypeKind>(255); });
     rejects([](auto& r) { r.types[0].fields.push_back({6, "unexpected", 1, 0}); });
+    rejects([](auto& r) { r.functions[0].typeId = 2; });
+    rejects([](auto& r) { r.functions[0].typeId = 99; });
+    rejects([](auto& r) { r.functions.push_back(r.functions[0]); });
+    rejects([](auto& r) { r.functions.resize(kMaxTypeFunctionApplications + 1); });
+    rejects([](auto& r) { r.variables[0].typeId = 6; });
+    rejects([](auto& r) { r.variables[0].typeId = 99; });
+    rejects([](auto& r) { r.variables[0].registerName = "ecx"; }); // a pointer cannot fit a partial register
+    rejects([](auto& r) { r.variables[0].registerName = "RCX"; });
+    rejects([](auto& r) { r.variables[0].registerName = "[rcx]"; });
+    rejects([](auto& r) { r.variables[0].offset = 1; });
+    rejects([](auto& r) { r.variables.push_back({0, TypeVariableKind::EntryRegister, "ecx", 0, 1, "alias"}); });
+    rejects([](auto& r) { r.variables[1].registerName = "rbp"; });
+    rejects([](auto& r) { r.variables[1].offset = INT64_MAX; });
+    rejects([](auto& r) { r.variables.push_back({0, TypeVariableKind::FrameRelative, "", -4, 1, "overlap"}); });
+    rejects([](auto& r) { r.variables.push_back({0, TypeVariableKind::StackRelative, "", 43, 1, "overlap"}); });
+    rejects([](auto& r) { r.variables[1].name = r.variables[0].name; });
+    rejects([](auto& r) { r.variables[0].name = "player"; }); // duplicate signature parameter, even at matching entry register
+    rejects([](auto& r) { r.variables[1].name = "player"; }); // a different local cannot shadow a parameter
+    rejects([](auto& r) { r.variables[1].name = "bad;name"; });
+    rejects([](auto& r) { r.variables[1].kind = static_cast<TypeVariableKind>(255); });
+    rejects([](auto& r) { r.variables.resize(kMaxTypeVariableAnnotations + 1); });
+
+    registry = fixture();
+    registry.variables[1].offset = INT64_MIN;
+    registry.variables[2].offset = INT64_MAX - 3;
+    CHECK(ValidateTypeRegistry(registry)); // signed extremes with valid extents
+    registry.variables.push_back({UINT64_MAX, TypeVariableKind::FrameRelative, "", INT64_MIN, 3, "savedPlayer"});
+    CHECK(ValidateTypeRegistry(registry)); // independent function scopes
+    TypeRegistry justBinding;
+    justBinding.functions.push_back({0, 6});
+    CHECK(!justBinding.empty());
+    justBinding.functions.clear();
+    justBinding.variables.push_back(registry.variables[0]);
+    CHECK(!justBinding.empty());
 
     registry = fixture();
     registry.types[2].targetType = 0; // void pointer

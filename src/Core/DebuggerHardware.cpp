@@ -301,9 +301,12 @@ DebugCommandError Debugger::validateHardwareSpecificationLocked(const DebugHardw
     return DebugCommandError::None;
 }
 
-DebugAdmission Debugger::admitHardwareBreakpoint(const DebugHardwareBreakpointRequest& request) {
+DebugAdmission Debugger::admitHardwareBreakpoint(const DebugHardwareBreakpointRequest& request,
+    bool captureStart, uint64_t captureStop) {
     if(const auto error=ValidateDebugHardwareBreakpointRequest(request);error!=DebugCommandError::None)return {0,error};
     std::shared_ptr<HardwareCommandWork> work;
+    MemoryAccessCaptureSnapshot preparedCapture;
+    std::string preparedStop;
     try {
         work=std::make_shared<HardwareCommandWork>();work->request=request;
         work->report=std::make_shared<DebugHardwareBreakpointReport>();
@@ -313,14 +316,32 @@ DebugAdmission Debugger::admitHardwareBreakpoint(const DebugHardwareBreakpointRe
             if constexpr(requires{edit.breakpoint;})work->report->breakpoint=edit.breakpoint;
             if constexpr(requires{edit.specification;})work->report->specification=edit.specification;
         },request.edit);
+        if (captureStart) {
+            preparedCapture.status.reserve(512);
+            preparedCapture.status = "Arming checked hardware capture; paused execution stays paused.";
+        } else if (captureStop) preparedStop = "Removing the capture breakpoint; execution state is preserved.";
     }catch(...){return {0,DebugCommandError::AllocationFailed};}
     DebugAdmission admission;
     {
         std::lock_guard lock(mtx_);
         if(const auto error=validateHardwareAuthorityLocked(request);error!=DebugCommandError::None)return {0,error};
         if(state_==DbgState::Paused&&!request.heldStop)return {0,DebugCommandError::InvalidPause};
+        if (captureStart && (memoryAccessCapture_.ownsSlot() ||
+            !std::holds_alternative<DebugHardwareBreakpointCreate>(request.edit)))
+            return {0,DebugCommandError::BreakpointConflict};
+        if (captureStop && (captureStop != memoryAccessCapture_.token || !memoryAccessCapture_.ownsSlot()))
+            return {0,DebugCommandError::BreakpointConflict};
+        if (!captureStart && !captureStop && memoryAccessCapture_.ownsSlot()) {
+            const bool conflict = std::visit([&](const auto& edit) {
+                if constexpr (requires { edit.breakpoint; }) if (edit.breakpoint == memoryAccessBreakpoint_) return true;
+                if constexpr (requires { edit.specification; }) if (edit.specification.address.value() == memoryAccessCapture_.address) return true;
+                return false;
+            },request.edit);
+            if (conflict) return {0,DebugCommandError::BreakpointConflict};
+        }
         const auto execution=commandJournal_.observe(activeExecutionCommand_);
-        if(memoryCommandsBlockLocked()||registerCommandsBlockLocked()||softwareBreakpointCommandsBlockLocked()||
+        if(observerCommandsBlockLocked()||gmlNumericCommandsBlockLocked()||
+            memoryCommandsBlockLocked()||registerCommandsBlockLocked()||softwareBreakpointCommandsBlockLocked()||
             executionSamples_||threadCommandsBlockLocked()||pendingCommand_.command!=Cmd::None||
             (execution.phase!=DebugCommandPhase::Expired&&!execution.terminal())||hardwareMutation_||requiredHardware_||hardwareEventClear_||
             pendingTraceStart_||pendingTraceStop_||pendingAuthorizationStart_||pendingAuthorizationStop_||pendingNetworkSync_||pendingActionSync_||
@@ -328,6 +349,25 @@ DebugAdmission Debugger::admitHardwareBreakpoint(const DebugHardwareBreakpointRe
         admission=commandJournal_.admit(DebugCommand{request});if(!admission)return admission;
         work->id=admission.id;
         if(std::holds_alternative<DebugHardwareBreakpointCreate>(request.edit))work->report->breakpoint={admission.id};
+        if (captureStart) {
+            const auto& spec = std::get<DebugHardwareBreakpointCreate>(request.edit).specification;
+            if (!++nextMemoryAccessToken_) ++nextMemoryAccessToken_;
+            memoryAccessCapture_ = std::move(preparedCapture);
+            memoryAccessCapture_.target = request.session.target;
+            memoryAccessCapture_.token = nextMemoryAccessToken_;
+            memoryAccessCapture_.address = spec.address.value(); memoryAccessCapture_.size = spec.size;
+            memoryAccessCapture_.readWrite = spec.kind == HwKind::ReadWrite;
+            memoryAccessCapture_.state = MemoryAccessCaptureState::Pending;
+            ++memoryAccessCapture_.revision;
+            memoryAccessPrevious_ = {};
+            memoryAccessBreakpoint_ = work->report->breakpoint;
+            work->captureToken = memoryAccessCapture_.token;
+        } else if (captureStop) {
+            work->captureToken = captureStop;
+            memoryAccessCapture_.state = MemoryAccessCaptureState::Stopping;
+            memoryAccessCapture_.status.assign(preparedStop);
+            ++memoryAccessCapture_.revision;
+        }
         pendingHardwareCommands_[pendingHardwareCommandCount_++]=std::move(work);
     }
     // Only the existing verified wake owner may consume an internal stop.
@@ -340,6 +380,8 @@ DebugCommandCancelResult Debugger::cancelHardwareBreakpointLocked(DebugCommandId
         auto& work=pendingHardwareCommands_[i];if(work->id!=id)continue;
         if(!commandJournal_.completeHardware(id,retire?DebugCommandOutcome::Retired:DebugCommandOutcome::Cancelled,
             retire?DebugCommandError::LifecycleBusy:DebugCommandError::None,work->report))return DebugCommandCancelResult::Pending;
+        completeMemoryAccessHardwareLocked(*work,retire?DebugCommandOutcome::Retired:DebugCommandOutcome::Cancelled,
+            retire?DebugCommandError::LifecycleBusy:DebugCommandError::None);
         std::move(pendingHardwareCommands_.begin()+i+1,pendingHardwareCommands_.begin()+pendingHardwareCommandCount_,pendingHardwareCommands_.begin()+i);
         pendingHardwareCommands_[--pendingHardwareCommandCount_].reset();return DebugCommandCancelResult::Cancelled;
     }
@@ -351,6 +393,30 @@ DebugCommandCancelResult Debugger::cancelHardwareBreakpointLocked(DebugCommandId
 void Debugger::retireHardwareBreakpointCommandsLocked() {
     while(pendingHardwareCommandCount_)cancelHardwareBreakpointLocked(pendingHardwareCommands_[0]->id,true);
     if(activeHardwareCommand_)activeHardwareCommand_->retired=true;
+}
+
+void Debugger::completeMemoryAccessHardwareLocked(const HardwareCommandWork& work,
+    DebugCommandOutcome outcome, DebugCommandError error) {
+    if (!work.captureToken || work.captureToken != memoryAccessCapture_.token) return;
+    const bool installed = std::any_of(hwSlots_.begin(),hwSlots_.end(),[&](const auto& slot) {
+        return slot.used && !slot.mappingRetired && slot.id == memoryAccessBreakpoint_;
+    });
+    if (installed) {
+        memoryAccessCapture_.state = MemoryAccessCaptureState::Armed;
+        memoryAccessCapture_.status = outcome == DebugCommandOutcome::Succeeded ?
+            "Armed. Continue if paused; matching memory access pauses execution." :
+            "Capture remains installed. Stop capture failed; retry after resolving the command error.";
+    } else {
+        memoryAccessCapture_.state = std::holds_alternative<DebugHardwareBreakpointRemove>(work.request.edit) ?
+            MemoryAccessCaptureState::Stopped : MemoryAccessCaptureState::Failed;
+        if (memoryAccessCapture_.state == MemoryAccessCaptureState::Stopped)
+            memoryAccessCapture_.status = "Capture stopped; observations belong only to this debugger session.";
+        else {
+            memoryAccessCapture_.status = "Capture could not be armed: ";
+            memoryAccessCapture_.status += DebugCommandErrorText(error);
+        }
+    }
+    ++memoryAccessCapture_.revision;
 }
 
 bool Debugger::applyHardwareConfigurationLocked(const HardwareSlots& desired,bool required,
@@ -506,6 +572,8 @@ bool Debugger::settleHardwareCommandRepairLocked() {
     const bool exited=work.report->effect==DebugHardwareBreakpointEffect::TargetExited;
     if(!commandJournal_.completeHardware(work.id,exited?DebugCommandOutcome::Retired:DebugCommandOutcome::Failed,
         exited?DebugCommandError::SessionChanged:DebugCommandError::VerificationFailed,work.report))return false;
+    completeMemoryAccessHardwareLocked(work,exited?DebugCommandOutcome::Retired:DebugCommandOutcome::Failed,
+        exited?DebugCommandError::SessionChanged:DebugCommandError::VerificationFailed);
     activeHardwareCommand_.reset();return true;
 }
 
@@ -531,7 +599,10 @@ void Debugger::serviceHardwareBreakpointCommands(uint64_t epoch,const NativeHard
         }
     }
     const auto finish=[&](DebugCommandOutcome outcome,DebugCommandError error) {
-        if(commandJournal_.completeHardware(activeHardwareCommand_->id,outcome,error,activeHardwareCommand_->report))activeHardwareCommand_.reset();
+        if(commandJournal_.completeHardware(activeHardwareCommand_->id,outcome,error,activeHardwareCommand_->report)) {
+            completeMemoryAccessHardwareLocked(*activeHardwareCommand_,outcome,error);
+            activeHardwareCommand_.reset();
+        }
     };
     if(activeHardwareCommand_) {
         settleHardwareCommandRepairLocked();

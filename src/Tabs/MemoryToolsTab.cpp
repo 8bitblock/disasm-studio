@@ -723,13 +723,7 @@ void MemoryToolsTab::handleTargetTransition(const TargetToken& target) {
 }
 
 void MemoryToolsTab::refreshProcessList() {
-    processes_ = processManager_.enumerate();
-    std::sort(processes_.begin(), processes_.end(),
-              [](const ProcessInfo& a, const ProcessInfo& b) {
-                  const int byName = _stricmp(a.name.c_str(), b.name.c_str());
-                  return byName == 0 ? a.pid < b.pid : byName < 0;
-              });
-    selectedProcess_ = -1;
+    processCatalog_.requestRefresh();
 }
 
 void MemoryToolsTab::renderTargetBar(AppContext& ctx, const TargetToken& target) {
@@ -785,6 +779,14 @@ void MemoryToolsTab::renderTargetBar(AppContext& ctx, const TargetToken& target)
 }
 
 void MemoryToolsTab::renderProcessPicker(AppContext& ctx) {
+    std::optional<ProcessInfo> selection;
+    if (selectedProcess_ >= 0 && selectedProcess_ < static_cast<int>(processes_.size())) selection = processes_[selectedProcess_];
+    if (processCatalog_.poll(processes_, processListStatus_)) {
+        selectedProcess_ = -1;
+        if (selection) for (size_t i = 0; i < processes_.size(); ++i)
+            if (SameProcessSelection(*selection, processes_[i])) selectedProcess_ = static_cast<int>(i);
+    }
+    if (processCatalog_.busy()) ctx.wantContinuousRedraw = true;
     if (processPickerOpen_) {
         processPickerOpen_ = false;
         refreshProcessList();
@@ -799,12 +801,15 @@ void MemoryToolsTab::renderProcessPicker(AppContext& ctx) {
     if (ui::ToolbarIconButton(DS_ICON_REFRESH, "Refresh", "Refresh process list"))
         refreshProcessList();
     ui::SameLineIfFits(260.0f * theme::UiScale());
-    if (ui::SearchBox("##memory_process_filter", "process name or PID...",
+    if (ui::SearchBox("##memory_process_filter", "name, window, path, parent, PID...",
                       processFilter_, sizeof(processFilter_),
                       (std::min)(260.0f * theme::UiScale(), ImGui::GetContentRegionAvail().x)))
         selectedProcess_ = -1;
     ImGui::PushTextWrapPos();
     ImGui::TextDisabled("Open a memory session without pausing the process. An existing debugger session is reused when available.");
+    ImGui::TextDisabled("Find the process with the game window; a launcher can have a different executable from its child game.");
+    if (processCatalog_.busy()) ImGui::TextDisabled("Refreshing processes...");
+    else if (!processListStatus_.empty()) ImGui::TextDisabled("%s", processListStatus_.c_str());
     ImGui::PopTextWrapPos();
 
     if (ui::BeginDataTable("##memory_processes", 4,
@@ -817,22 +822,35 @@ void MemoryToolsTab::renderProcessPicker(AppContext& ctx) {
         ImGui::TableSetupColumn("Access", ImGuiTableColumnFlags_WidthFixed, 94.0f * theme::UiScale());
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
-        for (int i = 0; i < static_cast<int>(processes_.size()); ++i) {
+        auto oneLine = [](std::string text) {
+            for (char& character : text) if (character == '\n' || character == '\r' || character == '\t') character = ' ';
+            return text;
+        };
+        std::vector<int> visible;
+        for (int i = 0; i < static_cast<int>(processes_.size()); ++i)
+            if (MatchProcessFilter(processes_[i], processFilter_)) visible.push_back(i);
+        ImGuiListClipper processClipper;
+        processClipper.Begin(static_cast<int>(visible.size()));
+        while (processClipper.Step()) for (int row = processClipper.DisplayStart; row < processClipper.DisplayEnd; ++row) {
+            const int i = visible[row];
             const ProcessInfo& process = processes_[i];
-            const std::string pidText = std::to_string(process.pid);
-            if (processFilter_[0] && !caseContains(process.name, processFilter_) &&
-                !caseContains(pidText, processFilter_)) continue;
             ImGui::TableNextRow();
             ImGui::PushID(i);
             ImGui::TableSetColumnIndex(0); ImGui::Text("%u", process.pid);
             ImGui::TableSetColumnIndex(1);
-            if (ImGui::Selectable(process.name.c_str(), selectedProcess_ == i,
+            if (ImGui::Selectable(oneLine(process.name).c_str(), selectedProcess_ == i,
                                   ImGuiSelectableFlags_SpanAllColumns))
                 selectedProcess_ = i;
-            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(process.is64 ? "x64" : "x86");
+            ui::ItemTooltip(ProcessDescription(process).c_str());
+            ImGui::TextDisabled("Window: %s", process.windowTitle.empty() ? "none visible" : oneLine(process.windowTitle).c_str());
+            ImGui::TextDisabled("Parent: %s (%u)", process.parentName.empty() ? "unknown" : oneLine(process.parentName).c_str(), process.ppid);
+            ImGui::TextDisabled("%s", process.path.empty() ? "Path unavailable" : oneLine(process.path).c_str());
+            ui::ItemTooltip(process.path.c_str());
+            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(ProcessArchitectureLabel(process));
             ImGui::TableSetColumnIndex(3);
-            ui::Badge(process.canOpen ? "Query OK" : "Denied",
+            ui::Badge(process.canOpen ? "Query OK" : "Unavailable",
                       process.canOpen ? theme::col::good() : theme::col::bad());
+            if (!process.canOpen && ImGui::IsItemHovered()) ImGui::SetTooltip("Process metadata query error: %u", process.queryError);
             ImGui::PopID();
         }
         ui::EndDataTable();
@@ -842,6 +860,11 @@ void MemoryToolsTab::renderProcessPicker(AppContext& ctx) {
                          selectedProcess_ >= static_cast<int>(processes_.size()));
     if (ui::AccentButton("Open memory", theme::col::accent())) {
         const ProcessInfo process = processes_[selectedProcess_];
+        std::string selectionError;
+        if (!ValidateProcessSelection(process, selectionError)) {
+            ui::Toast(ui::ToastKind::Error, selectionError);
+            refreshProcessList();
+        } else {
         const DbgSnapshot debug = ctx.debug.snapshot();
         if ((debug.state == DbgState::Running || debug.state == DbgState::Paused) &&
             debug.pid == process.pid && debug.sessionGeneration) {
@@ -854,6 +877,15 @@ void MemoryToolsTab::renderProcessPicker(AppContext& ctx) {
                 targetSource_ = TargetSource::Passive;
                 passiveModules_ = processManager_.modules(process.pid);
                 const auto snapshot = passive_.snapshot();
+                if (snapshot.identity.creationTime100ns != process.creationTime) {
+                    passive_.close();
+                    targetSource_ = TargetSource::None;
+                    ui::Toast(ui::ToastKind::Error, "The process changed while its memory session was opening. Refresh and select it again.");
+                    refreshProcessList();
+                    ImGui::EndDisabled();
+                    ImGui::EndPopup();
+                    return;
+                }
                 targetStatus_ = snapshot.canWrite
                     ? "Passive read/write session opened."
                     : "Passive read-only session opened; writes were denied.";
@@ -862,6 +894,7 @@ void MemoryToolsTab::renderProcessPicker(AppContext& ctx) {
                 targetStatus_ = error.empty() ? "Could not open process memory." : error;
                 ui::Toast(ui::ToastKind::Error, targetStatus_);
             }
+        }
         }
     }
     ImGui::EndDisabled();
@@ -1530,6 +1563,11 @@ void MemoryToolsTab::renderScanner(AppContext& ctx, const TargetToken& target) {
                             {target.pid, target.generation});
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                         ImGui::SetTooltip("Decodes the bytes stored at this address. To inspect code that accesses the value, navigate to the accessing instruction's address.");
+                    if (ImGui::MenuItem("Find what writes this value", nullptr, false, debuggerOwned))
+                        requestAccessCapture(ctx, target, match.address, match.bytes.size(), false);
+                    if (ImGui::MenuItem("Find what accesses this value", nullptr, false, debuggerOwned))
+                        requestAccessCapture(ctx, target, match.address, match.bytes.size(), true);
+                    if (!debuggerOwned) ImGui::TextDisabled("Attach the debugger to this process in Communications to capture code accesses.");
                     if (ImGui::MenuItem("Copy address"))
                         ImGui::SetClipboardText(address.c_str());
                     ImGui::EndPopup();
@@ -1912,6 +1950,16 @@ void MemoryToolsTab::renderHexViewer(AppContext& ctx, const TargetToken& target)
         ImGui::PopTextWrapPos();
     }
     ImGui::BeginDisabled(!hasSelection);
+    const bool captureReady = hasSelection && target.source == TargetSource::Debugger;
+    ImGui::BeginDisabled(!captureReady);
+    if (ImGui::Button("Find writes"))
+        requestAccessCapture(ctx, target, viewBase_ + selectionLo, selectionSize, false);
+    ui::ItemTooltip("Pause when native code writes the selected aligned 1/2/4/8-byte value. Requires a debugger session.");
+    ui::SameLineIfFits(110.0f * scale);
+    if (ImGui::Button("Find accesses"))
+        requestAccessCapture(ctx, target, viewBase_ + selectionLo, selectionSize, true);
+    ui::ItemTooltip("Pause on reads or writes. Hardware read/write capture cannot distinguish a read-only trap from a write by the trap alone.");
+    ImGui::EndDisabled();
     if (ImGui::Button("Copy...")) ImGui::OpenPopup("##memory_copy");
     if (ImGui::BeginPopup("##memory_copy")) {
         if (ImGui::MenuItem("Exact bytes", "Ctrl+C", false, validSelection))
@@ -2457,6 +2505,159 @@ void MemoryToolsTab::renderPointerScanner(AppContext& ctx,
     }
 }
 
+void MemoryToolsTab::requestAccessCapture(AppContext& ctx, const TargetToken& target,
+    uint64_t address, size_t size, bool readWrite) {
+    std::string error;
+    if (target.source != TargetSource::Debugger) error = "Attach the debugger to this process in Communications first.";
+    else if (size != 1 && size != 2 && size != 4 && size != 8)
+        error = "Capture an aligned 1, 2, or 4 byte value, or 8 bytes in a 64-bit target. Select a smaller span in the viewer for text or AOB results.";
+    else if (ctx.debug.startMemoryAccessCaptureForSession({target.pid, target.generation}, address,
+            static_cast<uint8_t>(size), readWrite, &error)) {
+        inspectorSelectRequest_ = 3;
+        accessSelectedSequence_ = 0;
+        return;
+    }
+    ui::Toast(ui::ToastKind::Error, error.empty() ? "Could not start access capture." : error);
+}
+
+void MemoryToolsTab::renderAccessCapture(AppContext& ctx, const TargetToken& target) {
+    const auto capture = ctx.debug.memoryAccessCaptureSnapshot();
+    const DebugTargetIdentity owner{target.pid, target.generation};
+    const bool owned = target.source == TargetSource::Debugger && owner.valid() &&
+        DebugTargetIdentityMatches(owner, capture.target) && ctx.debug.memorySessionMatches(owner);
+    ui::PanelHeader("Find what changes a value");
+    ImGui::PushTextWrapPos();
+    if (!owned || capture.state == MemoryAccessCaptureState::None) {
+        ImGui::TextDisabled("Select a scan result, viewer byte span, or address-table value, then choose Find what writes this value. Perform one game action and inspect the captured code here.");
+        if (target.source != TargetSource::Debugger)
+            ImGui::TextDisabled("Access capture needs the debugger attached to this exact process. Use Communications, then Use debugger target above.");
+        ImGui::PopTextWrapPos();
+        return;
+    }
+    ImGui::Text("%s %s (%u byte%s) | %llu hits", capture.readWrite ? "Reads/writes at" : "Writes to",
+        hexAddress(capture.address).c_str(), unsigned(capture.size), capture.size == 1 ? "" : "s",
+        static_cast<unsigned long long>(capture.totalHits));
+    ImGui::TextWrapped("%s", capture.status.c_str());
+    ImGui::TextDisabled("A data breakpoint stops after the access. The stop address is separate from the instruction that accessed the value. Earlier bytes are a stopped sample unless marked Before instruction.");
+    ImGui::PopTextWrapPos();
+    if (capture.ownsSlot()) {
+        ctx.wantContinuousRedraw = true;
+        if (ImGui::Button("Stop capture")) ctx.debug.stopMemoryAccessCaptureForSession(owner, capture.token);
+        ui::SameLineIfFits(120.0f * theme::UiScale());
+    }
+    const auto debug = ctx.debug.snapshot();
+    const bool paused = DebugTargetIdentityMatches(owner, {debug.pid, debug.sessionGeneration}) && debug.state == DbgState::Paused;
+    if (paused) {
+        if (ImGui::Button("Continue game")) ctx.debug.submit(DebugExecutionRequest{DebugExecutionCommand::Continue,debug.pauseIdentity()});
+        ui::SameLineIfFits(90.0f * theme::UiScale());
+        if (ImGui::Button("Step into")) ctx.debug.submit(DebugExecutionRequest{DebugExecutionCommand::StepInto,debug.pauseIdentity()});
+        ui::ItemTooltip("Executes one instruction. When this instruction triggers the data breakpoint, capture proves its exact address and retains its before value.");
+    } else if (debug.state == DbgState::Running && ImGui::Button("Pause game")) ctx.debug.pauseForSession(owner);
+    if (capture.droppedRecords) ImGui::TextDisabled("%llu older distinct records dropped; latest 128 retained.",
+        static_cast<unsigned long long>(capture.droppedRecords));
+    if (capture.records.empty()) return;
+    const MemoryAccessRecord* selected = &capture.records.back();
+    for (const auto& record : capture.records) if (record.sequence == accessSelectedSequence_) selected = &record;
+    auto bytesText = [&](const MemoryAccessValue& value) {
+        std::string result;
+        for (uint8_t i = 0; i < capture.size; ++i) {
+            char byte[4];
+            if (value.validMask & (1u << i)) std::snprintf(byte, sizeof(byte), "%02X", value.bytes[i]);
+            else std::snprintf(byte, sizeof(byte), "??");
+            if (i) result += ' ';
+            result += byte;
+        }
+        if (value.complete(capture.size)) {
+            uint64_t scalar = 0;
+            for (uint8_t i = 0; i < capture.size; ++i) scalar |= uint64_t(value.bytes[i]) << (8 * i);
+            result += " (unsigned " + std::to_string(scalar) + ")";
+        }
+        return result;
+    };
+    const float rowsHeight = (std::min)(180.0f * theme::UiScale(), ImGui::GetContentRegionAvail().y * 0.38f);
+    if (ui::BeginDataTable("##memory_access_records", 4,
+        ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable, ImVec2(0, (std::max)(60.0f, rowsHeight)))) {
+        ImGui::TableSetupColumn("Thread", ImGuiTableColumnFlags_WidthFixed, 70.0f * theme::UiScale());
+        ImGui::TableSetupColumn("Accessing code / evidence");
+        ImGui::TableSetupColumn("Hits", ImGuiTableColumnFlags_WidthFixed, 45.0f * theme::UiScale());
+        ImGui::TableSetupColumn("Observed value");
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clipper; clipper.Begin(static_cast<int>(capture.records.size()));
+        while (clipper.Step()) for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+            const auto& record = capture.records[i];
+            ImGui::PushID(i); ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
+            if (ImGui::Selectable(std::to_string(record.tid).c_str(), selected == &record, ImGuiSelectableFlags_SpanAllColumns)) {
+                accessSelectedSequence_ = record.sequence; selected = &record;
+            }
+            ImGui::TableSetColumnIndex(1);
+            const char* evidence = record.evidence == MemoryAccessInstructionEvidence::ObservedStep ? "Observed instruction" :
+                record.evidence == MemoryAccessInstructionEvidence::BackwardCandidate ? "Candidate" : "Unresolved";
+            const std::string label = record.instructions.empty() ? std::string(evidence) :
+                hexAddress(record.instructions.front().address) + "  " + evidence;
+            ImGui::TextUnformatted(label.c_str());
+            ImGui::TableSetColumnIndex(2); ImGui::Text("%llu", static_cast<unsigned long long>(record.hits));
+            ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(bytesText(record.current).c_str());
+            ImGui::PopID();
+        }
+        ui::EndDataTable();
+    }
+    ImGui::PushTextWrapPos();
+    ImGui::Text("Thread %u | Post-access stop %s | %s", selected->tid, hexAddress(selected->stopRip).c_str(), selected->moduleName.c_str());
+    ImGui::TextWrapped("%s: %s", selected->previousIsInstructionBefore ? "Before instruction" : "Previous stopped sample",
+        bytesText(selected->previous).c_str());
+    ImGui::TextWrapped("After access: %s", bytesText(selected->current).c_str());
+    if (!selected->previousIsInstructionBefore)
+        ImGui::TextDisabled("Other instructions or threads may have changed the value between these samples; their difference is not this instruction's proven delta.");
+    if (selected->evidence == MemoryAccessInstructionEvidence::BackwardCandidate)
+        ImGui::TextDisabled("These backward-decoded candidates end at the stop and fit the observed address. To verify one: Run to candidate resumes execution to that address; after it pauses, use Step into. A matching one-instruction hit is marked Observed instruction.");
+    if (selected->instructions.empty())
+        ImGui::TextDisabled("The hardware trap proves an access, but its instruction boundary is unresolved. Open the post-access stop to inspect surrounding code; RIP itself is not labelled as the writer.");
+    auto mappingCurrent = [&](uint64_t base, uint64_t generation) {
+        if (!ctx.debug.memorySessionMatches(owner)) return false;
+        const auto current = ctx.debug.snapshot();
+        if (!DebugTargetIdentityMatches(owner,{current.pid,current.sessionGeneration})) return false;
+        const auto& modules = current.modules;
+        return generation && std::any_of(modules.begin(), modules.end(), [&](const auto& module) {
+            return module.base == base && module.loadGeneration == generation;
+        });
+    };
+    auto validateInstruction = [&](const MemoryAccessInstruction& instruction) {
+        std::array<uint8_t, 15> bytes{};
+        const bool mappingOk = !selected->moduleGeneration || mappingCurrent(selected->moduleBase, selected->moduleGeneration);
+        const bool ok = mappingOk && instruction.length && ctx.debug.readMemoryMasked(owner,RuntimeVA{instruction.address},{bytes.data(),instruction.length}) == instruction.length &&
+            std::equal(bytes.begin(), bytes.begin() + instruction.length, instruction.bytes.begin());
+        if (!ok) ui::Toast(ui::ToastKind::Error, "Captured code or its module changed. Capture fresh evidence before navigating or running to it.");
+        return ok;
+    };
+    for (size_t i = 0; i < selected->instructions.size(); ++i) {
+        const auto& instruction = selected->instructions[i];
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::TextWrapped("%s  %s", hexAddress(instruction.address).c_str(), instruction.text.c_str());
+        if (ImGui::SmallButton("Open instruction") && validateInstruction(instruction))
+            ctx.gotoAddressLive(RuntimeVA{instruction.address}, owner);
+        if (selected->evidence == MemoryAccessInstructionEvidence::BackwardCandidate && capture.state == MemoryAccessCaptureState::Armed) {
+            ImGui::SameLine(); ImGui::BeginDisabled(!paused);
+            if (ImGui::SmallButton("Run to candidate") && validateInstruction(instruction) &&
+                !ctx.debug.submit(DebugRunToRequest{debug.pauseIdentity(),RuntimeVA{instruction.address},0,DebugRunToSharing::AllowSupportedOwners}))
+                ui::Toast(ui::ToastKind::Error, "Could not run to this candidate from the current pause.");
+            ImGui::EndDisabled();
+        }
+        ImGui::PopID();
+    }
+    if (ImGui::SmallButton("Open post-access stop")) {
+        if (mappingCurrent(selected->moduleBase, selected->moduleGeneration)) ctx.gotoAddressLive(RuntimeVA{selected->stopRip}, owner);
+        else ui::Toast(ui::ToastKind::Error, "The captured module is no longer current or has unknown ownership.");
+    }
+    if (selected->callerValid) {
+        ImGui::TextWrapped("Unwound caller continuation: %s %s", hexAddress(selected->callerContinuation).c_str(), selected->callerName.c_str());
+        if (ImGui::SmallButton("Open caller continuation")) {
+            if (mappingCurrent(selected->callerModuleBase, selected->callerModuleGeneration)) ctx.gotoAddressLive(RuntimeVA{selected->callerContinuation}, owner);
+            else ui::Toast(ui::ToastKind::Error, "The caller module is no longer current or has unknown ownership.");
+        }
+    }
+    ImGui::PopTextWrapPos();
+}
+
 void MemoryToolsTab::renderInspector(AppContext& ctx, const TargetToken& target) {
     const int selectRequest = inspectorSelectRequest_;
     inspectorSelectRequest_ = -1;
@@ -2477,6 +2678,12 @@ void MemoryToolsTab::renderInspector(AppContext& ctx, const TargetToken& target)
                 selectRequest == 2 ? ImGuiTabItemFlags_SetSelected : 0)) {
             inspectorTab_ = 2;
             renderPointerScanner(ctx, target);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Access capture", nullptr,
+                selectRequest == 3 ? ImGuiTabItemFlags_SetSelected : 0)) {
+            inspectorTab_ = 3;
+            renderAccessCapture(ctx, target);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -3388,6 +3595,10 @@ void MemoryToolsTab::renderAddressTable(AppContext& ctx,
                             ds::RuntimeVA{row.resolvedAddress}, { target.pid, target.generation });
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                         ImGui::SetTooltip("Decodes the bytes stored at this address. To inspect code that accesses the value, navigate to the accessing instruction's address.");
+                    if (ImGui::MenuItem("Find what writes this value", nullptr, false, debuggerOwned))
+                        requestAccessCapture(ctx, target, row.resolvedAddress, MemoryValueTypeFixedSize(row.record.type), false);
+                    if (ImGui::MenuItem("Find what accesses this value", nullptr, false, debuggerOwned))
+                        requestAccessCapture(ctx, target, row.resolvedAddress, MemoryValueTypeFixedSize(row.record.type), true);
                     ImGui::EndPopup();
                 }
                 ImGui::PopID();
@@ -3444,6 +3655,19 @@ void MemoryToolsTab::render(AppContext& ctx) {
     target = currentTarget(ctx);
     handleTargetTransition(target);
     pumpMemoryWrites(ctx,target);
+    const auto accessCapture = ctx.debug.memoryAccessCaptureSnapshot();
+    if (accessCapture.ownsSlot() && (target.source != TargetSource::Debugger || !DebugTargetIdentityMatches(
+            {target.pid, target.generation}, accessCapture.target))) {
+        if (accessCapture.state != MemoryAccessCaptureState::Stopping)
+            ctx.debug.stopMemoryAccessCaptureForSession(accessCapture.target, accessCapture.token);
+        ImGui::PushTextWrapPos();
+        ImGui::TextDisabled("Removing access capture from debugger PID %u after the Memory Tools target changed. %s",
+            accessCapture.target.pid, accessCapture.status.c_str());
+        ImGui::PopTextWrapPos();
+        if (ImGui::SmallButton("Retry stop capture"))
+            ctx.debug.stopMemoryAccessCaptureForSession(accessCapture.target, accessCapture.token);
+        ctx.wantContinuousRedraw = true;
+    }
 
     if (!target.valid()) {
         publishFreezePlan(ctx, target);
@@ -3550,7 +3774,7 @@ void MemoryToolsTab::render(AppContext& ctx) {
         });
     const bool tableWatching = std::any_of(table_.begin(), table_.end(),
         [](const TableRow& row) { return row.record.enabled; });
-    ctx.wantContinuousRedraw = scanRunning_.load(std::memory_order_acquire) ||
+    ctx.wantContinuousRedraw = ctx.wantContinuousRedraw || processCatalog_.busy() || scanRunning_.load(std::memory_order_acquire) ||
         pointerRunning_.load(std::memory_order_acquire) ||
         (viewAutoRefresh_ && inspectorTab_ == 0) || tableWatching || freezing;
 }

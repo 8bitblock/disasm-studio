@@ -64,6 +64,12 @@ struct ByteDis final : IDisassembler {
             out.isBranch = true;
             out.branchTarget = 0x9000;
             out.branchTargetValid = true;
+        } else if (*data == 7 || *data == 8) {
+            out.mnemonic = *data == 7 ? "b" : "bx";
+            out.isBranch = true;
+            out.flow.kind = FlowKind::ConditionalBranch;
+            out.flow.directTarget = va + 2;
+            out.flow.directTargetValid = *data == 7;
         }
         (void)va;
         return true;
@@ -160,6 +166,16 @@ int main() {
     // UINT64_MAX-1. CFG must decode those two and never manufacture VA 0.
     const uint8_t code[] = {1, 2, 0, 0};
     ByteDis dis;
+    for (uint8_t opcode : {uint8_t{7}, uint8_t{8}}) {
+        const uint8_t conditionalAlias[] = {opcode, 2, 2};
+        const auto graph = BuildCFG(conditionalAlias, sizeof(conditionalAlias), 0x1000, dis, 16);
+        CHECK(!graph.blocks.empty() && !graph.blocks[0].isUncond);
+        bool fallthrough = false;
+        if (!graph.blocks.empty())
+            for (size_t successor : graph.blocks[0].succ)
+                fallthrough |= graph.blocks[successor].start == 0x1001;
+        CHECK(fallthrough); // Typed conditional flow overrides mnemonic b/bx.
+    }
     ControlFlowGraph g = BuildCFG(code, sizeof(code), kMax - 1, dis, 16);
     CHECK(g.blocks.size() == 2);
     size_t instructionCount = 0;

@@ -136,6 +136,11 @@ struct LifecycleTestAccess {
         add(500, old); add(501, replacement); add(502, other);
         std::optional<Debugger::DllTargetOwner> borrowed = old;
         debugger.runtimeTempBpAddr_ = base.value() + 500;
+        debugger.runtimeTempBpOriginal_ = 0x90;
+        debugger.runtimeTempBpDllOwner_ = borrowed;
+        ++debugger.runtimeTempBpRevision_;
+        uint8_t observed = 0;
+        CHECK(debugger.readMemoryMasked(target, RuntimeVA{base.value() + 500}, std::span{&observed, 1}) == 1 && observed == 0x90);
         CHECK(debugger.dllTargetOwnerCurrentLocked(old)); // exact LOAD witness even with capped inventory
         CHECK(debugger.dllTemporaryAccessAllowedLocked(borrowed, base.value() + 500));
         CHECK(!debugger.dllTemporaryAccessAllowedLocked(borrowed, base.value() + 4096));
@@ -158,7 +163,7 @@ struct LifecycleTestAccess {
         CHECK(!debugger.dllTemporaryAccessAllowedLocked(borrowed, base.value() + 500));
         CHECK(!debugger.restoreDllTargetByteLocked(base.value() + 500, debugger.dllTargetBps_.at(base.value() + 500)));
         CHECK(page[500] == 0xcc); // replacement's real INT3 is never old original 0x90
-        uint8_t observed = 0;
+        observed = 0;
         CHECK(debugger.readMemoryMasked(target, RuntimeVA{base.value() + 500}, std::span{&observed, 1}) == 1 && observed == 0xcc);
         publish(replacement);
         allocationFailure = 0; stickyAllocationFailure = true;
@@ -166,7 +171,7 @@ struct LifecycleTestAccess {
         const bool noAllocation = allocationFailure == 0;
         allocationFailure = -1; stickyAllocationFailure = false;
         CHECK(noAllocation && retired.targets == 1 && retired.temporary && !retired.handoff);
-        CHECK(!borrowed && !debugger.runtimeTempBpAddr_ && page[500] == 0xcc);
+        CHECK(!borrowed && !debugger.runtimeTempBpAddr_ && !debugger.runtimeTempBpDllOwner_ && page[500] == 0xcc);
         CHECK(debugger.dllTargetMatched_ && debugger.dllTargetLoadGeneration_ == 72);
         CHECK(debugger.dllTargetBps_.size() == 2 && debugger.dllTargetBpAddrs_.size() == 2);
         CHECK(debugger.dllTargetBps_.count(base.value() + 501) && debugger.dllTargetBps_.count(base.value() + 502));
@@ -175,6 +180,7 @@ struct LifecycleTestAccess {
         CHECK(page[501] == 0x90);
         page[501] = 0xcc;
         borrowed = other; debugger.runtimeTempBpAddr_ = base.value() + 502;
+        debugger.runtimeTempBpDllOwner_ = borrowed;
         allocationFailure = 0; stickyAllocationFailure = true;
         const auto exact = debugger.retireDllTargetModuleLocked(replacement, borrowed);
         const bool exactNoAllocation = allocationFailure == 0;
@@ -195,7 +201,7 @@ struct LifecycleTestAccess {
         const auto zeroRetired=debugger.retireDllTargetModuleLocked(zero,zeroBorrowed);
         CHECK(zeroRetired.handoff&&zeroRetired.temporary&&!zeroBorrowed);
         debugger.dllTargetBps_.clear(); debugger.dllTargetBpAddrs_.clear();
-        debugger.runtimeTempBpAddr_.reset(); debugger.dbgModules_.clear();
+        debugger.retireRuntimeTempBreakpointLocked(); debugger.dbgModules_.clear();
         page[500] = page[501] = page[502] = 0x90;
         std::puts("DLL ownership: exact unload, replacement INT3, no allocation, borrowed temporary and mapped restoration passed");
     }

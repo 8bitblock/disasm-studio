@@ -26,13 +26,15 @@
 namespace ds {
 
 namespace {
-bool signatureLibraryDialog(bool save, std::filesystem::path& path, std::string& error) {
+bool signatureLibraryDialog(bool save, std::filesystem::path& path, std::string& error, bool codeCatalog = false) {
     std::vector<wchar_t> file(32768, L'\0');
-    if (save) wcscpy_s(file.data(), file.size(), L"signatures.dssig.json");
+    if (save) wcscpy_s(file.data(), file.size(), codeCatalog ? L"library-code.dslib.json" : L"signatures.dssig.json");
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = GetActiveWindow();
-    dialog.lpstrFilter = L"DisasmStudio signature library\0*.dssig.json;*.json\0All files\0*.*\0";
+    dialog.lpstrFilter = codeCatalog
+        ? L"DisasmStudio library-code catalog\0*.dslib.json;*.json\0All files\0*.*\0"
+        : L"DisasmStudio signature library\0*.dssig.json;*.json\0All files\0*.*\0";
     dialog.lpstrFile = file.data();
     dialog.nMaxFile = static_cast<DWORD>(file.size());
     dialog.lpstrDefExt = L"json";
@@ -254,6 +256,132 @@ void SigScannerTab::startLibraryExport(const std::filesystem::path& path) {
     }
 }
 
+void SigScannerTab::pollCodeDatabase(AppContext& ctx) {
+    if (!codeDatabaseStarted_) {
+        codeDatabaseStarted_ = true;
+        codeDatabaseStatus_ = "Loading library-code catalog...";
+        try {
+            codeDatabaseIo_ = std::async(std::launch::async, [] {
+                CodeDatabaseIoResult result;
+                const auto loaded = LoadLibraryCodeDatabaseFile(DefaultLibraryCodeDatabasePath(), result.database);
+                if (loaded.source != atomic_file::ReadSource::None) {
+                    result.publish = true;
+                    result.status = loaded.source == atomic_file::ReadSource::Backup
+                        ? "Recovered the library-code catalog from its backup." : "Library-code catalog loaded.";
+                } else if (loaded.missing) {
+                    result.publish = true;
+                    result.status = "No custom library-code signatures yet. Built-in signatures remain available.";
+                } else {
+                    result.failed = true;
+                    result.status = loaded.error + " Import a valid catalog to recover.";
+                }
+                return result;
+            });
+        } catch (const std::exception& error) {
+            codeDatabaseReady_ = true; codeDatabaseFailed_ = true;
+            codeDatabaseStatus_ = std::string("Could not load library-code catalog: ") + error.what();
+        }
+    }
+    if (!codeDatabaseIo_.valid()) return;
+    ctx.wantContinuousRedraw = true;
+    if (codeDatabaseIo_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+    try {
+        auto result = codeDatabaseIo_.get();
+        if (result.publish) codeDatabase_ = std::move(result.database);
+        if (result.refresh) ctx.libraryCodeRefreshRequested = true;
+        codeDatabaseFailed_ = result.failed;
+        codeDatabaseStatus_ = std::move(result.status);
+        if (result.publish || result.retry) codeDatabaseRetry_ = std::move(result.retry);
+    } catch (const std::exception& error) {
+        codeDatabaseFailed_ = true;
+        codeDatabaseStatus_ = std::string("Library-code catalog operation failed: ") + error.what();
+    }
+    codeDatabaseReady_ = true;
+}
+
+void SigScannerTab::saveCodeDatabase(LibraryCodeDatabase candidate, std::string success) {
+    if (codeDatabaseIo_.valid()) return;
+    codeDatabaseRetry_ = candidate;
+    codeDatabaseStatus_ = "Saving library-code catalog...";
+    codeDatabaseFailed_ = false;
+    try {
+        codeDatabaseIo_ = std::async(std::launch::async, [candidate = std::move(candidate), success = std::move(success)]() mutable {
+            CodeDatabaseIoResult result;
+            result.failed = !SaveLibraryCodeDatabaseFile(DefaultLibraryCodeDatabasePath(), candidate, result.status);
+            if (result.failed) result.retry = std::move(candidate);
+            else {
+                result.publish = true; result.refresh = true;
+                result.database = std::move(candidate); result.status = std::move(success);
+            }
+            return result;
+        });
+    } catch (const std::exception& error) {
+        codeDatabaseFailed_ = true;
+        codeDatabaseStatus_ = std::string("Could not start library-code saving: ") + error.what();
+    }
+}
+
+void SigScannerTab::importCodeDatabase() {
+    std::filesystem::path path;
+    std::string error;
+    if (!signatureLibraryDialog(false, path, error, true)) {
+        if (!error.empty()) { codeDatabaseStatus_ = error; codeDatabaseFailed_ = true; }
+        return;
+    }
+    const auto current = codeDatabase_;
+    codeDatabaseStatus_ = "Importing library-code signatures...";
+    codeDatabaseFailed_ = false;
+    codeDatabaseRetry_.reset();
+    try {
+        codeDatabaseIo_ = std::async(std::launch::async, [path, current] {
+            CodeDatabaseIoResult result;
+            result.failed = true;
+            std::string text;
+            LibraryCodeDatabase imported;
+            if (!atomic_file::Read(path, text, kMaxLibraryCodeDatabaseBytes)) {
+                result.status = "Cannot read the selected catalog, or it exceeds 16 MiB.";
+                return result;
+            }
+            if (!ParseLibraryCodeDatabase(text, imported, result.status) ||
+                !MergeLibraryCodeDatabase(current, imported, result.database, result.status)) return result;
+            if (!SaveLibraryCodeDatabaseFile(DefaultLibraryCodeDatabasePath(), result.database, result.status)) {
+                result.retry = result.database;
+                return result;
+            }
+            result.failed = false; result.publish = true; result.refresh = true;
+            result.status = "Imported " + std::to_string(result.database.entries.size() - current.entries.size()) +
+                " library-code signatures. Existing definitions were preserved.";
+            return result;
+        });
+    } catch (const std::exception& error) {
+        codeDatabaseFailed_ = true;
+        codeDatabaseStatus_ = std::string("Could not start catalog import: ") + error.what();
+    }
+}
+
+void SigScannerTab::exportCodeDatabase() {
+    std::filesystem::path path;
+    std::string error;
+    if (!signatureLibraryDialog(true, path, error, true)) {
+        if (!error.empty()) { codeDatabaseStatus_ = error; codeDatabaseFailed_ = true; }
+        return;
+    }
+    const auto current = codeDatabase_;
+    codeDatabaseStatus_ = "Exporting library-code signatures...";
+    codeDatabaseFailed_ = false;
+    try {
+        codeDatabaseIo_ = std::async(std::launch::async, [path, current] {
+            CodeDatabaseIoResult result;
+            result.failed = !SaveLibraryCodeDatabaseFile(path, current, result.status);
+            if (!result.failed) result.status = "Library-code catalog exported with byte definitions and provenance.";
+            return result;
+        });
+    } catch (const std::exception& error) {
+        codeDatabaseFailed_ = true;
+        codeDatabaseStatus_ = std::string("Could not start catalog export: ") + error.what();
+    }
+}
+
 // Parse "48 89 ?? 24" into a SigPattern (bytes + wildcard mask) via the shared
 // masked matcher's parser, which keeps identical semantics (single/double '?'
 // wildcards, hex pairs, spaces ignored). Returns false if malformed.
@@ -410,7 +538,10 @@ bool SigScannerTab::navigateResult(AppContext& ctx, size_t index, uint64_t publi
         ctx.gotoAddressLive(RuntimeVA{result.address}, {resultsLivePid_, resultsLiveGeneration_});
     } else {
         if (!validateStaticSource(ctx, staticResultsOwner_, staticResultsDecoder_, resultsMappedOwner_)) return false;
-        ctx.gotoAddress(ImageVA{result.address});
+        if (result.hasVA) ctx.gotoAddress(ImageVA{result.address});
+        else if (result.hasFileOffset && result.fileOffset < ctx.staticBinary().bytes().size())
+            ctx.gotoFileOffset(FileOffset{result.fileOffset});
+        else return false;
     }
     selectedResult_ = static_cast<int>(index);
     return true;
@@ -543,8 +674,43 @@ void SigScannerTab::analyzeFunctions(AppContext& ctx) {
         const auto prior=requestSerial_.load(std::memory_order_acquire);
         startWorker(std::move(input));
         if (requestSerial_.load(std::memory_order_acquire)==prior) return;
-        functions_.clear(); functionsFilterDirty_=true; functionsOwner_={}; analyzeSummary_.clear();
+        functions_.clear(); codeFunctionSelected_=false; functionsFilterDirty_=true; functionsOwner_={}; analyzeSummary_.clear();
     } catch (...) { reportWorkerFailure("The function analysis request could not prepare its input; retry when resources are available."); }
+}
+
+void SigScannerTab::captureLibraryCode(AppContext& ctx) {
+    if (workerPending_ || codeDatabaseIo_.valid() || !codeDatabaseReady_ || !codeFunctionSelected_ ||
+        !codeFunctionComplete_ || live_ || ctx.staticBinary().isMappedImage() ||
+        ctx.staticProject().patchRecoveryPending ||
+        !validateStaticSource(ctx, functionsOwner_, functionsDecoder_, functionsMappedOwner_)) return;
+    try {
+        SignatureScanService::Request input;
+        input.kind = WorkerKind::LibraryCapture;
+        input.reader = MakeSignatureScanReader(ctx.debug);
+        std::string error;
+        bool unavailable = false;
+        if (!captureWorkerImage(ctx, functionsOwner_, input.image, error, unavailable)) {
+            if (unavailable) retireMappedEvidence();
+            codeDatabaseFailed_ = true;
+            codeDatabaseStatus_ = "Library-code capture refused: " + error;
+            return;
+        }
+        auto& signature = input.codeSignature;
+        signature.arch = input.image.decoder.arch;
+        signature.functionName = codeFunctionName_;
+        signature.library = codeLibraryName_;
+        signature.abi = codeAbi_;
+        signature.variant = "learned exact body";
+        signature.provenance = "Analyst asserted identity; complete FILE body, including active patches";
+        char hash[17]{};
+        std::snprintf(hash, sizeof(hash), "%016llX", static_cast<unsigned long long>(input.image.owner.contentHash));
+        signature.sourceHash = hash;
+        input.codeAddress = codeFunctionAddress_;
+        input.codeSize = codeFunctionSize_;
+        startWorker(std::move(input));
+    } catch (...) {
+        reportWorkerFailure("The library-code capture request could not prepare its input; retry when resources are available.");
+    }
 }
 
 void SigScannerTab::pollWorker(AppContext& ctx,
@@ -664,13 +830,130 @@ void SigScannerTab::pollWorker(AppContext& ctx,
             ui::Toast(ready->truncated ? ui::ToastKind::Warn : ui::ToastKind::Info,
                       "Function analysis completed.");
             break;
+        case WorkerKind::LibraryCapture:
+            if (ready->learnedCode) {
+                LibraryCodeDatabase incoming;
+                incoming.lastId = 1;
+                incoming.entries.push_back({1, std::move(*ready->learnedCode)});
+                LibraryCodeDatabase candidate;
+                if (MergeLibraryCodeDatabase(codeDatabase_, incoming, candidate, codeDatabaseStatus_))
+                    saveCodeDatabase(std::move(candidate), "Saved the complete library-code signature. Active FILE analysis will refresh.");
+                else codeDatabaseFailed_ = true;
+            }
+            break;
         case WorkerKind::None:
             break;
     }
 }
 
+void SigScannerTab::renderCodeDatabase(AppContext& ctx) {
+    const float s = theme::UiScale();
+    const bool busy = codeDatabaseIo_.valid();
+    ImGui::TextWrapped("Recognize complete library function bodies during FILE analysis. Built-in signatures cover a small set of canonical C routines; add exact bodies from known code to identify your own library builds.");
+    ImGui::TextDisabled("%zu built-in / %zu custom signatures", BuiltinLibraryCodeCatalog().signatures().size(), codeDatabase_.entries.size());
+    ImGui::BeginDisabled(!codeDatabaseReady_ || busy || workerPending_);
+    if (ImGui::Button("Import code catalog")) importCodeDatabase();
+    ui::SameLineIfFits(170.0f * s);
+    if (ImGui::Button("Export code catalog")) exportCodeDatabase();
+    ImGui::EndDisabled();
+    ui::SameLineIfFits(185.0f * s);
+    ImGui::BeginDisabled(!ctx.staticBinary().loaded() || ctx.staticBinary().isMappedImage() || busy || workerPending_);
+    if (ImGui::Button("Identify library code")) {
+        ctx.libraryCodeRefreshRequested = true;
+        codeDatabaseStatus_ = "Requested library identification for the active FILE image.";
+        codeDatabaseFailed_ = false;
+    }
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("Saved changes refresh the active FILE analysis. For other open files, activate each file and choose Identify library code. Matches retain their evidence; analyst names remain authoritative.");
+    if (!codeDatabaseStatus_.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, codeDatabaseFailed_ ? theme::col::bad() : theme::col::muted());
+        ImGui::TextWrapped("%s", codeDatabaseStatus_.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (codeDatabaseRetry_ && !busy) {
+        if (ImGui::Button("Retry code catalog save")) saveCodeDatabase(*codeDatabaseRetry_, "Library-code catalog saved; active FILE analysis will refresh.");
+        ui::SameLineIfFits(220.0f * s);
+        if (ImGui::Button("Discard pending catalog change")) {
+            codeDatabaseRetry_.reset(); codeDatabaseFailed_ = false;
+            codeDatabaseStatus_ = "Pending catalog change discarded; saved definitions were kept.";
+        }
+    }
+    ImGui::Separator();
+    if (codeFunctionSelected_) {
+        ImGui::Text("Learn FILE function at 0x%llX (%u bytes)", static_cast<unsigned long long>(codeFunctionAddress_), codeFunctionSize_);
+        ImGui::SetNextItemWidth(std::min(310.0f * s, ImGui::GetContentRegionAvail().x));
+        ImGui::InputTextWithHint("##code_function", "Known function name", codeFunctionName_, sizeof(codeFunctionName_));
+        ImGui::SetNextItemWidth(std::min(310.0f * s, ImGui::GetContentRegionAvail().x));
+        ImGui::InputTextWithHint("##code_library", "Library / build identity", codeLibraryName_, sizeof(codeLibraryName_));
+        ImGui::SetNextItemWidth(std::min(310.0f * s, ImGui::GetContentRegionAvail().x));
+        ImGui::InputTextWithHint("##code_abi", "ABI (or unspecified)", codeAbi_, sizeof(codeAbi_));
+        const bool validOwner = validateStaticSource(ctx, functionsOwner_, functionsDecoder_, functionsMappedOwner_);
+        const bool canLearn = codeDatabaseReady_ && !busy && !workerPending_ && !live_ &&
+            !ctx.staticBinary().isMappedImage() && !ctx.staticProject().patchRecoveryPending &&
+            validOwner && codeFunctionComplete_ && codeFunctionSize_ >= 8 && codeFunctionSize_ <= LibraryCodeMaxBodyBytes &&
+            (functionsDecoder_.arch == Arch::X86 || functionsDecoder_.arch == Arch::X64) &&
+            codeFunctionName_[0] && codeLibraryName_[0] && codeAbi_[0];
+        ImGui::BeginDisabled(!canLearn);
+        if (ui::AccentButton("Learn complete function", theme::col::accent())) captureLibraryCode(ctx);
+        ImGui::EndDisabled();
+        if (!codeFunctionComplete_) ImGui::TextColored(theme::col::warn(), "Learning requires a complete function with one contiguous owned body.");
+        else if (live_ || ctx.staticBinary().isMappedImage()) ImGui::TextColored(theme::col::warn(), "Select FILE and an on-disk image to learn a function.");
+        else if (codeFunctionSize_ < 8 || codeFunctionSize_ > LibraryCodeMaxBodyBytes)
+            ImGui::TextColored(theme::col::warn(), "Learning supports complete function bodies from 8 to 4096 bytes.");
+        ImGui::TextWrapped("The name and library are your assertion. Learning copies the complete decoded body through its return; calls, indirect jumps and image-relative/absolute memory operands are refused. A match establishes body compatibility with the recorded build, not proof of behavior or vendor identity.");
+    } else {
+        ImGui::TextWrapped("To learn a known routine, choose Analyze Functions in All Functions, then right-click its row and choose Learn library signature. Assign the known name and library before saving.");
+        if (ImGui::Button("Choose a FILE function")) requestedSub_ = 3;
+    }
+    ImGui::Separator();
+    uint64_t removeId = 0;
+    if (!codeDatabase_.entries.empty() && ui::BeginDataTable("library_code_catalog", 5,
+        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY |
+        ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX, ImVec2(0, ImGui::GetContentRegionAvail().y))) {
+        ImGui::TableSetupColumn("Function");
+        ImGui::TableSetupColumn("Library / build");
+        ImGui::TableSetupColumn("Arch / ABI");
+        ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 55.0f * s);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 75.0f * s);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(codeDatabase_.entries.size()));
+        while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+            const auto& entry = codeDatabase_.entries[static_cast<size_t>(i)];
+            const auto& signature = entry.signature;
+            ImGui::PushID(i);
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(signature.functionName.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s", signature.variant.c_str());
+                ImGui::TextWrapped("%s", signature.provenance.c_str());
+                if (!signature.sourceHash.empty()) ImGui::Text("Source FILE hash: %s", signature.sourceHash.c_str());
+                ImGui::TextUnformatted(signature.mask.empty() ? "Exact complete body" : "Masked complete body from imported catalog");
+                ImGui::EndTooltip();
+            }
+            ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(signature.library.c_str());
+            ImGui::TableSetColumnIndex(2); ImGui::Text("%s / %s", ArchName(signature.arch), signature.abi.c_str());
+            ImGui::TableSetColumnIndex(3); ImGui::Text("%zu", signature.bytes.size());
+            ImGui::TableSetColumnIndex(4);
+            ImGui::BeginDisabled(busy || workerPending_);
+            if (ImGui::SmallButton("Remove")) removeId = entry.id;
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        ui::EndDataTable();
+    }
+    if (removeId) {
+        auto candidate = codeDatabase_;
+        std::erase_if(candidate.entries, [&](const auto& entry) { return entry.id == removeId; });
+        saveCodeDatabase(std::move(candidate), "Library-code signature removed; active FILE analysis will refresh.");
+    }
+}
+
 void SigScannerTab::render(AppContext& ctx) {
     pollLibrary(ctx);
+    pollCodeDatabase(ctx);
     const DocumentResultIdentity currentIdentity = currentStaticIdentity(ctx);
     const DbgSnapshot snap = ctx.debug.snapshot();
     pollWorker(ctx, currentIdentity, snap);
@@ -717,6 +1000,7 @@ void SigScannerTab::render(AppContext& ctx) {
     if (functionsOwner_ &&
         !validateStaticSource(ctx, functionsOwner_, functionsDecoder_, functionsMappedOwner_)) {
         functions_.clear();
+        codeFunctionSelected_ = false;
         functionsFilterDirty_ = true;
         functionsOwner_ = {};
         analyzeSummary_.clear();
@@ -934,6 +1218,7 @@ void SigScannerTab::render(AppContext& ctx) {
         ui::SameLineIfFits(240.0f * s);
         const char* activity = activeWorkerKind_ == WorkerKind::Health ? "scoring signatures..."
                              : activeWorkerKind_ == WorkerKind::Functions ? "analyzing functions..."
+                             : activeWorkerKind_ == WorkerKind::LibraryCapture ? "validating the complete FILE function..."
                              : activeWorkerKind_ == WorkerKind::LiveScan ? "scanning live memory..."
                              : "scanning file...";
         ImGui::TextDisabled("%s", activity);
@@ -942,7 +1227,7 @@ void SigScannerTab::render(AppContext& ctx) {
     if (ImGui::BeginTabBar("sigsub")) {
         const int selectSub = std::exchange(requestedSub_, -1);
         if (ui::BeginCountTabItem("Results", results_.size(), selectSub == 0 ? ImGuiTabItemFlags_SetSelected : 0)) {
-            ui::SearchBox("##resultfilter", "Filter address, module or pattern...", resultFilter_,
+            ui::SearchBox("##resultfilter", "Filter location, module or pattern...", resultFilter_,
                           sizeof(resultFilter_), std::min(310.0f * s, ImGui::GetContentRegionAvail().x));
             if (resultsFilterDirty_ || cachedResultFilter_ != resultFilter_) {
                 const FunctionFilter filter(resultFilter_);
@@ -950,7 +1235,8 @@ void SigScannerTab::render(AppContext& ctx) {
                 visibleResults_.reserve(results_.size());
                 for (size_t i = 0; i < results_.size(); ++i) {
                     const auto& result = results_[i];
-                    if (filter.matches(result.module, result.sig, result.address))
+                    if (filter.matches(result.module, result.sig,
+                            result.hasVA ? result.address : result.fileOffset))
                         visibleResults_.push_back(static_cast<int>(i));
                 }
                 cachedResultFilter_ = resultFilter_;
@@ -967,11 +1253,11 @@ void SigScannerTab::render(AppContext& ctx) {
             }
             if (!visibleResults_.empty()) {
                 ImGui::PushTextWrapPos();
-                ImGui::TextDisabled("Select a match to open its address. Right-click for copy actions.");
+                ImGui::TextDisabled("Select a match to open its location. File-only matches open in Hex. Right-click for copy actions.");
                 ImGui::PopTextWrapPos();
             } else if (!results_.empty()) {
                 if (ui::EmptyState(DS_ICON_SEARCH, "No matches in this filter",
-                        "Try an address, module name or a shorter search. Escape clears the search field.", "Clear filter"))
+                        "Try a location, module name or a shorter search. Escape clears the search field.", "Clear filter"))
                     resultFilter_[0] = '\0';
             } else if (workerPending_ && (activeWorkerKind_ == WorkerKind::StaticScan || activeWorkerKind_ == WorkerKind::LiveScan)) {
                 ui::EmptyState(DS_ICON_SEARCH, "Scanning for matches",
@@ -988,7 +1274,7 @@ void SigScannerTab::render(AppContext& ctx) {
                     ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY |
                     ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX,
                     ImVec2(0, ImGui::GetContentRegionAvail().y))) {
-                ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 160.0f * s);
+                ImGui::TableSetupColumn("Address / file offset", ImGuiTableColumnFlags_WidthFixed, 180.0f * s);
                 ImGui::TableSetupColumn("Module / source", ImGuiTableColumnFlags_WidthStretch, 1.0f);
                 ImGui::TableSetupColumn("Pattern", ImGuiTableColumnFlags_WidthStretch, 1.0f);
                 ImGui::TableSetupScrollFreeze(0, 1);
@@ -1004,8 +1290,11 @@ void SigScannerTab::render(AppContext& ctx) {
                         ImGui::TableNextRow();
                         ImGui::PushID(i);
                         ImGui::TableSetColumnIndex(0);
-                        char al[24]; std::snprintf(al, sizeof(al), "0x%llX", (unsigned long long)r.address);
-                        // Live hits are runtime VAs -> open the live view; file hits are file VAs.
+                        char al[32];
+                        std::snprintf(al, sizeof(al), r.hasVA ? "0x%llX" : "File +0x%llX",
+                            (unsigned long long)(r.hasVA ? r.address : r.fileOffset));
+                        // Live hits are runtime VAs. A file-only match must keep
+                        // its offset identity instead of inventing a VA zero.
                         const auto navigate = [&] {
                             navigateResult(ctx, static_cast<size_t>(i), publication);
                         };
@@ -1016,12 +1305,17 @@ void SigScannerTab::render(AppContext& ctx) {
                         char popup[64];
                         std::snprintf(popup, sizeof(popup), "##result_actions_%llu", (unsigned long long)publication);
                         if (ImGui::BeginPopupContextItem(popup)) {
-                            if (ImGui::MenuItem(r.live ? "Open in Live Assembly" : "Open in Binary View")) navigate();
+                            if (ImGui::MenuItem(r.live ? "Open in Live Assembly" : r.hasVA ? "Open in Binary View" : "Open file offset in Hex")) navigate();
                             if (resultsPublication_ != publication) {
                                 ImGui::EndPopup(); ImGui::PopID(); retired = true; break;
                             }
                             ImGui::Separator();
-                            if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(al);
+                            if (r.hasVA && ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(al);
+                            if (r.hasFileOffset && ImGui::MenuItem("Copy file offset")) {
+                                char offset[24];
+                                std::snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)r.fileOffset);
+                                ImGui::SetClipboardText(offset);
+                            }
                             if (ImGui::MenuItem("Copy pattern")) ImGui::SetClipboardText(r.sig.c_str());
                             if (ImGui::MenuItem("Copy module / source")) ImGui::SetClipboardText(r.module.c_str());
                             ImGui::EndPopup();
@@ -1245,6 +1539,14 @@ void SigScannerTab::render(AppContext& ctx) {
                             if (functionsPublication_ != publication) {
                                 ImGui::EndPopup(); ImGui::PopID(); retired = true; break;
                             }
+                            if (ImGui::MenuItem("Learn library signature")) {
+                                codeFunctionSelected_ = true;
+                                codeFunctionAddress_ = f.address;
+                                codeFunctionSize_ = f.size;
+                                codeFunctionComplete_ = f.completeBody;
+                                std::snprintf(codeFunctionName_, sizeof(codeFunctionName_), "%s", f.name.c_str());
+                                requestedSub_ = 4;
+                            }
                             ImGui::Separator();
                             if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(al);
                             if (ImGui::MenuItem("Copy function name")) ImGui::SetClipboardText(f.name.c_str());
@@ -1258,6 +1560,10 @@ void SigScannerTab::render(AppContext& ctx) {
                 clip.End();
                 ui::EndDataTable();
             }
+            ImGui::EndTabItem();
+        }
+        if (ui::BeginCountTabItem("Library Code", codeDatabase_.entries.size(), selectSub == 4 ? ImGuiTabItemFlags_SetSelected : 0)) {
+            renderCodeDatabase(ctx);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();

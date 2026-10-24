@@ -1502,7 +1502,9 @@ struct Structurer {
                     ? protectResolvedDataSymbol(found->second.first) : std::string{};
             };
             df_ = AnalyzeDataFlow(cfg, o.nameFor, protectedDataRefFor, o.callArgs,
-                                  targetArch, targetABI, prototype_.get(), o.cancelled, typedDataName);
+                                  targetArch, targetABI, prototype_.get(), o.cancelled, typedDataName,
+                                  o.typeRegistry ? o.typeRegistry : (o.bindings && o.bindings->types ? o.bindings->types.get() : nullptr),
+                                  o.splitValueLifetimes, o.callContractFor);
             if (!df_.ok) deep_ = false;
         }
         build();
@@ -2423,11 +2425,12 @@ struct Structurer {
     static void prettyNamesPass(
         std::vector<std::string>& L, std::vector<uint64_t>& V,
         const std::unordered_set<std::string>& reservedIdentifiers,
+        const std::unordered_set<std::string>& preservedVariables,
         std::unordered_map<std::string, std::string>& registerNames) {
         (void)V;
         std::vector<std::string> counters;   // discovered order -> i, j, k, ...
         auto noteCounter = [&](const std::string& id) {
-            if (!isTempVar(id)) return;
+            if (!isTempVar(id) || preservedVariables.count(id)) return;
             for (auto& c : counters) if (c == id) return;
             counters.push_back(id);
         };
@@ -2478,7 +2481,8 @@ struct Structurer {
     // change evaluation order, and never touch args (a<N>) or stack locals.
     static void foldTempsPass(std::vector<std::string>& L, std::vector<uint64_t>& V,
                               std::vector<SourceOrigin>& O,
-                              std::vector<std::vector<SourceOrigin>>& S) {
+                              std::vector<std::vector<SourceOrigin>>& S,
+                              const std::unordered_set<std::string>& reservedIdentifiers) {
         auto rhsHasCall = [](const std::string& rhs) {
             for (size_t k = 0; k + 1 < rhs.size(); ++k)
                 if (rhs[k] == '(' && k > 0 && identCh(rhs[k - 1])) return true;
@@ -2523,7 +2527,7 @@ struct Structurer {
             std::string ind = ind_of(L[i]);
             std::string a = trim_(L[i]);
             std::string lhs1, op1, rhs1;
-            if (parseAssign(a, lhs1, op1, rhs1) && op1.empty() && isTempVar(lhs1) && !rhsHasCall(rhs1)) {
+            if (parseAssign(a, lhs1, op1, rhs1) && op1.empty() && isTempVar(lhs1) && !reservedIdentifiers.count(lhs1) && !rhsHasCall(rhs1)) {
                 size_t j = i + 1; while (j < L.size() && trim_(L[j]).empty()) ++j;
                 if (j < L.size() && ind_of(L[j]) == ind) {
                     std::string lhs2, op2, rhs2;
@@ -2563,7 +2567,7 @@ struct Structurer {
             std::string a = trim_(L[i]);
             std::string lhs, op, rhs;
             bool advanced = false;
-            if (parseAssign(a, lhs, op, rhs) && op.empty() && isTempVar(lhs) && !rhsHasCall(rhs)) {
+            if (parseAssign(a, lhs, op, rhs) && op.empty() && isTempVar(lhs) && !reservedIdentifiers.count(lhs) && !rhsHasCall(rhs)) {
                 size_t j = i + 1; while (j < L.size() && trim_(L[j]).empty()) ++j;
                 if (j < L.size() && ind_of(L[j]) == ind) {
                     auto isDeclaration = [&](const std::string& l) {
@@ -2757,7 +2761,12 @@ struct Structurer {
         std::string header;
         if (prototype) {
             header = FormatFunctionPrototype(*prototype, fname);
+        } else if (deep_ && !df_.explicitSignature.empty()) {
+            header = df_.explicitSignature;
+            const size_t paren = header.find('(');
+            if (paren != std::string::npos) header.insert(paren, fname);
         } else if (deep_ && !df_.args.empty()) {
+
             std::string ret = "__int64";
             if (!normalizedSignature.empty()) {
                 size_t p = normalizedSignature.find('(');
@@ -2787,6 +2796,10 @@ struct Structurer {
         emitOwnedScope();
         rawline("}");
         if (deep_) {
+            const std::unordered_set<std::string> preservedVariables(
+                df_.preservedNames.begin(), df_.preservedNames.end());
+            std::unordered_set<std::string> preserved = resolvedDataSymbolIdentifiers_;
+            preserved.insert(df_.preservedNames.begin(), df_.preservedNames.end());
             reconstructForLoops(lines_, lineVAs_, lineOrigins_, lineOriginSets_);
             // Readability post-passes A -> B -> C (deep path only). Order matters:
             // rename counters first (so folding/gloss see the friendly names), then
@@ -2796,16 +2809,51 @@ struct Structurer {
             const bool foldTemps = legacyRepresentationOptions_ ? opt.foldTemps : high;
             const bool conditionGloss = legacyRepresentationOptions_ ? opt.conditionGloss : high;
             if (prettyNames)
-                prettyNamesPass(lines_, lineVAs_, resolvedDataSymbolIdentifiers_, df_.registerNames);
-            if (foldTemps)      foldTempsPass(lines_, lineVAs_, lineOrigins_, lineOriginSets_);
+                prettyNamesPass(lines_, lineVAs_, preserved, preservedVariables, df_.registerNames);
+            if (foldTemps)      foldTempsPass(lines_, lineVAs_, lineOrigins_, lineOriginSets_, preservedVariables);
             if (high) combineNestedConditions();
             if (conditionGloss) conditionGlossPass(lines_, lineVAs_);
+            // Generated storage names are internal to propagation/structuring.
+            // Rename them only after those passes, using exact tokens while
+            // preserving strings, authored member identities and every origin.
+            if (!df_.displayNames.empty()) {
+                const auto renameGenerated = [&](std::string& text) {
+                    std::string output;
+                    for (size_t i = 0; i < text.size();) {
+                        if (text[i] == '\'' || text[i] == '"') {
+                            const char quote = text[i]; output += text[i++];
+                            while (i < text.size()) {
+                                const char c = text[i++]; output += c;
+                                if (c == '\\' && i < text.size()) output += text[i++];
+                                else if (c == quote) break;
+                            }
+                        } else if (std::isalpha(static_cast<unsigned char>(text[i])) || text[i] == '_') {
+                            const size_t start = i++;
+                            while (i < text.size() && (std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_')) ++i;
+                            const auto token = text.substr(start, i - start);
+                            const bool member = start && (text[start - 1] == '.' || text[start - 1] == ':' || text[start - 1] == '>');
+                            const auto found = df_.displayNames.find(token);
+                            output += !member && found != df_.displayNames.end() ? found->second : token;
+                        } else output += text[i++];
+                    }
+                    text = std::move(output);
+                };
+                for (auto& text : lines_) renameGenerated(text);
+                for (auto& fact : df_.behaviors) {
+                    renameGenerated(fact.subject);
+                    renameGenerated(fact.value);
+                    renameGenerated(fact.condition);
+                }
+            }
+
         }
         restoreResolvedDataSymbols(lines_);
 
         // Join with '\n' + trailing '\n' — byte-identical to the legacy string
         // builder (every line() / rawline() appended its own '\n').
         DecompResult r;
+        r.explicitTypeNames = std::move(df_.explicitTypeNames);
+        r.behaviors = std::move(df_.behaviors);
         for (const std::string& l : lines_) { r.text += l; r.text += '\n'; }
         r.lineVA = std::move(lineVAs_);
         r.lineOrigins = std::move(lineOrigins_);
@@ -3215,8 +3263,7 @@ struct PyIntegerCast {
 // changes both truncation and sign interpretation. Rewrite every fixed-width C
 // spelling the lift emits into an explicit pseudo-intrinsic. Work from right to
 // left so nested casts retain their original order.
-static std::string pyIntegerCasts(std::string s) {
-    static constexpr PyIntegerCast kIntegerCasts[] = {
+static constexpr PyIntegerCast kIntegerCasts[] = {
         { "(unsigned __int8)", "u8" },   { "(unsigned __int16)", "u16" },
         { "(unsigned __int32)", "u32" }, { "(unsigned __int64)", "u64" },
         { "(signed __int8)", "s8" },     { "(signed __int16)", "s16" },
@@ -3246,8 +3293,9 @@ static std::string pyIntegerCasts(std::string s) {
         { "(DWORD)", "u32" },            { "(QWORD)", "u64" },
         { "(BOOL)", "s32" },             { "(WCHAR)", "u16" },
         { "(HRESULT)", "s32" },          { "(bool)", "bool" },
-    };
+};
 
+static std::string pyIntegerCasts(std::string s) {
     for (size_t pass = 0; pass <= s.size(); ++pass) {
         size_t found = std::string::npos;
         const PyIntegerCast* cast = nullptr;
@@ -3841,7 +3889,8 @@ static std::string pyStmt(const std::string& tin) {
 
 static bool pyTypeWord(const std::string& s) {
     static const char* kWords[] = {
-        "void", "bool", "char", "short", "int", "long", "float", "double",
+        "void", "bool", "char", "wchar_t", "char8_t", "char16_t", "char32_t",
+        "short", "int", "long", "float", "double", "auto",
         "signed", "unsigned", "const", "volatile", "restrict", "struct", "class", "enum",
         "size_t", "ssize_t", "intptr_t", "uintptr_t",
         "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
@@ -3888,10 +3937,133 @@ static bool pyCallingConvention(const std::string& s) {
     return false;
 }
 
+static bool pyTypeQualifier(const std::string& s) {
+    return s == "const" || s == "volatile" || s == "restrict" ||
+           s == "__restrict" || s == "__restrict__" || s == "static" ||
+           s == "extern" || s == "register" || s == "constexpr" || s == "constinit";
+}
+
+static void pySkipSpace(const std::string& s, size_t& p) {
+    while (p < s.size() && std::isspace((unsigned char)s[p])) ++p;
+}
+
+static std::string pyReadIdentifier(const std::string& s, size_t& p) {
+    const size_t b = p;
+    if (p < s.size() && (std::isalpha((unsigned char)s[p]) || s[p] == '_')) {
+        while (++p < s.size() && pyIdentChar(s[p])) {}
+    }
+    return s.substr(b, p - b);
+}
+
+// Read only a declaration's type prefix. Template punctuation belongs to that
+// prefix, never to an initializer (where '<' and '>' may be comparisons). This
+// is deliberately a small display grammar, not a C++ expression/type resolver.
+struct PyTypePrefix {
+    size_t end = 0;
+    std::string name;
+    bool scalar = false;
+    bool string = false;
+};
+
+static bool pyReadType(const std::string& s, PyTypePrefix& type,
+                       bool allowUnknown = false) {
+    size_t p = 0;
+    pySkipSpace(s, p);
+    bool qualifiedByWord = false;
+    std::string word;
+    for (;;) {
+        word = pyReadIdentifier(s, p);
+        if (!pyTypeQualifier(word)) break;
+        qualifiedByWord = true;
+        pySkipSpace(s, p);
+    }
+    bool tag = word == "struct" || word == "class" || word == "enum";
+    if (tag) {
+        pySkipSpace(s, p);
+        word = pyReadIdentifier(s, p);
+        if (word == "class" || word == "struct") {
+            pySkipSpace(s, p);
+            word = pyReadIdentifier(s, p);
+        }
+    }
+    if (word.empty() || pyKeyword(word)) return false;
+    std::string name = word;
+    const bool known = pyTypeWord(word);
+    bool qualified = false, templated = false;
+    for (;;) {
+        pySkipSpace(s, p);
+        if (p < s.size() && s[p] == '<') {
+            const size_t begin = p++;
+            int depth = 1;
+            char quote = 0;
+            for (; p < s.size() && depth; ++p) {
+                const char ch = s[p];
+                if (quote) { if (ch == '\\') ++p; else if (ch == quote) quote = 0; continue; }
+                if (ch == '"' || ch == '\'') quote = ch;
+                else if (ch == '<') ++depth;
+                else if (ch == '>') --depth;
+                else if (ch == ';' || ch == '{' || ch == '}') return false;
+            }
+            if (depth || quote || p > s.size()) return false;
+            name += s.substr(begin, p - begin);
+            templated = true;
+            pySkipSpace(s, p);
+        }
+        if (s.compare(p, 2, "::") != 0) break;
+        p += 2;
+        pySkipSpace(s, p);
+        word = pyReadIdentifier(s, p);
+        if (word.empty()) return false;
+        name += "::" + word;
+        qualified = true;
+    }
+    const bool suffixType = name.size() > 2 && name.compare(name.size() - 2, 2, "_t") == 0;
+    if (!known && !qualified && !tag && !qualifiedByWord && !suffixType &&
+        !std::isupper((unsigned char)name[0]) && !allowUnknown) return false;
+
+    // Multi-word scalar types, e.g. unsigned long long, plus trailing cv words.
+    if (known && !qualified && !templated && !tag) {
+        for (;;) {
+            size_t next = p;
+            const std::string more = pyReadIdentifier(s, next);
+            if (more != "signed" && more != "unsigned" && more != "short" &&
+                more != "long" && more != "int" && more != "char" && more != "double") break;
+            name += " " + more;
+            p = next;
+            pySkipSpace(s, p);
+        }
+    }
+    for (;;) {
+        size_t next = p;
+        if (!pyTypeQualifier(pyReadIdentifier(s, next))) break;
+        p = next;
+        pySkipSpace(s, p);
+    }
+    type.end = p;
+    type.name = name;
+    type.scalar = known && !qualified && !templated && !tag;
+    type.string = name == "std::string" || name == "std::wstring" ||
+                  name == "std::u8string" || name == "std::u16string" || name == "std::u32string";
+    return true;
+}
+
 // Return the name portion before a function's opening parenthesis. The emitter
 // always puts the return type/calling convention first, but the actual symbol can
 // be a user-authored phrase or a qualified C++/module name.
 static std::string pyFunctionName(const std::string& prefix) {
+    PyTypePrefix parsed;
+    if (pyReadType(prefix, parsed, true)) {
+        size_t p = parsed.end;
+        for (;;) {
+            pySkipSpace(prefix, p);
+            if (p < prefix.size() && (prefix[p] == '*' || prefix[p] == '&')) { ++p; continue; }
+            size_t next = p;
+            const std::string word = pyReadIdentifier(prefix, next);
+            if (!pyCallingConvention(word) && !pyTypeQualifier(word)) break;
+            p = next;
+        }
+        if (p < prefix.size()) return trim(prefix.substr(p));
+    }
     size_t p = 0;
     bool sawType = false;
     bool firstWord = true;
@@ -3937,8 +4109,11 @@ static std::string pyFunctionName(const std::string& prefix) {
 // parameter separators.
 static std::vector<std::string> pySplitParams(const std::string& s) {
     std::vector<std::string> out;
-    int paren = 0, bracket = 0; char quote = 0; size_t begin = 0;
+    int paren = 0, bracket = 0, brace = 0; char quote = 0; size_t begin = 0;
+    PyTypePrefix type;
+    size_t typeEnd = pyReadType(s, type) ? type.end : 0;
     for (size_t i = 0; i < s.size(); ++i) {
+        if (i < typeEnd) { i = typeEnd - 1; continue; }
         char c = s[i];
         if (quote) { if (c == '\\') ++i; else if (c == quote) quote = 0; continue; }
         if (c == '"' || c == '\'') quote = c;
@@ -3946,9 +4121,12 @@ static std::vector<std::string> pySplitParams(const std::string& s) {
         else if (c == ')') --paren;
         else if (c == '[') ++bracket;
         else if (c == ']') --bracket;
-        else if (c == ',' && paren == 0 && bracket == 0) {
+        else if (c == '{') ++brace;
+        else if (c == '}') --brace;
+        else if (c == ',' && paren == 0 && bracket == 0 && brace == 0) {
             out.push_back(trim(s.substr(begin, i - begin)));
             begin = i + 1;
+            typeEnd = pyReadType(s.substr(begin), type) ? begin + type.end : begin;
         }
     }
     out.push_back(trim(s.substr(begin)));
@@ -3961,6 +4139,18 @@ static std::string pyParamName(std::string a, size_t ordinal) {
     a = trim(a);
     if (a.empty() || a == "void") return std::string();
     if (a == "...") return "*args";
+
+    PyTypePrefix type;
+    if (pyReadType(a, type) &&
+        (type.end < a.size() || type.name != a || pyTypeWord(type.name) ||
+         type.name.find("::") != std::string::npos || type.name.find('<') != std::string::npos)) {
+        // Default arguments are not part of the parameter name. In particular,
+        // never take an identifier from a string literal or constructor call.
+        a = a.substr(type.end);
+        size_t eq = a.find('=');
+        if (eq != std::string::npos) a.erase(eq);
+        if (trim(a).empty()) return "a" + std::to_string(ordinal);
+    }
 
     // Function-pointer declarator: `void (*callback)(int, int)` (also accepts
     // calling-convention words between '(' and '*').
@@ -4008,27 +4198,66 @@ static std::string pyParamName(std::string a, size_t ordinal) {
 
 enum class PyDecl { NotDeclaration, Uninitialized, Initialized };
 
-// Translate a known C local declaration. Uninitialized locals disappear (as
-// before); initialized declarations retain their assignment instead of leaking
-// invalid `int x = ...` syntax into the Python view.
-static PyDecl pyDeclaration(const std::string& t, std::string& statement) {
+// Only ordinary literal-only string construction can lose its constructor.
+// Count/character, pointer/length and arbitrary object constructors retain their
+// calls. Embedded NUL escapes also require the native constructor's length rule.
+static bool pyPlainStringLiteral(const std::string& s, bool allowLengthEscapes = false) {
+    size_t p = 0;
+    bool found = false;
+    while (p < s.size()) {
+        pySkipSpace(s, p);
+        if (p == s.size()) break;
+        if (s[p++] != '"') return false;
+        found = true;
+        bool closed = false;
+        while (p < s.size()) {
+            const char ch = s[p++];
+            if (ch == '"') { closed = true; break; }
+            if (ch == '\\') {
+                if (p == s.size()) return false;
+                if (!allowLengthEscapes &&
+                    (s[p] == '0' || s[p] == 'x' || s[p] == 'u' || s[p] == 'U')) return false;
+                ++p;
+            }
+        }
+        if (!closed) return false;
+    }
+    return found;
+}
+
+static std::string pyInitializerList(const std::string& s) {
+    std::string out = s;
+    char quote = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        const char ch = out[i];
+        if (quote) { if (ch == '\\') ++i; else if (ch == quote) quote = 0; continue; }
+        if (ch == '"' || ch == '\'') quote = ch;
+        else if (ch == '{') out[i] = '[';
+        else if (ch == '}') out[i] = ']';
+    }
+    return out;
+}
+
+// Translate typed locals without interpreting the type prefix as expression
+// text. Validate every declarator before committing: calls, comparisons and
+// assignments to type-looking identifiers must never disappear as declarations.
+static PyDecl pyDeclaration(const std::string& t, std::string& statement,
+                            const std::vector<std::string>& explicitTypes = {}) {
     if (t.empty() || t.back() != ';') return PyDecl::NotDeclaration;
-    size_t wb = 0;
-    while (wb < t.size() && std::isspace((unsigned char)t[wb])) ++wb;
-    size_t we = wb;
-    while (we < t.size() && pyIdentChar(t[we])) ++we;
-    if (wb == we) return PyDecl::NotDeclaration;
-    std::string first = t.substr(wb, we - wb);
-    bool suffixType = first.size() > 2 && first.compare(first.size() - 2, 2, "_t") == 0;
-    const bool separated = we < t.size() &&
-        (std::isspace((unsigned char)t[we]) || t[we] == '*' || t[we] == '&');
-    const bool namedType = separated && !first.empty() && std::isupper((unsigned char)first[0]);
-    if (!pyTypeWord(first) && !suffixType && !namedType) return PyDecl::NotDeclaration;
+    PyTypePrefix type;
+    if (!pyReadType(t, type)) {
+        size_t end = 0;
+        while (end < t.size() && pyIdentChar(t[end])) ++end;
+        const std::string name = t.substr(0, end);
+        if (end == 0 || end == t.size() || !std::isspace(static_cast<unsigned char>(t[end])) ||
+            std::find(explicitTypes.begin(), explicitTypes.end(), name) == explicitTypes.end())
+            return PyDecl::NotDeclaration;
+        type.end = end; pySkipSpace(t, type.end);
+    }
 
     // Split comma-separated declarators at top level (`int x = 1, *p = f(a,b)`).
-    // The shared type stays on the first segment; pyParamName also accepts the
-    // later bare/pointer declarators.
-    std::string body = t.substr(0, t.size() - 1);
+    // The entire type has already been consumed, including its template commas.
+    std::string body = t.substr(type.end, t.size() - type.end - 1);
     std::vector<std::string> decls;
     int paren = 0, bracket = 0, brace = 0; char quote = 0; size_t begin = 0;
     for (size_t i = 0; i <= body.size(); ++i) {
@@ -4047,43 +4276,100 @@ static PyDecl pyDeclaration(const std::string& t, std::string& statement) {
         }
     }
 
-    bool initialized = false;
+    if (paren || bracket || brace || quote || decls.empty()) return PyDecl::NotDeclaration;
+    std::string translated;
     for (const std::string& decl : decls) {
-        size_t eq = std::string::npos;
-        paren = bracket = brace = 0; quote = 0;
-        for (size_t i = 0; i < decl.size(); ++i) {
-            char c = decl[i];
-            if (quote) { if (c == '\\') ++i; else if (c == quote) quote = 0; continue; }
-            if (c == '"' || c == '\'') quote = c;
-            else if (c == '(') ++paren;
-            else if (c == ')') --paren;
-            else if (c == '[') ++bracket;
-            else if (c == ']') --bracket;
-            else if (c == '{') ++brace;
-            else if (c == '}') --brace;
-            else if (c == '=' && paren == 0 && bracket == 0 && brace == 0) {
-                char prev = i ? decl[i - 1] : 0;
-                char next = i + 1 < decl.size() ? decl[i + 1] : 0;
-                if (next != '=' && std::string("=!<>+-*/%&|^").find(prev) == std::string::npos) {
-                    eq = i; break;
-                }
+        size_t p = 0;
+        bool indirect = false, array = false, functionPointer = false;
+        if (p < decl.size() && decl[p] == '(') {
+            ++p;
+            pySkipSpace(decl, p);
+            size_t next = p;
+            if (pyCallingConvention(pyReadIdentifier(decl, next))) {
+                p = next; pySkipSpace(decl, p);
             }
+            if (p == decl.size() || decl[p] != '*') return PyDecl::NotDeclaration;
+            functionPointer = true;
         }
-        if (eq == std::string::npos) continue; // Python has no declaration-only counterpart
-
-        std::string lhs = trim(decl.substr(0, eq));
-        std::string name = pyParamName(lhs, 0);
-        if (name.empty() || name == "a0" || name == "*args") continue;
+        for (;;) {
+            pySkipSpace(decl, p);
+            if (p < decl.size() && (decl[p] == '*' || decl[p] == '&')) {
+                indirect = true; ++p; continue;
+            }
+            size_t next = p;
+            if (!pyTypeQualifier(pyReadIdentifier(decl, next))) break;
+            p = next;
+        }
+        std::string name = pyReadIdentifier(decl, p);
+        if (name.empty()) return PyDecl::NotDeclaration;
         name = pyIdentifier(name, "local");
-        std::string rhs = trim(decl.substr(eq + 1));
-        // A simple C aggregate initializer is most legible as a Python list.
-        if (rhs.size() >= 2 && rhs.front() == '{' && rhs.back() == '}')
-            rhs = "[" + rhs.substr(1, rhs.size() - 2) + "]";
-        if (!statement.empty()) statement += "; ";
-        statement += name + " = " + pyExpr(rhs);
-        initialized = true;
+        pySkipSpace(decl, p);
+        if (functionPointer) {
+            if (p == decl.size() || decl[p++] != ')') return PyDecl::NotDeclaration;
+            pySkipSpace(decl, p);
+            if (p == decl.size() || decl[p] != '(') return PyDecl::NotDeclaration;
+            const size_t close = pyMatchParen(decl, p);
+            if (close == std::string::npos) return PyDecl::NotDeclaration;
+            p = close + 1; pySkipSpace(decl, p);
+        }
+        while (p < decl.size() && decl[p] == '[') {
+            const size_t close = decl.find(']', p + 1);
+            if (close == std::string::npos) return PyDecl::NotDeclaration;
+            array = true; p = close + 1; pySkipSpace(decl, p);
+        }
+        if (p == decl.size()) continue; // no invented value for declaration-only locals
+
+        bool direct = false, list = false;
+        std::string rhs;
+        if (decl[p] == '=' && (p + 1 == decl.size() || decl[p + 1] != '=')) {
+            rhs = trim(decl.substr(p + 1));
+        } else if (decl[p] == '(' && pyMatchParen(decl, p) == decl.size() - 1) {
+            rhs = trim(decl.substr(p + 1, decl.size() - p - 2));
+            if (rhs.empty()) continue; // T name() declares a function, not an object
+            direct = true;
+        } else if (decl[p] == '{' && decl.back() == '}') {
+            rhs = decl.substr(p);
+            direct = true;
+        } else {
+            return PyDecl::NotDeclaration;
+        }
+        if (rhs.empty()) return PyDecl::NotDeclaration;
+        if (rhs.front() == '{' && rhs.back() == '}') {
+            list = true;
+            rhs = trim(rhs.substr(1, rhs.size() - 2));
+        }
+        if (list && (array || (type.name == "auto" && !direct))) {
+            rhs = pyExpr(pyInitializerList("{" + rhs + "}"));
+        } else if ((direct || list) && type.string && !indirect &&
+                   (rhs.empty() || pyPlainStringLiteral(pyLiteralSyntax(rhs)))) {
+            rhs = rhs.empty() ? "\"\"" : pyExpr(rhs);
+        } else if (list && !type.scalar && !indirect) {
+            // Braces can select an initializer_list overload. Do not rewrite
+            // string{'a','b'} as string('a','b') (count/character construction),
+            // or guess which constructor an analyst-provided class selects.
+            std::string quotedType;
+            for (char ch : type.name) {
+                if (ch == '\\' || ch == '"') quotedType += '\\';
+                quotedType += ch;
+            }
+            rhs = "list_init(\"" + quotedType + "\", " +
+                  pyExpr(pyInitializerList("{" + rhs + "}")) + ")";
+        } else if (((direct || list) && !type.scalar && !indirect) ||
+                   (type.string && !indirect &&
+                    pyPlainStringLiteral(pyLiteralSyntax(rhs), true) &&
+                    !pyPlainStringLiteral(pyLiteralSyntax(rhs)))) {
+            // Constructor identity/overload stays explicit unless the exact
+            // standard-string literal case above proves a plain value display.
+            rhs = pyExpr(type.name + "(" + rhs + ")");
+        } else {
+            if (list && rhs.empty()) rhs = indirect ? "nullptr" : type.name == "bool" ? "false" : "0";
+            rhs = pyExpr(rhs);
+        }
+        if (!translated.empty()) translated += "; ";
+        translated += name + " = " + rhs;
     }
-    return initialized ? PyDecl::Initialized : PyDecl::Uninitialized;
+    statement = std::move(translated);
+    return statement.empty() ? PyDecl::Uninitialized : PyDecl::Initialized;
 }
 
 static bool pyIsLabel(const std::string& t) {
@@ -4103,6 +4389,154 @@ static std::string pyCodePart(const std::string& s) {
         if (!sq && !dq && c == '#') return trim(s.substr(0, i));
     }
     return trim(s);
+}
+
+// Extract an actual trailing C comment, never a delimiter inside a string.
+// Multiple trailing block comments (and a final // comment) share one Python
+// comment. A literal /* inside comment prose is not another opening delimiter.
+static std::string pyTakeTrailingComment(std::string& s) {
+    size_t suffix = std::string::npos;
+    std::string comment;
+    char quote = 0;
+    for (size_t i = 0; i < s.size();) {
+        const char c = s[i];
+        if (quote) {
+            if (c == '\\' && i + 1 < s.size()) i += 2;
+            else { if (c == quote) quote = 0; ++i; }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            suffix = std::string::npos; comment.clear(); quote = c; ++i; continue;
+        }
+        if (c == '/' && i + 1 < s.size() && (s[i + 1] == '*' || s[i + 1] == '/')) {
+            const bool lineComment = s[i + 1] == '/';
+            const size_t end = lineComment ? s.size() : s.find("*/", i + 2);
+            if (end == std::string::npos) break;
+            if (suffix == std::string::npos) suffix = i;
+            const std::string part = trim(s.substr(i + 2, end - i - 2));
+            if (!part.empty()) {
+                if (!comment.empty()) comment += "; ";
+                comment += part;
+            }
+            i = lineComment ? s.size() : end + 2;
+            continue;
+        }
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            suffix = std::string::npos; comment.clear();
+        }
+        ++i;
+    }
+    if (suffix == std::string::npos) return {};
+    s = trim(s.substr(0, suffix));
+    return comment.empty() ? std::string() : "  # " + comment;
+}
+
+// Remove literals/comments before looking for the lifter's structural tokens.
+// Keep character offsets stable so an assignment or memory subscript retains
+// its relation to the original expression. This is a bounded display pass.
+static std::string pyEvidenceCode(const std::string& input, bool python) {
+    std::string result = input;
+    char quote = 0;
+    bool blockComment = false;
+    for (size_t i = 0; i < input.size(); ++i) {
+        const char c = input[i];
+        if (blockComment) {
+            result[i] = ' ';
+            if (c == '*' && i + 1 < input.size() && input[i + 1] == '/') {
+                result[++i] = ' '; blockComment = false;
+            }
+            continue;
+        }
+        if (quote) {
+            result[i] = ' ';
+            if (c == '\\' && i + 1 < input.size()) result[++i] = ' ';
+            else if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { result[i] = ' '; quote = c; continue; }
+        if ((python && c == '#') || (!python && c == '/' &&
+            i + 1 < input.size() && input[i + 1] == '/')) {
+            result.resize(i); break;
+        }
+        if (!python && c == '/' && i + 1 < input.size() && input[i + 1] == '*') {
+            result[i] = ' '; result[++i] = ' '; blockComment = true;
+        }
+    }
+    return result;
+}
+
+static bool pyEvidenceToken(const std::string& code, const std::string& token) {
+    for (size_t at = code.find(token); at != std::string::npos; at = code.find(token, at + 1))
+        if (at == 0 || (!pyIdentChar(code[at - 1]) && code[at - 1] != '.')) return true;
+    return false;
+}
+
+static std::string pyMemoryEvidence(const std::string& code) {
+    size_t assignment = std::string::npos;
+    int depth = 0;
+    bool compound = false;
+    for (size_t i = 0; i < code.size(); ++i) {
+        const char c = code[i];
+        if (c == '(' || c == '[' || c == '{') ++depth;
+        else if (c == ')' || c == ']' || c == '}') --depth;
+        else if (c == '=' && depth == 0 &&
+                 (i + 1 == code.size() || code[i + 1] != '=') &&
+                 (i == 0 || std::string("=!<>").find(code[i - 1]) == std::string::npos ||
+                  (i > 1 && (code[i - 1] == '<' || code[i - 1] == '>') && code[i - 2] == code[i - 1]))) {
+            assignment = i;
+            compound = i > 0 && std::string("+-*/%&|^<>").find(code[i - 1]) != std::string::npos;
+            break;
+        }
+    }
+    bool reads = false, writes = false;
+    depth = 0;
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (code.compare(i, 4, "mem[") == 0 &&
+            (i == 0 || (!pyIdentChar(code[i - 1]) && code[i - 1] != '.'))) {
+            // An outer assignment target stores; an address expression such as
+            // mem[mem[p]] also reads the nested pointer before that store.
+            if (assignment != std::string::npos && i < assignment && depth == 0) {
+                writes = true;
+                reads = reads || compound;
+            } else reads = true;
+        }
+        if (code[i] == '(' || code[i] == '[' || code[i] == '{') ++depth;
+        else if (code[i] == ')' || code[i] == ']' || code[i] == '}') --depth;
+    }
+    if (reads && writes) return "reads and writes native memory";
+    return writes ? "writes native memory" : "reads native memory";
+}
+
+static std::string pyEvidenceNote(const std::string& source, const std::string& output) {
+    const std::string code = trim(pyEvidenceCode(output, true));
+    if (code.empty() || code.rfind("def ", 0) == 0 || code.rfind("case ", 0) == 0) return {};
+    const std::string native = trim(pyEvidenceCode(source, false));
+    if (native.find("__asm {") != std::string::npos && code.rfind("asm(", 0) == 0)
+        return "native instruction retained; high-level effects unresolved";
+    if (native.find("goto ") != std::string::npos) {
+        if (code.rfind("indirect_jump(", 0) == 0)
+            return "computed branch; indirect_jump is a control-flow placeholder";
+        if (code.rfind("goto_label(", 0) == 0)
+            return "direct branch; goto_label is a control-flow placeholder";
+    }
+    std::string note;
+    if (native.find("*(") != std::string::npos && pyEvidenceToken(code, "mem["))
+        note = pyMemoryEvidence(code);
+    // Require an actual native cast as well as the corresponding output token;
+    // an imported function coincidentally named u8/s32 is not width evidence.
+    bool hasWidth = false;
+    for (const auto& conversion : kIntegerCasts) {
+        if (conversion.intrinsic[0] != 's' && conversion.intrinsic[0] != 'u') continue;
+        if (native.find(conversion.spelling) == std::string::npos) continue;
+        if (pyEvidenceToken(code, std::string(conversion.intrinsic) + "(")) {
+            hasWidth = true; break;
+        }
+    }
+    if (hasWidth) {
+        if (!note.empty()) note += "; ";
+        note += "sN/uN preserve signed/unsigned N-bit conversion";
+    }
+    return note;
 }
 
 static size_t pyIndentOf(const std::string& s) {
@@ -4442,7 +4876,8 @@ static std::string pyRangeCall(const std::string& start, const PyRangeParts& ran
 // child, so Python gets the natural `elif` spelling without changing semantics.
 static void pyFoldElif(std::vector<std::string>& lines, std::vector<uint64_t>& vas,
                        std::vector<SourceOrigin>& origins,
-                       std::vector<std::vector<SourceOrigin>>& originSets) {
+                       std::vector<std::vector<SourceOrigin>>& originSets,
+                       std::vector<const std::string*>& sources) {
     for (size_t i = 0; i + 1 < lines.size(); ++i) {
         if (trim(lines[i]) != "else:") continue; // keep a commented else untouched
         const size_t outerIndent = pyIndentOf(lines[i]);
@@ -4476,10 +4911,12 @@ static void pyFoldElif(std::vector<std::string>& lines, std::vector<uint64_t>& v
         if (i < origins.size() && nested < origins.size()) origins[i] = origins[nested];
         if (i < originSets.size() && nested < originSets.size())
             mergeSourceOrigins(originSets[i], originSets[nested]);
+        sources[i] = sources[nested];
         lines.erase(lines.begin() + nested);
         if (nested < vas.size()) vas.erase(vas.begin() + nested);
         if (nested < origins.size()) origins.erase(origins.begin() + nested);
         if (nested < originSets.size()) originSets.erase(originSets.begin() + nested);
+        sources.erase(sources.begin() + nested);
         --end;
         for (size_t k = i + 1; k < end; ++k) {
             size_t ind = pyIndentOf(lines[k]);
@@ -4493,7 +4930,8 @@ static void pyFoldElif(std::vector<std::string>& lines, std::vector<uint64_t>& v
 // case (`case 0 | 1:` is the source-level Python equivalent).
 static void pyMergeEmptyCases(std::vector<std::string>& lines, std::vector<uint64_t>& vas,
                               std::vector<SourceOrigin>& origins,
-                              std::vector<std::vector<SourceOrigin>>& originSets) {
+                              std::vector<std::vector<SourceOrigin>>& originSets,
+                       std::vector<const std::string*>& sources) {
     auto pattern = [](const std::string& line, std::string& value) {
         const std::string code = pyCodePart(line);
         if (trim(line) != code || code.rfind("case ", 0) != 0 || code.back() != ':') return false;
@@ -4516,6 +4954,7 @@ static void pyMergeEmptyCases(std::vector<std::string>& lines, std::vector<uint6
         if (next < vas.size()) vas.erase(vas.begin() + next);
         if (next < origins.size()) origins.erase(origins.begin() + next);
         if (next < originSets.size()) originSets.erase(originSets.begin() + next);
+        sources.erase(sources.begin() + next);
     }
 }
 
@@ -4525,7 +4964,8 @@ static void pyMergeEmptyCases(std::vector<std::string>& lines, std::vector<uint6
 // because Python's match grammar does not accept a plain statement as its suite.
 static void pyEnsureNonEmptySuites(std::vector<std::string>& lines, std::vector<uint64_t>& vas,
                                    std::vector<SourceOrigin>& origins,
-                                   std::vector<std::vector<SourceOrigin>>& originSets) {
+                                   std::vector<std::vector<SourceOrigin>>& originSets,
+                       std::vector<const std::string*>& sources) {
     const size_t n = lines.size();
     std::vector<size_t> nextCode(n + 1, n);
     for (size_t i = n; i-- > 0;)
@@ -4535,16 +4975,19 @@ static void pyEnsureNonEmptySuites(std::vector<std::string>& lines, std::vector<
     std::vector<uint64_t> rebuiltVA;
     std::vector<SourceOrigin> rebuiltOrigins;
     std::vector<std::vector<SourceOrigin>> rebuiltOriginSets;
+    std::vector<const std::string*> rebuiltSources;
     rebuilt.reserve(n + n / 8 + 2);
     rebuiltVA.reserve(rebuilt.capacity());
     rebuiltOrigins.reserve(rebuilt.capacity());
     rebuiltOriginSets.reserve(rebuilt.capacity());
+    rebuiltSources.reserve(rebuilt.capacity());
     for (size_t i = 0; i < lines.size(); ++i) {
         rebuilt.push_back(lines[i]);
         rebuiltVA.push_back(i < vas.size() ? vas[i] : 0);
         rebuiltOrigins.push_back(i < origins.size() ? origins[i] : SourceOrigin{});
         rebuiltOriginSets.push_back(i < originSets.size()
                                   ? originSets[i] : std::vector<SourceOrigin>{});
+        rebuiltSources.push_back(sources[i]);
         std::string code = pyCodePart(lines[i]);
         if (code.empty() || code.back() != ':') continue;   // not a compound-statement header
         size_t ind = pyIndentOf(lines[i]);
@@ -4557,6 +5000,9 @@ static void pyEnsureNonEmptySuites(std::vector<std::string>& lines, std::vector<
             rebuiltVA.push_back(va);
             rebuiltOrigins.push_back(SourceOrigin{});
             rebuiltOriginSets.push_back({});
+            rebuiltSources.push_back(nullptr);
+            rebuiltSources.push_back(nullptr);
+            rebuiltSources.push_back(nullptr);
             rebuilt.push_back(std::string(ind + 8, ' ') + "pass");
             rebuiltVA.push_back(va);
             rebuiltOrigins.push_back(SourceOrigin{});
@@ -4572,6 +5018,7 @@ static void pyEnsureNonEmptySuites(std::vector<std::string>& lines, std::vector<
     vas.swap(rebuiltVA);
     origins.swap(rebuiltOrigins);
     originSets.swap(rebuiltOriginSets);
+    sources.swap(rebuiltSources);
 }
 
 } // namespace
@@ -5674,6 +6121,12 @@ size_t EstimateDecompileResultBytes(const DecompResult& result) {
             storage(value.definitions); storage(value.uses); storage(value.irValues);
             storage(value.inputValues); storage(value.inputOrigins);
         }
+        strings(item.explicitTypeNames);
+        storage(item.behaviors);
+        for (const auto& fact : item.behaviors) {
+            text(fact.subject); text(fact.value); text(fact.condition); text(fact.evidence);
+            storage(fact.contributingVAs);
+        }
         storage(item.branchExplanations);
         for (const auto& branch : item.branchExplanations) {
             text(branch.condition); text(branch.summary); storage(branch.contributingSources);
@@ -5816,9 +6269,9 @@ DecompResult DecompileWithMap(const ControlFlowGraph& g, const DecompileOptions&
     }
     const bool generalLevel = opt.representation == DecompileRepresentationLevel::Mid ||
                               opt.representation == DecompileRepresentationLevel::High;
-    const bool legacyBindings = opt.bindings &&
-        (!opt.bindings->knownLocals.empty() ||
-         (opt.bindings->types && !opt.bindings->types->empty()));
+    const bool legacyBindings = (opt.typeRegistry && !opt.typeRegistry->empty()) ||
+        (opt.bindings && (!opt.bindings->knownLocals.empty() ||
+         (opt.bindings->types && !opt.bindings->types->empty())));
     const bool generalEligible = generalLevel &&
         ArchIsX86_32Or64(opt.target.architecture) && !legacyBindings;
     std::shared_ptr<const DecompileIRFunction> normalizedIR;
@@ -5924,7 +6377,7 @@ std::string Decompile(const std::vector<CFGCodeChunk>& chunks,
                             isNoreturnCall, resolveDirectTarget).text;
 }
 
-DecompResult DecompileToPython(const DecompResult& c) {
+DecompResult DecompileToPython(const DecompResult& c, const DecompilePythonOptions& opt) {
     if (c.generalPresentation) {
         DecompResult rendered;
         DecompileOutputStatus status;
@@ -5994,6 +6447,8 @@ DecompResult DecompileToPython(const DecompResult& c) {
 
     DecompResult r;
     r.language = DecompileLanguage::Python;
+    r.behaviors = c.behaviors;
+    r.explicitTypeNames = c.explicitTypeNames;
     std::unordered_set<std::string> syntheticNames = cCodeIdentifiers(L);
     size_t doGuardCounter = 0;
     auto nextDoGuard = [&]() {
@@ -6006,6 +6461,7 @@ DecompResult DecompileToPython(const DecompResult& c) {
     };
     std::vector<std::string> out; std::vector<uint64_t> outVA; std::vector<SourceOrigin> outOrigins;
     std::vector<std::vector<SourceOrigin>> outOriginSets;
+    std::vector<const std::string*> outSources;
     struct Blk {
         size_t indent;
         int kind; // 0=other, 1=pre-test/for loop, 2=match-safe switch, 3=case-flow switch, 4=do loop
@@ -6020,6 +6476,7 @@ DecompResult DecompileToPython(const DecompResult& c) {
     size_t caseFlowSwitches = 0;
     SourceOrigin activeOrigin;
     std::vector<SourceOrigin> activeOriginSet;
+    const std::string* activeSource = nullptr;
     bool sawHeaderCandidate = false;
     auto switchDepth = [&]() { size_t n = 0; for (const Blk& b : stack) if (b.kind == 2) ++n; return n; };
     auto currentLoop = [&]() -> const Blk* {
@@ -6039,6 +6496,7 @@ DecompResult DecompileToPython(const DecompResult& c) {
         outVA.push_back(va);
         outOrigins.push_back(activeOrigin);
         outOriginSets.push_back(activeOriginSet);
+        outSources.push_back(activeSource);
     };
     auto emitStatementsAt = [&](size_t indent, const std::string& statements,
                                 const std::string& comment, uint64_t va) {
@@ -6053,6 +6511,7 @@ DecompResult DecompileToPython(const DecompResult& c) {
 
     for (size_t i = 0; i < L.size(); ++i) {
         const std::string& raw = L[i];
+        activeSource = &raw;
         const uint64_t va = V[i];
         activeOrigin = O[i];
         activeOriginSet = S[i];
@@ -6065,28 +6524,20 @@ DecompResult DecompileToPython(const DecompResult& c) {
             outVA.push_back(va);
             outOrigins.push_back(activeOrigin);
             outOriginSets.push_back(activeOriginSet);
+            outSources.push_back(activeSource);
             continue;
         }
 
-        // Split a trailing /* ... */ into a Python # comment suffix.
-        std::string cmt;
-        if (t.size() > 4 && t.compare(t.size() - 2, 2, "*/") == 0) {
-            size_t cs = t.rfind("/*");
-            if (cs != std::string::npos) {
-                std::string inner = t.substr(cs + 2, t.size() - cs - 4);
-                size_t a = inner.find_first_not_of(' '), b = inner.find_last_not_of(' ');
-                if (a != std::string::npos) cmt = "  # " + inner.substr(a, b - a + 1);
-                t = t.substr(0, cs);
-                while (!t.empty() && t.back() == ' ') t.pop_back();
-            }
-        }
-
-        if (t.rfind("//", 0) == 0) { emitAt(ind, "#" + t.substr(2), va); continue; }   // comment line
+        const std::string cmt = pyTakeTrailingComment(t);
         if (t.empty()) { if (!cmt.empty()) emitAt(ind, cmt.substr(2), va); continue; } // comment-only /* */ line
 
         if (!sawHeaderCandidate) { // first non-comment line is the function header candidate
             sawHeaderCandidate = true;
-            size_t p = t.find('(');
+            PyTypePrefix headerType;
+            // A templated return type can contain its own function signature,
+            // e.g. std::function<int(int)> factory(...).
+            const size_t nameStart = pyReadType(t, headerType, true) ? headerType.end : 0;
+            size_t p = t.find('(', nameStart);
             size_t close = (p == std::string::npos) ? std::string::npos : pyMatchParen(t, p);
             if (p != std::string::npos && close != std::string::npos) {
                 std::string rawName = pyFunctionName(t.substr(0, p));
@@ -6210,6 +6661,7 @@ DecompResult DecompileToPython(const DecompResult& c) {
                     if (init < outVA.size()) outVA.erase(outVA.begin() + init);
                     if (init < outOrigins.size()) outOrigins.erase(outOrigins.begin() + init);
                     if (init < outOriginSets.size()) outOriginSets.erase(outOriginSets.begin() + init);
+                    outSources.erase(outSources.begin() + init);
                     // range() absorbs the initializer syntactically, but its
                     // instruction is still independently navigable in the source
                     // map. Retain it as a mapped source-oriented comment.
@@ -6299,7 +6751,7 @@ DecompResult DecompileToPython(const DecompResult& c) {
 
         if (!t.empty() && t.back() == ';') {                             // plain statement
             std::string declStatement;
-            PyDecl decl = pyDeclaration(t, declStatement);
+            PyDecl decl = pyDeclaration(t, declStatement, c.explicitTypeNames);
             if (decl == PyDecl::Uninitialized) {
                 if (!cmt.empty()) emitAt(ind, cmt.substr(2), va);
                 continue;
@@ -6391,10 +6843,21 @@ DecompResult DecompileToPython(const DecompResult& c) {
         emitAt(ind, pyExpr(t) + cmt, va);   // anything else: best-effort expression rewrite
     }
 
-    pyMergeEmptyCases(out, outVA, outOrigins, outOriginSets);
-    pyFoldElif(out, outVA, outOrigins, outOriginSets);
-    pyEnsureNonEmptySuites(out, outVA, outOrigins, outOriginSets);
-    for (const std::string& l : out) { r.text += l; r.text += '\n'; }
+    pyMergeEmptyCases(out, outVA, outOrigins, outOriginSets, outSources);
+    pyFoldElif(out, outVA, outOrigins, outOriginSets, outSources);
+    pyEnsureNonEmptySuites(out, outVA, outOrigins, outOriginSets, outSources);
+    for (size_t i = 0; i < out.size(); ++i) {
+        const std::string& line = out[i];
+        r.text += line;
+        if (opt.explainEvidence && outSources[i]) {
+            const std::string note = pyEvidenceNote(*outSources[i], line);
+            if (!note.empty()) {
+                r.text += pyCodePart(line) == trim(line) ? "  # evidence: " : "; evidence: ";
+                r.text += note;
+            }
+        }
+        r.text += '\n';
+    }
     r.lineVA = std::move(outVA);
     r.lineOrigins = std::move(outOrigins);
     r.lineOriginSets = std::move(outOriginSets);
@@ -6409,7 +6872,7 @@ DecompResult DecompileToPython(const DecompResult& c) {
     r.branchExplanations = c.branchExplanations;
     r.instructions = c.instructions;
     r.registerNames = c.registerNames;
-    if (c.unannotated) r.unannotated = std::make_shared<const DecompResult>(DecompileToPython(*c.unannotated));
+    if (c.unannotated) r.unannotated = std::make_shared<const DecompResult>(DecompileToPython(*c.unannotated, opt));
     RebuildDecompileProvenance(r);
     bindDecompileValueTokens(r);
     return r;

@@ -63,7 +63,7 @@ int main() {
     strings.moduleBase = ntdll->base;
     strings.epoch = 7;
     strings.kinds = K_Funcs | K_Strings | K_Listing | K_Xref;
-    
+
     strings.as<StringsAnalysisOutput>().strings.push_back({ntdll->base + 0x100, "hello", false});
     CHECK(reg.applyAnalysisResult(std::move(strings)) == ModuleAnalysisRoute::Applied,
           "incremental module result applied");
@@ -73,7 +73,7 @@ int main() {
     AnalysisResult stale; stale.set<FunctionsAnalysisOutput>();
     stale.moduleBase = ntdll->base;
     stale.epoch = 6;
-    
+
     CHECK(reg.applyAnalysisResult(std::move(stale)) == ModuleAnalysisRoute::Ignored,
           "stale module epoch rejected");
     CHECK(!ntdll->cache.funcsValid, "stale result did not mutate cache");
@@ -94,7 +94,7 @@ int main() {
     AnalysisResult failure; failure.set<AnalysisFailure>();
     failure.moduleBase = ntdll->base;
     failure.epoch = 8;
-    
+
     failure.as<AnalysisFailure>().failure = "decoder failed";
     CHECK(reg.applyAnalysisResult(std::move(failure)) == ModuleAnalysisRoute::Failed,
           "structured module failure routed");
@@ -105,7 +105,7 @@ int main() {
     AnalysisResult unknown; unknown.set<AnalysisFailure>();
     unknown.moduleBase = 0x12340000;
     unknown.epoch = 8;
-    
+
     CHECK(reg.applyAnalysisResult(std::move(unknown)) == ModuleAnalysisRoute::Ignored,
           "result for unloaded module ignored");
 

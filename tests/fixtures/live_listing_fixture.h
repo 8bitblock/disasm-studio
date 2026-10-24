@@ -8,6 +8,15 @@ namespace ds {
 // The visual seam pins explicitly historical rows. No native owner or byte
 // receipt is fabricated; production action validation must reject this window.
 struct LiveListingFixtureAccess {
+    static void annotate(BinaryViewTab& tab,uint64_t address,const std::string& comment) {
+        const auto current=tab.liveListing_.current();
+        if(!current)return;
+        auto annotated=std::make_shared<LiveListingWindow>(*current);
+        const auto found=annotated->index.find(address);
+        if(found==annotated->index.end())return;
+        annotated->rows[found->second].comment=comment;
+        tab.liveListing_.current_=std::move(annotated);
+    }
     static void historical(BinaryViewTab& tab,std::vector<Instruction> rows) {
         tab.liveListing_.retire();auto window=std::make_shared<LiveListingWindow>();
         window->rows=std::move(rows);if(!window->rows.empty())window->start=RuntimeVA{window->rows.front().address};

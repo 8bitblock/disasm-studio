@@ -15,6 +15,7 @@
 
 #include "AnalysisJobs.h"              // DecompileNameMap
 #include "Report.h"                    // ReportInput
+#include "TypeSystem.h"
 #include "../Disasm/IDisassembler.h"   // Engine, Arch, IDisassembler
 
 #include <cstdint>
@@ -93,6 +94,7 @@ struct CodeExportRequest {
     std::vector<CodeExportFunction> functions;
     DecompileNameMap                names;
     CodeExportCommentMap            comments;
+    TypeRegistry                    typeRegistry; // immutable analyst snapshot for readable output
 
     // Immutable non-code analysis snapshot for Markdown/HTML report exports.
     // The worker replaces `functions` with pseudocode generated from the exact

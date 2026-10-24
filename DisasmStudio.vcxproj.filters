@@ -501,4 +501,47 @@
     <ClCompile Include="src\Core\DataFlowPresentationWriter.cpp"><Filter>Sources\Core</Filter></ClCompile>
     <ClInclude Include="src\Core\DataFlowPresentation.h"><Filter>Headers\Core</Filter></ClInclude>
   </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Core\BehaviorSearchNamedWrites.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClCompile Include="src\Tabs\BinaryViewBehaviorSearch.cpp"><Filter>Source\Tabs</Filter></ClCompile>
+    <ClCompile Include="src\Core\BehaviorSearch.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\GameKnowledge.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClInclude Include="src\Core\BehaviorFacts.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\GameKnowledge.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\MemoryAccessCapture.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\DecompileCallContract.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\DecompileImportContracts.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClCompile Include="src\Core\LibraryCode.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\LibraryCodeDatabase.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClInclude Include="src\Core\LibraryCode.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\LibraryCodeDatabase.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\LibraryCodeMsvcCatalog.inc"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\SectionDiff.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClCompile Include="src\Core\JavaScriptPackage.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\JavaScriptSource.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\JavaScriptAst.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\CodeBeautifier.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\JavaScriptBeautifier.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\JavaScriptBindings.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\JavaScriptSyntax.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\TreeSitterRuntime.c"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\TreeSitterJavaScript.c"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\TreeSitterJavaScriptScanner.c"><Filter>Source\Core</Filter></ClCompile>
+    <ClCompile Include="src\Tabs\SourcesTab.cpp"><Filter>Source\Tabs</Filter></ClCompile>
+    <ClInclude Include="src\Core\JavaScriptPackage.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\JavaScriptSource.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\JavaScriptAst.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\CodeBeautifier.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\CodeSyntaxHighlight.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Ui\CodeText.h"><Filter>Headers\Ui</Filter></ClInclude>
+    <ClInclude Include="src\Core\JavaScriptBindings.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\JavaScriptSyntax.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Tabs\SourcesTab.h"><Filter>Headers\Tabs</Filter></ClInclude>
+    <ClCompile Include="src\Core\PeEntryRecovery.cpp"><Filter>Source\Core</Filter></ClCompile>
+    <ClInclude Include="src\Core\DebuggerHeapInventory.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\DebuggerThreadControl.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\PeArtifactType.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\PeEntryRecovery.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\ReturnHistory.h"><Filter>Headers\Core</Filter></ClInclude>
+  </ItemGroup>
 </Project>

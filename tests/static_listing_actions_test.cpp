@@ -107,7 +107,7 @@ struct ds::ListingUiFixtureAccess::Fixture {
 
     ~Fixture() {
         ctx.staticAnalysis().cancelAndWaitIdle();
-        
+
         tab->frameSnap_ = nullptr;
     }
 
@@ -243,7 +243,10 @@ bool ds::ListingUiFixtureAccess::seedFileBreakpoint(Fixture& fixture, uint64_t a
 }
 
 #include "navigation_workflow_fixture.inc"
+#include "static_follow_fixture.inc"
 #include "workbench_workflow_fixture.inc"
+#include "type_annotations_fixture.inc"
+#include "type_native_fixture.inc"
 #include "function_navigator_fixture.inc"
 #include "static_xref_workflow_fixture.inc"
 #include "seven_improvements_fixture.inc"
@@ -309,11 +312,15 @@ bool ds::PatchUiFixtureAccess::waitLivePatch(Fixture& fixture) {
 #include "value_origin_ui_fixture.inc"
 #include "decompiler_guided_fixture.inc"
 #include "string_trace_ui_fixture.inc"
+#include "beginner_behavior_fixture.inc"
+#include "pseudocode_source_scroll_fixture.inc"
 #include "memory_value_hints_fixture.inc"
 #include "instruction_copy_fixture.inc"
 #include "release_workbench_fixture.inc"
 #include "behavior_ui_fixture.inc"
 #include "navigator_refinement_fixture.inc"
+#include "string_byte_search_fixture.inc"
+#include "initial_listing_ui_fixture.inc"
 #include "hex_refinement_fixture.inc"
 #include "context_action_regressions.inc"
 #include "multi_row_patch_fixture.inc"
@@ -327,6 +334,7 @@ bool ds::PatchUiFixtureAccess::waitLivePatch(Fixture& fixture) {
 #include "trace_workflow_fixture.inc"
 #include "execution_history_fixture.inc"
 #include "backtrace_ui_fixture.inc"
+#include "naming_evidence_fixture.inc"
 
 static void checkRetainedActions(const std::string& path) { return ds::ListingUiFixtureAccess::checkRetainedActions(path); }
 
@@ -1353,6 +1361,82 @@ struct AppExitTestAccess {
 };
 namespace debugger_detail {
 struct LifecycleTestAccess {
+    static size_t pendingBreakpointAdds(Debugger& debugger, uint64_t address) {
+        std::lock_guard lock(debugger.mtx_);size_t count=0;
+        for(size_t i=0;i<debugger.pendingSoftwareBreakpointCount_;++i) {
+            const auto& work=debugger.pendingSoftwareBreakpointCommands_[i];
+            if(!work)continue;
+            for(const auto& edit:work->request.edits)
+                if(const auto* create=std::get_if<DebugSoftwareBreakpointCreate>(&edit);create && create->address.value()==address)++count;
+        }
+        return count;
+    }
+    static void publishMemoryFixture(Debugger& debugger, const DbgModule* module,
+                                     uint64_t generation = 71, uint64_t maskedByte = 0,
+                                     bool hostedDll = false) {
+        // Read-only authored storage in this test process. No debug API attaches,
+        // launches, suspends, or writes to a process; reset before destruction.
+        {
+            std::lock_guard lock(debugger.mtx_);
+            debugger.state_ = module ? DbgState::Paused : DbgState::Detached;
+            debugger.pid_ = module ? GetCurrentProcessId() : 0;
+            debugger.sessionGeneration_ = module ? generation : 0;
+            debugger.isWow64_ = false;
+            debugger.controlEpoch_ = module ? generation : 0;
+            debugger.stopGeneration_ = module ? 1 : 0;
+            debugger.tid_ = debugger.activeTid_ = module ? GetCurrentThreadId() : 0;
+            debugger.cleanupOnly_ = false;
+            debugger.threadHandles_.clear();debugger.threadList_.clear();
+            debugger.regs_={};debugger.registersOwner_={};
+            if(module) {
+                debugger.threadHandles_.push_back({GetCurrentThreadId(),nullptr,1});
+                ThreadInfo row;row.tid=GetCurrentThreadId();row.incarnation=1;
+                debugger.threadList_.push_back(row);
+                debugger.regs_.rip=module->base;
+                debugger.registersOwner_={{GetCurrentProcessId(),generation},generation,1,GetCurrentThreadId(),module->base};
+            }
+            debugger.advanceObservationLocked();debugger.advanceMemoryObservationLocked();
+            debugger.dllHostedLaunch_ = module && hostedDll;
+            debugger.dllTargetMatched_ = module && hostedDll;
+            debugger.dllTargetBase_ = module && hostedDll ? module->base : 0;
+            debugger.dllTargetSize_ = module && hostedDll ? module->size : 0;
+            debugger.dllTargetLoadGeneration_ = module && hostedDll ? module->loadGeneration : 0;
+            debugger.dllTargetPath_ = module && hostedDll ? module->path : std::string{};
+            debugger.dbgModules_.clear();
+            if (module) debugger.dbgModules_.push_back(*module);
+            debugger.bps_.clear(); debugger.bpAddrs_.clear();
+            if (maskedByte) {
+                debugger.bps_[maskedByte].orig = 0x90;
+                debugger.bps_[maskedByte].originalKnown = true;
+                debugger.bpAddrs_.push_back(maskedByte);
+            }
+        }
+        std::lock_guard lock(debugger.hProcMtx_);
+        debugger.hProcessShared_ = module ? GetCurrentProcess() : nullptr;
+        debugger.hProcessIdentity_ = module
+            ? DebugTargetIdentity{GetCurrentProcessId(), generation} : DebugTargetIdentity{};
+    }
+    static void stopWorkerForLaunchRouting(Debugger& debugger) {
+        // Inspect the real request queue without allowing the native startup
+        // owner to consume it. This fixture-only debugger never owns a target.
+        {
+            std::lock_guard lock(debugger.lifecycleMtx_);
+            debugger.lifecycleShutdown_ = true;
+        }
+        debugger.lifecycleCv_.notify_all();
+        if (debugger.lifecycleThread_.joinable()) debugger.lifecycleThread_.join();
+        std::lock_guard lock(debugger.lifecycleMtx_);
+        debugger.lifecycleShutdown_ = false;
+    }
+    static std::optional<DbgLaunchRequest> takeLaunchForRouting(Debugger& debugger) {
+        std::lock_guard lock(debugger.lifecycleMtx_);
+        auto request = std::move(debugger.lifecycleLaunch_);
+        debugger.lifecycleLaunch_.reset();
+        debugger.lifecycleQueued_ = false;
+        debugger.lifecycle_ = {};
+        return request;
+    }
+
     static void withLiveCodeOwnershipBusy(Debugger& debugger, const std::function<void()>& action);
     static void withLiveCodeWitnessChanged(Debugger& debugger, unsigned field,
         uint64_t moduleBase, const std::function<void()>& action);
@@ -1703,6 +1787,77 @@ void ds::DocumentLifecycleUiFixtureAccess::checkDocumentViewCheckpoint(const std
         refusals, failures == failuresBefore ? "passed" : "FAILED");
 }
 
+static void checkNativePseudocodeFormatting(const std::string& path) { ds::DecompilerUiFixtureAccess::checkNativePseudocodeFormatting(path); }
+
+void ds::DecompilerUiFixtureAccess::checkNativePseudocodeFormatting(const std::string& path) {
+    Fixture f(path);
+    auto& tab = *f.tab;
+    StaticDecompileUiFixtureAccess::ownership(tab, f.ctx, true);
+    const auto context = StaticDecompileUiFixtureAccess::context(tab, false);
+    tab.decompValid_ = true;
+    tab.functionsDirty_ = false;
+    DecompResult original;
+    original.text = "__int64 beautify(__int64 arg) {\n    return call(arg, argument_with_long_name_one, argument_with_long_name_two, argument_with_long_name_three, argument_with_long_name_four);\n}\n";
+    original.lineVA = {0, 0, 0};
+    original.lineOrigins = {{}, {0, true, SourceOriginGranularity::Instruction}, {}};
+    original.complete = false;
+    original.incompleteReason = "authored partial input";
+    original.diagnostics.push_back({DecompileDiagnosticKind::ClippedInput, "retained diagnostic"});
+    StaticDecompileUiFixtureAccess::seed(tab, f.ctx, 0, context, original);
+    tab.pseudoLang_ = 1;
+    tab.applyDecompLang(original);
+    CHECK(tab.pseudoBeautify_ && tab.decompFormatDiagnostic_.empty());
+    CHECK(!tab.decompComplete_ && tab.decompIncompleteReason_ == original.incompleteReason);
+    CHECK(tab.decompDiagnostics_.size() == 1 && tab.decompDiagnostics_[0].message == "retained diagnostic");
+    CHECK(tab.decompLines_.size() == tab.decompLineOrigins_.size());
+    CHECK(tab.decompLines_.size() == tab.decompLineVA_.size());
+    CHECK(tab.decompLines_.size() == tab.decompLineTextOffsets_.size());
+    size_t wrappedZeroOrigins = 0;
+    for (size_t i = 0; i < tab.decompLines_.size(); ++i) {
+        const auto& origin = tab.decompLineOrigins_[i];
+        if (origin.valid) {
+            ++wrappedZeroOrigins;
+            CHECK(origin.va == 0 && origin.granularity == SourceOriginGranularity::Instruction);
+        }
+        if (tab.decompLines_[i].empty()) CHECK(!origin.valid);
+    }
+    CHECK(wrappedZeroOrigins > 3);
+    CHECK(!tab.decompSyntax_.spans.empty());
+    const std::string formatted = tab.decompText_;
+    tab.pseudoBeautify_ = false;
+    tab.refreshDecompPresentation();
+    CHECK(tab.decompText_ == DecompileToPython(original).text);
+    tab.pseudoBeautify_ = true;
+    tab.refreshDecompPresentation();
+    CHECK(tab.decompText_ == formatted);
+    tab.pseudoLang_ = 0;
+    tab.refreshDecompPresentation();
+    CHECK(tab.decompText_.find("    return call(") != std::string::npos);
+    const auto* cached = StaticDecompileUiFixtureAccess::cached(tab, 0, context);
+    CHECK(cached && cached->text == original.text && cached->lineVA == original.lineVA);
+    CHECK(cached && cached->lineOrigins[1].valid && cached->lineOrigins[1].va == 0);
+    CHECK(cached && !cached->complete && cached->diagnostics.size() == 1);
+    // LIVE formatting consumes the captured result; changing presentation does
+    // not acquire another memory read or borrow FILE source addresses.
+    auto live = std::make_shared<LiveDecompileObservation>();
+    live->result = original;
+    tab.livePresentationObservation_ = live;
+    tab.refreshLivePseudocodePresentation();
+    CHECK(tab.pseudoLines_.size() == tab.pseudoOrigins_.size());
+    CHECK(tab.pseudoLines_.size() == tab.pseudoLineOffsets_.size());
+    CHECK(!tab.pseudoSyntax_.spans.empty());
+    CHECK(tab.livePresentationObservation_->result.text == original.text);
+    tab.pseudoBeautify_ = false;
+    tab.refreshLivePseudocodePresentation();
+    CHECK(tab.pseudoText_ == original.text);
+    CHECK(tab.pseudoOrigins_[1].valid && tab.pseudoOrigins_[1].va == 0);
+    // A retired image/ownership publication cannot be resurrected by a format
+    // or language toggle before the next analysis result arrives.
+    tab.retireStaticDecompilation();
+    tab.refreshDecompPresentation();
+    CHECK(!tab.decompPresentationAvailable_ && tab.decompText_.empty() && tab.decompLineOrigins_.empty());
+}
+
 int main() {
     // Keep the last completed fixture visible if a later native assertion or
     // access violation terminates the process while its output is redirected.
@@ -1741,11 +1896,21 @@ int main() {
         char liveScrollOnly[8]{};
         const bool onlyLiveScroll = GetEnvironmentVariableA("DS_LIVE_SCROLL_ONLY",
             liveScrollOnly, sizeof(liveScrollOnly)) && liveScrollOnly[0] == '1';
-        if (onlyLiveScroll) {
+        char beautifyOnly[8]{};
+        const bool onlyBeautify = GetEnvironmentVariableA("DS_BEAUTIFY_ONLY",
+            beautifyOnly, sizeof(beautifyOnly)) && beautifyOnly[0] == '1';
+        char staticFollowOnly[8]{};
+        const bool onlyStaticFollow = GetEnvironmentVariableA("DS_STATIC_FOLLOW_ONLY", staticFollowOnly, sizeof(staticFollowOnly)) && staticFollowOnly[0] == '1';
+        if (onlyStaticFollow) {
+            checkStaticFollowWorkflow(path);
+        } else if (onlyBeautify) {
+            checkNativePseudocodeFormatting(path);
+        } else if (onlyLiveScroll) {
             checkLiveAssemblyScrolling(path);
         } else {
         checkFixturePersistenceIsolation(path);
         checkRetainedActions(path);
+        checkNativePseudocodeFormatting(path);
         checkSavedRestore(path);
         checkInputPaths(path, true);
         checkInputPaths(path, false);
@@ -1765,9 +1930,14 @@ int main() {
         checkWorkflowNavigation(path);
         checkReferenceWorkflow(path);
         checkNavigationWorkflow(path);
+        checkStaticFollowWorkflow(path);
         checkIntentWorkflows(path);
+        checkTypeAnnotationsWorkbench(path);
+        checkNativePersistentTypes(path);
         checkWorkflowRefinement(path);
         checkNavigatorRefinement(path);
+        checkStringByteSearchWorkflow(path);
+        checkInitialListingAdoption(path);
         checkFunctionNavigator(path);
         checkStaticXrefWorkflow(path);
         checkNotesAndTypesPreservation(path);
@@ -1788,6 +1958,8 @@ int main() {
         checkDecompilerGuidedWorkbench(path);
         checkStringTraceWorkbench(path);
         checkBehaviorWorkbench(path);
+        checkBeginnerBehavior(path);
+        checkPseudocodeSourceScroll(path);
         checkMemoryValueHints(path);
         checkInstructionCopy(path);
         checkContextActionDispatcher(path);
@@ -1802,6 +1974,7 @@ int main() {
         checkTraceWorkflow(path);
         checkExecutionHistoryView();
         checkBacktraceWorkbench(path);
+        checkNamingEvidenceWorkbench(path);
         checkListingColumns(path);
         checkListingVisualSignals(path);
         checkGameMakerActions(fixtureRoot);
@@ -1813,6 +1986,7 @@ int main() {
         checkApplicationExit(path);
         checkFileWorkflows(path);
         checkPaletteActionRetention();
+        checkPaletteByteOffsetNavigation(path);
         checkShellKeyboardNavigation();
         checkUiConsistencyMatrix();
         checkHexRefinement(path); // actual-font matrix runs after default-font fixtures

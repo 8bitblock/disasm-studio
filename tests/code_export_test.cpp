@@ -521,6 +521,35 @@ int main() {
         std::remove(typedPath.c_str());
     }
 
+    // Readable export consumes the same immutable analyst type snapshot as the UI.
+    {
+        ExportStubDisasm dis;
+        CodeExportRequest typed = req;
+        typed.format = CodeExportFormat::C;
+        typed.cStyle = CodeExportCStyle::Readable;
+        TypeDefinition scalar;
+        scalar.id = 1; scalar.name = "SavedValue"; scalar.sizeBytes = 8;
+        TypeDefinition signature;
+        signature.id = 2; signature.name = "SavedSignature";
+        signature.kind = TypeKind::Function; signature.sizeBytes = 0;
+        signature.returnType = 1; signature.callingConvention = "win64";
+        signature.parameters.push_back({1, "saved_argument", 1, 0});
+        typed.typeRegistry.types = {scalar, signature};
+        typed.typeRegistry.functions = {{0x1000, 2}};
+        std::ostringstream output;
+        CHECK(GenerateCodeExport(typed, dis, output).success &&
+              output.str().find("SavedValue 9bad.name(SavedValue saved_argument)") != std::string::npos,
+              "readable export preserves the analyst signature and parameter name");
+        for (const auto format : {CodeExportFormat::HtmlReport, CodeExportFormat::MarkdownReport}) {
+            typed.format = format;
+            std::ostringstream report;
+            CHECK(GenerateCodeExport(typed, dis, report).success &&
+                  report.str().find("SavedValue 9bad.name(SavedValue saved_argument)") != std::string::npos &&
+                  report.str().find("__int64 (a1)") == std::string::npos,
+                  "report declaration and pseudocode preserve the same analyst signature");
+        }
+    }
+
     // Discovery provenance, confidence, noncontiguous chunks, and ownership
     // truncation remain visible in every export representation.
     {

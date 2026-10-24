@@ -245,6 +245,8 @@ static void checkWow64InternalWake() {
 }
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout,nullptr,_IONBF,0);
+    std::puts("wow64_debug_test: starting live WOW64 fixtures");
     char wakeOnly[2]{};
     if(GetEnvironmentVariableA("DS_WOW64_WAKE_ONLY",wakeOnly,sizeof(wakeOnly)) && wakeOnly[0]=='1') {
         checkWow64InternalWake();
@@ -258,7 +260,19 @@ int main(int argc, char** argv) {
         return g_fail?1:0;
     }
     checkWow64InternalWake();
-    std::string target = (argc > 1) ? argv[1] : "C:\\Windows\\SysWOW64\\cmd.exe";
+    std::string target, targetObject, targetError;
+    struct FixtureFiles {
+        std::string& executable;
+        std::string& object;
+        ~FixtureFiles() {
+            if (!object.empty()) { DeleteFileA(executable.c_str()); DeleteFileA(object.c_str()); }
+        }
+    } targetFiles{target,targetObject};
+    if (argc > 1) target = argv[1];
+    else if (!buildX86NetworkFixture(target,targetObject,targetError,"native_x86_debuggee.cpp")) {
+        std::printf("wow64_debug_test: FAIL (owned x86 fixture: %s)\n",targetError.c_str());
+        return 1;
+    }
     if (GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
         std::printf("wow64_debug_test: %s (no 32-bit target at %s)\n",
                     liveTestRequired() ? "FAIL" : "SKIP", target.c_str());
@@ -279,9 +293,12 @@ int main(int argc, char** argv) {
                   (int)gotPaused, (int)s.state, (int)s.is32, s.pid,
                   (unsigned long long)s.regs.rip, s.lastEvent.c_str()); }
     uint32_t pid = 0;
+    HANDLE launchedProcess = nullptr;
     bool exitedUnderDebugger = false;
     if (gotPaused) {
         DbgSnapshot s = d.snapshot();
+        launchedProcess = static_cast<HANDLE>(d.duplicateProcessHandleForSession({s.pid,s.sessionGeneration}));
+        CHECK(launchedProcess && GetProcessId(launchedProcess) == s.pid && s.pid != GetCurrentProcessId());
         // Canonical thread selection uses the real WOW64 context adapter and
         // publishes a fresh exact pause without moving EIP or acquiring a count.
         const auto oldPause = s.pauseIdentity();
@@ -619,11 +636,98 @@ int main(int argc, char** argv) {
                     }
                     CHECK(d.snapshot().activeTid == historyTid && d.snapshot().regs.rip == scratch + 5);
                     CHECK(d.snapshot().regs.rax == resultValue);
+                    const auto returns = d.snapshot().returns;
+                    CHECK(!returns.empty());
+                    if (!returns.empty() && history.entries.size() == 4) {
+                        CHECK(returns.back().tid == historyTid);
+                        CHECK(returns.back().source == history.entries[2].regs.rip);
+                        CHECK(returns.back().destination == scratch + 5);
+                        CHECK(returns.back().stackAfter == returns.back().stackBefore + 4);
+                        CHECK(returns.back().callSequence != 0);
+                        CHECK(returns.back().callSource == scratch && returns.back().callee == scratch + 16);
+                        CHECK(returns.back().continuation == scratch + 5);
+                        CHECK(returns.back().parentCallSequence == 0 && returns.back().callDepth == 0);
+                        const auto calls = d.snapshot().calls;
+                        CHECK(!calls.empty());
+                        if (!calls.empty()) {
+                            const auto& call = calls.back();
+                            CHECK(call.sequence == returns.back().callSequence);
+                            CHECK(call.state == CallObservation::State::Returned);
+                            CHECK(call.source == scratch && call.callee == scratch + 16 && call.continuation == scratch + 5);
+                            CHECK(call.returnSlot == history.entries[1].regs.rsp && call.returnWidth == 4);
+                            CHECK(call.parentSequence == 0 && call.depth == 0 && call.tid == historyTid);
+                            CHECK(call.retSource == scratch + 21 && call.destination == scratch + 5);
+                            CHECK(call.returnSequence == returns.back().sequence);
+                        }
+                    }
                     CHECK(!d.executionHistorySnapshotIfChanged(history));
                     CHECK(d.snapshot().regs.rip == scratch + 5);
                 }
                 CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(d,session,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch})}; })));
                 CHECK(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(d,session,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::DebugSoftwareBreakpointRemove{ds::test::BreakpointIdAt(bpSnapshot,ds::RuntimeVA{scratch + 5})}; })));
+
+                // The Peggle-style indexed field write is a 32-bit effective
+                // address. Observe one exact step, then an unstepped candidate;
+                // the post-access EIP must never become the reported writer.
+                const uint8_t accessCode[] = {
+                    0x01,0x8C,0x86,0x7C,0x01,0,0,
+                    0x01,0x8C,0x86,0x7C,0x01,0,0, 0xEB,0xFE};
+                CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(d,
+                    ds::test::MemoryAuthority(d.snapshot(),session),
+                    RuntimeVA{scratch + 32},accessCode,sizeof(accessCode))));
+                uint32_t initialValue = 5;
+                CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(d,
+                    ds::test::MemoryAuthority(d.snapshot(),session),
+                    RuntimeVA{scratch + 60},&initialValue,4)));
+                const auto setAccessRegister = [&](const char* name, uint64_t value) {
+                    const auto before = d.snapshot();
+                    DebugCommandObservation receipt;
+                    const auto result = ds::test::CompleteRegister(d,
+                        ds::test::RegisterRequest(d,before.pauseIdentity(),name,value),&receipt);
+                    const auto after = d.snapshot();
+                    if (!result) std::printf("[access-register] %s status=%d error=%s receipt=%llu state=%d pid=%lu/self=%lu stop=%llu rip=%llX registers=%d event='%s'\n",
+                            name,int(result.status),DebugCommandErrorText(result.error),receipt.id,int(after.state),
+                            static_cast<unsigned long>(after.pid),static_cast<unsigned long>(GetCurrentProcessId()),
+                            after.stopGeneration,after.regs.rip,int(after.registersValid),after.lastEvent.c_str());
+                    return result;
+                };
+                CHECK(setAccessRegister("rsi",scratch + 60 - 0x17c));
+                CHECK(setAccessRegister("rax",0));
+                CHECK(setAccessRegister("rcx",2));
+                CHECK(setAccessRegister("rip",scratch + 32));
+                CHECK(!d.startMemoryAccessCaptureForSession(session, scratch + 56, 8, false));
+                CHECK(d.startMemoryAccessCaptureForSession(session, scratch + 60, 4, false));
+                auto waitAccess = [&](MemoryAccessCaptureState state, uint64_t hits) {
+                    for (int elapsed = 0; elapsed < 5000; elapsed += 5) {
+                        const auto capture = d.memoryAccessCaptureSnapshot();
+                        if (capture.state == state && capture.totalHits >= hits && d.snapshot().state == DbgState::Paused) return true;
+                        Sleep(5);
+                    }
+                    return false;
+                };
+                CHECK(waitAccess(MemoryAccessCaptureState::Armed, 0));
+                CHECK(d.submit(DebugExecutionRequest{DebugExecutionCommand::StepInto,d.snapshot().pauseIdentity()}));
+                CHECK(waitAccess(MemoryAccessCaptureState::Armed, 1));
+                auto access = d.memoryAccessCaptureSnapshot();
+                if (!access.records.empty()) {
+                    const auto& hit = access.records.back();
+                    CHECK(hit.evidence == MemoryAccessInstructionEvidence::ObservedStep);
+                    CHECK(hit.stopRip == scratch + 39 && hit.instructions[0].address == scratch + 32);
+                    CHECK(hit.previous.complete(4) && hit.previous.bytes[0] == 5 && hit.current.bytes[0] == 7);
+                } else CHECK(false);
+                CHECK(d.submit(DebugExecutionRequest{DebugExecutionCommand::Continue,d.snapshot().pauseIdentity()}));
+                CHECK(waitAccess(MemoryAccessCaptureState::Armed, 2));
+                access = d.memoryAccessCaptureSnapshot();
+                if (!access.records.empty()) {
+                    const auto& hit = access.records.back();
+                    CHECK(hit.evidence == MemoryAccessInstructionEvidence::BackwardCandidate);
+                    CHECK(hit.stopRip == scratch + 46 && hit.current.complete(4) && hit.current.bytes[0] == 9);
+                    bool found = false;
+                    for (const auto& candidate : hit.instructions) found |= candidate.address == scratch + 39 && candidate.length == 7;
+                    CHECK(found);
+                } else CHECK(false);
+                CHECK(d.stopMemoryAccessCaptureForSession(session, access.token));
+                CHECK(waitAccess(MemoryAccessCaptureState::Stopped, 2));
 
                 const DbgSnapshot owner = d.snapshot();
                 HANDLE process = static_cast<HANDLE>(d.duplicateProcessHandleForSession(
@@ -644,9 +748,9 @@ int main(int argc, char** argv) {
     }
 
     d.detach();
-    if (pid && !exitedUnderDebugger) {   // failure cleanup for the launched child
-        HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-        if (h) { TerminateProcess(h, 0); CloseHandle(h); }
+    if (launchedProcess) { // retain the exact child kernel object across detach
+        if (!exitedUnderDebugger) TerminateProcess(launchedProcess,0);
+        CloseHandle(launchedProcess);
     }
 
     // Attach-by-PID uses a separately created suspended WOW64 process. Continue

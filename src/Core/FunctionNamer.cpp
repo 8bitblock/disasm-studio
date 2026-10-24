@@ -124,6 +124,42 @@ std::string joinApis(const std::vector<std::string>& v) {
     return r;
 }
 
+constexpr size_t kMaxNameObservations = 32;
+constexpr size_t kMaxNameObservationText = 192;
+
+// Bound retained strings as well as record count. Control characters remain
+// visible without creating forged rows/comments when rendered or exported.
+void appendNameObservation(std::vector<NameEvidenceObservation>& observations,
+                           bool& truncated, NameEvidenceObservation observation) {
+    if (observations.size() >= kMaxNameObservations) { truncated = true; return; }
+    std::string text;
+    text.reserve((std::min)(observation.text.size(), kMaxNameObservationText));
+    for (const unsigned char c : observation.text) {
+        std::string escaped;
+        if (c == '\n') escaped = "\\n";
+        else if (c == '\r') escaped = "\\r";
+        else if (c == '\t') escaped = "\\t";
+        else if (c < 0x20 || c == 0x7f) {
+            char hex[5]; std::snprintf(hex, sizeof(hex), "\\x%02X", c); escaped = hex;
+        } else escaped.assign(1, static_cast<char>(c));
+        if (text.size() + escaped.size() > kMaxNameObservationText - 3) {
+            text += "..."; truncated = true; break;
+        }
+        text += escaped;
+    }
+    observation.text = std::move(text);
+    observations.push_back(std::move(observation));
+}
+
+void observeName(FuncEvidence& e, NameEvidenceKind kind, std::string text,
+                 uint64_t instructionVA, bool instructionVAValid,
+                 uint64_t relatedVA = 0, bool relatedVAValid = false,
+                 NameConfidence confidence = NameConfidence::High) {
+    appendNameObservation(e.observations, e.evidenceTruncated,
+        {kind, confidence, instructionVA, instructionVAValid,
+         relatedVA, relatedVAValid, std::move(text)});
+}
+
 // Decoration-insensitive but otherwise exact API key.  Substring matching is
 // intentionally forbidden here: ConnectNamedPipe and SendMessage are not
 // network availability/transport evidence.  PE import spellings may include a
@@ -684,6 +720,7 @@ GuessedName contextualSemanticGuess(const FuncEvidence& e) {
         guess.name = std::string(subjectStem(subject.subject)) + suffix;
         guess.reason = prefix + std::move(operationReason);
         guess.guessed = true;
+        guess.evidence.confidence = NameConfidence::Medium;
     };
 
     // A checked comparator/verifier is result-content evidence.  Checking the
@@ -867,18 +904,23 @@ std::string semanticName(const std::vector<std::string>& apis) {
     return "";
 }
 
-// Pick the most "name-like" referenced string: a bare C identifier (often a
-// __FUNCTION__ / class / symbol name embedded for logging or asserts). Prefers
-// shorter, mixed-case / underscored tokens; rejects plain dictionary noise.
+// A lone distinctive identifier can be an embedded symbol (__FUNCTION__ or a
+// logging name). Plain TitleCase labels are ordinary data, and several distinct
+// identifiers describe competing contexts rather than a whole-function name.
 std::string identifierString(const std::vector<std::string>& strings) {
-    std::string best; int bestScore = -1;
+    std::string candidate;
     for (const std::string& s : strings) {
         if (s.size() < 4 || s.size() > 40) continue;
         if (!(std::isalpha((unsigned char)s[0]) || s[0] == '_')) continue;
         bool ok = true, hasUpper = false, hasLower = false, hasUnder = false, hasDigit = false;
-        for (char c : s) {
+        bool internalCapital = false;
+        for (size_t i = 0; i < s.size(); ++i) {
+            const char c = s[i];
             if (!(std::isalnum((unsigned char)c) || c == '_')) { ok = false; break; }
-            if (std::isupper((unsigned char)c)) hasUpper = true;
+            if (std::isupper((unsigned char)c)) {
+                hasUpper = true;
+                internalCapital |= i > 0 && std::islower((unsigned char)s[i - 1]);
+            }
             if (std::islower((unsigned char)c)) hasLower = true;
             if (c == '_') hasUnder = true;
             if (std::isdigit((unsigned char)c)) hasDigit = true;
@@ -886,19 +928,14 @@ std::string identifierString(const std::vector<std::string>& strings) {
         if (!ok) continue;
         // A short lowercase word ("error", "password", "success") is data, not
         // credible embedded symbol evidence.  Require an identifier-shaped cue.
-        if (!((hasUpper && hasLower) || hasUnder || (hasUpper && hasDigit))) continue;
+        if (!((internalCapital && hasLower) || hasUnder || (hasUpper && hasDigit))) continue;
         if (isAnonymousSubName(s)) continue;             // don't rename A to B's placeholder
         std::string low = nameKey(s);
         if (low == "__function__" || low == "__file__" || low == "__line__") continue;
-        // Score: camelCase or snake_case identifiers look like real symbol names.
-        int score = 0;
-        if (hasUpper && hasLower) score += 3;
-        if (hasUnder) score += 2;
-        if (hasDigit) score += 1;
-        score += (int)(40 - s.size()) / 10;           // mild preference for shorter
-        if (score > bestScore) { bestScore = score; best = s; }
+        if (!candidate.empty() && nameKey(candidate) != low) return {};
+        candidate = s;
     }
-    return best;
+    return candidate;
 }
 
 std::string compactLower(const std::string& s) {
@@ -1683,28 +1720,30 @@ std::string ToSnakeIdentifier(const std::string& api) {
     return out;
 }
 
-GuessedName GuessFromEvidence(const FuncEvidence& e) {
+static GuessedName synthesizeName(const FuncEvidence& e) {
     GuessedName g;
-    auto set = [&](std::string name, std::string reason) {
+    auto set = [&](std::string name, std::string reason,
+                   NameConfidence confidence = NameConfidence::Medium) {
         g.name = std::move(name); g.reason = std::move(reason); g.guessed = true;
+        g.evidence.confidence = confidence;
     };
 
     // 1) Authoritative initial analysis root. A raw base is deliberately not
     // described as an image entry point: flat blobs have no such header field.
-    if (e.isRawStart) { set("start", "analyst-selected raw image base"); return g; }
-    if (e.isEntry) { set("start", "image entry point"); return g; }
+    if (e.isRawStart) { set("start", "analyst-selected raw image base", NameConfidence::High); return g; }
+    if (e.isEntry) { set("start", "image entry point", NameConfidence::High); return g; }
 
     // 2) Thunk / wrapper that tail-jumps straight to a known import.
     if (e.isThunk && !e.thunkApi.empty()) {
         if (std::string api = thunkIdentifier(e.thunkApi); !api.empty()) {
-            set("j_" + api, "tail-jumps to " + e.thunkApi);
+            set("j_" + api, "tail-jumps to " + e.thunkApi, NameConfidence::High);
             return g;
         }
     }
 
     // 3) Trivial stubs.
-    if (!e.bodySampled && e.retOnly && e.callCount == 0) { set("nullsub", "empty stub (returns immediately)"); return g; }
-    if (!e.bodySampled && e.retZero && e.callCount == 0) { set("ret_zero", "returns 0"); return g; }
+    if (!e.bodySampled && e.retOnly && e.callCount == 0) { set("nullsub", "empty stub (returns immediately)", NameConfidence::High); return g; }
+    if (!e.bodySampled && e.retZero && e.callCount == 0) { set("ret_zero", "returns 0", NameConfidence::High); return g; }
 
     if (!e.bodySampled && !e.behaviors.empty()) {
         std::string name, reason;
@@ -1774,7 +1813,7 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
 
     // 9) A distinctive identifier-like referenced string (embedded symbol name).
     if (std::string id = identifierString(e.strings); !id.empty()) {
-        set(id, "references \"" + id + "\"");
+        set(id, "references \"" + id + "\"", NameConfidence::Low);
         return g;
     }
 
@@ -1799,10 +1838,55 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
                 (action.storedAddition ? "addition" : "subtraction") + location +
                 "; same basic block; field meaning and execution remain unproved";
         }
-        if (!conflict && !agreedName.empty()) { set(std::move(agreedName), std::move(reason)); return g; }
+        if (!conflict && !agreedName.empty()) {
+            set(std::move(agreedName), std::move(reason), NameConfidence::Low); return g;
+        }
     }
 
     return g;   // no confident guess; caller keeps sub_<addr>
+}
+
+GuessedName GuessFromEvidence(const FuncEvidence& e) {
+    GuessedName g = synthesizeName(e);
+    auto& report = g.evidence;
+    report.bodySampled = e.bodySampled;
+    report.evidenceTruncated = e.evidenceTruncated;
+    report.sampledInstructionCount = static_cast<uint32_t>((std::max)(0, e.instrCount));
+    if (g.guessed && e.bodySampled && !e.isEntry && !e.isRawStart &&
+        !(e.isThunk && !e.thunkApi.empty()))
+        report.confidence = NameConfidence::Low;
+    for (const auto& observation : e.observations)
+        appendNameObservation(report.observations, report.evidenceTruncated, observation);
+
+    // Pure callers can supply facts without decoder addresses. Retain their
+    // useful basis while keeping both location-validity fields false.
+    if (e.observations.empty()) {
+        const auto add = [&](NameEvidenceKind kind, std::string text) {
+            appendNameObservation(report.observations, report.evidenceTruncated,
+                {kind, NameConfidence::Medium, 0, false, 0, false, std::move(text)});
+        };
+        if (e.isRawStart) add(NameEvidenceKind::AnalysisRoot, "analyst-selected raw image base");
+        else if (e.isEntry) add(NameEvidenceKind::AnalysisRoot, "image entry point");
+        if (e.isThunk && !e.thunkApi.empty()) add(NameEvidenceKind::TailCall, e.thunkApi);
+        if (!e.bodySampled && (e.retOnly || e.retZero))
+            add(NameEvidenceKind::ReturnShape, e.retZero ? "returns zero" : "return-only stub");
+        for (const auto& api : e.apis) add(NameEvidenceKind::ImportCall, api);
+        for (const auto& value : e.strings) add(NameEvidenceKind::StringReference, value);
+        for (const auto& use : e.apiResultUses) {
+            if (use.checked) add(NameEvidenceKind::ResultCheck, use.api + " result feeds an equality/zero branch");
+            if (use.returned) add(NameEvidenceKind::ResultReturn, use.api +
+                (use.normalizedReturned ? " result returned after Boolean normalization" : " result returned directly"));
+        }
+        for (const auto& action : e.stringActions) {
+            if (!action.sameBlock || action.storedAddition == action.storedSubtraction) continue;
+            appendNameObservation(report.observations, report.evidenceTruncated,
+                {NameEvidenceKind::StoredOperation, NameConfidence::Low,
+                 action.instructionVA, true, action.stringRefVA, true,
+                 std::string(action.storedAddition ? "stored addition" : "stored subtraction") +
+                 " near string reference; field meaning unproved"});
+        }
+    }
+    return g;
 }
 
 // ----------------------------------------------------------------- the pass ---
@@ -1961,6 +2045,10 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         const bool isStart = startValid && f.address == startVA;
         e.isRawStart = isStart && rawAnalysisStart;
         e.isEntry    = isStart && !rawAnalysisStart;
+        if (isStart)
+            observeName(e, NameEvidenceKind::AnalysisRoot,
+                rawAnalysisStart ? "analyst-selected raw image base" : "image entry point",
+                f.address, true);
         if (auto it = thunks.find(f.address); it != thunks.end()) {
             e.isThunk  = it->second.isThunk;
             e.thunkApi = it->second.api;
@@ -1977,7 +2065,18 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
             return !in.length || in.address < f.address || in.address - f.address >= win ||
                    in.length > win - (in.address - f.address);
         }), insns.end());
-        e.bodySampled = insns.size() >= 512 || (f.size && win < f.size);
+        e.bodySampled = f.ownershipIncomplete || insns.size() >= 512 || (f.size && win < f.size);
+        if (e.isThunk && !e.thunkApi.empty()) {
+            const auto tail = std::find_if(insns.begin(), insns.end(), [](const auto& in) {
+                return in.mnemonic == "jmp";
+            });
+            if (tail != insns.end()) {
+                uint64_t target = 0;
+                const bool targetValid = TryGetDirectTarget(*tail, target) || TryGetInstrDataRef(*tail, target);
+                observeName(e, NameEvidenceKind::TailCall, "tail-jumps to " + e.thunkApi,
+                    tail->address, true, target, targetValid);
+            }
+        }
 
         // A bounded entry-reachability walk excludes post-RET data, skipped
         // blocks, and neighboring fallthroughs without another CFG/decode pass.
@@ -2080,6 +2179,7 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         std::string resultX86CompareApi;
         std::string resultSetccAlApi;
         std::string resultNormalizedAccumulatorApi;
+        uint64_t resultCallVA = 0;
         auto clearResultFlow = [&] {
             resultAccumulatorApi.clear();
             resultCompareApi.clear();
@@ -2088,15 +2188,19 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
             resultNormalizedAccumulatorApi.clear();
         };
         auto recordResultUse = [&](const std::string& api, bool checked,
-                                   bool returned, bool normalizedReturned) {
+                                   bool returned, bool normalizedReturned, uint64_t useVA) {
             const std::string key = compactApiKey(api);
             if (key.empty()) return;
+            observeName(e, checked ? NameEvidenceKind::ResultCheck : NameEvidenceKind::ResultReturn,
+                api + (checked ? " result feeds an equality/zero branch" :
+                    (normalizedReturned ? " result returned after Boolean normalization" :
+                     " result returned directly")), useVA, true, resultCallVA, true);
             auto it = std::find_if(e.apiResultUses.begin(), e.apiResultUses.end(),
                 [&](const ApiResultUseEvidence& existing) {
                     return compactApiKey(existing.api) == key;
                 });
             if (it == e.apiResultUses.end()) {
-                if (e.apiResultUses.size() >= 32) return;
+                if (e.apiResultUses.size() >= 32) { e.evidenceTruncated = true; return; }
                 e.apiResultUses.push_back({api, checked, returned, normalizedReturned});
             } else {
                 it->checked = it->checked || checked;
@@ -2130,9 +2234,9 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
             const bool instructionReturn = InstructionIsReturn(in);
             if (instructionReturn) {
                 if (!resultNormalizedAccumulatorApi.empty())
-                    recordResultUse(resultNormalizedAccumulatorApi, false, true, true);
+                    recordResultUse(resultNormalizedAccumulatorApi, false, true, true, in.address);
                 else if (!resultAccumulatorApi.empty())
-                    recordResultUse(resultAccumulatorApi, false, true, false);
+                    recordResultUse(resultAccumulatorApi, false, true, false, in.address);
                 clearResultFlow();
                 ++retCount;
                 allReturnsZero = allReturnsZero && accKnownZero;
@@ -2159,15 +2263,20 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                     // Do not let its return donate predicate evidence to a
                     // later block reached through a different predecessor.
                     if (!hasImportedTail) resultAccumulatorApi = bare;
+                    resultCallVA = in.address;
+                    const bool targetValid = TryGetDirectTarget(in, target) || TryGetInstrDataRef(in, target);
+                    observeName(e, NameEvidenceKind::ImportCall, nm,
+                        in.address, true, target, targetValid);
                     if (e.apiCallSequence.size() < 64) e.apiCallSequence.push_back(bare);
+                    else e.evidenceTruncated = true;
                     if (apiSeen.insert(norm(bare)).second) e.apis.push_back(bare);
                 }
             } else {
                 if (isConditionalBranch(in)) {
                     if (!resultCompareApi.empty() && isZeroEqualityBranch(in))
-                        recordResultUse(resultCompareApi, true, false, false);
+                        recordResultUse(resultCompareApi, true, false, false, in.address);
                     else if (!resultAccumulatorApi.empty() && branchTestsAccumulatorForZero(in))
-                        recordResultUse(resultAccumulatorApi, true, false, false);
+                        recordResultUse(resultAccumulatorApi, true, false, false, in.address);
                     // A linear scan cannot safely follow the accumulator through
                     // both successors.  The decision evidence above is enough.
                     clearResultFlow();
@@ -2232,8 +2341,11 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                     std::string s = stringRefFor(d);
                     if (!s.empty() && s.size() <= 2048 && actionStrings.size() < 64)
                         actionStrings.emplace_back(in.address, s);
-                    if (!s.empty() && e.strings.size() < 32 && strSeen.insert(s).second)
-                        e.strings.push_back(s);
+                    if (!s.empty() && strSeen.insert(s).second) {
+                        observeName(e, NameEvidenceKind::StringReference, s, in.address, true, d, true);
+                        if (e.strings.size() < 32) e.strings.push_back(s);
+                        else e.evidenceTruncated = true;
+                    }
                 }
                 if (zeroesAccumulator(in)) accKnownZero = true;
                 else if (writesAccumulator(in)) accKnownZero = false;
@@ -2242,6 +2354,13 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         e.retOnly = (e.callCount == 0 && retCount == 1 && !hasControlBranch && meaningful <= 1);
         e.retZero = (e.callCount == 0 && retCount == 1 && !hasControlBranch &&
                      allReturnsZero && meaningful <= 4);
+        if (!e.bodySampled && (e.retOnly || e.retZero)) {
+            const auto lastReturn = std::find_if(insns.begin(), insns.end(), InstructionIsReturn);
+            if (lastReturn != insns.end())
+                observeName(e, NameEvidenceKind::ReturnShape,
+                    e.retZero ? "returns zero" : "return-only stub",
+                    lastReturn->address, true);
+        }
 
         if (!actionStrings.empty() && e.instrCount <= 192 && e.callCount <= 8 &&
             (bin.machine() == MachineArch::X86 || bin.machine() == MachineArch::X64 ||
@@ -2269,10 +2388,15 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                         });
                         if (literal == block.end() || operation == block.end() ||
                             std::abs(std::distance(literal, operation)) > 48) continue;
-                        if (e.stringActions.size() >= 16) return;
+                        if (e.stringActions.size() >= 16) { e.evidenceTruncated = true; return; }
                         e.stringActions.push_back({reference.second, mutation.instructionVA,
                             reference.first, mutation.kind == StringActionKind::Add,
                             mutation.kind == StringActionKind::Subtract, true});
+                        observeName(e, NameEvidenceKind::StoredOperation,
+                            std::string(mutation.kind == StringActionKind::Add ? "stored addition" :
+                                        "stored subtraction") +
+                            " near string reference; same basic block; field meaning unproved",
+                            mutation.instructionVA, true, reference.first, true, NameConfidence::Low);
                     }
                 }
             };
@@ -2313,7 +2437,7 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         }
 
         GuessedName g = GuessFromEvidence(e);
-        if (!g.guessed) continue;
+        if (!g.guessed) { out[i].evidence = std::move(g.evidence); continue; }
         if (e.bodySampled && !(e.isThunk && !e.thunkApi.empty()) && !e.isEntry && !e.isRawStart)
             g.reason += "; bounded body sample; remaining instructions not inspected";
         synthesized[i] = std::move(g);
@@ -2362,6 +2486,7 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         out[i].name    = std::move(cand);
         out[i].reason  = std::move(g.reason);
         out[i].guessed = true;
+        out[i].evidence = std::move(g.evidence);
         ++guessed_;
     }
 

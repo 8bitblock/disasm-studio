@@ -1794,6 +1794,524 @@ int main() {
         CHECK(result.ok && result.blockStmts.size() == 4 && result.termFlag.size() == 4);
     }
 
+    // Reusing an accumulator for unrelated calls creates distinct local value
+    // lifetimes. The earlier definition is closed before the later definition;
+    // both observable stores must still consume their respective call result.
+    {
+        DecompileOptions opt; opt.target = {Arch::X64, DecompileABI::Win64}; opt.splitValueLifetimes = true;
+        opt.foldTemps = false;
+        opt.nameFor = [](uint64_t va) { return va == 0x100 ? "read_first" : "read_second"; };
+        Instruction first = mk(0, 5, "call", "0x100"); first.flow = {FlowKind::DirectCall, true, 0x100};
+        Instruction second = mk(9, 5, "call", "0x200"); second.flow = {FlowKind::DirectCall, true, 0x200};
+        const auto text = decompile({first, mk(5, 4, "mov", "qword ptr [rbx], rax"), second,
+            mk(14, 4, "mov", "qword ptr [rbx+8], rax"), mk(18, 1, "ret", "", true, true)}, opt);
+        CHECK(has(text, "value_1_1 = read_first()"));
+        CHECK(has(text, "= value_1_1;"));
+        CHECK(has(text, "value_1 = read_second()"));
+        CHECK(has(text, "= value_1;"));
+    }
+
+    // Opaque memory arithmetic gets generated instruction-local role names,
+    // without claiming an application-specific field or losing the real writer.
+    {
+        auto memory = [](const char* base, uint16_t width, OperandAccess access) {
+            TypedOperand operand; operand.kind = OperandKind::Memory;
+            operand.baseRegister = base; operand.widthBits = width; operand.access = access;
+            operand.displacementValid = true; return operand;
+        };
+        Instruction add = mk(0, 2, "add", "dword ptr [eax], edx");
+        add.typedOperands = {memory("eax", 32, OperandAccess::ReadWrite), regOp("edx", 32, OperandAccess::Read)};
+        ControlFlowGraph graph; graph.funcStart = 0; graph.blocks.emplace_back();
+        graph.blocks[0].insns = {add, mk(2, 1, "ret", "", true, true)};
+        graph.blocks[0].transferIndex = 1; graph.blocks[0].isReturn = true;
+        DecompileOptions opt; opt.target = {Arch::X86, DecompileABI::X86Cdecl}; opt.splitValueLifetimes = true;
+        const auto lifted = DecompileWithMap(graph, opt);
+        const auto python = DecompileToPython(lifted);
+        CHECK(has(python.text, "mem[write_address] += amount_to_add"));
+        CHECK(has(python.text, "32-bit stored value; generated role names"));
+        CHECK(!has(python.text, "zen") && !has(python.text, "charges"));
+        CHECK(lifted.behaviors.empty()); // descriptive aliases are not authored field evidence
+        bool mappedWriter = false;
+        const auto pythonLines = [&]() {
+            std::vector<std::string> lines; size_t begin = 0;
+            while (begin < python.text.size()) {
+                const auto end = python.text.find('\n', begin);
+                lines.push_back(python.text.substr(begin, end == std::string::npos ? end : end - begin));
+                if (end == std::string::npos) break;
+                begin = end + 1;
+            }
+            return lines;
+        }();
+        for (size_t i = 0; i < pythonLines.size() && i < python.lineOrigins.size(); ++i)
+            if (has(pythonLines[i], "mem[write_address] += amount_to_add")) {
+                const auto& origin = python.lineOrigins[i];
+                mappedWriter = origin.valid && origin.va == 0 && origin.granularity == SourceOriginGranularity::Instruction;
+            }
+        CHECK(mappedWriter);
+
+        // Addition of a negative native immediate is subtraction, including
+        // the generated amount role; polishing must not change the operation.
+        graph.blocks[0].insns[0].typedOperands[1] = immOp(UINT32_MAX, 32, true);
+        const auto negative = DecompileToPython(DecompileWithMap(graph, opt));
+        CHECK(has(negative.text, "amount_to_subtract = 1"));
+        CHECK(has(negative.text, "mem[write_address] -= amount_to_subtract"));
+        opt.splitValueLifetimes = false;
+        CHECK(has(DecompileWithMap(graph, opt).text, "-= 1;"));
+        CHECK(!has(DecompileWithMap(graph, opt).text, "write_address"));
+        opt.splitValueLifetimes = true;
+
+        // Width/address and access evidence are required. Prefix effects stay
+        // raw; a read-only check never becomes an apparent memory update.
+        graph.blocks[0].insns[0] = add;
+        graph.blocks[0].insns[0].prefixes = {InstructionPrefix::Lock};
+        CHECK(!has(DecompileWithMap(graph, opt).text, "amount_to_add"));
+        graph.blocks[0].insns[0] = add;
+        graph.blocks[0].insns[0].typedOperands[0].segmentRegister = "fs";
+        CHECK(!has(DecompileWithMap(graph, opt).text, "amount_to_add"));
+        graph.blocks[0].insns[0] = add;
+        graph.blocks[0].insns[0].typedOperands[0].widthBits = 0;
+        CHECK(!has(DecompileWithMap(graph, opt).text, "amount_to_add"));
+        graph.blocks[0].insns[0] = add;
+        graph.blocks[0].insns[0].mnemonic = "cmp";
+        graph.blocks[0].insns[0].typedOperands[0].access = OperandAccess::Read;
+        CHECK(!has(DecompileWithMap(graph, opt).text, "amount_to_add"));
+
+        // Existing analyst names remain authoritative, including names that
+        // collide with generated roles. No metadata is persisted by naming.
+        TypeRegistry types; TypeDefinition integer;
+        integer.id = 1; integer.name = "counter32"; integer.sizeBytes = 4;
+        TypeDefinition record; record.id = 2; record.name = "Record"; record.kind = TypeKind::Structure;
+        record.sizeBytes = 4; record.fields = {{1, "count", 1, 0}};
+        TypeDefinition pointer; pointer.id = 3; pointer.name = "RecordPtr"; pointer.kind = TypeKind::Pointer;
+        pointer.sizeBytes = 4; pointer.targetType = 2;
+        types.types = {integer, record, pointer};
+        types.bindings = {{1, 0, TypeBindingKind::RegisterValue, "eax", 3, "record", 0, true}};
+        opt.typeRegistry = &types; graph.blocks[0].insns[0] = add;
+        const auto named = DecompileToPython(DecompileWithMap(graph, opt));
+        CHECK(has(named.text, "record.count +=") && !has(named.text, "write_address"));
+        types.bindings[0].location = "ebx"; types.bindings[0].name = "write_address";
+        const auto collision = DecompileToPython(DecompileWithMap(graph, opt));
+        CHECK(has(collision.text, "mem[write_address_2] += amount_to_add"));
+    }
+
+    // Authored object roots carry through same-width copies, fields and indexed
+    // arrays, while overwrites and width mismatches retire the interpretation.
+    {
+        TypeRegistry types;
+        TypeDefinition integer; integer.id = 1; integer.name = "count32"; integer.sizeBytes = 4;
+        TypeDefinition array; array.id = 2; array.name = "charges"; array.kind = TypeKind::Array;
+        array.sizeBytes = 8; array.targetType = 1; array.count = 2;
+        TypeDefinition board; board.id = 3; board.name = "Board"; board.kind = TypeKind::Structure; board.sizeBytes = 0x220;
+        board.fields = {{1, "current_player", 1, 0x128}, {2, "zen_charges", 2, 0x20c}};
+        TypeDefinition pointer; pointer.id = 4; pointer.name = "BoardPtr"; pointer.kind = TypeKind::Pointer;
+        pointer.sizeBytes = 4; pointer.targetType = 3;
+        types.types = {integer, array, board, pointer};
+        types.bindings = {{1, 0, TypeBindingKind::RegisterValue, "esi", 4, "board", 0, true}};
+        CHECK(ValidateTypeRegistry(types));
+        auto memory = [](const char* base, int64_t offset, uint16_t bits, OperandAccess access, const char* index = "") {
+            TypedOperand op; op.kind = OperandKind::Memory; op.baseRegister = base; op.displacement = offset;
+            op.displacementValid = true; op.widthBits = bits; op.access = access; op.indexRegister = index; op.scale = 4; return op;
+        };
+        Instruction player = mk(0, 4, "mov", "edx, dword ptr [esi+0x128]");
+        player.typedOperands = {regOp("edx", 32, OperandAccess::Write), memory("esi", 0x128, 32, OperandAccess::Read)};
+        Instruction set = mk(4, 4, "mov", "dword ptr [esi+edx*4+0x20c], 3");
+        set.typedOperands = {memory("esi", 0x20c, 32, OperandAccess::Write, "edx"), immOp(3, 32)};
+        ControlFlowGraph graph; graph.funcStart = 0; graph.blocks.emplace_back();
+        graph.blocks[0].insns = {player, set, mk(8, 1, "ret", "", true, true)};
+        graph.blocks[0].transferIndex = 2; graph.blocks[0].isReturn = true;
+        DecompileOptions opt; opt.target = {Arch::X86, DecompileABI::X86Cdecl}; opt.typeRegistry = &types;
+        const auto result = DecompileWithMap(graph, opt);
+        CHECK(has(result.text, "board.zen_charges[board.current_player] = 3"));
+        CHECK(result.behaviors.size() == 2);
+        CHECK(result.behaviors.back().fieldId == 2 && result.behaviors.back().bindingId == 1);
+        CHECK(result.behaviors.back().operation == BehaviorFieldOperation::Assign && result.behaviors.back().instructionVA == 4);
+        const auto python = DecompileToPython(result);
+        CHECK(has(python.text, "board.zen_charges[board.current_player] = 3"));
+        CHECK(python.behaviors.size() == result.behaviors.size());
+
+        // Native register width and flat addressing are part of object identity.
+        // Address-size overrides and segment bases must not borrow pointer names.
+        auto wideTypes = types; wideTypes.types[3].sizeBytes = 8; wideTypes.bindings[0].location = "rsi";
+        auto wideGraph = graph; auto wideOpt = opt; wideOpt.typeRegistry = &wideTypes;
+        wideOpt.target = {Arch::X64, DecompileABI::Win64};
+        CHECK(DecompileWithMap(wideGraph, wideOpt).behaviors.empty()); // ESI is a truncated address
+        wideGraph.blocks[0].insns[0].typedOperands[1].baseRegister = "rsi";
+        wideGraph.blocks[0].insns[1].typedOperands[0].baseRegister = "rsi";
+        CHECK(DecompileWithMap(wideGraph, wideOpt).behaviors.size() == 1); // EDX index still truncated
+        wideGraph.blocks[0].insns[1].typedOperands[0].indexRegister = "rdx";
+        CHECK(DecompileWithMap(wideGraph, wideOpt).behaviors.size() == 2);
+        wideGraph.blocks[0].insns[1].typedOperands[0].segmentRegister = "gs";
+        const auto segmented = DecompileWithMap(wideGraph, wideOpt);
+        CHECK(segmented.behaviors.size() == 1 && !has(segmented.text, "board.zen_charges["));
+        wideGraph.blocks[0].insns[1].typedOperands[0].segmentRegister.clear();
+        wideTypes.bindings[0].kind = TypeBindingKind::Argument; wideTypes.bindings[0].location = "1";
+        wideTypes.bindings[0].definitionValid = false;
+        wideGraph.blocks[0].insns[0].typedOperands[1].baseRegister = "rcx";
+        wideGraph.blocks[0].insns[1].typedOperands[0].baseRegister = "rcx";
+        wideOpt.target.abi = DecompileABI::Unknown;
+        CHECK(DecompileWithMap(wideGraph, wideOpt).behaviors.empty()); // arg1 does not imply Win64
+        wideOpt.target.abi = DecompileABI::Win64;
+        CHECK(DecompileWithMap(wideGraph, wideOpt).behaviors.size() == 2);
+        TypeDefinition wideSignature; wideSignature.id = 5; wideSignature.name = "WideMethod";
+        wideSignature.kind = TypeKind::Function; wideSignature.sizeBytes = 0;
+        wideSignature.callingConvention = "unsupported_abi"; wideSignature.parameters = {{3, "self", 4, 0}};
+        wideTypes.types.push_back(wideSignature);
+        wideTypes.bindings = {{2, 0, TypeBindingKind::Signature, "signature", 5, "method", 0, false}};
+        CHECK(DecompileWithMap(wideGraph, wideOpt).behaviors.empty());
+        wideTypes.types.back().callingConvention = "win64";
+        CHECK(DecompileWithMap(wideGraph, wideOpt).behaviors.size() == 2);
+        wideTypes.types.pop_back();
+
+        // Authored names and generated independent lifetimes never alias.
+        wideTypes.bindings[0] = {1, 0, TypeBindingKind::RegisterValue, "rbx", 4, "v1_1", 0, true};
+        Instruction firstCall = mk(0, 5, "call", "0x100"); firstCall.flow = {FlowKind::DirectCall, true, 0x100};
+        Instruction nextCall = mk(9, 5, "call", "0x200"); nextCall.flow = {FlowKind::DirectCall, true, 0x200};
+        wideGraph.blocks[0].insns = {firstCall, mk(5, 4, "mov", "dword ptr [rbx+0x128], eax"), nextCall,
+            mk(14, 4, "mov", "dword ptr [rbx+0x128], eax"), mk(18, 1, "ret", "", true, true)};
+        wideGraph.blocks[0].transferIndex = 4; wideOpt.splitValueLifetimes = true; wideOpt.foldTemps = false;
+        wideOpt.nameFor = [](uint64_t va) { return va == 0x100 ? "read_first" : "read_second"; };
+        const auto collision = DecompileWithMap(wideGraph, wideOpt);
+        CHECK(has(collision.text, "v1_1.current_player") && has(collision.text, "value_1_2 = read_first()"));
+        CHECK(!has(collision.text, "v1_1 = read_first()"));
+        wideTypes.bindings[0].name = "v1";
+        const auto baseCollision = DecompileWithMap(wideGraph, wideOpt);
+        CHECK(has(baseCollision.text, "v1.current_player") && !has(baseCollision.text, "v1 = read_"));
+
+        types.types[3].sizeBytes = 8;
+        CHECK(DecompileWithMap(graph, opt).behaviors.empty());
+        types.types[3].sizeBytes = 4;
+        auto conflicting = types;
+        conflicting.bindings.push_back({2, 0, TypeBindingKind::RegisterValue, "rsi", 4, "other_board", 0, true});
+        CHECK(!ValidateTypeRegistry(conflicting));
+        conflicting = types;
+        conflicting.bindings.push_back({2, 0, TypeBindingKind::RegisterValue, "edi", 4, "board", 0, true});
+        CHECK(!ValidateTypeRegistry(conflicting));
+        conflicting = types;
+        conflicting.bindings = {{1, 0, TypeBindingKind::Argument, "01", 4, "first", 0, false},
+            {2, 0, TypeBindingKind::Argument, "1", 4, "second", 0, false}};
+        CHECK(!ValidateTypeRegistry(conflicting));
+        conflicting.bindings = {{1, 0, TypeBindingKind::StackLocal, "ebp:-0", 1, "first", 0, false},
+            {2, 0, TypeBindingKind::StackLocal, "rbp:0", 1, "second", 0, false}};
+        CHECK(!ValidateTypeRegistry(conflicting));
+
+        TypeDefinition mode; mode.id = 6; mode.name = "BallMode"; mode.kind = TypeKind::Enum;
+        mode.sizeBytes = 4; mode.enumValues = {{"Normal", 0}, {"Zen", 1}};
+        types.types.push_back(mode); types.types[2].fields.push_back({5, "ball_mode", 6, 0x12c});
+        Instruction modeSet = mk(4, 4, "mov", "dword ptr [esi+0x12c], 1");
+        modeSet.typedOperands = {memory("esi", 0x12c, 32, OperandAccess::Write), immOp(1, 32)};
+        graph.blocks[0].insns[1] = modeSet;
+        const auto namedEnum = DecompileWithMap(graph, opt);
+        CHECK(has(namedEnum.text, "board.ball_mode = BallMode.Zen"));
+        CHECK(has(DecompileToPython(namedEnum).text, "board.ball_mode = BallMode.Zen"));
+        graph.blocks[0].insns[1].mnemonic = "shl";
+        graph.blocks[0].insns[1].typedOperands[0].access = OperandAccess::ReadWrite;
+        const auto shiftedEnum = DecompileWithMap(graph, opt);
+        CHECK(has(shiftedEnum.text, "<< 1") && !has(shiftedEnum.text, "board.ball_mode = BallMode.Zen"));
+        CHECK(has(DecompileToPython(shiftedEnum).text, "<< 1"));
+        graph.blocks[0].insns[1].mnemonic = "add";
+        const auto increasedEnum = DecompileWithMap(graph, opt);
+        CHECK(increasedEnum.behaviors.back().operation == BehaviorFieldOperation::Increase && increasedEnum.behaviors.back().value == "1");
+        graph.blocks[0].insns[1] = modeSet;
+        types.types[2].fields.back().name = "class";
+        const auto keyword = DecompileToPython(DecompileWithMap(graph, opt));
+        CHECK(!has(keyword.text, "board.class") && !has(keyword.text, "class ="));
+        types.types[2].fields.back().name = "ball_mode";
+        types.bindings[0].name = "lambda";
+        CHECK(!has(DecompileToPython(DecompileWithMap(graph, opt)).text, "lambda."));
+        types.bindings[0].name = "board";
+        graph.blocks[0].insns[1] = set;
+        graph.blocks[0].insns[1].typedOperands[0].widthBits = 16;
+        CHECK(!has(DecompileWithMap(graph, opt).text, "board.zen_charges["));
+        graph.blocks[0].insns[1] = set;
+        Instruction replace = mk(2, 2, "mov", "esi, edi");
+        replace.typedOperands = {regOp("esi", 32, OperandAccess::Write), regOp("edi", 32, OperandAccess::Read)};
+        graph.blocks[0].insns.insert(graph.blocks[0].insns.begin() + 1, replace);
+        graph.blocks[0].transferIndex = 3;
+        CHECK(!has(DecompileWithMap(graph, opt).text, "board.zen_charges["));
+
+        // A typed callee signature is authority for thiscall ECX plus stack args;
+        // the current function's own calling convention is not callee evidence.
+        TypeDefinition signature; signature.id = 5; signature.name = "SetCharges"; signature.kind = TypeKind::Function;
+        signature.sizeBytes = 0; signature.callingConvention = "thiscall";
+        signature.parameters = {{3, "self", 4, 0}, {4, "count", 1, 0}};
+        types.types.push_back(signature);
+        types.bindings.push_back({2, 0x100, TypeBindingKind::Signature, "signature", 5, "set_charges", 0, false});
+        Instruction copy = mk(0, 2, "mov", "ecx, esi");
+        copy.typedOperands = {regOp("ecx", 32, OperandAccess::Write), regOp("esi", 32, OperandAccess::Read)};
+        Instruction push = mk(2, 2, "push", "3"); push.typedOperands = {immOp(3, 32)};
+        Instruction call = mk(4, 5, "call", "0x100"); call.flow = {FlowKind::DirectCall, true, 0x100};
+        opt.nameFor = [](uint64_t) { return "set_charges"; };
+        graph.blocks[0].insns = {copy, push, call, mk(9, 1, "ret", "", true, true)}; graph.blocks[0].transferIndex = 3;
+        CHECK(has(DecompileWithMap(graph, opt).text, "set_charges(board, 3)"));
+        graph.funcStart = 0x100; graph.blocks[0].insns = {player, mk(4, 1, "ret", "", true, true)};
+        graph.blocks[0].insns[0].typedOperands[1].baseRegister = "ecx"; graph.blocks[0].transferIndex = 1;
+        const auto method = DecompileWithMap(graph, opt);
+        CHECK(has(DecompileToPython(method).text, "(self, count)"));
+        CHECK(method.behaviors.size() == 1 && method.behaviors[0].subject == "self.current_player");
+
+        // Identical offsets on another register, a scalar value used as a pointer,
+        // and a signature-free call must not borrow a named object's identity.
+        types.bindings[0].typeId = 1;
+        graph.funcStart = 0; graph.blocks[0].insns = {player, set, mk(8, 1, "ret", "", true, true)}; graph.blocks[0].transferIndex = 2;
+        CHECK(DecompileWithMap(graph, opt).behaviors.empty());
+    }
+
+    // Exact imported API contracts recover all six parameters, retain real
+    // buffer stores, and use local role names without rewriting authored types.
+    {
+        const auto mem = [](const char* base, int64_t offset, uint16_t bits, OperandAccess access) {
+            TypedOperand p; p.kind = OperandKind::Memory; p.baseRegister = base; p.displacement = offset;
+            p.displacementValid = true; p.widthBits = bits; p.access = access; return p;
+        };
+        const auto ins = [](uint64_t va, const char* mnemonic, std::vector<TypedOperand> operands) {
+            Instruction in = mk(va, 1, mnemonic, ""); in.typedOperands = std::move(operands); return in;
+        };
+        const auto W = OperandAccess::Write, R = OperandAccess::Read, RW = OperandAccess::ReadWrite;
+        Instruction api = ins(8, "call", {mem("", 0x8000, 64, R)}); api.flow.kind = FlowKind::IndirectCall;
+        DecompileOptions options; options.target = {Arch::X64, DecompileABI::Win64}; options.splitValueLifetimes = true;
+        options.callContractFor = [](const Instruction& in) -> std::optional<DecompileCallContract> {
+            if (in.mnemonic != "call" || in.typedOperands.size() != 1 || in.typedOperands[0].kind != OperandKind::Memory || in.typedOperands[0].displacement != 0x8000) return {};
+            auto contract = DecompileCallContract{"RegSetValueExW", {{"registry_key",64},{"setting_name",64},{"reserved",32},
+                {"value_type",32},{"value_data_address",64},{"value_size",32}}, "status",32};
+            contract.parameters[4].pointee = DecompileCallPointee{"value_to_write",32,DecompilePointeeAccess::Input,{{3,4},{5,4}}};
+            return contract;
+        };
+        ControlFlowGraph graph; graph.funcStart = 0; graph.blocks.emplace_back(); graph.blocks[0].start = 0;
+        const auto base = std::vector<Instruction>{
+            ins(0, "mov", {mem("rsp",0x18,32,W),regOp("r8d",32,R)}),
+            ins(1, "sub", {regOp("rsp",64,RW),immOp(0x38,8)}),
+            ins(2, "mov", {regOp("rcx",64,W),mem("rcx",0,64,R)}),
+            ins(3, "mov", {regOp("r9d",32,W),immOp(4,32)}),
+            ins(4, "mov", {mem("rsp",0x28,32,W),regOp("r9d",32,R)}),
+            ins(5, "xor", {regOp("r8d",32,RW),regOp("r8d",32,R)}),
+            ins(6, "lea", {regOp("rax",64,W),mem("rsp",0x50,64,OperandAccess::None)}),
+            ins(7, "mov", {mem("rsp",0x20,64,W),regOp("rax",64,R)}), api,
+            ins(9, "add", {regOp("rsp",64,RW),immOp(0x38,8)}),mk(10,1,"ret","",true,true)};
+        const auto run = [&](const std::vector<Instruction>& body) {
+            graph.blocks[0].insns = body; graph.blocks[0].transferIndex = body.size() - 1; graph.blocks[0].isReturn = true;
+            return DecompileWithMap(graph, options);
+        };
+        auto result = run(base); auto python = DecompileToPython(result);
+        CHECK(has(python.text, "RegSetValueExW(registry_key_2, setting_name_2, reserved, value_type, value_data_address_2, value_size_2)"));
+        CHECK(has(python.text, "(registry_key_address, setting_name, value_to_write)"));
+        CHECK(has(python.text, "registry_key = mem[registry_key_address]"));
+        CHECK(has(python.text, "value_type = 4") && has(python.text, "value_size = 4"));
+        CHECK(has(python.text, "stack_pointer = stack_pointer - 0x38") &&
+              has(python.text, "stack_pointer = stack_pointer + 0x38"));
+        CHECK(has(python.text, "write_u32(stack_pointer + 0x18,") && has(python.text, "u32(value_to_write)"));
+        CHECK(has(python.text, "status = RegSetValueExW(") && has(python.text, "return status"));
+        CHECK(!has(python.text, "SingleClick") && !has(python.text, "Zen"));
+        bool mappedApi = false;
+        size_t begin = 0, line = 0;
+        while (begin < python.text.size()) {
+            const auto end = python.text.find('\n', begin); const auto text = python.text.substr(begin, end - begin);
+            if (text.find("setting_name =") != std::string::npos || text.find("status = RegSetValueExW(") != std::string::npos) {
+                CHECK(line < python.lineOrigins.size() && python.lineOrigins[line].valid && python.lineOrigins[line].va == 8); mappedApi = true;
+            }
+            if (end == std::string::npos) break; begin = end + 1; ++line;
+        }
+        CHECK(mappedApi && python.lineVA.size() == python.lineOrigins.size());
+        TypeRegistry emptyRegistry; options.typeRegistry = &emptyRegistry;
+        python = DecompileToPython(run(base));
+        CHECK(has(python.text,"(registry_key_address, setting_name, value_to_write)") && !has(python.text,"(a1, a2"));
+        TypeRegistry authored;
+        TypeDefinition scalar; scalar.id = 1; scalar.name = "Word"; scalar.kind = TypeKind::Integer; scalar.sizeBytes = 8;
+        TypeDefinition signature; signature.id = 2; signature.name = "Writer"; signature.kind = TypeKind::Function;
+        signature.sizeBytes = 0; signature.callingConvention = "win64"; signature.returnType = 1;
+        signature.parameters = {{1,"a1",1,0},{2,"setting_name",1,0},{3,"status",1,0}};
+        authored.types = {scalar, signature}; authored.bindings = {{1,0,TypeBindingKind::Signature,"signature",2,"writer",0,false}};
+        CHECK(ValidateTypeRegistry(authored));
+        options.typeRegistry = &authored; python = DecompileToPython(run(base));
+        CHECK(has(python.text,"(a1, setting_name, status)") && has(python.text,"setting_name_2 = setting_name"));
+        CHECK(has(python.text,"status_2 = RegSetValueExW("));
+        options.typeRegistry = nullptr;
+        // Known arity keeps later arguments visible when an earlier one was
+        // clobbered. A 32-bit stack write cannot supply a 64-bit pointer.
+        auto altered = base;
+        auto interior = base; interior.erase(interior.begin());
+        auto interiorPython = DecompileToPython(run(interior)).text;
+        CHECK(has(interiorPython,"(registry_key_address, setting_name)") && !has(interiorPython,"value_to_write"));
+        interior[4] = ins(5,"xor",{regOp("r8b",8,RW),regOp("r8b",8,R)});
+        CHECK(has(DecompileToPython(run(interior)).text,"argument_r8"));
+        for (const size_t slot : {size_t(3),size_t(4)}) {
+            altered = base;
+            if (slot == 3) altered[slot] = ins(3,"mov",{regOp("r9d",32,W),immOp(1,32)});
+            else altered[slot] = ins(4,"mov",{mem("rsp",0x28,32,W),immOp(8,32)});
+            CHECK(!has(DecompileToPython(run(altered)).text,"value_to_write"));
+        }
+        altered = base;
+        altered[2] = ins(2, "mov", {regOp("dl",8,W),immOp(3,8)});
+        python = DecompileToPython(run(altered)); CHECK(has(python.text, "setting_name = unknown_argument(\"setting_name\")"));
+        CHECK(has(python.text, "value_type = 4") && has(python.text, "value_size = 4"));
+        altered = base; altered[7] = ins(7,"mov",{mem("rsp",0x20,32,W),regOp("eax",32,R)});
+        CHECK(has(DecompileToPython(run(altered)).text,"value_data_address = unknown_argument(\"value_data_address\")"));
+        altered = base; altered[4] = ins(4,"mov",{mem("rsp",0x28,32,W),regOp("edx",32,R)});
+        CHECK(has(DecompileToPython(run(altered)).text,"value_size = u32(argument_rdx)"));
+        for (const uint16_t width : {uint16_t(8),uint16_t(16)}) {
+            auto body = base; body[0] = ins(0,"mov",{mem("rsp",0x18,width,W),regOp(width == 8 ? "r8b" : "r8w",width,R)});
+            body.insert(body.begin() + 1, ins(80,"mov",{regOp("r10d",32,W),mem("rsp",0x18,width,R)}));
+            body.insert(body.begin() + 2, ins(81,"mov",{mem("rbx",0,32,W),regOp("r10d",32,R)}));
+            python = DecompileToPython(run(body));
+            CHECK(has(python.text,("u" + std::to_string(width) + "(argument_r8)").c_str()));
+        }
+        const auto overwritten = [&](Instruction change) {
+            auto body = base; body.insert(body.begin() + 8, change); return DecompileToPython(run(body)).text;
+        };
+        CHECK(has(overwritten(ins(77,"mov",{mem("rsp",0x22,16,W),immOp(0,16)})),"value_data_address = unknown_argument(\"value_data_address\")"));
+        CHECK(has(overwritten(ins(77,"sub",{regOp("rsp",64,RW),immOp(0x10,8)})),"value_data_address = unknown_argument(\"value_data_address\")"));
+        CHECK(has(overwritten(ins(77,"xchg",{regOp("rsp",64,RW),regOp("r11",64,RW)})),"value_data_address = unknown_argument(\"value_data_address\")"));
+        CHECK(has(overwritten(ins(77,"mov",{mem("rbp",0x20,64,W),regOp("rbx",64,R)})),"value_data_address = unknown_argument(\"value_data_address\")"));
+        const auto stackRmw = overwritten(ins(77,"inc",{mem("rsp",0x28,32,RW)}));
+        CHECK(has(stackRmw,"inc") && has(stackRmw,"value_size = unknown_argument(\"value_size\")"));
+        Instruction opaque = mk(77,1,"call","0x9000"); opaque.flow = {FlowKind::DirectCall,true,0x9000};
+        CHECK(has(overwritten(opaque),"value_data_address = unknown_argument(\"value_data_address\")"));
+        altered = base; altered.insert(altered.begin() + 9, ins(88,"mov",{mem("rbx",0,64,W),regOp("rax",64,R)}));
+        CHECK(has(DecompileToPython(run(altered)).text,"unknown_upper_bits(status, 32, 64)"));
+        // A call can overwrite an escaped local; later reads must reload its
+        // current bytes instead of printing the local's pre-call initializer.
+        altered = base; altered.insert(altered.begin() + 9, ins(88,"mov",{regOp("eax",32,W),mem("rsp",0x28,32,R)}));
+        CHECK(has(DecompileToPython(run(altered)).text,"read_u32(stack_pointer + 0x28)"));
+        altered.insert(altered.begin() + 10, ins(89,"mov",{mem("rsp",0x28,32,W),immOp(0,32)}));
+        altered.insert(altered.begin() + 11, ins(90,"mov",{mem("rbx",0,32,W),regOp("eax",32,R)}));
+        python = DecompileToPython(run(altered));
+        const auto reload = python.text.find("read_u32(stack_pointer + 0x28)");
+        const auto overwrittenStack = python.text.find("write_u32(stack_pointer + 0x28",reload);
+        CHECK(reload != std::string::npos && overwrittenStack != std::string::npos && reload < overwrittenStack);
+        CHECK(python.text.find("read_u32(stack_pointer + 0x28)",reload + 1) == std::string::npos);
+        // Later external names reserve their identity before dry-pass role
+        // allocation, and an unrelated call does not inherit the status role.
+        options.nameFor = [](uint64_t va) { return va == 0x9000 ? "status" : "sample"; };
+        altered = base; opaque.address = 90; altered.insert(altered.begin() + 9, opaque);
+        python = DecompileToPython(run(altered));
+        CHECK(has(python.text,"status_2 = RegSetValueExW(") || has(python.text,"RegSetValueExW(registry_key"));
+        CHECK(has(python.text,"status()") && !has(python.text,"status_2 = status()"));
+        // Differing 32-bit API results meet in physical RAX storage. Neither
+        // branch may invent the unknown upper half before a 64-bit use.
+        options.nameFor = {};
+        ControlFlowGraph joined; joined.funcStart = 0; joined.blocks.resize(4);
+        joined.blocks[0].insns = {mk(0,1,"test","ecx, ecx"),mk(1,1,"jz","0x14",true,false,20)};
+        joined.blocks[0].transferIndex = 1; joined.blocks[0].succ = {1,2};
+        joined.blocks[0].end = 10;
+        for (size_t i = 1; i <= 2; ++i) {
+            auto branchApi = api; branchApi.address = i * 10;
+            auto& block = joined.blocks[i]; block.start = i * 10; block.insns = {branchApi,mk(i*10+1,1,"jmp","0x1e",true,false,30)};
+            block.transferIndex = 1; block.isUncond = true; block.succ = {3};
+        }
+        joined.blocks[3].start = 30; joined.blocks[3].insns = {ins(30,"mov",{mem("rbx",0,64,W),regOp("rax",64,R)}),mk(31,1,"ret","",true,true)};
+        joined.blocks[3].transferIndex = 1; joined.blocks[3].isReturn = true;
+        python = DecompileToPython(DecompileWithMap(joined, options));
+        CHECK(has(python.text,"unknown_upper_bits(status, 32, 64)") && has(python.text,"unknown_upper_bits(status_2, 32, 64)"));
+        if (g_fail) std::printf("--- joined API result widths ---\n%s\n", python.text.c_str());
+        // Disabling contracts leaves the existing heuristic path intact.
+        options.callContractFor = {}; python = DecompileToPython(run(base));
+        CHECK(!has(python.text,"Documented API argument roles") && !has(python.text,"setting_name ="));
+        options.nameFor = [](uint64_t va) { return va == 0x9000 ? "v1" : "sample"; };
+        python = DecompileToPython(run(altered));
+        CHECK(has(python.text,"v1()") && !has(python.text,"value_1()"));
+    }
+
+    // Semantic names come from immutable values and canonical frame objects,
+    // including a different API with a caller output pointer and local output.
+    {
+        const auto mem = [](const char* base, int64_t offset, uint16_t bits, OperandAccess access) {
+            TypedOperand p; p.kind = OperandKind::Memory; p.baseRegister = base; p.displacement = offset;
+            p.displacementValid = true; p.widthBits = bits; p.access = access; return p;
+        };
+        const auto ins = [](uint64_t va, const char* mnemonic, std::vector<TypedOperand> operands) {
+            auto in = mk(va,1,mnemonic,""); in.typedOperands = std::move(operands); return in;
+        };
+        const auto R = OperandAccess::Read, W = OperandAccess::Write, RW = OperandAccess::ReadWrite;
+        auto api = ins(9,"call",{mem("",0x8100,64,R)}); api.flow.kind = FlowKind::IndirectCall;
+        DecompileOptions opt; opt.target = {Arch::X64,DecompileABI::Win64}; opt.splitValueLifetimes = true;
+        auto contract = DecompileCallContract{"ReadFile",{{"file_handle",64},{"data_buffer",64},{"bytes_to_read",32},
+            {"bytes_read_address",64},{"overlapped_address",64}},"read_result",32};
+        contract.parameters[3].pointee = DecompileCallPointee{"bytes_read",32,DecompilePointeeAccess::Output,{}};
+        opt.callContractFor = [&](const Instruction& in) -> std::optional<DecompileCallContract> { return InstructionIsCall(in) ? std::optional(contract) : std::nullopt; };
+        const auto body = std::vector<Instruction>{
+            ins(0,"mov",{regOp("rbx",64,W),regOp("r9",64,R)}),
+            ins(1,"sub",{regOp("rsp",64,RW),immOp(0x38,8)}),
+            ins(2,"mov",{regOp("rcx",64,W),mem("rcx",0,64,R)}),
+            ins(3,"mov",{mem("rsp",0x28,32,W),immOp(0,32)}),
+            ins(4,"lea",{regOp("r9",64,W),mem("rsp",0x28,64,OperandAccess::None)}),
+            ins(5,"mov",{mem("rsp",0x20,64,W),immOp(0,64)}),api,
+            ins(10,"mov",{regOp("edx",32,W),mem("rsp",0x28,32,R)}),
+            ins(11,"mov",{mem("rbx",0,32,W),regOp("edx",32,R)}),
+            ins(12,"add",{regOp("rsp",64,RW),immOp(0x38,8)}),mk(13,1,"ret","",true,true)};
+        const auto run = [&](const std::vector<Instruction>& instructions) {
+            ControlFlowGraph graph; graph.funcStart = 0; graph.blocks.emplace_back();
+            graph.blocks[0].insns = instructions; graph.blocks[0].transferIndex = instructions.size()-1; graph.blocks[0].isReturn = true;
+            return DecompileToPython(DecompileWithMap(graph,opt));
+        };
+        auto python = run(body);
+        CHECK(has(python.text,"(file_handle_address, data_buffer, bytes_to_read, bytes_read_output_address)"));
+        CHECK(has(python.text,"bytes_read = 0") && has(python.text,"read_u32(stack_pointer + 0x28)"));
+        CHECK(!has(python.text,"argument_rcx") && !has(python.text,"local_0"));
+        auto withPrologue = body;
+        withPrologue.insert(withPrologue.begin(),ins(70,"push",{regOp("rbx",64,R)}));
+        withPrologue.insert(withPrologue.end()-1,ins(71,"pop",{regOp("rbx",64,W)}));
+        python = run(withPrologue);
+        CHECK(has(python.text,"(file_handle_address, data_buffer, bytes_to_read, bytes_read_output_address)"));
+        CHECK(has(python.text,"bytes_read = 0") && has(python.text,"overlapped_address = 0"));
+        withPrologue[0] = ins(70,"push",{regOp("bx",16,R)});
+        CHECK(!has(run(withPrologue).text,"bytes_read = 0"));
+        // Conflicting documented consumers cannot promote their common input;
+        // the two distinct call-site captures still receive their own roles.
+        auto altered = body; altered.insert(altered.begin()+2,ins(80,"mov",{regOp("rdx",64,W),regOp("r8",64,R)}));
+        python = run(altered); CHECK(has(python.text,"argument_r8"));
+        // A different width, unsupported frame write or mismatched canonical
+        // address must not identify the old initializer as this output object.
+        for (auto change : std::vector<Instruction>{
+            ins(80,"lea",{regOp("rsp",64,W),mem("rsp",8,64,OperandAccess::None)}),
+            ins(80,"xor",{regOp("esp",32,RW),regOp("esp",32,R)}),
+            ins(80,"mov",{regOp("sp",16,W),immOp(0,16)})}) {
+            altered = body; altered.insert(altered.begin()+4,change); python = run(altered);
+            CHECK(!has(python.text,"bytes_read = 0"));
+        }
+        altered = body; altered[3] = ins(3,"mov",{mem("rsp",0x28,16,W),immOp(0,16)});
+        CHECK(!has(run(altered).text,"bytes_read = 0"));
+        // Split incoming storage is materialized before operations that use
+        // physical values directly, including partial writes and raw fallback.
+        for (auto change : std::vector<Instruction>{
+            ins(80,"add",{regOp("rcx",64,RW),immOp(1,8)}),
+            ins(80,"inc",{regOp("rcx",64,RW)}),
+            ins(80,"mov",{regOp("cl",8,W),immOp(1,8)}),
+            ins(80,"xchg",{regOp("rcx",64,RW),regOp("r10",64,RW)})}) {
+            altered = body; altered.insert(altered.begin(),change); python = run(altered);
+            CHECK(has(python.text,"= argument_rcx"));
+        }
+        // Metadata errors disable only the unproved pointed scalar role.
+        contract.parameters[3].pointee->conditions = {{99,0}};
+        CHECK(!has(run(body).text,"bytes_read = 0"));
+        contract.parameters[3].pointee->conditions.clear();
+        contract.parameters[3].pointee->widthBits = 128;
+        CHECK(!has(run(body).text,"bytes_read = 0"));
+        if (g_fail) std::printf("--- semantic ReadFile names ---\n%s\n",run(body).text.c_str());
+    }
+
+    // Analyst-authored field identity can name an exact incoming setter value
+    // even when there is no import contract or application-specific profile.
+    {
+        TypeDefinition integer; integer.id = 1; integer.name = "Index32"; integer.sizeBytes = 4;
+        TypeDefinition object; object.id = 2; object.name = "Selection"; object.kind = TypeKind::Structure;
+        object.sizeBytes = 16; object.fields = {{1,"selected_index",1,8}};
+        TypeDefinition pointer; pointer.id = 3; pointer.name = "SelectionPtr"; pointer.kind = TypeKind::Pointer;
+        pointer.sizeBytes = 8; pointer.targetType = 2;
+        TypeRegistry types; types.types = {integer,object,pointer};
+        types.bindings = {{1,0,TypeBindingKind::Argument,"1",3,"selection",0,false}};
+        TypedOperand field; field.kind = OperandKind::Memory; field.baseRegister = "rcx";
+        field.displacement = 8; field.displacementValid = true; field.widthBits = 32; field.access = OperandAccess::Write;
+        auto store = mk(0,1,"mov",""); store.typedOperands = {field,regOp("edx",32,OperandAccess::Read)};
+        ControlFlowGraph graph; graph.blocks.emplace_back(); graph.blocks[0].insns = {store,mk(1,1,"ret","",true,true)};
+        graph.blocks[0].transferIndex = 1; graph.blocks[0].isReturn = true;
+        DecompileOptions opt; opt.target = {Arch::X64,DecompileABI::Win64}; opt.typeRegistry = &types; opt.splitValueLifetimes = true;
+        auto c = DecompileWithMap(graph,opt); auto python = DecompileToPython(c);
+        CHECK(has(python.text,"(selection, selected_index)") && has(python.text,"selection.selected_index = u32(selected_index)"));
+        CHECK(c.behaviors.size() == 1 && c.behaviors[0].value == "(uint32_t)(selected_index)" && c.behaviors[0].instructionValid && c.behaviors[0].instructionVA == 0);
+        types.bindings.push_back({2,0,TypeBindingKind::Argument,"2",1,"chosen_value",0,false});
+        python = DecompileToPython(DecompileWithMap(graph,opt));
+        CHECK(has(python.text,"(selection, chosen_value)") && has(python.text,"selection.selected_index = chosen_value"));
+    }
+
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }
     std::printf("dataflow_decomp_test: all checks passed\n");
     return 0;

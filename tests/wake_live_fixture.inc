@@ -3,6 +3,39 @@
 
 namespace ds::debugger_detail {
 struct LifecycleTestAccess {
+    static void beforeInitialBreakpoint(Debugger& debugger, std::function<void()> callback) {
+        debugger.initialBreakpointTestBarrier_ = std::move(callback);
+    }
+    static void beforeInitialBreakpointContinue(Debugger& debugger, std::function<void()> callback) {
+        debugger.initialBreakpointContinueTestBarrier_ = std::move(callback);
+    }
+    static bool mutationWakePending(const Debugger& debugger) {
+        return debugger.traceSyncBreakRequested_.load();
+    }
+    static bool ownsRunningTemporaryByte(const Debugger& debugger, DebugTargetIdentity target,
+                                        uint64_t address, uint8_t original) {
+        std::lock_guard lock(debugger.mtx_);
+        return debugger.state_ == DbgState::Running &&
+            DebugTargetIdentityMatches(target, {debugger.pid_, debugger.sessionGeneration_}) &&
+            debugger.runtimeTempBpAddr_ == address && debugger.runtimeTempBpOriginal_ == original;
+    }
+    static bool pausePending(const Debugger& debugger) {
+        return debugger.breakRequested_.load();
+    }
+    static bool ownsTemporaryByte(const Debugger& debugger, DebugTargetIdentity target,
+                                 uint64_t address, uint8_t original) {
+        std::lock_guard lock(debugger.mtx_);
+        return debugger.state_ == DbgState::Paused &&
+            DebugTargetIdentityMatches(target, {debugger.pid_, debugger.sessionGeneration_}) &&
+            debugger.runtimeTempBpAddr_ == address &&
+            debugger.runtimeTempBpOriginal_ == original;
+    }
+    static void omitNextExitEvent(Debugger& debugger) {
+        debugger.omitNextExitEventForTest_ = true;
+    }
+    static void failDebugHandleDuplication(Debugger& debugger, uint8_t kind) {
+        debugger.failDebugHandleDuplicationForTest_ = kind;
+    }
     static void realWake(Debugger& debugger,DebugTargetIdentity target) { debugger.requestTraceSyncBreak(target); }
     static bool wakePending(Debugger& debugger) { return debugger.traceSyncBreakRequested_.load(); }
     // Deterministically hold only the pending request fact while the program

@@ -232,13 +232,17 @@ void AnalysisService::submit(BulkJob job, const BinaryFile* source) {
     const uint32_t targets = job.kinds & kTargetedAnalysisWork;
     const unsigned families = ((targets & kFunctionWork) != 0) +
         ((targets & K_ListingPrefix) != 0) + ((targets & K_ValueOrigin) != 0) +
-        ((targets & K_StringActionTrace) != 0) + ((targets & K_Behavior) != 0);
+        ((targets & K_StringActionTrace) != 0) + ((targets & K_Behavior) != 0) +
+        ((targets & K_BehaviorSearch) != 0);
     const bool missingInputs =
         ((targets & K_Decompile) && !std::holds_alternative<DecompileAnalysisInputs>(job.target)) ||
         ((targets & K_ListingPrefix) && !std::holds_alternative<ListingPrefixAnalysisInputs>(job.target)) ||
         ((targets & K_ValueOrigin) && !job.targetInputs<ValueOriginAnalysisInputs>().request) ||
         ((targets & K_StringActionTrace) && !job.targetInputs<StringActionAnalysisInputs>().request) ||
-        ((targets & K_Behavior) && !job.targetInputs<BehaviorAnalysisInputs>().request);
+        ((targets & K_Behavior) && !job.targetInputs<BehaviorAnalysisInputs>().request) ||
+        ((targets & K_BehaviorSearch) && (!job.targetInputs<BehaviorSearchAnalysisInputs>().request ||
+            !job.targetInputs<BehaviorSearchAnalysisInputs>().functions ||
+            !job.targetInputs<BehaviorSearchAnalysisInputs>().strings));
     const bool incompatibleInputs = std::visit([&](const auto& input) {
         using T = std::decay_t<decltype(input)>;
         if constexpr (std::is_same_v<T, std::monostate>) return false;
@@ -247,6 +251,7 @@ void AnalysisService::submit(BulkJob job, const BinaryFile* source) {
         else if constexpr (std::is_same_v<T, ValueOriginAnalysisInputs>) return !(targets & K_ValueOrigin);
         else if constexpr (std::is_same_v<T, StringActionAnalysisInputs>) return !(targets & K_StringActionTrace);
         else if constexpr (std::is_same_v<T, SynthesisAnalysisInputs>) return !(targets & K_Synthesis);
+        else if constexpr (std::is_same_v<T, BehaviorSearchAnalysisInputs>) return !(targets & K_BehaviorSearch);
         else return !(targets & K_Behavior);
     }, job.target);
     if ((job.kinds & ~knownKinds) || families > 1 || missingInputs || incompatibleInputs) {
@@ -381,6 +386,21 @@ bool AnalysisService::captureImage(BulkJob& job, const BinaryFile* source) {
         publishFailure(job, "could not capture the immutable analysis image");
     }
     return false;
+}
+
+void AnalysisService::requestBehaviorSearch(const BinaryFile* bin, const DecoderConfig& decoder,
+    uint64_t epoch, std::shared_ptr<const BehaviorSearchRequest> request,
+    std::shared_ptr<const std::vector<FuncResult>> functions,
+    std::shared_ptr<const std::vector<StrResult>> strings) {
+    if (!bin || !request || !functions || !strings) return;
+    AnalysisRequest submitted;
+    submitted.source.binary = bin;
+    submitted.source.decoder = decoder;
+    submitted.source.epoch = epoch;
+    submitted.passes = K_BehaviorSearch;
+    const uint64_t generation = behaviorSearchGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    submitted.target = BehaviorSearchAnalysisInputs{std::move(request), std::move(functions), std::move(strings), generation};
+    requestAnalysis(std::move(submitted));
 }
 
 void AnalysisService::enqueueLocked(BulkJob job, std::vector<BulkJob>& rejected) {
@@ -541,6 +561,7 @@ void AnalysisService::publishFailure(const BulkJob& job, const char* message) no
         if (job.targetInputs<ValueOriginAnalysisInputs>().request) failure.requestId = job.targetInputs<ValueOriginAnalysisInputs>().request->requestId;
         if (job.targetInputs<StringActionAnalysisInputs>().request) failure.requestId = job.targetInputs<StringActionAnalysisInputs>().request->requestId;
         if (job.targetInputs<BehaviorAnalysisInputs>().request) failure.requestId = job.targetInputs<BehaviorAnalysisInputs>().request->requestId;
+        if (job.targetInputs<BehaviorSearchAnalysisInputs>().request) failure.requestId = job.targetInputs<BehaviorSearchAnalysisInputs>().request->requestId;
         failure.listingRevision = job.listing.revision;
         failure.listingTopologyGeneration = job.targetInputs<ListingPrefixAnalysisInputs>().topologyGeneration;
         if (job.kinds & K_ListingPrefix) failure.requestId = job.targetInputs<ListingPrefixAnalysisInputs>().requestId;
@@ -656,6 +677,9 @@ void AnalysisService::runJob(BulkJob& job) {
     auto superseded = [this, &job] {
         if (quit_.load(std::memory_order_acquire) ||
             epoch_.load(std::memory_order_acquire) != job.epoch) return true;
+        if (job.targetInputs<BehaviorSearchAnalysisInputs>().request &&
+            behaviorSearchGeneration_.load(std::memory_order_acquire) !=
+            job.targetInputs<BehaviorSearchAnalysisInputs>().generation) return true;
         const unsigned priority = interactive(job) ? 0u :
             (activeDocument_.load(std::memory_order_acquire) ? 1u : 2u);
         // An interaction queued behind this owner's busy workers needs one of
@@ -672,7 +696,9 @@ void AnalysisService::runJob(BulkJob& job) {
     auto publish = [&](AnalysisResult&& result) {
         if (superseded()) return;
         const uint32_t pass = result.pass();
-        if (!(job.kinds & pass) || (job.publishedKinds & pass)) return;
+        const bool initialListing = result.has<ListingAnalysisOutput>() && result.as<ListingAnalysisOutput>().initial;
+        if (!(job.kinds & pass) || (job.publishedKinds & pass) ||
+            (initialListing && job.publishedInitialListing)) return;
         result.epoch = job.epoch; result.decoderSignature = AnalysisIsaSignature(job.decoder);
         result.overrideDigest = DigestAnalysisOverrides(job.analysisOverrides.get());
         result.kinds = job.kinds; result.moduleBase = job.modBase;
@@ -683,7 +709,9 @@ void AnalysisService::runJob(BulkJob& job) {
         if (job.kinds & K_ListingPrefix) result.requestId = job.targetInputs<ListingPrefixAnalysisInputs>().requestId;
         if (pass == K_Synthesis) result.requestId = job.targetInputs<SynthesisAnalysisInputs>().requestId;
         if (pass == K_Decompile) result.requestId = job.targetInputs<DecompileAnalysisInputs>().context;
-        publishResult(std::move(result)); job.publishedKinds |= pass;
+        publishResult(std::move(result));
+        if (initialListing) job.publishedInitialListing = true;
+        else job.publishedKinds |= pass;
     };
     AnalysisExecutionContext context{factory_, cache_, superseded,
         [this](const BinaryFile& image, const std::function<bool()>& cancelled, uint64_t& digest) {

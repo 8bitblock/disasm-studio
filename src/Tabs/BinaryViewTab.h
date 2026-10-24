@@ -17,11 +17,14 @@
 #include "../Core/DocumentContext.h"   // one bounded navigation history per document
 #include "../Core/DocumentResultIdentity.h"
 #include "../Core/TypeSystem.h"
+#include "../Core/GameKnowledge.h"
+#include "../Core/BehaviorSearch.h"
 #include "../Core/XrefIndex.h"         // whole-program cross-reference index (Xrefs tab)
 #include "../Core/AlgoScan.h"          // AlgoMatch (Algorithms sub-tab / K_Intent results)
 #include "../Core/CFG.h"               // ControlFlowGraph (cached CFG graph view)
 #include "../Ui/GraphViewport.h"
 #include "../Core/Decompiler.h"        // DecompResult (pseudocode + per-line VA map)
+#include "../Core/CodeSyntaxHighlight.h"
 #include "../Core/FunctionPrototype.h" // parsed analyst/symbol declaration snapshots
 #include "../Core/FunctionOwnershipIndex.h" // exact non-contiguous function ownership
 #include "../Core/AnalysisJobs.h"      // ListingLayout / ListingRowType
@@ -72,6 +75,8 @@ namespace debugger_detail { struct LifecycleTestAccess; }
 // hotkeys.
 class BinaryViewTab final : public ITab {
     friend struct ConnectionsUiFixtureAccess;
+    friend struct SignatureUiFixtureAccess;
+    friend struct LiveModuleLoadTestAccess;
     friend struct ListingUiFixtureAccess;
     friend struct LiveListingFixtureAccess;
     friend struct NavigationUiFixtureAccess;
@@ -117,7 +122,7 @@ public:
 
     // Retained menu/palette actions carry their original document and address
     // space; invoking one after a document/image/session change fails closed.
-    enum class ContextAction { Rename, Comment, Bookmark, ShowLive, ShowStatic, RunToCursor };
+    enum class ContextAction { Rename, Comment, Bookmark, ShowLive, ShowStatic, RunToCursor, TraceBehavior };
     struct ContextActionTarget {
         DocumentId document{};
         uint64_t imageGeneration = 0;
@@ -144,8 +149,8 @@ public:
     bool prepareDocumentTransition(AppContext& ctx, bool closing,
                                    std::string& error);
     void retireDocument(AppContext& ctx);
-    bool hasUnsavedTypeDraft() const { return typeDraftDirty_; }
-    const std::string& typeDraftName() const { return typeDraft_.name; }
+    bool hasUnsavedTypeDraft() const { return typeDraftDirty_ || typeBindingDirty_; }
+    const std::string& typeDraftName() const { return typeDraftDirty_ ? typeDraft_.name : typeBindingDraft_.name; }
     bool saveTypeDraft(AppContext& ctx, bool persist, std::string& error);
     bool retryTypeDraft(AppContext& ctx, bool persist, std::string& error);
     bool openTypeDraft(AppContext& ctx, TypeId type, bool create = false);
@@ -194,7 +199,13 @@ private:
     void renderValueOriginInspector(AppContext& ctx);
     StringTraceViewState stringTrace_;
     bool stringTraceCurrent(AppContext& ctx) const;
-    void requestStringActionTrace(AppContext& ctx, uint64_t va, const std::string& text, bool live);
+    void requestStringActionTrace(AppContext& ctx, uint64_t va, const std::string& text, bool live,
+                                  bool instructionSeed = false);
+    bool stringTraceSignature(AppContext& ctx, const std::vector<Instruction>& instructions,
+                              bool wildcard, std::string& pattern, std::string& error);
+    bool handoffStringTraceSignature(AppContext& ctx, const std::vector<Instruction>& instructions,
+                                     bool wildcard);
+    bool selectStringTraceInstruction(AppContext& ctx, const Instruction& instruction);
     void advanceStringActionTrace(AppContext& ctx);
     void queueStringActionDependencies(AppContext& ctx, uint32_t kinds);
     void adoptStringActionTraceResult(AppContext& ctx, const AnalysisResult& result);
@@ -211,6 +222,8 @@ private:
     bool startBehaviorCapture(AppContext& ctx, bool writes);
     void selectRepresentation(AppContext& ctx, int view);
     void renderTypeWorkbench(AppContext& ctx);
+    void renderTypeAnnotations(AppContext& ctx);
+    bool typeAnnotationTargetValid(AppContext& ctx);
     void renderTypedLocation(AppContext& ctx, uint64_t va);
     void renderOverview(AppContext& ctx);
     std::vector<RecentEntry> welcomeRecents_; // at most seven displayed targets
@@ -491,6 +504,8 @@ private:
     void renderCommentPopup(AppContext& ctx);   // edit address -> comment
     void renderRenamePopup(AppContext& ctx);    // edit address -> name
     void invalidateNameDependentCaches();       // user/discovered names changed: refresh picker/pseudocode/etc.
+    void refreshTypeAnnotations(AppContext& ctx, bool force = false);
+    void retireLibraryCodeNames(AppContext& ctx);
     void renderCondPopup(AppContext& ctx);      // edit address -> breakpoint condition
     void loadProjectState(AppContext& ctx);     // ctx.staticProject() -> tab members (on open)
     bool saveProjectState(AppContext& ctx);     // tab members -> ctx.staticProject() (each frame)
@@ -513,6 +528,10 @@ private:
     bool undoProjectEdit(AppContext& ctx, bool redo);
     std::string annName(AppContext& ctx, uint64_t addr);  // user rename for addr, or ""
     void runByteSearch(AppContext& ctx);
+    struct ByteSearchHit;
+    void navigateByteSearchHit(AppContext& ctx, const ByteSearchHit& hit);
+    void renderByteSearchHit(AppContext& ctx, const ByteSearchHit& hit,
+                             bool spanAllColumns = false);
     // Queue the shared masked-pattern worker for a captured debugger session.
     // `popup` selects the Live Search modal rather than the Navigator results.
     void startLivePatternSearch(AppContext& ctx, std::string_view query, int kind,
@@ -520,6 +539,7 @@ private:
     void analyzeFunctions(AppContext& ctx);            // run FunctionAnalyzer -> functions_ list
     void guessFunctionNames(AppContext& ctx);          // heuristically name sub_ functions (read_file, j_CreateFileW, ...)
     void scanStrings(AppContext& ctx);                 // ASCII/UTF-8 + UTF-16LE -> strings_ list
+    void searchStringBytes(AppContext& ctx, bool wide); // explicit literal search beyond the collected inventory
     void onBinaryLoaded(AppContext& ctx);              // re-home cursor to entry point + auto-analyze
     DebugTargetIdentity frameLiveTarget() const;
     bool liveNavigate(RuntimeVA va, DebugTargetIdentity owner);
@@ -574,6 +594,7 @@ private:
         // Parsed once when immutable analysis/project metadata enters the UI
         // model, then shared unchanged with live/static/export workers.
         std::shared_ptr<const FunctionPrototype> parsedPrototype;
+        bool libraryMatched = false;
 
         bool contains(uint64_t va) const {
             if (va == address) return true;
@@ -623,6 +644,8 @@ private:
     bool     evidenceInspectorCollapsed_ = false;
     float    evidenceInspectorW_ = 252.0f;
     TypeDefinition typeDraft_;
+    TypeBinding typeBindingDraft_{};
+    bool typeBindingDirty_ = false;
     DocumentTypeDraftSource typeDraftSource_;
     uint64_t typeGeneration_ = ~uint64_t{0};
     std::optional<TypeApplication> typeRemoval_;
@@ -633,6 +656,14 @@ private:
     std::string typeStatus_;
     char typeFilter_[96]{};
     char typeApplicationName_[97]{};
+    uint64_t typeAnnotationFunction_ = 0;
+    uint64_t typeAnnotationGeneration_ = 0;
+    bool typeAnnotationFunctionValid_ = false;
+    TypeId typeSignatureId_ = 0;
+    TypeVariableAnnotation typeVariableDraft_;
+    TypeVariableAnnotation typeVariableOriginal_;
+    bool typeVariableEditing_ = false;
+    uint64_t typeVariablePopupGeneration_ = 0;
     BinaryOverview overview_;
     uint64_t overviewImageSerial_ = 0;
     uint64_t overviewImageRevision_ = 0;
@@ -689,12 +720,16 @@ private:
     std::vector<uint64_t> listingAuthoritativeRoots(AppContext& ctx) const;
     void finishListingTopologyWork(AppContext& ctx);
     ListingInstructionController listingInstructions_;
+    int staticInstructionFollowFrame_ = -1;
     void rememberListingSelection(AppContext& ctx);
     bool decodeListingActionInstruction(AppContext& ctx, uint64_t address,
                                         Instruction& instruction, std::string& error) const;
     bool listingActionInstruction(AppContext& ctx, uint64_t address,
                                   Instruction& instruction, std::string& error);
     bool validateListingInstructionBoundary(AppContext& ctx, uint64_t address, std::string& error);
+    bool staticInstructionFollowDestination(AppContext& ctx, const Instruction& instruction,
+                                             DocumentLocation& destination, std::string& error) const;
+    bool followStaticInstruction(AppContext& ctx, uint64_t address);
     bool restoreListingInstructionBoundary(AppContext& ctx, uint64_t address, std::string& error);
     bool beginStaticInstructionPatch(AppContext& ctx, uint64_t address);
     bool beginLiveInstructionPatch(AppContext& ctx, const DbgSnapshot& snap, uint64_t address);
@@ -782,7 +817,15 @@ private:
     bool     followLiveRip_ = true;
     char     gotoBuf_[32] = "";
     char     byteSearch_[128] = "";
-    std::vector<uint64_t> searchHits_;
+    struct ByteSearchHit {
+        // A VA-only construction retains existing LIVE and authored UI callers.
+        ByteSearchHit(uint64_t va = 0) : address(va) {}
+        uint64_t address = 0;
+        uint64_t fileOffset = 0;
+        bool hasVA = true;
+        bool hasFileOffset = false;
+    };
+    std::vector<ByteSearchHit> searchHits_;
     bool     byteSearchLive_ = false;  // search debuggee memory instead of the file
     // Search results retain the target identity captured when Find was pressed.
     // The editable query/mode and a reused PID are not sufficient ownership
@@ -955,8 +998,7 @@ private:
     // process (e.g. a 32-bit WOW64 target debugged while an x64 file — or no file — is
     // loaded). Rebuilt only when the bitness changes; falls back to ctx.staticDisassembler().
     std::unique_ptr<IDisassembler>   liveDisasm_;
-    int                              liveDisasmArch_   = -1; // Arch of liveDisasm_, -1 = none built
-    int                              liveDisasmEngine_ = -1; // Engine of liveDisasm_ (a UI engine switch rebuilds it)
+    DecoderConfig                    liveDisasmConfig_{};
     IDisassembler*                   liveDecoder(AppContext& ctx, bool is32);
 
     // Live process search (strings / hex / values in committed memory).
@@ -1022,6 +1064,14 @@ private:
     uint32_t                funcTabVisNamesGen_ = 0;
 
     LivePseudocodeController livePseudocode_;
+    std::shared_ptr<const LiveDecompileObservation> livePresentationObservation_;
+    std::string pseudoText_, pseudoFormatDiagnostic_;
+    std::vector<SourceOrigin> pseudoOrigins_;
+    std::vector<std::string> pseudoLines_;
+    std::vector<size_t> pseudoLineOffsets_;
+    CodeSyntaxResult pseudoSyntax_;
+    void retireLivePseudocode();
+    void refreshLivePseudocodePresentation();
     LivePseudocodeScope livePseudocodeScope(AppContext&, const DbgSnapshot&, RuntimeVA,
         uint32_t bytes, bool extentKnown, bool extentClipped) const;
     void pumpLivePseudocode(AppContext&, const DbgSnapshot&);
@@ -1065,9 +1115,81 @@ private:
     std::vector<std::string> decompLines_;
     std::vector<uint64_t>    decompLineVA_;
     std::vector<SourceOrigin> decompLineOrigins_;
+    CodeSyntaxResult          decompSyntax_;
+    // One-shot navigation, independently consumed by the three code panes.
+    // Validity is explicit because FILE VA 0 is a real source location.
+    uint64_t decompScrollVA_ = 0;
+    bool decompScrollValid_ = false;
+    uint64_t decompScrollGeneration_ = 0;
+    uint64_t decompPseudoScrollConsumed_ = 0;
+    uint64_t decompSplitScrollConsumed_ = 0;
+    uint64_t decompAsmScrollConsumed_ = 0;
+    int decompPseudoLastFrame_ = -1;
+    int decompSplitLastFrame_ = -1;
+    void requestDecompSourceScroll(uint64_t va, bool valid = true);
+    void observeDecompSourceSelection(uint64_t va, bool valid);
+    int decompSourceScrollLine() const;
+
     bool                     decompComplete_ = true;
     std::string              decompIncompleteReason_;
     std::vector<DecompileDiagnostic> decompDiagnostics_;
+    std::vector<BehaviorFact> decompBehaviors_;
+    std::unordered_map<uint64_t, size_t> decompBehaviorByVA_;
+    uint64_t decompTypeRevision_ = ~0ull;
+    uint64_t decompTypeImage_ = ~0ull;
+    uint64_t decompTypeDigest_ = 0;
+    uint64_t behaviorFieldFilter_ = 0;
+    bool behaviorOnlyChanges_ = false;
+    bool behaviorOpenRequested_ = false;
+    void refreshBehaviorMetadata(AppContext& ctx);
+    void renderBehaviorSummary(AppContext& ctx, bool inspector = false);
+    void renderBehaviorTooltip(uint64_t instructionVA, bool exactInstruction = true) const;
+    void renderGameKnowledge(AppContext& ctx, bool inlineGuide = false);
+    void renderBehaviorGuide(AppContext& ctx);
+    void refreshBehaviorGuideResults(AppContext& ctx);
+    void openBehaviorPython(uint64_t va);
+    void requestBehaviorSearch(AppContext& ctx, bool openBest = false);
+    void advanceBehaviorSearch(AppContext& ctx);
+    void adoptBehaviorSearchResult(AppContext& ctx, const AnalysisResult& result);
+    bool behaviorSearchCurrent(AppContext& ctx) const;
+    bool behaviorCandidateNavigable(AppContext& ctx, const BehaviorSearchCandidate& candidate) const;
+    void openBehaviorCandidate(AppContext& ctx, size_t index);
+    void renderBehaviorSearchResults(AppContext& ctx);
+    void renderBehaviorSearchContext(AppContext& ctx);
+    const BehaviorSearchCandidate* activeBehaviorCandidate(AppContext& ctx);
+    struct BehaviorSearchState {
+        uint64_t requestId = 0, imageSerial = 0, imageRevision = 0, epoch = 0;
+        uint64_t functionsGeneration = 0, typeDigest = 0;
+        DecoderConfig decoder;
+        std::string query, status;
+        bool waiting = false, pending = false, openBest = false;
+        bool inputStringsTruncated = false;
+        unsigned idleFrames = 0;
+        int selected = -1;
+        std::shared_ptr<std::atomic<bool>> cancellation;
+        std::shared_ptr<const XrefIndex> xrefs;
+        std::shared_ptr<const BehaviorSearchResult> result;
+    } behaviorSearch_;
+    int behaviorSearchFilter_ = 0;
+    double behaviorSearchChangedAt_ = -1.0;
+    bool behaviorGuideOpen_ = false;
+    bool behaviorGuideFocus_ = false;
+    char behaviorGuideQuery_[96]{};
+    std::string behaviorGuideCachedQuery_;
+    uint64_t behaviorGuideDigest_ = ~0ull;
+    uint64_t behaviorGuideImage_ = ~0ull;
+    struct BehaviorGuideResult {
+        uint64_t bindingId = 0, functionVA = 0, sourceVA = 0;
+        std::string name, fields;
+    };
+    std::vector<BehaviorGuideResult> behaviorGuideResults_;
+    bool behaviorGuideLimited_ = false;
+    bool gameKnowledgePending_ = false;
+    uint64_t gameKnowledgeEpoch_ = 0;
+    uint64_t gameKnowledgeImage_ = 0;
+    DecoderConfig gameKnowledgeDecoder_;
+    std::shared_ptr<const GameKnowledgeReport> gameKnowledge_;
+    std::string gameKnowledgeStatus_;
     bool                  decompPending_ = false;
     // Analyst-selectable decompiler contract: 0=low register lift, 1=typed
     // data-flow, 2=high readability. It participates in worker/cache identity.
@@ -1079,6 +1201,9 @@ private:
     void publishStaticDecompileDisplay();
     bool staticDecompileDisplayCurrent(AppContext& ctx);
     StaticDecompileController staticDecompile_;
+    std::shared_ptr<const TypeRegistry> decompTypesSnapshot_;
+    std::unordered_map<uint64_t, std::string> typeGlobalNames_;
+    uint64_t decompTypesRevision_ = ~0ull, decompTypesImage_ = ~0ull, decompTypesDigest_ = 0;
     StaticDecompileHandle decompProjected_;
     int decompProjectedLanguage_ = -1;
     const char* decompPublicationStatus_ = "";
@@ -1086,13 +1211,25 @@ private:
     void setDecompContent(std::string text, std::vector<uint64_t> lineVA,
                           std::vector<SourceOrigin> origins = {},
                           bool complete = true, std::string incompleteReason = {},
-                          std::vector<DecompileDiagnostic> diagnostics = {});
+                          std::vector<DecompileDiagnostic> diagnostics = {},
+                          std::vector<BehaviorFact> behaviors = {});
     void setDecompContent(DecompResult result);
     // Pseudocode output language (0 = pseudo-C, 1 = Python). The worker/LRU retain
     // pseudo-C plus an eligible immutable typed presentation. Display emits from
     // that model or the compatibility text transform without re-running analysis.
     int  pseudoLang_ = 0;
+    bool pseudoBeautify_ = true;
+    bool pseudoEvidence_ = true;
+    void renderPseudocodeEvidenceControl();
+    void renderFunctionNameEvidence(AppContext& ctx, uint64_t functionVA);
+    DecompResult decompPresentationSource_;
+    bool decompPresentationAvailable_ = false;
+    uint64_t decompPresentationVA_ = 0;
+    uint64_t decompPresentationContext_ = 0;
+    std::string decompFormatDiagnostic_;
     void applyDecompLang(const DecompResult& c);
+    void refreshDecompPresentation();
+    void renderBeautifyControl(bool live = false);
 
     // ---- Hex editor (main view 2) ----
     // Whole-file clipper-rendered hex view addressed by FILE OFFSET (uniform rows;
@@ -1313,6 +1450,13 @@ private:
     bool                   focusCallStackTab_ = false;
     size_t                 callStackSelected_ = 0;
     std::string            callStackStatus_;
+    struct CallTreeExpansion { CallObservation call; bool open = true; };
+    std::array<CallTreeExpansion, ReturnHistory::capacity> callTreeExpansion_{};
+    DebugTargetIdentity callTreeTarget_{};
+    std::vector<BacktraceStop::Module> callTreeModules_;
+    bool callTreeFollow_ = true;
+    CallObservation callTreeCurrentCall_{};
+    BacktraceStop callTreeFollowStop_{};
     int                    stackRows_ = 24;   // qwords shown in the live Stack tab
 
     // Goto-by-name: symbol index (addr, "module.name") + the picker popup. `lower`
@@ -1554,6 +1698,8 @@ private:
     FunctionOwnershipIndex               funcOwnershipIndex_;
     bool                                 funcIndexDirty_ = true;
     void rebuildFunctionIndexes();
+    void ensureFunctionIndex() { if (funcIndexDirty_) rebuildFunctionIndexes(); }
+    const Func* funcAt(uint64_t addr);
     const Func* funcContaining(uint64_t addr);   // highest-start owned chunk containing addr, or nullptr
     std::unordered_map<uint64_t, std::string> condBuf_; // per-bp condition edit text
     // Invalid table edits remain available for correction but are never copied
@@ -1575,10 +1721,11 @@ private:
     // Guesses live in Func::name (so they flow through symbolFor everywhere) but are
     // never persisted — they are recomputed from the image on each analyze.
     std::unordered_map<uint64_t, std::string> guessReason_;
+    std::unordered_map<uint64_t, NameEvidenceReport> nameEvidence_;
     bool                  guessNames_ = true;    // run the name guesser after analysis
     std::string           fnSummary_;
     char                  fnFilter_[128] = "";
-    char                  strFilter_[64] = "";
+    char                  strFilter_[512] = "";
     int                   fnCategory_ = 0;
     int                   strEncoding_ = 0;
     // Filtered row indices for the side lists, clipper-rendered (these lists can hold
@@ -1589,7 +1736,7 @@ private:
     std::vector<int>      strVisible_;
     std::vector<int>      impVisible_;
     char                  fnFilterLast_[128] = "\x01";   // sentinel != "" forces a first build
-    char                  strFilterLast_[64] = "\x01";
+    char                  strFilterLast_[512] = "\x01";
     uint64_t              fnVisSig_  = ~0ull;   // data signature of fnVisible_'s last build
     uint32_t              fnVisNamesGen_ = 0;
     void refreshFunctionFilter(bool lower);
@@ -1617,6 +1764,8 @@ private:
     bool                  stringsScanning_ = false; // an off-thread file/live scan is in flight
     bool                  stringsScanLive_ = false; // chooses the matching progress source
     bool                  stringsTruncated_ = false;// result cap omitted additional strings
+    bool                  stringsCoverageIncomplete_ = false;
+    std::string           stringsLiveStatus_;
     uint64_t              stringsToken_   = 0;      // matches the in-flight LiveScanService request
     uint32_t              stringsAutoPid_ = 0;     // exact debugger identity already auto-scanned
     uint64_t              stringsAutoSessionGeneration_ = 0;

@@ -1002,6 +1002,9 @@ int main() {
     // Persist exact values, VA zero and signed enum values without JSON doubles.
     {
         ProjectState typed;
+        typed.hash = 0xA7707A7100000001ull;
+        typed.names[0] = "ReadPlayer";
+        typed.names[UINT64_MAX] = "ReadOtherPlayer";
         TypeDefinition integer; integer.id = 0xFEDCBA9876543210ull; integer.name = "i64";
         integer.sizeBytes = 8; integer.signedValue = true;
         TypeDefinition record; record.id = 2; record.name = "Player";
@@ -1015,6 +1018,14 @@ int main() {
         signature.callingConvention = "Win64"; signature.parameters = { {1, "player", 2, 0} };
         typed.typeRegistry.types = { integer, record, enumeration, signature };
         typed.typeRegistry.applications = { {0, 2, "player"} };
+        typed.typeRegistry.bindings = {{1, UINT64_MAX - 32, TypeBindingKind::StackLocal, "rbp:-16", 2, "scoped_player", UINT64_MAX - 16, true},
+            {2, 0, TypeBindingKind::Signature, "signature", 4, "check", 0, false}};
+        typed.typeRegistry.functions = { {0, 4}, {UINT64_MAX, 4} };
+        typed.typeRegistry.variables = {
+            {0, TypeVariableKind::EntryRegister, "rcx", 0, integer.id, "entryValue"},
+            {UINT64_MAX, TypeVariableKind::FrameRelative, "", INT64_MIN, integer.id, "savedValue"},
+            {UINT64_MAX, TypeVariableKind::StackRelative, "", INT64_MAX - 7, integer.id, "stackValue"}
+        };
         CHECK(typed.hasContent());
         const std::string serialized = SerializeProject(typed);
         ProjectState restored;
@@ -1026,8 +1037,63 @@ int main() {
         CHECK(restored.typeRegistry.types[2].enumValues[1].value == INT64_MAX);
         CHECK(restored.typeRegistry.types[3].callingConvention == "Win64");
         CHECK(restored.typeRegistry.applications.size() == 1 && restored.typeRegistry.applications[0].address == 0);
+        CHECK(restored.typeRegistry.bindings.size() == 2 && restored.typeRegistry.bindings[0].definitionValid);
+        CHECK(restored.typeRegistry.bindings[0].definitionVA == UINT64_MAX - 16);
+        CHECK(restored.typeRegistry.bindings[1].functionVA == 0);
+        CHECK(TypeRegistryDigest(restored.typeRegistry) == TypeRegistryDigest(typed.typeRegistry));
+        CHECK(restored.typeRegistry.functions.size() == 2 && restored.typeRegistry.functions[0].address == 0);
+        CHECK(restored.typeRegistry.functions[1].address == UINT64_MAX && restored.typeRegistry.functions[1].typeId == 4);
+        CHECK(restored.typeRegistry.variables.size() == 3);
+        CHECK(restored.typeRegistry.variables[0].kind == TypeVariableKind::EntryRegister &&
+              restored.typeRegistry.variables[0].registerName == "rcx" && restored.typeRegistry.variables[0].typeId == integer.id);
+        CHECK(restored.typeRegistry.variables[1].functionAddress == UINT64_MAX && restored.typeRegistry.variables[1].offset == INT64_MIN);
+        CHECK(restored.typeRegistry.variables[2].kind == TypeVariableKind::StackRelative && restored.typeRegistry.variables[2].offset == INT64_MAX - 7);
+        CHECK(TypeRegistryDigest(restored.typeRegistry) == TypeRegistryDigest(typed.typeRegistry));
         CHECK(restored.dataOverrides.empty() && restored.patches.empty());
         CHECK(SerializeProject(restored) == serialized);
+
+        // Multi-session knowledge survives the actual flushed/atomic disk
+        // writer and backup reader, including edits to a shared definition.
+        const fs::path typedRoot = persistenceRoot / "typed-annotations";
+        fsError.clear();
+        fs::create_directories(typedRoot, fsError);
+        CHECK(!fsError);
+        {
+            ScopedProjectsDir projectsDir;
+            CHECK(projectsDir.set(typedRoot));
+            const auto firstSave = SaveProjectDetailed(typed);
+            CHECK(firstSave.saved && firstSave.sidecarWritten && firstSave.error.empty());
+            ProjectState reopened;
+            CHECK(LoadProject(typed.hash, reopened));
+            CHECK(reopened.names == typed.names);
+            CHECK(TypeRegistryDigest(reopened.typeRegistry) == TypeRegistryDigest(typed.typeRegistry));
+            CHECK(reopened.typeRegistry.variables[1].offset == INT64_MIN &&
+                  reopened.typeRegistry.functions[1].address == UINT64_MAX);
+
+            const uint64_t original = TypeRegistryDigest(typed.typeRegistry);
+            reopened.names[0] = "ReadHealth";
+            FindType(reopened.typeRegistry, 2)->fields[0].name = "hitPoints";
+            reopened.typeRegistry.variables[1].name = "savedHealth";
+            const uint64_t edited = TypeRegistryDigest(reopened.typeRegistry);
+            CHECK(edited != original);
+            CHECK(SaveProject(reopened));
+            ProjectState editedReopened;
+            CHECK(LoadProject(typed.hash, editedReopened));
+            CHECK(editedReopened.names.at(0) == "ReadHealth" &&
+                  TypeRegistryDigest(editedReopened.typeRegistry) == edited);
+            CHECK(FindField(editedReopened.typeRegistry, record.fields[0].id)->name == "hitPoints");
+
+            // An interrupted/corrupted next session can still recover the
+            // previous complete annotation registry; no partial binding leaks.
+            { std::ofstream corrupt(ProjectPathForHash(typed.hash), std::ios::binary | std::ios::trunc); corrupt << "{"; }
+            ProjectState recovered;
+            const auto recovery = LoadProjectDetailed(typed.hash, recovered);
+            CHECK(recovery.loaded && recovery.recoveredFromBackup());
+            CHECK(recovered.names == typed.names && TypeRegistryDigest(recovered.typeRegistry) == original);
+        }
+        fsError.clear();
+        fs::remove_all(persistenceRoot, fsError);
+        CHECK(!fsError);
 
         json::Value tree;
         CHECK(json::Parse(serialized, tree));
@@ -1039,8 +1105,47 @@ int main() {
         tree.find("typeRegistry")->find("types")->arr[2].find("enumValues")->arr[0].set("value", json::Value::Num(1));
         CHECK(!DeserializeProject(json::Dump(tree), restored));
         CHECK(json::Parse(serialized, tree));
-        tree.find("typeRegistry")->set("version", json::Value::Int(2));
+        tree.find("typeRegistry")->set("version", json::Value::Int(3));
         CHECK(!DeserializeProject(json::Dump(tree), restored));
+        auto rejectsTypeMutation = [&](auto mutation) {
+            CHECK(json::Parse(serialized, tree));
+            mutation(*tree.find("typeRegistry"));
+            restored.name = "unchanged";
+            const uint64_t before = TypeRegistryDigest(restored.typeRegistry);
+            CHECK(!DeserializeProject(json::Dump(tree), restored));
+            CHECK(restored.name == "unchanged" && TypeRegistryDigest(restored.typeRegistry) == before);
+        };
+        rejectsTypeMutation([](auto& types) { types.find("functions")->arr[0].set("typeId", json::Value::Str("0x2")); });
+        rejectsTypeMutation([](auto& types) { types.find("functions")->arr.push_back(types.find("functions")->arr[0]); });
+        rejectsTypeMutation([](auto& types) { types.find("functions")->arr[0].set("address", json::Value::Num(0)); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[0].set("functionAddress", json::Value::Num(0)); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[0].set("kind", json::Value::Str("TimelessRegister")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[0].set("registerName", json::Value::Str("ecx")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("offset", json::Value::Num(-8)); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("offset", json::Value::Str("-9223372036854775809")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("offset", json::Value::Str("9223372036854775807")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("offset", json::Value::Str("8junk")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("typeId", json::Value::Str("0x999")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("name", json::Value::Str("bad;name")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("name", json::Value::Str("player")); });
+        rejectsTypeMutation([](auto& types) { types.set("variables", json::Value::Null()); });
+        rejectsTypeMutation([](auto& types) { types.set("version", json::Value::Int(1)); });
+        rejectsTypeMutation([](auto& types) {
+            auto& members = types.obj;
+            std::erase_if(members, [](const auto& item) { return item.first == "functions"; });
+        });
+
+        // Existing v1 registries remain readable; they did not contain scoped
+        // bindings. Re-saving upgrades only the nested registry version.
+        CHECK(json::Parse(serialized, tree));
+        auto& legacyRegistry = *tree.find("typeRegistry");
+        legacyRegistry.set("version", json::Value::Int(1));
+        std::erase_if(legacyRegistry.obj, [](const auto& item) { return item.first == "functions" || item.first == "variables"; });
+        CHECK(DeserializeProject(json::Dump(tree), restored));
+        CHECK(restored.typeRegistry.types.size() == 4 && restored.typeRegistry.applications.size() == 1);
+        CHECK(restored.typeRegistry.functions.empty() && restored.typeRegistry.variables.empty());
+        CHECK(json::Parse(SerializeProject(restored), tree));
+        CHECK(tree.find("typeRegistry")->find("version")->num == 2);
         CHECK(DeserializeProject("{\"version\":1}", restored) && restored.typeRegistry.empty());
         typed.reset();
         CHECK(typed.typeRegistry.empty() && !typed.hasContent());

@@ -1,10 +1,685 @@
 // Authored debugger observations exercise the production shell without ever
 // attaching to, starting, suspending, or editing a target process.
 #include "ui_capture.h"
+#include <cstdlib>
+#include <cstring>
 
 namespace ds {
+struct AdaptiveUnpackTestAccess {
+    static std::shared_ptr<const UnpackArtifact> seedArtifact(AdaptiveUnpackService& service,
+        bool success, std::string report, std::vector<uint8_t> bytes) {
+        auto artifact = std::make_shared<UnpackArtifact>();
+        artifact->rebuilt.success = success;
+        artifact->rebuilt.image = std::move(bytes);
+        artifact->report = std::move(report);
+        service.artifact_ = artifact;
+        return artifact;
+    }
+};
 struct AxiomShellTestAccess {
     static AppContext& context(App& app) { return app.ctx_; }
+    static void staticUnpackSaveOwnership(const std::string& path);
+    static void failedArtifactLoadOwnership(const std::string& validPath) {
+        using Owner = App::PendingDocumentLoadOwner;
+        const ImVec2 priorDisplay = ImGui::GetIO().DisplaySize;
+        ImGui::GetIO().DisplaySize = ImVec2(1440, 900);
+        auto paint = [](App& app) {
+            ImGui::NewFrame();
+            app.render();
+            ImGui::Render();
+            CHECK(GImGui->ErrorCountCurrentFrame == 0);
+        };
+        for (const Owner owner : {Owner::StaticUnpack, Owner::PassiveDump,
+                                  Owner::AdaptiveUnpack}) {
+            for (const bool cancelled : {false, true}) {
+                App app;
+                auto& ctx = app.ctx_;
+                app.staticUnpackPopup_.result.report = "retained static recovery";
+                app.staticUnpackPopup_.result.image = {0x53, 0x54};
+                app.passiveDumpPopup_.result.report = "retained passive capture";
+                app.passiveDumpPopup_.result.rebuilt.image = {0x50, 0x44};
+                const auto adaptiveArtifact = AdaptiveUnpackTestAccess::seedArtifact(app.unpackService_,
+                    false, "retained adaptive recovery", {0x41, 0x55});
+                app.pendingDocumentLoadOwner_ = owner;
+                const std::string missing = validPath + ".missing-artifact";
+                CHECK(!std::filesystem::exists(missing));
+                if (cancelled) {
+                    // Gate the production worker before I/O, then cancel its exact owner.
+                    test::OwnedTaskGate gate;
+                    AppOwnedTaskTestAccess::hooks(ctx, gate.hooks());
+                    CHECK(ctx.beginBinaryLoadPath(missing));
+                    CHECK(gate.waitEntered());
+                    ctx.cancelBinaryLoad();
+                    gate.release();
+                    while (!AppOwnedTaskTestAccess::ready(ctx)) Sleep(1);
+                    AppOwnedTaskTestAccess::hooks(ctx, {});
+                } else {
+                    CHECK(ctx.beginBinaryLoadPath(missing));
+                }
+                for (int i = 0; i < 1000 && ctx.binaryLoadPending(); ++i) {
+                    paint(app);
+                    if (ctx.binaryLoadPending()) Sleep(2);
+                }
+                CHECK(!ctx.binaryLoadPending());
+                CHECK(app.pendingDocumentLoadOwner_ == Owner::None);
+                const std::string error = owner == Owner::StaticUnpack
+                    ? app.staticUnpackPopup_.error : owner == Owner::PassiveDump
+                    ? app.passiveDumpPopup_.error : app.unpackPopup_.error;
+                CHECK(!error.empty());
+                if (cancelled) CHECK(error.find("cancelled") != std::string::npos);
+                auto retained = [&] {
+                    CHECK(app.staticUnpackPopup_.result.report == "retained static recovery");
+                    CHECK(app.staticUnpackPopup_.result.image == std::vector<uint8_t>({0x53, 0x54}));
+                    CHECK(app.passiveDumpPopup_.result.report == "retained passive capture");
+                    CHECK(app.passiveDumpPopup_.result.rebuilt.image == std::vector<uint8_t>({0x50, 0x44}));
+                    CHECK(app.unpackService_.artifact() == adaptiveArtifact);
+                    CHECK(adaptiveArtifact->report == "retained adaptive recovery");
+                    CHECK(adaptiveArtifact->rebuilt.image == std::vector<uint8_t>({0x41, 0x55}));
+                    CHECK(!app.staticUnpackPopup_.closeAfterDocumentLoad);
+                    CHECK(!app.passiveDumpPopup_.closeAfterDocumentLoad);
+                    CHECK(!app.unpackPopup_.closeAfterDocumentLoad);
+                };
+                retained();
+                // A real later document open must not consume the failed load's
+                // result, nor treat its popup as successfully completed.
+                CHECK(ctx.loadRawPath(validPath, 0, Arch::X64, 0, {}, {}));
+                app.applyPendingDocumentCommand();
+                CHECK(ctx.staticBinary().loaded());
+                retained();
+                CHECK(ctx.debug.snapshot().state == DbgState::Detached);
+            }
+        }
+        ImGui::GetIO().DisplaySize = priorDisplay;
+    }
+    static void exitNotificationProvenance() {
+        // Exercise the production toast formatter with authored exit evidence;
+        // no debugger session, process handle, or lifecycle action is needed.
+        DbgSnapshot snapshot;
+        snapshot.state = DbgState::Terminated;
+        snapshot.pid = 900042;
+        snapshot.sessionGeneration = 71;
+        snapshot.processExit.observed = true;
+        snapshot.processExit.target = {snapshot.pid, snapshot.sessionGeneration};
+        snapshot.processExit.source = DebugProcessExitSource::DebugEvent;
+        snapshot.processExit.codeKnown = true;
+        const std::string suffix = " - ending debug session";
+        CHECK(App::debuggerExitMessage(snapshot) == "Debuggee exited (code 0x00000000)" + suffix);
+        snapshot.processExit.code = 0xDEADC0DE;
+        CHECK(App::debuggerExitMessage(snapshot) == "Debuggee exited (code 0xDEADC0DE)" + suffix);
+        snapshot.processExit.source = DebugProcessExitSource::ProcessHandle;
+        snapshot.processExit.eventTid = 0;
+        const std::string provenance = " [confirmed by process handle; no exit debug event observed]";
+        CHECK(App::debuggerExitMessage(snapshot) ==
+            "Debuggee exited (code 0xDEADC0DE)" + provenance + suffix);
+        snapshot.processExit.codeKnown = false;
+        snapshot.processExit.code = 0; // unknown is not a successful zero exit
+        CHECK(App::debuggerExitMessage(snapshot) ==
+            "Debuggee exited (exit code unavailable)" + provenance + suffix);
+        snapshot.processExit.source = DebugProcessExitSource::DebugEvent;
+        CHECK(App::debuggerExitMessage(snapshot) == "Debuggee exited (exit code unavailable)" + suffix);
+        for (const bool wrongPid : {false, true}) {
+            auto stale = snapshot;
+            if (wrongPid) ++stale.processExit.target.pid;
+            else ++stale.processExit.target.sessionGeneration;
+            CHECK(App::debuggerExitMessage(stale) == "Debuggee exited" + suffix);
+        }
+        snapshot.processExit.observed = false;
+        CHECK(App::debuggerExitMessage(snapshot) == "Debuggee exited" + suffix);
+    }
+    static void mutationFailureNotifications() {
+        App app;
+        const float priorDelta = ImGui::GetIO().DeltaTime;
+        auto expire = [&] {
+            ImGui::GetIO().DeltaTime = 4.1f;
+            frame([&] { ui::RenderToasts(0); });
+            ImGui::GetIO().DeltaTime = priorDelta;
+            CHECK(!ui::ToastsActive());
+        };
+        expire();
+        DbgSnapshot running;
+        running.state = DbgState::Running;
+        running.pid = 900042; running.sessionGeneration = 71;
+        running.mutationError = "Pause failed: authored Windows API refusal";
+        running.mutationErrorRevision = 5;
+        app.notifyDebuggerMutationFailure(running);
+        CHECK(ui::ToastsActive());
+        CHECK(running.state == DbgState::Running);
+        expire();
+        // Retained errors survive later status text without creating a toast
+        // on every frame, and an older snapshot cannot replay the notification.
+        running.lastEvent = "module loaded";
+        app.notifyDebuggerMutationFailure(running);
+        CHECK(!ui::ToastsActive());
+        --running.mutationErrorRevision;
+        app.notifyDebuggerMutationFailure(running);
+        CHECK(!ui::ToastsActive());
+        running.state = DbgState::Paused;
+        running.mutationError = "Step failed: authored context refusal; target remains paused";
+        running.mutationErrorRevision = 6;
+        app.notifyDebuggerMutationFailure(running);
+        CHECK(ui::ToastsActive());
+        expire();
+        // A new generation of the same PID owns an independent revision stream.
+        ++running.sessionGeneration;
+        running.mutationError = "Continue failed: authored new-session refusal";
+        running.mutationErrorRevision = 1;
+        app.notifyDebuggerMutationFailure(running);
+        CHECK(ui::ToastsActive());
+        expire();
+        DbgSnapshot detached = running;
+        detached.state = DbgState::Detached;
+        app.notifyDebuggerMutationFailure(detached);
+        CHECK(!ui::ToastsActive());
+        ++running.sessionGeneration;
+        running.mutationError.clear();
+        app.notifyDebuggerMutationFailure(running);
+        CHECK(!ui::ToastsActive());
+        running.mutationError = "Continue failed: authored context refusal";
+        ++running.mutationErrorRevision;
+        app.notifyDebuggerMutationFailure(running);
+        CHECK(ui::ToastsActive());
+        expire();
+        CHECK(app.ctx_.debug.snapshot().state == DbgState::Detached);
+    }
+    static void launchModeActions(const std::string& path) {
+        App app;
+        auto& ctx = app.ctx_;
+        using Queue = debugger_detail::LifecycleTestAccess;
+        Queue::stopWorkerForLaunchRouting(ctx.debug);
+        ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 priorDisplay = io.DisplaySize;
+        io.DisplaySize = ImVec2(1440, 1000);
+        const char* label = "Launch at System Breakpoint";
+        DbgSnapshot observation;
+        auto resetUi = [&] {
+            app.palette_.close();
+            ImGui::ClosePopupsOverWindow(nullptr, false);
+            ImGui::ClearActiveID(); io.ClearInputKeys(); io.ClearInputMouse();
+        };
+        auto paint = [&](bool palette = false) {
+            ImGui::NewFrame();
+            ImGui::LogToBuffer();
+            if (palette) app.palette_.render(ctx);
+            else shell(app, observation);
+            const std::string text = GImGui->LogBuffer.c_str();
+            ImGui::LogFinish(); ImGui::Render();
+            CHECK(GImGui->ErrorCountCurrentFrame == 0);
+            return text;
+        };
+        auto checkCommand = [&](int surface, bool available) {
+            const int priorFailures = failures;
+            resetUi();
+            if (surface == 2) {
+                app.openCommandPalette(observation);
+                paint(true); paint(true);
+                io.AddInputCharactersUTF8(label);
+                paint(true);
+                const std::string text = paint(true);
+                CHECK((text.find("initial Windows loader stop") != std::string::npos) == available);
+                if (available) {
+                    io.AddKeyEvent(ImGuiKey_Enter, true); paint(true);
+                    io.AddKeyEvent(ImGuiKey_Enter, false); paint(true);
+                }
+            } else {
+                paint(); paint();
+                ImGuiWindow* owner = ImGui::FindWindowByName(surface == 0 ? "##debugbar" : "##MainMenuBar");
+                CHECK(owner != nullptr);
+                if (!owner) return;
+                ImGui::FocusWindow(owner);
+                const ImGuiID button = surface == 0 ? owner->GetID("More##toolbar_more")
+                    : ImHashStr("Debug", 0, ImHashStr("##MenuBar", 0, owner->ID));
+                ImGui::ActivateItemByID(button);
+                paint();
+                const std::string text = paint();
+                CHECK(text.find(label) != std::string::npos);
+                ImGuiWindow* popup = GImGui->OpenPopupStack.empty() ? nullptr : GImGui->OpenPopupStack.back().Window;
+                CHECK(popup != nullptr);
+                if (popup) {
+                    // The action is the first menu row. Use real pointer input:
+                    // forced NavActivate can bypass a disabled item's normal
+                    // navigation eligibility inside Dear ImGui.
+                    io.AddMousePosEvent(popup->WorkRect.Min.x + 24.0f,
+                        popup->WorkRect.Min.y + ImGui::GetTextLineHeight() * 0.5f);
+                    paint();
+                    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true); paint();
+                    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false); paint();
+                }
+            }
+            const uint64_t requestId = ctx.debugLaunchRequest;
+            const auto request = Queue::takeLaunchForRouting(ctx.debug);
+            CHECK(request.has_value() == available);
+            if (request) {
+                CHECK(!request->breakAtEntry && request->executable == path);
+                CHECK(!request->containedJob && !request->prelaunchNetworkObservation && !request->authorizationPlan);
+                CHECK(ctx.debugLaunchSourceCurrent(requestId));
+            }
+            CHECK(ctx.debug.snapshot().state == DbgState::Detached);
+            CHECK(!ctx.debug.antiDebugPolicy().normalizePeb);
+            if (priorFailures != failures)
+                std::printf("[launch UI] surface=%d available=%d loaded=%d launchable=%d observedState=%d\n",
+                    surface, available, ctx.staticBinary().loaded(), ctx.binaryLaunchable(), static_cast<int>(observation.state));
+        };
+        for (int surface = 0; surface < 3; ++surface) checkCommand(surface, false);
+        CHECK(ctx.beginBinaryLoadPath(path));
+        bool loaded = false;
+        for (int attempt = 0; attempt < 1000; ++attempt) {
+            const auto outcome = ctx.pollBinaryLoad();
+            if (outcome.completed) { loaded = outcome.success; break; }
+            Sleep(2);
+        }
+        CHECK(loaded && ctx.applyPendingDocumentCommand().success);
+        ctx.staticAnalysis().cancelAndWaitIdle();
+        AppContextFixtureAccess::active(ctx).setSaveCallback([](const auto&, const auto&, std::string&) { return true; });
+        CHECK(ctx.binaryLaunchable());
+        std::string error;
+        CHECK(ctx.launchAndDebug(error));
+        const auto defaultLaunch = Queue::takeLaunchForRouting(ctx.debug);
+        CHECK(defaultLaunch && defaultLaunch->breakAtEntry); // existing Launch remains unchanged
+        for (int surface = 0; surface < 3; ++surface) checkCommand(surface, true);
+        for (int unavailable = 0; unavailable < 3; ++unavailable) {
+            if (unavailable == 0) observation.state = DbgState::Paused;
+            if (unavailable == 2) {
+                const std::string rawPath = path + ".raw";
+                { std::ofstream raw(rawPath, std::ios::binary); raw.put('\x90'); raw.put('\xc3'); }
+                CHECK(ctx.beginRawLoadPath(rawPath, 0, Arch::X64, 0, {}, {}));
+                bool rawLoaded = false;
+                for (int attempt = 0; attempt < 1000; ++attempt) {
+                    const auto outcome = ctx.pollBinaryLoad();
+                    if (outcome.completed) { rawLoaded = outcome.success; break; }
+                    Sleep(2);
+                }
+                CHECK(rawLoaded && ctx.applyPendingDocumentCommand().success);
+                ctx.staticAnalysis().cancelAndWaitIdle();
+                AppContextFixtureAccess::active(ctx).setSaveCallback([](const auto&, const auto&, std::string&) { return true; });
+                CHECK(!ctx.binaryLaunchable());
+            }
+            for (int surface = 0; surface < 3; ++surface) {
+                if (unavailable == 1) {
+                    DbgLifecycleSnapshot busy;
+                    busy.busy = true; busy.state = DbgLifecycleState::Starting;
+                    Queue::publish(ctx.debug, busy);
+                }
+                checkCommand(surface, false);
+            }
+            observation = {};
+        }
+        CHECK(!ctx.launchAndDebug(error, false) && !error.empty());
+        CHECK(!Queue::takeLaunchForRouting(ctx.debug));
+        ctx.staticAnalysis().cancelAndWaitIdle();
+        resetUi(); io.DisplaySize = priorDisplay;
+    }
+    static void automaticUnpack(const std::string& path) {
+        App app;
+        auto& ctx = app.ctx_;
+        CHECK(!app.requestStaticUnpack(true));
+        CHECK(!app.staticUnpackService_.pending());
+
+        // An authored PE is sufficient to exercise source binding and automatic
+        // admission. It has no packed payload and must never launch a process.
+        std::vector<uint8_t> bytes(0x400, 0);
+        IMAGE_DOS_HEADER dos{};
+        dos.e_magic = IMAGE_DOS_SIGNATURE;
+        dos.e_lfanew = 0x80;
+        std::memcpy(bytes.data(), &dos, sizeof(dos));
+        IMAGE_NT_HEADERS64 nt{};
+        nt.Signature = IMAGE_NT_SIGNATURE;
+        nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+        nt.FileHeader.NumberOfSections = 1;
+        nt.FileHeader.SizeOfOptionalHeader = sizeof(nt.OptionalHeader);
+        nt.FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE;
+        nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        nt.OptionalHeader.ImageBase = 0x140000000;
+        nt.OptionalHeader.AddressOfEntryPoint = 0x1000;
+        nt.OptionalHeader.BaseOfCode = 0x1000;
+        nt.OptionalHeader.SectionAlignment = 0x1000;
+        nt.OptionalHeader.FileAlignment = 0x200;
+        nt.OptionalHeader.SizeOfHeaders = 0x200;
+        nt.OptionalHeader.SizeOfImage = 0x2000;
+        nt.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+        std::memcpy(bytes.data() + 0x80, &nt, sizeof(nt));
+        IMAGE_SECTION_HEADER section{};
+        std::memcpy(section.Name, ".text", 5);
+        section.Misc.VirtualSize = section.SizeOfRawData = 0x200;
+        section.VirtualAddress = 0x1000;
+        section.PointerToRawData = 0x200;
+        section.Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+        std::memcpy(bytes.data() + 0x80 + sizeof(nt), &section, sizeof(section));
+        bytes[0x200] = 0xc3;
+        auto save = [&] {
+            std::ofstream output(path, std::ios::binary | std::ios::trunc);
+            output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            CHECK(output.good());
+        };
+        save();
+        auto load = [&](const std::string& filename) {
+            CHECK(ctx.beginBinaryLoadPath(filename));
+            bool loaded = false;
+            for (int attempt = 0; attempt < 1000; ++attempt) {
+                const auto outcome = ctx.pollBinaryLoad();
+                if (outcome.completed) { loaded = outcome.success; break; }
+                Sleep(2);
+            }
+            CHECK(loaded);
+            CHECK(ctx.applyPendingDocumentCommand().success);
+            ctx.staticAnalysis().cancelAndWaitIdle();
+            AppContextFixtureAccess::active(ctx).setSaveCallback([](const auto&, const auto&, std::string&) { return true; });
+        };
+        load(path);
+
+        CHECK(AppContextFixtureAccess::active(ctx).editPatches(ctx.staticDocumentEditTicket(), UpsertDocumentPatch{ImageVA{0x140001000}, 0, {0x90}}, "authored patch").applied());
+        CHECK(!app.requestStaticUnpack(true));
+        CHECK(app.staticUnpackPopup_.error.find("patched binary") != std::string::npos);
+        CHECK(!app.staticUnpackService_.pending());
+        if (!ctx.staticProject().patches.empty()) CHECK(AppContextFixtureAccess::active(ctx).editPatches(ctx.staticDocumentEditTicket(), RemoveDocumentPatch{0}, "remove authored patch").applied());
+        app.staticUnpackPopup_.strategy = static_cast<int>(StaticUnpackStrategy::EmbeddedLzmaAlone);
+        app.staticUnpackPopup_.rebuildDiskPe = false;
+        std::memcpy(app.staticUnpackPopup_.oep, "invalid", 8);
+        CHECK(!app.requestStaticUnpack());
+        CHECK(!app.staticUnpackService_.pending());
+        CHECK(app.requestStaticUnpack(true));
+        CHECK(app.staticUnpackPopup_.strategy == static_cast<int>(StaticUnpackStrategy::Auto));
+        CHECK(app.staticUnpackPopup_.rebuildDiskPe && !app.staticUnpackPopup_.oep[0]);
+        CHECK(app.staticUnpackPopup_.sourcePath == path);
+        CHECK(app.staticUnpackPopup_.sourceHash == ctx.staticBinary().contentHash());
+        CHECK(app.staticUnpackPopup_.sourceRevision == ctx.staticBinary().imageRevision());
+
+        auto take = [&] {
+            StaticUnpackResult result;
+            bool completed = false;
+            for (int attempt = 0; attempt < 5000; ++attempt) {
+                if (app.staticUnpackService_.tryTakeResult(result)) { completed = true; break; }
+                Sleep(1);
+            }
+            CHECK(completed);
+            return result;
+        };
+        const auto result = take();
+        CHECK(!result.success && !result.report.empty());
+        CHECK(!ctx.debug.lifecycleSnapshot().busy && ctx.debug.snapshot().state == DbgState::Detached);
+
+        // The reconstruction action accepts only a unique complete candidate
+        // tied to this exact unpatched source. It never starts a target.
+        auto candidateResult = result;
+        candidateResult.entryRecoveryAttempted = true;
+        PeEntryCandidate candidate;
+        candidate.entryRva = 0x1000;
+        candidate.confidence = 0.95f;
+        candidate.evidence = "Authored unique CRT entry candidate; runtime startup remains unverified.";
+        candidateResult.entryRecovery.candidates.push_back(candidate);
+        for (int invalid = 0; invalid < 9; ++invalid) {
+            app.staticUnpackPopup_.result = candidateResult;
+            auto& recovery = app.staticUnpackPopup_.result.entryRecovery;
+            if (invalid == 0) app.staticUnpackPopup_.result.entryRecoveryAttempted = false;
+            if (invalid == 1) recovery.candidates.clear();
+            if (invalid == 2) recovery.cancelled = true;
+            if (invalid == 3) recovery.truncated = true;
+            if (invalid == 4) recovery.ambiguous = true;
+            if (invalid == 5) recovery.candidates.push_back(candidate);
+            if (invalid == 6) ++app.staticUnpackPopup_.sourceHash;
+            if (invalid == 7) ++app.staticUnpackPopup_.sourceRevision;
+            if (invalid == 8) CHECK(AppContextFixtureAccess::active(ctx).editPatches(ctx.staticDocumentEditTicket(), UpsertDocumentPatch{ImageVA{0x140001000}, 0, {0x90}}, "authored patch").applied());
+            CHECK(!app.useStaticEntryCandidate());
+            CHECK(!app.staticUnpackService_.pending() && !app.staticUnpackPopup_.oep[0]);
+            if (!ctx.staticProject().patches.empty()) CHECK(AppContextFixtureAccess::active(ctx).editPatches(ctx.staticDocumentEditTicket(), RemoveDocumentPatch{0}, "remove authored patch").applied());
+            app.staticUnpackPopup_.sourceHash = ctx.staticBinary().contentHash();
+            app.staticUnpackPopup_.sourceRevision = ctx.staticBinary().imageRevision();
+        }
+        app.staticUnpackPopup_.result = candidateResult;
+        CHECK(app.useStaticEntryCandidate());
+        CHECK(std::strtoull(app.staticUnpackPopup_.oep, nullptr, 16) == 0x140001000ull);
+        CHECK(app.staticUnpackPopup_.rebuildDiskPe);
+        take();
+        CHECK(!ctx.debug.lifecycleSnapshot().busy && ctx.debug.snapshot().state == DbgState::Detached);
+
+        // Admission uses the real service and debugger ownership. A retained
+        // FILE snapshot alone must never authorize a native capture or rebuild.
+        auto seedUnpackOwner = [&] {
+            app.unpackPopup_.sourceDocument = ctx.staticDocumentId();
+            app.unpackPopup_.sourceImageGeneration = ctx.staticImageGeneration();
+            app.unpackPopup_.sourceImageRevision = ctx.staticBinary().imageRevision();
+            app.unpackPopup_.sourceDecoder = ctx.staticDecoderConfig();
+            app.unpackPopup_.sourceImage = app.unpackService_.captureFile(ctx.staticBinary());
+            app.unpackPopup_.moduleBase = 0x140000000ull;
+            app.unpackPopup_.moduleSize = 0x2000;
+            std::memcpy(app.unpackPopup_.manualOep, "140001000", 10);
+        };
+        seedUnpackOwner();
+        CHECK(app.unpackSourceCurrent());
+        ++app.unpackPopup_.sourceImageRevision;
+        CHECK(!app.unpackSourceCurrent());
+        seedUnpackOwner();
+        ++app.unpackPopup_.sourceImageGeneration;
+        CHECK(!app.unpackSourceCurrent());
+        seedUnpackOwner();
+        app.rebuildUnpackImage(0x140001000ull, true);
+        CHECK(!app.unpackService_.busy() && !app.unpackService_.artifact());
+        CHECK(std::string_view(app.unpackPopup_.status).find("current observation") != std::string_view::npos);
+
+        // Keep the base/entry range but change an inert tail byte: identical
+        // content reuses the current document, so copying A would not load B.
+        // A's candidate VA must not silently become B's analyst-selected OEP.
+        const std::string secondPath = path + ".second.exe";
+        CHECK(ctx.staticBinary().path() == path);
+        const uint64_t originalHash = ctx.staticBinary().contentHash();
+        auto secondBytes = bytes;
+        secondBytes.back() = 0x5a;
+        {
+            std::ofstream output(secondPath, std::ios::binary | std::ios::trunc);
+            output.write(reinterpret_cast<const char*>(secondBytes.data()), secondBytes.size());
+            CHECK(output.good());
+        }
+        load(secondPath);
+        CHECK(ctx.staticBinary().path() == secondPath);
+        CHECK(ctx.staticBinary().contentHash() != originalHash);
+        CHECK(ctx.staticBinary().imageBase() == 0x140000000ull);
+        CHECK(!app.unpackSourceCurrent());
+        app.rebuildUnpackImage(0x140001000ull, true);
+        CHECK(!app.unpackService_.busy() && !app.unpackService_.artifact());
+        CHECK(std::string_view(app.unpackPopup_.status).find("original source") != std::string_view::npos);
+        CHECK(app.staticUnpackPopup_.sourcePath == path);
+        CHECK(app.staticUnpackPopup_.sourceHash == originalHash);
+        app.staticUnpackPopup_.result = candidateResult;
+        CHECK(!app.useStaticEntryCandidate());
+        CHECK(!app.staticUnpackService_.pending());
+        CHECK(app.requestStaticUnpack());
+        CHECK(!app.staticUnpackPopup_.oep[0]);
+        CHECK(app.staticUnpackPopup_.sourcePath == secondPath);
+        take();
+        load(path);
+        CHECK(ctx.staticBinary().path() == path);
+        CHECK(ctx.staticBinary().contentHash() == originalHash);
+        CHECK(app.requestStaticUnpack(true));
+        take();
+
+        char captureDirectory[MAX_PATH]{};
+        if (GetEnvironmentVariableA("DS_UI_CAPTURE_DIR", captureDirectory, MAX_PATH)) {
+            const std::filesystem::path directory(captureDirectory);
+            std::filesystem::create_directories(directory);
+            app.staticUnpackPopup_.result = candidateResult;
+            ImGuiIO& io = ImGui::GetIO();
+            const ImVec2 priorDisplay = io.DisplaySize;
+            for (const ImVec2 size : {ImVec2(1440, 1000), ImVec2(820, 700)}) {
+                ImGui::ClosePopupsOverWindow(nullptr, false);
+                ImGui::ClearActiveID(); io.ClearInputKeys(); io.ClearInputMouse();
+                app.staticUnpackPopup_.open = true;
+                auto paint = [&] {
+                    io.DisplaySize = size;
+                    ImGui::NewFrame();
+                    ImGui::LogToBuffer();
+                    app.renderStaticUnpackPopup();
+                    const std::string text = GImGui->LogBuffer.c_str();
+                    ImGui::LogFinish();
+                    ImGui::Render();
+                    CHECK(GImGui->ErrorCountCurrentFrame == 0);
+                    return text;
+                };
+                std::string text;
+                for (int settle = 0; settle < 4; ++settle) text = paint();
+                CHECK(text.find("Source:") != std::string::npos);
+                CHECK(text.find("Review Adaptive Unpack...") != std::string::npos);
+                CHECK(text.find("Use candidate OEP for reconstruction") != std::string::npos);
+                ImGuiWindow* popup = ImGui::FindWindowByName("Static Packed-PE Recovery");
+                CHECK(popup != nullptr);
+                if (popup) {
+                    CHECK(popup->Pos.x >= 0 && popup->Pos.y >= 0);
+                    CHECK(popup->Pos.x + popup->Size.x <= size.x + 1);
+                    CHECK(popup->Pos.y + popup->Size.y <= size.y + 1);
+                }
+                const std::string suffix = size.x > 1000 ? "desktop" : "compact";
+                std::string error;
+                CHECK(ds::test::captureUiFrame(directory / ("auto-unpack-" + suffix + ".bmp"), &error));
+                if (!error.empty()) std::printf("Auto unpack capture: %s\n", error.c_str());
+                if (popup && popup->ScrollMax.y > 1.0f) {
+                    ImGui::SetScrollY(popup, popup->ScrollMax.y);
+                    paint(); paint();
+                    CHECK(popup->Scroll.y >= popup->ScrollMax.y - 1.0f);
+                    CHECK(ds::test::captureUiFrame(directory / ("auto-unpack-" + suffix + "-bottom.bmp"), &error));
+                    if (!error.empty()) std::printf("Auto unpack scrolled capture: %s\n", error.c_str());
+                }
+            }
+            ImGui::ClosePopupsOverWindow(nullptr, false);
+            ImGui::ClearActiveID(); io.ClearInputKeys(); io.ClearInputMouse();
+            io.DisplaySize = priorDisplay;
+        }
+
+        // Authored result states verify the production save labels independently
+        // of runtime execution. An entry-valid PE must never acquire a runnable
+        // claim merely because its selected address is executable.
+        for (const bool entryValidated : {false, true}) {
+            ImGui::ClosePopupsOverWindow(nullptr, false);
+            app.staticUnpackPopup_.result = candidateResult;
+            app.staticUnpackPopup_.result.success = true;
+            app.staticUnpackPopup_.result.diskImageReady = true;
+            app.staticUnpackPopup_.result.oepTrusted = entryValidated;
+            app.staticUnpackPopup_.result.entryRVA = 0x1000;
+            app.staticUnpackPopup_.result.image = bytes;
+            app.staticUnpackPopup_.open = true;
+            ImGui::GetIO().DisplaySize = ImVec2(1440, 1000);
+            std::string text;
+            for (int settle = 0; settle < 3; ++settle) {
+                ImGui::NewFrame();
+                ImGui::LogToBuffer();
+                app.renderStaticUnpackPopup();
+                text = GImGui->LogBuffer.c_str();
+                ImGui::LogFinish();
+                ImGui::Render();
+                CHECK(GImGui->ErrorCountCurrentFrame == 0);
+            }
+            CHECK(text.find("runtime unverified") != std::string::npos);
+            CHECK(text.find("runnable") == std::string::npos);
+            CHECK(text.find("Use candidate OEP for reconstruction") != std::string::npos);
+            CHECK(text.find(entryValidated ? "Save reconstructed PE + report"
+                : "Save analysis PE (entry unverified) + report") != std::string::npos);
+        }
+        ImGui::ClosePopupsOverWindow(nullptr, false);
+
+        // The loaded bytes still match their captured UI identity, but the disk
+        // source changed. The shared path must retain the worker's hash check.
+        bytes[0x200] = 0x90;
+        save();
+        CHECK(app.requestStaticUnpack(true));
+        const auto replaced = take();
+        CHECK(!replaced.success);
+        CHECK(std::any_of(replaced.issues.begin(), replaced.issues.end(), [](const StaticUnpackIssue& issue) {
+            return issue.code == "input-identity";
+        }));
+        CHECK(!ctx.debug.lifecycleSnapshot().busy && ctx.debug.snapshot().state == DbgState::Detached);
+    }
+    static void unpackArtifactLabels() {
+        App app;
+        ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 priorDisplay = io.DisplaySize;
+        io.DisplaySize = ImVec2(1440, 1000);
+        // Authored results test the real popups without starting a process or
+        // claiming that reconstruction has verified a fresh launch.
+        for (int variant = 0; variant < 4; ++variant) {
+            ImGui::ClosePopupsOverWindow(nullptr, false);
+            ImGui::ClearActiveID(); io.ClearInputKeys(); io.ClearInputMouse();
+            const bool adaptive = variant == 3;
+            if (adaptive) {
+                AdaptiveUnpackTestAccess::seedArtifact(app.unpackService_, true,
+                    "Authored retained reconstruction", std::vector<uint8_t>(16, 0));
+            } else {
+                auto& result = app.passiveDumpPopup_.result;
+                result = {};
+                result.capture.bytes.assign(16, 0);
+                result.rebuilt.success = true;
+                result.rebuilt.image.assign(16, 0);
+                result.oep.entryRVA = 0x1000;
+                result.importObservationRequested = true;
+                result.ambiguousImportSlots = 2;
+                result.incompleteImportSlots = 3;
+                result.oep.trust = variant == 0 ? PassiveOepTrust::HeaderEntryUnverified
+                                               : PassiveOepTrust::ManualOepValidated;
+                result.artifactAssessment = AssessPassiveArtifact(true, result.oep.trust, variant == 2);
+            }
+            std::string text;
+            for (int settle = 0; settle < 3; ++settle) {
+                ImGui::NewFrame();
+                if (!settle) ImGui::OpenPopup(adaptive ? "Adaptive Unpacker" : "Passive Process Dump");
+                ImGui::LogToBuffer();
+                if (adaptive) app.renderUnpackPopup();
+                else app.renderPassiveDumpPopup();
+                text = GImGui->LogBuffer.c_str();
+                ImGui::LogFinish();
+                ImGui::Render();
+                CHECK(GImGui->ErrorCountCurrentFrame == 0);
+            }
+            CHECK(text.find("runtime unverified") != std::string::npos);
+            CHECK(text.find("runnable") == std::string::npos);
+            CHECK(text.find("Runnable") == std::string::npos);
+            if (!adaptive)
+                CHECK(text.find("Import identity evidence: 2 ambiguous, 3 incomplete slots") != std::string::npos);
+            CHECK(text.find(variant == 0 ? "Save analysis PE (OEP unverified) + report"
+                           : variant == 2 ? "Save analysis PE (disk backfill) + report"
+                                          : "Save reconstructed PE + report") != std::string::npos);
+            CHECK(!app.ctx_.debug.lifecycleSnapshot().busy && app.ctx_.debug.snapshot().state == DbgState::Detached);
+            CHECK(!app.passiveDumpService_.busy());
+            char captureDirectory[MAX_PATH]{};
+            if (GetEnvironmentVariableA("DS_UI_CAPTURE_DIR", captureDirectory, MAX_PATH)) {
+                const std::filesystem::path directory(captureDirectory);
+                std::filesystem::create_directories(directory);
+                const char* state = adaptive ? "adaptive-reconstructed" : variant == 0
+                    ? "passive-entry-unverified" : variant == 1 ? "passive-entry-validated" : "passive-disk-backfill";
+                auto capture = [&](const char* sizeName, bool reopen = false) {
+                    if (reopen) {
+                        ImGui::ClosePopupsOverWindow(nullptr, false);
+                        ImGui::ClearActiveID(); io.ClearInputKeys(); io.ClearInputMouse();
+                    }
+                    for (int settle = 0; settle < 3; ++settle) {
+                        if (ImGuiWindow* popup = ImGui::FindWindowByName(adaptive ? "Adaptive Unpacker" : "Passive Process Dump"))
+                            ImGui::SetScrollY(popup, popup->ScrollMax.y);
+                        ImGui::NewFrame();
+                        if (reopen && !settle) ImGui::OpenPopup(adaptive ? "Adaptive Unpacker" : "Passive Process Dump");
+                        if (adaptive) app.renderUnpackPopup();
+                        else app.renderPassiveDumpPopup();
+                        ImGui::Render();
+                        CHECK(GImGui->ErrorCountCurrentFrame == 0);
+                    }
+                    ImGuiWindow* popup = ImGui::FindWindowByName(adaptive ? "Adaptive Unpacker" : "Passive Process Dump");
+                    CHECK(popup != nullptr);
+                    if (popup) {
+                        CHECK(popup->Pos.x >= 0 && popup->Pos.y >= 0);
+                        CHECK(popup->Pos.x + popup->Size.x <= io.DisplaySize.x + 1);
+                        CHECK(popup->Pos.y + popup->Size.y <= io.DisplaySize.y + 1);
+                        CHECK(popup->Scroll.y >= popup->ScrollMax.y - 1);
+                    }
+                    std::string error;
+                    CHECK(ds::test::captureUiFrame(directory / (std::string(state) + "-" + sizeName + ".bmp"), &error));
+                    if (!error.empty()) std::printf("Unpack artifact capture: %s\n", error.c_str());
+                };
+                capture("desktop");
+                if (variant == 1 || adaptive) {
+                    io.DisplaySize = ImVec2(820, 700);
+                    capture("compact", true);
+                    io.DisplaySize = ImVec2(1440, 1000);
+                }
+            }
+        }
+        ImGui::ClosePopupsOverWindow(nullptr, false);
+        ImGui::ClearActiveID(); io.ClearInputKeys(); io.ClearInputMouse();
+        io.DisplaySize = priorDisplay;
+    }
     static void prime(App& app, const DbgSnapshot& snap, bool paused = true) {
         app.toolbarThreadPopupTarget_ = {snap.pid, snap.sessionGeneration};
         app.toolbarThreadPopupStop_ = snap.heldStopIdentity();
@@ -28,6 +703,8 @@ struct AxiomShellTestAccess {
     }
 };
 }
+
+#include "static_unpack_save_generation_fixture.inc"
 
 static DbgSnapshot authoredShellPause() { return ds::WorkbenchUiFixtureAccess::authoredShellPause(); }
 
@@ -139,6 +816,17 @@ void ds::WorkbenchUiFixtureAccess::checkShellFollowInstructionPointer(App& app, 
 static void checkAxiomShellReference() { return ds::WorkbenchUiFixtureAccess::checkAxiomShellReference(); }
 
 void ds::WorkbenchUiFixtureAccess::checkAxiomShellReference() {
+    AxiomShellTestAccess::mutationFailureNotifications();
+    AxiomShellTestAccess::exitNotificationProvenance();
+    char unpackRoot[MAX_PATH]{};
+    if (GetEnvironmentVariableA("DS_STATIC_LISTING_TEST_ROOT", unpackRoot, MAX_PATH)) {
+        AxiomShellTestAccess::automaticUnpack(std::string(unpackRoot) + "\\automatic-unpack.exe");
+        AxiomShellTestAccess::staticUnpackSaveOwnership(std::string(unpackRoot) + "\\automatic-unpack.exe");
+        AxiomShellTestAccess::launchModeActions(std::string(unpackRoot) + "\\automatic-unpack.exe");
+        AxiomShellTestAccess::failedArtifactLoadOwnership(std::string(unpackRoot) + "\\automatic-unpack.exe");
+    }
+    AxiomShellTestAccess::unpackArtifactLabels();
+
     ImGuiIO& io = ImGui::GetIO();
     const auto priorTheme = theme::CurrentTheme();
     const auto priorDensity = theme::CurrentDensity();

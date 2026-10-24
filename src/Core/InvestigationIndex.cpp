@@ -613,7 +613,8 @@ InvestigationBuildResult InvestigationIndex::Build(
         for (size_t i = 0; i < std::min(snapshot.byteResults.size(), index->limits_.maxByteResults) && canContinue(); ++i) {
             const auto& item = snapshot.byteResults[i];
             add(InvestigationCategory::ByteResult, item.location, {}, 0,
-                item.preview, "byte-pattern result", item.evidence);
+                item.preview, "byte-pattern result", item.evidence,
+                item.fileOffset, item.fileOffsetValid);
         }
         for (size_t i = 0; i < std::min(snapshot.xrefs.size(), index->limits_.maxXrefs) && canContinue(); ++i) {
             const auto& item = snapshot.xrefs[i];

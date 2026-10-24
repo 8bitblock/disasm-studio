@@ -543,6 +543,14 @@ int main() {
       auto g = GuessFromEvidence(e); CHECK_EQ(g.name, "OpenConfig"); CHECK(g.guessed); }
     { FuncEvidence e; e.instrCount = 20; e.strings = {"access_denied"};
       CHECK_EQ(GuessFromEvidence(e).name, "access_denied"); }
+    { FuncEvidence e; e.instrCount = 20; e.strings = {"Pyramid"};
+      CHECK(!GuessFromEvidence(e).guessed); } // TitleCase UI labels are data, not symbols.
+    { FuncEvidence e; e.instrCount = 20; e.strings = {"Shield", "Rocket", "Score"};
+      CHECK(!GuessFromEvidence(e).guessed); } // Applies to previously unseen labels.
+    { FuncEvidence e; e.instrCount = 20; e.strings = {"ExtraLife", "FirePower"};
+      CHECK(!GuessFromEvidence(e).guessed); } // Do not choose one branch's label.
+    { FuncEvidence e; e.instrCount = 20; e.strings = {"OpenConfig", "OpenConfig"};
+      CHECK_EQ(GuessFromEvidence(e).name, "OpenConfig"); } // Repeated same symbol is unambiguous.
     { FuncEvidence e; e.instrCount = 20; e.strings = {"password", "success", "error"};
       CHECK(!GuessFromEvidence(e).guessed); }
     { FuncEvidence e; e.instrCount = 20; e.strings = {"sub_DEADBEEF"};
@@ -582,6 +590,53 @@ int main() {
     // ---- nothing to go on -> no guess -------------------------------------
     { FuncEvidence e; e.instrCount = 40; e.callCount = 0;
       CHECK(!GuessFromEvidence(e).guessed); }
+
+    // Naming confidence is separate from observed facts. Pure synthesis must
+    // expose useful evidence without inventing navigable addresses or coverage.
+    {
+        auto e = apis({"ReadFile"}, 8, 1);
+        auto g = GuessFromEvidence(e);
+        CHECK(g.evidence.confidence == NameConfidence::Medium);
+        CHECK(g.evidence.sampledInstructionCount == 8);
+        CHECK(!g.evidence.bodySampled);
+        CHECK(g.evidence.observations.size() == 1);
+        CHECK(g.evidence.observations[0].kind == NameEvidenceKind::ImportCall);
+        CHECK(!g.evidence.observations[0].instructionVAValid);
+        CHECK(!g.evidence.observations[0].relatedVAValid);
+        e.bodySampled = true;
+        g = GuessFromEvidence(e);
+        CHECK(g.guessed); CHECK(g.evidence.bodySampled);
+        CHECK(g.evidence.confidence == NameConfidence::Low);
+        e.isEntry = true;
+        CHECK(GuessFromEvidence(e).evidence.confidence == NameConfidence::High);
+    }
+    {
+        FuncEvidence e; e.instrCount = 5; e.strings = {"OpenConfig"};
+        CHECK(GuessFromEvidence(e).evidence.confidence == NameConfidence::Low);
+        e.strings = {"an unrecognized diagnostic message"};
+        const auto g = GuessFromEvidence(e);
+        CHECK(!g.guessed); CHECK(g.evidence.confidence == NameConfidence::None);
+        CHECK(g.evidence.observations.size() == 1);
+        CHECK_EQ(g.evidence.observations[0].text, e.strings[0]);
+    }
+    {
+        FuncEvidence e; e.instrCount = 3;
+        e.observations.push_back({NameEvidenceKind::StringReference, NameConfidence::High,
+            0, true, 0x1000, true, "line\nnext\r\ttab"});
+        auto g = GuessFromEvidence(e);
+        CHECK(g.evidence.observations[0].instructionVA == 0);
+        CHECK(g.evidence.observations[0].instructionVAValid);
+        CHECK_EQ(g.evidence.observations[0].text, "line\\nnext\\r\\ttab");
+        CHECK(!g.evidence.evidenceTruncated);
+        e.observations[0].text = std::string(2048, 'x');
+        g = GuessFromEvidence(e);
+        CHECK(g.evidence.evidenceTruncated);
+        CHECK(g.evidence.observations[0].text.size() <= 192);
+        e.observations.resize(100, e.observations[0]);
+        g = GuessFromEvidence(e);
+        CHECK(g.evidence.observations.size() == 32);
+        CHECK(g.evidence.evidenceTruncated);
+    }
 
     if (g_fail == 0) std::printf("function_namer_test: ALL PASS\n");
     else             std::printf("function_namer_test: %d FAIL\n", g_fail);

@@ -49,7 +49,7 @@ static bool parseDataKind(const std::string& text, PjDataKind& out) {
 
 static Value serializeTypeRegistry(const TypeRegistry& registry) {
     Value result = Value::Obj();
-    result.set("version", Value::Int(1));
+    result.set("version", Value::Int(2));
     auto fields = [](const std::vector<TypeField>& source) {
         Value array = Value::Arr();
         for (const auto& field : source) {
@@ -96,6 +96,40 @@ static Value serializeTypeRegistry(const TypeRegistry& registry) {
         applications.push(std::move(item));
     }
     result.set("applications", std::move(applications));
+    Value functions = Value::Arr();
+    for (const auto& function : registry.functions) {
+        Value item = Value::Obj();
+        item.set("address", Value::Str(hexU64(function.address)));
+        item.set("typeId", Value::Str(hexU64(function.typeId)));
+        functions.push(std::move(item));
+    }
+    result.set("functions", std::move(functions));
+    Value variables = Value::Arr();
+    for (const auto& variable : registry.variables) {
+        Value item = Value::Obj();
+        item.set("functionAddress", Value::Str(hexU64(variable.functionAddress)));
+        item.set("kind", Value::Str(TypeVariableKindName(variable.kind)));
+        item.set("registerName", Value::Str(variable.registerName));
+        item.set("offset", Value::Str(std::to_string(variable.offset)));
+        item.set("typeId", Value::Str(hexU64(variable.typeId)));
+        item.set("name", Value::Str(variable.name));
+        variables.push(std::move(item));
+    }
+    result.set("variables", std::move(variables));
+    Value bindings = Value::Arr();
+    for (const auto& binding : registry.bindings) {
+        Value item = Value::Obj();
+        item.set("id", Value::Str(hexU64(binding.id)));
+        item.set("functionVA", Value::Str(hexU64(binding.functionVA)));
+        item.set("kind", Value::Int(static_cast<int>(binding.kind)));
+        item.set("location", Value::Str(binding.location));
+        item.set("typeId", Value::Str(hexU64(binding.typeId)));
+        item.set("name", Value::Str(binding.name));
+        item.set("definitionVA", Value::Str(hexU64(binding.definitionVA)));
+        item.set("definitionValid", Value::Bool(binding.definitionValid));
+        bindings.push(std::move(item));
+    }
+    result.set("bindings", std::move(bindings));
     return result;
 }
 
@@ -103,14 +137,28 @@ static bool deserializeTypeRegistry(const Value& root, TypeRegistry& output) {
     const Value* version = root.find("version");
     const Value* definitions = root.find("types");
     const Value* applications = root.find("applications");
-    if (!root.isObj() || !version || !version->isNum() || version->num != 1 ||
+    const Value* functions = root.find("functions");
+    const Value* variables = root.find("variables");
+    if (!root.isObj() || !version || !version->isNum() || (version->num != 1 && version->num != 2) ||
         !definitions || !definitions->isArr() || definitions->arr.size() > kMaxTypeDefinitions ||
         !applications || !applications->isArr() || applications->arr.size() > kMaxTypeApplications) return false;
+    if (version->num == 1) {
+        // Older registries have no function/variable annotations. Do not accept
+        // a version mismatch that would silently discard authored knowledge.
+        if (functions || variables) return false;
+    } else if (!functions || !functions->isArr() || functions->arr.size() > kMaxTypeFunctionApplications ||
+               !variables || !variables->isArr() || variables->arr.size() > kMaxTypeVariableAnnotations) return false;
     auto hex = [](const Value& value, const char* key, uint64_t& output) {
         return value.find(key) && optionalHexField(value, key, output);
     };
     auto name = [](const Value& value, const char* key, std::string& output) {
         return value.find(key) && optionalBoundedString(value, key, output, 96);
+    };
+    auto signedNumber = [](const Value& value, const char* key, int64_t& output) {
+        const Value* number = value.find(key);
+        if (!number || !number->isStr() || number->str.empty() || number->str.size() > 20) return false;
+        const auto parsed = std::from_chars(number->str.data(), number->str.data() + number->str.size(), output);
+        return parsed.ec == std::errc{} && parsed.ptr == number->str.data() + number->str.size();
     };
     TypeRegistry registry;
     size_t totalMembers = 0;
@@ -159,6 +207,39 @@ static bool deserializeTypeRegistry(const Value& root, TypeRegistry& output) {
         if (!item.isObj() || !hex(item, "address", application.address) || !hex(item, "typeId", application.typeId) ||
             !name(item, "name", application.name)) return false;
         registry.applications.push_back(std::move(application));
+    }
+    if (functions) for (const auto& item : functions->arr) {
+        TypeFunctionApplication function;
+        if (!item.isObj() || !hex(item, "address", function.address) || !hex(item, "typeId", function.typeId)) return false;
+        registry.functions.push_back(std::move(function));
+    }
+    if (variables) for (const auto& item : variables->arr) {
+        TypeVariableAnnotation variable;
+        std::string kind;
+        if (!item.isObj() || !hex(item, "functionAddress", variable.functionAddress) || !name(item, "kind", kind) ||
+            !name(item, "registerName", variable.registerName) || !signedNumber(item, "offset", variable.offset) ||
+            !hex(item, "typeId", variable.typeId) || !name(item, "name", variable.name)) return false;
+        bool kindFound = false;
+        for (unsigned i = 0; i <= static_cast<unsigned>(TypeVariableKind::StackRelative); ++i)
+            if (kind == TypeVariableKindName(static_cast<TypeVariableKind>(i))) {
+                variable.kind = static_cast<TypeVariableKind>(i); kindFound = true; break;
+            }
+        if (!kindFound) return false;
+        registry.variables.push_back(std::move(variable));
+    }
+    if (const Value* bindings = root.find("bindings")) {
+        if (!bindings->isArr() || bindings->arr.size() > kMaxTypeBindings) return false;
+        for (const auto& item : bindings->arr) {
+            TypeBinding binding;
+            const Value* kind = item.find("kind");
+            if (!item.isObj() || !hex(item, "id", binding.id) || !hex(item, "functionVA", binding.functionVA) ||
+                !kind || !kind->isNum() || kind->num < 0 || kind->num > 3 || kind->num != static_cast<int>(kind->num) ||
+                !name(item, "location", binding.location) || !hex(item, "typeId", binding.typeId) ||
+                !name(item, "name", binding.name) || !hex(item, "definitionVA", binding.definitionVA) ||
+                !item.find("definitionValid") || !optionalBool(item, "definitionValid", binding.definitionValid, false)) return false;
+            binding.kind = static_cast<TypeBindingKind>(static_cast<int>(kind->num));
+            registry.bindings.push_back(std::move(binding));
+        }
     }
     if (!ValidateTypeRegistry(registry)) return false;
     output = std::move(registry);

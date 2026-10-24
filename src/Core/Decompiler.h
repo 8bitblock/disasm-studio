@@ -17,6 +17,8 @@
 #include "ValueAnnotation.h"
 #include "SymbolResolver.h"
 #include "TypeSystem.h"
+#include "BehaviorFacts.h"
+#include "DecompileCallContract.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -63,6 +65,8 @@ struct DecompileOptions {
     DecompileRepresentationLevel representation =
         DecompileRepresentationLevel::LegacyOptions;
 
+    const TypeRegistry* typeRegistry = nullptr; // caller-owned immutable analysis snapshot
+    bool splitValueLifetimes = false; // production enables conservative local live-range names
     // Resolve a call/jump target VA to a display name (e.g. "kernel32.CreateFileW"
     // or a user rename). Return "" to fall back to sub_<addr>.
     std::function<std::string(uint64_t)> nameFor;
@@ -71,6 +75,7 @@ struct DecompileOptions {
     // literal (e.g. "\"hello\""), an import/global name, etc. Used to inline
     // string/data references (lea / mov-imm / [const] loads). "" => no annotation.
     std::function<std::string(uint64_t)> dataRefFor;
+    DecompileCallResolver callContractFor; // exact imported API contracts, never guessed function names
 
     // Parsed analyst/symbol prototype shared by UI, workers, and exporters.  It
     // is authoritative when present: no downstream layer reparses or splices
@@ -408,6 +413,10 @@ struct DecompResult {
     // Immutable presentation before analyst aliases, allowing atomic reset
     // without reverse text substitution or losing parameter/symbol names.
     std::shared_ptr<const DecompResult> unannotated;
+    std::vector<BehaviorFact> behaviors;
+    // Explicit user type identifiers used by generated C declarations. The
+    // Python transform consumes these as metadata, without guessing from text.
+    std::vector<std::string> explicitTypeNames;
 };
 
 // Applies only validated annotations whose anchor and exact token/value
@@ -462,6 +471,10 @@ std::string Decompile(const std::vector<CFGCodeChunk>& chunks,
 // swaps. Native TEST/CMP zero comparisons stay explicit (`x == 0` / `x != 0`)
 // so branch intent remains visible. Partial-register writes become full-variable
 // mask/shift assignments.
+// Typed C/C++ locals (including qualified/template types and auto) become plain
+// assignments. Literal-only standard string construction becomes a string
+// value; other constructors remain explicit calls. Declaration-only locals do
+// not acquire invented values. Trailing comments and string contents survive.
 // Unstructurable direct flow keeps a `goto_label("loc_X")` placeholder (the
 // target label is a `# loc_X:` marker); computed flow uses
 // `indirect_jump(expression)`. Switches with case-to-case flow deliberately use
@@ -473,6 +486,10 @@ std::string Decompile(const std::vector<CFGCodeChunk>& chunks,
 // use the compatibility C-text transform. Both
 // paths preserve validity-bearing line origins and multi-origin provenance;
 // each result owns its parallel lineVA map (braces and scaffolding differ).
-DecompResult DecompileToPython(const DecompResult& c);
+struct DecompilePythonOptions {
+    bool explainEvidence = false;
+};
+DecompResult DecompileToPython(const DecompResult& c,
+                              const DecompilePythonOptions& options = {});
 
 } // namespace ds

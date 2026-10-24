@@ -130,6 +130,9 @@ bool BinaryViewTab::prepareLiveListing(AppContext& ctx,const DbgSnapshot& snap,u
         // consumed after the requested window is committed.
         if(liveListing_.rows().empty()){ImGui::TextDisabled("%s",liveListing_.diagnostic());return false;}
         const auto current=liveListing_.current();
+        // Geometry survives a refresh to preserve scrolling, but it cannot
+        // authorize painting bytes from the retired observation.
+        if(!current){ImGui::TextDisabled("%s",liveListing_.diagnostic());return false;}
         const auto ownership=ctx.debug.inspectLiveListingObservation(current->scope.read);
         if(ownership==LiveCodeObservationState::Busy){ctx.wantContinuousRedraw=true;return false;}
         if(ownership!=LiveCodeObservationState::Current){liveListing_.retire();return false;}

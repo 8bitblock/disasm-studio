@@ -32,6 +32,7 @@
 #include "Core/PrismSampler.h"
 #include "Tabs/CortexTab.h"
 #include "Tabs/SigScannerTab.h"
+#include "Tabs/BinaryViewTab.h"
 #include "Tabs/BinaryTechTab.h"
 #include "Tabs/BinaryDiffTab.h"
 #include "Tabs/ProjectsTab.h"
@@ -39,6 +40,7 @@
 #include "Tabs/BinaryViewTab.h"
 #include "Tabs/PrismTab.h"
 #include "Tabs/CommunicationsTab.h"
+#include "Tabs/SourcesTab.h"
 #include "Ui/Fonts.h"
 #include "Ui/Theme.h"
 #include "Ui/Widgets.h"
@@ -147,10 +149,13 @@ static void checkFeatureFixtureIsolation(const std::string& path) {
 static void setScannerFixtureTarget(Debugger& debugger, const std::optional<OwnedModuleReadIdentity>& owner);
 #include "sigscanner_ui_fixture.inc"
 #include "owned_feature_tasks_fixture.inc"
+#include "library_code_ui_fixture.inc"
+#include "library_code_analysis_fixture.inc"
 #include "tech_diff_ui_fixture.inc"
 #include "axiom_runtime_layout_fixture.inc"
 #include "axiom_communications_fixture.inc"
 #include "axiom_visual_capture_fixture.inc"
+#include "sources_ui_fixture.inc"
 
 static void checkResponsiveFeatureTools() { ds::RuntimeLayoutUiFixtureAccess::checkResponsiveFeatureTools(); }
 
@@ -468,6 +473,18 @@ void ds::MemoryToolsUiFixtureAccess::checkMemoryViewerProductionUi() {
     tab.targetSource_ = MemoryToolsTab::TargetSource::Passive;
     auto target = tab.currentTarget(ctx);
     CHECK(target.valid() && !target.canWrite);
+    // Passive selection must never acquire a native breakpoint or manufacture
+    // a debugger owner. The capture page explains the necessary handoff.
+    featureFrame([&] {
+        ImGui::LogToBuffer();
+        tab.renderAccessCapture(ctx, target);
+        const std::string text = GImGui->LogBuffer.c_str();
+        CHECK(text.find("Find what changes a value") != std::string::npos);
+        CHECK(text.find("Communications") != std::string::npos);
+        ImGui::LogFinish();
+        tab.requestAccessCapture(ctx, target, 0x1000, 4, false);
+    });
+    CHECK(ctx.debug.memoryAccessCaptureSnapshot().state == MemoryAccessCaptureState::None);
     tab.handleTargetTransition(target);
     tab.navigateViewer(reinterpret_cast<uint64_t>(allocation + page - 128), true, 256);
     featureFrame([&] { tab.refreshViewer(ctx, target, true); });
@@ -502,6 +519,7 @@ void ds::MemoryToolsUiFixtureAccess::checkMemoryViewerProductionUi() {
                 CHECK(text.find("Value at selection") != std::string::npos);
                 CHECK(text.find("little-endian") != std::string::npos);
                 CHECK(text.find("10") != std::string::npos);
+                CHECK(text.find("Find writes") != std::string::npos && text.find("Find accesses") != std::string::npos);
                 ImGui::LogFinish();
             }, size);
         }
@@ -551,6 +569,56 @@ void ds::MemoryToolsUiFixtureAccess::checkMemoryViewerProductionUi() {
 
 namespace ds::debugger_detail {
 struct LifecycleTestAccess {
+    static DebugTargetIdentity beginAuthoredMemoryCapture(Debugger& debugger) {
+        const DebugTargetIdentity owner{GetCurrentProcessId(), 70001};
+        std::scoped_lock lock(debugger.mtx_, debugger.hProcMtx_);
+        debugger.pid_ = owner.pid; debugger.sessionGeneration_ = owner.sessionGeneration;
+        debugger.state_ = DbgState::Paused; debugger.activeTid_ = debugger.tid_ = 101;
+        // A borrowed pseudo-handle admits read-only identity checks in rendering.
+        // It is never an owned process handle and is reset before destruction.
+        debugger.hProcessShared_.store(GetCurrentProcess());
+        debugger.hProcessIdentity_ = owner;
+        auto& capture = debugger.memoryAccessCapture_;
+        capture = {}; capture.target = owner; capture.token = 1;
+        capture.address = 0x1234017c; capture.size = 4;
+        capture.state = MemoryAccessCaptureState::Armed;
+        capture.status = "Authored visual fixture: these records demonstrate the UI, not observed gameplay. No debugger is attached.";
+        MemoryAccessRecord record;
+        record.sequence = 1; record.tid = 101; record.stopRip = 0x45d896;
+        record.moduleBase = 0x400000; record.moduleGeneration = 1;
+        record.moduleName = "popcapgame1.exe (authored example)";
+        record.evidence = MemoryAccessInstructionEvidence::ObservedStep;
+        record.previousIsInstructionBefore = true;
+        record.previous.validMask = record.current.validMask = 0x0f;
+        record.previous.bytes[0] = 2; record.current.bytes[0] = 3;
+        MemoryAccessInstruction instruction;
+        instruction.address = 0x45d88f; instruction.length = 7;
+        instruction.bytes = {0x01,0x8c,0x86,0x7c,0x01,0,0};
+        instruction.text = "add [esi+eax*4+0x17c], ecx";
+        record.instructions.push_back(instruction);
+        capture.records.push_back(record);
+        record.sequence = 2; record.hits = 7; record.stopRip = 0x45d916;
+        record.evidence = MemoryAccessInstructionEvidence::BackwardCandidate;
+        record.previousIsInstructionBefore = false;
+        record.instructions[0].address = 0x45d90f;
+        record.callerValid = true; record.callerContinuation = 0x418020;
+        record.callerName = "Authored caller continuation";
+        record.callerModuleBase = 0x400000; record.callerModuleGeneration = 1;
+        capture.records.push_back(record);
+        record.sequence = 3; record.hits = 1; record.tid = 202; record.stopRip = 0x46a010;
+        record.evidence = MemoryAccessInstructionEvidence::Unresolved;
+        record.instructions.clear(); record.callerValid = false;
+        record.previous.validMask = 0; record.current.bytes[0] = 6;
+        capture.records.push_back(record);
+        capture.totalHits = 9; capture.revision = 1;
+        return owner;
+    }
+    static void endAuthoredMemoryCapture(Debugger& debugger) {
+        std::scoped_lock lock(debugger.mtx_, debugger.hProcMtx_);
+        debugger.hProcessShared_.store(nullptr); debugger.hProcessIdentity_ = {};
+        debugger.state_ = DbgState::Detached; debugger.pid_ = debugger.activeTid_ = debugger.tid_ = 0;
+        debugger.sessionGeneration_ = 0; debugger.memoryAccessCapture_ = {};
+    }
     static void checkLiveExportCatalog(const std::string& path);
     static void scannerTarget(Debugger& debugger, const std::optional<OwnedModuleReadIdentity>& owner) {
         // This fixture observes only its own readable allocation. No target,
@@ -935,6 +1003,8 @@ static void setScannerFixtureTarget(Debugger& debugger, const std::optional<Owne
     debugger_detail::LifecycleTestAccess::scannerTarget(debugger, owner);
 }
 
+#include "memory_access_ui_fixture.inc"
+#include "managed_debugger_ui_fixture.inc"
 #include "live_export_ui_fixture.inc"
 #include "adaptive_unpack_ui_fixture.inc"
 
@@ -966,20 +1036,39 @@ int main() {
         checkCortexProductionUi(path);
         checkSigScannerProductionUi(path);
         checkOwnedFeatureTasks(path);
+        checkLibraryCodeProductionUi(path);
+        checkLibraryCodeAnalysisProductionUi(path);
         ds::AdaptiveUnpackUiTestAccess::exercise(path);
         checkTechDiffProductionUi(path);
+        checkSourcesProductionUi(path);
         checkResponsiveFeatureTools();
         checkNetworkFilterRecovery();
+        checkManagedDebuggerSetupUi();
         checkAxiomCommunicationsUi();
         checkAxiomRuntimeLayouts();
         char captureDirectory[MAX_PATH]{};
+        if (GetEnvironmentVariableA("DS_BEGINNER_CAPTURE_DIR", captureDirectory, MAX_PATH))
+            captureBeginnerMemoryAccessPages(captureDirectory);
         if (GetEnvironmentVariableA("DS_UI_CAPTURE_DIR", captureDirectory, MAX_PATH)) {
             theme::SetUiScale(1.0f);
             ui::LoadFonts(theme::UiScale());
             io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
             captureAxiomAnalysisPages(path, captureDirectory);
+            captureLibraryCodePages(path, captureDirectory);
             captureAxiomCommunicationsPages(captureDirectory);
             captureAxiomRuntimePages(path, captureDirectory);
+        }
+        if (GetEnvironmentVariableA("DS_MANAGED_CAPTURE_DIR", captureDirectory, MAX_PATH)) {
+            theme::SetUiScale(1.0f);
+            ui::LoadFonts(theme::UiScale());
+            io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+            checkManagedDebuggerSetupUi();
+            char program[MAX_PATH]{}, source[MAX_PATH]{}, adapter[MAX_PATH]{};
+            if (GetEnvironmentVariableA("DS_MANAGED_UI_PROGRAM", program, MAX_PATH) &&
+                GetEnvironmentVariableA("DS_MANAGED_UI_SOURCE", source, MAX_PATH) &&
+                GetEnvironmentVariableA("DS_MANAGED_UI_ADAPTER", adapter, MAX_PATH))
+                CommunicationsUiFixtureAccess::checkManagedDebuggerPausedUi(
+                    program, source, adapter, captureDirectory);
         }
     } catch (const std::exception& error) {
         std::printf("EXCEPTION: %s\n", error.what()); ++failures;

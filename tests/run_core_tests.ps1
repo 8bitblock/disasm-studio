@@ -132,6 +132,7 @@ try {
         $results.Add($result)
         Save-TestSummary
         Write-Host "`n---- $($record.Name) [$($record.Kind)] ----"
+        $managedEnvironment = $null
         try {
             if ($record.Kind -eq 'INTEGRATION_TEST') {
                 $result.phase = 'integration'
@@ -155,6 +156,25 @@ try {
                         (Join-Path $testRoot 'dll-build.log')
                     $env:DS_DLL_OWNER_PATH = $ownedDll
                 }
+                if ($record.Name -eq 'managed_debugger_live_test') {
+                    # A declared live test owns its portable-PDB .NET fixture
+                    # and the same pinned private adapter as the application.
+                    $resourceFile = Join-Path $testRoot 'ManagedDebuggerResource.rc'
+                    $resourceObject = Join-Path $testRoot 'ManagedDebuggerResource.res'
+                    & (Join-Path $taskRoot 'tools\prepare_managed_debugger.ps1') -ResourceFile $resourceFile
+                    Invoke-CheckedNative 'rc.exe' @('/nologo', "/fo$resourceObject", $resourceFile) (Join-Path $testRoot 'resource-build.log')
+                    $dependencies += $resourceObject
+                    $managedFixture = Join-Path $testRoot 'fixture'
+                    Invoke-CheckedNative 'dotnet.exe' @('build', 'tests\fixtures\managed_debuggee\managed_debuggee.csproj',
+                        '--configuration', 'Debug', '--output', $managedFixture,
+                        "-p:BaseIntermediateOutputPath=$testRoot/fixture-obj/") (Join-Path $testRoot 'fixture-build.log')
+                    $managedEnvironment = @{
+                        DS_MANAGED_PROGRAM = $env:DS_MANAGED_PROGRAM
+                        DS_MANAGED_SOURCE = $env:DS_MANAGED_SOURCE
+                    }
+                    $env:DS_MANAGED_PROGRAM = Join-Path $managedFixture 'managed_debuggee.dll'
+                    $env:DS_MANAGED_SOURCE = Join-Path $taskRoot 'tests\fixtures\managed_debuggee\Program.cs'
+                }
                 if ($record.Name -eq 'gamemaker_helper_gate_test') {
                     foreach ($assembly in @(
                         @{ source = 'src\GameMakerHelper\GameMakerGates.asm'; name = 'gamemaker_gates' },
@@ -163,6 +183,24 @@ try {
                         $objectPath = Join-Path $testRoot ($assembly.name + '.obj')
                         Invoke-CheckedNative 'ml64.exe' @('/nologo', '/c', "/Fo$objectPath", $assembly.source) (Join-Path $testRoot ($assembly.name + '.build.log'))
                         $dependencies += $objectPath
+                    }
+                }
+                if ($dependencies -contains 'src\Core\JavaScriptSyntax.cpp') {
+                    # cl's unqualified default is the static multithreaded CRT,
+                    # matching the ordinary C++ test objects below.
+                    $syntaxRuntime = '/MT'
+                    foreach ($candidate in @('/MT', '/MTd', '/MD', '/MDd')) {
+                        if ($dependencies -contains $candidate) { $syntaxRuntime = $candidate; break }
+                    }
+                    foreach ($syntaxName in @('TreeSitterRuntime', 'TreeSitterJavaScript', 'TreeSitterJavaScriptScanner')) {
+                        $syntaxObject = Join-Path $testRoot ($syntaxName + '.obj')
+                        Invoke-CheckedNative 'cl.exe' @('/nologo', '/std:c11', '/TC', '/O2', $syntaxRuntime, '/W0',
+                            '/D_CRT_SECURE_NO_WARNINGS', '/DTREE_SITTER_HIDE_SYMBOLS',
+                            '/I', 'third_party\tree-sitter\lib\include',
+                            '/I', 'third_party\tree-sitter-javascript\src',
+                            '/c', "/Fo$syntaxObject", "src\Core\$syntaxName.c") `
+                            (Join-Path $testRoot ($syntaxName + '.object.log')) -TimeoutSeconds $BuildTimeoutSeconds
+                        $dependencies += $syntaxObject
                     }
                 }
                 if (!$NoObjectCache) {
@@ -185,8 +223,23 @@ try {
                 $exe = Join-Path $testRoot ($record.Name + '.exe')
                 $compilerArgs = @('/nologo', '/std:c++20', '/EHsc', '/I', 'src', ('tests\' + $record.Name + '.cpp')) + $dependencies + @("/Fo$testRoot\", "/Fe$exe")
                 Invoke-CheckedNative 'cl.exe' $compilerArgs (Join-Path $testRoot 'build.log')
+                if ($record.Name -eq 'managed_debugger_live_test') {
+                    & (Join-Path $PSScriptRoot 'verify_managed_debugger_resource.ps1') -Executable $exe
+                }
                 $result.phase = 'run'
                 Invoke-CheckedNative $exe @() (Join-Path $testRoot 'run.log') -EchoOutput -TimeoutSeconds $timeout
+                if ($record.Name -eq 'wow64_debug_test') {
+                    # External process termination can report exit code zero.
+                    # Require the harness's own terminal verdict before PASS.
+                    $wow64Output = Get-Content -LiteralPath (Join-Path $testRoot 'run.log') -Raw
+                    $wow64Completed = $wow64Output -match '(?m)^wow64_debug_test: all checks passed'
+                    if ($env:DS_WOW64_WAKE_ONLY -eq '1') {
+                        $wow64Completed = $wow64Output -match '(?m)^wow64_debug_test internal wake: 0 failure\(s\)'
+                    } elseif ($env:DS_WOW64_ACTION_CAPTURE_ONLY -eq '1') {
+                        $wow64Completed = $wow64Output -match '(?m)^wow64_debug_test action capture: 0 failure\(s\)'
+                    }
+                    if (!$wow64Completed) { throw 'WOW64 harness exited without its successful completion marker; inspect run.log and host process/security events.' }
+                }
                 foreach ($program in $record.GeneratedPrograms) {
                     $result.phase = $program.Name
                     $generatedResult = New-DsGeneratedResult $program
@@ -203,6 +256,11 @@ try {
             $result.error = $_.Exception.Message
             Write-Host "FAIL: $($record.Name): $($result.error)" -ForegroundColor Red
         } finally {
+            if ($managedEnvironment) {
+                foreach ($entry in $managedEnvironment.GetEnumerator()) {
+                    [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+                }
+            }
             $result.seconds = [Math]::Round($timer.Elapsed.TotalSeconds, 3)
             Save-TestSummary
         }

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -16,6 +17,28 @@
 #include <vector>
 
 namespace ds {
+
+std::string RenderTypeIdentifier(const std::string& name) {
+    static const std::unordered_set<std::string> keywords = {
+        "alignas", "alignof", "and", "and_eq", "asm", "assert", "async", "auto", "await", "bitand", "bitor",
+        "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept",
+        "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await", "co_return", "co_yield",
+        "decltype", "def", "default", "del", "delete", "do", "double", "dynamic_cast", "elif", "else", "enum",
+        "except", "explicit", "export", "extern", "False", "false", "final", "finally", "float", "for", "friend",
+        "from", "global", "goto", "if", "import", "in", "inline", "int", "is", "lambda", "long", "mutable",
+        "namespace", "new", "noexcept", "nonlocal", "None", "not", "not_eq", "nullptr", "operator", "or", "or_eq",
+        "override", "pass", "private", "protected", "public", "raise", "register", "reinterpret_cast", "requires",
+        "return", "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "super",
+        "switch", "template", "this", "thread_local", "throw", "True", "true", "try", "typedef", "typeid",
+        "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "with",
+        "xor", "xor_eq", "yield"
+    };
+    if (!keywords.count(name) && name.rfind("_ds_", 0) != 0) return name;
+    static const char hex[] = "0123456789ABCDEF";
+    std::string result = "_ds_";
+    for (unsigned char c : name) { result += hex[c >> 4]; result += hex[c & 15]; }
+    return result;
+}
 
 namespace {
 
@@ -397,6 +420,12 @@ enum { RAX=0, RCX=1, RDX=2, RBX=3, RSP=4, RBP=5, RSI=6, RDI=7 };
 struct RegInfo {
     int canon = -1;
     RegisterSlice slice;
+    int width = 0;
+    bool high8 = false;
+    RegInfo() = default;
+    RegInfo(int canonical, RegisterSlice location)
+        : canon(canonical), slice(std::move(location)),
+          width(slice.widthBits / 8), high8(slice.offsetBits == 8) {}
 };
 
 const std::unordered_map<std::string, int>& regTable() {
@@ -427,6 +456,8 @@ bool lookupReg(const std::string& tok, RegInfo& out, Arch architecture = Arch::X
     if (it == t.end()) return false;
     out.canon = it->second;
     out.slice = DescribeRegisterSlice(name, decodedWidth, architecture);
+    out.width = out.slice.widthBits / 8;
+    out.high8 = out.slice.offsetBits == 8;
     return out.slice.widthBits != 0;
 }
 
@@ -478,6 +509,8 @@ struct Mem {
     bool hasIndex = false; int idxCanon = -1; RegisterSlice indexSlice; int scale = 1;
     long long disp = 0; bool ripRel = false; bool dispOnly = false;
     int width = 8; std::string raw;
+    int baseWidth = 0, indexWidth = 0;
+    std::string segment;
 };
 struct Operand {
     size_t sourceIndex = 0;
@@ -540,16 +573,16 @@ bool parseMem(const std::string& inside, Mem& m, Arch architecture) {
             std::string sc = trim(term.substr(star + 1));
             RegInfo ri; int64_t scv = 1;
             if (lookupReg(r, ri, architecture) && parseSigned64(sc, scv) && scv > 0 && scv <= 8) {
-                m.hasIndex = true; m.idxCanon = ri.canon; m.indexSlice = ri.slice;
+                m.hasIndex = true; m.idxCanon = ri.canon; m.indexSlice = ri.slice; m.indexWidth = ri.width;
                 m.scale = static_cast<int>(scv);
                 sawReg = true; return;
             }
         }
         RegInfo ri;
-        if (lower(term) == "rip") { m.ripRel = true; sawReg = true; return; }
+        if (lower(term) == "rip" || lower(term) == "eip") { m.ripRel = true; m.baseWidth = lower(term) == "rip" ? 8 : 4; sawReg = true; return; }
         if (lookupReg(term, ri, architecture)) {
-            if (!m.baseReg) { m.baseReg = true; m.baseCanon = ri.canon; m.baseSlice = ri.slice; }
-            else { m.hasIndex = true; m.idxCanon = ri.canon; m.indexSlice = ri.slice; }
+            if (!m.baseReg) { m.baseReg = true; m.baseCanon = ri.canon; m.baseSlice = ri.slice; m.baseWidth = ri.width; }
+            else { m.hasIndex = true; m.idxCanon = ri.canon; m.indexSlice = ri.slice; m.indexWidth = ri.width; }
             sawReg = true; return;
         }
         int64_t v = 0;
@@ -596,10 +629,13 @@ bool parseOperand(const std::string& in, Operand& out, Arch architecture) {
         size_t kl = std::string(sz.kw).size();
         if (ls.rfind(sz.kw, 0) == 0) { memWidth = sz.w; s = trim(s.substr(kl)); ls = lower(s); break; }
     }
-    if (ls.rfind("fs:", 0) == 0 || ls.rfind("gs:", 0) == 0) { s = s.substr(3); ls = lower(s); }
+    std::string segment;
+    if (ls.size() > 3 && ls[2] == ':' && (ls[0] == 'c' || ls[0] == 'd' || ls[0] == 'e' || ls[0] == 'f' || ls[0] == 'g' || ls[0] == 's') && ls[1] == 's') {
+        segment = ls.substr(0, 2); s = s.substr(3); ls = lower(s);
+    }
 
     if (!s.empty() && s.front() == '[' && s.back() == ']') {
-        Mem m; m.width = memWidth ? memWidth : 8;
+        Mem m; m.width = memWidth ? memWidth : 8; m.segment = segment;
         if (!parseMem(s.substr(1, s.size() - 2), m, architecture)) { out.kind = OK::Sym; out.sym = out.raw; return false; }
         out.kind = OK::Mem; out.mem = m; out.parsed = true; return true;
     }
@@ -639,18 +675,20 @@ bool operandFromTyped(const TypedOperand& typed, Operand& out, Arch architecture
             Mem memory;
             memory.width = typed.widthBits ? std::max<int>(1, typed.widthBits / 8) : 8;
             memory.disp = typed.displacement;
+            memory.segment = lower(typed.segmentRegister);
             memory.dispOnly = typed.displacementValid;
             const std::string base = lower(typed.baseRegister);
             const std::string index = lower(typed.indexRegister);
             if (base == "rip" || base == "eip") {
                 memory.ripRel = true;
+                memory.baseWidth = base == "rip" ? 8 : 4;
                 memory.dispOnly = false;
             } else if (!base.empty()) {
                 RegInfo reg;
                 if (!lookupReg(base, reg, architecture)) return false;
                 memory.baseReg = true;
                 memory.baseCanon = reg.canon;
-                memory.baseSlice = reg.slice;
+                memory.baseSlice = reg.slice; memory.baseWidth = reg.width;
                 memory.dispOnly = false;
             }
             if (!index.empty()) {
@@ -658,7 +696,7 @@ bool operandFromTyped(const TypedOperand& typed, Operand& out, Arch architecture
                 if (!lookupReg(index, reg, architecture)) return false;
                 memory.hasIndex = true;
                 memory.idxCanon = reg.canon;
-                memory.indexSlice = reg.slice;
+                memory.indexSlice = reg.slice; memory.indexWidth = reg.width;
                 memory.scale = typed.scale > 0 ? typed.scale : 1;
                 memory.dispOnly = false;
             }
@@ -931,6 +969,11 @@ struct Val {
     std::set<std::string> reads;
     std::set<std::string> deps;
     uint16_t widthBits = 0; // width at which the expression was produced
+    TypeId typeId = 0;
+    TypeId pointedType = 0;
+    uint64_t bindingId = 0;
+    std::vector<uint64_t> origins;
+    bool partialCallResult = false; // only the declared low result bits are established by the ABI
 };
 
 struct Stmt {
@@ -947,17 +990,64 @@ struct Stmt {
 struct Analyzer {
     std::vector<X86StackInstructionCoordinate>* stackCoordinates_ = nullptr;
     const ControlFlowGraph& g;
+    const TypeRegistry* types_ = nullptr;
+    bool splitValueLifetimes_ = false;
+    std::vector<BehaviorFact> behaviors_;
+    std::vector<std::string> parameterNames_;
+    std::vector<std::string> parameterLocations_;
+    std::unordered_map<TypeId, const TypeDefinition*> typeIndex_;
+    std::unordered_map<uint64_t, const TypeDefinition*> functionTypes_;
+    std::vector<const TypeApplication*> globalTypes_;
+    std::vector<const TypeBinding*> entryBindings_;
+    std::unordered_map<uint64_t, std::vector<const TypeBinding*>> scopedBindings_;
+    const TypeDefinition* typeFor(TypeId id) const {
+        const auto found = typeIndex_.find(id); return found == typeIndex_.end() ? nullptr : found->second;
+    }
+    const TypeDefinition* functionType(uint64_t va) const {
+        const auto found = functionTypes_.find(va); return found == functionTypes_.end() ? nullptr : found->second;
+    }
+    DecompileABI prototypeABI(const TypeDefinition& signature, DecompileABI fallback) const {
+        const std::string convention = lower(signature.callingConvention);
+        if (convention.empty()) return fallback;
+        if (targetArch_ == Arch::X86) {
+            if (convention == "thiscall" || convention == "__thiscall") return DecompileABI::X86Thiscall;
+            if (convention == "fastcall" || convention == "__fastcall") return DecompileABI::X86Fastcall;
+            if (convention == "cdecl" || convention == "__cdecl") return DecompileABI::X86Cdecl;
+            if (convention == "stdcall" || convention == "__stdcall") return DecompileABI::X86Stdcall;
+        } else if (targetArch_ == Arch::X64) {
+            if (convention == "win64" || convention == "msx64" || convention == "microsoftx64" ||
+                convention == "fastcall" || convention == "__fastcall") return DecompileABI::Win64;
+            if (convention == "sysv" || convention == "sysv64" || convention == "systemv" ||
+                convention == "__sysv_abi") return DecompileABI::SysV64;
+        }
+        return DecompileABI::Unknown;
+    }
     const std::function<std::string(uint64_t)>& nameFor;
     const std::function<std::string(uint64_t)>& dataRefFor;
+    DecompileCallResolver callContractFor_;
+    std::map<std::pair<uint64_t, size_t>, std::string> callRoleNames_;
+    bool hasExactCallContract_ = false;
+    bool immutableGeneratedArguments_ = false;
+    std::unordered_set<std::string> authoredDisplayNames_;
     bool callArgs_;                                       // recover/inline call arguments
     Arch targetArch_ = Arch::X64;
     DecompileABI targetABI_ = DecompileABI::Auto;
     bool exactArch_ = false;
+    const TypeDefinition* signature_ = nullptr;
+    bool entryReentered_ = false;
+    bool x86StandardFrame_ = false;
+    std::unordered_map<std::string, TypeId> declaredTypes_;
+    std::unordered_map<std::string, Val> entryTypes_;
+    std::unordered_set<std::string> explicitParameters_;
+    std::vector<const TypeApplication*> globals_;
+    std::vector<const TypeVariableAnnotation*> frameVariables_, stackVariables_;
+    std::unordered_set<std::string> reservedNames_;
+    std::unordered_set<std::string> scopedNames_;
+    std::unordered_map<std::string, std::string> inferredParameterLocs_;
     bool is32_ = false;                                   // 32-bit (x86) calling convention
     const FunctionPrototype* prototype_ = nullptr;
     std::function<bool()> cancelled_;
     std::function<std::string(uint64_t, uint16_t)> typedDataNameFor_;
-    std::unordered_set<std::string> reservedNames_;
     const Instruction* currentInstruction_ = nullptr;
     detail::DataFlowTypedBuilder* typed_ = nullptr;
     bool typedActive_ = false;
@@ -983,6 +1073,8 @@ struct Analyzer {
     std::unordered_map<std::string, int>  width_;          // var name -> max access width
     std::unordered_set<std::string>       ptr_;            // var names that are pointers
     std::unordered_set<std::string>       assigned_;       // var names ever defined (declared as locals)
+    std::unordered_set<std::string>       generatedRoleNames_;
+    size_t                               memoryRoleCount_ = 0;
     std::vector<std::string>              order_;          // local declaration order
     int vCounter_ = 1, localCounter_ = 0;
     int argCount_ = 0;                                     // number of detected parameters (a1..aN)
@@ -1002,11 +1094,38 @@ struct Analyzer {
 
     Analyzer(const ControlFlowGraph& cfg, const std::function<std::string(uint64_t)>& nf,
              const std::function<std::string(uint64_t)>& dr, bool callArgs, Arch targetArch,
-             DecompileABI targetABI)
+             DecompileABI targetABI, const TypeRegistry* types = nullptr, bool splitValueLifetimes = false,
+             const DecompileCallResolver& callContractFor = {})
         : g(cfg), nameFor(nf), dataRefFor(dr),
-          callArgs_(callArgs && targetABI != DecompileABI::Unknown),
+          callArgs_(callArgs),
           targetArch_(targetArch), targetABI_(targetABI),
-          exactArch_(true), N((int)cfg.blocks.size()) {}
+          exactArch_(true), N((int)cfg.blocks.size()) {
+        splitValueLifetimes_ = splitValueLifetimes;
+        callContractFor_ = callContractFor;
+        if (types && ValidateTypeRegistry(*types)) {
+            types_ = types;
+            for (const auto& type : types_->types) { typeIndex_[type.id] = &type; reservedNames_.insert(type.name); }
+            for (const auto& application : types_->applications) { globalTypes_.push_back(&application); reservedNames_.insert(application.name); }
+            std::sort(globalTypes_.begin(), globalTypes_.end(), [](const auto* a, const auto* b) { return a->address < b->address; });
+            for (const auto& binding : types_->bindings) {
+                if (binding.functionVA == g.funcStart) reservedNames_.insert(binding.name);
+                if (binding.kind == TypeBindingKind::Signature) {
+                    const auto* signature = typeFor(binding.typeId);
+                    if (signature && std::all_of(signature->parameters.begin(), signature->parameters.end(),
+                        [](const auto& parameter) { return TypeCodeIdentifierValid(parameter.name); }))
+                        functionTypes_[binding.functionVA] = signature;
+                }
+                else if (binding.functionVA == g.funcStart) {
+                    if (binding.definitionValid) scopedBindings_[binding.definitionVA].push_back(&binding);
+                    else entryBindings_.push_back(&binding);
+                }
+            }
+            if (const auto* signature = functionType(g.funcStart)) {
+                targetABI_ = prototypeABI(*signature, targetABI_);
+                callArgs_ = callArgs && targetABI_ != DecompileABI::Unknown;
+            }
+        }
+    }
     Analyzer(const ControlFlowGraph& cfg, const std::function<std::string(uint64_t)>& nf,
              const std::function<std::string(uint64_t)>& dr, bool callArgs)
         : g(cfg), nameFor(nf), dataRefFor(dr), callArgs_(callArgs), N((int)cfg.blocks.size()) {}
@@ -1106,6 +1225,7 @@ struct Analyzer {
 
     std::string dref(uint64_t addr, const Operand* memory = nullptr) {
         std::string token = dataRefFor ? dataRefFor(addr) : std::string();
+        if (safeDataRefIdentifier(token)) reservedNames_.insert(token.substr(0, token.find_first_of(".:")));
         if (typedActive_ && memory && !token.empty()) typed_->memoryDisplay(memory->sourceIndex, token, false);
         if (typedActive_ && !token.empty())
             typedRhs_ = typed_->address(addr, token, safeQuotedDataRefLiteral(token));
@@ -1253,8 +1373,14 @@ struct Analyzer {
             return true; // malformed/overflowing ranges are never proof of disjointness
         return a.offset < bEnd && b.offset < aEnd;
     }
+    bool exactFlatAddress(const Mem& m) const {
+        const int width = is32_ ? 4 : 8;
+        return (m.segment.empty() || m.segment == "ds" || m.segment == "ss") &&
+            ((!m.baseReg && !m.ripRel) || m.baseWidth == width) && (!m.hasIndex || m.indexWidth == width);
+    }
     bool stackLoc(const Mem& m, const StackState& state,
                   std::string& loc, StackSlot* decoded = nullptr) const {
+        if (!exactFlatAddress(m)) return false;
         if (m.hasIndex || m.ripRel || !m.baseReg) return false;
         if (m.baseCanon != RBP && m.baseCanon != RSP) return false;
         if (m.baseSlice.offsetBits != 0 ||
@@ -1431,12 +1557,9 @@ struct Analyzer {
         if (it != name_.end()) return it->second;
         std::string nm;
         auto a = argName_.find(loc);
-        if (a != argName_.end())      nm = a->second;
-        else if (!loc.empty() && loc[0] == 'r') {
-            do { nm = "v" + std::to_string(vCounter_++); } while (reservedNames_.count(nm));
-        } else {
-            do { nm = "local_" + std::to_string(localCounter_++); } while (reservedNames_.count(nm));
-        }
+        if (a != argName_.end() && (!immutableGeneratedArguments_ || authoredDisplayNames_.count(a->second))) nm = a->second;
+        else if (!loc.empty() && loc[0] == 'r') do { nm = "v" + std::to_string(vCounter_++); } while (reservedNames_.count(nm));
+        else do { nm = "local_" + std::to_string(localCounter_++); } while (reservedNames_.count(nm));
         name_[loc] = nm;
         return nm;
     }
@@ -1756,7 +1879,20 @@ struct Analyzer {
     void detectArgs() {
         if (N == 0) return;
         if (exactArch_ && targetABI_ == DecompileABI::Unknown) return;
-        if (is32_) { detectArgsX86(); return; }
+        if (is32_) {
+            detectArgsX86();
+            const int registers = targetABI_ == DecompileABI::X86Thiscall ? 1 : targetABI_ == DecompileABI::X86Fastcall ? 2 : 0;
+            if (registers) {
+                for (auto& item : argName_) {
+                    const int old = std::stoi(item.second.substr(1));
+                    item.second = "a" + std::to_string(old + registers);
+                }
+                argName_[regLoc(RCX)] = "a1";
+                if (registers == 2) argName_[regLoc(RDX)] = "a2";
+                argCount_ += registers;
+            }
+            return;
+        }
 
         const int win64[4] = { RCX, RDX, 8, 9 };
         const int sysv64[6] = { RDI, RSI, RDX, RCX, 8, 9 };
@@ -1829,6 +1965,15 @@ struct Analyzer {
                 for (int argument = 0; argument < argRegCount; ++argument) {
                     const int reg = argRegs[argument];
                     if (effects.reads[reg] & ~written[reg]) isArg[reg] = true;
+                }
+                if (callContractFor_ && InstructionIsCall(instruction)) {
+                    if (auto contract = callContract(instruction))
+                        for (size_t index = 0; index < (std::min)(size_t{4}, contract->parameters.size()); ++index) {
+                            const int win64[] = {RCX, RDX, 8, 9};
+                            const auto width = contract->parameters[index].widthBits;
+                            if (bitMask(width ? width : 64) & ~written[win64[index]])
+                                isArg[win64[index]] = true;
+                        }
                 }
                 for (int reg = 0; reg < 16; ++reg)
                     written[reg] |= effects.mustWrites[reg];
@@ -2165,7 +2310,263 @@ struct Analyzer {
     struct Env {
         std::unordered_map<std::string, Val> v;
         StackState stack;
+        bool frameLive = false, stackLive = false, frameEstablished = false;
     };
+
+    const TypeDefinition* type(TypeId id) const {
+        auto found = typeIndex_.find(id); return found == typeIndex_.end() ? nullptr : found->second;
+    }
+    std::string typeName(TypeId id) const {
+        const auto* definition = type(id);
+        return definition ? RenderTypeIdentifier(definition->name) : "void";
+    }
+    bool signatureABI(const TypeDefinition& definition) const {
+        const std::string cc = lower(definition.callingConvention);
+        if (cc.empty()) return targetABI_ != DecompileABI::Unknown && targetABI_ != DecompileABI::Auto;
+        if (cc == "win64" || cc == "ms_abi") return !is32_ && targetABI_ == DecompileABI::Win64;
+        if (cc == "sysv64" || cc == "sysv_abi") return !is32_ && targetABI_ == DecompileABI::SysV64;
+        if (cc == "cdecl" || cc == "__cdecl") return is32_ && targetABI_ == DecompileABI::X86Cdecl;
+        if (cc == "stdcall" || cc == "__stdcall") return is32_ && targetABI_ == DecompileABI::X86Stdcall;
+        return false;
+    }
+    bool registerValueType(TypeId id) const {
+        const auto* definition = type(id);
+        if (!definition) return false;
+        if (definition->kind == TypeKind::Pointer)
+            return definition->sizeBytes == (is32_ ? 4u : 8u);
+        return (definition->kind == TypeKind::Integer || definition->kind == TypeKind::Enum) &&
+            definition->sizeBytes <= (is32_ ? 4u : 8u);
+    }
+    void seedType(const std::string& loc, TypeId id, const std::string& name, bool parameter) {
+        const auto* definition = type(id);
+        if (!definition) return;
+        const std::string nm = name.empty() ? nameOf(loc) : RenderTypeIdentifier(name);
+        name_[loc] = nm;
+        declaredTypes_[nm] = id;
+        Val value; value.expr = nm; value.reads = {nm}; value.deps = {loc};
+        value.widthBits = static_cast<uint16_t>(definition->sizeBytes * 8);
+        value.typeId = id;
+        if (definition->kind == TypeKind::Pointer && definition->sizeBytes == (is32_ ? 4u : 8u))
+            value.pointedType = definition->targetType;
+        entryTypes_[loc] = std::move(value);
+        if (parameter) { argName_[loc] = nm; explicitParameters_.insert(nm); }
+    }
+    void prepareTypes() {
+        if (!types_) return;
+        for (const auto& definition : types_->types) {
+            typeIndex_[definition.id] = &definition;
+            reservedNames_.insert(RenderTypeIdentifier(definition.name));
+            // Member identifiers have their own scope and may also name an argument role.
+        }
+        for (const auto& application : types_->functions) functionTypes_[application.address] = type(application.typeId);
+        for (const auto& application : types_->applications) {
+            globals_.push_back(&application); reservedNames_.insert(RenderTypeIdentifier(application.name));
+            if (dataRefFor) {
+                const std::string resolved = dataRefFor(application.address);
+                if (TypeIdentifierValid(resolved)) reservedNames_.insert(RenderTypeIdentifier(resolved));
+            }
+        }
+        std::sort(globals_.begin(), globals_.end(), [](const auto* a, const auto* b) { return a->address < b->address; });
+        for (const auto& annotation : types_->variables) if (annotation.functionAddress == g.funcStart) {
+            reservedNames_.insert(RenderTypeIdentifier(annotation.name)); scopedNames_.insert(RenderTypeIdentifier(annotation.name));
+            if (annotation.kind == TypeVariableKind::FrameRelative) frameVariables_.push_back(&annotation);
+            else if (annotation.kind == TypeVariableKind::StackRelative) stackVariables_.push_back(&annotation);
+        }
+        auto order = [](const auto* a, const auto* b) { return a->offset < b->offset; };
+        std::sort(frameVariables_.begin(), frameVariables_.end(), order);
+        std::sort(stackVariables_.begin(), stackVariables_.end(), order);
+        signature_ = functionType(g.funcStart);
+        if (signature_) {
+            for (const auto& parameter : signature_->parameters) {
+                reservedNames_.insert(RenderTypeIdentifier(parameter.name)); scopedNames_.insert(RenderTypeIdentifier(parameter.name));
+            }
+            // Explicit ABI names also make a raw image's signature usable.
+            const std::string cc = lower(signature_->callingConvention);
+            if (!is32_ && (cc == "win64" || cc == "ms_abi")) targetABI_ = DecompileABI::Win64;
+            else if (!is32_ && (cc == "sysv64" || cc == "sysv_abi")) targetABI_ = DecompileABI::SysV64;
+            else if (is32_ && (cc == "cdecl" || cc == "__cdecl")) targetABI_ = DecompileABI::X86Cdecl;
+            else if (is32_ && (cc == "stdcall" || cc == "__stdcall")) targetABI_ = DecompileABI::X86Stdcall;
+            if (is32_ && !g.blocks.empty()) {
+                // Prove the ordinary x86 frame anchor before binding [ebp+8]
+                // to entry argument one. Arbitrary EBP/SP copies grant no ABI
+                // identity, and SP-relative bindings expire after adjustment.
+                unsigned stage = 0;
+                for (const auto& instruction : g.blocks.front().insns) {
+                    const auto mnemonic = lower(instruction.mnemonic);
+                    if (mnemonic == "nop" || mnemonic == "endbr32") continue;
+                    std::vector<Operand> operands;
+                    if (!decodeOperands(instruction, operands, targetArch_)) break;
+                    if (stage == 0 && mnemonic == "push" && operands.size() == 1 && operands[0].kind == OK::Reg &&
+                        operands[0].reg.canon == RBP && operands[0].reg.width == 4) { stage = 1; continue; }
+                    if (stage == 1 && mnemonic == "mov" && operands.size() == 2 && operands[0].kind == OK::Reg &&
+                        operands[1].kind == OK::Reg && operands[0].reg.canon == RBP && operands[0].reg.width == 4 &&
+                        operands[1].reg.canon == RSP && operands[1].reg.width == 4) x86StandardFrame_ = true;
+                    break;
+                }
+            }
+        }
+    }
+    void seedAnnotations() {
+        if (!types_) return;
+        for (auto& binding : argName_) {
+            inferredParameterLocs_[binding.second] = binding.first;
+            if (authoredDisplayNames_.count(binding.second)) {
+                std::string renamed = "arg_" + binding.second;
+                while (reservedNames_.count(renamed)) renamed += "_";
+                reservedNames_.insert(renamed); binding.second = renamed;
+            }
+        }
+        if (signature_) {
+            argName_.clear(); argCount_ = 0;
+            for (const auto& parameter : signature_->parameters) explicitParameters_.insert(RenderTypeIdentifier(parameter.name));
+            if (signatureABI(*signature_) && !is32_) {
+                const int win64[] = { RCX, RDX, 8, 9 };
+                const int sysv[] = { RDI, RSI, RDX, RCX, 8, 9 };
+                const int* regs = targetABI_ == DecompileABI::SysV64 ? sysv : win64;
+                const size_t count = targetABI_ == DecompileABI::SysV64 ? 6 : 4;
+                // Floating point and aggregates use different ABI allocation
+                // classes. Stop rather than guessing later argument locations.
+                for (size_t i = 0; i < signature_->parameters.size() && i < count; ++i) {
+                    const auto& parameter = signature_->parameters[i];
+                    if (!registerValueType(parameter.typeId)) break;
+                    seedType(regLoc(regs[i]), parameter.typeId, parameter.name, true);
+                }
+            }
+        }
+        for (const auto& annotation : types_->variables) {
+            if (annotation.functionAddress != g.funcStart || annotation.kind != TypeVariableKind::EntryRegister) continue;
+            RegInfo reg;
+            const auto* definition = type(annotation.typeId);
+            if (!lookupReg(annotation.registerName, reg) || reg.canon < 0 || !definition ||
+                reg.high8 || definition->sizeBytes != static_cast<uint64_t>(reg.width) ||
+                reg.width > (is32_ ? 4 : 8) || !registerValueType(annotation.typeId)) continue;
+            const std::string loc = regLoc(reg.canon);
+            if (entryTypes_.count(loc)) continue; // the explicit parameter is already authoritative
+            const bool parameter = argName_.count(loc) != 0;
+            seedType(loc, annotation.typeId, annotation.name, parameter);
+        }
+    }
+    // Only exact complete fields resolve. Padding, unions, partial reads and
+    // dynamic array indexes retain their original memory expression.
+    bool memberAt(TypeId id, uint64_t offset, uint64_t width, std::string& path,
+                  TypeId& result, unsigned depth = 0) const {
+        const auto* definition = type(id);
+        if (!definition || depth > 32 || offset >= definition->sizeBytes ||
+            width > definition->sizeBytes - offset) return false;
+        if (!offset && width == definition->sizeBytes && registerValueType(id)) {
+            result = id; return true;
+        }
+        if (definition->kind == TypeKind::Structure) {
+            for (const auto& field : definition->fields) {
+                if (offset < field.offsetBytes) continue;
+                std::string nested; TypeId nestedType = 0;
+                if (memberAt(field.typeId, offset - field.offsetBytes, width, nested, nestedType, depth + 1)) {
+                    path = "." + RenderTypeIdentifier(field.name) + nested; result = nestedType; return true;
+                }
+            }
+        } else if (definition->kind == TypeKind::Array) {
+            const auto* element = type(definition->targetType);
+            if (element && element->sizeBytes && offset / element->sizeBytes < definition->count) {
+                std::string nested;
+                if (memberAt(element->id, offset % element->sizeBytes, width, nested, result, depth + 1)) {
+                    path = "[" + std::to_string(offset / element->sizeBytes) + "]" + nested; return true;
+                }
+            }
+        }
+        return false;
+    }
+    std::string globalExpression(const TypeApplication& application) {
+        // The caller's data resolver includes authoritative project renames.
+        // Ignore string literals here: this is an explicit typed storage name.
+        const std::string resolved = dataRefFor ? dataRefFor(application.address) : std::string();
+        std::string name = !resolved.empty() && resolved.front() != '"' ? resolved : application.name;
+        if (TypeIdentifierValid(name)) name = RenderTypeIdentifier(name);
+        else if (!safeDataRefIdentifier(name)) return "symbol_ref(" + quotedDataRef(name) + ")";
+        bool shadowed = scopedNames_.count(name) != 0;
+        for (const auto& parameter : argName_) shadowed |= parameter.second == name;
+        if (shadowed) return "global_ref(" + quotedDataRef(name) + ")";
+        return name;
+    }
+    bool typedMemory(Env& e, const Operand& op, std::string& expression, TypeId& result,
+                     std::set<std::string>& reads, std::set<std::string>& deps) {
+        if (!types_ || op.kind != OK::Mem || op.mem.hasIndex) return false;
+        const uint64_t width = static_cast<uint64_t>(op.mem.width);
+        uint64_t address = 0;
+        if (constantAddress(op, address)) {
+            auto found = std::upper_bound(globals_.begin(), globals_.end(), address,
+                [](uint64_t value, const auto* application) { return value < application->address; });
+            if (found != globals_.begin()) {
+                const auto& application = **std::prev(found);
+                std::string path;
+                if (memberAt(application.typeId, address - application.address, width, path, result)) {
+                    expression = globalExpression(application) + path; deps.insert("MEM"); return true;
+                }
+            }
+            return false;
+        }
+        if (!op.mem.baseReg || op.mem.ripRel) return false;
+        if (op.mem.baseCanon == RBP || op.mem.baseCanon == RSP) {
+            const bool frame = op.mem.baseCanon == RBP;
+            const bool anchor = frame ? e.frameLive && e.frameEstablished : e.stackLive;
+            if (anchor && is32_ && signature_ && signatureABI(*signature_) &&
+                (!frame || (x86StandardFrame_ && e.frameEstablished))) {
+                int64_t displacement = frame ? 8 : 4;
+                for (const auto& parameter : signature_->parameters) {
+                    if (!registerValueType(parameter.typeId)) break;
+                    const auto* definition = type(parameter.typeId);
+                    if (op.mem.disp == displacement && definition->sizeBytes == width) {
+                        expression = RenderTypeIdentifier(parameter.name); result = parameter.typeId;
+                        reads.insert(expression); deps.insert("MEM"); return true;
+                    }
+                    displacement += 4;
+                }
+            }
+            const auto& variables = frame ? frameVariables_ : stackVariables_;
+            auto found = std::upper_bound(variables.begin(), variables.end(), op.mem.disp,
+                [](int64_t value, const auto* annotation) { return value < annotation->offset; });
+            if (anchor && found != variables.begin()) {
+                const auto& annotation = **std::prev(found);
+                const uint64_t relative = static_cast<uint64_t>(op.mem.disp) - static_cast<uint64_t>(annotation.offset);
+                std::string path;
+                if (memberAt(annotation.typeId, relative, width, path, result)) {
+                    const std::string name = annotation.name.empty() ? nameOf("typed:" +
+                        std::to_string(static_cast<int>(annotation.kind)) + ":" + std::to_string(annotation.offset)) : RenderTypeIdentifier(annotation.name);
+                    expression = name + path; reads.insert(name); deps.insert("MEM");
+                    declaredTypes_[name] = annotation.typeId;
+                    return true;
+                }
+            }
+        }
+        auto base = e.v.find(regLoc(op.mem.baseCanon));
+        if (base == e.v.end() || !base->second.pointedType || op.mem.disp < 0 ||
+            base->second.widthBits != (is32_ ? 32 : 64)) return false;
+        std::string path;
+        if (!memberAt(base->second.pointedType, static_cast<uint64_t>(op.mem.disp), width, path, result)) return false;
+        const std::string root = renderLoc(e, regLoc(op.mem.baseCanon), reads, deps);
+        if (base->second.typeId) declaredTypes_[nameOf(regLoc(op.mem.baseCanon))] = base->second.typeId;
+        if (path.empty()) expression = "*(" + root + ")";
+        else if (path.front() == '.') expression = (safeDataRefIdentifier(root) ? root : "(" + root + ")") + "->" + path.substr(1);
+        else expression = "(" + root + ")" + path;
+        deps.insert("MEM");
+        return true;
+    }
+    Val operandType(Env& e, const Operand& op) {
+        Val result;
+        if (op.kind == OK::Reg && op.reg.canon >= 0 && !op.reg.high8) {
+            auto found = e.v.find(regLoc(op.reg.canon));
+            if (found != e.v.end() && found->second.widthBits == op.reg.width * 8) {
+                result.typeId = found->second.typeId; result.pointedType = found->second.pointedType;
+            }
+        } else if (op.kind == OK::Mem) {
+            std::string expression; std::set<std::string> reads, deps;
+            if (typedMemory(e, op, expression, result.typeId, reads, deps)) {
+                const auto* definition = type(result.typeId);
+                if (definition && definition->kind == TypeKind::Pointer && definition->sizeBytes == (is32_ ? 4u : 8u))
+                    result.pointedType = definition->targetType;
+            }
+        }
+        return result;
+    }
 
     DataFlowExpressionId typedAddress(const Operand& op) {
         if (!typedActive_ || op.kind != OK::Mem) return 0;
@@ -2223,12 +2624,191 @@ struct Analyzer {
         return 0;
     }
 
+    std::string bindingLocation(const TypeBinding& binding) const {
+        if (binding.kind == TypeBindingKind::Argument) {
+            if (targetABI_ == DecompileABI::Unknown) return {};
+            unsigned index = static_cast<unsigned>(std::stoul(binding.location));
+            if (index <= parameterLocations_.size() && !parameterLocations_[index - 1].empty()) return parameterLocations_[index - 1];
+            const int win64[] = {RCX, RDX, 8, 9};
+            const int sysv[] = {RDI, RSI, RDX, RCX, 8, 9};
+            if (!is32_) {
+                const unsigned count = targetABI_ == DecompileABI::SysV64 ? 6 : 4;
+                if (index <= count) return regLoc((targetABI_ == DecompileABI::SysV64 ? sysv : win64)[index - 1]);
+                return {}; // stack arguments need a proved frame model
+            }
+            const unsigned registers = targetABI_ == DecompileABI::X86Thiscall ? 1 : targetABI_ == DecompileABI::X86Fastcall ? 2 : 0;
+            if (index <= registers) return regLoc(index == 1 ? RCX : RDX);
+            const std::string original = "a" + std::to_string(index);
+            for (const auto& item : argName_) if (item.second == original) return item.first;
+            // Only use EBP if a real frame establishment is decoded.
+            bool framed = false;
+            for (const auto& in : g.blocks.front().insns) {
+                std::vector<Operand> operands;
+                if (lower(in.mnemonic) == "mov" && decodeOperands(in, operands, targetArch_) && operands.size() == 2 &&
+                    operands[0].kind == OK::Reg && operands[1].kind == OK::Reg &&
+                    operands[0].reg.canon == RBP && operands[1].reg.canon == RSP) framed = true;
+            }
+            return "k:" + std::to_string(framed ? RBP : RSP) + ":" + std::to_string((framed ? 8 : 4) + (index - registers - 1) * 4);
+        }
+        if (binding.kind == TypeBindingKind::RegisterValue) {
+            RegInfo reg;
+            if (lookupReg(lower(binding.location), reg) && reg.canon >= 0 && reg.width >= 4) return regLoc(reg.canon);
+        }
+        if (binding.kind == TypeBindingKind::StackLocal) {
+            const size_t colon = binding.location.find(':');
+            if (colon != std::string::npos) {
+                RegInfo reg; const auto prefix = lower(binding.location.substr(0, colon));
+                if (lookupReg(prefix, reg) && (reg.canon == RBP || reg.canon == RSP))
+                    return "k:" + std::to_string(reg.canon) + CanonicalTypeBindingLocation(binding).substr(3);
+            }
+        }
+        return {};
+    }
+
+    void applyBindings(Env& env, uint64_t va, bool entry) {
+        if (!types_) return;
+        if (entry) if (const auto* signature = functionType(g.funcStart)) {
+            for (size_t i = 0; i < signature->parameters.size() && i < 64; ++i) {
+                const auto& parameter = signature->parameters[i];
+                TypeBinding binding; binding.kind = TypeBindingKind::Argument; binding.location = std::to_string(i + 1);
+                const std::string loc = bindingLocation(binding);
+                const auto* type = typeFor(parameter.typeId);
+                if (loc.empty() || !type || (type->kind != TypeKind::Integer && type->kind != TypeKind::Enum && type->kind != TypeKind::Pointer) ||
+                    type->sizeBytes > (is32_ ? 4u : 8u)) continue;
+                Val value; value.expr = parameter.name; value.reads = {parameter.name}; value.deps = {loc};
+                value.typeId = type->id; value.widthBits = static_cast<uint16_t>((std::min)(type->sizeBytes * 8, uint64_t{64}));
+                value.origins = {va};
+                for (const auto& b : types_->bindings) if (b.functionVA == g.funcStart && b.kind == TypeBindingKind::Signature) value.bindingId = b.id;
+                env.v[loc] = std::move(value);
+            }
+        }
+        const auto scoped = scopedBindings_.find(va);
+        if (!entry && scoped == scopedBindings_.end()) return;
+        const auto& candidates = entry ? entryBindings_ : scoped->second;
+        std::unordered_set<std::string> claimed, ambiguous;
+        for (const auto* candidate : candidates) {
+            const std::string location = bindingLocation(*candidate);
+            if (!location.empty() && !claimed.insert(location).second) ambiguous.insert(location);
+        }
+        for (const auto* candidate : candidates) {
+            const auto& binding = *candidate;
+            if (!TypeCodeIdentifierValid(binding.name)) continue;
+            const std::string loc = bindingLocation(binding);
+            if (loc.empty()) continue;
+            if (ambiguous.count(loc)) { env.v.erase(loc); continue; }
+            const auto* type = typeFor(binding.typeId);
+            if (!type || !type->sizeBytes) continue;
+            if (binding.kind == TypeBindingKind::RegisterValue) {
+                RegInfo reg;
+                if (!lookupReg(binding.location, reg) || reg.width > (is32_ ? 4 : 8) ||
+                    type->sizeBytes != static_cast<uint64_t>(reg.width)) continue;
+            }
+            Val value; value.expr = binding.name; value.reads = {binding.name}; value.deps = {loc};
+            value.typeId = binding.typeId; value.bindingId = binding.id;
+            value.widthBits = static_cast<uint16_t>((std::min)(type->sizeBytes * 8, uint64_t{64}));
+            value.origins = {va};
+            env.v[loc] = std::move(value);
+        }
+    }
+
+    struct TypedAccess {
+        std::string text;
+        TypeId typeId = 0;
+        FieldId fieldId = 0;
+        uint64_t bindingId = 0;
+        std::vector<uint64_t> origins;
+    };
+
+    TypedAccess resolveTypedAccess(Env& e, const Operand& op,
+                                  std::set<std::string>& reads, std::set<std::string>& deps) {
+        TypedAccess result;
+        if (!types_ || op.kind != OK::Mem || op.mem.width <= 0 || !exactFlatAddress(op.mem)) return result;
+        const TypeDefinition* type = nullptr;
+        uint64_t offset = 0;
+        uint64_t absolute = 0;
+        if (constantAddress(op, absolute)) {
+            auto position = std::upper_bound(globalTypes_.begin(), globalTypes_.end(), absolute,
+                [](uint64_t address, const auto* application) { return address < application->address; });
+            if (position != globalTypes_.begin()) {
+                const auto& application = **std::prev(position);
+                const auto* candidate = typeFor(application.typeId);
+                if (candidate && TypeCodeIdentifierValid(application.name) && absolute >= application.address && absolute - application.address < candidate->sizeBytes) {
+                    type = candidate; result.text = application.name; offset = absolute - application.address;
+                }
+            }
+        } else if (op.mem.baseReg && !op.mem.ripRel && op.mem.disp >= 0) {
+            auto found = e.v.find(regLoc(op.mem.baseCanon));
+            if (found == e.v.end() || !found->second.typeId) return {};
+            type = typeFor(found->second.typeId);
+            if (type && type->kind == TypeKind::Pointer) {
+                if (type->sizeBytes != (is32_ ? 4u : 8u) || found->second.widthBits != type->sizeBytes * 8) return {};
+                type = typeFor(type->targetType);
+            }
+            else if (type && type->kind != TypeKind::Structure && type->kind != TypeKind::Array) return {};
+            if (!type) return {};
+            result.text = renderLoc(e, regLoc(op.mem.baseCanon), reads, deps);
+            result.bindingId = found->second.bindingId; result.origins = found->second.origins;
+            offset = static_cast<uint64_t>(op.mem.disp);
+        }
+        if (!type) return {};
+        bool indexed = op.mem.hasIndex;
+        for (unsigned depth = 0; depth < 16; ++depth) {
+            if (type->kind == TypeKind::Union) return {}; // member identity must never be guessed
+            if (type->kind == TypeKind::Structure) {
+                const TypeField* field = nullptr;
+                for (const auto& candidate : type->fields) {
+                    const auto* fieldType = typeFor(candidate.typeId);
+                    if (fieldType && offset >= candidate.offsetBytes && offset - candidate.offsetBytes < fieldType->sizeBytes) {
+                        if (field) return {};
+                        field = &candidate;
+                    }
+                }
+                if (!field || !TypeCodeIdentifierValid(field->name)) return {};
+                result.text += "." + field->name; result.fieldId = field->id;
+                offset -= field->offsetBytes; type = typeFor(field->typeId); continue;
+            }
+            if (type->kind == TypeKind::Array) {
+                const auto* element = typeFor(type->targetType);
+                if (!element || !element->sizeBytes || offset >= type->sizeBytes) return {};
+                const uint64_t elementIndex = offset / element->sizeBytes;
+                std::string index = std::to_string(elementIndex);
+                if (indexed) {
+                    if (static_cast<uint64_t>(op.mem.scale) != element->sizeBytes) return {};
+                    index = renderLoc(e, regLoc(op.mem.idxCanon), reads, deps);
+                    if (elementIndex) index = "(" + index + " + " + std::to_string(elementIndex) + ")";
+                    indexed = false;
+                }
+                result.text += "[" + index + "]"; offset %= element->sizeBytes; type = element; continue;
+            }
+            if (indexed || offset || type->sizeBytes != static_cast<uint64_t>(op.mem.width) ||
+                !registerValueType(type->id)) return {};
+            result.typeId = type->id; return result;
+        }
+        return {};
+    }
+
+    std::string enumValue(TypeId id, const Operand& operand, const std::string& fallback) const {
+        if (!types_ || operand.kind != OK::Imm) return fallback;
+        const auto* type = typeFor(id);
+        if (!type || type->kind != TypeKind::Enum) return fallback;
+        const uint64_t mask = type->sizeBytes == 8 ? UINT64_MAX : (uint64_t{1} << (type->sizeBytes * 8)) - 1;
+        const TypeEnumValue* match = nullptr;
+        for (const auto& value : type->enumValues) if ((static_cast<uint64_t>(value.value) & mask) == (operand.imm.bits & mask)) {
+            if (match) return fallback;
+            match = &value;
+        }
+        return match && TypeCodeIdentifierValid(type->name) && TypeCodeIdentifierValid(match->name)
+            ? type->name + "." + match->name : fallback;
+    }
+
     // Render a tracked location (reg or stack slot) as a value expression.
     std::string renderLoc(Env& e, const std::string& loc, std::set<std::string>& reads, std::set<std::string>& deps) {
         auto it = e.v.find(loc);
         if (it != e.v.end()) {
             reads.insert(it->second.reads.begin(), it->second.reads.end());
             deps.insert(it->second.deps.begin(), it->second.deps.end());
+            if (it->second.partialCallResult && it->second.widthBits < (is32_ ? 32 : 64))
+                return "unknown_upper_bits(" + it->second.expr + ", " + std::to_string(it->second.widthBits) + ", " + (is32_ ? "32" : "64") + ")";
             return it->second.expr;
         }
         std::string nm = nameOf(loc);
@@ -2322,10 +2902,43 @@ struct Analyzer {
             case OK::Sym: return op.sym;
             case OK::Reg:
                 if (op.reg.canon < 0) { reads.insert(op.raw); return op.raw; }   // untracked reg (xmm/rip)
+                noteWidth(nameOf(regLoc(op.reg.canon)), op.reg.width);
+                if (const auto found = e.v.find(regLoc(op.reg.canon)); found != e.v.end() && found->second.partialCallResult &&
+                    static_cast<unsigned>(op.reg.width * 8 + (op.reg.high8 ? 8 : 0)) <= found->second.widthBits) {
+                    reads.insert(found->second.reads.begin(), found->second.reads.end());
+                    deps.insert(found->second.deps.begin(), found->second.deps.end());
+                    return found->second.expr;
+                }
                 return renderRegister(e, op.reg, reads, deps);
             case OK::Mem: {
+                std::string explicitText; TypeId explicitId = 0;
+                if (typedMemory(e, op, explicitText, explicitId, reads, deps)) {
+                    if (typedActive_) typed_->memoryDisplay(op.sourceIndex, explicitText, true);
+                    isMemLoad = true; return explicitText;
+                }
+                const auto typed = resolveTypedAccess(e, op, reads, deps);
+                if (!typed.text.empty()) {
+                    if (typedActive_) typed_->memoryDisplay(op.sourceIndex, typed.text, true);
+                    isMemLoad = true; deps.insert("MEM"); return typed.text;
+                }
                 std::string sloc;
-                if (stackLoc(op.mem, e.stack, sloc)) { noteWidth(nameOf(sloc), op.mem.width); return renderLoc(e, sloc, reads, deps); }
+                if (stackLoc(op.mem, e.stack, sloc)) {
+                    noteWidth(nameOf(sloc), op.mem.width);
+                    const auto tracked = e.v.find(sloc);
+                    if (hasExactCallContract_ && (tracked == e.v.end() || tracked->second.widthBits != op.mem.width * 8) &&
+                        (op.mem.width == 1 || op.mem.width == 2 || op.mem.width == 4 || op.mem.width == 8)) {
+                        // The callee can change an escaped stack buffer. A
+                        // retired local value is not a fresh memory read.
+                        const std::string base = nameOf(regLoc(op.mem.baseCanon));
+                        noteWidth(base, is32_ ? 4 : 8); reads.insert(base);
+                        deps.insert("MEM"); deps.insert(regLoc(op.mem.baseCanon)); isMemLoad = true;
+                        std::string address = base;
+                        if (op.mem.disp) address += (op.mem.disp < 0 ? " - " : " + ") + signedMagnitudeText(op.mem.disp);
+                        return "read_u" + std::to_string(op.mem.width * 8) + "(" + address + ")";
+                    }
+                    return renderLoc(e, sloc, reads, deps);
+                }
+
                 uint64_t address = 0;
                 if (constantAddress(op, address)) { // absolute/RIP-relative global or import slot
                     if (typedDataNameFor_) {
@@ -2382,12 +2995,40 @@ struct Analyzer {
     // register here was set since the last call (or must-reach from predecessors)
     // — strong evidence it is being passed. Each argument's reads are unioned into
     // `reads` so the value (incl. a string literal) survives DCE and folds in.
-    std::string renderCallArgs(Env& e, std::set<std::string>& reads) {
+    std::string renderCallArgs(Env& e, std::set<std::string>& reads, uint64_t calleeVA = 0, bool calleeValid = false) {
         if (typedActive_) typedArguments_.clear();
         if (!callArgs_) return "";
         std::vector<std::string> argv;
+        const TypeDefinition* prototype = types_ && calleeValid ? functionType(calleeVA) : nullptr;
+        DecompileABI callABI = targetABI_;
+        if (prototype) {
+            callABI = prototypeABI(*prototype, targetABI_);
+        } else if (is32_) callABI = DecompileABI::X86Cdecl; // a caller's thiscall ABI says nothing about its callee
+        const size_t limit = prototype ? (std::min)(prototype->parameters.size(), size_t{64}) : size_t{8};
+        if (prototype) {
+            bool supported = callABI != DecompileABI::Unknown;
+            for (const auto& parameter : prototype->parameters) {
+                const auto* type = typeFor(parameter.typeId);
+                supported &= type && (type->kind == TypeKind::Integer || type->kind == TypeKind::Enum || type->kind == TypeKind::Pointer) &&
+                    type->sizeBytes <= (is32_ ? 4u : 8u);
+            }
+            if (!supported) {
+                std::string unknown;
+                for (size_t i = 0; i < limit; ++i) {
+                    if (i) unknown += ", ";
+                    unknown += "unknown_argument(\"" + prototype->parameters[i].name + "\")";
+                }
+                return unknown; // floating/aggregate ABI transport is not modelled
+            }
+        }
         if (is32_) {
-            for (auto it = pendingPush_.rbegin(); it != pendingPush_.rend() && argv.size() < 8; ++it) {
+            const int registers = callABI == DecompileABI::X86Thiscall ? 1 : callABI == DecompileABI::X86Fastcall ? 2 : 0;
+            for (int i = 0; i < registers && argv.size() < limit; ++i) {
+                auto found = e.v.find(regLoc(i == 0 ? RCX : RDX));
+                if (found == e.v.end()) { argv.push_back("unknown_argument(\"" + prototype->parameters[argv.size()].name + "\")"); continue; }
+                argv.push_back(found->second.expr); reads.insert(found->second.reads.begin(), found->second.reads.end());
+            }
+            for (auto it = pendingPush_.rbegin(); it != pendingPush_.rend() && argv.size() < limit; ++it) {
                 argv.push_back(it->text);
                 if (typedActive_) typedArguments_.push_back(it->snapshot);
                 reads.insert(it->reads.begin(), it->reads.end());
@@ -2395,8 +3036,8 @@ struct Analyzer {
         } else {
             const int win64[4] = { RCX, RDX, 8, 9 };
             const int sysv64[6] = { RDI, RSI, RDX, RCX, 8, 9 };
-            const int* argRegs = targetABI_ == DecompileABI::SysV64 ? sysv64 : win64;
-            const int argRegCount = targetABI_ == DecompileABI::SysV64 ? 6 : 4;
+            const int* argRegs = callABI == DecompileABI::SysV64 ? sysv64 : win64;
+            const int argRegCount = callABI == DecompileABI::SysV64 ? 6 : 4;
             for (int k = 0; k < argRegCount; ++k) {
                 auto it = e.v.find(regLoc(argRegs[k]));
                 if (it == e.v.end() || it->second.expr.empty()) break;   // contiguity from rcx
@@ -2418,21 +3059,138 @@ struct Analyzer {
                 }
             }
         }
+        if (prototype) {
+            if (argv.size() > limit) argv.resize(limit);
+            while (argv.size() < limit) argv.push_back("unknown_argument(\"" + prototype->parameters[argv.size()].name + "\")");
+        }
         std::string s;
         for (size_t i = 0; i < argv.size(); ++i) { if (i) s += ", "; s += argv[i]; }
         return s;
     }
 
+    std::optional<DecompileCallContract> callContract(const Instruction& in) const {
+        if (!callArgs_ || !callContractFor_ || targetArch_ != Arch::X64 || targetABI_ != DecompileABI::Win64) return {};
+        auto contract = callContractFor_(in);
+        if (!contract || !TypeCodeIdentifierValid(contract->callableName) ||
+            !TypeCodeIdentifierValid(contract->resultName) || contract->parameters.size() > 16 ||
+            (contract->resultWidthBits != 32 && contract->resultWidthBits != 64)) return {};
+        for (auto& parameter : contract->parameters) {
+            if (!TypeCodeIdentifierValid(parameter.name) ||
+                (parameter.widthBits != 8 && parameter.widthBits != 16 && parameter.widthBits != 32 && parameter.widthBits != 64)) return {};
+            if (parameter.pointee) {
+                const auto& pointed = *parameter.pointee;
+                bool valid = parameter.widthBits == 64 && TypeCodeIdentifierValid(pointed.name) &&
+                    (pointed.widthBits == 8 || pointed.widthBits == 16 || pointed.widthBits == 32 || pointed.widthBits == 64) &&
+                    (pointed.access == DecompilePointeeAccess::Input || pointed.access == DecompilePointeeAccess::Output ||
+                     pointed.access == DecompilePointeeAccess::InputOutput) && pointed.conditions.size() <= 16;
+                for (const auto& condition : pointed.conditions)
+                    if (condition.parameterIndex >= contract->parameters.size()) valid = false;
+                if (!valid) parameter.pointee.reset();
+            }
+        }
+        return contract;
+    }
+
+    std::string callRoleName(uint64_t va, size_t parameter, const std::string& role) {
+        const auto key = std::make_pair(va, parameter);
+        const auto found = callRoleNames_.find(key);
+        if (found != callRoleNames_.end()) return found->second;
+        std::string name = role; size_t suffix = 2;
+        while (reservedNames_.count(name) || generatedRoleNames_.count(name) || width_.count(name))
+            name = role + "_" + std::to_string(suffix++);
+        generatedRoleNames_.insert(name); callRoleNames_.emplace(key, name); return name;
+    }
+
+    // Exact API contracts fix arity and transport. Every parameter is handled
+    // independently, so an unknown RDX cannot hide valid R8/R9/stack arguments.
+    // Generated aliases capture values at the call instruction and never rename
+    // registers or analyst identities throughout the function.
+    std::string renderContractArgs(Env& e, std::set<std::string>& reads,
+                                   const DecompileCallContract& contract, std::vector<Stmt>& out) {
+        if (typedActive_) typedArguments_.clear();
+        const int registers[] = {RCX, RDX, 8, 9};
+        std::string args;
+        for (size_t index = 0; index < contract.parameters.size(); ++index) {
+            const auto& parameter = contract.parameters[index];
+            auto found = e.v.end();
+            if (index < 4) found = e.v.find(regLoc(registers[index]));
+            else if (e.stack.rspKnown) {
+                int64_t offset = 0;
+                if (addStackOffset(e.stack.rspDelta, static_cast<int64_t>(0x20 + (index - 4) * 8), offset)) {
+                    for (auto item = e.v.begin(); item != e.v.end(); ++item) {
+                        StackSlot slot;
+                        if (parseStackLoc(item->first, slot) && slot.epoch == e.stack.rspEpoch &&
+                            slot.generation == e.stack.memoryEpoch && slot.offset == offset &&
+                            slot.width * 8 >= parameter.widthBits) { found = item; break; }
+                    }
+                }
+            }
+            std::string expression = "unknown_argument(" + quotedDataRef(parameter.name) + ")";
+            std::set<std::string> argumentReads;
+            if (found != e.v.end() && !found->second.expr.empty() && found->second.widthBits >= parameter.widthBits) {
+                expression = found->second.expr;
+                argumentReads = found->second.reads;
+                if (found->second.widthBits > parameter.widthBits)
+                    expression = "(uint" + std::to_string(parameter.widthBits) + "_t)(" + expression + ")";
+            }
+            if (typedActive_) {
+                if (index < 4) {
+                    typedArguments_.push_back(typed_->registerArgument(
+                        implicitRegisterSlice(registers[index], registerStorageBits()),
+                        parameter.widthBits, parameter.name));
+                } else {
+                    DataFlowSnapshotUse use;
+                    use.widthBits = parameter.widthBits;
+                    if (found != e.v.end() && found->second.widthBits >= parameter.widthBits) {
+                        StackSlot slot;
+                        if (parseStackLoc(found->first, slot) && !found->second.typedStores.empty()) {
+                            use.kind = DataFlowSnapshotUse::Kind::Stack;
+                            use.widthBits = static_cast<uint16_t>(slot.width * 8);
+                            use.stack = {slot.epoch,slot.generation,slot.offset,slot.width,true};
+                            const auto& operation = typed_->model.operations[typed_->current()];
+                            use.memory = typed_->model.ir->blocks[operation.block].operations[operation.instruction].memoryInput;
+                            use.stores = found->second.typedStores;
+                            use.predecessors = found->second.typedPredecessors;
+                            reads.insert(nameOf(found->first));
+                        }
+                    }
+                    use.role = parameter.name;
+                    typedArguments_.push_back(typed_->snapshot(std::move(use)));
+                }
+            }
+            const auto alias = callRoleName(currentInstruction_->address, index, parameter.name);
+            width_[alias] = parameter.widthBits / 8;
+            Stmt statement; statement.dst = alias; statement.text = alias + " = " + expression + ";";
+            statement.reads.assign(argumentReads.begin(), argumentReads.end());
+            appendStatement(out, std::move(statement));
+            reads.insert(alias);
+            if (!args.empty()) args += ", "; args += alias;
+        }
+        return args;
+    }
+
     // Invalidate cached values when something they depend on changes.
     void killDep(Env& e, const std::string& dep) {
         for (auto it = e.v.begin(); it != e.v.end();) {
-            if (it->second.deps.count(dep)) it = e.v.erase(it); else ++it;
+            if (!it->second.deps.count(dep)) { ++it; continue; }
+            // A copied/loaded pointer is a value in its destination register.
+            // Mutating the source invalidates the inlined expression, but not
+            // that captured register's type. Materialize its own definition so
+            // DCE retains the snapshot (including across calls/memory writes).
+            if (it->first != dep && it->first.rfind("r", 0) == 0 && it->second.pointedType) {
+                const std::string name = nameOf(it->first);
+                it->second.expr = name; it->second.reads = {name}; it->second.deps = {it->first};
+                ++it;
+            } else it = e.v.erase(it);
         }
     }
     void killMemory(Env& e) { killDep(e, "MEM"); }
     // A write through a computed pointer (or a call) may alias a tracked stack
     // slot, so conservatively drop all cached stack-slot values.
     void killStackSlots(Env& e) {
+        std::vector<std::string> removed;
+        for (const auto& item : e.v) if (item.first.rfind("k:", 0) == 0) removed.push_back(item.first);
+        for (const auto& loc : removed) killDep(e, loc);
         for (auto it = e.v.begin(); it != e.v.end();)
             if (it->first.rfind("k:", 0) == 0) it = e.v.erase(it); else ++it;
     }
@@ -2559,6 +3317,22 @@ struct Analyzer {
         Env e = inEnv;
         typedActive_ = typed_ && !dry;
         if (typedActive_) typed_->model.stackBlocks[bi] = {e.stack.memoryEpoch, e.stack.memoryEpoch, true};
+        if (bi == 0 && (callContractFor_ || immutableGeneratedArguments_)) for (const auto& argument : argName_) {
+            Val value; value.expr = argument.second; value.reads = {argument.second}; value.deps = {argument.first};
+            value.widthBits = static_cast<uint16_t>(is32_ ? 32 : 64); e.v[argument.first] = std::move(value);
+        }
+        if (bi == 0) applyBindings(e, g.funcStart, true);
+        if (bi == 0 && immutableGeneratedArguments_) for (const auto& argument : argName_) {
+            if (authoredDisplayNames_.count(argument.second)) continue;
+            const std::string storage = nameOf(argument.first);
+            noteWidth(storage, is32_ ? 4 : 8); markAssigned(storage);
+            Stmt capture; capture.dst = storage; capture.text = storage + " = " + argument.second + ";";
+            capture.reads = {argument.second}; out.push_back(std::move(capture));
+        }
+        if (bi == 0 && types_ && !entryReentered_) {
+            e.frameLive = e.stackLive = true;
+            for (const auto& entry : entryTypes_) e.v[entry.first] = entry.second;
+        }
         FlagState fl;
         pendingPush_.clear();   // x86 pushed-arg accumulator is per-block
 
@@ -2592,6 +3366,7 @@ struct Analyzer {
             const IntermediateOperation& effects = blockOperations_[bi][k];
             currentInstruction_ = &in;
             fl.setSource(in.address);
+            applyBindings(e, in.address, false);
             const std::string m = lower(in.mnemonic);
             std::vector<Operand> operands;
             const bool operandsDecoded = decodeOperands(in, operands, is32_ ? Arch::X86 : Arch::X64);
@@ -2601,6 +3376,55 @@ struct Analyzer {
             const bool okA = operandsDecoded && !operands.empty() && (da = operands[0], true);
             const bool okB = two && (sb = operands[1], true);
             const bool okThird = threeImul && (third = operands[2], true);
+            if (callContractFor_ && !InstructionIsCall(in)) {
+                bool frameWritten = false;
+                for (const auto& written : effects.registersWritten) {
+                    RegInfo reg; if (lookupReg(written, reg) && (reg.canon == RSP || reg.canon == RBP)) frameWritten = true;
+                }
+                if (effects.unknownRegisterEffects) frameWritten = true;
+                if (frameWritten) { killStackSlots(e); fl.invalidateDependencyPrefix("k:"); }
+            }
+
+            // Keep behavior evidence before mutation and before presentation DCE.
+            // An analyst binding names the object; the decoder proves only the
+            // access, width and operation. Dynamic indices remain dynamic.
+            if (!dry && operandsDecoded && !in.typedOperands.empty() && !in.isRepString && behaviors_.size() < kMaxBehaviorFactsPerFunction) {
+                const bool repeated = std::any_of(in.prefixes.begin(), in.prefixes.end(), [](InstructionPrefix prefix) {
+                    return prefix == InstructionPrefix::Rep || prefix == InstructionPrefix::Repe || prefix == InstructionPrefix::Repne;
+                });
+                for (size_t oi = 0; oi < operands.size() && behaviors_.size() < kMaxBehaviorFactsPerFunction; ++oi) {
+                    const Operand& operand = operands[oi];
+                    if (repeated || operand.kind != OK::Mem || m == "lea" || oi >= in.typedOperands.size()) continue;
+                    const bool operandReads = OperandReads(in.typedOperands[oi].access);
+                    const bool operandWrites = OperandWrites(in.typedOperands[oi].access);
+                    if (!operandReads && !operandWrites) continue;
+                    std::set<std::string> reads, deps;
+                    const auto typed = resolveTypedAccess(e, operand, reads, deps);
+                    if (typed.text.empty()) continue;
+                    BehaviorFact fact; fact.functionVA = g.funcStart; fact.instructionVA = in.address; fact.instructionValid = true;
+                    fact.fieldId = typed.fieldId; fact.typeId = typed.typeId; fact.bindingId = typed.bindingId;
+                    fact.subject = typed.text; fact.contributingVAs = typed.origins;
+                    fact.contributingVAs.push_back(in.address);
+                    fact.evidence = "Analyst-authored object/field identity; decoder-matched access width and address expression. Array index bounds and runtime execution are not inferred.";
+                    if (oi == 0 && (m == "mov" || m == "movabs")) fact.operation = BehaviorFieldOperation::Assign;
+                    else if (oi == 0 && (m == "add" || m == "inc")) fact.operation = BehaviorFieldOperation::Increase;
+                    else if (oi == 0 && (m == "sub" || m == "dec")) fact.operation = BehaviorFieldOperation::Decrease;
+                    else if (m == "cmp") fact.operation = BehaviorFieldOperation::Compare;
+                    else if (m == "test") fact.operation = BehaviorFieldOperation::Test;
+                    else if (oi == 0 && m == "or") fact.operation = BehaviorFieldOperation::SetBits;
+                    else if (oi == 0 && m == "and") fact.operation = BehaviorFieldOperation::ClearBits;
+                    else fact.operation = BehaviorFieldOperation::Read;
+                    const bool changesValue = fact.operation == BehaviorFieldOperation::Assign || fact.operation == BehaviorFieldOperation::Increase ||
+                        fact.operation == BehaviorFieldOperation::Decrease || fact.operation == BehaviorFieldOperation::SetBits || fact.operation == BehaviorFieldOperation::ClearBits;
+                    if ((changesValue && !operandWrites) || (!changesValue && !operandReads)) continue;
+                    if (two && oi == 0) {
+                        bool load = false;
+                        fact.value = renderRValue(e, sb, reads, deps, load);
+                        if (m == "mov" || m == "movabs" || m == "cmp") fact.value = enumValue(typed.typeId, sb, fact.value);
+                    } else if (m == "inc" || m == "dec") fact.value = "1";
+                    behaviors_.push_back(std::move(fact));
+                }
+            }
 
             DataFlowExpressionId flagLeft = 0, flagRight = 0;
             if (typedActive_ && okA && (m == "cmp" || m == "test" || m == "add" || m == "sub" ||
@@ -2637,6 +3461,34 @@ struct Analyzer {
                 ~StackCommit() { if (active) current = after; }
             } stackCommit { e.stack, stackAfter, commitStackAfter };
 
+            // A typed storage binding is meaningful only while its address
+            // anchor remains valid. Do this before any dispatch/early return.
+            auto baseMutation = [&](int base) {
+                if (base == RSP) e.stackLive = false;
+                else if (base == RBP) {
+                    const bool initialFrame = !e.frameEstablished && e.frameLive && m == "mov" &&
+                        okA && okB && da.kind == OK::Reg && sb.kind == OK::Reg &&
+                        da.reg.width == (is32_ ? 4 : 8) && sb.reg.canon == RSP && sb.reg.width == da.reg.width;
+                    if (initialFrame) e.frameEstablished = true;
+                    else e.frameLive = false;
+                }
+            };
+            if (types_) {
+                bool frameWritten = m == "leave", stackWritten = m == "push" || m == "pop" || m == "leave";
+                for (const auto& written : effects.registersWritten) {
+                    RegInfo reg;
+                    if (lookupReg(written, reg) && m != "call") {
+                        frameWritten |= reg.canon == RBP; stackWritten |= reg.canon == RSP;
+                    }
+                }
+                bool writesA = false, readsA = false; classifyDst(m, writesA, readsA);
+                if (writesA && okA && da.kind == OK::Reg) {
+                    frameWritten |= da.reg.canon == RBP; stackWritten |= da.reg.canon == RSP;
+                }
+                if (frameWritten) baseMutation(RBP);
+                if (stackWritten) baseMutation(RSP);
+            }
+
             // Destination location id (tracked reg or stack slot), if any.
             auto dstLoc = [&](const Operand& d, std::string& loc, int& width) -> bool {
                 if (d.kind == OK::Reg && d.reg.canon >= 0) {
@@ -2660,26 +3512,62 @@ struct Analyzer {
                 if (typedActive_) typed_->pending(DataFlowPendingKind::Memory);
                 StackSlot written;
                 if (parseStackLoc(loc, written)) {
+                    if (callContractFor_) {
+                        // Independent frame roots have no proved disjointness.
+                        // Preserve only ranges related to this write's root.
+                        bool uncertainAlias = false;
+                        for (const auto& fact : e.v) {
+                            StackSlot existing;
+                            if (parseStackLoc(fact.first, existing) && existing.epoch != written.epoch)
+                                uncertainAlias = true;
+                        }
+                        if (uncertainAlias) killStackSlots(e);
+                    }
                     killStackRange(e, written, fl);
                     loc = stackLoc(written);
                 }
                 std::string nm = nameOf(loc);
                 noteWidth(nm, width); markAssigned(nm);
+                const bool visibleStackWrite = hasExactCallContract_ && loc.rfind("k:", 0) == 0 &&
+                    da.kind == OK::Mem && da.mem.baseReg && (width == 1 || width == 2 || width == 4 || width == 8);
+                std::string storedExpr = rhsExpr;
+                if (visibleStackWrite && width < 8) {
+                    BitPattern constant;
+                    const bool isConstant = parseImm(rhsExpr, constant) || tryFoldConst(rhsExpr, static_cast<uint16_t>(width * 8), constant);
+                    storedExpr = isConstant ? immText(makeBits(constant.bits, static_cast<uint16_t>(width * 8), false)) :
+                        narrowRegisterValue(static_cast<uint16_t>(width * 8), rhsExpr);
+                }
+                std::string stackBase, stackAddress;
+                if (visibleStackWrite) {
+                    // Use current physical frame storage, rather than a stale
+                    // propagated pre-adjustment expression for RSP/RBP.
+                    stackBase = nameOf(regLoc(da.mem.baseCanon));
+                    noteWidth(stackBase, is32_ ? 4 : 8);
+                    stackAddress = stackBase;
+                    if (da.mem.disp) stackAddress += (da.mem.disp < 0 ? " - " : " + ") + signedMagnitudeText(da.mem.disp);
+                    killMemory(e); fl.invalidateDependency("MEM");
+                }
                 fl.invalidateDependency(loc);              // preserved flags may print this old value
                 killDep(e, loc);                          // invalidate anything depending on this loc
-                Stmt s; s.dst = nm; s.text = nm + " = " + rhsExpr + ";";
+                Stmt s; s.dst = nm; s.text = nm + " = " + storedExpr + ";";
                 // A stack slot's width is its complete identity. A byte/word
                 // store is not a partial write of some invented wider local.
                 if (BitPattern cv; tryFoldConst(rhsExpr, static_cast<uint16_t>(width * 8), cv))
                     s.text += " /* = " + immText(cv) + " */";
                 s.reads.assign(rd.begin(), rd.end());
                 appendStatement(out, std::move(s));
-                if (dp.count(loc) || rd.count(nm)) {
+                if (visibleStackWrite) {
+                    const std::string bits = std::to_string(width * 8);
+                    Stmt store; store.side = true;
+                    store.text = "write_u" + bits + "(" + stackAddress + ", (uint" + bits + "_t)" + nm + ");";
+                    store.reads = {stackBase, nm}; appendStatement(out, std::move(store));
+                }
+                if (dp.count(loc) || rd.count(nm) || (visibleStackWrite && dp.count("MEM"))) {
                     Val v; v.expr = nm; v.reads = { nm }; v.deps = { loc };
                     v.widthBits = static_cast<uint16_t>(width * 8);
                     e.v[loc] = std::move(v);
                 } else {
-                    Val v; v.expr = rhsExpr; v.reads = rd; v.deps = dp;
+                    Val v; v.expr = storedExpr; v.reads = rd; v.deps = dp;
                     v.widthBits = static_cast<uint16_t>(width * 8);
                     e.v[loc] = std::move(v);
                 }
@@ -2754,6 +3642,9 @@ struct Analyzer {
             };
             auto emitStore = [&](const Operand& d, const std::string& rhsExpr, std::set<std::string>& rd) {
                 if (typedActive_) typed_->store(typedMemory(d, e.stack, false, true), typedRhs_);
+                const auto field = resolveTypedAccess(e, d, rd, deps);
+                std::string typedName; TypeId typedId = 0;
+                typedMemory(e, d, typedName, typedId, rd, deps);
                 std::string addr = renderAddr(e, d.mem, rd, deps);
                 Stmt s; s.side = true; s.text = "*(" + addr + ") = " + rhsExpr + ";";
                 uint64_t absolute = 0;
@@ -2761,6 +3652,13 @@ struct Analyzer {
                     const std::string name = typedDataNameFor_(absolute, static_cast<uint16_t>(d.mem.width * 8));
                     if (typedActive_ && !name.empty()) typed_->memoryDisplay(d.sourceIndex, name, true);
                     if (!name.empty()) s.text = name + " = " + rhsExpr + ";";
+                }
+                const std::string display = !typedName.empty() ? typedName : field.text;
+                if (!display.empty()) {
+                    const std::string value = (m == "mov" || m == "movabs") ?
+                        enumValue(field.typeId ? field.typeId : typedId, sb, rhsExpr) : rhsExpr;
+                    s.text = display + " = " + value + ";";
+                    if (typedActive_) typed_->memoryDisplay(d.sourceIndex, display, true);
                 }
                 s.reads.assign(rd.begin(), rd.end());
                 appendStatement(out, std::move(s));
@@ -2915,7 +3813,31 @@ struct Analyzer {
                 continue;
             }
 
+            if (hasExactCallContract_ && m != "mov" && m != "movabs" && m != "movq" && m != "movd") {
+                // Physical stack reads/writes must agree. Keep unmodelled
+                // stack RMW operations explicit instead of changing only a
+                // detached local variable and later reloading stale bytes.
+                bool stackWrite = false;
+                for (size_t oi = 0; oi < operands.size(); ++oi) {
+                    std::string slot;
+                    if (operands[oi].kind != OK::Mem || !stackLoc(operands[oi].mem, e.stack, slot)) continue;
+                    bool written = OperandWrites(operands[oi].access), read = false;
+                    if (in.typedOperands.empty() && oi == 0) classifyDst(m, written, read);
+                    stackWrite = stackWrite || written;
+                }
+                if (stackWrite) {
+                    emitRaw("__asm { " + effects.instructionText + " };");
+                    invalidateUnmodelled(); killMemory(e); killStackSlots(e); fl.clear();
+                    continue;
+                }
+            }
+
             // --- x86 call-arg marshalling (32-bit) ---
+            if (callContractFor_ && okA && da.kind == OK::Reg &&
+                (da.reg.canon == RSP || da.reg.canon == RBP)) {
+                bool written = false, read = false; classifyDst(m, written, read);
+                if (written) { killStackSlots(e); fl.invalidateDependencyPrefix("k:"); }
+            }
             // A write to esp/ebp ends a pushed-argument group: the prologue's
             // `mov ebp,esp` / `sub esp,N`, or the post-call `add esp,N` cleanup. So
             // the next call only sees the pushes that follow this point.
@@ -3105,6 +4027,8 @@ struct Analyzer {
             if (m == "mov" || m == "movzx" || m == "movsx" || m == "movsxd" || m == "movabs" ||
                 m == "movq" || m == "movd") {
                 if (!two) { emitRaw("__asm { " + m + " " + in.operands + " };"); invalidateUnmodelled(); continue; }
+                Val annotation = operandType(e, sb);
+                if (m == "movzx" || m == "movsx" || m == "movsxd") annotation = {};
                 std::string rhs;
                 if (sb.kind == OK::Imm) rhs = dref(sb.imm.bits); // string/global address, including VA zero
                 if (rhs.empty()) { rhs = renderRValue(e, sb, reads, deps, ml); typedRhs_ = typedOperand(sb, e.stack); }
@@ -3123,7 +4047,30 @@ struct Analyzer {
                         typedRhs_, 0, static_cast<uint16_t>(sw * 8));
                 }
                 std::string loc; int w;
-                if (dstLoc(da, loc, w)) emitOperandDef(da, loc, w, rhs, reads, deps);
+                const Val registryValue = operandType(e, sb);
+                Val sourceValue;
+                if (sb.kind == OK::Reg) {
+                    auto found = e.v.find(regLoc(sb.reg.canon));
+                    if (found != e.v.end()) sourceValue = found->second;
+                } else if (sb.kind == OK::Mem) {
+                    const auto typed = resolveTypedAccess(e, sb, reads, deps);
+                    sourceValue.typeId = typed.typeId; sourceValue.bindingId = typed.bindingId; sourceValue.origins = typed.origins;
+                }
+                if (dstLoc(da, loc, w)) {
+                    emitOperandDef(da, loc, w, rhs, reads, deps);
+                    if (e.v.count(loc) && (m == "mov" || m == "movabs")) {
+                        e.v[loc].typeId = registryValue.typeId;
+                        e.v[loc].pointedType = registryValue.pointedType;
+                    }
+                    if ((m == "mov" || m == "movabs") && sourceValue.typeId && e.v.count(loc)) {
+                        const auto* sourceType = typeFor(sourceValue.typeId);
+                        if (sourceType && sourceType->sizeBytes == static_cast<uint64_t>(w)) {
+                            auto& value = e.v[loc]; value.typeId = sourceValue.typeId; value.bindingId = sourceValue.bindingId;
+                            value.origins = sourceValue.origins;
+                            if (value.origins.size() < 32) value.origins.push_back(in.address);
+                        }
+                    }
+                }
                 else if (da.kind == OK::Mem) emitStore(da, rhs, reads);
                 else { emitRaw("__asm { " + m + " " + in.operands + " };"); invalidateUnmodelled(); }
                 continue;
@@ -3135,7 +4082,11 @@ struct Analyzer {
                     std::string nm = nameOf(loc); ptr_.insert(nm);
                     // lea of a constant address -> resolve to a string/symbol token.
                     uint64_t address = 0;
-                    std::string tok = constantAddress(sb, address) ? dref(address) : std::string();
+                    const TypeApplication* global = nullptr;
+                    if (types_ && constantAddress(sb, address)) for (const auto& application : types_->applications)
+                        if (application.address == address) { global = &application; break; }
+                    std::string tok = global ? "&(" + globalExpression(*global) + ")" : constantAddress(sb, address) ? dref(address) : std::string();
+
                     if (!tok.empty()) { std::set<std::string> rd, dp; emitOperandDef(da, loc, w, tok, rd, dp); }
                     else if (constantAddress(sb, address)) {
                         if (typedActive_) typedRhs_ = typed_->constant(address, registerStorageBits());
@@ -3143,6 +4094,10 @@ struct Analyzer {
                     }
                     else { if (typedActive_) typedRhs_ = typedAddress(sb);
                         std::string addr = renderAddr(e, sb.mem, reads, deps); emitOperandDef(da, loc, w, "(" + addr + ")", reads, deps); }
+                    if (global && w == (is32_ ? 4 : 8)) {
+                        auto value = e.v.find(loc);
+                        if (value != e.v.end()) value->second.pointedType = global->typeId;
+                    }
                 } else { emitRaw("__asm { lea " + in.operands + " };"); invalidateUnmodelled(); }
                 continue;
             }
@@ -3197,10 +4152,53 @@ struct Analyzer {
                         typedRhs_ = a && b ? typedOperation(typedCode, a, b, operandWidthBits(da)) : 0;
                         typed_->store(typedMemory(da, e.stack, false, true), typedRhs_);
                     }
-                    Stmt s; s.side = true; s.text = lhs + " " + op + "= " + rhs + ";";
-                    s.reads.assign(rd.begin(), rd.end()); appendStatement(out, std::move(s));
-                    killMemory(e);
-                    invalidateStackMemory(e, fl, in.address);
+                    Stmt s; s.side = true; s.text = lhs + " " + useOp + "= " + rhs + ";";
+                    s.reads.assign(rd.begin(), rd.end());
+                    // The decoder proves an address and an arithmetic role,
+                    // not an application-specific counter or field name. Give
+                    // opaque memory updates short, instruction-local names so
+                    // Python can say mem[write_address] += amount_to_add. The
+                    // aliases capture the original expressions at this exact
+                    // instruction; no lifetime or CFG-join identity is guessed.
+                    // Authored field/global names and unsupported address forms
+                    // keep their existing rendering. Dry analysis never allocates
+                    // aliases, keeping fixed-point environments independent of UI.
+                    const uint16_t bits = operandWidthBits(da);
+                    if (!dry && splitValueLifetimes_ && memoryRoleCount_ < kMaxBehaviorFactsPerFunction &&
+                        (m == "add" || m == "sub") && exactFlatAddress(da.mem) &&
+                        (bits == 8 || bits == 16 || bits == 32 || bits == 64) &&
+                        in.typedOperands.size() >= 2 && in.typedOperands[0].kind == OperandKind::Memory &&
+                        in.typedOperands[0].widthBits == bits && OperandReads(in.typedOperands[0].access) &&
+                        OperandWrites(in.typedOperands[0].access) &&
+                        lhs.size() > 3 && lhs.rfind("*(", 0) == 0 && lhs.back() == ')') {
+                        auto roleName = [&](const std::string& role) {
+                            std::string name = role; size_t suffix = 2;
+                            while (reservedNames_.count(name) || generatedRoleNames_.count(name) || width_.count(name))
+                                name = role + "_" + std::to_string(suffix++);
+                            generatedRoleNames_.insert(name);
+                            return name;
+                        };
+                        const std::string addressName = roleName("write_address");
+                        const bool adding = useOp[0] == '+';
+                        const std::string amountName = roleName(adding ? "amount_to_add" : "amount_to_subtract");
+                        ++memoryRoleCount_;
+                        width_[addressName] = is32_ ? 4 : 8;
+                        width_[amountName] = static_cast<int>(bits / 8);
+                        ptr_.insert(addressName);
+                        Stmt address; address.dst = addressName;
+                        address.text = addressName + " = " + lhs.substr(2, lhs.size() - 3) + ";";
+                        address.reads.assign(rd.begin(), rd.end());
+                        appendStatement(out, std::move(address));
+                        Stmt amount; amount.dst = amountName; amount.text = amountName + " = " + rhs + ";";
+                        amount.reads.assign(reads.begin(), reads.end());
+                        appendStatement(out, std::move(amount));
+                        s.text = "*(" + addressName + ") " + useOp + "= " + amountName + "; /* " +
+                            (adding ? "Adds to" : "Subtracts from") + " the " + std::to_string(bits) +
+                            "-bit stored value; generated role names, not original source names. */";
+                        s.reads = {addressName, amountName};
+                    }
+                    appendStatement(out, std::move(s));
+                    killMemory(e); invalidateStackMemory(e, fl, in.address);
                     fl.clear();
                     if (flagKind != CmpKind::None)
                         fl.write(((flagKind == CmpKind::AddResult || flagKind == CmpKind::SubResult) &&
@@ -3460,7 +4458,8 @@ struct Analyzer {
                     std::snprintf(address, sizeof(address), "%llX",
                                   static_cast<unsigned long long>(in.address));
                     auto snapshotInput = [&](const char* suffix, const std::string& value) {
-                        const std::string temporary = "local_div_" + std::string(suffix) + "_" + address;
+                        std::string temporary = "local_div_" + std::string(suffix) + "_" + address;
+                        while (reservedNames_.count(temporary)) temporary += "_";
                         noteWidth(temporary, bits / 8);
                         markAssigned(temporary);
                         Stmt snapshot;
@@ -3494,6 +4493,7 @@ struct Analyzer {
                 std::string A = flagOperandValue(da, renderRValue(e, da, reads, deps, ml));
                 std::set<std::string> rb; bool ml2 = false;
                 std::string B = two ? flagOperandValue(sb, renderRValue(e, sb, rb, deps, ml2)) : "0";
+                if (da.kind == OK::Mem) B = enumValue(resolveTypedAccess(e, da, reads, deps).typeId, sb, B);
                 reads.insert(rb.begin(), rb.end());
                 fl.clear();
                 fl.write(kX86FlagCF | kX86FlagZF | kX86FlagSF | kX86FlagOF,
@@ -3514,12 +4514,27 @@ struct Analyzer {
             if (m == "call") {
                 // Recover the call's arguments BEFORE clobbering the volatile arg
                 // registers below (rcx/rdx/r8/r9 hold the Win64 integer args here).
-                std::string args = renderCallArgs(e, reads);
+                uint64_t argumentTarget = 0;
+                const bool argumentTargetValid = TryGetDirectTarget(in, argumentTarget);
+                auto contract = callContract(in);
+                // An explicitly authored function prototype takes precedence.
+                if (argumentTargetValid && functionType(argumentTarget)) contract.reset();
+                std::string args = contract ? renderContractArgs(e, reads, *contract, out) :
+                    renderCallArgs(e, reads, argumentTarget, argumentTargetValid);
                 std::string callee;
                 DataFlowCallEvent event;
                 event.recoverArguments = callArgs_;
                 event.noReturn = b.isNoReturnCall && k == b.transferIndex;
-                if (typedActive_) event.arguments = typedArguments_;
+                if (typedActive_) {
+                    event.arguments = typedArguments_;
+                    if (contract) {
+                        event.callableRole = contract->callableName;
+                        event.resultRole = contract->resultName;
+                        event.resultRoleBits = contract->resultWidthBits;
+                        for (const auto& parameter : contract->parameters)
+                            event.argumentWidths.push_back(parameter.widthBits);
+                    }
+                }
                 uint64_t callTarget = 0;
                 if (TryGetDirectTarget(in, callTarget)) { std::string nm = nameFor ? nameFor(callTarget) : std::string();
                     event.kind = DataFlowCallTargetKind::Direct; event.target = callTarget; event.targetValid = true;
@@ -3543,18 +4558,33 @@ struct Analyzer {
                     }
                 }
                 if (typedActive_) typed_->call(std::move(event));
+                if (contract) callee = contract->callableName;
+                if (safeDataRefIdentifier(callee)) reservedNames_.insert(callee.substr(0, callee.find_first_of(".:")));
                 std::string callExpr = callee + "(" + args + ")";
                 // A call returns in eax for x86 and rax for x64. This width feeds
                 // declaration inference even when the result cannot be folded.
-                const int returnBytes = is32_ ? 4 : 8;
-                std::string raxNm = nameOf(regLoc(RAX)); markAssigned(raxNm); noteWidth(raxNm, returnBytes);
-                Stmt s; s.side = true; s.dst = raxNm; s.callRhs = callExpr; s.text = raxNm + " = " + callExpr + ";";
+                const int returnBytes = contract ? contract->resultWidthBits / 8 : is32_ ? 4 : 8;
+                std::string raxNm = nameOf(regLoc(RAX)); markAssigned(raxNm); noteWidth(raxNm, contract ? 8 : returnBytes);
+                const std::string resultName = contract ? callRoleName(in.address, SIZE_MAX, contract->resultName) : raxNm;
+                noteWidth(resultName, returnBytes);
+                Stmt s; s.side = true; s.dst = resultName; s.callRhs = callExpr; s.text = resultName + " = " + callExpr + ";";
+                if (contract) s.text += " /* Documented API argument roles; generated names, not recovered source names. */";
                 s.reads.assign(reads.begin(), reads.end());
                 appendStatement(out, std::move(s));
+                if (contract) {
+                    // Retain physical storage for CFG joins and uses after the
+                    // local result role ends. DCE removes this copy when the
+                    // exact role value can be used directly.
+                    Stmt capture; capture.dst = raxNm;
+                    capture.text = raxNm + " = " + (contract->resultWidthBits < 64 ?
+                        "unknown_upper_bits(" + resultName + ", " + std::to_string(contract->resultWidthBits) + ", 64)" : resultName) + ";";
+                    capture.reads = {resultName}; appendStatement(out, std::move(capture));
+                }
                 const int winVol[] = { RAX, RCX, RDX, 8, 9, 10, 11 };
                 const int sysvVol[] = { RAX, RCX, RDX, RSI, RDI, 8, 9, 10, 11 };
                 if (targetABI_ == DecompileABI::Unknown) {
                     for (int reg = 0; reg < 16; ++reg) { e.v.erase(regLoc(reg)); killDep(e, regLoc(reg)); }
+                    e.frameLive = e.stackLive = false;
                 } else {
                     const int* vol = targetABI_ == DecompileABI::SysV64 ? sysvVol : winVol;
                     const size_t volCount = targetABI_ == DecompileABI::SysV64
@@ -3565,8 +4595,24 @@ struct Analyzer {
                 }
                 killMemory(e);
                 invalidateStackMemory(e, fl, in.address); // callee may write through a passed &local
+                if (contract) {
+                    Val returned; returned.expr = resultName; returned.reads = {resultName};
+                    returned.deps = {regLoc(RAX)}; returned.widthBits = contract->resultWidthBits;
+                    returned.partialCallResult = contract->resultWidthBits < 64;
+                    returned.origins = {in.address}; e.v[regLoc(RAX)] = std::move(returned);
+                }
                 pendingPush_.clear();               // consumed: the next call starts a fresh group
                 fl = {};                            // calls clobber x86 condition flags
+                const auto* calledType = TryGetDirectTarget(in, callTarget) ? functionType(callTarget) : nullptr;
+                if (calledType && signatureABI(*calledType) && registerValueType(calledType->returnType)) {
+                    const auto* returned = type(calledType->returnType);
+                    Val value; value.expr = raxNm; value.reads = {raxNm}; value.deps = {regLoc(RAX)};
+                    value.widthBits = static_cast<uint16_t>(returned->sizeBytes * 8);
+                    value.typeId = returned->id;
+                    if (returned->kind == TypeKind::Pointer && returned->sizeBytes == (is32_ ? 4u : 8u))
+                        value.pointedType = returned->targetType;
+                    e.v[regLoc(RAX)] = std::move(value);
+                }
                 continue;
             }
             if (m.size() > 3 && m.rfind("set", 0) == 0) {        // setcc (8-bit dst)
@@ -3658,6 +4704,9 @@ struct Analyzer {
     Env meetPreds(const std::vector<int>& preds, const std::vector<Env>& outEnv,
                   uint64_t joinIdentity) {
         Env e;
+        // A missing chunk/edge can introduce an unseen predecessor. Explicit
+        // global storage and same-block call results remain useful, but entry
+        // facts must not become inter-block proof in an incomplete graph.
         if (preds.empty()) return e;
         if (typed_) {
             // The legacy meet still decides display propagation. Bound its
@@ -3673,6 +4722,14 @@ struct Analyzer {
             }
         }
         const Env& first = outEnv[preds[0]];
+        e.frameLive = first.frameLive; e.stackLive = first.stackLive;
+        e.frameEstablished = first.frameEstablished;
+        for (size_t p = 1; p < preds.size(); ++p) {
+            e.frameLive = e.frameLive && outEnv[preds[p]].frameLive &&
+                e.frameEstablished == outEnv[preds[p]].frameEstablished;
+            e.stackLive = e.stackLive && outEnv[preds[p]].stackLive;
+        }
+        if (!g.complete) e.frameLive = e.stackLive = false;
         bool sameRsp = true, sameRbp = true, sameMemory = true;
         for (size_t p = 1; p < preds.size(); ++p) {
             const StackState& candidate = outEnv[preds[p]].stack;
@@ -3710,14 +4767,23 @@ struct Analyzer {
             StackSlot firstSlot;
             const bool stackFact = parseStackLoc(kv.first, firstSlot);
             if (!stackFact) {
-                if (!crossBlockSafe(kv.second)) continue;
-                bool all = true;
-                for (size_t p = 1; p < preds.size(); ++p) {
-                    auto it = outEnv[preds[p]].v.find(kv.first);
-                    if (it == outEnv[preds[p]].v.end() || it->second.expr != kv.second.expr ||
-                        it->second.widthBits != kv.second.widthBits) { all = false; break; }
-                }
-                if (all) e.v[kv.first] = kv.second;
+            if (!g.complete && (kv.second.typeId || kv.second.pointedType)) continue;
+            Val candidate = kv.second;
+            if (!crossBlockSafe(candidate)) {
+                if (!candidate.pointedType || kv.first.rfind("r", 0) != 0) continue;
+                const auto name = name_.find(kv.first);
+                if (name == name_.end()) continue;
+                candidate.expr = name->second; candidate.reads = {name->second}; candidate.deps = {kv.first};
+            }
+            bool all = true;
+            for (size_t p = 1; p < preds.size(); ++p) {
+                auto it = outEnv[preds[p]].v.find(kv.first);
+                if (it == outEnv[preds[p]].v.end() || it->second.expr != kv.second.expr ||
+                    it->second.widthBits != kv.second.widthBits || it->second.typeId != kv.second.typeId ||
+                    it->second.pointedType != kv.second.pointedType) { all = false; break; }
+            }
+            if (all) e.v[kv.first] = std::move(candidate);
+
                 continue;
             }
 
@@ -3802,10 +4868,15 @@ struct Analyzer {
 
     static bool sameValue(const Val& left, const Val& right) {
         return left.expr == right.expr && left.reads == right.reads &&
-               left.deps == right.deps && left.widthBits == right.widthBits;
+               left.deps == right.deps && left.widthBits == right.widthBits &&
+               left.typeId == right.typeId && left.pointedType == right.pointedType &&
+               left.bindingId == right.bindingId && left.origins == right.origins &&
+               left.partialCallResult == right.partialCallResult;
     }
     static bool sameEnvironment(const Env& left, const Env& right) {
-        if (left.stack != right.stack || left.v.size() != right.v.size()) return false;
+        if (left.stack != right.stack || left.v.size() != right.v.size() ||
+            left.frameLive != right.frameLive || left.stackLive != right.stackLive ||
+            left.frameEstablished != right.frameEstablished) return false;
         for (const auto& value : left.v) {
             const auto found = right.v.find(value.first);
             if (found == right.v.end() || !sameValue(value.second, found->second))
@@ -3866,6 +4937,344 @@ struct Analyzer {
         }
     }
 
+    // Earlier independent definitions overwritten in the same block cannot
+    // reach a successor. Split only those closed lifetimes; the last definition
+    // retains the shared storage name used at CFG joins. Read-modify-write
+    // instructions stay within one lifetime and quoted data is never renamed.
+    void splitClosedValueLifetimes() {
+        if (!splitValueLifetimes_) return;
+        auto usedNames = reservedNames_;
+        for (const auto& item : name_) usedNames.insert(item.second);
+        for (const auto& item : width_) usedNames.insert(item.first);
+        auto replace = [](std::string& text, const std::string& from, const std::string& to) {
+            std::string output; output.reserve(text.size());
+            for (size_t i = 0; i < text.size();) {
+                if (text[i] == '\'' || text[i] == '"') {
+                    const char quote = text[i]; output += text[i++];
+                    while (i < text.size()) {
+                        const char c = text[i++]; output += c;
+                        if (c == '\\' && i < text.size()) output += text[i++];
+                        else if (c == quote) break;
+                    }
+                } else if (std::isalpha(static_cast<unsigned char>(text[i])) || text[i] == '_') {
+                    const size_t start = i++;
+                    while (i < text.size() && (std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_')) ++i;
+                    const auto token = text.substr(start, i - start);
+                    const bool member = start && (text[start - 1] == '.' || text[start - 1] == ':' || text[start - 1] == '>');
+                    output += token == from && !member ? to : token;
+                } else output += text[i++];
+            }
+            text = std::move(output);
+        };
+        for (auto& statements : blockStmts_) {
+            std::unordered_map<std::string, std::vector<size_t>> definitions;
+            for (size_t i = 0; i < statements.size(); ++i) {
+                const auto& statement = statements[i]; const auto& name = statement.dst;
+                const bool registerTemp = name.size() > 1 && name[0] == 'v' &&
+                    std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+                const bool stackTemp = immutableGeneratedArguments_ && name.rfind("local_", 0) == 0 &&
+                    std::all_of(name.begin() + 6, name.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+                if ((!registerTemp && !stackTemp) || reservedNames_.count(name) ||
+                    std::find(statement.reads.begin(), statement.reads.end(), name) != statement.reads.end()) continue;
+                definitions[name].push_back(i);
+            }
+            for (const auto& [name, starts] : definitions) for (size_t interval = 0; interval + 1 < starts.size(); ++interval) {
+                size_t suffix = interval + 1;
+                std::string renamed;
+                do { renamed = name + "_" + std::to_string(suffix++); } while (!usedNames.insert(renamed).second);
+                width_[renamed] = width_[name]; if (ptr_.count(name)) ptr_.insert(renamed);
+                for (size_t i = starts[interval]; i < starts[interval + 1]; ++i) {
+                    auto& statement = statements[i]; replace(statement.text, name, renamed); replace(statement.callRhs, name, renamed);
+                    if (statement.dst == name) statement.dst = renamed;
+                    for (auto& read : statement.reads) if (read == name) read = renamed;
+                }
+            }
+        }
+    }
+
+    // This naming analysis deliberately has a smaller scope than value lifting:
+    // one acyclic block, immutable definition IDs, and exact copy/address paths.
+    // It never derives identity by parsing printable expressions or constants.
+    std::map<std::string, std::string> semanticNameSuggestions() {
+        std::map<std::string, std::string> result;
+        if (!immutableGeneratedArguments_ || !g.complete || N != 1 || !g.blocks[0].succ.empty() || g.blocks[0].insns.size() > 4096) return result;
+        struct Node {
+            int parent = -1;
+            bool dereference = false;
+            uint16_t width = 0;
+            std::string input, storage;
+            uint64_t definitionVA = 0;
+            bool definitionValid = false;
+            std::optional<uint64_t> constant;
+            std::optional<int64_t> stackAddress;
+            std::set<std::pair<std::string, uint16_t>> roles;
+        };
+        struct Slot { int node = -1; uint16_t width = 0; };
+        struct ObjectRole { std::string name; uint16_t width = 0; };
+        std::vector<Node> nodes;
+        std::map<int, int> registers;
+        std::map<int64_t, Slot> slots;
+        std::map<int64_t, ObjectRole> objects;
+        std::optional<int64_t> sp = 0, bp;
+        const auto checkedAdd = [](int64_t a, int64_t b) -> std::optional<int64_t> {
+            if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return {};
+            return a + b;
+        };
+        const auto addNode = [&](Node node) { nodes.push_back(std::move(node)); return static_cast<int>(nodes.size() - 1); };
+        for (const auto& argument : argName_) if (argument.first.size() > 1 && argument.first[0] == 'r') {
+            Node node; node.input = argument.second; node.width = 64;
+            registers[std::atoi(argument.first.c_str() + 1)] = addNode(std::move(node));
+        }
+        const auto addressOf = [&](const Mem& mem) -> std::optional<int64_t> {
+            if (!exactFlatAddress(mem) || !mem.baseReg || mem.hasIndex || mem.ripRel) return {};
+            if (mem.baseCanon == RSP) return sp ? checkedAdd(*sp, mem.disp) : std::nullopt;
+            if (mem.baseCanon == RBP) return bp ? checkedAdd(*bp, mem.disp) : std::nullopt;
+            const auto found = registers.find(mem.baseCanon);
+            if (found == registers.end() || !nodes[found->second].stackAddress || nodes[found->second].width != 64) return {};
+            return checkedAdd(*nodes[found->second].stackAddress, mem.disp);
+        };
+        const auto suggest = [&](int id, const std::string& role, uint16_t width, bool followCopies = true) {
+            std::string nextRole = role; uint16_t nextWidth = width;
+            for (size_t depth = 0; id >= 0 && depth < 32; ++depth) {
+                Node& node = nodes[id];
+                if (node.width < nextWidth || !TypeCodeIdentifierValid(nextRole)) break;
+                node.roles.emplace(nextRole, nextWidth);
+                if (!followCopies) break;
+                if (node.dereference) {
+                    if (node.width != nextWidth) break;
+                    nextRole += "_address"; nextWidth = 64;
+                }
+                id = node.parent;
+            }
+        };
+        const auto eraseOverlaps = [&](int64_t offset, uint16_t width) {
+            const auto end = checkedAdd(offset, width / 8);
+            if (!end) { slots.clear(); objects.clear(); return; }
+            for (auto it = slots.begin(); it != slots.end();) {
+                const auto otherEnd = checkedAdd(it->first, it->second.width / 8);
+                if (!otherEnd || (it->first < *end && offset < *otherEnd)) it = slots.erase(it); else ++it;
+            }
+            for (auto it = objects.begin(); it != objects.end();) {
+                const auto otherEnd = checkedAdd(it->first, it->second.width / 8);
+                if (!otherEnd || (it->first < *end && offset < *otherEnd)) it = objects.erase(it); else ++it;
+            }
+        };
+        const auto read = [&](const Operand& operand) -> int {
+            const uint16_t width = operandWidthBits(operand);
+            if (width != 8 && width != 16 && width != 32 && width != 64) return -1;
+            if (operand.kind == OK::Imm) { Node n; n.width = width; n.constant = operand.imm.bits; return addNode(std::move(n)); }
+            if (operand.kind == OK::Reg) {
+                const auto found = registers.find(operand.reg.canon);
+                if (found == registers.end() || operand.reg.high8 || nodes[found->second].width < width) return -1;
+                if (nodes[found->second].width == width) return found->second;
+                Node n; n.width = width; n.parent = found->second;
+                if (nodes[n.parent].constant) n.constant = *nodes[n.parent].constant & bitMask(width);
+                return addNode(std::move(n));
+            }
+            if (operand.kind != OK::Mem || !exactFlatAddress(operand.mem)) return -1;
+            if (const auto address = addressOf(operand.mem)) {
+                const auto stored = slots.find(*address);
+                if (stored != slots.end() && stored->second.width == width) return stored->second.node;
+                Node n; n.width = width;
+                if (const auto role = objects.find(*address); role != objects.end() && role->second.width == width)
+                    n.roles.emplace(role->second.name, width);
+                return addNode(std::move(n));
+            }
+            Node n; n.width = width;
+            if (operand.mem.baseReg && !operand.mem.hasIndex && !operand.mem.ripRel && !operand.mem.disp) {
+                const auto base = registers.find(operand.mem.baseCanon);
+                if (base != registers.end() && nodes[base->second].width == 64) { n.parent = base->second; n.dereference = true; }
+            }
+            return addNode(std::move(n));
+        };
+        const auto define = [&](int source, uint16_t width, const Instruction& instruction, const std::string& location) {
+            Node n; n.width = width; n.parent = source; n.definitionVA = instruction.address; n.definitionValid = true;
+            if (const auto named = name_.find(location); named != name_.end()) n.storage = named->second;
+            if (location.rfind("k:", 0) == 0) {
+                for (const auto& statement : blockStmts_[0]) {
+                    if (statement.sourceValid && statement.sourceVA == instruction.address &&
+                        statement.dst.rfind("local_", 0) == 0) { n.storage = statement.dst; break; }
+                }
+            }
+            if (source >= 0) {
+                if (nodes[source].constant) n.constant = *nodes[source].constant & bitMask(width);
+                if (width == 64 && nodes[source].width == 64) n.stackAddress = nodes[source].stackAddress;
+                n.roles = nodes[source].roles;
+            }
+            return addNode(std::move(n));
+        };
+        const auto fieldRole = [&](uint64_t va, BehaviorFieldOperation operation) -> std::optional<std::pair<std::string, uint16_t>> {
+            for (const auto& fact : behaviors_) if (fact.instructionValid && fact.instructionVA == va && fact.operation == operation && fact.fieldId) {
+                for (const auto& [id, type] : typeIndex_) for (const auto& field : type->fields) if (field.id == fact.fieldId) {
+                    const auto* valueType = typeFor(field.typeId);
+                    if (valueType && valueType->sizeBytes <= 8 && TypeCodeIdentifierValid(field.name))
+                        return std::make_pair(field.name, static_cast<uint16_t>(valueType->sizeBytes * 8));
+                }
+            }
+            return {};
+        };
+        const auto& block = g.blocks[0];
+        for (size_t ii = 0; ii < block.insns.size(); ++ii) {
+            if (nodes.size() > 8192) return {};
+            const auto& instruction = block.insns[ii];
+            if (ii == block.transferIndex && !block.isNoReturnCall) continue;
+            currentInstruction_ = &instruction;
+            const auto& effects = blockOperations_[0][ii];
+            const auto mnemonic = lower(instruction.mnemonic);
+            std::vector<Operand> operands;
+            if (!decodeOperands(instruction, operands, targetArch_) || !instruction.prefixes.empty() || effects.repeated) {
+                registers.clear(); slots.clear(); objects.clear(); sp.reset(); bp.reset(); continue;
+            }
+            if (operands.size() == 1 && operands[0].kind == OK::Reg && operands[0].reg.width == 8 &&
+                (mnemonic == "push" || (mnemonic == "pop" && operands[0].reg.canon != RSP))) {
+                if (mnemonic == "push") {
+                    const int value = read(operands[0]);
+                    sp = sp ? checkedAdd(*sp,-8) : std::nullopt;
+                    if (sp) {
+                        eraseOverlaps(*sp,64);
+                        if (value >= 0) slots[*sp] = {value,64};
+                        else { Node unknown; unknown.width = 64; slots[*sp] = {addNode(std::move(unknown)),64}; }
+                    }
+                } else {
+                    if (sp) eraseOverlaps(*sp,64);
+                    sp = sp ? checkedAdd(*sp,8) : std::nullopt;
+                    registers.erase(operands[0].reg.canon);
+                    if (operands[0].reg.canon == RBP) bp.reset();
+                }
+                registers.erase(RSP);
+                if (!sp) { slots.clear(); objects.clear(); }
+                continue;
+            }
+            if (mnemonic == "push" || mnemonic == "pop" || mnemonic == "enter" || mnemonic == "leave") {
+                sp.reset(); bp.reset(); slots.clear(); objects.clear(); registers.erase(RSP); registers.erase(RBP);
+                if (mnemonic == "pop" && !operands.empty() && operands[0].kind == OK::Reg) registers.erase(operands[0].reg.canon);
+                continue;
+            }
+            if (InstructionIsCall(instruction)) {
+                objects.clear(); // no previous call's output identity survives another opaque memory effect
+                if (const auto contract = callContract(instruction)) {
+                    const int argumentRegisters[] = {RCX,RDX,8,9};
+                    std::vector<int> actual(contract->parameters.size(), -1);
+                    for (size_t pi = 0; pi < actual.size(); ++pi) {
+                        if (pi < 4) { const auto at = registers.find(argumentRegisters[pi]); if (at != registers.end()) actual[pi] = at->second; }
+                        else if (sp) if (const auto offset = checkedAdd(*sp, 0x20 + static_cast<int64_t>(pi - 4) * 8)) {
+                            const auto at = slots.find(*offset); if (at != slots.end()) actual[pi] = at->second.node;
+                        }
+                        if (actual[pi] >= 0) suggest(actual[pi], contract->parameters[pi].name, contract->parameters[pi].widthBits);
+                    }
+                    for (size_t pi = 0; pi < actual.size(); ++pi) {
+                        const auto& parameter = contract->parameters[pi];
+                        if (!parameter.pointee || actual[pi] < 0 || nodes[actual[pi]].width != 64 || !nodes[actual[pi]].stackAddress) continue;
+                        const auto& pointed = *parameter.pointee;
+                        bool matches = true;
+                        for (const auto& condition : pointed.conditions) {
+                            const int id = actual[condition.parameterIndex];
+                            if (id < 0 || !nodes[id].constant || nodes[id].width < contract->parameters[condition.parameterIndex].widthBits ||
+                                (*nodes[id].constant & bitMask(contract->parameters[condition.parameterIndex].widthBits)) != condition.equalsValue) matches = false;
+                        }
+                        if (!matches) continue;
+                        const int64_t address = *nodes[actual[pi]].stackAddress;
+                        if (const auto stored = slots.find(address); stored != slots.end() && stored->second.width == pointed.widthBits)
+                            suggest(stored->second.node, pointed.name, pointed.widthBits, pointed.access != DecompilePointeeAccess::Output);
+                        if (pointed.access != DecompilePointeeAccess::Input) objects[address] = {pointed.name, pointed.widthBits};
+                    }
+                } else objects.clear();
+                const int volatileRegisters[] = {RAX,RCX,RDX,8,9,10,11};
+                for (const int reg : volatileRegisters) registers.erase(reg);
+                slots.clear(); continue;
+            }
+            if (operands.size() >= 2 && (mnemonic == "mov" || mnemonic == "movabs" || mnemonic == "movq" || mnemonic == "movd")) {
+                const auto& destination = operands[0]; const auto& source = operands[1];
+                const uint16_t width = operandWidthBits(destination);
+                const int value = read(source);
+                if (destination.kind == OK::Reg && destination.reg.canon >= 0 && !destination.reg.high8 && width >= 32) {
+                    const int reg = destination.reg.canon;
+                    const int defined = define(value, width, instruction, regLoc(reg)); registers[reg] = defined;
+                    if (source.kind == OK::Mem) if (const auto role = fieldRole(instruction.address, BehaviorFieldOperation::Read)) suggest(defined, role->first, role->second);
+                    if (reg == RSP || reg == RBP) {
+                        std::optional<int64_t> frame;
+                        if (width == 64 && source.kind == OK::Reg && source.reg.width == 8) {
+                            if (source.reg.canon == RSP) frame = sp;
+                            else if (source.reg.canon == RBP) frame = bp;
+                        }
+                        (reg == RSP ? sp : bp) = frame;
+                        if (!frame) { slots.clear(); objects.clear(); }
+                    }
+                } else if (destination.kind == OK::Mem) {
+                    if (const auto address = addressOf(destination.mem)) {
+                        eraseOverlaps(*address, width); std::string location;
+                        if (stackLoc(destination.mem, StackState{}, location)) slots[*address] = {define(value,width,instruction,location),width};
+                        else { slots.clear(); objects.clear(); }
+                    } else {
+                        if (const auto role = fieldRole(instruction.address, BehaviorFieldOperation::Assign)) suggest(value,role->first,role->second);
+                        // A direct store of a named output scalar can identify
+                        // its caller-provided destination address, not its value.
+                        if (value >= 0 && nodes[value].roles.size() == 1 && destination.mem.baseReg && !destination.mem.hasIndex && !destination.mem.disp && exactFlatAddress(destination.mem)) {
+                            const auto pointer = registers.find(destination.mem.baseCanon);
+                            if (pointer != registers.end()) suggest(pointer->second,nodes[value].roles.begin()->first + "_output_address",64);
+                        }
+                        slots.clear(); objects.clear();
+                    }
+                } else if (destination.kind == OK::Reg) {
+                    registers.erase(destination.reg.canon);
+                    if (destination.reg.canon == RSP || destination.reg.canon == RBP) {
+                        (destination.reg.canon == RSP ? sp : bp).reset(); slots.clear(); objects.clear();
+                    }
+                }
+                continue;
+            }
+            if (operands.size() >= 2 && mnemonic == "lea" && operands[0].kind == OK::Reg && operands[0].reg.width == 8 && operands[1].kind == OK::Mem) {
+                const int id = define(-1,64,instruction,regLoc(operands[0].reg.canon));
+                nodes[id].stackAddress = addressOf(operands[1].mem); registers[operands[0].reg.canon] = id;
+                if (operands[0].reg.canon == RSP || operands[0].reg.canon == RBP) {
+                    auto& frame = operands[0].reg.canon == RSP ? sp : bp; frame = nodes[id].stackAddress;
+                    if (!frame) { slots.clear(); objects.clear(); }
+                }
+                continue;
+            }
+            if (operands.size() >= 2 && (mnemonic == "add" || mnemonic == "sub") && operands[0].kind == OK::Reg &&
+                operands[0].reg.width == 8 && (operands[0].reg.canon == RSP || operands[0].reg.canon == RBP) && operands[1].kind == OK::Imm) {
+                auto& frame = operands[0].reg.canon == RSP ? sp : bp;
+                const auto magnitude = bitPatternNegative(operands[1].imm) ? bitPatternMagnitude(operands[1].imm) : operands[1].imm.bits;
+                if (magnitude > INT64_MAX) frame.reset();
+                else { int64_t delta = static_cast<int64_t>(magnitude); if (bitPatternNegative(operands[1].imm)) delta = -delta; if (mnemonic == "sub") delta = -delta; frame = frame ? checkedAdd(*frame,delta) : std::nullopt; }
+                registers.erase(operands[0].reg.canon); if (!frame) { slots.clear(); objects.clear(); } continue;
+            }
+            if (operands.size() >= 2 && mnemonic == "xor" && sameOperand(operands[0],operands[1]) && operands[0].kind == OK::Reg && operands[0].reg.width >= 4) {
+                const int id = define(-1,operandWidthBits(operands[0]),instruction,regLoc(operands[0].reg.canon)); nodes[id].constant = 0;
+                registers[operands[0].reg.canon] = id;
+                if (operands[0].reg.canon == RSP || operands[0].reg.canon == RBP) {
+                    (operands[0].reg.canon == RSP ? sp : bp).reset(); slots.clear(); objects.clear();
+                }
+                continue;
+            }
+            for (const auto& written : effects.registersWritten) {
+                RegInfo reg; if (!lookupReg(written,reg)) continue; registers.erase(reg.canon);
+                if (reg.canon == RSP || reg.canon == RBP) { (reg.canon == RSP ? sp : bp).reset(); slots.clear(); objects.clear(); }
+            }
+            if (effects.unknownRegisterEffects) { registers.clear(); sp.reset(); bp.reset(); }
+            if (effects.writesMemory || effects.unknownMemoryEffects || effects.unknownRegisterEffects) { slots.clear(); objects.clear(); }
+        }
+        currentInstruction_ = nullptr;
+        std::map<std::string,size_t> definitionCounts;
+        for (const auto& statement : blockStmts_[0]) if (!statement.dst.empty()) ++definitionCounts[statement.dst];
+        std::map<std::string,std::set<std::string>> candidates;
+        for (const auto& node : nodes) {
+            if (node.roles.size() != 1) continue;
+            std::string name = node.input;
+            if (name.empty() && node.definitionValid && !node.storage.empty()) {
+                for (const auto& statement : blockStmts_[0]) if (statement.sourceValid && statement.sourceVA == node.definitionVA &&
+                    (statement.dst == node.storage || statement.dst.rfind(node.storage + "_",0) == 0) && definitionCounts[statement.dst] == 1) {
+                    if (!name.empty() && name != statement.dst) { name.clear(); break; }
+                    name = statement.dst;
+                }
+            }
+            if (!name.empty() && !authoredDisplayNames_.count(name)) candidates[name].insert(node.roles.begin()->first);
+        }
+        for (const auto& [name, roles] : candidates) if (roles.size() == 1) result.emplace(name,*roles.begin());
+        return result;
+    }
+
     DataFlowResult run() {
         DataFlowResult r;
         if (N == 0 || (cancelled_ && cancelled_())) return r;
@@ -3876,16 +5285,71 @@ struct Analyzer {
         retExpr_.assign(N, {}); retReads_.assign(N, {});
         r.retComment.assign(N, {});
         is32_ = exactArch_ ? targetArch_ == Arch::X86 : looksLike32();
+        prepareTypes();
+        if (targetABI_ == DecompileABI::Unknown) callArgs_ = false;
         blockOperations_.assign(N, {});
         for (int i = 0; i < N; ++i) {
             blockOperations_[i].reserve(g.blocks[i].insns.size());
-            for (const Instruction& instruction : g.blocks[i].insns)
+            for (const Instruction& instruction : g.blocks[i].insns) {
                 blockOperations_[i].push_back(LiftInstructionSemantics(
                     instruction, is32_ ? Arch::X86 : Arch::X64, targetABI_));
+                if (InstructionIsCall(instruction) && callContract(instruction)) hasExactCallContract_ = true;
+            }
+        }
+        if (callContractFor_ || splitValueLifetimes_) {
+            // Discover all external names before deterministic call-role names
+            // are allocated by any dry transfer. A later analyst symbol named
+            // "status" must not collide with an earlier API result alias.
+            const auto reserveSymbol = [&](const std::string& symbol) {
+                if (safeDataRefIdentifier(symbol)) reservedNames_.insert(symbol.substr(0, symbol.find_first_of(".:")));
+            };
+            if (nameFor) reserveSymbol(nameFor(g.funcStart));
+            for (const auto& block : g.blocks) for (const auto& instruction : block.insns) {
+                currentInstruction_ = &instruction;
+                uint64_t target = 0;
+                if (nameFor && TryGetDirectTarget(instruction, target)) reserveSymbol(nameFor(target));
+                if (auto contract = callContract(instruction)) reserveSymbol(contract->callableName);
+                std::vector<Operand> operands;
+                if (!decodeOperands(instruction, operands, targetArch_)) continue;
+                for (const auto& operand : operands) {
+                    uint64_t address = 0;
+                    if (operand.kind == OK::Imm) (void)dref(operand.imm.bits);
+                    else if (operand.kind == OK::Mem && constantAddress(operand, address)) (void)dref(address);
+                }
+            }
+            currentInstruction_ = nullptr;
         }
         detectArgs();
         if (cancelled_ && cancelled_()) return {};
         bindPrototypeArguments();
+        parameterNames_.resize(argCount_);
+        for (int i = 0; i < argCount_; ++i) parameterNames_[i] = "a" + std::to_string(i + 1);
+        if (types_) if (const auto* signature = functionType(g.funcStart)) {
+            parameterNames_.clear();
+            for (const auto& parameter : signature->parameters) {
+                parameterNames_.push_back(parameter.name); reservedNames_.insert(parameter.name);
+            }
+        }
+        if (types_) for (const auto& binding : types_->bindings) {
+            if (binding.functionVA != g.funcStart || binding.kind != TypeBindingKind::Argument || !TypeCodeIdentifierValid(binding.name)) continue;
+            const size_t index = std::stoul(binding.location) - 1;
+            while (parameterNames_.size() <= index) parameterNames_.push_back("a" + std::to_string(parameterNames_.size() + 1));
+            parameterNames_[index] = binding.name;
+        }
+        const auto authoredNames = reservedNames_;
+        authoredDisplayNames_ = authoredNames;
+        immutableGeneratedArguments_ = splitValueLifetimes_ && N == 1 && targetArch_ == Arch::X64 && targetABI_ == DecompileABI::Win64 &&
+            (hasExactCallContract_ || (types_ && !types_->empty()));
+        if (types_) {
+            reservedNames_.insert(parameterNames_.begin(), parameterNames_.end());
+            for (size_t i = 0; i < parameterNames_.size(); ++i) {
+                TypeBinding binding; binding.location = std::to_string(i + 1);
+                parameterLocations_.push_back(bindingLocation(binding));
+            }
+            for (size_t i = 0; i < parameterNames_.size(); ++i) if (!parameterLocations_[i].empty())
+                argName_[parameterLocations_[i]] = parameterNames_[i];
+        }
+        seedAnnotations();
 
         // ---- inter-block reaching-definitions (sparse constant/copy propagation) ----
         // A constant/copy defined in one block and used in a successor should render
@@ -3899,6 +5363,7 @@ struct Analyzer {
         std::vector<char> independentRoot, reachable;
         argumentGraph(preds, independentRoot, reachable);
         (void)reachable; // every detached component was conservatively rooted
+        if (!preds[0].empty() || !g.complete) { entryTypes_.clear(); entryReentered_ = true; }
 
         std::vector<Env> inEnv(N), outEnv(N);
         // Baseline (legacy) transfer: empty inEnv -> seeds names + initial outEnv.
@@ -4001,6 +5466,8 @@ struct Analyzer {
             }
 
         eliminateDead();
+        splitClosedValueLifetimes();
+        const auto semanticNames = semanticNameSuggestions();
         if (typed_) {
             for (const auto& statements : blockStmts_) for (const auto& statement : statements)
                 if (statement.typedOperation != static_cast<size_t>(-1)) {
@@ -4015,6 +5482,8 @@ struct Analyzer {
         auto declarable = [&](const std::string& nm) {
             if (std::any_of(argName_.begin(), argName_.end(), [&](const auto& named) {
                     return named.second == nm; })) return false;
+            if (explicitParameters_.count(nm)) return false;
+            if (generatedRoleNames_.count(nm) || declaredTypes_.count(nm)) return true;
             if (nm.rfind("local_", 0) == 0) return true;
             return nm.size() >= 2 && nm[0] == 'v' && std::isdigit((unsigned char)nm[1]) != 0;
         };
@@ -4022,6 +5491,8 @@ struct Analyzer {
         auto considerDeclaration = [&](const std::string& nm) {
             if (!declarable(nm) || !seen.insert(nm).second) return;
             std::string type = ptr_.count(nm) ? "void *" : (width_[nm] && width_[nm] <= 4 ? "int " : "__int64 ");
+            if (auto explicitType = declaredTypes_.find(nm); explicitType != declaredTypes_.end())
+                type = typeName(explicitType->second) + " ";
             r.decls.push_back(type + nm + ";");
         };
         for (int i = 0; i < N; ++i) {
@@ -4034,6 +5505,17 @@ struct Analyzer {
             for (const std::string& rd : retReads_[i]) considerDeclaration(rd);
         }
         r.blockStmts.assign(N, {});
+        // A typed local may survive only inside an inlined return/condition.
+        // Its declaration still belongs to the function, with a synthetic map.
+        for (int i = 0; i < N; ++i) {
+            auto declareRead = [&](const std::string& name) {
+                auto found = declaredTypes_.find(name);
+                if (found != declaredTypes_.end() && !explicitParameters_.count(name) && seen.insert(name).second)
+                    r.decls.push_back(typeName(found->second) + " " + name + ";");
+            };
+            for (const auto& name : retReads_[i]) declareRead(name);
+            for (const auto& name : termFlag_[i].allReads()) declareRead(name);
+        }
         for (int i = 0; i < N; ++i) {
             for (Stmt& s : blockStmts_[i])
                 r.blockStmts[i].push_back({std::move(s.text), s.sourceVA, s.sourceValid});
@@ -4056,7 +5538,84 @@ struct Analyzer {
         }
         r.retExpr = std::move(retExpr_);
         r.blockOperations = std::move(blockOperations_);
-        for (int k = 1; k <= argCount_; ++k) r.args.push_back("a" + std::to_string(k));  // header parameter list
+        if (splitValueLifetimes_) {
+            auto used = reservedNames_;
+            if (semanticNames.empty()) used.insert(generatedRoleNames_.begin(), generatedRoleNames_.end());
+            for (const auto& item : name_) used.insert(item.second);
+            const auto addName = [&](const std::string& from, const std::string& preferred, bool inferredArgument = false) {
+                if (from.empty() || (inferredArgument ? authoredNames.count(from) : reservedNames_.count(from)) || r.displayNames.count(from)) return;
+                std::string to = preferred; size_t suffix = 2;
+                while (used.count(to)) to = preferred + "_" + std::to_string(suffix++);
+                used.insert(to); r.displayNames.emplace(from, std::move(to));
+            };
+            // Inputs get the plain role first; later captures and API aliases
+            // receive deterministic suffixes instead of shadowing an input.
+            for (const auto& [name, role] : semanticNames)
+                if (std::find(parameterNames_.begin(),parameterNames_.end(),name) != parameterNames_.end()) addName(name,role,true);
+            for (const auto& [name, role] : semanticNames)
+                if (std::find(parameterNames_.begin(),parameterNames_.end(),name) == parameterNames_.end()) addName(name,role);
+            if (!semanticNames.empty()) for (const auto& role : std::set<std::string>(generatedRoleNames_.begin(),generatedRoleNames_.end())) {
+                if (r.displayNames.count(role)) continue;
+                std::string target = role; size_t suffix = 2;
+                while (used.count(target)) target = role + "_" + std::to_string(suffix++);
+                used.insert(target); if (target != role) r.displayNames.emplace(role,std::move(target));
+            }
+            const char* registerNames[] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+            for (const auto& argument : argName_) {
+                const auto& name = argument.second;
+                if (name.size() < 2 || name[0] != 'a' || !std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) continue;
+                std::string preferred = "argument_" + name.substr(1);
+                if (argument.first.size() > 1 && argument.first[0] == 'r') {
+                    const int reg = std::atoi(argument.first.c_str() + 1);
+                    if (reg >= 0 && reg < 16) preferred = std::string("argument_") + registerNames[reg];
+                }
+                addName(name, preferred, true);
+            }
+            const auto temporary = [](const std::string& name) {
+                return name.size() > 1 && name[0] == 'v' && std::isdigit(static_cast<unsigned char>(name[1])) &&
+                    std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return c == '_' || std::isdigit(c) != 0; });
+            };
+            for (const int reg : {RSP, RBP}) {
+                const auto at = name_.find(regLoc(reg));
+                if (at != name_.end() && temporary(at->second)) addName(at->second, reg == RSP ? "stack_pointer" : "frame_pointer");
+            }
+            for (const auto& item : width_) if (temporary(item.first)) addName(item.first, "value_" + item.first.substr(1));
+            for (const auto& item : name_) if (temporary(item.second)) addName(item.second, "value_" + item.second.substr(1));
+        }
+        r.args = std::move(parameterNames_);
+        r.behaviors = std::move(behaviors_);
+        // Only authored type/variable identities prohibit rewriting a generated
+        // variable occurrence. Resolved callees and data symbols merely reserve
+        // candidate names; their lexer-owned occurrences are preserved separately.
+        std::unordered_set<std::string> preservedNames = scopedNames_;
+        if (types_) {
+            for (const auto& type : types_->types)
+                preservedNames.insert(RenderTypeIdentifier(type.name));
+            for (const auto& application : types_->applications)
+                preservedNames.insert(RenderTypeIdentifier(application.name));
+            for (const auto& binding : types_->bindings)
+                if (binding.functionVA == g.funcStart)
+                    preservedNames.insert(binding.name);
+            if (const auto* signature = functionType(g.funcStart))
+                for (const auto& parameter : signature->parameters)
+                    preservedNames.insert(RenderTypeIdentifier(parameter.name));
+        }
+        r.preservedNames.assign(preservedNames.begin(), preservedNames.end());
+        std::set<std::string> usedTypes;
+        for (const auto& declaration : declaredTypes_)
+            if (seen.count(declaration.first) || explicitParameters_.count(declaration.first)) usedTypes.insert(typeName(declaration.second));
+        if (signature_) {
+            if (signature_->returnType) usedTypes.insert(typeName(signature_->returnType));
+            r.explicitSignature = typeName(signature_->returnType) + " (";
+            for (size_t i = 0; i < signature_->parameters.size(); ++i) {
+                if (i) r.explicitSignature += ", ";
+                r.explicitSignature += typeName(signature_->parameters[i].typeId) + " " + RenderTypeIdentifier(signature_->parameters[i].name);
+                usedTypes.insert(typeName(signature_->parameters[i].typeId));
+            }
+            r.explicitSignature += ")";
+        }
+        r.explicitTypeNames.assign(usedTypes.begin(), usedTypes.end());
+
         static constexpr const char* registers64[] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
         static constexpr const char* registers32[] = { "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
         for (const auto& [location, name] : name_) {
@@ -4105,13 +5664,16 @@ DataFlowResult AnalyzeDataFlow(const ControlFlowGraph& g,
                                DecompileABI targetABI,
                                const FunctionPrototype* prototype,
                                const std::function<bool()>& cancelled,
-                               const std::function<std::string(uint64_t, uint16_t)>& typedDataNameFor) {
+                               const std::function<std::string(uint64_t, uint16_t)>& typedDataNameFor,
+                               const TypeRegistry* types, bool splitValueLifetimes,
+                               const DecompileCallResolver& callContractFor) {
     if (g.blocks.empty() || (targetArch != Arch::X86 && targetArch != Arch::X64)) return {};
     if (targetArch == Arch::X86 && targetABI != DecompileABI::Auto && targetABI != DecompileABI::Unknown &&
-        targetABI != DecompileABI::X86Cdecl && targetABI != DecompileABI::X86Stdcall) return {};
+        targetABI != DecompileABI::X86Cdecl && targetABI != DecompileABI::X86Stdcall &&
+        targetABI != DecompileABI::X86Thiscall && targetABI != DecompileABI::X86Fastcall) return {};
     if (targetArch == Arch::X64 && targetABI != DecompileABI::Auto && targetABI != DecompileABI::Unknown &&
         targetABI != DecompileABI::Win64 && targetABI != DecompileABI::SysV64) return {};
-    Analyzer a(g, nameFor, dataRefFor, recoverCallArgs, targetArch, targetABI);
+    Analyzer a(g, nameFor, dataRefFor, recoverCallArgs, targetArch, targetABI, types, splitValueLifetimes, callContractFor);
     a.prototype_ = prototype;
     a.cancelled_ = cancelled;
     a.typedDataNameFor_ = typedDataNameFor;
@@ -4230,7 +5792,8 @@ bool detail::TryAnalyzeDataFlowTypedPrepared(const ControlFlowGraph& graph, cons
     const std::function<std::string(uint64_t)>& nameFor,
     const std::function<std::string(uint64_t)>& dataRefFor,
     bool recoverCallArgs, const FunctionPrototype* prototype,
-    const std::function<std::string(uint64_t,uint16_t)>& typedDataNameFor) {
+    const std::function<std::string(uint64_t,uint16_t)>& typedDataNameFor,
+    const DecompileCallResolver& callContractFor, bool splitValueLifetimes) {
     try {
         size_t work = 0;
         auto cancelled = [&] {
@@ -4240,7 +5803,8 @@ bool detail::TryAnalyzeDataFlowTypedPrepared(const ControlFlowGraph& graph, cons
         };
         auto ir = detail::PrepareDataFlowTypedIR(graph, target, control, cancelled, std::move(normalizedIR));
         detail::DataFlowTypedBuilder builder(std::move(ir),control);
-        Analyzer analyzer(graph,nameFor,dataRefFor,recoverCallArgs,target.architecture,target.abi);
+        Analyzer analyzer(graph,nameFor,dataRefFor,recoverCallArgs,target.architecture,target.abi,
+            nullptr,splitValueLifetimes,callContractFor);
         analyzer.prototype_=prototype;analyzer.cancelled_=cancelled;analyzer.typedDataNameFor_=typedDataNameFor;
         analyzer.typed_=&builder;
         DataFlowTypedResult prepared;prepared.reference=analyzer.run();cancelled();
@@ -4258,8 +5822,9 @@ bool TryAnalyzeDataFlowTyped(const ControlFlowGraph& graph, const DecompileTarge
     const std::function<std::string(uint64_t)>& nameFor,
     const std::function<std::string(uint64_t)>& dataRefFor,
     bool recoverCallArgs, const FunctionPrototype* prototype,
-    const std::function<std::string(uint64_t,uint16_t)>& typedDataNameFor) {
+    const std::function<std::string(uint64_t,uint16_t)>& typedDataNameFor,
+    const DecompileCallResolver& callContractFor, bool splitValueLifetimes) {
     return detail::TryAnalyzeDataFlowTypedPrepared(graph, target, {}, result, status, control,
-        nameFor, dataRefFor, recoverCallArgs, prototype, typedDataNameFor);
+        nameFor, dataRefFor, recoverCallArgs, prototype, typedDataNameFor,callContractFor,splitValueLifetimes);
 }
 } // namespace ds

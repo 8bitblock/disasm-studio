@@ -1,5 +1,7 @@
 #include "Core/StaticUnpack.h"
+#include "Core/PeArtifactType.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -247,7 +249,90 @@ static uint64_t sourceHash(const std::vector<uint8_t>& bytes) {
     return hash;
 }
 
+#include "static_unpack_padding_fixture.inc"
+#include "pe_entry_recovery_fixture.inc"
+
+static void checkEntryCandidateIntegration() {
+    auto source = entry_recovery_fixture::MakeMappedPe();
+    // Use RVA-aligned raw offsets so the authored mapping is also a disk PE.
+    for (size_t i = 0; i < 3; ++i)
+        put<uint32_t>(source, 0x188 + i * 40 + 20, static_cast<uint32_t>(0x1000 * (i + 1)));
+    StaticUnpackOptions options;
+    options.strategy = StaticUnpackStrategy::ManualBlocks;
+    StaticUnpackBlock block;
+    block.sourceOffset = block.destinationRVA = 0x1000;
+    block.compressedSize = block.outputLimit = 18;
+    block.codec = StaticUnpackCodec::Stored;
+    options.manualBlocks.push_back(block);
+
+    for (const bool rebuild : {false, true}) {
+        options.rebuildDiskPe = rebuild;
+        const auto result = StaticUnpackPe(source, options);
+        CHECK(result.success && result.decoded);
+        CHECK(result.diskImageReady == rebuild);
+        CHECK(result.entryRecoveryAttempted);
+        CHECK(result.entryRecovery.candidates.size() == 1);
+        if (!result.entryRecovery.candidates.empty()) {
+            CHECK(result.entryRecovery.candidates.front().entryRva == 0x1000);
+            CHECK(result.entryRecovery.candidates.front().crtStartupRva == 0x1200);
+        }
+        CHECK(result.entryRVA == 0x1400 && !result.oepTrusted);
+        CHECK(get<uint32_t>(result.mappedImage, 0x98 + 16) == 0x1400);
+        if (rebuild) CHECK(get<uint32_t>(result.image, 0x98 + 16) == 0x1400);
+        CHECK(result.report.find("candidate entry RVA=0x1000") != std::string::npos);
+        CHECK(result.report.find("runtime launch: UNVERIFIED") != std::string::npos);
+    }
+    CHECK(get<uint32_t>(source, 0x98 + 16) == 0x1400);
+
+    // Unsupported metadata, incomplete tables, and multiple matching wrappers
+    // cannot select an entry or alter the original header's trust.
+    for (int variant = 0; variant < 3; ++variant) {
+        auto changed = source;
+        if (variant == 0) put<uint32_t>(changed, 0x98 + 112 + 10 * 8, 0);
+        else if (variant == 1) put<uint32_t>(changed, 0x98 + 116 + 3 * 8, 47);
+        else {
+            entry_recovery_fixture::Wrapper(changed, 0x1500);
+            entry_recovery_fixture::RuntimeFunction(changed, 4, 0x1500, 0x1512);
+            put<uint32_t>(changed, 0x98 + 116 + 3 * 8, 5 * 12);
+        }
+        const auto result = StaticUnpackPe(changed, options);
+        CHECK(result.success && result.entryRecoveryAttempted);
+        CHECK(result.entryRecovery.candidates.empty());
+        CHECK(result.entryRVA == 0x1400 && !result.oepTrusted);
+        CHECK(get<uint32_t>(result.image, 0x98 + 16) == 0x1400);
+        CHECK(!result.entryRecovery.diagnostics.empty());
+        if (variant == 2) CHECK(result.entryRecovery.ambiguous);
+    }
+
+    bool stop = false;
+    const auto cancelled = StaticUnpackPe(source, options, [&] { return stop; },
+        [&](const StaticUnpackProgress& progress) {
+            if (progress.phase == StaticUnpackPhase::Probing && progress.outputBytes > 0) stop = true;
+        });
+    CHECK(stop && cancelled.cancelled && !cancelled.success);
+    CHECK(cancelled.decoded && !cancelled.mappedImage.empty());
+    CHECK(cancelled.entryRecoveryAttempted && cancelled.entryRecovery.cancelled);
+    CHECK(cancelled.entryRecovery.candidates.empty());
+    CHECK(cancelled.image.empty() && !cancelled.diskImageReady);
+    CHECK(cancelled.entryRVA == 0x1400 && !cancelled.oepTrusted);
+
+    // Only an explicit analyst-selected entry changes the disk PE. The
+    // untouched mapping and the runtime-unverified report remain available.
+    options.hasOep = true;
+    options.oepVA = 0x180001000ull;
+    const auto selected = StaticUnpackPe(source, options);
+    CHECK(selected.success && selected.oepTrusted && selected.entryRVA == 0x1000);
+    CHECK(get<uint32_t>(selected.image, 0x98 + 16) == 0x1000);
+    CHECK(get<uint32_t>(selected.mappedImage, 0x98 + 16) == 0x1400);
+    CHECK(selected.report.find("runtime launch: UNVERIFIED") != std::string::npos);
+}
+
+#include "static_unpack_artifact_type_fixture.inc"
+
 int main() {
+    checkRecoveredArtifactType();
+    runStaticUnpackPaddingTests();
+    checkEntryCandidateIntegration();
     const Fixture packed = packerInfoFixture();
     const auto expected = payload();
 
@@ -289,7 +374,8 @@ int main() {
         CHECK(std::equal(expected.begin(), expected.end(), unpacked.image.begin() + text));
     CHECK(unpacked.report.find("PACKER_INFO") != std::string::npos);
     CHECK(unpacked.report.find("Input consumed") != std::string::npos);
-    CHECK(unpacked.report.find("OEP trust: trusted") != std::string::npos);
+    CHECK(unpacked.report.find("entry validation: validated") != std::string::npos);
+    CHECK(unpacked.report.find("runtime launch: UNVERIFIED") != std::string::npos);
 
     // The descriptor/container path is bitness-neutral and the final handoff
     // reconstructs PE32 as well as PE32+.
@@ -312,8 +398,8 @@ int main() {
         CHECK(again.report == unpacked.report);
     }
 
-    // The conservative fallback accepts a finite LZMA-alone header only inside
-    // the VMP section and uses its declared size as an exact output bound.
+    // VMP context retains the existing sole-target handoff, using the finite
+    // LZMA-alone declaration as an exact output size.
     {
         const Fixture alone = lzmaAloneFixture();
         const auto probe = ProbeStaticPackedPe(alone.bytes);
@@ -335,6 +421,154 @@ int main() {
         const auto boundedProbe = ProbeStaticPackedPe(many.bytes, bounded);
         CHECK(boundedProbe.recognized);
         CHECK(probeIssue(boundedProbe, "lzma-candidate-cap"));
+    }
+
+    // Plausible headers are not authoritative: an earlier stream with an early
+    // end marker must not suppress a later independently valid candidate.
+    {
+        Fixture decoy = lzmaAloneFixture();
+        put<uint64_t>(decoy.bytes, 0x225, 513); // actual stream ends after 512
+        std::memcpy(decoy.bytes.data() + 0x300, kLzmaProps, sizeof(kLzmaProps));
+        put<uint64_t>(decoy.bytes, 0x305, 512);
+        std::memcpy(decoy.bytes.data() + 0x30d, kCompressed, sizeof(kCompressed));
+        StaticUnpackOptions aloneOnly;
+        aloneOnly.strategy = StaticUnpackStrategy::EmbeddedLzmaAlone;
+        const auto result = StaticUnpackPe(decoy.bytes, aloneOnly);
+        CHECK(result.success);
+        CHECK(result.blocks.size() == 1);
+        CHECK(result.blocks[0].sourceOffset == 0x30d);
+        CHECK(result.blocks[0].outputSize == 512);
+        CHECK(issue(result, "lzma-candidate-retry"));
+        CHECK(result.report.find("end marker preceded the exact declared output size") != std::string::npos);
+        CHECK(result.probe.lzmaPropertiesOffset == 0x300);
+        CHECK(std::equal(expected.begin(), expected.end(), result.mappedImage.begin() + 0x1000));
+
+        aloneOnly.maxLzmaCandidates = 1;
+        const auto capped = StaticUnpackPe(decoy.bytes, aloneOnly);
+        CHECK(!capped.success && !capped.decoded);
+        CHECK(capped.probe.lzmaCandidates.size() == 1);
+        CHECK(issue(capped, "lzma-candidate-cap"));
+        CHECK(issue(capped, "lzma-candidates-exhausted"));
+        CHECK(capped.rawArtifact == decoy.bytes);
+
+        bool cancelAfterDecoy = false;
+        const auto cancelled = StaticUnpackPe(decoy.bytes, {}, [&] { return cancelAfterDecoy; },
+            [&](const StaticUnpackProgress& p) {
+                if (p.phase == StaticUnpackPhase::Decompressing && p.total == 513 && p.current == 512)
+                    cancelAfterDecoy = true;
+            });
+        CHECK(cancelAfterDecoy);
+        CHECK(cancelled.cancelled && !cancelled.success);
+    }
+
+    // Renamed/general sections may carry complete PE payloads, but the mere
+    // presence of LZMA must not identify VMProtect or authorize copying arbitrary
+    // decoded bytes into a conveniently empty .text section.
+    {
+        Fixture generic = nestedPackedPeFixture();
+        std::memset(generic.bytes.data() + generic.sectionTable + 40, 0, 8);
+        std::memcpy(generic.bytes.data() + generic.sectionTable + 40, ".data", 5);
+        const auto result = StaticUnpackPe(generic.bytes);
+        CHECK(result.success && result.diskImageReady && result.decoded);
+        CHECK(result.image.size() == 0x600);
+        CHECK(!result.probe.likelyVmProtect);
+        CHECK(!result.oepTrusted);
+        CHECK(result.blocks[0].requiresStandalonePe);
+        CHECK(result.blocks[0].destinationRVA == 0);
+        CHECK(result.mappedImage.empty());
+        CHECK(result.report.find("VMProtect attribution: not established") != std::string::npos);
+
+        Fixture arbitrary = lzmaAloneFixture();
+        std::memset(arbitrary.bytes.data() + arbitrary.sectionTable + 40, 0, 8);
+        std::memcpy(arbitrary.bytes.data() + arbitrary.sectionTable + 40, ".blob", 5);
+        StaticUnpackOptions raw;
+        raw.rebuildDiskPe = false;
+        const auto refused = StaticUnpackPe(arbitrary.bytes, raw);
+        CHECK(!refused.success && !refused.decoded);
+        CHECK(!refused.probe.likelyVmProtect);
+        CHECK(refused.mappedImage.empty() && refused.image.empty());
+        CHECK(refused.rawArtifact == arbitrary.bytes);
+        CHECK(issue(refused, "lzma-candidates-exhausted"));
+
+        // A valid non-PE stream can also precede the actual nested PE.
+        std::memcpy(arbitrary.bytes.data() + 0x300, kLzmaProps, sizeof(kLzmaProps));
+        put<uint64_t>(arbitrary.bytes, 0x305, 0x600);
+        std::memcpy(arbitrary.bytes.data() + 0x30d, kNestedPackedPeCompressed,
+                    sizeof(kNestedPackedPeCompressed));
+        const auto retry = StaticUnpackPe(arbitrary.bytes);
+        CHECK(retry.success && retry.diskImageReady);
+        CHECK(retry.blocks[0].sourceOffset == 0x30d);
+        CHECK(!retry.probe.likelyVmProtect && !retry.oepTrusted);
+        CHECK(issue(retry, "lzma-candidate-retry"));
+
+        StaticUnpackOptions packerOnly;
+        packerOnly.strategy = StaticUnpackStrategy::VmprotectPackerInfo;
+        CHECK(!StaticUnpackPe(generic.bytes, packerOnly).success);
+    }
+
+    // Overlays obey exact finite decoding and nested-PE validation. Multiple
+    // valid payloads choose deterministically and report the untried headers.
+    {
+        Fixture overlay = basePe();
+        const size_t first = overlay.bytes.size();
+        overlay.bytes.resize(first + 0x200, 0xff);
+        std::memcpy(overlay.bytes.data() + first, kLzmaProps, sizeof(kLzmaProps));
+        put<uint64_t>(overlay.bytes, first + 5, 0x600);
+        std::memcpy(overlay.bytes.data() + first + 13, kNestedPackedPeCompressed,
+                    sizeof(kNestedPackedPeCompressed));
+        const size_t second = first + 0x100;
+        std::memcpy(overlay.bytes.data() + second, kLzmaProps, sizeof(kLzmaProps));
+        put<uint64_t>(overlay.bytes, second + 5, 0x600);
+        std::memcpy(overlay.bytes.data() + second + 13, kNestedPackedPeCompressed,
+                    sizeof(kNestedPackedPeCompressed));
+        const auto result = StaticUnpackPe(overlay.bytes);
+        CHECK(result.success && result.diskImageReady);
+        CHECK(!result.probe.likelyVmProtect && !result.oepTrusted);
+        CHECK(result.blocks[0].sourceOffset == first + 13);
+        CHECK(result.blocks[0].destinationRVA == 0);
+        CHECK(issue(result, "lzma-candidates-untried"));
+        const auto again = StaticUnpackPe(overlay.bytes);
+        CHECK(again.image == result.image && again.report == result.report);
+
+        // An overlay of unrelated compressed bytes cannot be mapped to .text.
+        overlay.bytes.resize(first + 13 + sizeof(kCompressed));
+        put<uint64_t>(overlay.bytes, first + 5, 512);
+        std::memcpy(overlay.bytes.data() + first + 13, kCompressed, sizeof(kCompressed));
+        const auto invalid = StaticUnpackPe(overlay.bytes);
+        CHECK(!invalid.success && !invalid.decoded);
+        CHECK(invalid.mappedImage.empty());
+        CHECK(invalid.rawArtifact == overlay.bytes);
+    }
+
+    // VMP naming alone is not a destination. If every section is raw-backed,
+    // a fully decoded non-PE stream must not win over a later complete PE,
+    // including when the caller disables disk reconstruction.
+    {
+        Fixture noTarget = lzmaAloneFixture();
+        put<uint32_t>(noTarget.bytes, noTarget.sectionTable + 16, 0x200);
+        put<uint32_t>(noTarget.bytes, noTarget.sectionTable + 20, 0x200);
+        std::memcpy(noTarget.bytes.data() + 0x300, kLzmaProps, sizeof(kLzmaProps));
+        put<uint64_t>(noTarget.bytes, 0x305, 0x600);
+        std::memcpy(noTarget.bytes.data() + 0x30d, kNestedPackedPeCompressed,
+                    sizeof(kNestedPackedPeCompressed));
+        for (bool rebuild : { false, true }) {
+            StaticUnpackOptions options;
+            options.strategy = StaticUnpackStrategy::EmbeddedLzmaAlone;
+            options.rebuildDiskPe = rebuild;
+            const auto result = StaticUnpackPe(noTarget.bytes, options);
+            CHECK(result.success && result.diskImageReady);
+            CHECK(result.image.size() == 0x600);
+            CHECK(result.blocks[0].sourceOffset == 0x30d);
+            CHECK(result.blocks[0].requiresStandalonePe);
+            CHECK(result.probe.likelyVmProtect && !result.oepTrusted);
+            CHECK(result.rawArtifact.empty() && result.mappedImage.empty());
+            CHECK(issue(result, "lzma-candidate-retry"));
+            // Overlapping file-backed section ranges must not duplicate candidates.
+            for (size_t i = 0; i < result.probe.lzmaCandidates.size(); ++i)
+                for (size_t j = i + 1; j < result.probe.lzmaCandidates.size(); ++j)
+                    CHECK(result.probe.lzmaCandidates[i].descriptorOffset !=
+                          result.probe.lzmaCandidates[j].descriptorOffset);
+        }
     }
 
     // Exact finite source/destination extents provide a separately-labelled
@@ -460,7 +694,7 @@ int main() {
         CHECK(!unverified.oepTrusted);
         CHECK(unverified.entryRVA == 0x2000);
         CHECK(issue(unverified, "oep-unverified"));
-        CHECK(unverified.report.find("OEP trust: UNVERIFIED") != std::string::npos);
+        CHECK(unverified.report.find("entry validation: UNVERIFIED") != std::string::npos);
 
         Fixture disguisedLoader = loaderEntry;
         std::memset(disguisedLoader.bytes.data() + disguisedLoader.sectionTable + 40, 0, 8);
@@ -481,6 +715,20 @@ int main() {
         CHECK(trusted.entryRVA == 0x1000);
         CHECK(issue(trusted, "strip-unsupported"));
         CHECK(issue(trusted, "packer-sections-retained"));
+        CHECK(trusted.report.find("entry validation: validated") != std::string::npos);
+        CHECK(trusted.report.find("runtime launch: UNVERIFIED") != std::string::npos);
+
+        // A static analyst selection cannot manufacture executable permission
+        // the way a live capture can reflect an observed protection change.
+        Fixture dataOnly = loaderEntry;
+        put<uint32_t>(dataOnly.bytes, dataOnly.sectionTable + 36, 0xc0000040u);
+        const auto refused = StaticUnpackPe(dataOnly.bytes, manual);
+        CHECK(!refused.success && refused.decoded && !refused.diskImageReady);
+        CHECK(!refused.oepTrusted && refused.image.empty());
+        CHECK(issue(refused, "oep-section"));
+        CHECK(!refused.mappedImage.empty());
+        CHECK(get<uint32_t>(refused.mappedImage, dataOnly.sectionTable + 36) == 0xc0000040u);
+        CHECK(get<uint32_t>(dataOnly.bytes, dataOnly.sectionTable + 36) == 0xc0000040u);
     }
 
     // A complete decoded PE may itself still be packed. Its structurally valid
@@ -508,6 +756,7 @@ int main() {
         CHECK(trusted.oepTrusted);
         CHECK(trusted.entryRVA == 0x1000);
         CHECK(get<uint32_t>(trusted.image, 0x98 + 16) == 0x1000);
+        CHECK(trusted.report.find("runtime launch: UNVERIFIED") != std::string::npos);
     }
 
     // Invalid caps and cancellation are explicit terminal outcomes.

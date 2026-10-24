@@ -67,8 +67,8 @@ enum class StepCmd : uint8_t { Continue, StepInto, StepOver, StepOut };
 
 enum class ReArmMethod : uint8_t {
     SingleStep,   // trap-flag the original instruction; re-arm in the #DB handler
-    TempBpAfter   // set a temp bp after the instruction and run (used to step OVER
-                  // a call/rep that sits directly on the breakpoint)
+    TempBpAfter   // stop after the call/rep using a temp bp; a CALL is first
+                  // single-stepped to re-arm its source before the callee runs
 };
 enum class AfterReArm : uint8_t {
     Pause,           // stop and surface to the UI

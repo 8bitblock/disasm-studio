@@ -1,5 +1,6 @@
-// Pure stress/adversarial coverage for the 64-bit Fenwick virtual listing index.
+// Pure stress/adversarial coverage for virtual rows and function ownership indexes.
 #include "Core/ListingVirtualIndex.h"
+#include "Core/FunctionOwnershipIndex.h"
 
 #include <cstdio>
 #include <vector>
@@ -9,7 +10,74 @@ using namespace ds;
 static int g_fail = 0;
 #define CHECK(x, msg) do { if (!(x)) { std::printf("FAIL: %s\n", msg); ++g_fail; } } while (0)
 
+static void checkFunctionOwnership() {
+    FunctionOwnershipIndex index;
+    size_t owner = 0;
+    index.reset({{0x100, 1, 0x100, 0}, {0x40, 8, 0x100, 0}, {0x100, 8, 0x100, 0},
+                 {0x40, 1, 0x40, 1}, {0x200, 1, 0x200, 2}, {0x44, 2, 0x200, 2},
+                 {0x200000, 16, 0x100, 0}});
+    CHECK(index.find(0x41, owner) && owner == 0, "owned chunks can precede their function entry");
+    CHECK(index.find(0x40, owner) && owner == 1, "an exact entry outranks a shared backward chunk");
+    CHECK(index.find(0x44, owner) && owner == 2, "shared chunks prefer the greatest function entry");
+    CHECK(index.find(0x46, owner) && owner == 0, "overlap end is exclusive");
+    CHECK(!index.find(0x48, owner) && !index.find(0x108, owner), "gaps between owned chunks stay unowned");
+    CHECK(index.find(0x200008, owner) && owner == 0, "distant forward chunks retain their owner");
+    CHECK(index.find(0x200, owner) && owner == 2 && !index.find(0x201, owner),
+          "an entry remains valid without a contiguous body");
+    index.reset({{0, 1, 0, 0}, {0, 1, 0, 1}, {UINT64_MAX - 2, 8, 4, 2},
+                 {UINT64_MAX, 1, UINT64_MAX, 3}, {1, 0, 1, 4}});
+    CHECK(index.find(0, owner) && owner == 1, "VA-zero duplicate entries prefer the greatest original index");
+    CHECK(!index.find(1, owner), "zero-length ranges do not own bytes");
+    CHECK(index.find(UINT64_MAX - 1, owner) && owner == 2, "terminal chunk extent never wraps");
+    CHECK(index.find(UINT64_MAX, owner) && owner == 3, "terminal exact entry outranks a containing chunk");
+    index.reset({});
+    CHECK(!index.find(0, owner), "rebuilding an empty inventory retires old ownership");
+
+    std::vector<FunctionOwnershipIndex::Range> sparse;
+    constexpr size_t count = 65536;
+    sparse.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+        sparse.push_back({static_cast<uint64_t>(i) * 32, 8,
+                          static_cast<uint64_t>(i) * 32, i});
+    index.reset(std::move(sparse));
+    size_t visited = 0;
+    CHECK(!index.find((count - 2) * 32 + 16, owner, &visited) && visited <= 40,
+          "a late sparse gap prunes the interval tree instead of scanning prior functions");
+    CHECK(index.find((count - 2) * 32 + 4, owner, &visited) && owner == count - 2 && visited <= 40,
+          "a sparse hit uses bounded tree traversal");
+    CHECK(!index.find(count * 32, owner, &visited) && visited == 1,
+          "a miss beyond all extents is rejected at the root");
+
+    // Compare arbitrary overlapping and backward ranges with the direct policy,
+    // independent of the tree's ordering and pruning decisions.
+    std::vector<FunctionOwnershipIndex::Range> ranges;
+    uint64_t random = 0x51A7;
+    auto next = [&] { return random = random * 6364136223846793005ull + 1; };
+    for (size_t i = 0; i < 512; ++i) {
+        const uint64_t entry = next() % 4096;
+        ranges.push_back({entry, 1, entry, i});
+        ranges.push_back({next() % 4096, 1 + next() % 48, entry, i});
+    }
+    index.reset(ranges);
+    for (uint64_t address = 0; address < 4160; ++address) {
+        const FunctionOwnershipIndex::Range* expected = nullptr;
+        for (const auto& range : ranges) {
+            if (address < range.address || address - range.address >= range.byteSize) continue;
+            const bool exact = range.functionEntry == address;
+            const bool previousExact = expected && expected->functionEntry == address;
+            if (!expected || (exact && !previousExact) ||
+                (exact == previousExact && (range.functionEntry > expected->functionEntry ||
+                 (range.functionEntry == expected->functionEntry && range.functionIndex > expected->functionIndex))))
+                expected = &range;
+        }
+        const bool found = index.find(address, owner);
+        CHECK(found == (expected != nullptr) && (!found || owner == expected->functionIndex),
+              "interval lookup agrees with independent overlap/entry precedence");
+    }
+}
+
 int main() {
+    checkFunctionOwnership();
     std::vector<VirtualListingItem> items;
     items.reserve(20000);
     for (size_t i = 0; i < 20000; ++i)

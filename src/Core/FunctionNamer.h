@@ -45,6 +45,57 @@ struct NamerInput {
     uint32_t size    = 0;     // estimated body size in bytes (0 => scan a window)
     bool     isExport = false; // already named: kept as-is, only seeds de-dup
     std::string name;          // current name (export name, or sub_<addr>)
+    bool ownershipIncomplete = false; // scattered/truncated chunks are outside this body window
+};
+
+// Confidence describes the inference, not runtime execution or a probability.
+enum class NameConfidence { None, Low, Medium, High };
+inline const char* NameConfidenceLabel(NameConfidence confidence) {
+    switch (confidence) {
+    case NameConfidence::Low: return "low";
+    case NameConfidence::Medium: return "medium";
+    case NameConfidence::High: return "high";
+    default: return "unknown";
+    }
+}
+
+enum class NameEvidenceKind {
+    AnalysisRoot, ImportCall, TailCall, StringReference,
+    ResultCheck, ResultReturn, StoredOperation, ReturnShape
+};
+inline const char* NameEvidenceKindLabel(NameEvidenceKind kind) {
+    switch (kind) {
+    case NameEvidenceKind::AnalysisRoot: return "analysis root";
+    case NameEvidenceKind::ImportCall: return "import call";
+    case NameEvidenceKind::TailCall: return "tail call";
+    case NameEvidenceKind::StringReference: return "string reference";
+    case NameEvidenceKind::ResultCheck: return "result check";
+    case NameEvidenceKind::ResultReturn: return "result return";
+    case NameEvidenceKind::StoredOperation: return "stored operation";
+    case NameEvidenceKind::ReturnShape: return "return shape";
+    }
+    return "observation";
+}
+
+struct NameEvidenceObservation {
+    NameEvidenceKind kind = NameEvidenceKind::ImportCall;
+    NameConfidence confidence = NameConfidence::High;
+    uint64_t instructionVA = 0;
+    bool instructionVAValid = false; // address zero is a valid instruction
+    uint64_t relatedVA = 0;
+    bool relatedVAValid = false; // call target, literal, or producing call
+    std::string text;
+};
+
+// The bounded entry-reachable body supplies observations, not proof of the
+// function's intent, argument identity, complete program coverage, or execution.
+// No addresses are invented when GuessFromEvidence receives only pure inputs.
+struct NameEvidenceReport {
+    NameConfidence confidence = NameConfidence::None;
+    std::vector<NameEvidenceObservation> observations; // at most 32, text <= 192 bytes
+    bool bodySampled = false;
+    bool evidenceTruncated = false;
+    uint32_t sampledInstructionCount = 0;
 };
 
 // The result for one function (parallel to the NamerInput list).
@@ -52,6 +103,7 @@ struct GuessedName {
     std::string name;          // guessed name, or the original sub_ when no guess
     std::string reason;        // human-readable basis ("calls CreateFileW, ReadFile")
     bool        guessed = false;
+    NameEvidenceReport evidence;
 };
 
 // Bounded first-use evidence for one imported API return value.  The collector
@@ -123,6 +175,8 @@ struct FuncEvidence {
     // from generic API-set evidence so socket/HTTP workers never become checks.
     bool connectivityResultChecked  = false; // predicate result feeds an equality/zero branch
     bool connectivityResultReturned = false; // direct or canonically normalized result reaches RET
+    std::vector<NameEvidenceObservation> observations; // bounded decoder-backed provenance
+    bool evidenceTruncated = false;
 };
 
 // PURE: synthesize a name + reason from evidence. Returns guessed=false (empty

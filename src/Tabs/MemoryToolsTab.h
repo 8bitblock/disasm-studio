@@ -218,6 +218,9 @@ private:
     void renderHexViewer(AppContext& ctx, const TargetToken& target);
     void renderRegionBrowser(AppContext& ctx, const TargetToken& target);
     void renderPointerScanner(AppContext& ctx, const TargetToken& target);
+    void requestAccessCapture(AppContext& ctx, const TargetToken& target,
+        uint64_t address, size_t size, bool readWrite);
+    void renderAccessCapture(AppContext& ctx, const TargetToken& target);
     void refreshViewer(AppContext& ctx, const TargetToken& target, bool force);
     void navigateViewer(uint64_t address, bool recordHistory = true,
                         uint32_t selectionBytes = 1);
@@ -250,6 +253,9 @@ private:
     // Passive target state.
     ProcessMemorySession passive_;
     ProcessManager processManager_;
+    ProcessCatalog processCatalog_;
+    std::string processListStatus_;
+    uint64_t accessSelectedSequence_ = 0;
     TargetSource targetSource_ = TargetSource::None;
     TargetToken lastTarget_;
     std::vector<ProcessInfo> processes_;

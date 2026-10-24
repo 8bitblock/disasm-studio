@@ -655,7 +655,7 @@ class Writer {
             for (auto id : rows.materializedExpressions)
                 line(1, "uint64_t e" + std::to_string(id) + ";");
             for (size_t i = 0; i < producers.snapshots.size(); ++i)
-                line(1, "uint64_t s" + std::to_string(i + 1) + ";");
+                line(1, "uint64_t " + DataFlowSnapshotName(producers.snapshots[i],i+1) + ";");
             for (size_t i = 0; i < producers.operations.size(); ++i)
                 if (producers.operations[i].consumer)
                     line(1, "uint64_t p" + std::to_string(i) + ";");
@@ -789,7 +789,7 @@ bool ApplyGeneralDecompileValueAnnotations(DecompResult &result,
     for (size_t i = 0; i < producers.expressions.size(); ++i)
         remember("e" + std::to_string(i + 1));
     for (size_t i = 0; i < producers.snapshots.size(); ++i)
-        remember("s" + std::to_string(i + 1));
+        remember(DataFlowSnapshotName(producers.snapshots[i],i+1));
     for (size_t i = 0; i < producers.operations.size(); ++i) {
         remember("p" + std::to_string(i));
         remember("call_direct_" + std::to_string(i));

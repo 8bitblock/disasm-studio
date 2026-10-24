@@ -1,8 +1,33 @@
+// Exercise a real observation retirement between decoding and publication,
+// without introducing a production test hook or a timing-dependent race.
+class LiveObservationRaceDecoder final : public IDisassembler {
+public:
+    std::unique_ptr<IDisassembler> decoder;
+    std::function<void()> afterDecode;
+    Engine engine() const override { return decoder->engine(); }
+    const char* engineName() const override { return decoder->engineName(); }
+    uint32_t invalidDecodeWidth() const override { return decoder->invalidDecodeWidth(); }
+    uint32_t instructionAlignment() const override { return decoder->instructionAlignment(); }
+    bool decodeOne(const uint8_t* data, size_t size, uint64_t va, Instruction& out) override {
+        const bool result=decoder->decodeOne(data,size,va,out);
+        if(afterDecode) {auto callback=std::move(afterDecode);callback();}
+        return result;
+    }
+    std::vector<Instruction> disassemble(const uint8_t* data, size_t size, uint64_t va,
+                                         size_t limit = 0) override {
+        auto result = decoder->disassemble(data, size, va, limit);
+        if (afterDecode) { auto callback = std::move(afterDecode); callback(); }
+        return result;
+    }
+};
+
 #include "fixtures/native_allocation_fixture.h"
+#include "fixtures/register_command_fixture.h"
 // Production LIVE listing and xref navigation against memory allocated only in
 // a contained copy of this harness. The child never executes the scratch bytes.
 #include "Core/XrefIndex.h"
 
+static void withLiveFixtureOwnershipBusy(ds::Debugger& debugger, const std::function<void()>& action);
 static ImGuiTable* liveScrollTable() { return ds::ListingUiFixtureAccess::liveScrollTable(); }
 
 ImGuiTable* ds::ListingUiFixtureAccess::liveScrollTable() {
@@ -84,6 +109,7 @@ void ds::ListingUiFixtureAccess::checkLiveAssemblyScrolling(const std::string& p
     std::fill(image.begin() + 0x2FE00, image.begin() + 0x30000, 0x66);
     std::fill(image.begin() + 0x30000, image.begin() + 0x30200, 0x90);
     CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(f.ctx.debug, ds::test::MemoryAuthority(f.ctx.debug.snapshot(), {owner.pid, owner.sessionGeneration}), RuntimeVA{scratch}, image.data(), image.size())));
+    f.detached = f.ctx.debug.snapshot(); // write retires the initial stop observation
 
     DbgModule module;
     module.base = scratch; module.size = imageSize;
@@ -138,11 +164,29 @@ void ds::ListingUiFixtureAccess::checkLiveAssemblyScrolling(const std::string& p
               f.ctx.livescan.busy() && GetTickCount64()<deadline)Sleep(1);
         CHECK(!token || GetTickCount64()<deadline);
     };
+    unsigned listingSettle = 0;
     auto settleListing=[&] {
+        ++listingSettle;
         const auto deadline=GetTickCount64()+5000;
         do {render();}while((f.tab->liveListing_.busy() || !f.tab->liveListing_.current() ||
             f.tab->liveBrowseRefillDirection_) && GetTickCount64()<deadline);
-        CHECK(f.tab->liveListing_.current() && !f.tab->liveListing_.busy());
+        const bool ready = f.tab->liveListing_.current() && !f.tab->liveListing_.busy();
+        CHECK(ready);
+        if (!ready) {
+            const auto scope = f.tab->liveListingScope(f.ctx,f.detached,RuntimeVA{source},1);
+            std::printf("LIVE settle %u: state=%u epoch=%llu token=%llu rows=%zu scope=%d "
+                "probe=%u pending=%d diagnostic=%s\n",
+                listingSettle,
+                static_cast<unsigned>(f.tab->liveListing_.state()),
+                static_cast<unsigned long long>(f.ctx.livescan.epoch()),
+                static_cast<unsigned long long>(f.tab->liveListing_.token()),
+                f.tab->liveListing_.rows().size(),scope.valid(),
+                static_cast<unsigned>(f.ctx.debug.inspectLiveListingObservation(scope.read)),
+                f.ctx.livescan.busy(),f.tab->liveListing_.diagnostic());
+            // Stop this fixture before later byte/geometry assertions dereference
+            // a failed publication. The fixture destructor owns child cleanup.
+            throw std::runtime_error("LIVE scroll listing did not settle");
+        }
         for(int quiet=0;quiet<4;++quiet)render();
     };
     auto retained = [&] {
@@ -161,6 +205,329 @@ void ds::ListingUiFixtureAccess::checkLiveAssemblyScrolling(const std::string& p
     if (!table || !table->InnerWindow || f.tab->liveListing_.rows().empty()) return;
     ImGui::GetIO().AddMousePosEvent(table->InnerWindow->InnerClipRect.Min.x + 220,
                                   table->InnerWindow->InnerClipRect.Min.y + 180);
+    ImGui::FocusWindow(table->InnerWindow);
+    render(); render();
+
+    // The same checked writer used by Memory Tools must refresh both the
+    // selected row and another visible instruction without a Binary View edit
+    // generation, RIP change, navigation, or scroll reset.
+    const auto refreshObservation = [&] {
+        f.detached = f.ctx.debug.snapshot();
+
+    };
+    const auto originalWindow = f.tab->liveListing_.start();
+    const float originalScroll = liveScrollTable()->InnerWindow->Scroll.y;
+    const uint32_t originalEditGeneration = f.tab->liveGen_;
+    const auto originalObservation = f.detached;
+    const auto writeBytes = [&](uint64_t address,const void* bytes,size_t size) {
+        return test::MemoryCommitted(test::CompleteMemoryWrite(f.ctx.debug,
+            test::MemoryAuthority(f.ctx.debug.snapshot(),owner),RuntimeVA{address},bytes,size)) ? size : 0;
+    };
+    const auto writeRegister = [&](std::string_view name,uint64_t value) {
+        return static_cast<bool>(test::WriteRegister(f.ctx.debug,f.ctx.debug.snapshot().pauseIdentity(),name,value));
+    };
+    const uint64_t originalStopKey = f.tab->liveStopKey(f.detached);
+    const auto* cachedInstructions = f.tab->liveListing_.rows().data();
+    render(); render();
+    CHECK(f.tab->liveListing_.rows().data() == cachedInstructions); // unchanged observation is a cache hit
+    const auto busyOwner = f.tab->liveListing_.current();
+    withLiveFixtureOwnershipBusy(f.ctx.debug, [&] {
+        render();
+        CHECK(f.tab->liveListing_.current() == busyOwner);
+        CHECK(liveScrollTable() == nullptr);
+    });
+    render();
+    retained();
+    uint8_t edited[10]{};
+    std::memcpy(edited, image.data() + sourceOffset, sizeof(edited));
+    edited[1] = 0x8B; // same-length mov rcx, [rip+disp], replacing LEA
+    edited[9] = 0xC8; // dec eax, replacing the off-cursor inc eax
+    CHECK(writeBytes(source, edited, sizeof(edited)) == sizeof(edited));
+    CHECK(!f.ctx.debug.memoryObservationMatches(originalObservation));
+    // An earlier control can retire the debugger observation after the frame
+    // snapshot was captured. A cache hit against that old snapshot must hide
+    // its rows without discarding the committed alignment or selection.
+    const auto originalBoundaries = f.tab->liveListing_.boundaries();
+    const auto originalCacheOwner = f.tab->liveListing_.current()->scope;
+    const auto originalCacheFocus = f.tab->liveListing_.focus();
+    std::string staleListingText;
+    frame([&] {
+        ImGui::LogToBuffer();
+        f.tab->renderLiveAssembly(f.ctx);
+        staleListingText = GImGui->LogBuffer.c_str();
+        ImGui::LogFinish();
+    }, "Live scrolling integration", ImVec2(1180, 720));
+    CHECK(staleListingText.find("Live observation changed. Refreshing...") != std::string::npos);
+    CHECK(liveScrollTable() == nullptr);
+    CHECK(f.tab->liveListing_.rows().data() == cachedInstructions);
+    const auto staleGeometry = f.tab->liveListing_.geometry();
+    CHECK(f.tab->liveListing_.current() && staleGeometry &&
+          staleGeometry->scope == originalCacheOwner &&
+          staleGeometry->start.value() == originalWindow &&
+          staleGeometry->intent.focus.value() == originalCacheFocus &&
+          f.tab->liveListing_.boundaries() == originalBoundaries);
+    retained();
+    refreshObservation();
+    CHECK(f.detached.observationRevision != originalObservation.observationRevision);
+    CHECK(f.detached.regs.rip == originalRip && f.detached.activeTid == originalTid);
+    CHECK(f.tab->liveStopKey(f.detached) != originalStopKey);
+    settleListing();
+    CHECK(f.tab->liveGen_ == originalEditGeneration);
+    CHECK(f.tab->liveListing_.start() == originalWindow);
+    CHECK(f.tab->liveListing_.current()->scope.read.memoryRevision == f.detached.memoryObservationRevision);
+    CHECK(std::fabs(liveScrollTable()->InnerWindow->Scroll.y - originalScroll) <= 0.5f);
+    const auto changedSource = f.tab->liveListing_.index().find(source);
+    const auto changedNeighbor = f.tab->liveListing_.index().find(source + 8);
+    CHECK(changedSource != f.tab->liveListing_.index().end() && changedNeighbor != f.tab->liveListing_.index().end());
+    if (changedSource != f.tab->liveListing_.index().end())
+        CHECK(f.tab->liveListing_.rows()[changedSource->second].mnemonic == "mov");
+    if (changedNeighbor != f.tab->liveListing_.index().end())
+        CHECK(f.tab->liveListing_.rows()[changedNeighbor->second].mnemonic == "dec");
+    retained();
+    CHECK(writeBytes(source, image.data() + sourceOffset, sizeof(edited)) == sizeof(edited));
+    refreshObservation();
+    settleListing();
+
+    // LIVE pseudocode must also refresh at the same function and RIP. Give the
+    // known FILE mapping a six-byte function so the test uses an exact extent.
+    constexpr size_t pseudoOffset = 0x68000;
+    const uint64_t pseudoStart = scratch + pseudoOffset;
+    const uint8_t returnsOne[] = {0xB8, 0x01, 0, 0, 0, 0xC3};
+    const uint8_t returnsTwo[] = {0xB8, 0x02, 0, 0, 0, 0xC3};
+    const auto savedFunctions = f.tab->functions_;
+    BinaryViewTab::Func pseudoFunction{};
+    pseudoFunction.address = pseudoOffset; pseudoFunction.size = sizeof(returnsOne);
+    pseudoFunction.name = "observation_probe";
+    f.tab->functions_.push_back(pseudoFunction);
+    f.tab->funcIndexDirty_ = true; ++f.tab->functionsGen_;
+    CHECK(writeBytes(pseudoStart, returnsOne, sizeof(returnsOne)) == sizeof(returnsOne));
+    refreshObservation();
+    const auto renderPseudo = [&](std::string* visibleText = nullptr) {
+        frame([&] {
+            if (visibleText) ImGui::LogToBuffer();
+            f.tab->pumpLivePseudocode(f.ctx,f.detached);
+            f.tab->renderLivePseudocode(f.ctx, f.detached, pseudoStart);
+            if (visibleText) {
+                *visibleText = GImGui->LogBuffer.c_str();
+                ImGui::LogFinish();
+            }
+        },
+              "Live pseudocode observation", ImVec2(1180, 720));
+    };
+    const auto settlePseudo=[&] {
+        const auto deadline=GetTickCount64()+5000;
+        do { renderPseudo(); Sleep(1); } while(GetTickCount64()<deadline &&
+            (!f.tab->livePseudocode_.current() ||
+             f.tab->livePseudocode_.current()->scope.read.memoryRevision!=f.detached.memoryObservationRevision));
+        renderPseudo();
+        CHECK(f.tab->livePseudocode_.current());
+        if (!f.tab->livePseudocode_.current() || !f.tab->livePresentationObservation_)
+            throw std::runtime_error("LIVE pseudocode did not publish a current observation");
+    };
+    settlePseudo();
+    CHECK(!f.tab->pseudoText_.empty() && f.tab->livePresentationObservation_->scope.read.address.value() == pseudoStart);
+    const auto firstPseudo = f.tab->pseudoText_;
+    const auto firstPseudoOwner = f.tab->livePresentationObservation_->scope;
+    renderPseudo();
+    CHECK(f.tab->livePresentationObservation_->scope == firstPseudoOwner && f.tab->pseudoText_ == firstPseudo);
+    CHECK(writeBytes(pseudoStart, returnsTwo, sizeof(returnsTwo)) == sizeof(returnsTwo));
+    CHECK(!f.ctx.debug.memoryObservationMatches(f.detached));
+    ImGuiWindow* pseudoWindow = ImGui::FindWindowByName("Live pseudocode observation");
+    CHECK(pseudoWindow != nullptr);
+    const std::string clipboardBeforeStale = ImGui::GetClipboardText();
+    ImGui::SetClipboardText("preserve clipboard on stale live pseudocode");
+    if (pseudoWindow) ImGui::ActivateItemByID(pseudoWindow->GetID("Copy"));
+    std::string stalePseudoText;
+    renderPseudo(&stalePseudoText);
+    CHECK(stalePseudoText.find("Live observation changed. Refreshing...") != std::string::npos);
+    CHECK(stalePseudoText.find("Copy") == std::string::npos);
+    CHECK(std::string(ImGui::GetClipboardText()) == "preserve clipboard on stale live pseudocode");
+    ImGui::SetClipboardText(clipboardBeforeStale.c_str());
+    CHECK(!f.tab->livePseudocode_.current() && !f.tab->livePresentationObservation_ &&
+          f.tab->pseudoText_.empty());
+    retained();
+    refreshObservation();
+    settlePseudo();
+    CHECK(f.tab->pseudoText_ != firstPseudo);
+    CHECK(f.tab->livePresentationObservation_->scope.read.memoryRevision == f.detached.memoryObservationRevision);
+    CHECK(f.tab->livePresentationObservation_->scope.read.memoryRevision != firstPseudoOwner.read.memoryRevision);
+    CHECK(f.tab->liveGen_ == originalEditGeneration);
+    retained();
+    CHECK(writeBytes(pseudoStart, image.data() + pseudoOffset, sizeof(returnsOne)) == sizeof(returnsOne));
+    f.tab->functions_ = savedFunctions;
+    f.tab->funcIndexDirty_ = true; ++f.tab->functionsGen_;
+    refreshObservation();
+    settleListing();
+    CHECK(f.tab->liveListing_.start() == originalWindow);
+    CHECK(std::fabs(liveScrollTable()->InnerWindow->Scroll.y - originalScroll) <= 0.5f);
+
+    // Decoder, thread, session and module ownership remain independent inputs
+    // even if a snapshot happens to reuse a numeric observation revision.
+    const auto cacheOwner = f.tab->liveListingScope(f.ctx,f.detached,RuntimeVA{originalWindow},4096);
+    for (int variant = 0; variant < 6; ++variant) {
+        DbgSnapshot changed = f.detached;
+        if (variant == 0) ++changed.sessionGeneration;
+        if (variant == 1) ++changed.activeTid;
+        if (variant == 2) ++changed.tid;
+        if (variant == 3) changed.is32 = !changed.is32;
+        if (variant == 4) ++changed.modules.back().loadGeneration;
+        if (variant == 5) { ++changed.observationRevision; ++changed.memoryObservationRevision; }
+        if(variant!=2) CHECK(f.tab->liveListingScope(f.ctx,changed,RuntimeVA{originalWindow},4096) != cacheOwner);
+        CHECK(f.tab->liveStopKey(changed) != f.tab->liveStopKey(f.detached));
+    }
+
+    // A failed refresh cannot stamp old rows as the newly observed bytes. Use
+    // a real unreadable page and a same-value checked register edit to retire
+    // the observation, then restore protection and explicitly retry the
+    // terminal failed read without changing navigation.
+    HANDLE observationProcess = static_cast<HANDLE>(f.ctx.debug.duplicateProcessHandleForSession(owner));
+    CHECK(observationProcess != nullptr);
+    if (observationProcess) {
+        const uint64_t page = originalWindow & ~uint64_t{4095};
+        DWORD protection = 0;
+        if (VirtualProtectEx(observationProcess, reinterpret_cast<void*>(page),
+                             4096, PAGE_NOACCESS, &protection)) {
+            CHECK(writeRegister("rax",f.detached.regs.rax));
+            refreshObservation();
+            render();
+            CHECK(!f.tab->liveListing_.current() ||
+                f.tab->liveListing_.current()->scope.read.memoryRevision != f.detached.memoryObservationRevision);
+            CHECK(f.tab->liveListing_.geometry() &&
+                f.tab->liveListing_.geometry()->start.value() == originalWindow);
+            DWORD ignored = 0;
+            CHECK(VirtualProtectEx(observationProcess, reinterpret_cast<void*>(page),
+                                   4096, protection, &ignored) != FALSE);
+            f.tab->liveListing_.refresh();
+            settleListing();
+            CHECK(f.tab->liveListing_.current()->scope.read.memoryRevision == f.detached.memoryObservationRevision);
+            retained();
+        } else CHECK(false);
+        CloseHandle(observationProcess);
+    }
+    table = liveScrollTable();
+    CHECK(table && table->InnerWindow);
+    if (!table || !table->InnerWindow) return;
+
+    {
+        const auto committed=f.tab->liveListing_.current();
+        CHECK(committed);
+        LiveObservationRaceDecoder race;
+        race.decoder=std::move(f.tab->liveDisasm_);
+        race.afterDecode=[&]{CHECK(writeBytes(source,image.data()+sourceOffset,1)==1);};
+        const auto scope=committed->scope;
+        auto ticket=std::make_shared<const LiveListingTicket>(LiveListingTicket{
+            scope,{LiveListingIntentKind::Refresh,RuntimeVA{source},{},999},999});
+        auto budget=std::make_shared<LiveListingBudget>(LiveListingLimits{});
+        auto lease=std::make_shared<LiveListingLease>(budget);
+        CHECK(lease->admit(4096));
+        OwnedLiveListingRequest request{ticket,committed,f.ctx.livescan.epoch(),
+            [&](uint64_t address,void* out,size_t size) {
+                return f.ctx.debug.readMemoryMasked(owner,RuntimeVA{address},
+                    std::span<uint8_t>{static_cast<uint8_t*>(out),size});
+            },[&](const auto& owner){return f.ctx.debug.inspectLiveListingObservation(owner);}};
+        const auto result=BuildLiveListing(request,999,lease,race,[]{return false;});
+        CHECK(!race.afterDecode && result.status==LiveListingStatus::Retired && !result.window);
+        CHECK(f.tab->liveListing_.current()==committed);
+        f.tab->liveDisasm_=std::move(race.decoder);
+        refreshObservation();settleListing();retained();
+    }
+
+    // Exercise the actual LIVE row painter with owned child bytes and context.
+    // Scratch code is never resumed: restore both the instruction and registers
+    // before continuing the scrolling checks. Trace counts and annotation text
+    // are display fixtures attached to the genuinely decoded, owned rows.
+    {
+        const uint64_t branchAddress = source + 8;
+        const uint64_t traceAddress = source + 12;
+        const uint8_t branchBytes[] = {0x75, 0x06}; // jne source+16
+        const Registers originalRegisters = f.detached.regs;
+        const bool oldBrowse = f.tab->liveBrowseValid_;
+        const uint64_t oldBrowseVA = f.tab->liveBrowseVA_;
+        const bool oldStrings = f.tab->showStringComments_;
+        const bool oldRegHints = f.tab->showRegHints_;
+        const bool oldNames = f.tab->showNames_;
+        const bool oldFlash = f.tab->navFlashValid_;
+        const auto oldComments = f.tab->comments_;
+        const auto oldTraceHits = f.tab->traceInstructionHitsLive_;
+        CHECK(writeBytes(    branchAddress, branchBytes, sizeof(branchBytes)) == sizeof(branchBytes));
+        CHECK(writeRegister("rip", branchAddress));
+        f.tab->setLiveCursor(RuntimeVA{branchAddress},owner);
+        f.tab->liveBrowseValid_ = true; f.tab->liveBrowseVA_ = source;
+        f.tab->showStringComments_ = true; f.tab->showRegHints_ = false;
+        f.tab->showNames_ = false; f.tab->navFlashValid_ = false;
+        f.tab->comments_[sourceOffset] = "Live user annotation retained";
+        f.tab->traceInstructionHitsLive_.clear();
+        for (bool zeroFlag : {false, true}) {
+            const uint64_t flags = (originalRegisters.rflags & ~uint64_t{0x40}) |
+                                   (zeroFlag ? 0x40 : 0);
+            CHECK(writeRegister("rflags", flags));
+            refreshObservation();
+            CHECK(f.ctx.debug.memoryObservationMatches(f.detached));
+            settleListing();
+            const auto branch = f.tab->liveListing_.index().find(branchAddress);
+            CHECK(branch != f.tab->liveListing_.index().end());
+            if (branch != f.tab->liveListing_.index().end())
+                LiveListingFixtureAccess::annotate(*f.tab,branchAddress,"Live decoder annotation retained");
+            const auto* ownedRows = f.tab->liveListing_.rows().data();
+            int vertexCounts[2]{};
+            int traceColorCounts[2]{};
+            for (int traced = 0; traced < 2; ++traced) {
+                f.tab->traceInstructionHitsLive_.clear();
+                if (traced) f.tab->traceInstructionHitsLive_[traceAddress] = 1;
+                frame([&] {
+                    const int foregroundBefore = ImGui::GetForegroundDrawList()->VtxBuffer.Size;
+                    ImGui::LogToBuffer();
+                    f.tab->renderLiveAssembly(f.ctx);
+                    const std::string text = GImGui->LogBuffer.c_str();
+                    ImGui::LogFinish();
+                    CHECK(text.find("Live observation changed") == std::string::npos);
+                    CHECK(text.find(zeroFlag ? "Captured flags: condition false" :
+                                              "Captured flags: condition true") != std::string::npos);
+                    CHECK(text.find("Jump will") == std::string::npos);
+                    CHECK(text.find("Live scrolling string reference") != std::string::npos);
+                    CHECK(text.find("Live user annotation retained") != std::string::npos);
+                    CHECK(text.find("Live decoder annotation retained") != std::string::npos);
+                    CHECK(f.tab->liveListing_.rows().data() == ownedRows);
+                    CHECK(f.tab->rowGlow_.empty()); // post-table painter consumed them
+                    ImGuiTable* current = liveScrollTable();
+                    CHECK(current && current->InnerWindow &&
+                          current->InnerWindow != current->OuterWindow);
+                    if (current && current->InnerWindow) {
+                        const auto& vertices = current->InnerWindow->DrawList->VtxBuffer;
+                        vertexCounts[traced] = vertices.Size;
+                        auto colored = [&](ImVec4 color) {
+                            int count = 0;
+                            const ImU32 rgb = ImGui::GetColorU32(color) & IM_COL32(255, 255, 255, 0);
+                            for (const auto& vertex : vertices)
+                                if ((vertex.col & IM_COL32(255, 255, 255, 0)) == rgb) ++count;
+                            return count;
+                        };
+                        CHECK(colored(theme::col::accent()) > 0); // real paused execution marker
+                        CHECK(colored(theme::col::jump()) > 0);   // decoded branch destination
+                        traceColorCounts[traced] = colored(theme::col::good());
+                    }
+                    CHECK(ImGui::GetForegroundDrawList()->VtxBuffer.Size == foregroundBefore);
+                }, "Live scrolling integration", ImVec2(1180, 720));
+            }
+            CHECK(vertexCounts[1] > vertexCounts[0]);
+            CHECK(traceColorCounts[1] > traceColorCounts[0]);
+        }
+        CHECK(writeRegister("rflags", originalRegisters.rflags));
+        CHECK(writeRegister("rip", originalRip));
+        CHECK(writeBytes(    branchAddress, image.data() + sourceOffset + 8, sizeof(branchBytes)) == sizeof(branchBytes));
+        refreshObservation();
+        f.tab->setLiveCursor(RuntimeVA{source},owner);
+        f.tab->liveBrowseValid_ = oldBrowse; f.tab->liveBrowseVA_ = oldBrowseVA;
+        f.tab->showStringComments_ = oldStrings; f.tab->showRegHints_ = oldRegHints;
+        f.tab->showNames_ = oldNames; f.tab->navFlashValid_ = oldFlash;
+        f.tab->comments_ = oldComments; f.tab->traceInstructionHitsLive_ = oldTraceHits;
+        settleListing();
+        CHECK(f.tab->liveListing_.start() == originalWindow);
+        retained();
+    }
+    table = liveScrollTable();
+    CHECK(table && table->InnerWindow);
+    if (!table || !table->InnerWindow) return;
     ImGui::FocusWindow(table->InnerWindow);
     render(); render();
 
@@ -387,7 +754,8 @@ void ds::ListingUiFixtureAccess::checkLiveAssemblyScrolling(const std::string& p
         ImGui::GetIO().AddMousePosEvent(track.GetCenter().x,
             upward ? track.Min.y + 1.0f : track.Max.y - 1.0f);
         constexpr uint64_t traversalBytes = 65536 + 4096;
-        for (int i = 0; i < 1024; ++i) {
+        const uint64_t traversalDeadline = GetTickCount64() + 15000;
+        for (int i = 0; i < 4096 && GetTickCount64() < traversalDeadline; ++i) {
             render();
             if (i < 8 || i == 20) inputDiagnostic("thumb held", upward, i);
             CHECK(f.tab->liveListing_.rows().size() <= 256);

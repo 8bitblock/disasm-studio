@@ -1,3 +1,136 @@
+#include "Core/AnalysisJobs.h"
+
+// The FILE worker searches every saved byte, including bytes that have no VA.
+// Authored data only: this fixture never executes or attaches to an image.
+static void checkSigScannerFileOnlyWorker(const std::string& rawPath) { ds::SignatureUiFixtureAccess::checkSigScannerFileOnlyWorker(rawPath); }
+
+void ds::SignatureUiFixtureAccess::checkSigScannerFileOnlyWorker(const std::string& rawPath) {
+    const std::string path = rawPath + ".overlay.exe";
+    constexpr size_t chunk = 4u << 20;
+    constexpr size_t sectionSize = 1u << 20;
+    constexpr size_t overlay = 0x200 + sectionSize;
+    std::vector<uint8_t> bytes(chunk + 64, 0);
+    IMAGE_DOS_HEADER dos{};
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = 0x80;
+    std::memcpy(bytes.data(), &dos, sizeof(dos));
+    IMAGE_NT_HEADERS64 nt{};
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt.FileHeader.NumberOfSections = 1;
+    nt.FileHeader.SizeOfOptionalHeader = sizeof(nt.OptionalHeader);
+    nt.FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE;
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt.OptionalHeader.ImageBase = 0x140000000;
+    nt.OptionalHeader.AddressOfEntryPoint = 0x1000;
+    nt.OptionalHeader.BaseOfCode = 0x1000;
+    nt.OptionalHeader.SectionAlignment = 0x1000;
+    nt.OptionalHeader.FileAlignment = 0x200;
+    nt.OptionalHeader.SizeOfHeaders = 0x200;
+    nt.OptionalHeader.SizeOfImage = 0x1000 + sectionSize;
+    nt.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    std::memcpy(bytes.data() + 0x80, &nt, sizeof(nt));
+    IMAGE_SECTION_HEADER section{};
+    std::memcpy(section.Name, ".text", 5);
+    section.Misc.VirtualSize = section.SizeOfRawData = sectionSize;
+    section.VirtualAddress = 0x1000;
+    section.PointerToRawData = 0x200;
+    section.Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+    std::memcpy(bytes.data() + 0x80 + sizeof(nt), &section, sizeof(section));
+    bytes[0x200] = 0xc3;
+    const uint8_t pattern[] = {0xde, 0xad, 0xbe, 0xef};
+    const std::vector<size_t> offsets = {0x220, overlay, chunk - 1, bytes.size() - sizeof(pattern)};
+    for (const size_t offset : offsets)
+        std::memcpy(bytes.data() + offset, pattern, sizeof(pattern));
+    const uint8_t cappedPattern[] = {0xf1, 0xe2, 0xd3, 0xc4};
+    for (size_t i = 0; i < 4097; ++i)
+        std::memcpy(bytes.data() + overlay + 0x100 + i * sizeof(cappedPattern), cappedPattern, sizeof(cappedPattern));
+    constexpr char afterPrefix[] = "unique-after-preview";
+    constexpr size_t prefixOffset = 0x280;
+    constexpr size_t prefixBytes = 700;
+    std::fill_n(bytes.begin() + prefixOffset, prefixBytes, uint8_t{'x'});
+    std::memcpy(bytes.data() + prefixOffset + prefixBytes, afterPrefix, sizeof(afterPrefix));
+    constexpr size_t inventoryOffset = 0x1000;
+    for (size_t i = 0; i < kDefaultStringScanCap + 1; ++i)
+        std::memcpy(bytes.data() + inventoryOffset + i * 5, "item", 5);
+    constexpr char afterInventory[] = "unique-after-inventory";
+    constexpr size_t afterInventoryOffset = inventoryOffset + (kDefaultStringScanCap + 1) * 5;
+    std::memcpy(bytes.data() + afterInventoryOffset, afterInventory, sizeof(afterInventory));
+    {
+        std::ofstream output(path, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        CHECK(output.good());
+    }
+    AppContext ctx;
+    CHECK(ctx.beginBinaryLoadPath(path));
+    bool loaded = false;
+    for (int i = 0; i < 1000; ++i) {
+        const auto outcome = ctx.pollBinaryLoad();
+        if (outcome.completed) { loaded = outcome.success; break; }
+        Sleep(2);
+    }
+    CHECK(loaded);
+    CHECK(ctx.applyPendingDocumentCommand().success);
+    ctx.staticAnalysis().cancelAndWaitIdle();
+    bool inventoryTruncated = false;
+    const auto strings = ScanStringsImage(ctx.staticBinary(), kDefaultStringScanCap,
+        nullptr, &inventoryTruncated);
+    CHECK(inventoryTruncated && strings.size() == kDefaultStringScanCap);
+    CHECK(std::none_of(strings.begin(), strings.end(), [&](const StrResult& value) {
+        return value.text.find(afterPrefix) != std::string::npos ||
+               value.text.find(afterInventory) != std::string::npos;
+    }));
+    CHECK(std::any_of(strings.begin(), strings.end(), [](const StrResult& value) {
+        return value.address == 0x140001080 && value.textTruncated && value.text.size() == 512;
+    }));
+    const auto owner = MakeDocumentResultIdentity(ctx.staticDocumentId(), ctx.staticImageGeneration(),
+        ctx.staticBinary().loaded(), ctx.staticBinary().contentHash(), ctx.staticBinary().imageRevision());
+    SigScannerTab tab;
+    tab.libraryStarted_ = tab.libraryReady_ = true;
+    auto scan = [&](const char* query) {
+        std::snprintf(tab.patternInput_, sizeof(tab.patternInput_), "%s", query);
+        tab.scan(ctx);
+        for (int i = 0; i < 1000 && tab.workerPending_; ++i) {
+            tab.pollWorker(ctx, owner, ctx.debug.snapshot());
+            Sleep(2);
+        }
+        CHECK(!tab.workerPending_ && tab.workerStatus_.empty());
+    };
+    scan("DE AD BE EF");
+    CHECK(tab.scanCompleted_ && tab.results_.size() == 4 && !tab.truncated_);
+    CHECK(!tab.results_.empty() && tab.results_.front().address == 0x140001020);
+    if (tab.results_.size() == offsets.size()) {
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            CHECK(tab.results_[i].hasFileOffset && tab.results_[i].fileOffset == offsets[i]);
+            CHECK(!tab.results_[i].live && tab.results_[i].hasVA == (i == 0));
+        }
+    }
+    for (const auto& literal : {std::pair{afterPrefix, prefixOffset + prefixBytes},
+                               std::pair{afterInventory, afterInventoryOffset}}) {
+        std::string query;
+        for (const unsigned char value : std::string_view(literal.first)) {
+            char byte[4]; std::snprintf(byte, sizeof(byte), "%02X ", value);
+            query += byte;
+        }
+        scan(query.c_str());
+        CHECK(tab.results_.size() == 1 && !tab.truncated_);
+        if (tab.results_.size() == 1) {
+            CHECK(tab.results_.front().hasVA && tab.results_.front().hasFileOffset);
+            CHECK(tab.results_.front().fileOffset == literal.second);
+            CHECK(tab.results_.front().address == 0x140000000 + 0x1000 + literal.second - 0x200);
+        }
+    }
+    scan("F1 E2 D3 C4");
+    CHECK(tab.scanCompleted_ && tab.results_.size() == 4096 && tab.truncated_ && tab.scanPartial_);
+    CHECK(tab.scanCoverageStatus_.find("additional FILE matches may exist") != std::string::npos);
+    if (tab.results_.size() == 4096) {
+        CHECK(!tab.results_.front().hasVA && !tab.results_.back().hasVA);
+        CHECK(tab.results_.front().fileOffset == overlay + 0x100);
+        CHECK(tab.results_.back().fileOffset == overlay + 0x100 + 4095 * sizeof(cappedPattern));
+    }
+
+}
+
 static void checkSigScannerLivePatternCore() { ds::SignatureUiFixtureAccess::checkSigScannerLivePatternCore(); }
 
 void ds::SignatureUiFixtureAccess::checkSigScannerLivePatternCore() {
@@ -194,6 +327,7 @@ void ds::SignatureUiFixtureAccess::checkSigScannerLivePatternCore() {
 static void checkSigScannerProductionUi(const std::string& path) { ds::SignatureUiFixtureAccess::checkSigScannerProductionUi(path); }
 
 void ds::SignatureUiFixtureAccess::checkSigScannerProductionUi(const std::string& path) {
+    checkSigScannerFileOnlyWorker(path);
     checkSigScannerLivePatternCore();
     checkSigScannerOwnedImage();
     checkSigScannerValidationFailure();
@@ -327,6 +461,46 @@ void ds::SignatureUiFixtureAccess::checkSigScannerProductionUi(const std::string
     paint();
     CHECK(tab.results_.empty() && tab.visibleResults_.empty() && !tab.scanCompleted_);
 
+    // File-only rows display and dispatch their offset, including valid zero.
+    // The real PE worker above establishes this result shape for overlay bytes.
+    tab.results_ = {{0, "DE AD BE EF", "File-only zero", false, 0, true, false},
+                    {0, "DE AD BE EF", "File-only nonzero", false, 0x80, true, false}};
+    tab.staticResultsOwner_ = owner;
+    tab.resultsFilterDirty_ = true;
+    tab.scanCompleted_ = true;
+    tab.resultFilter_[0] = '\0';
+    settle();
+    CHECK(text.find("File +0x0") != std::string::npos && text.find("File +0x80") != std::string::npos);
+    auto activateFileOnlyRow = [&](int row, const char* label, uint64_t offset) {
+        ImGuiWindow* window = activeWindow("/res_");
+        CHECK(window != nullptr);
+        if (!window) return;
+        ImGuiTable* table = nullptr;
+        for (int i = 0; i < GImGui->Tables.GetMapSize(); ++i) {
+            ImGuiTable* candidate = GImGui->Tables.TryGetMapData(i);
+            if (candidate && candidate->LastFrameActive == ImGui::GetFrameCount() &&
+                candidate->InnerWindow == window) table = candidate;
+        }
+        CHECK(table != nullptr);
+        if (!table) return;
+        const ImGuiID rowScope = ImHashData(&row, sizeof(row),
+            ImGui::TableGetInstanceID(table, table->InstanceCurrent));
+        ctx.requestedGoto = {};
+        ctx.requestedGoto = {};
+        ImGui::FocusWindow(window);
+        ImGui::ActivateItemByID(ImHashStr(label, 0, rowScope));
+        paint();
+        CHECK(ctx.requestedGoto.valid() && ctx.requestedGoto.addressSpace() == DocumentAddressSpace::FileOffset && ctx.requestedGoto.va() == offset);
+        CHECK(SameDocumentResultImage(ctx.requestedFileOffsetOwner, owner));
+        CHECK(ctx.requestedGoto.addressSpace() == DocumentAddressSpace::FileOffset && ctx.requestedTab == "Binary View");
+    };
+    activateFileOnlyRow(0, "File +0x0", 0);
+    std::snprintf(tab.resultFilter_, sizeof(tab.resultFilter_), "0x80");
+    settle();
+    CHECK(tab.visibleResults_ == std::vector<int>{1});
+    activateFileOnlyRow(1, "File +0x80", 0x80);
+    ctx.requestedGoto = {};
+
     // The immutable worker input survives changes to the editor during a scan.
     tab.resultFilter_[0] = '\0';
     std::snprintf(tab.patternInput_, sizeof(tab.patternInput_), "C3");
@@ -448,7 +622,7 @@ void ds::SignatureUiFixtureAccess::checkSigScannerProductionUi(const std::string
     theme::SetUiScale(1.0f);
     theme::ApplyTheme(theme::ThemeId::Midnight);
     ctx.staticAnalysis().cancelAndWaitIdle();
-    
+
 }
 
 

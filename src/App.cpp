@@ -1,6 +1,7 @@
 #include "App.h"
 #include "Core/OwnedModuleRead.h"
 #include "Core/GameMakerArchive.h"
+#include "Core/JavaScriptPackage.h"
 #include "Tabs/ITab.h"
 
 #include "Tabs/ProjectsTab.h"
@@ -12,10 +13,12 @@
 #include "Tabs/BinaryTechTab.h"
 #include "Tabs/CortexTab.h"
 #include "Tabs/PrismTab.h"
+#include "Tabs/SourcesTab.h"
 
 #include "Core/Demangle.h"
 #include "Core/PatchedImage.h"
 #include "Core/PatchedOutputProject.h"
+#include "Core/PeArtifactType.h"
 #include "Core/AttachImagePolicy.h"
 #include "Core/AddressInspector.h"
 
@@ -242,6 +245,7 @@ bool AppContext::queueDocumentOpen(PendingDocumentCommand command) {
         return false;
     }
     try {
+        cancelLiveModuleLoad();
         pendingDocumentCommand_.emplace(std::move(command));
     } catch (const std::exception& error) {
         documentCommandError_ = std::string("Could not stage the document: ") + error.what();
@@ -332,6 +336,37 @@ bool AppContext::commitTypeDefinition(const DocumentTypeDraftSource& source,
     return true;
 }
 
+bool AppContext::commitTypeEdits(DocumentId id, uint64_t imageGeneration,
+    const TypeDefinition* definition, const TypeBinding* binding, bool persist, std::string& error) {
+    error.clear();
+    auto* document = documents_.find(id);
+    if (!document || !document->open() || !document->binary().loaded() ||
+        document->imageGeneration() != imageGeneration) {
+        error = "The Types draft belongs to a different document image; the draft was retained.";
+        return false;
+    }
+    if (persist && projectSaveFuture.valid() && !finishProjectSave(true)) {
+        error = projectSaveError; return false;
+    }
+    UpsertDocumentTypeMetadata command;
+    if (definition) command.definition = *definition;
+    if (binding) command.binding = *binding;
+    const auto result = document->editTypes(document->editTicket(), command, "save type metadata", persist);
+    if (!result.accepted()) { error = result.error; return false; }
+    document->setTypeDraftPending(false);
+    if (id == staticDocumentId()) {
+        try {
+            if (persist) resetProjectSaveMirrorFromActive();
+            else if (result.applied()) notifyDocumentProjectEdited();
+        } catch (...) {}
+    }
+    return true;
+}
+bool AppContext::commitTypeBinding(DocumentId id, uint64_t imageGeneration,
+    const TypeBinding& binding, bool persist, std::string& error) {
+    return commitTypeEdits(id, imageGeneration, nullptr, &binding, persist, error);
+}
+
 bool AppContext::queueCloseStaticDocument(DocumentId id) {
     documentCommandError_.clear();
     if (!id || !documents_.find(id)) {
@@ -380,6 +415,7 @@ AppContext::DocumentCommandOutcome AppContext::applyPendingDocumentCommand(
     auto liveOwnerCurrent = [&](std::string& error) {
         if (!command.liveLoadOwner) return true;
         if (!liveModuleLoadSourceCurrent(*command.liveLoadOwner)) {
+            outcome.liveSourceSuperseded = true;
             error = "The source document or decoder changed before live module publication."; return false;
         }
         const auto snap = debug.snapshot();
@@ -421,8 +457,10 @@ AppContext::DocumentCommandOutcome AppContext::applyPendingDocumentCommand(
 
     if (command.kind == PendingDocumentKind::Open) {
         if (command.liveModule) {
-            if (command.liveLoadOwner && !liveModuleLoadSourceCurrent(*command.liveLoadOwner))
+            if (command.liveLoadOwner && !liveModuleLoadSourceCurrent(*command.liveLoadOwner)) {
+                outcome.liveSourceSuperseded = true;
                 return fail("The source document or decoder changed before the live module could be opened.");
+            }
             const DbgSnapshot snapshot = debug.snapshot();
             const AttachedModuleIdentity expected{
                 command.liveBase, command.liveReportedSize,
@@ -592,6 +630,9 @@ bool AppContext::setStaticDecoderConfiguration(const DecoderConfig& decoder) {
     const DecoderConfig previous = document.decoderConfig();
     if (!document.setDecoderConfiguration(decoder)) return false;
     const bool changed = document.decoderConfig() != previous;
+    if (changed) {
+        cancelLiveModuleLoad();
+    }
     if (changed && staticBinary().loaded() && staticBinary().isMappedImage()) {
         // Decoder choices for ephemeral live mappings are session-only.
         (void)document.acknowledgeExternalSave(document.externalSaveTicket());
@@ -626,6 +667,7 @@ App::App(std::string startupPath) {
     tabs_.emplace_back(std::make_unique<BinaryTechTab>());
     tabs_.emplace_back(std::make_unique<CortexTab>());   // RE brain (additions.md #3)
     tabs_.emplace_back(std::make_unique<PrismTab>());    // explanatory profiler (additions.md #5)
+    tabs_.emplace_back(std::make_unique<SourcesTab>()); // JavaScript and Electron packages
 
     if (!startupPath.empty()) queueOpenFiles({std::move(startupPath)});
 }
@@ -801,13 +843,11 @@ AttachedFileIdentity attachedFileIdentityForHandle(HANDLE file) {
     return identity;
 }
 
-bool loadedBytesStillMatchDisk(const BinaryFile& binary,
-                               AttachedFileIdentity* identityOut = nullptr) {
+bool ownedBytesStillMatchDisk(const std::string& path, const std::vector<uint8_t>& expected,
+                            AttachedFileIdentity* identityOut,
+                            const std::function<bool()>& cancelled = {}) {
     if (identityOut) *identityOut = {};
-    if (!binary.loaded() || binary.isMappedImage() || binary.path().empty())
-        return false;
-    const std::vector<uint8_t>& expected = binary.bytes();
-    if (expected.empty() ||
+    if (path.empty() || expected.empty() ||
         expected.size() > kAuthorizationWatchSourceByteCap)
         return false;
 
@@ -819,7 +859,7 @@ bool loadedBytesStillMatchDisk(const BinaryFile& binary,
     }
 
     std::wstring wide;
-    if (!wideFromUtf8(binary.path(), wide) || wide.empty()) return false;
+    if (!wideFromUtf8(path, wide) || wide.empty()) return false;
     HANDLE file = CreateFileW(
         wide.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -833,6 +873,7 @@ bool loadedBytesStillMatchDisk(const BinaryFile& binary,
 
     size_t offset = 0;
     while (offset < expected.size()) {
+        if (cancelled && cancelled()) { CloseHandle(file); return false; }
         const size_t count = (std::min)(chunk.size(), expected.size() - offset);
         DWORD got = 0;
         if (!ReadFile(file, chunk.data(), static_cast<DWORD>(count), &got,
@@ -849,6 +890,13 @@ bool loadedBytesStillMatchDisk(const BinaryFile& binary,
     if (!SameAttachedFileIdentity(identity, identityAfterRead)) return false;
     if (identityOut) *identityOut = identityAfterRead;
     return true;
+}
+
+bool loadedBytesStillMatchDisk(const BinaryFile& binary,
+                              AttachedFileIdentity* identityOut = nullptr) {
+    if (identityOut) *identityOut = {};
+    return binary.loaded() && !binary.isMappedImage() &&
+        ownedBytesStillMatchDisk(binary.path(), binary.bytes(), identityOut);
 }
 
 const char* dllBitnessName(DllBitness value) {
@@ -1909,12 +1957,22 @@ bool AppContext::stageBinaryLoadCandidate(BinaryLoadCandidate candidate) {
             !DebugTargetIdentityMatches(owner.target, {confirmed.pid, confirmed.sessionGeneration}) ||
             !module || module->size != owner.module.size ||
             module->loadGeneration != owner.module.loadGeneration ||
+            (owner.origin == LiveDocumentOpenOrigin::AttachMain &&
+                (confirmed.modules.empty() || confirmed.modules.front().base != owner.module.base)) ||
             (owner.origin == LiveDocumentOpenOrigin::HostedDll &&
                 (!confirmed.dllHostedLaunch || !confirmed.dllTargetMatched ||
                  confirmed.dllTargetBase != owner.module.base ||
                  confirmed.dllTargetLoadGeneration != owner.module.loadGeneration))) {
             documentCommandError_ = "The exact debug session or module changed during live module capture.";
             return false;
+        }
+        if (candidate.keptFile) {
+            // Worker validation is useful only while this exact document, bytes,
+            // decoder and attached module remain current.
+            if (!owner.fileBytes || hasEnabledProjectPatches(staticProject())) return false;
+            setStaticDebugImageIdentity(owner.imageIdentity);
+            documentCommandError_.clear();
+            return true;
         }
         Arch targetArch = Arch::X64;
         if (!archFromMachine(candidate.image.machine(), targetArch)) {
@@ -2010,11 +2068,13 @@ bool AppContext::stageBinaryLoadCandidate(BinaryLoadCandidate candidate) {
 }
 
 bool AppContext::loadBinaryPath(const std::string& path) {
+    if (IsSourcePackagePath(path)) { requestSourcePath(path); return true; }
     return stageBinaryLoadCandidate(buildBinaryLoadCandidate(path));
 }
 
 bool AppContext::beginBinaryLoadPath(const std::string& path) {
     documentCommandError_.clear();
+    if (IsSourcePackagePath(path)) { requestSourcePath(path); return true; }
     if (path.empty()) {
         documentCommandError_ = "No binary path was supplied.";
         return false;
@@ -2108,6 +2168,9 @@ AppContext::BinaryLoadPoll AppContext::pollBinaryLoad() {
         poll.liveOutcome.liveSessionGeneration = owner.target.sessionGeneration;
         poll.liveOutcome.liveBase = owner.module.base;
         poll.liveOutcome.liveModuleGeneration = owner.module.loadGeneration;
+        poll.liveOutcome.liveSourceSuperseded =
+            (binaryLoadCancelled_ && binaryLoadCancelled_->load(std::memory_order_acquire)) ||
+            !liveModuleLoadSourceCurrent(owner);
     }
     poll.path = std::move(binaryLoadPath_);
     binaryLoadPath_.clear();
@@ -2115,10 +2178,18 @@ AppContext::BinaryLoadPoll AppContext::pollBinaryLoad() {
         BinaryLoadCandidate candidate = binaryLoadFuture_.get();
         // Cancellation after the producer finished still retires adoption.
         candidate.cancelled |= binaryLoadCancelled_ && binaryLoadCancelled_->load(std::memory_order_acquire);
+        if (binaryLiveLoadOwner_) {
+            // A cancelled or superseded automatic attempt stays retired for
+            // this module incarnation, including after an unrelated save.
+            poll.liveOutcome.liveSourceSuperseded |= candidate.cancelled;
+            candidate.cancelled |= poll.liveOutcome.liveSourceSuperseded;
+        }
         poll.path = candidate.path;
         poll.cancelled = candidate.cancelled;
         poll.offerRaw = candidate.offerRaw;
+        const bool keptFile = candidate.keptFile;
         poll.success = stageBinaryLoadCandidate(std::move(candidate));
+        if (keptFile && poll.success) poll.liveOutcome.success = true;
         if (!poll.success)
             poll.error = poll.cancelled ? "Binary load cancelled." : documentCommandError_;
     } catch (const std::exception& exception) {
@@ -2166,6 +2237,16 @@ AppContext::BinaryLoadCandidate AppContext::buildLiveModuleLoadCandidate(Debugge
     candidate.liveLoadOwner = owner;
     candidate.path = owner->module.path.empty() ? owner->module.name : owner->module.path;
     const auto stopped = [&] { return cancelled && cancelled->load(std::memory_order_acquire); };
+    if (owner->fileBytes) {
+        AttachedFileIdentity verified;
+        if (ownedBytesStillMatchDisk(owner->filePath, *owner->fileBytes, &verified, stopped) &&
+            SameAttachedFileIdentity(verified, owner->backingFile)) {
+            candidate.cancelled = stopped();
+            candidate.keptFile = candidate.success = !candidate.cancelled;
+            return candidate;
+        }
+    }
+    if (stopped()) { candidate.cancelled = true; return candidate; }
     const OwnedModuleReadIdentity identity{owner->target, RuntimeVA{owner->module.base},
         owner->module.size, owner->module.loadGeneration};
     const OwnedModuleReadRequest request{identity, identity.base, owner->captureSize,
@@ -2230,6 +2311,7 @@ bool AppContext::loadLiveModule(DebugTargetIdentity expected, const DbgModule& s
         }
         auto selection = std::make_shared<LiveModuleLoadSelection>();
         selection->target = expected; selection->module = exactModule;
+        selection->backingFile = selected.fileIdentity;
         selection->captureSize = selected.size ? selected.size : 0x10000;
         selection->captureSize = std::min(selection->captureSize, 256ull * 1024 * 1024);
         selection->origin = origin; selection->sourceDocument = staticDocumentId();
@@ -2237,6 +2319,17 @@ bool AppContext::loadLiveModule(DebugTargetIdentity expected, const DbgModule& s
         selection->sourceRevision = staticBinary().imageRevision();
         selection->sourceLoaded = staticBinary().loaded(); selection->sourceDecoder = staticDecoderConfig();
         selection->imageIdentity = debugImageIdentity(session, selected);
+        const auto& source = staticBinary();
+        if (origin == LiveDocumentOpenOrigin::AttachMain && source.loaded() && !source.isMappedImage() &&
+            (source.format() == BinFormat::PE32 || source.format() == BinFormat::PE32Plus) &&
+            binaryDebugArchitectureMatches() &&
+            ((source.machine() == MachineArch::X86 && session.is32) ||
+             (source.machine() == MachineArch::X64 && !session.is32)) &&
+            AttachedImagePathsMatch(source.path(), selected.path) && !hasEnabledProjectPatches(staticProject())) {
+            selection->filePath = source.path();
+            selection->fileBytes = source.ownedBytes();
+        }
+
         std::shared_ptr<const LiveModuleLoadSelection> owned = std::move(selection);
         auto cancelled = std::make_shared<std::atomic_bool>(false);
         std::string label = owned->module.path.empty() ? owned->module.name : owned->module.path;
@@ -2424,7 +2517,7 @@ bool AppContext::openBinaryDialog() {
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner   = ::GetActiveWindow();
-    ofn.lpstrFilter = L"Supported binaries (PE, ELF, Mach-O, Java, firmware)\0*.exe;*.dll;*.sys;*.elf;*.so;*.so.*;*.dylib;*.o;*.macho;*.out;*.bin;*.rom;*.class;*.jar;*.zip;*.win;*.\0All Files (including extensionless binaries)\0*.*\0";
+    ofn.lpstrFilter = L"Programs, sources and firmware\0*.exe;*.dll;*.sys;*.elf;*.so;*.so.*;*.dylib;*.o;*.macho;*.out;*.bin;*.rom;*.class;*.jar;*.zip;*.win;*.asar;*.js;*.mjs;*.cjs;*.jsx;*.ts;*.tsx;*.json;*.html;*.css;*.\0All Files (including extensionless binaries)\0*.*\0";
     ofn.lpstrFile   = file.data();
     ofn.nMaxFile    = static_cast<DWORD>(file.size());
     ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -2443,6 +2536,7 @@ bool AppContext::openBinaryDialog() {
 
 void App::openFileDialog() {
     if (ctx_.openBinaryDialog()) {
+        if (!ctx_.requestedSourcePath.empty()) return;
         // A palette action runs after its render pass. Retire the old immutable
         // session immediately rather than exposing it until the next frame's
         // snapshot collection notices the replacement target.
@@ -2451,6 +2545,26 @@ void App::openFileDialog() {
         investigationSubmittedLiveTarget_ = {};
         ctx_.requestedTab = "Binary View";
     }
+}
+
+bool AppContext::openSourceDialog() {
+    std::vector<wchar_t> file(kDialogPathChars, L'\0');
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = ::GetActiveWindow();
+    ofn.lpstrTitle = L"Open JavaScript or Electron app sources";
+    ofn.lpstrFilter = L"JavaScript / Electron\0*.asar;*.js;*.mjs;*.cjs;*.jsx;*.ts;*.tsx;*.json;*.exe;*.html;*.htm;*.css\0All Files\0*.*\0";
+    ofn.lpstrFile = file.data();
+    ofn.nMaxFile = static_cast<DWORD>(file.size());
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    std::string path;
+    if (!utf8FromWide(file.data(), path)) {
+        ui::Toast(ui::ToastKind::Error, "Open sources failed: the selected path is not valid Unicode.");
+        return false;
+    }
+    requestSourcePath(std::move(path));
+    return true;
 }
 
 void App::openRawFileDialog() {
@@ -3178,6 +3292,7 @@ void App::retireActiveDocumentRequests() {
     ctx_.requestedGoto = {};
     ctx_.requestedFollowRip = false;
     ctx_.requestedLiveAssembly = false;
+    ctx_.requestedLiveAssemblyTarget = {};
     ctx_.requestedCrackmeTriage = false;
     ctx_.requestedTriageView = TriageWorkspaceView::StartHere;
     ctx_.requestedTriageAuthorizationFlow.clear();
@@ -3212,6 +3327,42 @@ void App::retireActiveDocumentRequests() {
     toolbarAddress_[0] = 0;
 }
 
+void App::finishOwnedDocumentLoad(bool success, const std::string& error) {
+    const PendingDocumentLoadOwner owner = pendingDocumentLoadOwner_;
+    const uint64_t staticGeneration = pendingStaticUnpackLoadGeneration_;
+    pendingDocumentLoadOwner_ = PendingDocumentLoadOwner::None;
+    pendingStaticUnpackLoadGeneration_ = 0;
+    switch (owner) {
+    case PendingDocumentLoadOwner::AdaptiveUnpack:
+        if (success) {
+            retireUnpackObservation("Loaded the saved artifact; original target observation retired.");
+            unpackPopup_.closeAfterDocumentLoad = true;
+        } else unpackPopup_.error = error;
+        break;
+    case PendingDocumentLoadOwner::StaticUnpack:
+        if (staticGeneration != staticUnpackGeneration_) break;
+        if (success) {
+            invalidateStaticUnpackSaveOwnership();
+            staticUnpackPopup_.result = {};
+            staticUnpackPopup_.sourcePath.clear();
+            staticUnpackPopup_.sourceHash = 0;
+            staticUnpackPopup_.sourceRevision = 0;
+            staticUnpackPopup_.sourceWasDll = false;
+            staticUnpackPopup_.oep[0] = '\0';
+            staticUnpackPopup_.closeAfterDocumentLoad = true;
+        } else staticUnpackPopup_.error = error;
+        break;
+    case PendingDocumentLoadOwner::PassiveDump:
+        if (success) {
+            passiveDumpPopup_.result = {};
+            passiveDumpPopup_.closeAfterDocumentLoad = true;
+        } else passiveDumpPopup_.error = error;
+        break;
+    default:
+        break;
+    }
+}
+
 void App::recordLiveDocumentOutcome(const AppContext::DocumentCommandOutcome& outcome) {
     if (outcome.liveModule) {
         auto recordFailure = [&](LiveDocumentAttempt& attempt) {
@@ -3221,6 +3372,7 @@ void App::recordLiveDocumentOutcome(const AppContext::DocumentCommandOutcome& ou
             attempt.base = outcome.liveBase;
             attempt.moduleGeneration = outcome.liveModuleGeneration;
             attempt.retryRevision = ctx_.documentRetryRevision();
+            attempt.automaticRetrySuppressed = outcome.liveSourceSuperseded;
         };
         if (outcome.liveOrigin == LiveDocumentOpenOrigin::AttachMain) {
             if (attachMainDocumentPending_.matches(
@@ -3272,44 +3424,8 @@ void App::applyPendingDocumentCommand() {
             });
     if (!outcome.hadCommand) return;
     recordLiveDocumentOutcome(outcome);
-    auto finishOwnedLoad = [&](bool success) {
-        const PendingDocumentLoadOwner owner = pendingDocumentLoadOwner_;
-        pendingDocumentLoadOwner_ = PendingDocumentLoadOwner::None;
-        switch (owner) {
-        case PendingDocumentLoadOwner::AdaptiveUnpack:
-            if (success) {
-                retireUnpackObservation("Loaded the saved artifact; original target observation retired.");
-                unpackPopup_.closeAfterDocumentLoad = true;
-            } else {
-                unpackPopup_.error = outcome.error;
-            }
-            break;
-        case PendingDocumentLoadOwner::StaticUnpack:
-            if (success) {
-                staticUnpackPopup_.result = {};
-                staticUnpackPopup_.sourcePath.clear();
-                staticUnpackPopup_.sourceHash = 0;
-                staticUnpackPopup_.sourceRevision = 0;
-                staticUnpackPopup_.sourceWasDll = false;
-                staticUnpackPopup_.closeAfterDocumentLoad = true;
-            } else {
-                staticUnpackPopup_.error = outcome.error;
-            }
-            break;
-        case PendingDocumentLoadOwner::PassiveDump:
-            if (success) {
-                passiveDumpPopup_.result = {};
-                passiveDumpPopup_.closeAfterDocumentLoad = true;
-            } else {
-                passiveDumpPopup_.error = outcome.error;
-            }
-            break;
-        default:
-            break;
-        }
-    };
     if (!outcome.success) {
-        finishOwnedLoad(false);
+        finishOwnedDocumentLoad(false, outcome.error);
         if (outcome.activeChanged) retireActiveDocumentRequests();
         ui::Toast(ui::ToastKind::Error,
                   outcome.error.empty() ? "The document operation failed."
@@ -3317,11 +3433,16 @@ void App::applyPendingDocumentCommand() {
         return;
     }
 
-    finishOwnedLoad(true);
+    finishOwnedDocumentLoad(true, {});
 
     if (outcome.retired && binaryView_)
         binaryView_->retireDocument(ctx_, outcome.retired);
     if (outcome.activeChanged) retireActiveDocumentRequests();
+    // The lifecycle handoff may already have been consumed by the outgoing
+    // child while capture ran. Route the newly committed automatic image into
+    // LIVE only after old-document requests retire, retaining its exact owner.
+    if (outcome.liveModule && outcome.liveOrigin != LiveDocumentOpenOrigin::Manual)
+        ctx_.openLiveAssemblyView({outcome.livePid, outcome.liveSessionGeneration});
     if (outcome.browseArchive) ctx_.requestedBrowseArchive = true;
     try {
         if (!outcome.warning.empty()) ui::Toast(ui::ToastKind::Warn, outcome.warning);
@@ -3361,6 +3482,7 @@ void App::renderMenuBar() {
         ImGui::SameLine(0.0f, 12.0f * k);
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("Open Binary...", "Ctrl+O")) openFileDialog();
+            if (ImGui::MenuItem("Open JavaScript / Electron...")) ctx_.openSourceDialog();
             if (ImGui::MenuItem("Open as Raw...")) openRawFileDialog();
             renderRecentFilesMenu();
             ImGui::Separator();
@@ -3550,6 +3672,18 @@ void App::renderMenuBar() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Debug")) {
+            const bool canLaunchAtSystem = ctx_.binaryLaunchable() &&
+                !ctx_.debug.lifecycleSnapshot().busy &&
+                !(ctx_.frameDebugSnapshot ? ctx_.frameDebugSnapshot->attached()
+                                         : ctx_.debug.snapshot().attached());
+            if (ImGui::MenuItem("Launch at System Breakpoint", nullptr, false, canLaunchAtSystem)) {
+                std::string error;
+                if (!ctx_.launchAndDebug(error, false))
+                    ui::Toast(ui::ToastKind::Error, "Launch failed: " + error);
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Launch under the debugger and stop at the initial Windows system/loader breakpoint instead of running to the PE entry point. TLS initialization may already have occurred.");
+            ImGui::Separator();
             if (ImGui::MenuItem("Hide Debugger / Anti-Anti-Debug..."))
                 antiDebugPopupOpen_ = true;
             if (ImGui::IsItemHovered())
@@ -3563,6 +3697,12 @@ void App::renderMenuBar() {
             const bool canUnpack = ctx_.binaryLaunchable();
             const bool canStaticUnpack = ctx_.staticBinary().loaded() && !ctx_.staticBinary().isMappedImage() &&
                 (ctx_.staticBinary().format() == BinFormat::PE32 || ctx_.staticBinary().format() == BinFormat::PE32Plus);
+            if (ImGui::MenuItem("Auto Unpack...", nullptr, false, canStaticUnpack && !staticUnpackService_.pending())) {
+                staticUnpackPopup_.open = true;
+                requestStaticUnpack(true);
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Start bounded automatic static recovery now, then review recovered sections, evidence and save options. The target is not executed.");
             if (ImGui::MenuItem("Static Packed-PE Recovery...", nullptr, false, canStaticUnpack))
                 staticUnpackPopup_.open = true;
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -3790,6 +3930,47 @@ void App::renderMenuBar() {
     ImGui::PopStyleVar(2);
 }
 
+void App::invalidateStaticUnpackSaveOwnership() {
+    ++staticUnpackGeneration_;
+    if (!staticUnpackGeneration_) ++staticUnpackGeneration_;
+}
+
+std::function<void(const ArtifactWriteResult&)> App::staticUnpackSaveCompletion(
+        bool loadable, bool loadAfterSave, bool trusted, bool unknownPeType) {
+    const auto document = ctx_.staticDocumentId();
+    const auto generation = ctx_.staticImageGeneration();
+    const auto revision = ctx_.staticBinary().imageRevision();
+    const auto resultGeneration = staticUnpackGeneration_;
+    const bool sourceMatches = document == staticUnpackSourceDocument_ &&
+        generation == staticUnpackSourceImageGeneration_ &&
+        ctx_.staticBinary().loaded() &&
+        ctx_.staticBinary().path() == staticUnpackPopup_.sourcePath &&
+        ctx_.staticBinary().contentHash() == staticUnpackPopup_.sourceHash &&
+        revision == staticUnpackPopup_.sourceRevision;
+    return [this, document, generation, revision, resultGeneration, sourceMatches,
+            loadable, loadAfterSave, trusted, unknownPeType](const ArtifactWriteResult& saved) {
+        if (!saved.success || !saved.warning.empty()) return;
+        if (unknownPeType) ui::Toast(ui::ToastKind::Warn,
+            "Saved raw recovery artifact; its PE file type could not be verified, so automatic analysis loading was skipped.");
+        if (loadable) ui::Toast(ui::ToastKind::Warn, trusted
+            ? "Saved reconstructed PE; entry validated, runtime startup unverified."
+            : "Saved reconstructed PE for analysis; entry and runtime startup remain unverified.");
+        // The disk save still succeeds when the user starts another recovery or
+        // closes/reopens its dialog. Only the original result may auto-open or
+        // retire that result after the asynchronous document load completes.
+        if (!loadable || !loadAfterSave || !sourceMatches ||
+            resultGeneration != staticUnpackGeneration_ ||
+            ctx_.staticDocumentId() != document || ctx_.staticImageGeneration() != generation ||
+            ctx_.staticBinary().imageRevision() != revision || ctx_.binaryLoadPending()) return;
+        std::string path;
+        if (utf8FromWide(saved.path.c_str(), path) && ctx_.beginBinaryLoadPath(path)) {
+            ctx_.requestedTab = "Binary View";
+            pendingDocumentLoadOwner_ = PendingDocumentLoadOwner::StaticUnpack;
+            pendingStaticUnpackLoadGeneration_ = resultGeneration;
+        } else ui::Toast(ui::ToastKind::Error, "Artifact saved, but its background load could not start.");
+    };
+}
+
 bool App::saveStaticUnpackArtifact(int artifactKind, bool loadAfterSave) {
     const StaticUnpackResult& result = staticUnpackPopup_.result;
     const std::vector<uint8_t>* bytes = nullptr;
@@ -3798,20 +3979,22 @@ bool App::saveStaticUnpackArtifact(int artifactKind, bool loadAfterSave) {
     std::string suffix;
     bool loadable = false;
     switch (artifactKind) {
-        case 0:
+        case 0: {
             if (result.diskImageReady && !result.image.empty()) bytes = &result.image;
-            if (result.oepTrusted) {
-                suffix = staticUnpackPopup_.sourceWasDll ? ".static-unpacked.dll" : ".static-unpacked.exe";
-            } else {
-                suffix = staticUnpackPopup_.sourceWasDll
-                    ? ".static-recovered-analysis.dll" : ".static-recovered-analysis.exe";
-            }
-            filter = staticUnpackPopup_.sourceWasDll
+            const PeArtifactType type = IdentifyPeArtifactType(result.image);
+            loadable = type != PeArtifactType::Unknown;
+            suffix = loadable ? (result.oepTrusted ? ".static-unpacked." : ".static-recovered-analysis.")
+                              : ".static-recovered-raw.";
+            suffix += PeArtifactExtension(type);
+            filter = type == PeArtifactType::Library
                 ? L"PE dynamic library\0*.dll\0All Files\0*.*\0"
-                : L"PE executable\0*.exe\0All Files\0*.*\0";
-            extension = staticUnpackPopup_.sourceWasDll ? L"dll" : L"exe";
-            loadable = true;
+                : type == PeArtifactType::Executable
+                    ? L"PE executable\0*.exe\0All Files\0*.*\0"
+                    : L"Raw recovery artifact\0*.bin\0All Files\0*.*\0";
+            extension = type == PeArtifactType::Library ? L"dll" :
+                        type == PeArtifactType::Executable ? L"exe" : L"bin";
             break;
+        }
         case 1:
             if (!result.mappedImage.empty()) bytes = &result.mappedImage;
             suffix = ".static-unpacked-mapped.bin";
@@ -3837,27 +4020,119 @@ bool App::saveStaticUnpackArtifact(int artifactKind, bool loadAfterSave) {
     if (dot != std::string::npos) base.resize(dot);
     if (base.empty()) base = "packed-image";
 
-    const auto document = ctx_.staticDocumentId();
-    const auto generation = ctx_.staticImageGeneration();
-    const auto revision = ctx_.staticBinary().imageRevision();
     const bool trusted = result.oepTrusted;
+    const bool unknownPeType = artifactKind == 0 && !loadable;
     std::string message;
     const bool queued = ctx_.saveBytesFile(base + suffix, *bytes, message, filter, extension,
-        [this, document, generation, revision, loadable, loadAfterSave, trusted](const ArtifactWriteResult& saved) {
-            if (!saved.success || !saved.warning.empty()) return;
-            if (loadable && !trusted) ui::Toast(ui::ToastKind::Warn,
-                "Saved reconstructed PE for analysis; its original entry point remains unverified.");
-            if (!loadable || !loadAfterSave || ctx_.staticDocumentId() != document || ctx_.staticImageGeneration() != generation ||
-                ctx_.staticBinary().imageRevision() != revision || ctx_.binaryLoadPending()) return;
-            std::string path;
-            if (utf8FromWide(saved.path.c_str(), path) && ctx_.beginBinaryLoadPath(path)) {
-                ctx_.requestedTab = "Binary View";
-                pendingDocumentLoadOwner_ = PendingDocumentLoadOwner::StaticUnpack;
-            } else ui::Toast(ui::ToastKind::Error, "Artifact saved, but its background load could not start.");
-        }, ".static-unpack-report.txt", result.report);
+        staticUnpackSaveCompletion(loadable, loadAfterSave, trusted, unknownPeType),
+        ".static-unpack-report.txt", result.report);
     if (!queued && !message.empty()) staticUnpackPopup_.error = message;
     if (queued) ui::Toast(ui::ToastKind::Info, message);
     return queued;
+}
+
+bool App::requestStaticUnpack(bool automatic) {
+    // Both the one-click action and the configured recovery path validate the
+    // current source here; a palette action may outlive its original menu frame.
+    if (staticUnpackService_.pending()) {
+        staticUnpackPopup_.error = "Static recovery is already active; wait for it to finish or cancel it.";
+        return false;
+    }
+    const BinaryFile& source = ctx_.staticBinary();
+    if (!staticUnpackPopup_.sourcePath.empty() &&
+        (!source.loaded() || source.path() != staticUnpackPopup_.sourcePath ||
+         source.contentHash() != staticUnpackPopup_.sourceHash ||
+         source.imageRevision() != staticUnpackPopup_.sourceRevision)) {
+        invalidateStaticUnpackSaveOwnership();
+        staticUnpackPopup_.result = {};
+        staticUnpackPopup_.sourcePath.clear();
+        staticUnpackPopup_.sourceHash = 0;
+        staticUnpackPopup_.sourceRevision = 0;
+        staticUnpackPopup_.sourceWasDll = false;
+        staticUnpackPopup_.oep[0] = '\0';
+    }
+    if (!source.loaded() || source.isMappedImage() || source.path().empty() ||
+        source.bytes().size() > 512ull * 1024ull * 1024ull ||
+        (source.format() != BinFormat::PE32 && source.format() != BinFormat::PE32Plus)) {
+        staticUnpackPopup_.error = "Load a disk-layout PE32 or PE32+ image no larger than 512 MiB first.";
+        return false;
+    }
+    if (hasEnabledProjectPatches(ctx_.staticProject())) {
+        staticUnpackPopup_.error = "Save the patched binary and reopen it before unpacking; static recovery reads the identity-checked disk file.";
+        return false;
+    }
+
+    StaticUnpackRequest request;
+    // The worker opens and owns the input; never copy a potentially 512-MiB
+    // BinaryFile vector on the render thread.
+    request.inputPath = source.path();
+    request.verifySourceIdentity = true;
+    request.expectedSourceSize = source.bytes().size();
+    request.expectedSourceHash = source.contentHash();
+    request.options.strategy = automatic ? StaticUnpackStrategy::Auto
+        : static_cast<StaticUnpackStrategy>(staticUnpackPopup_.strategy);
+    request.options.rebuildDiskPe = automatic || staticUnpackPopup_.rebuildDiskPe;
+    request.options.maxInputBytes = 512ull * 1024ull * 1024ull;
+    request.options.maxOutputBytes = static_cast<size_t>(std::clamp(staticUnpackPopup_.maxOutputMiB, 16, 512)) * 1024ull * 1024ull;
+    request.options.maxDictionaryBytes = static_cast<size_t>(std::clamp(staticUnpackPopup_.maxDictionaryMiB, 1, 64)) * 1024ull * 1024ull;
+    request.options.runtimeImageBase = source.imageBase();
+    if (!automatic && staticUnpackPopup_.oep[0]) {
+        if (!parseHexU64(staticUnpackPopup_.oep, request.options.oepVA)) {
+            staticUnpackPopup_.error = "The optional OEP must be a hexadecimal virtual address.";
+            return false;
+        }
+        request.options.hasOep = true;
+    }
+    if (!staticUnpackService_.request(std::move(request))) {
+        staticUnpackPopup_.error = "The static recovery request was rejected (a job is already active or a safety cap was exceeded).";
+        return false;
+    }
+
+    if (automatic) {
+        staticUnpackPopup_.strategy = static_cast<int>(StaticUnpackStrategy::Auto);
+        staticUnpackPopup_.rebuildDiskPe = true;
+        // A retained analyst entry belongs to the previous explicit recovery.
+        // Automatic recovery must prove its own OEP, never inherit that trust.
+        staticUnpackPopup_.oep[0] = '\0';
+    }
+    invalidateStaticUnpackSaveOwnership();
+    staticUnpackSourceDocument_ = ctx_.staticDocumentId();
+    staticUnpackSourceImageGeneration_ = ctx_.staticImageGeneration();
+    staticUnpackPopup_.result = {};
+    staticUnpackPopup_.error.clear();
+    staticUnpackPopup_.sourcePath = source.path();
+    staticUnpackPopup_.sourceHash = source.contentHash();
+    staticUnpackPopup_.sourceRevision = source.imageRevision();
+    staticUnpackPopup_.sourceWasDll = source.isDll();
+    staticUnpackPopup_.closeAfterDocumentLoad = false;
+    return true;
+}
+
+bool App::useStaticEntryCandidate() {
+    const auto& recovery = staticUnpackPopup_.result.entryRecovery;
+    if (staticUnpackService_.pending() || !staticUnpackPopup_.result.entryRecoveryAttempted ||
+        recovery.cancelled || recovery.truncated || recovery.ambiguous ||
+        recovery.candidates.size() != 1) {
+        staticUnpackPopup_.error = "A single complete static entry candidate is required before reconstruction.";
+        return false;
+    }
+    const BinaryFile& source = ctx_.staticBinary();
+    if (!source.loaded() || source.path() != staticUnpackPopup_.sourcePath ||
+        source.contentHash() != staticUnpackPopup_.sourceHash ||
+        source.imageRevision() != staticUnpackPopup_.sourceRevision ||
+        hasEnabledProjectPatches(ctx_.staticProject())) {
+        staticUnpackPopup_.error = "The candidate belongs to a different or modified source image. Recover the current saved source again first.";
+        return false;
+    }
+    const uint32_t entryRva = recovery.candidates.front().entryRva;
+    if (source.imageBase() > UINT64_MAX - entryRva) {
+        staticUnpackPopup_.error = "The candidate entry exceeds the source image address range.";
+        return false;
+    }
+    formatHexU64(staticUnpackPopup_.oep, sizeof(staticUnpackPopup_.oep), source.imageBase() + entryRva);
+    staticUnpackPopup_.strategy = static_cast<int>(staticUnpackPopup_.result.strategy);
+    staticUnpackPopup_.rebuildDiskPe = true;
+    return requestStaticUnpack();
 }
 
 void App::renderStaticUnpackPopup() {
@@ -3875,9 +4150,11 @@ void App::renderStaticUnpackPopup() {
     }
     if (staticUnpackPopup_.open) {
         staticUnpackPopup_.open = false;
+        invalidateStaticUnpackSaveOwnership();
         const uint64_t currentHash = ctx_.staticBinary().loaded() ? ctx_.staticBinary().contentHash() : 0;
         if (!staticUnpackService_.pending() && staticUnpackPopup_.sourceHash &&
             (currentHash != staticUnpackPopup_.sourceHash ||
+             ctx_.staticBinary().path() != staticUnpackPopup_.sourcePath ||
              ctx_.staticBinary().imageRevision() != staticUnpackPopup_.sourceRevision)) {
             staticUnpackPopup_.result = {};
             staticUnpackPopup_.error.clear();
@@ -3885,6 +4162,7 @@ void App::renderStaticUnpackPopup() {
             staticUnpackPopup_.sourceHash = 0;
             staticUnpackPopup_.sourceRevision = 0;
             staticUnpackPopup_.sourceWasDll = false;
+            staticUnpackPopup_.oep[0] = '\0';
         }
         ImGui::OpenPopup("Static Packed-PE Recovery");
     }
@@ -3902,6 +4180,8 @@ void App::renderStaticUnpackPopup() {
     const bool pending = staticUnpackService_.pending();
     const StaticUnpackProgress progress = staticUnpackService_.progress();
     ImGui::TextWrapped("Recover compressed PE sections without executing the sample. Automatic mode validates VMProtect-style PACKER_INFO descriptors first, then falls back to bounded embedded LZMA-alone recovery. All decode, dictionary, block, and output sizes are capped.");
+    if (!staticUnpackPopup_.sourcePath.empty())
+        ImGui::TextWrapped("Source: %s", staticUnpackPopup_.sourcePath.c_str());
 
     ImGui::BeginDisabled(pending);
     const char* strategies[] = {
@@ -3926,47 +4206,13 @@ void App::renderStaticUnpackPopup() {
     const bool hasPendingPatches =
         hasEnabledProjectPatches(ctx_.staticProject());
     const bool sourceReady = ctx_.staticBinary().loaded() && !ctx_.staticBinary().isMappedImage() &&
+        !ctx_.staticBinary().path().empty() &&
         !hasPendingPatches &&
         ctx_.staticBinary().bytes().size() <= 512ull * 1024ull * 1024ull &&
         (ctx_.staticBinary().format() == BinFormat::PE32 || ctx_.staticBinary().format() == BinFormat::PE32Plus);
     ImGui::BeginDisabled(!sourceReady);
-    if (ImGui::Button("Recover statically", ImVec2(170.0f * theme::UiScale(), 0))) {
-        staticUnpackPopup_.error.clear();
-        bool optionsValid = true;
-        StaticUnpackRequest request;
-        // The worker opens and owns the disk input; do not copy a potentially
-        // 512-MiB BinaryFile vector on the render thread.
-        request.inputPath = ctx_.staticBinary().path();
-        request.verifySourceIdentity = true;
-        request.expectedSourceSize = ctx_.staticBinary().bytes().size();
-        request.expectedSourceHash = ctx_.staticBinary().contentHash();
-        request.options.strategy = static_cast<StaticUnpackStrategy>(staticUnpackPopup_.strategy);
-        request.options.rebuildDiskPe = staticUnpackPopup_.rebuildDiskPe;
-        request.options.maxInputBytes = 512ull * 1024ull * 1024ull;
-        request.options.maxOutputBytes = static_cast<size_t>(staticUnpackPopup_.maxOutputMiB) * 1024ull * 1024ull;
-        request.options.maxDictionaryBytes = static_cast<size_t>(staticUnpackPopup_.maxDictionaryMiB) * 1024ull * 1024ull;
-        request.options.runtimeImageBase = ctx_.staticBinary().imageBase();
-        uint64_t oep = 0;
-        if (staticUnpackPopup_.oep[0]) {
-            if (!parseHexU64(staticUnpackPopup_.oep, oep)) {
-                staticUnpackPopup_.error = "The optional OEP must be a hexadecimal virtual address.";
-                optionsValid = false;
-            } else {
-                request.options.hasOep = true;
-                request.options.oepVA = oep;
-            }
-        }
-        if (optionsValid) {
-            staticUnpackPopup_.result = {};
-            staticUnpackPopup_.error.clear();
-            staticUnpackPopup_.sourcePath = ctx_.staticBinary().path();
-            staticUnpackPopup_.sourceHash = ctx_.staticBinary().contentHash();
-            staticUnpackPopup_.sourceRevision = ctx_.staticBinary().imageRevision();
-            staticUnpackPopup_.sourceWasDll = ctx_.staticBinary().isDll();
-            if (!staticUnpackService_.request(std::move(request)))
-                staticUnpackPopup_.error = "The static recovery request was rejected (a job is already active or a safety cap was exceeded).";
-        }
-    }
+    if (ImGui::Button("Recover statically", ImVec2(170.0f * theme::UiScale(), 0)))
+        requestStaticUnpack();
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     if (!sourceReady && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -4008,11 +4254,37 @@ void App::renderStaticUnpackPopup() {
                     static_cast<unsigned long long>(result.probe.packerInfoOffset),
                     result.mappedImage.size(), result.image.size());
         if (result.diskImageReady) {
-            ImGui::TextColored(result.oepTrusted ? theme::col::good() : theme::col::warn(),
-                               "Entry RVA 0x%08X | OEP %s", result.entryRVA,
-                               result.oepTrusted ? "validated" : "UNVERIFIED");
+            ImGui::TextColored(theme::col::warn(),
+                               "Entry RVA 0x%08X | %s / runtime unverified", result.entryRVA,
+                               result.oepTrusted ? "Entry validated" : "Entry unverified");
+            ImGui::TextWrapped("Static recovery has not verified startup, TLS callbacks, or protected loader initialization.");
             if (!result.oepAssessment.empty())
                 ImGui::TextWrapped("%s", result.oepAssessment.c_str());
+        }
+
+        if (result.entryRecoveryAttempted || !result.entryRecovery.diagnostics.empty()) {
+            ImGui::SeparatorText("Static entry candidate");
+            const auto& recovery = result.entryRecovery;
+            if (recovery.candidates.size() == 1 && !recovery.cancelled && !recovery.truncated && !recovery.ambiguous) {
+                const auto& candidate = recovery.candidates.front();
+                ImGui::Text("Candidate RVA 0x%08X | confidence %.0f%%", candidate.entryRva, candidate.confidence * 100.0f);
+                ImGui::TextWrapped("%s", candidate.evidence.c_str());
+                ImGui::TextWrapped("Using this candidate reconstructs a separate PE with the selected entry. Startup and loader initialization remain unverified.");
+                const bool sameSource = ctx_.staticBinary().loaded() &&
+                    ctx_.staticBinary().path() == staticUnpackPopup_.sourcePath &&
+                    ctx_.staticBinary().contentHash() == staticUnpackPopup_.sourceHash &&
+                    ctx_.staticBinary().imageRevision() == staticUnpackPopup_.sourceRevision &&
+                    !hasEnabledProjectPatches(ctx_.staticProject());
+                ImGui::BeginDisabled(pending || !sameSource);
+                if (ImGui::Button("Use candidate OEP for reconstruction")) useStaticEntryCandidate();
+                ImGui::EndDisabled();
+            } else {
+                ImGui::TextWrapped("%s", recovery.ambiguous ? "Multiple supported entries were found; no candidate was selected."
+                    : recovery.truncated ? "Entry analysis was incomplete; no candidate was selected."
+                    : "No unique supported entry candidate is available.");
+            }
+            for (const auto& diagnostic : recovery.diagnostics)
+                ImGui::TextWrapped("%s", diagnostic.c_str());
         }
 
         if (!result.blocks.empty() && ImGui::BeginTable("##static_blocks", 8,
@@ -4063,8 +4335,8 @@ void App::renderStaticUnpackPopup() {
         if (result.diskImageReady && !result.image.empty()) {
             ImGui::Checkbox("Load saved PE into analysis", &staticUnpackPopup_.loadAfterSave);
             const char* saveLabel = result.oepTrusted
-                ? "Save runnable reconstructed PE + report"
-                : "Save analysis PE (OEP unverified) + report";
+                ? "Save reconstructed PE + report"
+                : "Save analysis PE (entry unverified) + report";
             if (ImGui::Button(saveLabel))
                 saveStaticUnpackArtifact(0, staticUnpackPopup_.loadAfterSave);
             ImGui::SameLine();
@@ -4081,17 +4353,39 @@ void App::renderStaticUnpackPopup() {
             ImGui::TextUnformatted(result.report.c_str());
             ImGui::EndChild();
         }
+
+        if (!pending && !result.cancelled) {
+            ImGui::SeparatorText("Further recovery");
+            ImGui::TextWrapped("If compression, encryption or virtualization remains unresolved, review the adaptive live unpacker. Opening it does not launch the target.");
+            const bool sameSource = ctx_.staticBinary().loaded() &&
+                ctx_.staticBinary().path() == staticUnpackPopup_.sourcePath &&
+                ctx_.staticBinary().contentHash() == staticUnpackPopup_.sourceHash &&
+                ctx_.staticBinary().imageRevision() == staticUnpackPopup_.sourceRevision &&
+                !hasEnabledProjectPatches(ctx_.staticProject());
+            const bool canContinue = sameSource && ctx_.binaryLaunchable();
+            ImGui::BeginDisabled(!canContinue);
+            if (ImGui::Button("Review Adaptive Unpack...")) {
+                invalidateStaticUnpackSaveOwnership();
+                unpackPopup_.open = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            if (!canContinue && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Keep the original unpatched source active. Adaptive Unpack requires a launchable x86/x64 PE executable with a matching decoder.");
+        }
     }
 
     ImGui::Separator();
     ImGui::BeginDisabled(pending);
     if (ImGui::Button("Close")) {
+        invalidateStaticUnpackSaveOwnership();
         staticUnpackPopup_.result = {};
         staticUnpackPopup_.error.clear();
         staticUnpackPopup_.sourcePath.clear();
         staticUnpackPopup_.sourceHash = 0;
         staticUnpackPopup_.sourceRevision = 0;
         staticUnpackPopup_.sourceWasDll = false;
+        staticUnpackPopup_.oep[0] = '\0';
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndDisabled();
@@ -4134,7 +4428,8 @@ void App::renderAntiDebugPopup() {
     if (ImGui::Button("Disable all")) antiDebugDraft_ = {};
 
     ImGui::SeparatorText("Environment normalization");
-    ImGui::Checkbox("Normalize PEB BeingDebugged and NtGlobalFlag", &antiDebugDraft_.normalizePeb);
+    ImGui::Checkbox("Normalize PEB NtGlobalFlag debug flags", &antiDebugDraft_.normalizePeb);
+    ImGui::TextWrapped("PEB BeingDebugged remains unchanged to preserve Windows initial breaks, Pause and Detach.");
     ImGui::Checkbox("Normalize validated process-heap debug flags", &antiDebugDraft_.normalizeProcessHeap);
 
     ImGui::SeparatorText("Native query mediation");
@@ -4258,7 +4553,7 @@ bool App::savePassiveDumpArtifacts(bool loadAfterSave) {
                          !passiveDumpPopup_.result.rebuilt.image.empty();
     const bool manualOepValidated = rebuilt &&
         passiveDumpPopup_.result.oep.trust == PassiveOepTrust::ManualOepValidated;
-    const bool runnable = rebuilt &&
+    const bool capturedEntryValidated = rebuilt &&
         passiveDumpPopup_.result.artifactAssessment == PassiveArtifactAssessment::RebuiltRunnable;
     const std::vector<uint8_t>& bytes = rebuilt ? passiveDumpPopup_.result.rebuilt.image
                                                 : passiveDumpPopup_.result.capture.bytes;
@@ -4272,7 +4567,7 @@ bool App::savePassiveDumpArtifacts(bool loadAfterSave) {
     const size_t dot = baseName.find_last_of('.');
     if (dot != std::string::npos) baseName.resize(dot);
     baseName += rebuilt
-        ? (runnable ? ".passive-unpacked.exe" : ".passive-recovered-analysis.exe")
+        ? (capturedEntryValidated ? ".passive-reconstructed.exe" : ".passive-recovered-analysis.exe")
         : ".passive-capture.bin";
 
     const auto document = ctx_.staticDocumentId();
@@ -4287,12 +4582,12 @@ bool App::savePassiveDumpArtifacts(bool loadAfterSave) {
         rebuilt ? L"PE executable\0*.exe\0All Files\0*.*\0"
                 : L"Mapped process capture\0*.bin\0All Files\0*.*\0",
         rebuilt ? L"exe" : L"bin",
-        [this, document, generation, revision, capturedPid, capturedGeneration, rebuilt, runnable, manualOepValidated, loadAfterSave]
+        [this, document, generation, revision, capturedPid, capturedGeneration, rebuilt, manualOepValidated, loadAfterSave]
         (const ArtifactWriteResult& saved) {
             if (!saved.success || !saved.warning.empty()) return;
-            if (rebuilt && !runnable) ui::Toast(ui::ToastKind::Warn, manualOepValidated
-                ? "Saved reconstructed PE for analysis; disk-backfilled bytes prevent runnable classification."
-                : "Saved reconstructed PE for analysis; its original entry point remains unverified.");
+            if (rebuilt) ui::Toast(ui::ToastKind::Warn, manualOepValidated
+                ? "Saved reconstructed PE; entry validated, runtime startup unverified."
+                : "Saved reconstructed PE for analysis; entry and runtime startup remain unverified.");
             if (!rebuilt || !loadAfterSave || ctx_.staticDocumentId() != document || ctx_.staticImageGeneration() != generation ||
                 ctx_.staticBinary().imageRevision() != revision || ctx_.binaryLoadPending()) return;
             std::string path;
@@ -4449,7 +4744,7 @@ void App::renderPassiveDumpPopup() {
     ImGui::InputText("Optional OEP VA", passiveDumpPopup_.manualOep,
                      sizeof(passiveDumpPopup_.manualOep), ImGuiInputTextFlags_CharsHexadecimal);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Only a supplied VA validated against an exactly captured executable page is trusted; runnable output additionally requires zero disk-backfilled pages. The original header entry remains analysis-only.");
+        ImGui::SetTooltip("A supplied VA is entry-validated only against an exactly captured executable page. Entry validation and zero disk-backfilled pages do not verify runtime startup. The original header entry remains unverified.");
     ImGui::EndDisabled();
 
     if (!busy) {
@@ -4571,20 +4866,23 @@ void App::renderPassiveDumpPopup() {
         const bool rebuilt = result.rebuilt.success && !result.rebuilt.image.empty();
         const bool manualOepValidated = rebuilt &&
             result.oep.trust == PassiveOepTrust::ManualOepValidated;
-        const bool runnable = rebuilt &&
+        const bool capturedEntryValidated = rebuilt &&
             result.artifactAssessment == PassiveArtifactAssessment::RebuiltRunnable;
         const char* outcome = !rebuilt ? "Raw mapped capture retained"
-                            : runnable ? "Runnable reconstructed PE (manual OEP validated)"
+                            : capturedEntryValidated ? "Reconstructed PE (entry validated; runtime unverified)"
                             : manualOepValidated
                                 ? "Reconstructed analysis PE (manual OEP validated; disk backfill used)"
                                 : "Reconstructed analysis PE (OEP unverified)";
-        ImGui::TextColored(runnable ? theme::col::good() : theme::col::warn(), "%s", outcome);
+        ImGui::TextColored(theme::col::warn(), "%s", outcome);
         ImGui::Text("PID %u | image 0x%llX + 0x%llX | readable/unreadable pages %u/%u | imports observed %zu",
                     result.pid, static_cast<unsigned long long>(result.module.base),
                     static_cast<unsigned long long>(result.module.size),
                     result.capture.readablePages, result.capture.unreadablePages,
                     result.observedImports.size());
         if (result.importObservationRequested) {
+            ImGui::TextColored(theme::col::warn(),
+                "Import identity evidence: %u ambiguous, %u incomplete slots",
+                result.ambiguousImportSlots, result.incompleteImportSlots);
             ImGui::TextColored(result.importObservationCoherent ? theme::col::good()
                                                                 : theme::col::warn(),
                                "Import snapshot: %s",
@@ -4598,13 +4896,14 @@ void App::renderPassiveDumpPopup() {
                 static_cast<double>(result.memory.budgetBytes) / (1024.0 * 1024.0));
         }
         if (rebuilt) {
-            ImGui::TextColored(manualOepValidated ? theme::col::good() : theme::col::warn(),
-                               "Entry RVA 0x%08X | OEP %s", result.oep.entryRVA,
+            ImGui::TextColored(theme::col::warn(),
+                               "Entry RVA 0x%08X | Entry %s / runtime unverified", result.oep.entryRVA,
                                manualOepValidated ? "validated" : "UNVERIFIED");
-            if (manualOepValidated && !runnable)
+            ImGui::TextWrapped("Reconstruction has not verified a fresh launch, TLS callbacks, or protected loader initialization.");
+            if (manualOepValidated && !capturedEntryValidated)
                 ImGui::TextWrapped("The manual OEP remains validated, but identity-checked disk backfill was used for missing discardable pages, so this artifact is analysis-only.");
             else if (!manualOepValidated)
-                ImGui::TextWrapped("The unchanged PE-header entry may still be a loader/protector stub. Supply a validated OEP to produce output labelled runnable.");
+                ImGui::TextWrapped("The unchanged PE-header entry may still be a loader/protector stub. A manually selected OEP validates an entry address; runtime startup remains unverified.");
         }
         for (const std::string& warning : result.warnings)
             ImGui::TextColored(theme::col::warn(), "%s", warning.c_str());
@@ -4617,7 +4916,7 @@ void App::renderPassiveDumpPopup() {
         if (rebuilt)
             ImGui::Checkbox("Load saved PE into analysis", &passiveDumpPopup_.loadAfterSave);
         const char* saveLabel = !rebuilt ? "Save raw capture + report"
-                              : runnable ? "Save runnable reconstructed PE + report"
+                              : capturedEntryValidated ? "Save reconstructed PE + report"
                               : manualOepValidated
                                   ? "Save analysis PE (disk backfill) + report"
                                   : "Save analysis PE (OEP unverified) + report";
@@ -4815,6 +5114,37 @@ void App::refreshExecutionHistory(const DbgSnapshot& live) {
         if (ctx_.debug.executionHistorySnapshotIfChanged(executionHistory_))
             executionHistoryView_.sync(executionHistory_);
     }
+}
+
+std::string App::debuggerExitMessage(const DbgSnapshot& snap) {
+    std::string message = "Debuggee exited";
+    if (snap.processExit.observed && DebugTargetIdentityMatches(
+            snap.processExit.target, {snap.pid, snap.sessionGeneration})) {
+        if (snap.processExit.codeKnown) {
+            char code[32];
+            std::snprintf(code, sizeof(code), " (code 0x%08X)", snap.processExit.code);
+            message += code;
+        } else message += " (exit code unavailable)";
+        if (snap.processExit.source == DebugProcessExitSource::ProcessHandle)
+            message += " [confirmed by process handle; no exit debug event observed]";
+    }
+    return message + " - ending debug session";
+}
+
+void App::notifyDebuggerMutationFailure(const DbgSnapshot& snap) {
+    const DebugTargetIdentity target{snap.pid, snap.sessionGeneration};
+    if (!target.valid() || snap.state == DbgState::Detached) {
+        lastDebugMutationTarget_ = {};
+        lastDebugMutationRevision_ = 0;
+        return;
+    }
+    if (!DebugTargetIdentityMatches(lastDebugMutationTarget_, target)) {
+        lastDebugMutationTarget_ = target;
+        lastDebugMutationRevision_ = 0;
+    }
+    if (snap.mutationErrorRevision <= lastDebugMutationRevision_) return;
+    lastDebugMutationRevision_ = snap.mutationErrorRevision;
+    if (!snap.mutationError.empty()) ui::Toast(ui::ToastKind::Error, snap.mutationError);
 }
 
 void App::renderDebugToolbar(const DbgSnapshot& s) {
@@ -5271,6 +5601,14 @@ void App::renderDebugToolbar(const DbgSnapshot& s) {
             ImGui::OpenPopup("##toolbar_more_popup");
         std::optional<bool> requestedExecutionMode;
         if (ImGui::BeginPopup("##toolbar_more_popup")) {
+            if (ImGui::MenuItem("Launch at System Breakpoint", nullptr, false, !attached && canLaunch)) {
+                std::string error;
+                if (!ctx_.launchAndDebug(error, false))
+                    ui::Toast(ui::ToastKind::Error, "Launch failed: " + error);
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Stop at the initial Windows system/loader breakpoint. TLS initialization may already have occurred.");
+            ImGui::Separator();
             if (!showTrace && ImGui::MenuItem(traceOn ? "Stop Trace Coverage" : "Trace Coverage",
                                               nullptr, traceOn, traceStartEnabled)) {
                 ctx_.requestedTraceToggle = true;
@@ -5607,6 +5945,7 @@ void App::renderTabCardStrip(const DbgSnapshot& dbg) {
             if (std::strcmp(nm, "Binary Tech") == 0)    return "caps";
             if (std::strcmp(nm, "Cortex") == 0)         return "insight";
             if (std::strcmp(nm, "Prism") == 0)          return "profile";
+            if (std::strcmp(nm, "Sources") == 0)        return "JS / Electron";
             return "";
         };
 
@@ -5737,7 +6076,7 @@ void App::renderTabCardStrip(const DbgSnapshot& dbg) {
             if (ImGui::Button("All features##feature_overflow", ImVec2(
                     (std::min)(overflowWidth, usableW), cardH)))
                 ImGui::OpenPopup("##feature_inventory");
-            ui::ItemTooltip("All nine workspaces remain available here. Ctrl+1 through Ctrl+9 switch directly; Ctrl+K searches tools.");
+            ui::ItemTooltip("All workspaces remain available here. Ctrl+1 through Ctrl+9 switch the first nine; Ctrl+K searches tools.");
         }
         // Keep an already-open inventory alive if a resize restores the full
         // feature strip; otherwise the popup would disappear during selection.
@@ -5831,6 +6170,7 @@ void App::renderStatusBar(const DbgSnapshot& d) {
         const ProgressSnapshot analysisHealth = ctx_.staticAnalysis().progress();
         const ProgressSnapshot moduleHealth = ctx_.moduleAnalysisProgress();
         const bool opening = ctx_.binaryLoadPending();
+        const bool liveOpening = ctx_.liveModuleLoadPending();
         const bool analyzing = ctx_.staticAnalysis().bulkPending();
         const bool moduleAnalysis = ctx_.moduleAnalysisPending();
         const size_t modulesInFlight = moduleAnalysis ? ctx_.moduleAnalysesInFlight() : 0;
@@ -5853,14 +6193,14 @@ void App::renderStatusBar(const DbgSnapshot& d) {
         // One small activity label owns the right edge. All services keep their
         // separate cancellation routes in its details popup, including when the
         // left summary has to clip on a narrow window. No work runs in this UI.
-        enum class StatusActivity { Open, Static, Modules, Live, Trace, Export };
+        enum class StatusActivity { Open, LiveOpen, Static, Modules, Live, Trace, Export };
         struct Activity {
             StatusActivity kind;
             const char* label;
             uint64_t current;
             uint64_t total;
         };
-        Activity activities[6]{};
+        Activity activities[7]{};
         size_t activityCount = 0;
         auto phaseLabel = [](AnalysisPhase phase) {
             switch (phase) {
@@ -5874,6 +6214,7 @@ void App::renderStatusBar(const DbgSnapshot& d) {
             }
         };
         if (opening) activities[activityCount++] = {StatusActivity::Open, "Opening binary", 0, 0};
+        if (liveOpening) activities[activityCount++] = {StatusActivity::LiveOpen, ctx_.liveModuleLoadStatus(), 0, 0};
         if (analyzing) activities[activityCount++] = {
             StatusActivity::Static, phaseLabel(analysisHealth.phase),
             analysisHealth.modulesTotal ? analysisHealth.modulesDone : analysisHealth.current,
@@ -5896,6 +6237,7 @@ void App::renderStatusBar(const DbgSnapshot& d) {
         auto stopLabel = [](StatusActivity kind) {
             switch (kind) {
                 case StatusActivity::Open: return "Stop opening binary";
+                case StatusActivity::LiveOpen: return "Cancel live-image load";
                 case StatusActivity::Static: return "Stop static analysis";
                 case StatusActivity::Modules: return "Stop live-module analysis";
                 case StatusActivity::Live: return "Stop live-memory scan";
@@ -5907,6 +6249,7 @@ void App::renderStatusBar(const DbgSnapshot& d) {
         auto stopActivity = [&](StatusActivity kind) {
             switch (kind) {
                 case StatusActivity::Open: ctx_.cancelBinaryLoad(); break;
+                case StatusActivity::LiveOpen: ctx_.cancelLiveModuleLoad(); break;
                 case StatusActivity::Static: ctx_.staticAnalysis().cancelPending(); break;
                 case StatusActivity::Modules: ctx_.cancelModuleAnalysisPending(); break;
                 case StatusActivity::Live: ctx_.livescan.cancelPending(); break;
@@ -7180,7 +7523,6 @@ void App::renderUnpackPopup() {
     if (unpackService_.source()) ImGui::TextWrapped("%s",unpackService_.diagnostic());
     if (!unpackPopup_.error.empty()) ImGui::TextColored(theme::col::bad(), "%s", unpackPopup_.error.c_str());
 
-    
     ImGui::SeparatorText("Evidence");
     ImGui::Text("State: %s   Samples: %llu   Candidates: %zu", UnpackStateName(telemetry.status.state),
                 static_cast<unsigned long long>(telemetry.status.totalSamples), telemetry.candidates.size());
@@ -7242,8 +7584,9 @@ void App::renderUnpackPopup() {
         const auto& result = artifact ? artifact->rebuilt : emptyResult;
         ImGui::SeparatorText("Reconstruction");
         const auto& rr = result.repairs;
-        ImGui::TextColored(result.success ? theme::col::good() : theme::col::bad(),
-                           "%s", result.success ? "Runnable disk-layout PE rebuilt" : "Raw failure artifact only");
+        ImGui::TextColored(result.success ? theme::col::warn() : theme::col::bad(),
+                           "%s", result.success ? "Disk-layout PE rebuilt; runtime unverified" : "Raw failure artifact only");
+        if (result.success) ImGui::TextWrapped("Capture coverage and entry selection do not verify a fresh launch, TLS callbacks, or protected loader initialization.");
         ImGui::Text("Sections %u | relocs %u | imports %u (+%u restored) | load-config fixed/cleared %u/%u",
                     rr.sectionsRebuilt, rr.relocationEntriesNormalized, rr.importsRebuilt,
                     rr.importSlotsRestored, rr.loadConfigPointersRepaired, rr.loadConfigPointersCleared);
@@ -7256,8 +7599,8 @@ void App::renderUnpackPopup() {
             ImGui::TextColored(col, "%s: %s", issue.code.c_str(), issue.message.c_str());
         }
         if (result.success)
-            ImGui::Checkbox("Load saved unpacked PE into analysis", &unpackPopup_.loadAfterSave);
-        if (ImGui::Button(result.success ? "Save unpacked PE + report" : "Save failure capture + report"))
+            ImGui::Checkbox("Load saved reconstructed PE into analysis", &unpackPopup_.loadAfterSave);
+        if (ImGui::Button(result.success ? "Save reconstructed PE + report" : "Save failure capture + report"))
             saveUnpackArtifacts(unpackPopup_.loadAfterSave);
     }
     ImGui::Separator();
@@ -7335,6 +7678,8 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
 
     // File
     add(DS_ICON_FOLDER, "Open Binary...", "Ctrl+O", [this] { openFileDialog(); });
+    add(DS_ICON_FOLDER, "Open JavaScript / Electron...", "app.asar / package.json / sources",
+        [this] { ctx_.openSourceDialog(); }, "javascript electron node source python asar");
     add(DS_ICON_FOLDER, "Open as Raw...", "shellcode / firmware", [this] { openRawFileDialog(); });
     if (ctx_.staticBinary().loaded()) {
         const DocumentId discoveryDocument = ctx_.staticDocumentId();
@@ -7429,6 +7774,10 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
         "Toolbar / F5 / F10 / F11", [this] { ctx_.gmlExecutionMode = !ctx_.gmlExecutionMode; });
     if (ctx_.staticBinary().loaded() && !ctx_.staticBinary().isMappedImage() &&
         (ctx_.staticBinary().format() == BinFormat::PE32 || ctx_.staticBinary().format() == BinFormat::PE32Plus)) {
+        add(DS_ICON_LIGHTNING, "Auto Unpack...", "Automatic static recovery", [this] {
+            staticUnpackPopup_.open = true;
+            requestStaticUnpack(true);
+        }, "automatic unpack packed compressed recover VMProtect PACKER_INFO LZMA");
         add(DS_ICON_LIGHTNING, "Static Packed-PE Recovery...", "PACKER_INFO / LZMA", [this] {
             staticUnpackPopup_.open = true;
         });
@@ -7444,6 +7793,10 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
             std::string err;
             if (!ctx_.launchAndDebug(err)) ui::Toast(ui::ToastKind::Error, "Launch failed: " + err);
         });
+        add(DS_ICON_PLAY, "Launch at System Breakpoint", "initial Windows loader stop", [this] {
+            std::string err;
+            if (!ctx_.launchAndDebug(err, false)) ui::Toast(ui::ToastKind::Error, "Launch failed: " + err);
+        }, "launch startup system loader breakpoint early debug");
     }
     if (!attached && ctx_.binaryDllDebuggable()) {
         add(DS_ICON_PLAY, "Debug DLL...", "hosted launch", [this] {
@@ -7636,7 +7989,7 @@ bool App::wantsContinuousRedraw() {
     if (ctx_.projectDirty() ||
         ctx_.projectSaveState == AppContext::ProjectSaveState::Saving) return true;
     // Background work in flight: progress spinners animate and results stream in.
-    if (ctx_.artifactWrites.pending() || ctx_.binaryLoadPending() || ctx_.staticAnalysis().bulkPending() || ctx_.moduleAnalysisPending() ||
+    if (ctx_.artifactWrites.pending() || ctx_.binaryLoadPending() || ctx_.liveModuleLoadPending() || ctx_.staticAnalysis().bulkPending() || ctx_.moduleAnalysisPending() ||
         ctx_.livescan.busy() || ctx_.staticCodeExport().pending() ||
         staticUnpackService_.pending() || unpackService_.busy() || passiveDumpService_.busy() ||
         ctx_.traceSeedPlanning) return true;
@@ -7654,6 +8007,8 @@ bool App::wantsContinuousRedraw() {
     if (ctx_.debug.snapshot().attached()) return true;
     // A live JDWP (Java) session: events arrive asynchronously from the VM.
     if (ctx_.jdwp.snapshot().attached()) return true;
+    // Managed session state also advances on its adapter worker.
+    if (ctx_.managedDebugActive()) return true;
     // A tab asked to keep redrawing this frame (e.g. live connection monitor).
     if (ctx_.wantContinuousRedraw) return true;
     return false;
@@ -7799,8 +8154,14 @@ void App::render() {
     ctx_.wantContinuousRedraw = false;
     const AppContext::BinaryLoadPoll binaryLoad = ctx_.pollBinaryLoad();
     if (binaryLoad.completed) {
-        if (!binaryLoad.success && binaryLoad.liveOutcome.liveModule)
+        if (binaryLoad.liveOutcome.liveModule && (!binaryLoad.success || binaryLoad.liveOutcome.success))
             recordLiveDocumentOutcome(binaryLoad.liveOutcome);
+        // A failed/cancelled worker never stages a document command. Retire its
+        // artifact owner here so an unrelated later transition cannot consume it.
+        if (!binaryLoad.success)
+            finishOwnedDocumentLoad(false, binaryLoad.error.empty()
+                ? (binaryLoad.cancelled ? "Binary load cancelled." : "The binary could not be loaded.")
+                : binaryLoad.error);
         if (binaryLoad.success)
             ui::Toast(ui::ToastKind::Info, "Loaded binary; opening document: " + binaryLoad.path);
         else if (binaryLoad.cancelled) {
@@ -7823,6 +8184,7 @@ void App::render() {
     // (each used to take its own deep copy of registers/threads/breakpoints).
     const auto lifecycle = ctx_.debug.lifecycleSnapshot();
     DbgSnapshot dbg = ctx_.debug.snapshot();
+    notifyDebuggerMutationFailure(dbg);
     if (lifecycle.busy) ctx_.wantContinuousRedraw = true;
     if (lifecycle.completed && lifecycle.requestId != lastDebugLifecycleCompletion_) {
         lastDebugLifecycleCompletion_ = lifecycle.requestId;
@@ -7838,7 +8200,7 @@ void App::render() {
                 suppressedLaunchNavigation_ = {};
                 if (!ctx_.staticBinary().loaded())
                     ctx_.setStaticDecoderConfiguration(ctx_.staticEngine(), dbg.is32 ? Arch::X86 : Arch::X64);
-                ctx_.openLiveAssemblyView();
+                ctx_.openLiveAssemblyView(lifecycle.target);
                 ui::Toast(ui::ToastKind::Success, lifecycle.command == DbgLifecycleCommand::Attach
                     ? "Debugger attached." : "Debugger launch completed.");
             } else {
@@ -7866,8 +8228,9 @@ void App::render() {
     // drops back to the static state and the Binary View's detach edge releases
     // the per-session live caches + module registry.
     if (dbg.state == DbgState::Terminated && !lifecycle.busy) {
-        if (ctx_.debug.requestDetach({dbg.pid, dbg.sessionGeneration}))
-            ui::Toast(ui::ToastKind::Info, "Debuggee exited - ending debug session");
+        if (ctx_.debug.requestDetach({dbg.pid, dbg.sessionGeneration})) {
+            ui::Toast(ui::ToastKind::Info, debuggerExitMessage(dbg));
+        }
     }
     ctx_.synchronizeModuleSession(dbg);
     const DbgModule* dllTarget = nullptr;
@@ -7901,7 +8264,7 @@ void App::render() {
             dbg.pid, dbg.sessionGeneration, dllTarget->base, dllTarget->loadGeneration);
         const bool retargetFailedWithoutRecovery = dllRetargetFailure_.matches(
             dbg.pid, dbg.sessionGeneration, dllTarget->base, dllTarget->loadGeneration) &&
-            dllRetargetFailure_.retryRevision == ctx_.documentRetryRevision();
+            (dllRetargetFailure_.automaticRetrySuppressed || dllRetargetFailure_.retryRevision == ctx_.documentRetryRevision());
         if (!retargetHandled && !retargetPending &&
             !retargetFailedWithoutRecovery && !ctx_.documentCommandPending()) {
             if (ctx_.loadLiveModule(
@@ -7939,7 +8302,7 @@ void App::render() {
     const bool mainDocumentFailedWithoutRecovery = observedMain &&
         attachMainDocumentFailure_.matches(dbg.pid, dbg.sessionGeneration,
             observedMain->base, observedMain->loadGeneration) &&
-        attachMainDocumentFailure_.retryRevision == ctx_.documentRetryRevision();
+        (attachMainDocumentFailure_.automaticRetrySuppressed || attachMainDocumentFailure_.retryRevision == ctx_.documentRetryRevision());
     if (launchHandoffAllowed && liveDocumentSessionState(dbg) && !mainDocumentSessionHandled &&
         !mainDocumentPending && !mainDocumentFailedWithoutRecovery) {
         if (dbg.dllHostedLaunch) {
@@ -7952,7 +8315,7 @@ void App::render() {
             attachMainDocumentModuleGeneration_ = 0;
             attachMainDocumentPending_.clear();
             attachMainDocumentFailure_.clear();
-        } else if (!ctx_.documentCommandPending() && !dbg.modules.empty()) {
+        } else if (!ctx_.documentCommandPending() && !ctx_.liveModuleLoadPending() && !dbg.modules.empty()) {
             const DbgModule& main = dbg.modules.front();
             if (main.loadGeneration) {
                 if (LoadedModule* registryMain = ctx_.modules.addOrUpdate(
@@ -7971,14 +8334,10 @@ void App::render() {
                      (active.machine() == MachineArch::X64 && !dbg.is32));
                 state.activeFullPathMatchesMain = active.loaded() &&
                     AttachedImagePathsMatch(active.path(), main.path);
-                AttachedFileIdentity activeBackingIdentity;
-                state.activeBackingFileMatchesMain =
-                    state.activeFullPathMatchesMain &&
-                    !hasEnabledProjectPatches(ctx_.staticProject()) &&
-                    loadedBytesStillMatchDisk(active,
-                                              &activeBackingIdentity) &&
-                    SameAttachedFileIdentity(activeBackingIdentity,
-                                             main.fileIdentity);
+                // The lifecycle worker verifies the captured FILE bytes against
+                // disk and the module's file identity before retaining this document.
+                // The render thread only admits that validation/capture request.
+                state.activeBackingFileMatchesMain = false;
 
                 const AttachMainImageAction action = DecideAttachMainImage(state);
                 const bool handled =

@@ -11,6 +11,7 @@ struct ProjectAnalysisOverrides;
 struct ValueOriginRequest;
 struct StringActionTraceRequest;
 struct BehaviorTraceRequest;
+struct BehaviorSearchRequest;
 
 // Submission occurs on the image owner; AnalysisService captures an owned
 // immutable image before returning. This pointer never reaches a worker.
@@ -35,6 +36,7 @@ struct DecompileAnalysisInputs {
     std::string signature;
     std::shared_ptr<const FunctionPrototype> prototype;
     std::shared_ptr<const DecompileBindingContext> bindings;
+    std::shared_ptr<const TypeRegistry> typeRegistry;
     uint64_t context = 0;
     std::shared_ptr<const std::vector<FunctionChunk>> chunks;
     bool ownershipTruncated = false;
@@ -75,6 +77,12 @@ struct BehaviorAnalysisInputs {
     std::shared_ptr<const BehaviorTraceRequest> request;
     std::shared_ptr<const std::vector<FuncResult>> functions;
 };
+struct BehaviorSearchAnalysisInputs {
+    std::shared_ptr<const BehaviorSearchRequest> request;
+    std::shared_ptr<const std::vector<FuncResult>> functions;
+    std::shared_ptr<const std::vector<StrResult>> strings;
+    uint64_t generation = 0;
+};
 
 struct SynthesisAnalysisInputs { uint64_t requestId = 0; };
 
@@ -82,7 +90,7 @@ struct SynthesisAnalysisInputs { uint64_t requestId = 0; };
 // image/listing facts remain outside this variant for whole-image coalescing.
 using AnalysisTargetInputs = std::variant<std::monostate, DecompileAnalysisInputs,
     ListingPrefixAnalysisInputs, ValueOriginAnalysisInputs,
-    StringActionAnalysisInputs, BehaviorAnalysisInputs, SynthesisAnalysisInputs>;
+    StringActionAnalysisInputs, BehaviorAnalysisInputs, BehaviorSearchAnalysisInputs, SynthesisAnalysisInputs>;
 
 // Named request contract for composing passes. Admission validates the target
 // family before snapshot capture; consumers never infer a target from VA zero.
