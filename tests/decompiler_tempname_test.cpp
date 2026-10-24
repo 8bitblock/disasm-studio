@@ -288,6 +288,63 @@ int main() {
         }
     }
 
+    // A real string containing the generated counter name must remain exact.
+    // Escaped quotes, backslashes and comment markers stay inside the literal;
+    // a commented/quoted "i" must not prevent the real counter from being named i.
+    {
+        const auto g = buildG({
+            mk(0x1000, 5, "mov", "esi, 0"),
+            mk(0x1005, 7, "mov", "qword ptr [r8], 0x9000"),
+            mk(0x100C, 2, "cmp", "esi, edx"),
+            mk(0x100E, 2, "jge", "", true, false, 0x1016),
+            mk(0x1010, 2, "add", "eax, esi"),
+            mk(0x1012, 2, "inc", "esi"),
+            mk(0x1014, 2, "jmp", "", true, false, 0x100C),
+            mk(0x1016, 1, "ret", "", true, true),
+        });
+        const std::string literal = R"("v1 \"v1\" \\ v1 /* v1 */ // v1 i")";
+        DecompileOptions on;
+        on.signature = "__int64 /* v1 and i are comment text */ ()";
+        on.dataRefFor = [&](uint64_t va) { return va == 0x9000 ? literal : std::string(); };
+        DecompileOptions off = on; off.prettyNames = false;
+        const auto renamed = DecompileWithMap(g, on);
+        const auto original = DecompileWithMap(g, off);
+        CHECK(has(original.text, "for (;") && has(original.text, "v1 = (uint32_t)((uint32_t)(v1) + 1)"));
+        CHECK(has(renamed.text, "for (;") && has(renamed.text, "i = (uint32_t)((uint32_t)(i) + 1)"));
+        CHECK(renamed.text.find(literal) != std::string::npos);
+        CHECK(has(renamed.text, "/* v1 and i are comment text */"));
+        CHECK(renamed.lineVA == original.lineVA);
+        const auto lines = splitLines(renamed.text);
+        for (size_t i = 0; i < lines.size(); ++i) if (lines[i].find(literal) != std::string::npos)
+            CHECK(!(renamed.lineOrigins[i].transformations & SourceCounterRename));
+        if (g_fail) std::printf("--- quoted counter ON ---\n%s\n--- OFF ---\n%s\n", renamed.text.c_str(), original.text.c_str());
+    }
+
+    // A quoted copy of a temporary is not an extra variable use. Folding the
+    // real sole use must preserve that literal while substituting the code token.
+    {
+        const auto g = buildG({
+            mk(0x1000, 3, "mov", "rax, rcx"),
+            mk(0x1003, 3, "add", "rax, rdx"),
+            mk(0x1006, 7, "mov", "r8, 0x9000"),
+            mk(0x100D, 3, "mov", "qword ptr [r8], rax"),
+            mk(0x1010, 5, "jmp", "", true, false, 0xA000),
+        });
+        const std::string literal = R"("v1 \"v1\"")";
+        DecompileOptions on;
+        on.prettyNames = false;
+        on.dataRefFor = [&](uint64_t va) { return va == 0x9000 ? literal : std::string(); };
+        DecompileOptions off = on; off.foldTemps = false;
+        const auto folded = DecompileWithMap(g, on);
+        const auto original = DecompileWithMap(g, off);
+        CHECK(original.text.find(literal) != std::string::npos);
+        CHECK(has(original.text, "a1 + a2")); // already propagated by the machine-value pass
+        CHECK(folded.text.find(literal) != std::string::npos);
+        CHECK(!has(folded.text, "v1 = "));
+        CHECK(folded.lineVA.size() == splitLines(folded.text).size());
+        if (g_fail) std::printf("--- quoted fold ON ---\n%s\n--- OFF ---\n%s\n", folded.text.c_str(), original.text.c_str());
+    }
+
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }
     std::printf("decompiler_tempname_test: all checks passed\n");
     return 0;

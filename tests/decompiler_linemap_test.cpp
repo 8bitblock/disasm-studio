@@ -77,7 +77,7 @@ static ControlFlowGraph buildG(const std::vector<Instruction>& ins) {
     for (auto& in : ins) { if (in.address < base) base = in.address;
                            if (in.address + in.length > end) end = in.address + in.length; }
     for (auto& in : ins) dis.at[in.address] = in;
-    std::vector<uint8_t> buf((size_t)(end - base) + 16, 0);
+    std::vector<uint8_t> buf((size_t)(end - base), 0);
     return BuildCFG(buf.data(), buf.size(), base, dis, 2000);
 }
 
@@ -98,6 +98,24 @@ static std::vector<std::string> splitLines(const std::string& t) {
 static int lineWith(const std::vector<std::string>& L, const char* sub) {
     for (size_t i = 0; i < L.size(); ++i) if (L[i].find(sub) != std::string::npos) return (int)i;
     return -1;
+}
+
+static std::vector<const SubstitutionEvent*> reachableSubstitutions(const SourceOrigin& origin) {
+    std::vector<const SubstitutionEvent*> events;
+    CHECK(origin.substitutionReport != nullptr);
+    if (!origin.substitutionReport) return events;
+    std::vector<SubstitutionId> pending = origin.substitutions.roots, visited;
+    while (!pending.empty()) {
+        const auto id = pending.back(); pending.pop_back();
+        CHECK(id && id <= origin.substitutionReport->events.size());
+        if (!id || id > origin.substitutionReport->events.size() ||
+            std::find(visited.begin(), visited.end(), id) != visited.end()) continue;
+        visited.push_back(id);
+        const auto& event = origin.substitutionReport->events[id - 1];
+        events.push_back(&event);
+        pending.insert(pending.end(), event.parents.begin(), event.parents.end());
+    }
+    return events;
 }
 
 int main() {
@@ -392,6 +410,172 @@ int main() {
         }
     }
 
+    {
+        const SourceOrigin block{0, true, SourceOriginGranularity::BasicBlock, 7};
+        CHECK(SourceOriginContains(block, 0) && SourceOriginContains(block, 6));
+        CHECK(!SourceOriginContains(block, 7) && !SourceOriginContains({}, 0));
+        const SourceOrigin instruction{0, true, SourceOriginGranularity::Instruction, 7};
+        CHECK(SourceOriginContains(instruction, 0) && !SourceOriginContains(instruction, 1));
+        const auto graph = buildG({mk(0, 3, "mov", "eax, 1"), mk(3, 1, "ret", "", true, true)});
+        DecompileOptions options;
+        options.deepDataFlow = false;
+        options.foldTemps = false;
+        const auto result = DecompileWithMap(graph, options);
+        bool sawWidth = false;
+        for (const auto& origin : result.lineOrigins) if (origin.valid) {
+            CHECK(origin.byteSize > 0);
+            if (origin.va == 0 && origin.granularity == SourceOriginGranularity::Instruction) {
+                CHECK(origin.byteSize == 3); sawWidth = true;
+            }
+        }
+        CHECK(sawWidth);
+        const auto python = DecompileToPython(result);
+        for (const auto& origin : python.lineOrigins) if (origin.valid) CHECK(origin.byteSize > 0);
+    }
+    // Machine propagation can eliminate all temporaries before presentation.
+    // Record the pass that actually ran, never invent a later temporary fold.
+    {
+        const auto g = buildG({mk(0, 3, "mov", "rax, rcx"), mk(3, 3, "add", "rax, rdx"),
+            mk(6, 3, "mov", "qword ptr [r8], rax"), mk(9, 1, "ret", "", true, true)});
+        const auto c = DecompileWithMap(g);
+        DecompileOptions off; off.foldTemps = false;
+        CHECK(c.text == DecompileWithMap(g, off).text);
+        bool recorded = false;
+        for (const auto& origin : c.lineOrigins) {
+            CHECK(!(origin.transformations & SourceTemporaryFold));
+            if (origin.substitutions.roots.empty()) continue;
+            recorded = true;
+            CHECK(origin.transformations & SourceDataFlow);
+            const auto events = reachableSubstitutions(origin);
+            CHECK(std::any_of(events.begin(), events.end(), [](const auto* event) {
+                return event->definitionValid && event->definitionVA == 0;
+            }));
+        }
+        CHECK(recorded);
+        const auto py = DecompileToPython(c);
+        CHECK(std::any_of(py.lineOrigins.begin(), py.lineOrigins.end(), [](const SourceOrigin& origin) {
+            return (origin.transformations & SourcePythonDisplay) && !origin.substitutions.roots.empty();
+        }));
+        SourceOrigin merged{100, true, SourceOriginGranularity::Instruction};
+        for (uint64_t va = 0; va < 20; ++va)
+            MergeSourceEvidence(merged, {va, true, SourceOriginGranularity::Instruction});
+        CHECK(merged.supportingVAs.size() == 8 && merged.supportingLocationsClipped);
+        CHECK(merged.supportingVAs.front() == 0 && SourceOriginContains(merged, 0));
+    }
+    // Actual substitution DAGs follow constants/copies after defining statements
+    // disappear, including source VA zero, terminators, and same-value joins.
+    {
+        struct Example { std::vector<Instruction> code; const char* expression; std::vector<uint64_t> definitions; };
+        const std::vector<Example> examples = {
+            {{mk(0, 3, "mov", "rcx, 7"), mk(3, 3, "mov", "rdx, rcx"),
+              mk(6, 3, "mov", "rax, rdx"), mk(9, 1, "ret", "", true, true)}, "return ", {0, 3}},
+            {{mk(0, 3, "mov", "rdx, rcx"), mk(3, 3, "mov", "rax, rdx"),
+              mk(6, 1, "ret", "", true, true)}, "return ", {0, 3}},
+            {{mk(0, 3, "mov", "rdx, 7"), mk(3, 3, "mov", "rcx, rdx"),
+              mk(6, 5, "call", "0x80", false, false, 0x80), mk(11, 1, "ret", "", true, true)}, "sub_80(", {0, 3}},
+            {{mk(0, 3, "mov", "eax, 7"), mk(3, 3, "mov", "edx, eax"),
+              mk(6, 3, "cmp", "edx, 7"), mk(9, 2, "je", "0xC", true, false, 12),
+              mk(11, 1, "ret", "", true, true), mk(12, 1, "ret", "", true, true)}, "if (", {0, 3}},
+            {{mk(0, 3, "cmp", "ecx, 0"), mk(3, 2, "je", "0xB", true, false, 11),
+              mk(5, 3, "mov", "eax, 7"), mk(8, 3, "jmp", "0xE", true, false, 14),
+              mk(11, 3, "mov", "eax, 7"), mk(14, 1, "ret", "", true, true)}, "return ", {5, 11}},
+        };
+        for (const auto& example : examples) {
+            DecompileOptions options; options.target = {Arch::X64, DecompileABI::Win64};
+            const auto graph = buildG(example.code);
+            CHECK(graph.complete);
+            const auto result = DecompileWithMap(graph, options);
+            const auto lines = splitLines(result.text);
+            const int expression = lineWith(lines, example.expression);
+            CHECK(expression >= 0);
+            if (expression < 0) continue;
+            const auto& origin = result.lineOrigins[expression];
+            CHECK(!origin.substitutions.roots.empty() && !origin.substitutions.truncated);
+            if (origin.substitutions.roots.empty() || origin.substitutions.truncated)
+                std::printf("--- unexpectedly incomplete substitution trace (CFG %s: %s) ---\n%s",
+                    graph.complete ? "complete" : "partial", graph.incompleteReason.c_str(), result.text.c_str());
+            const auto events = reachableSubstitutions(origin);
+            for (uint64_t definition : example.definitions) {
+                bool found = false;
+                for (const auto* event : events) found |= event->definitionValid && event->definitionVA == definition;
+                CHECK(found);
+            }
+            bool actualReplacement = false;
+            for (const auto* event : events) actualReplacement |= event->kind != SubstitutionKind::Definition &&
+                event->consumerValid && !event->before.empty() && !event->replacement.empty() && event->before != event->replacement;
+            CHECK(actualReplacement);
+            for (size_t i = 0; i < lines.size(); ++i) {
+                const auto first = lines[i].find_first_not_of(' ');
+                const auto text = first == std::string::npos ? std::string() : lines[i].substr(first);
+                if (text == "}" || text == "{" || text == "else {" || !result.lineOrigins[i].valid)
+                    CHECK(result.lineOrigins[i].substitutions.roots.empty());
+            }
+            const auto py = DecompileToPython(result);
+            bool retained = false;
+            for (const auto& mapped : py.lineOrigins) if (mapped.va == origin.va && mapped.valid &&
+                mapped.substitutions.roots == origin.substitutions.roots) {
+                CHECK(mapped.substitutionReport == origin.substitutionReport);
+                retained = true;
+            }
+            CHECK(retained);
+        }
+    }
+    // Presentation coalescing/inlining itself creates before/replacement events.
+    {
+        const auto result = DecompileWithMap(buildG({mk(0, 3, "mov", "eax, 5"),
+            mk(3, 3, "add", "eax, ecx"), mk(6, 1, "ret", "", true, true)}));
+        const int returned = lineWith(splitLines(result.text), "return ");
+        CHECK(returned >= 0);
+        if (returned >= 0) {
+            const auto events = reachableSubstitutions(result.lineOrigins[returned]);
+            bool constantFold = false, expressionFold = false;
+            for (const auto* event : events) {
+                constantFold |= event->kind == SubstitutionKind::Constant && event->definitionValid &&
+                    event->definitionVA == 0 && event->consumerValid && event->consumerVA == 3;
+                expressionFold |= event->kind == SubstitutionKind::Expression && event->consumerValid && event->consumerVA == 6;
+            }
+            CHECK(constantFold && expressionFold);
+        }
+    }
+    // The precise CMOV storage assignment retains a ternary in Python. Both
+    // arms and the condition keep their recorded expression dependencies.
+    {
+        const auto c = DecompileWithMap(buildG({mk(0, 3, "mov", "eax, 5"), mk(3, 3, "mov", "edx, 9"),
+            mk(6, 3, "cmp", "eax, 7"), mk(9, 3, "cmove", "ebx, edx"),
+            mk(12, 3, "mov", "eax, ebx"), mk(15, 1, "ret", "", true, true)}));
+        const int conditional = lineWith(splitLines(c.text), " ? ");
+        CHECK(conditional >= 0);
+        if (conditional >= 0) {
+            const auto& original = c.lineOrigins[conditional];
+            CHECK(original.conditionalSubstitutions != nullptr);
+            if (original.conditionalSubstitutions) {
+                const auto& parts = *original.conditionalSubstitutions;
+                CHECK(!parts.condition.roots.empty() && !parts.body.roots.empty());
+                CHECK(parts.condition.roots != parts.body.roots);
+                const auto py = DecompileToPython(c);
+                const int expression = lineWith(splitLines(py.text), " else ");
+                CHECK(expression >= 0);
+                if (expression >= 0) CHECK(py.lineOrigins[expression].substitutions.roots == original.substitutions.roots);
+            }
+        }
+    }
+    // A known narrow stack write cannot supply unknown high bytes to a wider
+    // reload. Preserve the memory boundary rather than inventing a 64-bit 1.
+    {
+        const auto c = DecompileWithMap(buildG({mk(0, 4, "mov", "dword ptr [rsp+8], 1"),
+            mk(4, 4, "mov", "rax, qword ptr [rsp+8]"), mk(8, 1, "ret", "", true, true)}));
+        const auto py = DecompileToPython(c);
+        CHECK(py.text.find("return local_") != std::string::npos);
+        CHECK(py.text.find("return 1") == std::string::npos);
+        const int returned = lineWith(splitLines(c.text), "return ");
+        CHECK(returned >= 0);
+        if (returned >= 0) {
+            const auto events = reachableSubstitutions(c.lineOrigins[returned]);
+            for (const auto* event : events)
+                CHECK(!(event->consumerValid && event->consumerVA == 4 &&
+                        event->kind == SubstitutionKind::Constant && event->replacement == "1"));
+        }
+    }
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }
     std::printf("decompiler_linemap_test: all checks passed\n");
     return 0;

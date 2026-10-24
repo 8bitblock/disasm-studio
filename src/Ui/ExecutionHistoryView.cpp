@@ -2,6 +2,8 @@
 #include "Fonts.h"
 #include "Theme.h"
 #include "Widgets.h"
+#include "../Core/ExecutionChanges.h"
+#include "../Core/InstructionExplanation.h"
 #include "imgui.h"
 #include <algorithm>
 #include <cstdio>
@@ -254,6 +256,49 @@ void ExecutionHistoryView::render(const ExecutionHistorySnapshot& history, const
             static_cast<unsigned long long>(entry.sequence), history.tid);
         PanelHeader(heading);
         recordedRegisters(entry.regs, history.is32);
+        const auto changes = DescribeExecutionChanges(history, selected_);
+        if (!changes.hasAfter) {
+            ImGui::TextWrapped("No later observation: this instruction has not been verified as executed.");
+        } else {
+            ImGui::SeparatorText("What changed by the next observation");
+            ImGui::TextWrapped("%s", changes.verifiedSingleStep
+                ? "Verified recorded debugger step on this thread. These are captured before/after values; a trap is not always exactly one completed instruction."
+                : "Unknown execution interval. These values differ between observations; they cannot be attributed to one instruction.");
+            Instruction decoded;
+            if (changes.verifiedSingleStep && decodeRecorded(history.is32 ? decoder32_ : decoder64_, entry, decoded)) {
+                const auto operation = LiftInstructionSemantics(decoded, history.is32 ? Arch::X86 : Arch::X64);
+                ImGui::TextWrapped("Observed step: %s", InstructionText(decoded).c_str());
+                const auto explanation = ExplainInstructionDetailed(decoded, history.is32 ? Arch::X86 : Arch::X64);
+                if (!explanation.summary.empty()) ImGui::TextWrapped("%s", explanation.summary.c_str());
+                if (explanation.hasDisplayFallback) ImGui::TextWrapped("%s", kInstructionDisplayFallbackCaveat);
+                if (operation.repeated)
+                    ImGui::TextWrapped("REP instruction: a single-step trap can report one repetition, not completion of the whole instruction.");
+                const bool changesStackSegment = std::any_of(decoded.typedOperands.begin(), decoded.typedOperands.end(), [](const auto& operand) {
+                    return operand.kind == OperandKind::Register && operand.registerName == "ss" && OperandWrites(operand.access);
+                }) || std::find(decoded.registersWritten.begin(), decoded.registersWritten.end(), "ss") != decoded.registersWritten.end();
+                if (changesStackSegment) ImGui::TextWrapped("Loading SS can defer the debug trap through the following instruction; these changes may cover both instructions.");
+                if (operation.writesMemory || operation.unknownMemoryEffects)
+                    ImGui::TextWrapped("This instruction may write memory. No historical memory contents were captured, so memory changes cannot be shown.");
+                if (decoded.flow.kind == FlowKind::ConditionalBranch) {
+                    const auto& next = history.entries[selected_ + 1];
+                    ImGui::TextWrapped("The next captured instruction address is 0x%llX. Compare it with this branch's decoded destinations.",
+                        static_cast<unsigned long long>(next.regs.rip));
+                }
+            }
+            if (changes.registers.empty()) ImGui::TextDisabled("No captured general-purpose register changes (TF/RF excluded).");
+            else if (BeginDataTable("##recorded_changes", 3, ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                     ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 5.5f))) {
+                ImGui::TableSetupColumn("Register"); ImGui::TableSetupColumn("Before"); ImGui::TableSetupColumn("After");
+                ImGui::TableHeadersRow();
+                for (const auto& change : changes.registers) {
+                    ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::TextUnformatted(change.name);
+                    ImGui::TableNextColumn(); ImGui::Text("0x%0*llX", history.is32 ? 8 : 16, static_cast<unsigned long long>(change.before));
+                    ImGui::TableNextColumn(); ImGui::TextColored(theme::col::accent(), "0x%0*llX", history.is32 ? 8 : 16, static_cast<unsigned long long>(change.after));
+                }
+                EndDataTable();
+            }
+            ImGui::TextDisabled("Debugger TF/RF changes are excluded. Historical memory is unavailable.");
+        }
     }
     ImGui::End();
 }

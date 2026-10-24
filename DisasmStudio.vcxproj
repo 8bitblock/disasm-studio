@@ -224,7 +224,15 @@
     <ClInclude Include="src\Core\ValueAnnotation.h" />
     <ClInclude Include="src\Core\DataFlow.h" />
     <ClInclude Include="src\Core\DataFlowTyped.h" />
+    <ClInclude Include="src\Core\SubstitutionEvidence.h" />
     <ClInclude Include="src\Core\ValueOrigin.h" />
+    <ClInclude Include="src\Core\ExecutionChanges.h" />
+    <ClInclude Include="src\Core\InvestigationNotebook.h" />
+    <ClInclude Include="src\Core\PracticeBinaries.h" />
+    <ClInclude Include="src\Core\PracticeInvestigations.h" />
+    <ClInclude Include="src\Ui\InvestigationHelp.h" />
+    <ClInclude Include="src\Ui\InvestigationNotebook.h" />
+    <ClInclude Include="src\Ui\PracticeInvestigations.h" />
     <ClInclude Include="src\Core\StringActionTrace.h" />
     <ClInclude Include="src\Core\StringActionEvidence.h" />
     <ClInclude Include="src\Core\SignatureLibrary.h" />

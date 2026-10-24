@@ -973,11 +973,17 @@ bool Debugger::registerContextCurrentLocked() const {
         activeTid_ ? activeTid_ : tid_, regs_.rip};
 }
 
-void Debugger::publishRegisterContextLocked(uint32_t tid, const Registers& registers) {
-    regs_ = registers;
+void Debugger::publishRegisterContextLocked(uint32_t tid, const Registers& registers, bool forceObservation) {
     uint64_t stop = stopGeneration_;
     if (state_ != DbgState::Paused && ++stop == 0) ++stop;
-    registersOwner_ = {{pid_, sessionGeneration_}, controlEpoch_, stop, tid, registers.rip};
+    const DebugPauseIdentity owner{{pid_, sessionGeneration_}, controlEpoch_, stop, tid, registers.rip};
+    Registers prior = regs_, observed = registers;
+    prior.rflags &= ~uint64_t{0x10100}; observed.rflags &= ~uint64_t{0x10100};
+    if (forceObservation || owner != registersOwner_ || prior != observed || !registerObservationRevision_) {
+        if (++registerObservationRevision_ == 0) ++registerObservationRevision_;
+    }
+    regs_ = registers;
+    registersOwner_ = owner;
 }
 
 DebugCommandError Debugger::validateCommandPauseLocked(const CommandEnvelope& command,
@@ -1911,7 +1917,10 @@ DebugCommandResult Debugger::readPausedRegistersForPause(DebugPauseIdentity expe
     uint64_t incarnation = 0;
     for (const auto& candidate : threadHandles_)
         if (candidate.first == expected.tid) { thread = candidate.second; incarnation = candidate.incarnation; break; }
-    if (!thread) return {DebugCommandStatus::Rejected, DebugCommandError::ThreadUnavailable};
+    if (!thread) {
+        registersOwner_ = {};
+        return {DebugCommandStatus::Rejected, DebugCommandError::ThreadUnavailable};
+    }
     Registers actual;
     if (!ctxReadFull(thread, actual)) {
         registersOwner_ = {};
@@ -2379,6 +2388,7 @@ DbgSnapshot Debugger::snapshot() {
     s.calls = returnHistory_.calls();
     s.regs = regs_;
     s.registersValid = state_ == DbgState::Paused && registerContextCurrentLocked();
+    s.registerObservationRevision = s.registersValid && !cleanupOnly_ ? registerObservationRevision_ : 0;
     s.memoryObservationRevision = memoryObservationRevision_;
     s.memoryMutationPending = memoryMutationPendingLocked();
     s.lastEvent = lastEvent_;
@@ -4227,9 +4237,10 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
         if (executionHistory_.generation == recordingGeneration)
             finishExecutionHistoryLocked(std::move(reason));
     };
-    auto captureExecutionHistory = [&](bool terminal) -> std::string {
+    auto captureExecutionHistory = [&](bool terminal, bool completedSingleStep = false) -> std::string {
         const auto thread = threads_.find(recordingTid);
         ExecutionHistoryEntry entry;
+        entry.fromPreviousSingleStep = completedSingleStep && !terminal;
         if (thread == threads_.end() || !ctxReadFull(thread->second, entry.regs))
             return "Recording stopped: selected thread context is unavailable";
         size_t wanted = entry.bytes.size();
@@ -4253,6 +4264,12 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
             // it does not mean the original instruction executed twice.
             if (terminal && !entries.empty() && entries.back().regs.rip == entry.regs.rip) {
                 entry.sequence = entries.back().sequence;
+                // Preserve verified adjacency only if this refinement did not
+                // change the captured register state (debugger TF/RF aside).
+                Registers previous = entries.back().regs, current = entry.regs;
+                previous.rflags &= ~uint64_t{0x10100}; current.rflags &= ~uint64_t{0x10100};
+                entry.fromPreviousSingleStep = entries.back().fromPreviousSingleStep &&
+                    previous == current;
                 entries.back() = entry;
             } else if (entries.size() < kExecutionHistoryMaxEntries) {
                 entry.sequence = entries.size() + 1;
@@ -7782,7 +7799,7 @@ ownerEventPump:
                     : pause ? "Recording stopped: " + lastEvent_
                     : "Recording stopped: " + eventDetail + " interrupted instruction stepping";
             } else {
-                stopReason = captureExecutionHistory(false);
+                stopReason = captureExecutionHistory(false, true);
                 if (stopReason.empty()) {
                     // The ordinary TF/re-arm handler has already completed its
                     // physical ownership work. Reuse normal Step Into dispatch

@@ -26,6 +26,7 @@
 #include "Ui/Fonts.h"
 #include "Ui/Icons.h"
 #include "Ui/Widgets.h"
+#include "Ui/InvestigationHelp.h"
 #include "resource.h"
 #include "imgui.h"
 
@@ -8026,6 +8027,7 @@ void App::renderHelpWindow() {
         ImGui::Separator();
 
         ImGui::BeginChild("##help_scroll", ImVec2(0, 0), ImGuiChildFlags_None);
+        ui::RenderInvestigationGlossary(ctx_);
         auto group = [&](const char* id, const char* title,
                          std::initializer_list<std::pair<const char*, const char*>> rows) {
             ImGui::SeparatorText(title);

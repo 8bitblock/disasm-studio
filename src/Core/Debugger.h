@@ -120,6 +120,7 @@ struct NetCaptureLogStatus {
 // stop. These values are inspection evidence, never a restorable process state.
 struct ExecutionHistoryEntry {
     uint64_t sequence = 0;
+    bool fromPreviousSingleStep = false; // event-owner verified TF completion, never inferred from RIP
     Registers regs;
     std::array<uint8_t, 15> bytes{};
     uint8_t byteCount = 0; // only this contiguous prefix was actually readable
@@ -320,6 +321,7 @@ struct DbgSnapshot {
     bool                     memoryMutationPending = false; // no prior cached memory observation is current
     Registers                regs;
     bool                     registersValid = false; // current captured native pause, never retained/guessed values
+    uint64_t                 registerObservationRevision = 0; // captured context/edit; reads and memory-only changes do not advance it
     std::string              lastEvent = "idle";
     // Survives cleanup and UI auto-detach; reset by the next successful session.
     DebugProcessExitSnapshot processExit;
@@ -740,7 +742,7 @@ private:
     void   lifecycleWorkerLoop();
     void   captureContext(uint32_t tid);
     void   hideProcessHandleForCleanup(); // retains allocation-ledger identity until verified close
-    void   publishRegisterContextLocked(uint32_t tid, const Registers& registers);
+    void   publishRegisterContextLocked(uint32_t tid, const Registers& registers, bool forceObservation = false);
     bool   registerContextCurrentLocked() const;
     void   enterPausedStateLocked(); // caller owns mtx_; advances exact stop identity
     void   completeCheckedRunToHitLocked();
@@ -1033,6 +1035,7 @@ private:
     uint32_t                         activeTid_ = 0;
     Registers                        regs_;
     DebugPauseIdentity               registersOwner_; // absent after an unknown/failed capture
+    uint64_t                         registerObservationRevision_ = 0; // display serial; validity comes only from registersOwner_
     uint64_t                        checkedRunToHitPending_ = 0;
     std::string                      lastEvent_ = "idle";
     DebugProcessExitSnapshot         processExit_; // guarded by mtx_; retained through detach

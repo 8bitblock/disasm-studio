@@ -103,6 +103,20 @@ template<class T> size_t outputBytes(const T& result) {
     if constexpr (requires { result.callEdges; }) {
     bytes = addBytes(bytes, result.callEdges.size() * sizeof(CallEdgeR));
     }
+    if constexpr (requires { result.valueOrigin; }) {
+        if (result.valueOrigin) {
+            const auto& origin = *result.valueOrigin;
+            bytes = addBytes(bytes, sizeof(origin));
+            auto originText = [&](const std::string& text) { bytes = addBytes(bytes, addBytes(text.capacity(), size_t{1})); };
+            originText(origin.registerName); originText(origin.status);
+            bytes = addBytes(bytes, multiplyBytes(origin.sources.capacity(), sizeof(ValueOriginSource)));
+            for (const auto& source : origin.sources) { originText(source.instruction); originText(source.reason); }
+            bytes = addBytes(bytes, multiplyBytes(origin.dependencies.capacity(), sizeof(ValueOriginDependency)));
+            for (const auto& dependency : origin.dependencies) originText(dependency.registerName);
+            bytes = addBytes(bytes, multiplyBytes(origin.boundaries.capacity(), sizeof(ValueOriginBoundary)));
+            for (const auto& boundary : origin.boundaries) originText(boundary.message);
+        }
+    }
     if constexpr (requires { result.decomp; }) {
     bytes = addBytes(bytes, EstimateDecompileResultBytes(result.decomp));
     }

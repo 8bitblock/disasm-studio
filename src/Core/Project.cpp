@@ -30,6 +30,7 @@ std::string SerializeProject(const ProjectState& st) {
     Value root = Value::Obj();
     root.set("version", Value::Int(static_cast<int>(kCurrentSchema)));
     WriteIdentity(root, st);
+    WriteInvestigations(root, st);
     WriteTypedAnnotations(root, st);
     WriteRawMapping(root, st);
     WriteSymbolAnnotations(root, st);
@@ -53,6 +54,7 @@ static bool DeserializeProjectImpl(const std::string& text, ProjectState& out) {
     ProjectState staging;
     if (!ReadTypedAnnotations(root, staging)) return false;
     if (!ReadIdentity(root, staging)) return false;
+    if (!ReadInvestigations(root, staging)) return false;
     if (!ReadRawMapping(root, staging)) return false;
     if (!ReadSymbolAnnotations(root, staging)) return false;
     if (!ReadListingLayout(root, staging)) return false;

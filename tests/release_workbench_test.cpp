@@ -4,6 +4,8 @@
 #include "static_listing_actions_test.cpp"
 #undef main
 #include "axiom_binary_view_fixture.inc"
+#include "substitution_ui_fixture.inc"
+#include "register_observation_fixture.inc"
 #include "axiom_shell_reference_fixture.inc"
 #include "live_module_load_fixture.inc"
 #include "live_instruction_cache_fixture.inc"
@@ -41,6 +43,8 @@ int main() {
         checkNavigatorRefinement(path);
         checkWorkflowRefinement(path);
         checkAxiomBinaryView(path);
+        DecompilerUiFixtureAccess::checkSubstitutionEvidenceUi(path);
+        ds::DebuggerViewUiFixtureAccess::checkRegisterObservationUi(path);
         checkAxiomShellReference();
         LiveModuleLoadTestAccess::run(std::string(temporary) + "\\automatic-unpack.exe");
         LiveModuleLoadTestAccess::automaticHandoff();

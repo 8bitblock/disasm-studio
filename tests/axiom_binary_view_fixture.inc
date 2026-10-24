@@ -654,6 +654,103 @@ void ds::WorkbenchUiFixtureAccess::checkAxiomBinaryView(const std::string& path)
         pseudoSize = ImVec2(1200, 600); paintPseudo(); paintPseudo();
         left = releaseWindow("##decleft");
         CHECK(left && std::fabs(left->Size.x - 410) < 1.0f);
+
+        // Source evidence in a distant owned chunk must replace the capped
+        // entry preview. Keep its real address, stop at the chunk boundary and
+        // refuse an extent in the gap, even when the supplied map has a VA.
+        const uint64_t distantSource = kTarget + 0x8000;
+        pseudo.tab->functions_[0].chunks = {{kTarget, 32}, {distantSource, 16}};
+        ++pseudo.tab->functionsGen_; pseudo.tab->funcIndexDirty_ = true;
+        auto installSourceEvidence = [&](uint64_t source, uint64_t extent) {
+            DecompResult evidence = authored;
+            evidence.text = "distant_block;";
+            evidence.lineVA = {source};
+            evidence.lineOrigins = {{source, true, SourceOriginGranularity::BasicBlock, extent}};
+            pseudo.tab->refreshDecompileBindings(pseudo.ctx, kTarget);
+            // Editing owned chunks advances the function/name witness. Capture
+            // that bounded production metadata before accepting fixture output;
+            // otherwise the first render correctly retires the older generation.
+            CHECK(pseudo.tab->staticDecompile_.captureNames(pseudo.tab->functionsGen_, pseudo.tab->namesGen_,
+                [&](auto& builder) {
+                    for (const auto& [va, name] : pseudo.tab->importMap_) builder.add(va, name);
+                    for (const auto& function : pseudo.tab->functions_) {
+                        builder.add(function.address, function.name);
+                        if (function.noreturnValid && function.noreturn) builder.noreturn(function.address);
+                    }
+                    for (const auto& [va, name] : pseudo.tab->typeGlobalNames_) builder.add(va, name);
+                    for (const auto& [va, name] : pseudo.tab->staticFunctionNames_) builder.add(va, name);
+                    for (const auto& [va, name] : pseudo.tab->names_) builder.add(va, name);
+                }));
+            StaticDecompileUiFixtureAccess::seed(*pseudo.tab,pseudo.ctx,kTarget,
+                StaticDecompileUiFixtureAccess::context(*pseudo.tab,false),evidence);
+            pseudo.tab->publishStaticDecompileDisplay();
+        };
+        installSourceEvidence(distantSource, 16);
+        pseudo.tab->decompExplanationLine_ = 0;
+        paintPseudo(); paintPseudo();
+        CHECK(pseudo.tab->decompAssemblyPreviewValid_);
+        CHECK(pseudo.tab->decompAssemblyPreviewVA_ == distantSource);
+        // A block-level source map synchronizes from every owned instruction
+        // within its extent, not only from the block's first address. Compare
+        // the actual code-pane drawing with the same line unselected.
+        io.AddMousePosEvent(-100, -100);
+        pseudo.tab->setStaticCursor(ImageVA{kTarget});
+        paintPseudo(); paintPseudo();
+        left = releaseWindow("##decleft");
+        const int unselectedVertices = left ? left->DrawList->VtxBuffer.Size : 0;
+        pseudo.tab->setStaticCursor(ImageVA{distantSource + 2});
+        paintPseudo(); paintPseudo();
+        left = releaseWindow("##decleft");
+        CHECK(left && left->DrawList->VtxBuffer.Size > unselectedVertices);
+        pseudo.tab->setStaticCursor(ImageVA{kTarget});
+        paintPseudo(); paintPseudo();
+        pseudo.tab->decompHoverValid_ = true;
+        pseudo.tab->decompHoverVA_ = distantSource + 4;
+        pseudo.tab->decompHoverOrigins_ = {distantSource + 4};
+        pseudo.tab->decompHoverOrigin_ = {distantSource + 4, true, SourceOriginGranularity::Instruction, 2};
+        paintPseudo();
+        left = releaseWindow("##decleft");
+        CHECK(left && left->DrawList->VtxBuffer.Size > unselectedVertices);
+        auto logPseudo = [&] {
+            frame([&] {
+                ImGui::LogToBuffer();
+                pseudo.tab->renderDecompiler(pseudo.ctx);
+                text = GImGui->LogBuffer.c_str();
+                ImGui::LogFinish();
+            }, "Axiom pseudocode access QA", pseudoSize);
+            CHECK(GImGui->ErrorCountCurrentFrame == 0);
+        };
+        logPseudo();
+        CHECK(text.find("Selected source window") != std::string::npos);
+        CHECK(text.find("Preview clipped") == std::string::npos);
+        auto& learned = pseudo.tab->decompLineOrigins_[0];
+        learned.inferredDeclarations = "int loop_count;";
+        learned.transformations = SourceTemporaryFold | SourceCounterRename;
+        learned.supportingVAs = {kTarget};
+        pseudoSize = ImVec2(900, 600);
+        logPseudo(); logPseudo();
+        CHECK(text.find("int loop_count;") != std::string::npos);
+        CHECK(text.find("Folded an adjacent temporary") != std::string::npos);
+        CHECK(text.find("Renamed a generated loop counter") != std::string::npos);
+        left = releaseWindow("##decleft");
+        right = releaseWindow("##decright");
+        CHECK(left && right && left->Size.y > 100 && right->Size.y > 100);
+        char learningCaptureDirectory[2048]{};
+        const DWORD learningCaptureLength = GetEnvironmentVariableA("DS_LEARNING_CAPTURE_DIR", learningCaptureDirectory, sizeof(learningCaptureDirectory));
+        if (learningCaptureLength && learningCaptureLength < sizeof(learningCaptureDirectory)) {
+            const std::filesystem::path directory(learningCaptureDirectory);
+            std::filesystem::create_directories(directory);
+            std::string captureError;
+            CHECK(ds::test::captureUiFrame(directory / "pseudocode-evidence-900.bmp", &captureError));
+        }
+        pseudo.tab->decompLineOrigins_[0].byteSize = 32;
+        logPseudo();
+        CHECK(text.find("Preview clipped") != std::string::npos);
+        installSourceEvidence(distantSource + 64, 8);
+        pseudo.tab->decompExplanationLine_ = 0;
+        logPseudo();
+        CHECK(!pseudo.tab->decompAssemblyPreviewValid_);
+        CHECK(text.find("no available mapped, owned extent") != std::string::npos);
     }
 
     // Settings and table IDs survive palette changes. Axiom's first-use

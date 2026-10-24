@@ -355,7 +355,7 @@ void Debugger::captureContext(uint32_t tid) {
     auto it = threads_.find(tid);
     Registers r;
     const bool read = it != threads_.end() && ctxReadFull(it->second, r);
-    if (read) publishRegisterContextLocked(tid, r);
+    if (read) publishRegisterContextLocked(tid, r, true);
     else {
         registersOwner_ = {}; // retain values for inspection, never current pause authority
         lastEvent_ = "Paused register capture failed (error " +

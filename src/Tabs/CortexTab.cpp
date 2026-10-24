@@ -1047,6 +1047,7 @@ void CortexTab::pumpAnalysis(AppContext& ctx) {
     analyzedKnowledge_ = completion.key.knowledge;
     analyzedEngine_ = completion.key.decoder.engine;
     analyzedArch_ = completion.key.decoder.arch;
+    analyzedDecoder_ = completion.key.decoder;
     behSel_ = rep_.behaviors.empty() ? -1 : 0;
     functionRowsDirty_ = true;
     chat_.clear();
@@ -1059,11 +1060,16 @@ void CortexTab::ask(AppContext& ctx, const std::string& q) {
     const size_t first = q.find_first_not_of(" \t\r\n");
     if (first == std::string::npos || !analyzed_) return;
     const std::string question = q.substr(first, q.find_last_not_of(" \t\r\n") - first + 1);
-    std::string a = AskCortex(rep_, inputFor(ctx), question);
+    CortexQuestionContext context;
+    if (SameDocumentResultImage(ctx.cortexContextOwner, currentCortexIdentity(ctx)) &&
+        ctx.cortexContextDecoder == ctx.staticDecoderConfig())
+        context = ctx.cortexContext;
+    context.scope = questionScope_;
+    CortexAnswer answer = AnswerCortex(rep_, inputFor(ctx), question, context);
     // Keep long sessions bounded without dropping the newest answer.
     chatBehaviorLinks_.resize(chat_.size());
     if (chat_.size() >= 64) { chat_.erase(chat_.begin()); chatBehaviorLinks_.erase(chatBehaviorLinks_.begin()); }
-    chat_.emplace_back(question, std::move(a));
+    chat_.push_back({question, answer.text, std::move(answer)});
     chatBehaviorLinks_.push_back(MatchCortexBehaviorQuestion(behaviorFacts_, question));
     scrollChat_ = true;
 }
@@ -1087,7 +1093,7 @@ void CortexTab::renderBehaviors(AppContext& ctx) {
             ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
             ImVec2(0.0f, tableH))) {
         ImGui::TableSetupColumn("Finding", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Confidence", ImGuiTableColumnFlags_WidthFixed, 88.0f * scale);
+        ImGui::TableSetupColumn("Evidence", ImGuiTableColumnFlags_WidthFixed, 100.0f * scale);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
         ImGuiListClipper clipper;
@@ -1110,11 +1116,8 @@ void CortexTab::renderBehaviors(AppContext& ctx) {
             ImGui::SetCursorPos(titlePos);
             ImGui::TextUnformatted(behavior.title.c_str());
             ImGui::TableSetColumnIndex(1);
-            // Confidence describes the evidence, not whether the behaviour is good or bad.
-            const ImVec4 color = behavior.confidence > 0.80f ? theme::col::accent()
-                              : behavior.confidence > 0.60f ? theme::col::warn() : theme::col::muted();
-            ImGui::TextColored(color, "%.0f%%", behavior.confidence * 100.0f);
-            ui::ItemTooltip("Heuristic confidence from the available static evidence; this is not a runtime observation.");
+            ImGui::TextColored(theme::col::muted(), "%s", CortexEvidenceStrength(behavior));
+            ui::ItemTooltip(CortexEvidenceBasis(behavior).c_str());
             ImGui::PopID();
         }
         ui::EndDataTable();
@@ -1129,6 +1132,8 @@ void CortexTab::renderBehaviors(AppContext& ctx) {
     ui::PanelHeader("Selected evidence");
     ImGui::TextWrapped("%s", selected.title.c_str());
     if (!selected.explanation.empty()) ImGui::TextWrapped("%s", selected.explanation.c_str());
+    ImGui::TextWrapped("Evidence strength: %s. %s", CortexEvidenceStrength(selected),
+                       CortexEvidenceBasis(selected).c_str());
     if (!selected.specifics.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, theme::col::accent());
         ImGui::PushTextWrapPos(0.0f);
@@ -1278,6 +1283,7 @@ void CortexTab::renderQuestions(AppContext& ctx) {
     ImGui::BeginChild("cx_chatlog", ImVec2(0.0f, historyH), ImGuiChildFlags_None);
     ImGui::PopStyleColor();
     ImGui::PushTextWrapPos(0.0f);
+    std::string followupQuestion;
     if (chat_.empty()) {
         ImGui::TextWrapped("Explore this report with a question or choose a topic below.");
         ImGui::TextDisabled("Answers use the current static findings.");
@@ -1286,6 +1292,7 @@ void CortexTab::renderQuestions(AppContext& ctx) {
         const auto& qa = chat_[i];
         ImGui::PushID(static_cast<int>(i));
         ImGui::TextColored(theme::col::accent(), "%s", qa.first.c_str());
+        if (!qa.detail.context.empty()) ImGui::TextDisabled("%s", qa.detail.context.c_str());
         ImGui::TextWrapped("%s", qa.second.c_str());
         if (ImGui::BeginPopupContextItem("cx_answer_actions")) {
             if (ImGui::MenuItem("Copy answer")) ImGui::SetClipboardText(qa.second.c_str());
@@ -1305,6 +1312,33 @@ void CortexTab::renderQuestions(AppContext& ctx) {
             ui::ItemTooltip(BehaviorSummary(fact).c_str());
             ImGui::PopID();
         }
+        for (size_t j = 0; j < qa.detail.evidence.size(); ++j) {
+            const auto& link = qa.detail.evidence[j];
+            ImGui::PushID(static_cast<int>(j));
+            char label[64];
+            std::snprintf(label, sizeof(label), "FILE:0x%llX", static_cast<unsigned long long>(link.address));
+            if (ImGui::SmallButton(label)) ctx.gotoAddress(ImageVA{link.address});
+            ui::ItemTooltip(link.label.c_str());
+            ui::SameLineIfFits(120.0f * scale);
+            ImGui::TextWrapped("%s", link.label.c_str());
+            ImGui::PopID();
+        }
+        if (!qa.detail.followups.empty()) {
+            // Menu items in a popup stay usable at compact widths.
+            if (ImGui::SmallButton("Next steps")) ImGui::OpenPopup("cx_next_steps");
+            if (ImGui::BeginPopup("cx_next_steps")) {
+                for (const auto& next : qa.detail.followups) if (ImGui::MenuItem(next.label.c_str())) {
+                    switch (next.kind) {
+                    case CortexFollowupKind::Question: followupQuestion = next.question; break;
+                    case CortexFollowupKind::NetworkTrail: ctx.openCrackmeTriage(TriageWorkspaceView::NetworkTrail); break;
+                    case CortexFollowupKind::Authorization: ctx.openCrackmeTriage(TriageWorkspaceView::Authorization); break;
+                    case CortexFollowupKind::Strings: ctx.openCrackmeTriage(TriageWorkspaceView::Strings); break;
+                    case CortexFollowupKind::Functions: ctx.openCrackmeTriage(TriageWorkspaceView::Functions); break;
+                    }
+                }
+                ImGui::EndPopup();
+            }
+        }
         ImGui::Spacing();
         if (i + 1 < chat_.size()) ImGui::Separator();
         ImGui::PopID();
@@ -1312,12 +1346,27 @@ void CortexTab::renderQuestions(AppContext& ctx) {
     if (scrollChat_) { ImGui::SetScrollHereY(1.0f); scrollChat_ = false; }
     ImGui::PopTextWrapPos();
     ImGui::EndChild();
+    if (!followupQuestion.empty()) ask(ctx, followupQuestion);
 
     const float actionsW = ImGui::CalcTextSize("Quick questions").x + ImGui::CalcTextSize("Clear history").x +
         ImGui::GetStyle().FramePadding.x * 4.0f + ImGui::GetStyle().ItemSpacing.x;
     const bool clearFits = ImGui::GetContentRegionAvail().x >= actionsW;
     if (ImGui::Button("Quick questions")) ImGui::OpenPopup("cx_topics");
     if (ImGui::BeginPopup("cx_topics")) {
+        const bool validContext = SameDocumentResultImage(ctx.cortexContextOwner, currentCortexIdentity(ctx)) &&
+            ctx.cortexContextDecoder == ctx.staticDecoderConfig();
+        ImGui::TextDisabled("Question context");
+        if (ImGui::MenuItem("Binary", nullptr, questionScope_ == CortexScope::Binary)) questionScope_ = CortexScope::Binary;
+        if (ImGui::MenuItem("Selected function", nullptr, questionScope_ == CortexScope::Function,
+                            validContext && ctx.cortexContext.hasFunction)) questionScope_ = CortexScope::Function;
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Select a FILE function in Binary View and use Ask Cortex to capture its context.");
+        if (ImGui::MenuItem("Selected instruction", nullptr, questionScope_ == CortexScope::Instruction,
+                            validContext && ctx.cortexContext.hasAddress && !ctx.cortexContext.instructionExplanation.empty()))
+            questionScope_ = CortexScope::Instruction;
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Use Ask Cortex in the selected FILE instruction inspector to capture its explanation.");
+        ImGui::Separator();
         struct Topic { const char* label; const char* question; };
         static constexpr Topic topics[] = {
             {"Overview", "what does it do?"},
@@ -1331,7 +1380,7 @@ void CortexTab::renderQuestions(AppContext& ctx) {
             {"Entry point", "where is the entry point?"},
         };
         for (const Topic& topic : topics)
-            if (ImGui::MenuItem(topic.label)) ask(ctx, topic.question);
+            if (ImGui::MenuItem(topic.label)) { questionScope_ = CortexScope::Binary; ask(ctx, topic.question); }
         if (!chat_.empty() && !clearFits) {
             ImGui::Separator();
             if (ImGui::MenuItem("Clear history")) { chat_.clear(); chatBehaviorLinks_.clear(); scrollChat_ = false; }
@@ -1348,7 +1397,9 @@ void CortexTab::renderQuestions(AppContext& ctx) {
     ImGui::SetNextItemWidth(std::max(1.0f,
         ImGui::GetContentRegionAvail().x - askW - ImGui::GetStyle().ItemSpacing.x));
     if (focusQuestion_) { ImGui::SetKeyboardFocusHere(); focusQuestion_ = false; }
-    const bool enter = ImGui::InputTextWithHint("##cx_ask", "Ask about this binary...",
+    const char* hint = questionScope_ == CortexScope::Instruction ? "Ask about this instruction..."
+        : questionScope_ == CortexScope::Function ? "Ask about this function..." : "Ask about this binary...";
+    const bool enter = ImGui::InputTextWithHint("##cx_ask", hint,
         input_, sizeof(input_), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
     const bool hasQuestion = std::string_view(input_).find_first_not_of(" \t\r\n") != std::string_view::npos;
@@ -1367,6 +1418,15 @@ void CortexTab::render(AppContext& ctx) {
     const float scale = theme::UiScale();
     ui::PanelHeader("Cortex", "Static findings and questions");
     const DocumentResultIdentity currentIdentity = currentCortexIdentity(ctx);
+    const bool contextValid = SameDocumentResultImage(ctx.cortexContextOwner, currentIdentity) &&
+        ctx.cortexContextDecoder == ctx.staticDecoderConfig();
+    if (!contextValid) {
+        ctx.cortexContext = {};
+        ctx.cortexContextOwner = {};
+        ctx.pendingCortexQuestion.clear();
+        ctx.requestedCortexQuestion = false;
+        questionScope_ = CortexScope::Binary;
+    }
     if (observedIdentity_ != currentIdentity) {
         // Cortex is an app-wide tab today, so explicitly retire every cached
         // per-document view when the active image changes. The worker owns its
@@ -1408,13 +1468,29 @@ void CortexTab::render(AppContext& ctx) {
         (!SameDocumentResultImage(analyzedIdentity_, currentIdentity) ||
          analyzedKnowledge_ != projectKnowledgeSignature(ctx.staticProject()) ||
          analyzedEngine_ != ctx.staticEngine() ||
-         analyzedArch_ != ctx.staticArch()))
+         analyzedArch_ != ctx.staticArch() || analyzedDecoder_ != ctx.staticDecoderConfig()))
         analyzed_ = false;
+
+    if (ctx.requestedCortexQuestion && contextValid) {
+        questionScope_ = ctx.cortexContext.scope;
+        compactPane_ = 2;
+        if (analyzed_) {
+            ask(ctx, ctx.pendingCortexQuestion);
+            ctx.pendingCortexQuestion.clear();
+            ctx.requestedCortexQuestion = false;
+        } else if (!analysisRunning() &&
+                   async_->error.empty()) {
+            analyze(ctx);
+        }
+    }
 
     bool busy = analysisRunning();
     if (busy) {
-        if (ui::ToolbarIconButton(DS_ICON_STOP, "Cancel", "Cancel Cortex analysis"))
+        if (ui::ToolbarIconButton(DS_ICON_STOP, "Cancel", "Cancel Cortex analysis")) {
             cancelAnalysis();
+            ctx.requestedCortexQuestion = false;
+            ctx.pendingCortexQuestion.clear();
+        }
     } else if (ui::AccentButton(
                    analyzed_ ? "Re-analyze###tbib_Re-analyze" : "Analyze###tbib_Analyze", theme::col::accent(),
                    "Read the binary on a background worker and reason over it")) {
@@ -1498,6 +1574,7 @@ void CortexTab::render(AppContext& ctx) {
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(theme::col::accent(), "%s", rep_.headline.c_str());
         ImGui::TextWrapped("%s", rep_.verdict.c_str());
+        if (!rep_.coverage.empty()) ImGui::TextWrapped("Analysis coverage: %s", rep_.coverage.c_str());
         if (!rep_.facts.empty()) {
             std::string facts;
             for (const std::string& fact : rep_.facts) {

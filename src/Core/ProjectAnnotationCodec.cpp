@@ -727,4 +727,87 @@ bool ReadDerivedSources(const Value& root, ProjectState& st) {
     return true;
 }
 
+static std::string notebookBytesToHex(const std::vector<uint8_t>& bytes) {
+    std::string text;
+    text.reserve(bytes.size() * 3);
+    for (const auto value : bytes) {
+        char encoded[4]; std::snprintf(encoded, sizeof(encoded), "%02X", value);
+        if (!text.empty()) text += ' ';
+        text += encoded;
+    }
+    return text;
+}
+
+static bool notebookHexToBytes(const std::string& text, std::vector<uint8_t>& bytes) {
+    for (size_t i = 0; i < text.size();) {
+        if (std::isspace(static_cast<unsigned char>(text[i]))) { ++i; continue; }
+        if (i + 1 >= text.size() || bytes.size() >= kNotebookEvidenceBytes) return false;
+        unsigned value = 0;
+        const auto parsed = std::from_chars(text.data() + i, text.data() + i + 2, value, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + i + 2) return false;
+        bytes.push_back(static_cast<uint8_t>(value));
+        i += 2;
+    }
+    return true;
+}
+
+void WriteInvestigations(Value& root, const ProjectState& st) {
+    if (!ValidateInvestigationNotebook(st.investigations, st.hash))
+        throw std::invalid_argument("Invalid investigation notebook or evidence ownership");
+    if (st.investigations.empty()) return;
+    Value entries = Value::Arr();
+    for (const auto& entry : st.investigations) {
+        Value record = Value::Obj();
+        record.set("id", Value::Str(hexU64(entry.id)));
+        record.set("question", Value::Str(entry.question));
+        record.set("hypothesis", Value::Str(entry.hypothesis));
+        record.set("verification", Value::Str(entry.verification));
+        record.set("verdict", Value::Int(static_cast<int>(entry.verdict)));
+        Value evidence = Value::Arr();
+        for (const auto& item : entry.evidence) {
+            Value support = Value::Obj();
+            support.set("hash", Value::Str(hexU64(item.projectHash)));
+            support.set("address", Value::Str(hexU64(item.address)));
+            support.set("label", Value::Str(item.label));
+            support.set("bytes", Value::Str(notebookBytesToHex(item.bytes)));
+            evidence.push(std::move(support));
+        }
+        record.set("evidence", std::move(evidence));
+        entries.push(std::move(record));
+    }
+    root.set("investigations", std::move(entries));
+}
+
+bool ReadInvestigations(const Value& root, ProjectState& st) {
+    const Value* entries = root.find("investigations");
+    if (!entries) return true;
+    if (!entries->isArr() || entries->arr.size() > kNotebookMaxEntries) return false;
+    for (const auto& record : entries->arr) {
+        NotebookEntry entry;
+        uint32_t verdict = 0;
+        if (!record.isObj() || !record.find("id") ||
+            !optionalHexField(record, "id", entry.id) ||
+            !optionalBoundedString(record, "question", entry.question, kNotebookQuestionBytes) ||
+            !optionalBoundedString(record, "hypothesis", entry.hypothesis, kNotebookTextBytes) ||
+            !optionalBoundedString(record, "verification", entry.verification, kNotebookTextBytes) ||
+            !optionalU32(record, "verdict", verdict) ||
+            verdict > static_cast<uint32_t>(NotebookVerdict::Inconclusive)) return false;
+        entry.verdict = static_cast<NotebookVerdict>(verdict);
+        const Value* evidence = record.find("evidence");
+        if (!evidence || !evidence->isArr() || evidence->arr.size() > kNotebookMaxEvidence) return false;
+        for (const auto& support : evidence->arr) {
+            NotebookEvidence item;
+            const Value* bytes = support.find("bytes");
+            if (!support.isObj() || !support.find("hash") || !support.find("address") ||
+                !optionalHexField(support, "hash", item.projectHash) ||
+                !optionalHexField(support, "address", item.address) ||
+                !optionalBoundedString(support, "label", item.label, kNotebookLabelBytes) ||
+                !bytes || !bytes->isStr() || !notebookHexToBytes(bytes->str, item.bytes)) return false;
+            entry.evidence.push_back(std::move(item));
+        }
+        st.investigations.push_back(std::move(entry));
+    }
+    return ValidateInvestigationNotebook(st.investigations, st.hash);
+}
+
 } // namespace ds::project_codec

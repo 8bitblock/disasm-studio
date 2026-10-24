@@ -22,6 +22,9 @@ bool readSourceVersion(const Value& root, SchemaVersion& version) {
         {"gmlBreakpoints", SchemaVersion::V5},
         {"gmlWatches", SchemaVersion::V5},
         {"valueAnnotations", SchemaVersion::V6},
+        // Two local v6 writers introduced independent additive domains. Read
+        // either form explicitly; v7 is the first combined writer.
+        {"investigations", SchemaVersion::V6},
     };
     for (const auto& field : introduced)
         if (version < field.first && root.find(field.name)) return false;
@@ -93,6 +96,9 @@ bool MigrateToCurrentSchema(Value& root, SchemaVersion& sourceVersion) {
         // v6 scoped value aliases default to empty; no guessed anchor identities.
         [[fallthrough]];
     case SchemaVersion::V6:
+        // v7 preserves both scoped value aliases and legacy v6 notebooks.
+        [[fallthrough]];
+    case SchemaVersion::V7:
         break;
     }
     // Sparse sidecars of every supported version historically accepted these

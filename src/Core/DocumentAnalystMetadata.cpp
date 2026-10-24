@@ -77,6 +77,45 @@ struct PreparedValueAnnotation {
         destination.swap(rows);
     }
 };
+struct PreparedNotebook {
+    std::vector<NotebookEntry> rows;
+    size_t index = 0;
+    bool changed = false, hasBefore = false, hasAfter = false;
+    bool prepare(const std::vector<NotebookEntry>& original, uint64_t projectHash,
+        const std::optional<DocumentProjectEdit::NotebookChange>& change, bool forward) {
+        if (!change) return true;
+        if (!ValidateInvestigationNotebook(original, projectHash)) return false;
+        const auto& before = forward ? change->before : change->after;
+        const auto& after = forward ? change->after : change->before;
+        index = change->index;
+        if ((!before && !after) || index > original.size() ||
+            (before && (index == original.size() || original[index] != *before))) return false;
+        const size_t finalSize = original.size() - (before ? 1 : 0) + (after ? 1 : 0);
+        if (finalSize > kNotebookMaxEntries) return false;
+        if (after) {
+            if ((before && before->id != after->id) ||
+                !ValidateInvestigationNotebook(std::vector<NotebookEntry>{*after}, projectHash)) return false;
+            for (size_t i = 0; i < original.size(); ++i)
+                if ((!before || i != index) && original[i].id == after->id) return false;
+        }
+        // Reserve the destination before publishing. Unchanged row payloads
+        // move at commit; preparation copies only the edited row.
+        rows.resize(finalSize);
+        if (after) rows[index] = *after;
+        changed = true; hasBefore = before.has_value(); hasAfter = after.has_value();
+        return true;
+    }
+    void commit(std::vector<NotebookEntry>& destination) noexcept {
+        static_assert(std::is_nothrow_move_assignable_v<NotebookEntry>);
+        if (!changed) return;
+        for (size_t from = 0, to = 0; from < destination.size(); ++from) {
+            if (hasBefore && from == index) continue;
+            if (hasAfter && to == index) ++to;
+            rows[to++] = std::move(destination[from]);
+        }
+        destination.swap(rows);
+    }
+};
 struct PreparedWatches {
     std::vector<std::string> rows;
     size_t index = 0;
@@ -114,6 +153,7 @@ struct PreparedDocumentAnalystMetadata::State {
     PreparedWatches watches;
     PreparedValueAnnotation values;
     PreparedSynthesis syntheses;
+    PreparedNotebook notebook;
     std::optional<DocumentSynthesisWitness> synthesisSource;
     std::list<DocumentProjectEdit> history;
     std::string staleError = "The document, image or project changed during the edit; retry from the current value.";
@@ -129,8 +169,10 @@ struct PreparedDocumentAnalystMetadata::State {
         if (!watches.prepare(project.watches, edit.watchChanges, forward)) return false;
         if (!values.prepare(project.valueAnnotations, edit.valueAnnotationChange, forward)) return false;
         if (!syntheses.prepare(project.syntheses, edit.synthesisChange, forward)) return false;
+        if (!notebook.prepare(project.investigations, project.hash, edit.notebookChange, forward)) return false;
         result.domains = (labels.changed ? DocumentAlgorithmLabels : 0) | (notes ? DocumentNotes : 0) | (watches.changed ? DocumentWatches : 0) |
-            (values.changed ? DocumentValueAnnotations : 0) | (syntheses.changed ? DocumentSyntheses : 0);
+            (values.changed ? DocumentValueAnnotations : 0) | (syntheses.changed ? DocumentSyntheses : 0) |
+            (notebook.changed ? DocumentInvestigations : 0);
         result.addresses.reserve(edit.algorithmLabelChanges.size());
         for (const auto& row : edit.algorithmLabelChanges) result.addresses.push_back(row.address);
         return true;
@@ -237,6 +279,29 @@ PreparedDocumentAnalystMetadata DocumentContext::prepareAnalystMetadata(const Do
                 edit.valueAnnotationChange = DocumentProjectEdit::ValueAnnotationChange{index,
                     found == original.end() ? std::nullopt : std::optional(*found),
                     value.name.empty() ? std::nullopt : std::optional(ValueAnnotation{value.anchor, value.name})};
+            } else if constexpr (std::is_same_v<T, SetDocumentNotebookEntry>) {
+                if (binary_.isMappedImage() || !project_.hash || !value.id ||
+                    (value.entry && value.entry->id != value.id))
+                    throw std::invalid_argument("Notebook edits require a saved FILE image and a valid stable question ID.");
+                const auto& original = project_.investigations;
+                const auto found = std::find_if(original.begin(), original.end(), [&](const auto& row) { return row.id == value.id; });
+                if ((found == original.end() && !value.entry) ||
+                    (found != original.end() && value.entry && *found == *value.entry)) return;
+                if (value.entry) {
+                    if (!ValidateInvestigationNotebook(std::vector<NotebookEntry>{*value.entry}, project_.hash))
+                        throw std::invalid_argument("The complete notebook row or its FILE evidence exceeds the saved-project limits.");
+                    for (const auto& evidence : value.entry->evidence) {
+                        const bool retained = found != original.end() && std::any_of(found->evidence.begin(), found->evidence.end(),
+                            [&](const auto& old) { return old.address == evidence.address && old.projectHash == evidence.projectHash && old.bytes == evidence.bytes; });
+                        if (retained) continue; // stale evidence may be annotated, never relabelled as a fresh capture
+                        size_t available = 0;
+                        const auto* bytes = binary_.ptrFromVA(evidence.address, available);
+                        if (!NotebookEvidenceMatches(evidence, project_.hash, bytes, available))
+                            throw std::invalid_argument("New notebook evidence must match the current FILE bytes; capture it again.");
+                    }
+                }
+                edit.notebookChange = DocumentProjectEdit::NotebookChange{static_cast<size_t>(found - original.begin()),
+                    found == original.end() ? std::nullopt : std::optional(*found), value.entry};
             } else if constexpr (std::is_same_v<T, BatchDocumentAlgorithmLabels>) {
                 if (value.operations.size() > kDocumentAnnotationEntries)
                     throw std::invalid_argument("Algorithm label batch exceeds the 65,536 operation limit.");
@@ -278,6 +343,16 @@ PreparedDocumentAnalystMetadata DocumentContext::prepareAnalystMetadata(const Do
             const auto bytes = [](const auto& value) { return value ? value->pseudoC.capacity() + value->reasoning.capacity() + 2 : 0; };
             edit.retainedBytes += bytes(edit.synthesisChange->before) + bytes(edit.synthesisChange->after);
         }
+        if (edit.notebookChange) {
+            const auto bytes = [](const std::optional<NotebookEntry>& value) {
+                if (!value) return size_t{0};
+                size_t result = value->question.capacity() + value->hypothesis.capacity() + value->verification.capacity() + 3 +
+                    value->evidence.capacity() * sizeof(NotebookEvidence);
+                for (const auto& evidence : value->evidence) result += evidence.label.capacity() + 1 + evidence.bytes.capacity();
+                return result;
+            };
+            edit.retainedBytes += bytes(edit.notebookChange->before) + bytes(edit.notebookChange->after);
+        }
         state.barrier = edit.retainedBytes > kDocumentHistoryBytes;
         if (!state.barrier && !state.dropGroup) state.history.push_back(std::move(edit));
         prepared.result_.status = DocumentEditStatus::Applied; prepared.result_.historyBarrier = state.barrier;
@@ -298,6 +373,7 @@ DocumentEditResult DocumentContext::commitAnalystMetadata(PreparedDocumentAnalys
     state.watches.commit(project_.watches);
     state.values.commit(project_.valueAnnotations);
     state.syntheses.commit(project_.syntheses);
+    state.notebook.commit(project_.investigations);
     if (state.replay) {
         auto& source = state.redo ? projectRedo_ : projectUndo_;
         auto& target = state.redo ? projectUndo_ : projectRedo_;

@@ -1,9 +1,19 @@
 # Consolidated DisasmStudio build
 
-The integration workspace is `5b06/disasm-studio-main`, on
-`codex/consolidated-managed-debugging`. Its application output is
-`build/Release/DisasmStudio.exe`. This is the build that combines the separate
-worktrees; executables left in the original worktrees do not update automatically.
+The intended canonical checkout is
+`C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main`, on `main`.
+The 24 October integration is prepared in `8840/disasm-studio-main` on
+`codex/consolidate-local-2026-10-24`; see the
+[current consolidation record](LOCAL_CONSOLIDATION_2026_10_24.md) for its source
+snapshots, final verification and installation status. Application output is
+`build/Release/DisasmStudio.exe`. Executables left in older worktrees do not update
+automatically.
+
+## Historical 20 October source integration
+
+The earlier integration workspace was `5b06/disasm-studio-main`, on
+`codex/consolidated-managed-debugging`. The following source and verification
+details describe that historical build.
 
 The source snapshot includes the main checkout and eleven feature worktrees at
 the shared base commit `3dc88629da6712969edc4a96d38c9b8c15abb554`. Original checkouts
@@ -63,17 +73,18 @@ source inventory. Build and test results for this integration are appended to
 `additions.md`; do not treat older worktree test results as verification of this
 combined executable.
 
-## Verification
+## Historical verification — 20 October integration
 
-The final Release x64 build passes embedded-resource verification and isolated
-startup smoke. Its full production-object listing suite passes with zero failures,
+That Release x64 build passed embedded-resource verification and isolated
+startup smoke. Its full production-object listing suite passed with zero failures,
 including live scrolling, live patch restoration, debugger ownership checks and
 the theme/density/zoom/DPI matrix.
 
-All 225 Core tests and four live-debugger suites have passing results. Core
+All 225 Core tests and four live-debugger suites had passing results. Core
 verification combines the initial sweep with the documented repaired reruns.
 The other six UI integration suites passed on the preceding combined runtime;
 the final runtime changes only the LIVE Assembly/Pseudocode entry checks, which
 the final full listing suite exercises. These snapshots are distinguished in
 `build/consolidation/verification-12.json`, with executable/runtime hashes and
-individual logs. All 1,117 recorded original source files remain unchanged.
+individual logs. All 1,117 recorded original source files were unchanged at that
+checkpoint. These results do not verify the 24 October merged executable.

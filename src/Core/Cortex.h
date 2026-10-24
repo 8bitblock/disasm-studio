@@ -80,6 +80,10 @@ struct CortexBehavior {
     std::string evidence;                 // concrete APIs / constants / sections behind it
     std::vector<std::string> specifics;   // named specifics (e.g. "AES", "UPX", "SHA-256")
     std::vector<uint64_t>    addresses;   // representative VAs to navigate to (bounded)
+    bool importEvidence = false;
+    bool patternEvidence = false;
+    bool literalEvidence = false;
+    bool linkedEvidence = false;          // recorded static references/correlations, not execution
 };
 
 // One function's plain-English brief.
@@ -102,7 +106,47 @@ struct CortexReport {
     std::vector<CortexFuncBrief> functions;   // per-function briefs (input order)
     std::vector<CortexFuncBrief> highlights;  // notable functions, ranked (subset)
     const char* analyzer = "Cortex";
+    std::string coverage;                 // observed analysis scope, separate from evidence strength
 };
+
+enum class CortexScope : uint8_t { Binary, Function, Instruction };
+
+// FILE-only context captured by the caller. The UI must validate document/image
+// and decoder ownership before using it. A zero address is valid independently
+// of hasAddress; instruction explanation comes from the selected decoded row.
+struct CortexQuestionContext {
+    CortexScope scope = CortexScope::Binary;
+    uint64_t address = 0;
+    bool hasAddress = false;
+    uint64_t functionAddress = 0;
+    bool hasFunction = false;
+    std::string instructionText;
+    std::string instructionExplanation;
+};
+
+struct CortexEvidenceLink {
+    std::string label;
+    uint64_t address = 0;                 // only constructed for a valid FILE address
+};
+enum class CortexFollowupKind : uint8_t { Question, NetworkTrail, Authorization, Strings, Functions };
+struct CortexFollowup {
+    CortexFollowupKind kind = CortexFollowupKind::Question;
+    std::string label;
+    std::string question;
+};
+struct CortexAnswer {
+    std::string text;
+    std::string context;
+    std::string coverage;
+    std::vector<CortexEvidenceLink> evidence;
+    std::vector<CortexFollowup> followups;
+};
+
+const char* CortexEvidenceStrength(const CortexBehavior& behavior);
+std::string CortexEvidenceBasis(const CortexBehavior& behavior);
+CortexAnswer AnswerCortex(const CortexReport& rep, const CortexInput& in,
+                          const std::string& question,
+                          const CortexQuestionContext& context = {});
 
 // Reason over `in` and produce the report. Deterministic; returns a benign
 // "nothing notable" verdict (no fabricated behaviours) for a clean/trivial image.

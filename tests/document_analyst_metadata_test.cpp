@@ -249,5 +249,69 @@ int main(int argc, char** argv) {
     assert(SerializeProject(document.project())==beforeRetirement&&document.projectUndoCount()==0&&document.projectRedoCount()==0);
     assert(document.editAnalystMetadata(document.editTicket(),SetDocumentNotes{"fresh",session},"notes after clear").applied());
     assert(document.replayProjectEdit(document.editTicket(),false).applied()&&document.project().notes=="first");
+    // Notebook changes use the same prepared transaction, bounded history and
+    // exact FILE ownership rules as the other analyst metadata domains.
+    DocumentContext notebook(DocumentId{16304}, "notebook", factory);
+    load(notebook);
+    NotebookEntry question;
+    question.id = 1; question.question = std::string(100, 'Q');
+    question.evidence.push_back({notebook.project().hash, 0, "entry", {0x90, 0x90}});
+    auto notebookPrepared = notebook.prepareAnalystMetadata(notebook.editTicket(),
+        SetDocumentNotebookEntry{question.id, question}, "new question");
+    assert(notebookPrepared.ready() && notebook.project().investigations.empty());
+    allocationFailure = 0;
+    result = notebook.commitAnalystMetadata(std::move(notebookPrepared));
+    assert(allocationFailure == 0); allocationFailure = -1;
+    assert(result.applied() && result.domains == DocumentInvestigations);
+    assert(notebook.project().investigations == std::vector<NotebookEntry>{question});
+    const auto* questionStorage = notebook.project().investigations[0].question.data();
+    NotebookEntry second; second.id = 2; second.question = "Second question";
+    assert(notebook.editAnalystMetadata(notebook.editTicket(), SetDocumentNotebookEntry{2, second}, "second").applied());
+    assert(notebook.project().investigations[0].question.data() == questionStorage);
+    assert(notebook.replayProjectEdit(notebook.editTicket(), false).applied());
+    assert(notebook.project().investigations == std::vector<NotebookEntry>{question});
+    assert(notebook.replayProjectEdit(notebook.editTicket(), true).applied());
+    auto forged = question; forged.evidence[0].projectHash++;
+    assert(!notebook.editAnalystMetadata(notebook.editTicket(), SetDocumentNotebookEntry{1, forged}, "foreign").accepted());
+    forged = question; forged.evidence[0].bytes[0] = 0xC3;
+    assert(!notebook.editAnalystMetadata(notebook.editTicket(), SetDocumentNotebookEntry{1, forged}, "forged").accepted());
+    assert(notebook.writeImage(0, &replacementByte, 1) == 1);
+    auto annotated = question; annotated.verification = "Saved FILE bytes changed; recheck the verdict.";
+    assert(notebook.editAnalystMetadata(notebook.editTicket(), SetDocumentNotebookEntry{1, annotated}, "annotate stale evidence").applied());
+    assert(notebook.project().investigations[0].evidence[0].bytes[0] == 0x90);
+    const auto beforeNotebookDelete = SerializeProject(notebook.project());
+    assert(notebook.editAnalystMetadata(notebook.editTicket(), SetDocumentNotebookEntry{1, {}}, "delete").applied());
+    assert(notebook.project().investigations.size() == 1 && notebook.project().investigations[0].id == 2);
+    assert(notebook.replayProjectEdit(notebook.editTicket(), false).applied());
+    assert(SerializeProject(notebook.project()) == beforeNotebookDelete);
+    assert(notebook.editAnalystMetadata(notebook.editTicket(), SetDocumentNotebookEntry{99, {}}, "missing").status == DocumentEditStatus::Unchanged);
+    annotated.hypothesis = std::string(150, 'H');
+    const DocumentAnalystMetadataCommand notebookCommand = SetDocumentNotebookEntry{1, annotated};
+    const auto stableNotebookTicket = notebook.editTicket();
+    size_t notebookFaults = 0;
+    for (ptrdiff_t at = 0; at < 128; ++at) {
+        allocationFailure = at;
+        auto attempt = notebook.prepareAnalystMetadata(stableNotebookTicket, notebookCommand, "notebook");
+        allocationFailure = -1;
+        assert(SerializeProject(notebook.project()) == beforeNotebookDelete);
+        assert(notebook.revision() == stableNotebookTicket.revision);
+        if (attempt.ready()) break;
+        ++notebookFaults;
+    }
+    assert(notebookFaults > 5 && notebookFaults < 128);
+    notebookPrepared = notebook.prepareAnalystMetadata(notebook.editTicket(), notebookCommand, "stale notebook");
+    assert(notebookPrepared.ready());
+    assert(notebook.editAnalystMetadata(notebook.editTicket(), SetDocumentNotes{"other domain", {}}, "notes").applied());
+    allocationFailure = 0; result = notebook.commitAnalystMetadata(std::move(notebookPrepared));
+    assert(allocationFailure == 0); allocationFailure = -1;
+    assert(!result.accepted() && notebook.project().investigations[0].hypothesis.empty());
+    load(durable, {}, DocumentInstallPersistence::DurableSnapshot);
+    durable.setSaveCallback([&](const BinaryFile&, const ProjectState& project, std::string&) {
+        saved = SerializeProject(project); return true;
+    });
+    question.evidence[0].projectHash = durable.project().hash;
+    assert(durable.editAnalystMetadata(durable.editTicket(), SetDocumentNotebookEntry{1, question}, "durable notebook").applied());
+    assert(durable.flush() && DeserializeProject(saved, reopened));
+    assert(reopened.investigations == std::vector<NotebookEntry>{question});
     std::puts("document_analyst_metadata_test: passed");
 }

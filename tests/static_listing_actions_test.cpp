@@ -309,6 +309,7 @@ bool ds::PatchUiFixtureAccess::waitLivePatch(Fixture& fixture) {
 #include "connections_intent_fixture.inc"
 #include "save_snapshot_fixture.inc"
 #include "owned_tasks_ui_fixture.inc"
+#include "notebook_practice_fixture.inc"
 #include "value_origin_ui_fixture.inc"
 #include "decompiler_guided_fixture.inc"
 #include "string_trace_ui_fixture.inc"
@@ -316,6 +317,7 @@ bool ds::PatchUiFixtureAccess::waitLivePatch(Fixture& fixture) {
 #include "pseudocode_source_scroll_fixture.inc"
 #include "memory_value_hints_fixture.inc"
 #include "instruction_copy_fixture.inc"
+#include "instruction_learning_fixture.inc"
 #include "release_workbench_fixture.inc"
 #include "behavior_ui_fixture.inc"
 #include "navigator_refinement_fixture.inc"
@@ -335,6 +337,7 @@ bool ds::PatchUiFixtureAccess::waitLivePatch(Fixture& fixture) {
 #include "execution_history_fixture.inc"
 #include "backtrace_ui_fixture.inc"
 #include "naming_evidence_fixture.inc"
+#include "final_goal_navigation_fixture.inc"
 
 static void checkRetainedActions(const std::string& path) { return ds::ListingUiFixtureAccess::checkRetainedActions(path); }
 
@@ -1954,6 +1957,7 @@ int main() {
     checkDocumentSaveSnapshot(path);
     checkOwnedBinaryLoadTasks(path);
     checkOwnedLiveModuleLoads(path);
+        checkNotebookPractice(path);
         checkValueOriginWorkbench(path);
         checkDecompilerGuidedWorkbench(path);
         checkStringTraceWorkbench(path);
@@ -1962,6 +1966,8 @@ int main() {
         checkPseudocodeSourceScroll(path);
         checkMemoryValueHints(path);
         checkInstructionCopy(path);
+        ListingUiFixtureAccess::checkInstructionLearning(path);
+        NavigationUiFixtureAccess::checkInvestigationGoalNavigation(path);
         checkContextActionDispatcher(path);
         checkEffectivePatchPreview(path, false);
         checkEffectivePatchPreview(path, true);

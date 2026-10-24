@@ -17,6 +17,7 @@
 #include "TypeSystem.h"
 #include "BehaviorFacts.h"
 #include "DecompileCallContract.h"
+#include "SubstitutionEvidence.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -71,6 +72,7 @@ struct FlagProvenance {
     bool sourceValid = false;
     // Shadow producer identity. Legacy rendering never interprets this ID.
     uint32_t typedProducer = 0;
+    SubstitutionTrace substitutions;
 
     bool sameOrigin(const FlagProvenance& other) const {
         return valid && other.valid && kind == other.kind && lhs == other.lhs &&
@@ -173,6 +175,8 @@ struct DataFlowStatement {
     // instruction origin; VA zero is therefore valid and not a sentinel.
     uint64_t sourceVA = 0;
     bool     sourceValid = false;
+    SubstitutionTrace substitutions;
+    std::shared_ptr<const ConditionalSubstitutionTrace> conditionalSubstitutions;
 };
 
 // Exact physical stack coordinates from the same entry-ESP analysis used by
@@ -203,6 +207,9 @@ struct DfForLoop {
 
 struct DataFlowResult {
     bool                                  ok = false;     // false => caller uses the legacy lift
+    std::shared_ptr<const SubstitutionReport> substitutions;
+    std::vector<SubstitutionTrace> returnSubstitutions;
+    std::vector<SubstitutionTrace> termSubstitutions;
     // One typed machine operation per original instruction, including block
     // transfers and instructions removed by presentation-only DCE.
     std::vector<std::vector<IntermediateOperation>> blockOperations;

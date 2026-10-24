@@ -23,6 +23,7 @@
 #include "Core/ArtifactWrite.h"
 #include "Core/OwnedTask.h"
 #include "Core/CodeExport.h"
+#include "Core/Cortex.h"
 #include "Core/Debugger.h"
 #include "Core/DocumentContext.h"
 #include "Core/DocumentResultIdentity.h"
@@ -170,6 +171,23 @@ struct AppContext {
         requestedTab = "Sources";
     }
     bool openSourceDialog();
+    // FILE Cortex handoffs capture the exact image and decoder. The consumer
+    // retires them after replacement, edits or decoder changes.
+    CortexQuestionContext          cortexContext;
+    DocumentResultIdentity         cortexContextOwner;
+    DecoderConfig                  cortexContextDecoder;
+    bool                           requestedCortexQuestion = false;
+    std::string                    pendingCortexQuestion;
+    void askCortex(CortexQuestionContext context, std::string question) {
+        cortexContext = std::move(context);
+        cortexContextOwner = MakeDocumentResultIdentity(staticDocumentId(),
+            staticImageGeneration(), staticBinary().loaded(),
+            staticBinary().contentHash(), staticBinary().imageRevision());
+        cortexContextDecoder = staticDecoderConfig();
+        pendingCortexQuestion = std::move(question);
+        requestedCortexQuestion = true;
+        requestedTab = "Cortex";
+    }
     int                            requestedWorkflow = -1; // Analyze / Debug / Memory / Compare
     uint32_t                       navigatorOptionalMask = 0;
     bool                           analysisQueueCollapsed = false;

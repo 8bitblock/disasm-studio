@@ -80,6 +80,34 @@ static std::string decompile(const std::vector<Instruction>& ins, const Decompil
 }
 static bool has(const std::string& s, const char* sub) { return s.find(sub) != std::string::npos; }
 
+static DataFlowResult analyzeSubstitutions(std::vector<Instruction> instructions,
+                                         Arch architecture = Arch::X64,
+                                         DecompileABI abi = DecompileABI::Win64) {
+    ControlFlowGraph graph;
+    graph.blocks.emplace_back();
+    graph.blocks[0].insns = std::move(instructions);
+    graph.blocks[0].transferIndex = graph.blocks[0].insns.size() - 1;
+    graph.blocks[0].isReturn = graph.blocks[0].insns.back().isRet;
+    return AnalyzeDataFlow(graph, {}, {}, true, architecture, abi);
+}
+
+static std::vector<const SubstitutionEvent*> reachableSubstitutions(
+    const DataFlowResult& result, const SubstitutionTrace& trace) {
+    std::vector<const SubstitutionEvent*> events;
+    std::vector<SubstitutionId> pending = trace.roots;
+    std::vector<bool> seen(result.substitutions ? result.substitutions->events.size() : 0, false);
+    while (!pending.empty()) {
+        const SubstitutionId id = pending.back(); pending.pop_back();
+        CHECK(id && id <= seen.size());
+        if (!id || id > seen.size() || seen[id - 1]) continue;
+        seen[id - 1] = true;
+        const SubstitutionEvent& event = result.substitutions->events[id - 1];
+        events.push_back(&event);
+        pending.insert(pending.end(), event.parents.begin(), event.parents.end());
+    }
+    return events;
+}
+
 int main() {
     // 1) Copy/constant propagation + naming + dead-assignment elimination.
     //    mov rax, rcx ; mov rbx, [rax+8] ; mov rax, rbx ; ret
@@ -2310,6 +2338,222 @@ int main() {
         types.bindings.push_back({2,0,TypeBindingKind::Argument,"2",1,"chosen_value",0,false});
         python = DecompileToPython(DecompileWithMap(graph,opt));
         CHECK(has(python.text,"(selection, chosen_value)") && has(python.text,"selection.selected_index = chosen_value"));
+    }
+
+    // Substitution chains describe real final consumers, including a definition
+    // at VA zero and the skipped RET transfer instruction as the return consumer.
+    {
+        const auto result = analyzeSubstitutions({mk(0, 1, "mov", "eax, 7"),
+            mk(1, 1, "mov", "ebx, eax"), mk(2, 1, "mov", "eax, ebx"),
+            mk(3, 1, "ret", "", true, true)});
+        CHECK(result.ok && result.substitutions && !result.substitutions->truncated);
+        CHECK(result.returnSubstitutions[0].roots.size() == 1);
+        const auto events = reachableSubstitutions(result, result.returnSubstitutions[0]);
+        size_t definitions = 0, uses = 0;
+        bool zero = false, returnConsumer = false;
+        for (const auto* event : events) {
+            CHECK(event->widthBits == 32);
+            if (event->kind == SubstitutionKind::Definition) {
+                ++definitions; zero |= event->definitionValid && event->definitionVA == 0;
+            } else {
+                ++uses; CHECK(event->replacement == "7" && event->consumerValid);
+                returnConsumer |= event->consumerVA == 3;
+            }
+        }
+        CHECK(definitions == 3 && uses == 3 && zero && returnConsumer);
+        CHECK(result.substitutions->events.size() == events.size());
+    }
+    {
+        const auto result = analyzeSubstitutions({mk(0, 1, "mov", "rbx, rcx"),
+            mk(1, 1, "mov", "rax, rbx"), mk(2, 1, "ret", "", true, true)});
+        bool copy = false;
+        for (const auto* event : reachableSubstitutions(result, result.returnSubstitutions[0]))
+            copy |= event->kind == SubstitutionKind::Copy && event->replacement == "a1";
+        CHECK(copy);
+    }
+    // Equal expressions at joins are not a unique definition. Forwarding through
+    // multiple empty blocks must retain both alternatives after semantic convergence.
+    {
+        ControlFlowGraph graph; graph.blocks.resize(7);
+        graph.blocks[0].succ = {1, 2};
+        graph.blocks[1].insns = {mk(4, 1, "mov", "ecx, 7")}; graph.blocks[1].succ = {3};
+        graph.blocks[2].insns = {mk(8, 1, "mov", "ecx, 7")}; graph.blocks[2].succ = {3};
+        graph.blocks[3].succ = {4, 5}; graph.blocks[4].succ = {6}; graph.blocks[5].succ = {6};
+        graph.blocks[6].insns = {mk(12, 1, "mov", "eax, ecx"), mk(13, 1, "ret", "", true, true)};
+        graph.blocks[6].transferIndex = 1; graph.blocks[6].isReturn = true;
+        const auto result = AnalyzeDataFlow(graph, {}, {}, true, Arch::X64, DecompileABI::Win64);
+        bool alternative = false, first = false, second = false;
+        for (const auto* event : reachableSubstitutions(result, result.returnSubstitutions[6])) {
+            if (event->consumerValid && event->consumerVA == 12) {
+                CHECK(event->parents.size() == 2 && !event->definitionValid);
+                alternative = event->alternatives;
+            }
+            first |= event->kind == SubstitutionKind::Definition && event->definitionVA == 4;
+            second |= event->kind == SubstitutionKind::Definition && event->definitionVA == 8;
+        }
+        CHECK(alternative && first && second && !result.substitutions->truncated);
+    }
+    // Store value, base and index substitutions are distinct, with access widths.
+    {
+        const auto result = analyzeSubstitutions({mk(0, 1, "mov", "rax, 100"),
+            mk(1, 1, "mov", "ecx, 2"), mk(2, 1, "mov", "edx, 9"),
+            mk(3, 1, "mov", "dword ptr [rax + rcx * 4], edx"), mk(4, 1, "ret", "", true, true)});
+        size_t uses = 0, addressWidths = 0;
+        for (const auto& statement : result.blockStmts[0]) if (statement.sourceVA == 3) {
+            CHECK(statement.substitutions.roots.size() == 3);
+            for (SubstitutionId id : statement.substitutions.roots) {
+                const auto& event = result.substitutions->events[id - 1];
+                CHECK(event.consumerValid && event.consumerVA == 3); ++uses;
+                addressWidths += event.widthBits == 64;
+            }
+        }
+        CHECK(uses == 3 && addressWidths == 2);
+    }
+    // Both register arguments and indirect call targets have real call consumers.
+    {
+        const auto result = analyzeSubstitutions({mk(0, 1, "mov", "ecx, 7"),
+            mk(1, 1, "mov", "rax, 0x1234"), mk(2, 1, "call", "rax"),
+            mk(3, 1, "ret", "", true, true)});
+        size_t uses = 0;
+        for (const auto& statement : result.blockStmts[0]) if (statement.sourceVA == 2)
+            for (SubstitutionId id : statement.substitutions.roots) {
+                CHECK(result.substitutions->events[id - 1].consumerVA == 2); ++uses;
+            }
+        CHECK(uses == 2);
+        const auto pushed = analyzeSubstitutions({mk(0, 1, "mov", "eax, 7"),
+            mk(1, 1, "push", "eax"), mk(2, 1, "call", "callee"),
+            mk(3, 1, "ret", "", true, true)}, Arch::X86, DecompileABI::X86Cdecl);
+        size_t pushedUses = 0;
+        for (const auto& event : pushed.substitutions->events) if (event.consumerValid) {
+            CHECK(event.consumerVA == 2 && event.widthBits == 32); ++pushedUses;
+        }
+        CHECK(pushedUses == 1);
+    }
+    // Carry retains the CMP's substitutions across INC, while ZF and opaque parity
+    // conditions must not claim those discarded expressions as rendered evidence.
+    {
+        auto instructions = std::vector<Instruction>{mk(0, 1, "mov", "eax, 7"),
+            mk(1, 1, "cmp", "eax, 3"), mk(2, 1, "inc", "ebx"), mk(3, 1, "jb", "target", true)};
+        const auto carry = analyzeSubstitutions(instructions);
+        CHECK(carry.termSubstitutions[0].roots.size() == 1);
+        if (!carry.termSubstitutions[0].roots.empty())
+            CHECK(carry.substitutions->events[carry.termSubstitutions[0].roots[0] - 1].consumerVA == 1);
+        instructions.back().mnemonic = "je";
+        CHECK(analyzeSubstitutions(instructions).termSubstitutions[0].roots.empty());
+        instructions.back().mnemonic = "jp";
+        CHECK(analyzeSubstitutions(instructions).termSubstitutions[0].roots.empty());
+        const auto conditional = analyzeSubstitutions({mk(0, 1, "mov", "eax, 7"),
+            mk(1, 1, "cmp", "eax, 3"), mk(2, 1, "mov", "edx, 9"),
+            mk(3, 1, "cmove", "eax, edx"), mk(4, 1, "ret", "", true, true)});
+        bool combined = false;
+        for (const auto& statement : conditional.blockStmts[0]) if (statement.sourceVA == 3) {
+            combined = statement.substitutions.roots.size() == 3;
+            CHECK(statement.conditionalSubstitutions);
+            if (statement.conditionalSubstitutions) {
+                const auto& parts = *statement.conditionalSubstitutions;
+                CHECK(parts.condition.roots.size() == 1 && parts.body.roots.size() == 2);
+                if (!parts.condition.roots.empty())
+                    CHECK(conditional.substitutions->events[parts.condition.roots[0] - 1].consumerVA == 1);
+                if (!parts.body.roots.empty())
+                    CHECK(conditional.substitutions->events[parts.body.roots[0] - 1].consumerVA == 3);
+            }
+        }
+        CHECK(combined);
+    }
+    // Raw stack-mutation liveness reads and unchanged names are not substitutions.
+    {
+        const auto raw = analyzeSubstitutions({mk(0, 1, "mov", "rsp, 7"),
+            mk(1, 1, "pop", "rax"), mk(2, 1, "ret", "", true, true)});
+        CHECK(raw.substitutions->events.empty());
+        const auto identity = analyzeSubstitutions({mk(0, 1, "mov", "rcx, rcx"),
+            mk(1, 1, "mov", "rax, rcx"), mk(2, 1, "ret", "", true, true)});
+        for (const auto& event : identity.substitutions->events) if (event.consumerValid)
+            CHECK(event.consumerVA == 2);
+    }
+    // Replacements select the consumed bit slice. A 32-bit write zero-extends,
+    // while a wider stack load and overlapping stores cannot invent unknown bits.
+    {
+        const auto low32 = analyzeSubstitutions({mk(0, 1, "mov", "rax, 0x100000001"),
+            mk(1, 1, "mov", "ebx, eax"), mk(2, 1, "mov", "eax, ebx"), mk(3, 1, "ret", "", true, true)});
+        CHECK(low32.retExpr[0] == "(uint32_t)(0x100000001)");
+        bool narrowed = false;
+        for (const auto& event : low32.substitutions->events) if (event.consumerValid && event.consumerVA == 1) {
+            CHECK(event.replacement == "(uint32_t)(0x100000001)" && event.widthBits == 32);
+            CHECK(event.before.find("uint32_t") != std::string::npos); narrowed = true;
+        }
+        CHECK(narrowed);
+        const auto high8 = analyzeSubstitutions({mk(0, 1, "mov", "eax, 0x1234"),
+            mk(1, 1, "movzx", "eax, ah"), mk(2, 1, "ret", "", true, true)});
+        bool highByte = false;
+        for (const auto& event : high8.substitutions->events) if (event.consumerValid && event.consumerVA == 1) {
+            CHECK(event.replacement == "(uint8_t)((0x1234) >> 8)" && event.widthBits == 8);
+            CHECK(event.before.find(">> 8") != std::string::npos); highByte = true;
+        }
+        CHECK(highByte);
+        const auto zeroExtended = analyzeSubstitutions({mk(0, 1, "mov", "eax, -1"),
+            mk(1, 1, "mov", "rbx, rax"), mk(2, 1, "mov", "rax, rbx"), mk(3, 1, "ret", "", true, true)});
+        CHECK(zeroExtended.retExpr[0] == "0xFFFFFFFF");
+        const auto stackNarrow = analyzeSubstitutions({mk(0, 1, "mov", "rcx, 0x100000001"),
+            mk(1, 1, "mov", "qword ptr [rbp - 8], rcx"), mk(2, 1, "mov", "eax, dword ptr [rbp - 8]"),
+            mk(3, 1, "ret", "", true, true)});
+        CHECK(stackNarrow.retExpr[0].find("(uint32_t)(local_") == 0); // distinct-width memory fact stays unknown
+        for (const auto& instructions : std::vector<std::vector<Instruction>>{
+            {mk(0, 1, "mov", "dword ptr [rbp - 8], 1"), mk(1, 1, "mov", "rax, qword ptr [rbp - 8]"), mk(2, 1, "ret", "", true, true)},
+            {mk(0, 1, "mov", "qword ptr [rbp - 8], 0x1111"), mk(1, 1, "mov", "byte ptr [rbp - 7], 0x22"),
+             mk(2, 1, "mov", "rax, qword ptr [rbp - 8]"), mk(3, 1, "ret", "", true, true)},
+            {mk(0, 1, "mov", "dword ptr [rbp - 8], 1"), mk(1, 1, "mov", "rax, qword ptr [rbp - 8]"),
+             mk(2, 1, "mov", "qword ptr [rbp - 8], 9"), mk(3, 1, "ret", "", true, true)}}) {
+            const auto result = analyzeSubstitutions(instructions);
+            CHECK(result.retExpr[0].find("local_") == 0 || result.retExpr[0].find('v') == 0);
+            for (const auto& event : result.substitutions->events)
+                CHECK(!(event.consumerValid && event.kind == SubstitutionKind::Constant && event.replacement == "1"));
+        }
+        const auto address32 = analyzeSubstitutions({mk(0, 1, "mov", "rax, 0x100000001"),
+            mk(1, 1, "lea", "rbx, [eax + 4]"), mk(2, 1, "mov", "rax, rbx"), mk(3, 1, "ret", "", true, true)});
+        CHECK(address32.retExpr[0].find("(uint32_t)(0x100000001) + 4") != std::string::npos);
+        const auto wrappedAddress = analyzeSubstitutions({mk(0, 1, "mov", "rax, 0xFFFFFFFF"),
+            mk(1, 1, "lea", "rbx, [eax + 4]"), mk(2, 1, "mov", "rax, rbx"), mk(3, 1, "ret", "", true, true)});
+        CHECK(wrappedAddress.retExpr[0].find("(uint32_t)((uint32_t)(0xFFFFFFFF) + 4)") != std::string::npos);
+        const auto divide = analyzeSubstitutions({mk(0, 1, "mov", "ebx, 0x200"),
+            mk(1, 1, "mov", "eax, 0x10"), mk(2, 1, "div", "bh"),
+            mk(3, 1, "movzx", "eax, al"), mk(4, 1, "ret", "", true, true)});
+        size_t snapshots = 0;
+        for (const auto& statement : divide.blockStmts[0]) {
+            if (statement.text.find("local_div_") != 0) continue;
+            ++snapshots;
+            CHECK(statement.substitutions.roots.size() == 1);
+            if (!statement.substitutions.roots.empty()) {
+                const auto& event = divide.substitutions->events[statement.substitutions.roots[0] - 1];
+                const char* expected = statement.text.find("local_div_src_") == 0 ? "(uint8_t)((0x200) >> 8)" :
+                    statement.text.find("local_div_hi_") == 0 ? "(uint8_t)((0x10) >> 8)" : "(uint8_t)(0x10)";
+                CHECK(event.replacement == expected && event.widthBits == 8);
+            }
+        }
+        CHECK(snapshots == 3);
+    }
+
+    // A bounded join must say partial, never claim its retained first source unique.
+    {
+        ControlFlowGraph graph; graph.blocks.resize(kSubstitutionParentLimit + 3);
+        const size_t last = graph.blocks.size() - 1;
+        for (size_t i = 1; i < last; ++i) {
+            graph.blocks[0].succ.push_back(i);
+            graph.blocks[i].insns = {mk(i, 1, "mov", "eax, 7")}; graph.blocks[i].succ = {last};
+        }
+        graph.blocks[last].insns = {mk(1000, 1, "ret", "", true, true)};
+        graph.blocks[last].isReturn = true; graph.blocks[last].transferIndex = 0;
+        const auto result = AnalyzeDataFlow(graph, {}, {}, true, Arch::X64, DecompileABI::Win64);
+        CHECK(result.substitutions->truncated && result.returnSubstitutions[last].truncated);
+        CHECK(result.returnSubstitutions[last].roots.size() == 1);
+        if (!result.returnSubstitutions[last].roots.empty()) {
+            const auto& event = result.substitutions->events[result.returnSubstitutions[last].roots[0] - 1];
+            CHECK(event.alternatives && event.truncated && !event.definitionValid);
+            CHECK(event.parents.size() == kSubstitutionParentLimit);
+        }
+        const std::string operand = "rax, " + std::string(kSubstitutionTextLimit + 1, 'q');
+        const auto clipped = analyzeSubstitutions({mk(0, 1, "mov", operand.c_str()), mk(1, 1, "ret", "", true, true)});
+        CHECK(clipped.substitutions->truncated);
+        for (const auto& event : clipped.substitutions->events) CHECK(event.replacement.size() <= kSubstitutionTextLimit);
     }
 
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }

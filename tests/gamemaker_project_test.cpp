@@ -26,7 +26,7 @@ int main() {
     project.gmlWatches.push_back(object);
     CHECK(project.hasContent());
     const std::string serialized = SerializeProject(project);
-    CHECK(serialized.find("\"version\": 6") != std::string::npos);
+    CHECK(serialized.find("\"version\": 7") != std::string::npos);
     ProjectState loaded;
     CHECK(DeserializeProject(serialized, loaded));
     CHECK(loaded.gmlBreakpoints.size() == 2 && loaded.gmlWatches.size() == 2);
@@ -36,12 +36,12 @@ int main() {
     CHECK(loaded.gmlWatches[1].target.objectIndex == 0);
     CHECK(loaded.gmlWatches[0].target.owner == GmlPauseIdentity{});
     CHECK(SerializeProject(loaded) == serialized);
-    for (int version = 1; version <= 6; ++version) {
+    for (int version = 1; version <= 7; ++version) {
         ProjectState legacy;
         CHECK(DeserializeProject("{\"version\":" + std::to_string(version) + "}", legacy));
         CHECK(legacy.gmlBreakpoints.empty() && legacy.gmlWatches.empty());
     }
-    CHECK(!DeserializeProject("{\"version\":7}", loaded));
+    CHECK(!DeserializeProject("{\"version\":8}", loaded));
 
     json::Value root;
     CHECK(json::Parse(serialized, root));

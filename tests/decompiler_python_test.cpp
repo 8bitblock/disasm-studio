@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -116,6 +117,7 @@ int main(int argc, char** argv) {
     std::string sourceFixture;
     std::string evidenceFixture;
     std::string evidencePlainFixture;
+    std::string widthFixture;
     // ---- (1)+(2) exact translation of a synthetic pseudo-C result ----------
     {
         DecompResult c;
@@ -2887,6 +2889,117 @@ int main(int argc, char** argv) {
         CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
     }
 
+    // C for reconstruction retains distinct expression evidence. Python range
+    // absorbs init/condition/step, while lowering re-emits each at its own site.
+    {
+        auto report = std::make_shared<SubstitutionReport>();
+        report->events.resize(3);
+        auto origin = [&](uint64_t va, SubstitutionId root) {
+            SourceOrigin mapped{va, true, SourceOriginGranularity::Instruction, 3};
+            mapped.substitutionReport = report;
+            mapped.substitutions.roots = {root};
+            return mapped;
+        };
+        for (bool useAfter : {false, true}) {
+            DecompResult c;
+            c.text = std::string("int provenance_loop()\n{\n    i = 0;\n    for (; i < 4; i++) {\n") +
+                "        consume(i);\n    }\n    return " + (useAfter ? "i" : "0") + ";\n}\n";
+            c.lineVA = {0, 0, 0, 10, 14, 10, 24, 0};
+            c.lineOrigins.resize(c.lineVA.size());
+            c.lineOrigins[2] = origin(0, 1);
+            c.lineOrigins[3] = origin(10, 2);
+            c.lineOrigins[3].substitutions.roots.push_back(3);
+            auto parts = std::make_shared<SourceLoopSubstitutions>();
+            parts->condition = origin(10, 2);
+            parts->step = origin(20, 3);
+            c.lineOrigins[3].loopSubstitutions = parts;
+            const auto py = DecompileToPython(c);
+            const auto lines = splitLines(py.text);
+            const int header = lineWith(lines, useAfter ? "while " : "for i in range(4):");
+            CHECK(header >= 0);
+            if (header >= 0) {
+                const auto& evidence = py.lineOrigins[header];
+                CHECK(evidence.substitutionReport == report);
+                CHECK(evidence.substitutions.roots == (useAfter ? std::vector<SubstitutionId>{2} :
+                    std::vector<SubstitutionId>{1, 2, 3}));
+            }
+            const int step = lineWith(lines, "i += 1");
+            CHECK((step >= 0) == useAfter);
+            if (step >= 0) {
+                CHECK(py.lineVA[step] == 20 && py.lineOrigins[step].va == 20);
+                CHECK(py.lineOrigins[step].byteSize == 3);
+                CHECK(py.lineOrigins[step].substitutions.roots == std::vector<SubstitutionId>{3});
+            }
+            if (!useAfter) {
+                const int init = lineWith(lines, "# init: i = 0");
+                CHECK(init >= 0);
+                if (init >= 0) {
+                    CHECK(py.lineOrigins[init].valid && py.lineOrigins[init].va == 0);
+                    CHECK(py.lineOrigins[init].substitutions.roots == std::vector<SubstitutionId>{1});
+                }
+            }
+        }
+        DecompResult c;
+        c.text = "int branch()\n{\n    if (x == 7) goto loc_20;\n    return 0;\n}\n";
+        c.lineVA = {0, 0, 10, 12, 0};
+        c.lineOrigins.resize(c.lineVA.size()); c.lineOrigins[2] = origin(10, 2);
+        const auto py = DecompileToPython(c);
+        const auto lines = splitLines(py.text);
+        const int condition = lineWith(lines, "if x == 7:");
+        const int transfer = lineWith(lines, "goto_label(");
+        CHECK(condition >= 0 && transfer >= 0);
+        if (condition >= 0) CHECK(py.lineOrigins[condition].substitutions.roots == std::vector<SubstitutionId>{2});
+        if (transfer >= 0) CHECK(py.lineOrigins[transfer].substitutions.roots.empty());
+    }
+
+    // Execute the generated Python separately with --emit-width-fixture. These
+    // functions start with real DataFlow input, so masking cannot be supplied by
+    // hand-authored pseudo-C and accidentally hide a wrong operand substitution.
+    {
+        struct ReadWidth { const char* name; const char* value; const char* source; uint64_t mask; unsigned shift; };
+        const ReadWidth cases[] = {
+            {"read_eax", "0x100000001", "eax", 0xffffffffull, 0},
+            {"read_ax", "0x10001", "ax", 0xffffull, 0},
+            {"read_al", "0x101", "al", 0xffull, 0},
+            {"read_ah", "0x1234", "ah", 0xffull, 8},
+        };
+        widthFixture = "def u8(value): return value & 0xff\n"
+                       "def u16(value): return value & 0xffff\n"
+                       "def u32(value): return value & 0xffffffff\n"
+                       "def u64(value): return value & 0xffffffffffffffff\n";
+        for (const auto& test : cases) for (bool copied : {false, true}) {
+            const std::string name = std::string(test.name) + (copied ? "_copy" : "_constant");
+            std::vector<Instruction> instructions;
+            const std::string setup = std::string("rax, ") + (copied ? "rcx" : test.value);
+            instructions.push_back(mk(0, 3, "mov", setup.c_str()));
+            if (std::string(test.source) == "eax") {
+                instructions.push_back(mk(3, 3, "mov", "ebx, eax"));
+                instructions.push_back(mk(6, 3, "mov", "eax, ebx"));
+            } else {
+                const std::string read = std::string("eax, ") + test.source;
+                instructions.push_back(mk(3, 3, "movzx", read.c_str()));
+            }
+            instructions.push_back(mk(instructions.size() * 3, 1, "ret", "", true, true));
+            DecompileOptions options;
+            options.target = {Arch::X64, DecompileABI::Win64};
+            options.nameFor = [name](uint64_t) { return name; };
+            const auto c = DecompileWithMap(buildG(instructions), options);
+            const auto py = DecompileToPython(c);
+            CHECK(py.text.find("def " + name + "(") != std::string::npos);
+            CHECK(py.lineOrigins.size() == splitLines(py.text).size());
+            widthFixture += py.text;
+            if (copied) {
+                widthFixture += "for source_value in (0, 1, 0x100000001, 0x1234, 0xffffffffffffffff, -1):\n";
+                widthFixture += "    assert " + name + "(source_value) == ((source_value >> " +
+                    std::to_string(test.shift) + ") & " + std::to_string(test.mask) + "), '" + name + "'\n";
+            } else {
+                const auto expected = (std::strtoull(test.value, nullptr, 0) >> test.shift) & test.mask;
+                widthFixture += "assert " + name + "() == " + std::to_string(expected) + ", '" + name + "'\n";
+            }
+        }
+        widthFixture += "print('generated Python narrowed constant/copy checks passed')\n";
+    }
+
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }
     // Optional output lets the behavior check execute the actual transformed
     // fixture under Python; the ordinary Core runner continues to use no args.
@@ -2908,6 +3021,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--emit-evidence-plain-fixture") {
         std::printf("%s", evidencePlainFixture.c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--emit-width-fixture") {
+        std::printf("%s", widthFixture.c_str());
         return 0;
     }
     std::printf("decompiler_python_test: all checks passed\n");

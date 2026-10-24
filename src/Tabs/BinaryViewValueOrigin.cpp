@@ -140,7 +140,39 @@ void BinaryViewTab::renderValueOriginInspector(AppContext& ctx) {
                     static_cast<unsigned long long>(result->instructionVA));
         ImGui::TextWrapped("Possible source instructions are highlighted in FILE Assembly. This is static dependency evidence, not an observed runtime value.");
         if (ImGui::SmallButton("Show selected instruction"))
-            navigateToStaticView(ds::ImageVA{result->instructionVA}, DocumentView::Assembly);
+            navigateToStaticView(ImageVA{result->instructionVA}, DocumentView::Assembly);
+        if (!result->dependencies.empty()) {
+            ImGui::SeparatorText("Dependency chain");
+            ImGui::TextWrapped("Read backwards from the selected instruction: each row shows a possible source feeding a consumer. Multiple inputs and alternative control-flow paths remain separate; these rows are not an execution timeline.");
+            if (ui::BeginDataTable("dependency_chain", 3,
+                    ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                    ImVec2(0, 170.0f * theme::UiScale()))) {
+                ImGui::TableSetupColumn("Source");
+                ImGui::TableSetupColumn("Value");
+                ImGui::TableSetupColumn("Used before");
+                ImGui::TableHeadersRow();
+                ImGuiListClipper clip;
+                clip.Begin(static_cast<int>(result->dependencies.size()));
+                while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+                    const auto& edge = result->dependencies[static_cast<size_t>(i)];
+                    ImGui::PushID(i);
+                    ImGui::TableNextRow(); ImGui::TableNextColumn();
+                    char address[48];
+                    std::snprintf(address, sizeof(address), "0x%llX##source", static_cast<unsigned long long>(edge.sourceVA));
+                    if (ImGui::Selectable(address)) navigateToStaticView(ImageVA{edge.sourceVA}, DocumentView::Assembly);
+                    ImGui::TableNextColumn();
+                    const std::string value = ValueOriginDependencyText(edge);
+                    ImGui::TextUnformatted(value.c_str());
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s\nBit numbers refer to the named register storage. Cleared bits are defined by zero extension, not by an earlier register or memory value.", value.c_str());
+                    ImGui::TableNextColumn();
+                    std::snprintf(address, sizeof(address), "0x%llX##consumer", static_cast<unsigned long long>(edge.consumerVA));
+                    if (ImGui::Selectable(address)) navigateToStaticView(ImageVA{edge.consumerVA}, DocumentView::Assembly);
+                    ImGui::PopID();
+                }
+                ui::EndDataTable();
+            }
+        }
         if (!result->sources.empty()) {
             ImGui::Text("Sources (%zu)", result->sources.size());
             ImGui::BeginChild("sources", ImVec2(0, 150.0f * theme::UiScale()), ImGuiChildFlags_Borders);
@@ -159,15 +191,40 @@ void BinaryViewTab::renderValueOriginInspector(AppContext& ctx) {
         if (!result->boundaries.empty()) {
             ImGui::TextColored(theme::col::warn(), "Uncertainty / scope boundaries");
             ImGui::BeginChild("boundaries", ImVec2(0, 135.0f * theme::UiScale()), ImGuiChildFlags_Borders);
-            ImGuiListClipper clip; clip.Begin(static_cast<int>(result->boundaries.size()));
-            while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+            // At most 128 worker-capped boundaries; variable-height recovery
+            // guidance cannot use the single-line clipper used by source rows.
+            for (int i = 0; i < static_cast<int>(result->boundaries.size()); ++i) {
                 const auto& b = result->boundaries[static_cast<size_t>(i)];
                 ImGui::PushID(i);
                 char address[32]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(b.va));
                 if (ImGui::Selectable(address)) navigateToStaticView(ds::ImageVA{b.va}, DocumentView::Assembly);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", b.message.c_str());
-                ImGui::SameLine(); ImGui::TextUnformatted(b.message.c_str());
+                ImGui::SameLine(); ImGui::TextWrapped("%s", b.message.c_str());
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", b.message.c_str());
+                switch (b.kind) {
+                case ValueOriginBoundaryKind::Memory:
+                    ImGui::TextWrapped("Next: inspect this load's address inputs, then pause a matching process to observe its current memory. No historical memory was captured by this analysis.");
+                    if (ImGui::SmallButton("Inspect load")) navigateToStaticView(ImageVA{b.va}, DocumentView::Assembly);
+                    ui::SameLineIfFits(ImGui::CalcTextSize("Memory Tools").x + 24 * theme::UiScale());
+                    if (ImGui::SmallButton("Memory Tools")) ctx.requestedTab = "Memory Tools";
+                    break;
+                case ValueOriginBoundaryKind::Call:
+                    ImGui::TextWrapped("Next: inspect the call, follow its resolved target, or record a paused thread to observe the returned registers. The callee's effects are not assumed.");
+                    if (ImGui::SmallButton("Inspect call")) navigateToStaticView(ImageVA{b.va}, DocumentView::Assembly);
+                    break;
+                case ValueOriginBoundaryKind::Join:
+                    ImGui::TextWrapped("Next: compare incoming paths in Graph. Only a recording can show which path executed for one run.");
+                    if (ImGui::SmallButton("Compare paths")) navigateToStaticView(ImageVA{b.va}, DocumentView::Graph);
+                    break;
+                case ValueOriginBoundaryKind::Incoming:
+                    ImGui::TextWrapped("Next: inspect callers to determine how this input is supplied.");
+                    if (ImGui::SmallButton("Find callers")) startXrefSearch(ctx, b.va, false);
+                    break;
+                default:
+                    ImGui::TextWrapped("Next: inspect the boundary in Assembly and verify unresolved behavior before drawing a conclusion.");
+                    break;
+                }
+                ImGui::Separator();
                 ImGui::PopID();
             }
             ImGui::EndChild();

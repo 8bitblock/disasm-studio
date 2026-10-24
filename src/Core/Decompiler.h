@@ -6,9 +6,8 @@
 // if/else and while/do-while using dominator + immediate-post-dominator
 // analysis and natural-loop detection, lifts each instruction to a C-like
 // statement, and falls back to labelled gotos for irreducible flow (exactly as
-// production decompilers do). This is not a full data-flow decompiler - there
-// is no type recovery or expression propagation - but it produces real,
-// per-binary structured output instead of a fixed template.
+// production decompilers do). A bounded data-flow pre-pass adds inferred types
+// and expression propagation; unsupported semantics remain explicit.
 //
 #include "CFG.h"
 #include "FunctionPrototype.h"
@@ -19,6 +18,8 @@
 #include "TypeSystem.h"
 #include "BehaviorFacts.h"
 #include "DecompileCallContract.h"
+#include "SubstitutionEvidence.h"
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <string>
@@ -151,10 +152,29 @@ enum class SourceOriginGranularity : uint8_t {
     BasicBlock
 };
 
+enum SourceTransformation : uint32_t {
+    SourceDataFlow = 1u << 0,
+    SourceLoopReconstruction = 1u << 1,
+    SourceTemporaryFold = 1u << 2,
+    SourceCounterRename = 1u << 3,
+    SourceConditionGloss = 1u << 4,
+    SourcePythonDisplay = 1u << 5,
+};
+
+struct SourceLoopSubstitutions;
 struct SourceOrigin {
     uint64_t va = 0;
     bool     valid = false;
     SourceOriginGranularity granularity = SourceOriginGranularity::Synthetic;
+    uint64_t byteSize = 0; // exact contiguous decoded extent; zero means unavailable
+    uint32_t transformations = 0; // recorded when the worker applies a pass to this line
+    std::vector<uint64_t> supportingVAs; // bounded additional locations retained by line merges
+    bool supportingLocationsClipped = false;
+    std::string inferredDeclarations; // actual declarations used on this line; bounded, display only
+    std::shared_ptr<const SubstitutionReport> substitutionReport; // one immutable table per function
+    SubstitutionTrace substitutions; // actual substitutions used in this expression
+    std::shared_ptr<const SourceLoopSubstitutions> loopSubstitutions;
+    std::shared_ptr<const ConditionalSubstitutionTrace> conditionalSubstitutions;
 };
 
 // Stable, typed decompiler IR. Value id zero is always invalid. The model is
@@ -345,6 +365,37 @@ struct DecompileCalleeLink {
     // calls share a merged line and therefore the same multi-origin set.
     std::string displayName;
 };
+// A reconstructed C for header combines two expressions. Retain their original
+// evidence so Python's while/step lowering does not attribute each to the other.
+struct SourceLoopSubstitutions {
+    SourceOrigin condition;
+    SourceOrigin step;
+};
+
+inline void MergeSourceEvidence(SourceOrigin& destination, const SourceOrigin& source) {
+    destination.transformations |= source.transformations;
+    destination.supportingLocationsClipped |= source.supportingLocationsClipped;
+    auto add = [&](uint64_t va) {
+        if ((destination.valid && va == destination.va) ||
+            std::find(destination.supportingVAs.begin(), destination.supportingVAs.end(), va) != destination.supportingVAs.end()) return;
+        if (destination.supportingVAs.size() < 8) destination.supportingVAs.push_back(va);
+        else destination.supportingLocationsClipped = true;
+    };
+    if (source.valid) add(source.va);
+    for (uint64_t va : source.supportingVAs) add(va);
+    if (!destination.substitutionReport) destination.substitutionReport = source.substitutionReport;
+    if (destination.substitutionReport == source.substitutionReport)
+        MergeSubstitutionTrace(destination.substitutions, source.substitutions);
+    else if (!source.substitutions.roots.empty() || source.substitutions.truncated)
+        destination.substitutions.truncated = true; // IDs cannot cross function tables
+}
+
+inline bool SourceOriginContains(const SourceOrigin& origin, uint64_t va) {
+    return origin.valid && (va == origin.va ||
+        (origin.granularity == SourceOriginGranularity::BasicBlock && origin.byteSize &&
+         va >= origin.va && va - origin.va < origin.byteSize) ||
+        std::find(origin.supportingVAs.begin(), origin.supportingVAs.end(), va) != origin.supportingVAs.end());
+}
 
 enum class DecompileDiagnosticKind : uint8_t {
     ClippedInput,

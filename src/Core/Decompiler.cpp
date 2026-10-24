@@ -1344,6 +1344,7 @@ static void mergeSourceOrigins(std::vector<SourceOrigin>& destination,
 
 struct Term { enum Kind { Return, NoReturnCall, Uncond, Cond, Fall, External,
                           ExternalFallthrough, Indirect, Switch } kind = Fall; };
+static size_t pyMatchParen(const std::string& s, size_t open);
 
 struct Structurer {
     const ControlFlowGraph& g;
@@ -1355,6 +1356,8 @@ struct Structurer {
         std::string text;
         uint64_t sourceVA = 0;
         SourceOriginGranularity granularity = SourceOriginGranularity::Synthetic;
+        SubstitutionTrace substitutions;
+        std::shared_ptr<const ConditionalSubstitutionTrace> conditionalSubstitutions;
     };
     // Propagation and DCE retain/eliminate the instruction origin with each
     // statement. This keeps deep pseudocode navigation exact, including VA 0.
@@ -1543,7 +1546,8 @@ struct Structurer {
                 for (const DataFlowStatement& s : df_.blockStmts[i])
                     stmts[i].push_back({s.text, s.sourceValid ? s.sourceVA : b.start,
                                         s.sourceValid ? SourceOriginGranularity::Instruction
-                                                      : SourceOriginGranularity::BasicBlock});
+                                                      : SourceOriginGranularity::BasicBlock, s.substitutions,
+                                        s.conditionalSubstitutions});
                 flag[i]  = df_.termFlag[i];
             } else {
                 FlagState fl;
@@ -1794,6 +1798,21 @@ struct Structurer {
         lineOrigins_.push_back({ 0, false, SourceOriginGranularity::Synthetic });
         lineOriginSets_.push_back({});
     }
+    void expressionLine(int depth, const std::string& s, uint64_t va,
+                        const SubstitutionTrace& substitutions,
+                        SourceOriginGranularity granularity = SourceOriginGranularity::Instruction,
+                        std::shared_ptr<const ConditionalSubstitutionTrace> conditionalSubstitutions = {}) {
+        line(depth, s, va, granularity);
+        if (!collecting && deep_) {
+            lineOrigins_.back().substitutionReport = df_.substitutions;
+            lineOrigins_.back().substitutions = substitutions;
+            lineOrigins_.back().conditionalSubstitutions = std::move(conditionalSubstitutions);
+        }
+    }
+    void conditionLine(int n, int depth, const std::string& s) {
+        expressionLine(depth, s, termVA(n),
+            n < static_cast<int>(df_.termSubstitutions.size()) ? df_.termSubstitutions[n] : SubstitutionTrace{});
+    }
     void rawline(const std::string& s, uint64_t va,
                  SourceOriginGranularity granularity = SourceOriginGranularity::Instruction) {
         if (collecting) return;
@@ -1846,7 +1865,7 @@ struct Structurer {
 
     void emitStmts(int n, int depth) {
         for (const LiftedStatement& s : stmts[n])
-            line(depth, s.text, s.sourceVA, s.granularity);
+            expressionLine(depth, s.text, s.sourceVA, s.substitutions, s.granularity, s.conditionalSubstitutions);
     }
 
     void emitFrom(int n, int stop, int depth) {
@@ -1927,7 +1946,8 @@ struct Structurer {
                     // retComment carries "/* = 0x.. */" when the inlined return
                     // expression folded to a constant (display-only suffix).
                     std::string cmt = (n < (int)df_.retComment.size()) ? df_.retComment[n] : std::string();
-                    line(depth, "return " + df_.retExpr[n] + ";" + cmt, tva);
+                    expressionLine(depth, "return " + df_.retExpr[n] + ";" + cmt, tva,
+                        n < static_cast<int>(df_.returnSubstitutions.size()) ? df_.returnSubstitutions[n] : SubstitutionTrace{});
                 } else
                     line(depth, "return;", tva);
                 return -1;
@@ -2134,7 +2154,7 @@ struct Structurer {
                     // else arm.  A one-line guard followed by inline fallthrough is
                     // equivalent in C, but loses that relationship in source-oriented
                     // Python because goto_label() is only an explicit flow placeholder.
-                    line(depth, "if (" + cond + ") {", tva);
+                    conditionLine(n, depth, "if (" + cond + ") {");
                     line(depth + 1, "goto loc_" + std::string(tgt) + ";", tva);
                     line(depth, "}", tva);
                     if (cf >= 0) {
@@ -2171,16 +2191,16 @@ struct Structurer {
                 }
                 std::string at = goTo(ct), af = goTo(cf);
                 if (!at.empty() && !af.empty()) {                 // both branches exit
-                    line(depth, "if (" + cond + ") " + at, tva);
+                    conditionLine(n, depth, "if (" + cond + ") " + at);
                     line(depth, af, tva);
                     return -1;
                 }
                 if (!at.empty()) {                                 // taken exits; fall continues inline
-                    line(depth, "if (" + cond + ") " + at, tva);
+                    conditionLine(n, depth, "if (" + cond + ") " + at);
                     return cf;
                 }
                 if (!af.empty()) {                                 // fallthrough exits; invert
-                    line(depth, "if (" + inverseCondition + ") " + af, tva);
+                    conditionLine(n, depth, "if (" + inverseCondition + ") " + af);
                     return ct;
                 }
                 // Structured if / if-else with a post-dominator join.
@@ -2190,7 +2210,7 @@ struct Structurer {
                     // Bound the then-arm by the else's entry so it can't overrun and
                     // swallow the else / tail, then continue inline from cf. (-1 as the
                     // stop would never match a real block, so the then would run away.)
-                    line(depth, "if (" + cond + ") {", tva);
+                    conditionLine(n, depth, "if (" + cond + ") {");
                     emitFrom(ct, cf, depth + 1);
                     line(depth, "}", tva);
                     return cf;
@@ -2199,12 +2219,12 @@ struct Structurer {
                 bool elseEmpty = (cf == f);
                 if (thenEmpty && elseEmpty) return f;          // condition has no body
                 if (thenEmpty) {                               // invert so the body isn't an empty 'then'
-                    line(depth, "if (" + inverseCondition + ") {", tva);
+                    conditionLine(n, depth, "if (" + inverseCondition + ") {");
                     emitFrom(cf, f, depth + 1);
                     line(depth, "}", tva);
                     return f;
                 }
-                line(depth, "if (" + cond + ") {", tva);
+                conditionLine(n, depth, "if (" + cond + ") {");
                 emitFrom(ct, f, depth + 1);
                 line(depth, "}", tva);
                 if (!elseEmpty) {
@@ -2246,7 +2266,7 @@ struct Structurer {
         loopStack.push_back({ h, follow, posttested ? latch : -1 });
         if (pretested) {
             std::string cond = condString(condMnem[h], flag[h], /*negate=*/!bodyIsTrue);
-            line(depth, "while (" + cond + ") {", termVA(h));
+            conditionLine(h, depth, "while (" + cond + ") {");
             emitFrom(bodyEntry, h, depth + 1);
             line(depth, "}", termVA(h));
             // When the header's taken arm leaves the supplied function, loop
@@ -2394,9 +2414,17 @@ struct Structurer {
             if (s <= i || indentOf(L[s]).size() != ind.size() + 4) continue;
             std::string id, step;
             if (!parseStep(trimd(L[s]), id, step)) continue;
-            if (!wordIn(cond, id)) continue;
+            if (wordCount(cond, id) == 0) continue;
             L[i] = ind + "for (; " + cond + "; " + step + ") {";
             mergeSourceOrigins(S[i], S[s]);
+            auto loopSubstitutions = std::make_shared<SourceLoopSubstitutions>();
+            loopSubstitutions->condition = O[i];
+            loopSubstitutions->step = O[s];
+            loopSubstitutions->condition.loopSubstitutions.reset();
+            loopSubstitutions->step.loopSubstitutions.reset();
+            MergeSourceEvidence(O[i], O[s]);
+            O[i].loopSubstitutions = std::move(loopSubstitutions);
+            O[i].transformations |= SourceLoopReconstruction;
             L.erase(L.begin() + s);
             V.erase(V.begin() + s);
             O.erase(O.begin() + s);
@@ -2412,6 +2440,54 @@ struct Structurer {
     static std::string ind_of(const std::string& l) { size_t i = 0; while (i < l.size() && (l[i] == ' ' || l[i] == '\t')) ++i; return l.substr(0, i); }
     static std::string trim_(const std::string& l) { size_t a = l.find_first_not_of(" \t"); size_t b = l.find_last_not_of(" \t"); return a == std::string::npos ? std::string() : l.substr(a, b - a + 1); }
     static bool identCh(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
+    // Visit actual pseudo-C identifier tokens. Literal contents and comments
+    // are evidence text, not variable uses; preserve them byte-for-byte even
+    // when an escaped quote or comment delimiter appears inside a literal.
+    static bool nextCodeIdentifier(const std::string& text, size_t& scan,
+                                   size_t& begin, size_t& end) {
+        while (scan < text.size()) {
+            if (text[scan] == '\"' || text[scan] == '\'') {
+                const char quote = text[scan++];
+                while (scan < text.size()) {
+                    if (text[scan] == '\\') { scan = std::min(text.size(), scan + 2); continue; }
+                    if (text[scan++] == quote) break;
+                }
+            } else if (text.compare(scan, 2, "//") == 0) {
+                scan = text.size();
+            } else if (text.compare(scan, 2, "/*") == 0) {
+                const size_t close = text.find("*/", scan + 2);
+                scan = close == std::string::npos ? text.size() : close + 2;
+            } else if (identCh(text[scan])) {
+                begin = scan++;
+                while (scan < text.size() && identCh(text[scan])) ++scan;
+                end = scan;
+                if (!std::isdigit(static_cast<unsigned char>(text[begin]))) return true;
+            } else ++scan;
+        }
+        return false;
+    }
+    // Count only code-token uses; quoted/commented occurrences cannot block or
+    // trigger a temporary fold or a friendly-counter rename.
+    static int wordCount(const std::string& hay, const std::string& w) {
+        int n = 0;
+        size_t scan = 0, begin = 0, end = 0;
+        while (nextCodeIdentifier(hay, scan, begin, end))
+            if (end - begin == w.size() && hay.compare(begin, w.size(), w) == 0) ++n;
+        return n;
+    }
+    // Replace code identifiers only; copy all other bytes from the original.
+    static std::string wordReplace(const std::string& s, const std::string& from, const std::string& to) {
+        std::string o; o.reserve(s.size());
+        size_t scan = 0, begin = 0, end = 0, copied = 0;
+        while (nextCodeIdentifier(s, scan, begin, end)) {
+            if (end - begin != from.size() || s.compare(begin, from.size(), from) != 0) continue;
+            o.append(s, copied, begin - copied);
+            o += to;
+            copied = end;
+        }
+        o.append(s, copied, s.size() - copied);
+        return o;
+    }
     // A "vN" temporary (decompiler-minted, safe to rename/fold): 'v' + digits.
     static bool isTempVar(const std::string& id) {
         if (id.size() < 2 || id[0] != 'v') return false;
@@ -2423,7 +2499,7 @@ struct Structurer {
     // `for (; COND; vN++/--/+=)` header) to i / j / k. The pseudo-C lexer limits
     // rewrites to variable identifiers; line count and VA maps are untouched.
     static void prettyNamesPass(
-        std::vector<std::string>& L, std::vector<uint64_t>& V,
+        std::vector<std::string>& L, std::vector<uint64_t>& V, std::vector<SourceOrigin>& O,
         const std::unordered_set<std::string>& reservedIdentifiers,
         const std::unordered_set<std::string>& preservedVariables,
         std::unordered_map<std::string, std::string>& registerNames) {
@@ -2456,7 +2532,9 @@ struct Structurer {
                 ++nextName;
             if (nextName >= std::size(kNames)) break;
             const std::string to = kNames[nextName++];
+            const auto beforeNames = L;
             rewriteCIdentifier(L, counter, to);
+            for (size_t i = 0; i < L.size(); ++i) if (L[i] != beforeNames[i]) O[i].transformations |= SourceCounterRename;
             auto named = registerNames.find(counter);
             if (named != registerNames.end()) {
                 registerNames[to] = named->second; registerNames.erase(counter);
@@ -2482,7 +2560,60 @@ struct Structurer {
     static void foldTempsPass(std::vector<std::string>& L, std::vector<uint64_t>& V,
                               std::vector<SourceOrigin>& O,
                               std::vector<std::vector<SourceOrigin>>& S,
-                              const std::unordered_set<std::string>& reservedIdentifiers) {
+                              const std::unordered_set<std::string>& reservedIdentifiers, SubstitutionReport& report) {
+        size_t retainedText = 0, retainedParents = 0;
+        for (const auto& event : report.events) {
+            retainedText += event.location.size() + event.before.size() + event.replacement.size();
+            retainedParents += event.parents.size();
+        }
+        auto recordFold = [&](SourceOrigin& consumer, const SourceOrigin& definition,
+                              const std::string& before, const std::string& replacement) {
+            SubstitutionTrace trace;
+            trace.truncated = definition.substitutions.truncated;
+            if (report.events.size() >= kSubstitutionEventLimit) {
+                trace.truncated = report.truncated = true;
+                if (report.reason.empty()) report.reason = "Substitution event budget exhausted";
+            } else {
+                SubstitutionEvent event;
+                const bool identifier = !replacement.empty() &&
+                    (std::isalpha(static_cast<unsigned char>(replacement[0])) || replacement[0] == '_') &&
+                    std::all_of(replacement.begin(), replacement.end(), [](char c) { return identCh(c); });
+                char* constantEnd = nullptr;
+                std::strtoull(replacement.c_str(), &constantEnd, 0);
+                const bool constant = constantEnd != replacement.c_str() && *constantEnd == '\0';
+                event.kind = constant ? SubstitutionKind::Constant :
+                    identifier ? SubstitutionKind::Copy : SubstitutionKind::Expression;
+                event.definitionVA = definition.va;
+                event.definitionValid = definition.valid &&
+                    definition.granularity == SourceOriginGranularity::Instruction &&
+                    definition.supportingVAs.empty() && !definition.supportingLocationsClipped;
+                event.consumerVA = consumer.va;
+                event.consumerValid = consumer.valid && consumer.granularity == SourceOriginGranularity::Instruction;
+                event.truncated = trace.truncated;
+                auto retainText = [&](const std::string& text) {
+                    const size_t available = kSubstitutionTotalTextLimit - std::min(retainedText, kSubstitutionTotalTextLimit);
+                    const size_t count = std::min({text.size(), kSubstitutionTextLimit, available});
+                    event.truncated |= count != text.size();
+                    retainedText += count;
+                    return text.substr(0, count);
+                };
+                event.location = retainText(before);
+                event.before = retainText(before);
+                event.replacement = retainText(replacement);
+                const size_t parentCount = std::min({definition.substitutions.roots.size(), kSubstitutionParentLimit,
+                    kSubstitutionTotalParentLimit - std::min(retainedParents, kSubstitutionTotalParentLimit)});
+                event.parents.assign(definition.substitutions.roots.begin(), definition.substitutions.roots.begin() + parentCount);
+                retainedParents += parentCount;
+                event.truncated |= parentCount != definition.substitutions.roots.size();
+                if (event.truncated) {
+                    trace.truncated = report.truncated = true;
+                    if (report.reason.empty()) report.reason = "Substitution presentation evidence clipped";
+                }
+                report.events.push_back(std::move(event));
+                trace.roots.push_back(static_cast<SubstitutionId>(report.events.size()));
+            }
+            MergeSubstitutionTrace(consumer.substitutions, trace);
+        };
         auto rhsHasCall = [](const std::string& rhs) {
             for (size_t k = 0; k + 1 < rhs.size(); ++k)
                 if (rhs[k] == '(' && k > 0 && identCh(rhs[k - 1])) return true;
@@ -2550,6 +2681,9 @@ struct Structurer {
                         std::string E = atomic(rhs1) ? rhs1 : ("(" + rhs1 + ")");
                         L[i] = ind + lhs1 + " = " + E + " " + op2 + " " + rhs2 + ";";
                         mergeSourceOrigins(S[i], S[j]);
+                        recordFold(O[j], O[i], lhs1, rhs1);
+                        MergeSourceEvidence(O[i], O[j]);
+                        O[i].transformations |= SourceTemporaryFold;
                         L.erase(L.begin() + j);
                         V.erase(V.begin() + j);
                         O.erase(O.begin() + j);
@@ -2603,8 +2737,39 @@ struct Structurer {
                         cIdentifierCount(nextLhs, lhs) != 0)
                         lvalueUse = true;
                     if (total == 1 && onJ == 1 && destOk && !lvalueUse) {
+                        if (O[j].loopSubstitutions) {
+                            auto parts = std::make_shared<SourceLoopSubstitutions>(*O[j].loopSubstitutions);
+                            const size_t stepSeparator = L[j].rfind(';');
+                            SourceOrigin& part = stepSeparator != std::string::npos &&
+                                wordCount(L[j].substr(stepSeparator + 1), lhs) ? parts->step : parts->condition;
+                            recordFold(part, O[i], lhs, rhs);
+                            MergeSourceEvidence(part, O[i]);
+                            part.transformations |= SourceTemporaryFold;
+                            // Copy the newly recorded root into the combined C header.
+                            MergeSubstitutionTrace(O[j].substitutions, part.substitutions);
+                            O[j].loopSubstitutions = std::move(parts);
+                        } else if (O[j].conditionalSubstitutions) {
+                            auto parts = std::make_shared<ConditionalSubstitutionTrace>(*O[j].conditionalSubstitutions);
+                            const size_t close = pyMatchParen(L[j], L[j].find('('));
+                            auto& trace = close != std::string::npos && wordCount(L[j].substr(close + 1), lhs) ?
+                                parts->body : parts->condition;
+                            SourceOrigin part = O[j]; part.substitutions = trace;
+                            recordFold(part, O[i], lhs, rhs);
+                            MergeSubstitutionTrace(part.substitutions, O[i].substitutions);
+                            trace = part.substitutions;
+                            MergeSubstitutionTrace(O[j].substitutions, trace);
+                            O[j].conditionalSubstitutions = std::move(parts);
+                        } else {
+                            recordFold(O[j], O[i], lhs, rhs);
+                            // A single-use ternary can move intact into a return
+                            // or assignment; keep its distinct input partitions.
+                            if (O[i].conditionalSubstitutions)
+                                O[j].conditionalSubstitutions = O[i].conditionalSubstitutions;
+                        }
                         L[j] = rewrittenCIdentifierLine(L, tokens, j, lhs, "(" + rhs + ")");
                         mergeSourceOrigins(S[j], S[i]);
+                        MergeSourceEvidence(O[j], O[i]);
+                        O[j].transformations |= SourceTemporaryFold;
                         L.erase(L.begin() + i);
                         V.erase(V.begin() + i);
                         O.erase(O.begin() + i);
@@ -2796,6 +2961,14 @@ struct Structurer {
         emitOwnedScope();
         rawline("}");
         if (deep_) {
+            // Presentation folds append evidence after DataFlow has published its
+            // immutable table. Copy once, retain IDs, then share the final table
+            // among every expression in the returned function.
+            auto substitutions = df_.substitutions ? std::make_shared<SubstitutionReport>(*df_.substitutions)
+                                                  : std::make_shared<SubstitutionReport>();
+            for (auto& origin : lineOrigins_) if (origin.substitutionReport)
+                origin.substitutionReport = substitutions;
+            for (auto& origin : lineOrigins_) if (origin.valid) origin.transformations |= SourceDataFlow;
             const std::unordered_set<std::string> preservedVariables(
                 df_.preservedNames.begin(), df_.preservedNames.end());
             std::unordered_set<std::string> preserved = resolvedDataSymbolIdentifiers_;
@@ -2809,10 +2982,14 @@ struct Structurer {
             const bool foldTemps = legacyRepresentationOptions_ ? opt.foldTemps : high;
             const bool conditionGloss = legacyRepresentationOptions_ ? opt.conditionGloss : high;
             if (prettyNames)
-                prettyNamesPass(lines_, lineVAs_, preserved, preservedVariables, df_.registerNames);
-            if (foldTemps)      foldTempsPass(lines_, lineVAs_, lineOrigins_, lineOriginSets_, preservedVariables);
+                prettyNamesPass(lines_, lineVAs_, lineOrigins_, preserved, preservedVariables, df_.registerNames);
+            if (foldTemps)      foldTempsPass(lines_, lineVAs_, lineOrigins_, lineOriginSets_, preservedVariables, *substitutions);
             if (high) combineNestedConditions();
-            if (conditionGloss) conditionGlossPass(lines_, lineVAs_);
+            if (conditionGloss) {
+                const auto beforeGloss = lines_;
+                conditionGlossPass(lines_, lineVAs_);
+                for (size_t i = 0; i < lines_.size(); ++i) if (lines_[i] != beforeGloss[i]) lineOrigins_[i].transformations |= SourceConditionGloss;
+            }
             // Generated storage names are internal to propagation/structuring.
             // Rename them only after those passes, using exact tokens while
             // preserving strings, authored member identities and every origin.
@@ -2846,6 +3023,58 @@ struct Structurer {
                 }
             }
 
+            // Record declarations actually present in the final pseudo-C. A
+            // token scan skips comments/literals, so quoted names are not type
+            // evidence. Bound each line's display metadata independently.
+            std::unordered_map<std::string, std::string> declarations;
+            for (const auto& lineText : lines_) {
+                const std::string declaration = trim_(lineText);
+                for (const char* prefix : {"int ", "__int64 ", "void *"}) {
+                    if (declaration.rfind(prefix, 0) != 0 || declaration.empty() || declaration.back() != ';') continue;
+                    const std::string name = declaration.substr(std::strlen(prefix), declaration.size() - std::strlen(prefix) - 1);
+                    if (!name.empty() && (std::isalpha(static_cast<unsigned char>(name[0])) || name[0] == '_') &&
+                        std::all_of(name.begin(), name.end(), [](char c) { return identCh(c); }))
+                        declarations.emplace(name, declaration);
+                }
+            }
+            auto attachDeclarations = [&](SourceOrigin& origin, const std::string& text) {
+                std::unordered_set<std::string> seen;
+                for (size_t p = 0; p < text.size();) {
+                    if (text[p] == '\"' || text[p] == '\'') {
+                        const char quote = text[p++];
+                        while (p < text.size()) {
+                            if (text[p] == '\\') { p = std::min(text.size(), p + 2); continue; }
+                            if (text[p++] == quote) break;
+                        }
+                    } else if (text.compare(p, 2, "//") == 0) break;
+                    else if (text.compare(p, 2, "/*") == 0) {
+                        const auto end = text.find("*/", p + 2);
+                        p = end == std::string::npos ? text.size() : end + 2;
+                    } else if (std::isalpha(static_cast<unsigned char>(text[p])) || text[p] == '_') {
+                        const size_t begin = p++;
+                        while (p < text.size() && identCh(text[p])) ++p;
+                        const std::string name = text.substr(begin, p - begin);
+                        const auto found = declarations.find(name);
+                        if (found == declarations.end() || !seen.insert(name).second) continue;
+                        auto& notes = origin.inferredDeclarations;
+                        if (notes.size() + found->second.size() + 1 > 512) break;
+                        if (!notes.empty()) notes += '\n';
+                        notes += found->second;
+                    } else ++p;
+                }
+            };
+            for (size_t i = 0; i < lines_.size(); ++i) {
+                attachDeclarations(lineOrigins_[i], lines_[i]);
+                if (lineOrigins_[i].loopSubstitutions) {
+                    auto parts = std::make_shared<SourceLoopSubstitutions>(*lineOrigins_[i].loopSubstitutions);
+                    const size_t split = lines_[i].rfind(';');
+                    if (split != std::string::npos) {
+                        attachDeclarations(parts->condition, lines_[i].substr(0, split));
+                        attachDeclarations(parts->step, lines_[i].substr(split + 1));
+                    }
+                    lineOrigins_[i].loopSubstitutions = std::move(parts);
+                }
+            }
         }
         restoreResolvedDataSymbols(lines_);
 
@@ -6102,6 +6331,34 @@ size_t EstimateDecompileResultBytes(const DecompResult& result) {
     // Capacities include retained spare storage. Small strings and shared IR
     // may be counted twice deliberately, keeping cache admission conservative.
     // Internal baselines are acyclic; malformed external chains fail closed.
+    std::unordered_set<const SubstitutionReport*> substitutionReports;
+    std::unordered_set<const SourceLoopSubstitutions*> loopEvidence;
+    std::unordered_set<const ConditionalSubstitutionTrace*> conditionalEvidence;
+    auto sourceEvidence = [&](const SourceOrigin& source) {
+        std::vector<const SourceOrigin*> pending{&source};
+        while (!pending.empty()) {
+            const auto& origin = *pending.back(); pending.pop_back();
+            storage(origin.supportingVAs); text(origin.inferredDeclarations);
+            storage(origin.substitutions.roots);
+            if (origin.substitutionReport && substitutionReports.insert(origin.substitutionReport.get()).second) {
+                const auto& report = *origin.substitutionReport;
+                add(sizeof(report)); add(allocationOverhead); text(report.reason); storage(report.events);
+                for (const auto& event : report.events) {
+                    text(event.location); text(event.before); text(event.replacement); storage(event.parents);
+                }
+            }
+            if (origin.loopSubstitutions && loopEvidence.insert(origin.loopSubstitutions.get()).second) {
+                add(sizeof(SourceLoopSubstitutions)); add(allocationOverhead);
+                pending.push_back(&origin.loopSubstitutions->condition);
+                pending.push_back(&origin.loopSubstitutions->step);
+            }
+            if (origin.conditionalSubstitutions && conditionalEvidence.insert(origin.conditionalSubstitutions.get()).second) {
+                add(sizeof(ConditionalSubstitutionTrace)); add(allocationOverhead);
+                storage(origin.conditionalSubstitutions->condition.roots);
+                storage(origin.conditionalSubstitutions->body.roots);
+            }
+        }
+    };
     std::unordered_set<const DecompResult*> visited;
     for (const DecompResult* current = &result; current; current = current->unannotated.get()) {
         if (!visited.insert(current).second) return limit;
@@ -6110,9 +6367,10 @@ size_t EstimateDecompileResultBytes(const DecompResult& result) {
         if (current != &result) add(allocationOverhead);
         text(item.text); text(item.incompleteReason);
         storage(item.lineVA); storage(item.lineOrigins); storage(item.lineOriginSets);
-        for (const auto& origins : item.lineOriginSets) storage(origins);
+        for (const auto& origin : item.lineOrigins) sourceEvidence(origin);
+        for (const auto& origins : item.lineOriginSets) { storage(origins); for (const auto& origin : origins) sourceEvidence(origin); }
         storage(item.tokenRanges);
-        for (const auto& token : item.tokenRanges) { storage(token.origins); storage(token.values); }
+        for (const auto& token : item.tokenRanges) { storage(token.origins); storage(token.values); for (const auto& origin : token.origins) sourceEvidence(origin); }
         storage(item.values);
         for (const auto& value : item.values) {
             text(value.anchor.storage); slice(value.storage);
@@ -6132,7 +6390,7 @@ size_t EstimateDecompileResultBytes(const DecompResult& result) {
             text(branch.condition); text(branch.summary); storage(branch.contributingSources);
         }
         storage(item.calleeLinks);
-        for (const auto& link : item.calleeLinks) text(link.displayName);
+        for (const auto& link : item.calleeLinks) { text(link.displayName); sourceEvidence(link.callSite); }
         storage(item.diagnostics);
         for (const auto& diagnostic : item.diagnostics) text(diagnostic.message);
         add(multiply(item.registerNames.bucket_count(), 2 * sizeof(void*)));
@@ -6348,6 +6606,38 @@ DecompResult DecompileWithMap(const ControlFlowGraph& g, const DecompileOptions&
     }
     if (opt.bindings) ApplyDecompileValueAnnotations(result, opt.bindings->annotations);
     if (opt.cancelled && opt.cancelled()) return stopped();
+    // Preserve actual worker-decoded block extents through display transforms.
+    // The renderer must not guess a block from the next emitted source line:
+    // propagation and dead-code removal may omit many intervening instructions.
+    std::unordered_map<uint64_t, uint64_t> blockSizes, instructionSizes;
+    for (const auto& block : g.blocks) {
+        uint64_t end = block.start;
+        bool contiguous = !block.insns.empty();
+        for (const auto& instruction : block.insns) {
+            const auto [it, unique] = instructionSizes.emplace(instruction.address, instruction.length);
+            if (!unique) it->second = 0;
+            if (!instruction.length || instruction.address != end ||
+                UINT64_MAX - end < instruction.length) contiguous = false;
+            if (contiguous) end += instruction.length;
+        }
+        const auto [it, unique] = blockSizes.emplace(block.start, contiguous ? end - block.start : 0);
+        if (!unique) it->second = 0;
+    }
+    auto setExtent = [&](SourceOrigin& origin) {
+        if (!origin.valid) return;
+        const auto& sizes = origin.granularity == SourceOriginGranularity::BasicBlock ? blockSizes : instructionSizes;
+        const auto found = sizes.find(origin.va);
+        if (found != sizes.end()) origin.byteSize = found->second;
+    };
+    for (auto& origin : result.lineOrigins) {
+        setExtent(origin);
+        if (origin.loopSubstitutions) {
+            auto parts = std::make_shared<SourceLoopSubstitutions>(*origin.loopSubstitutions);
+            setExtent(parts->condition);
+            setExtent(parts->step);
+            origin.loopSubstitutions = std::move(parts);
+        }
+    }
     return result;
 }
 
@@ -6497,6 +6787,29 @@ DecompResult DecompileToPython(const DecompResult& c, const DecompilePythonOptio
         outOrigins.push_back(activeOrigin);
         outOriginSets.push_back(activeOriginSet);
         outSources.push_back(activeSource);
+        outOrigins.back().transformations |= SourcePythonDisplay;
+        // Splitting a C expression may leave a declaration relevant to only one
+        // Python line (notably conditional moves). Keep the actual referenced
+        // names; quoted strings/comments do not establish type evidence.
+        const std::string code = pyCodePart(s);
+        auto& notes = outOrigins.back().inferredDeclarations;
+        if (!code.empty() && !notes.empty()) {
+            std::string retained;
+            for (size_t begin = 0; begin < notes.size();) {
+                const size_t end = notes.find('\n', begin);
+                const std::string declaration = notes.substr(begin, end == std::string::npos ? end : end - begin);
+                const size_t separator = declaration.find_last_of(" *");
+                std::string name = declaration.substr(separator == std::string::npos ? 0 : separator + 1);
+                if (!name.empty() && name.back() == ';') name.pop_back();
+                if (!name.empty() && Structurer::wordCount(code, name)) {
+                    if (!retained.empty()) retained += '\n';
+                    retained += declaration;
+                }
+                if (end == std::string::npos) break;
+                begin = end + 1;
+            }
+            notes = std::move(retained);
+        }
     };
     auto emitStatementsAt = [&](size_t indent, const std::string& statements,
                                 const std::string& comment, uint64_t va) {
@@ -6672,11 +6985,24 @@ DecompResult DecompileToPython(const DecompResult& c, const DecompilePythonOptio
                     emitAt(ind, "# init: " + initText, initVA);
                     activeOrigin = headerOrigin;
                     activeOriginSet = headerOrigins;
+                    MergeSourceEvidence(activeOrigin, initOrigin);
+                    activeOrigin.loopSubstitutions.reset(); // range now owns all three expressions
                     emitAt(ind, "for " + range.variable + " in " + pyRangeCall(start, range) + ":" + cmt, va);
                     stack.push_back({ ind, 1, "", 0, {} });
                 } else {
+                    SourceOrigin stepOrigin = activeOrigin;
+                    uint64_t stepVA = va;
+                    if (activeOrigin.loopSubstitutions) {
+                        const auto parts = activeOrigin.loopSubstitutions;
+                        const uint32_t transformations = activeOrigin.transformations;
+                        activeOrigin = parts->condition;
+                        activeOrigin.transformations |= transformations;
+                        stepOrigin = parts->step;
+                        stepOrigin.transformations |= transformations;
+                        stepVA = stepOrigin.va;
+                    }
                     emitAt(ind, "while " + pyCondition(cond) + ":" + cmt, va);
-                    stack.push_back({ ind, 1, step.empty() ? std::string() : pyStmt(step), va, activeOrigin });
+                    stack.push_back({ ind, 1, step.empty() ? std::string() : pyStmt(step), stepVA, stepOrigin });
                     stack.back().stepOrigins = activeOriginSet;
                 }
             }
@@ -6780,11 +7106,27 @@ DecompResult DecompileToPython(const DecompResult& c, const DecompilePythonOptio
                             emitAt(ind + 4, loop->step, loop->stepVA);
                             activeOrigin = saved;
                             activeOriginSet = savedSet;
+                            activeOrigin.substitutions = {};
+                            activeOrigin.substitutionReport.reset();
+                            activeOrigin.loopSubstitutions.reset();
                             emitAt(ind + 4, "continue" + cmt, va);
                             continue;
                         }
                     }
+                    const auto conditionalParts = activeOrigin.conditionalSubstitutions;
+                    if (conditionalParts) {
+                        activeOrigin.substitutions = conditionalParts->condition;
+                        activeOrigin.conditionalSubstitutions.reset();
+                    }
                     emitAt(ind, "if " + pyCondition(cond) + ":", va);
+                    if (conditionalParts) activeOrigin.substitutions = conditionalParts->body;
+                    // A conditional transfer's child does not repeat the condition.
+                    if (rest == "continue" || rest == "break" || rest.rfind("goto ", 0) == 0) {
+                        activeOrigin.substitutions = {};
+                        activeOrigin.substitutionReport.reset();
+                        activeOrigin.loopSubstitutions.reset();
+                        activeOrigin.conditionalSubstitutions.reset();
+                    }
                     emitStatementsAt(ind + 4, pyStmt(rest), cmt, va);
                     continue;
                 }

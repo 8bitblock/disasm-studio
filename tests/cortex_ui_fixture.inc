@@ -149,9 +149,11 @@ void ds::CortexUiFixtureAccess::checkCortexProductionUi(const std::string& path)
     tab.analyzed_ = true;
     tab.analyzedEngine_ = ctx.staticEngine();
     tab.analyzedArch_ = ctx.staticArch();
+    tab.analyzedDecoder_ = ctx.staticDecoderConfig();
     tab.rep_.headline = "Static Cortex fixture";
     tab.rep_.verdict = "This report contains bounded synthetic evidence for UI verification.";
     tab.rep_.facts = {"Raw", "x64", "Entry 0x0"};
+    tab.rep_.coverage = "2 function summaries; bounded static analysis.";
     CortexBehavior behavior;
     behavior.title = "Network##literal communication";
     behavior.confidence = 0.75f;
@@ -210,6 +212,9 @@ void ds::CortexUiFixtureAccess::checkCortexProductionUi(const std::string& path)
     CHECK(visibleText.find("0x0") != std::string::npos);
     CHECK(visibleText.find("Network##literal communication") != std::string::npos);
     CHECK(visibleText.find("Entry##literal") != std::string::npos);
+    CHECK(visibleText.find("Analysis coverage:") != std::string::npos);
+    CHECK(visibleText.find("Static lead") != std::string::npos);
+    CHECK(visibleText.find("75%") == std::string::npos);
 
     // Evidence is actionable, including valid FILE zero.
     ImGuiWindow* evidence = windowWith("cx_evidence");
@@ -321,6 +326,60 @@ void ds::CortexUiFixtureAccess::checkCortexProductionUi(const std::string& path)
         paint();
         CHECK(ctx.requestedGoto.valid() && ctx.requestedGoto.va() == 0 && ctx.requestedGoto.addressSpace() == DocumentAddressSpace::File);
     } else CHECK(false);
+    // Exact FILE context is consumed without reinterpreting zero as absent.
+    // Evidence links keep FILE navigation and retire with their image/decoder.
+    tab.chat_.clear();
+    CortexQuestionContext instructionContext;
+    instructionContext.scope = CortexScope::Instruction;
+    instructionContext.address = 0;
+    instructionContext.hasAddress = true;
+    instructionContext.functionAddress = 0;
+    instructionContext.hasFunction = true;
+    instructionContext.instructionText = "movzx eax, al";
+    instructionContext.instructionExplanation = "Fixture explanation: zero extends an 8-bit source.";
+    ctx.askCortex(instructionContext, "Explain this instruction");
+    settle(); paint(true);
+    CHECK(!ctx.requestedCortexQuestion);
+    CHECK(tab.questionScope_ == CortexScope::Instruction);
+    CHECK(tab.chat_.size() == 1);
+    CHECK(tab.chat_.back().second.find("zero extends") != std::string::npos);
+    CHECK(tab.chat_.back().detail.evidence.size() == 1);
+    CHECK(tab.chat_.back().detail.evidence.front().address == 0);
+    CHECK(visibleText.find("Selected FILE instruction") != std::string::npos);
+    ImGuiWindow* chatWindow = windowWith("cx_chatlog");
+    CHECK(chatWindow != nullptr);
+    if (chatWindow) {
+        const int zeroIndex = 0;
+        const ImGuiID questionSeed = ImHashData(&zeroIndex, sizeof(zeroIndex), chatWindow->IDStack.back());
+        const ImGuiID linkSeed = ImHashData(&zeroIndex, sizeof(zeroIndex), questionSeed);
+        ctx.requestedGoto = {};
+        ImGui::FocusWindow(chatWindow);
+        ImGui::ActivateItemByID(ImHashStr("FILE:0x0", 0, linkSeed));
+        paint();
+        CHECK(ctx.requestedGoto.valid() && ctx.requestedGoto.va() == 0 && ctx.requestedGoto.addressSpace() == DocumentAddressSpace::File);
+    }
+    submit("Does this instruction read from memory?");
+    CHECK(tab.chat_.size() == 2);
+    CHECK(tab.chat_.back().detail.context == "Selected FILE instruction");
+    CHECK(tab.chat_.back().second.find("zero extends") != std::string::npos);
+    ctx.askCortex(instructionContext, "Must reject stale decoder context");
+    ctx.cortexContextDecoder.byteOrder = ByteOrder::Big;
+    paint();
+    CHECK(!ctx.requestedCortexQuestion && !ctx.cortexContextOwner);
+    CHECK(tab.questionScope_ == CortexScope::Binary && tab.chat_.size() == 2);
+    ctx.askCortex(instructionContext, "Must reject replaced image context");
+    ++ctx.cortexContextOwner.imageGeneration;
+    paint();
+    CHECK(!ctx.requestedCortexQuestion && !ctx.cortexContextOwner);
+    CHECK(tab.chat_.size() == 2);
+
+    // A retired selection cannot turn an explicitly local question into the
+    // retained whole-binary network finding.
+    submit("Does this function use the network?");
+    CHECK(tab.chat_.size() == 3);
+    CHECK(tab.chat_.back().detail.context == "Selected FILE function");
+    CHECK(tab.chat_.back().second.find("No analyzed brief") != std::string::npos);
+    CHECK(tab.chat_.back().detail.evidence.empty());
 
     for (const auto palette : {theme::ThemeId::Midnight, theme::ThemeId::Light, theme::ThemeId::Axiom}) {
         for (const float scale : {1.0f, 1.5f, 2.0f}) {

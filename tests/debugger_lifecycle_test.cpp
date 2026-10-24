@@ -1270,6 +1270,53 @@ struct LifecycleTestAccess {
         debugger.registersOwner_ = present ? DebugPauseIdentity{{17, 19}, 23, 29, 31, debugger.regs_.rip}
                                           : DebugPauseIdentity{};
     }
+    static bool registerObservationFailures(Debugger& debugger) {
+        // Real missing-handle and native context-read refusal paths, without
+        // opening an external target. The synthetic handle is never closed.
+        bool passed = true;
+        const auto original = debugger.snapshot();
+        uint64_t lastRevision = 0;
+        Registers registers; registers.rip = 0; registers.rax = 7;
+        auto recapture = [&] {
+            std::lock_guard lock(debugger.mtx_);
+            debugger.publishRegisterContextLocked(31, registers);
+            passed &= debugger.registerContextCurrentLocked() &&
+                debugger.registerObservationRevision_ > lastRevision;
+            lastRevision = debugger.registerObservationRevision_;
+        };
+        auto unavailable = [&] {
+            const auto snapshot = debugger.snapshot();
+            return !snapshot.registersValid && !snapshot.registerObservationRevision;
+        };
+        { std::lock_guard lock(debugger.mtx_); debugger.registersOwner_ = {}; }
+        recapture();
+        const auto first = debugger.snapshot();
+        { std::lock_guard lock(debugger.mtx_); debugger.publishRegisterContextLocked(31, registers); }
+        passed &= debugger.snapshot().registerObservationRevision == first.registerObservationRevision;
+        debugger.captureContext(31); // missing event-owner handle
+        passed &= unavailable(); recapture();
+        for (bool wow64 : {false, true}) {
+            debugger.isWow64_.store(wow64);
+            debugger.threads_[31] = reinterpret_cast<void*>(uintptr_t{1});
+            debugger.threadHandles_[0].second = reinterpret_cast<void*>(uintptr_t{1});
+            debugger.captureContext(31); // failed Get/Wow64GetThreadContext
+            passed &= unavailable(); recapture();
+            PausedRegisterSnapshot read;
+            auto stale = debugger.snapshot().pauseIdentity(); ++stale.target.sessionGeneration;
+            passed &= !debugger.readPausedRegistersForPause(stale, read);
+            passed &= debugger.snapshot().registerObservationRevision == lastRevision;
+            passed &= !debugger.readPausedRegistersForPause(debugger.snapshot().pauseIdentity(), read);
+            passed &= unavailable(); recapture();
+            debugger.threads_.clear();
+            debugger.threadHandles_[0].second = nullptr;
+            passed &= !debugger.readPausedRegistersForPause(debugger.snapshot().pauseIdentity(), read);
+            passed &= unavailable(); recapture();
+        }
+        debugger.isWow64_.store(original.is32);
+        { std::lock_guard lock(debugger.mtx_);
+          debugger.regs_ = original.regs; debugger.registersOwner_ = original.pauseIdentity(); }
+        return passed;
+    }
 };
 }
 
@@ -1582,6 +1629,8 @@ int main() {
               debugger.snapshot().stopGeneration == 2,
               "distinct Running-to-Paused stops must have monotonic snapshot identity");
         debugger_detail::LifecycleTestAccess::syntheticSession(debugger, true);
+        check(debugger_detail::LifecycleTestAccess::registerObservationFailures(debugger),
+              "unavailable contexts must retire observation authority without reusing a revision");
         check(debugger_detail::LifecycleTestAccess::queueWakesHeldEvent(debugger, [&] {
             (void)debugger.submit(ds::test::HardwareRequest(debugger,{17,19},[](const auto& snapshot) {
                 return ds::test::HardwareCreate(snapshot,RuntimeVA{0x1000});

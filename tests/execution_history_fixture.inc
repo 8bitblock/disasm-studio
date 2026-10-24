@@ -54,6 +54,8 @@ void ds::DebuggerViewUiFixtureAccess::checkExecutionHistoryView() {
     }
     live.state = DbgState::Paused; live.pid = 81; live.sessionGeneration = 9;
     live.registersValid = true;
+    live.controlEpoch = 3; live.stopGeneration = 5; live.registerObservationRevision = 7;
+    live.threads.push_back({82, 0x5000, false, 11});
     live.tid = 82; live.regs.rip = 0x5000;
     live.regs.rax = 0xFEEDFACE;
     view.sync(history);
@@ -76,7 +78,58 @@ void ds::DebuggerViewUiFixtureAccess::checkExecutionHistoryView() {
     CHECK(!view.canStepBack(history));
     view.stepBack(history); CHECK(view.selectedIndex() == 0);
     activate("Forward"); CHECK(view.selectedIndex() == 1);
+    CHECK(visibleText.find("Unknown execution interval") != std::string::npos);
+    CHECK(visibleText.find("Verified recorded debugger step") == std::string::npos);
+    CHECK(visibleText.find("Before") != std::string::npos && visibleText.find("After") != std::string::npos);
+    // Explicit event-owner provenance, never address arithmetic, enables the
+    // stronger explanation. The bytes and values form an INC RAX example.
+    history.entries[1].bytes[0] = 0x48;
+    history.entries[1].bytes[1] = 0xff;
+    history.entries[1].bytes[2] = 0xc0;
+    history.entries[1].byteCount = 3;
+    history.entries[2].regs.rip = history.entries[1].regs.rip + 3;
+    history.entries[2].regs.rsp = history.entries[1].regs.rsp;
+    history.entries[2].fromPreviousSingleStep = true;
+    ++history.revision;
+    paint(); paint();
+    CHECK(visibleText.find("Verified recorded debugger step") != std::string::npos);
+    CHECK(visibleText.find("Observed step: inc rax") != std::string::npos);
+    CHECK(visibleText.find("increment rax by 1 (64-bit); CF is preserved") != std::string::npos);
+    CHECK(visibleText.find("Display explanation only") != std::string::npos);
+    CHECK(visibleText.find("not modeled") != std::string::npos);
+    CHECK(visibleText.find("Historical memory is unavailable") != std::string::npos);
+    CHECK(visibleText.find("Unknown execution interval") == std::string::npos);
+    char captureDirectory[2048]{};
+    const DWORD captureLength = GetEnvironmentVariableA("DS_LEARNING_CAPTURE_DIR", captureDirectory, sizeof(captureDirectory));
+    if (captureLength && captureLength < sizeof(captureDirectory)) {
+        const auto previousTheme = theme::CurrentTheme();
+        const std::filesystem::path directory(captureDirectory);
+        std::filesystem::create_directories(directory);
+        for (const auto palette : {theme::ThemeId::Light, theme::ThemeId::Midnight}) {
+            theme::ApplyTheme(palette);
+            const char* paletteName = palette == theme::ThemeId::Light ? "light" : "midnight";
+            for (const ImVec2 size : {ImVec2(900, 700), ImVec2(1440, 900)}) {
+                for (const bool verified : {false, true}) {
+                    history.entries[2].fromPreviousSingleStep = verified;
+                    ++history.revision;
+                    paint(size, false); paint(size, false);
+                    if (auto* window = ImGui::FindWindowByName("Execution History"))
+                        ImGui::SetScrollY(window, window->ScrollMax.y);
+                    paint(size, false); paint(size, false);
+                    std::string error;
+                    const std::string name = std::string(verified ? "history-step-" : "history-interval-") + paletteName + "-" +
+                        std::to_string(static_cast<int>(size.x)) + ".bmp";
+                    const bool captured = ds::test::captureUiFrame(directory / name, &error);
+                    if (!captured) std::printf("History capture %s: %s\n", name.c_str(), error.c_str());
+                    CHECK(captured);
+                }
+            }
+        }
+        theme::ApplyTheme(previousTheme);
+    }
+    history.entries[2].fromPreviousSingleStep = true;
     activate("Latest"); CHECK(view.selectedIndex() == 3);
+    CHECK(visibleText.find("No later observation") != std::string::npos);
 
     // Live publication follows the tail until the user starts browsing. A
     // repeated RIP does not erase chronological order or the selected state.

@@ -19,6 +19,9 @@ TEST|static_decompile_controller_test|src\Core\StaticDecompileController.cpp src
 TEST|signature_scan_service_test|src\Core\SignatureScanService.cpp src\Core\SigMatch.cpp @Analysis @Binary src\Core\LibraryCode.cpp src\Core\LibraryCodeDatabase.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp
 TEST|live_export_catalog_test|src\Core\LiveExportCatalog.cpp src\Core\Demangle.cpp
 TEST|fuzzy_test|
+TEST|execution_changes_test|
+TEST|instruction_explanation_test|
+TEST|investigation_notebook_test|@Project @Persistence @Binary
 TEST|function_filter_test|
 TEST|behavior_discovery_test|src\Core\BehaviorDiscovery.cpp
 TEST|action_capture_test|src\Core\ActionCapture.cpp

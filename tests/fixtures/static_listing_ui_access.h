@@ -6,6 +6,7 @@
 
 namespace ds {
 struct ListingUiFixtureAccess {
+    static void checkInstructionLearning(const std::string& path);
     static void checkInitialListingAdoption(const std::string& path);
     static void checkDirectByteSearchFileOffsets(const std::string& rawPath);
     static void checkStringByteSearchWorkflow(const std::string& path);
@@ -30,6 +31,7 @@ using Fixture = ds::ListingUiFixtureAccess::Fixture;
 
 namespace ds {
 struct NavigationUiFixtureAccess {
+    static void checkInvestigationGoalNavigation(const std::string& path);
     static void checkStaticFollowWorkflow(const std::string& originalPath);
     static void checkNavigationSignatures();
     static void checkFunctionNavigator(const std::string& path);
@@ -96,6 +98,7 @@ struct GameMakerUiFixtureAccess {
     static void checkGameMakerActions(const std::string& directory);
 };
 struct DecompilerUiFixtureAccess {
+    static void checkSubstitutionEvidenceUi(const std::string& path);
     static void checkNamingEvidenceWorkbench(const std::string& path);
     static void checkNativePersistentTypes(const std::string& path);
     static void checkNativePseudocodeFormatting(const std::string& path);
@@ -117,6 +120,7 @@ struct DebuggerViewUiFixtureAccess {
     static void checkDocumentBreakpointIntent(const std::string& path);
     static void checkFileBreakpointNativeReceipts(const std::string& path);
     static void checkExecutionHistoryView();
+    static void checkRegisterObservationUi(const std::string& path);
     static void checkMemoryValueHints(const std::string& path);
     static void checkTraceWorkflow(const std::string& path);
 };

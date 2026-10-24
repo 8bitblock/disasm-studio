@@ -1,6 +1,7 @@
 #include "BinaryViewTab.h"
 #include "../Ui/Theme.h"
 #include "../Ui/Widgets.h"
+#include "../Ui/PracticeInvestigations.h"
 #include "imgui.h"
 
 #include <algorithm>
@@ -66,6 +67,38 @@ void BinaryViewTab::renderOverview(AppContext& ctx) {
     wrapButton("Bookmarks");
     if (ImGui::Button("Bookmarks")) sideAction(3);
     ImGui::TextDisabled("Ctrl+K searches across the investigation. X on an instruction opens references.");
+
+    if (ImGui::CollapsingHeader("Choose an investigation goal", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::PushID("investigation_goals");
+        if (ImGui::Button("Find code behind a message")) sideAction(2);
+        ImGui::TextWrapped("Search FILE Strings for the visible message, then right-click a match and Find references. Inspect each use; a text match alone does not identify the behavior. Trace related value changes can follow candidate stores.");
+        const Func* selected = staticCursorValid_ && !functionsDirty_ ? funcContaining(staticCursorVA_) : nullptr;
+        const bool canUnderstand = selected && ArchSupportsDecompiler(ctx.staticArch());
+        ImGui::BeginDisabled(!canUnderstand);
+        if (ImGui::Button("Understand this function") && canUnderstand) {
+            navigateToStaticView(ImageVA{selected->address}, DocumentView::Pseudocode);
+        }
+        ImGui::EndDisabled();
+        if (!canUnderstand) ImGui::TextDisabled("Select an analyzed function on an architecture with decompiler support.");
+        if (selected) {
+            wrapButton("Ask Cortex about this function");
+            if (ImGui::Button("Ask Cortex about this function")) {
+                CortexQuestionContext question;
+                question.scope = CortexScope::Function;
+                question.address = selected->address; question.hasAddress = true;
+                question.functionAddress = selected->address; question.hasFunction = true;
+                ctx.askCortex(std::move(question), "Explain this function");
+            }
+        }
+        ImGui::TextWrapped("Compare pseudocode with Assembly, select an expression to inspect its source mapping, then follow calls or trace register origins. Check inferred types and names against the actual instructions.");
+        if (ImGui::Button("Find a changing value")) ctx.requestedTab = "Memory Tools";
+        ImGui::TextWrapped("Choose the intended process in Memory Tools. Scan a known value, change it in the program, then refine with Changed, Increased or Decreased. Recheck the value before investigating candidate storage addresses.");
+        if (ImGui::Button("Investigate network behavior")) ctx.openCrackmeTriage(TriageWorkspaceView::NetworkTrail);
+        ImGui::TextWrapped("Follow static endpoint and API references through Network Trail. Review coverage and unresolved stages. Use Server Watch explicitly on a matching attached target to observe calls; API success alone does not prove the reply was accepted.");
+        ImGui::PopID();
+    }
+
+    if (ImGui::CollapsingHeader("Practice investigations")) ui::RenderPracticeInvestigations(ctx);
 
     if (ImGui::CollapsingHeader("Starting points", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::PushID("overview_starts");
@@ -172,7 +205,7 @@ void BinaryViewTab::renderOverview(AppContext& ctx) {
             const auto* sources = xrefs && import.addressKnown ? xrefs->sources(import.iatVA) : nullptr;
             if (sources) ImGui::TextDisabled("%zu static reference(s)%s", sources->size(), xrefs->complete ? "" : " in a partial index");
             ImGui::BeginDisabled(!import.addressKnown);
-            if (ImGui::SmallButton("References")) startXrefSearch(ctx, import.iatVA, false);
+            if (ImGui::SmallButton("References") && import.addressKnown) startXrefSearch(ctx, import.iatVA, false);
             ImGui::EndDisabled();
             if (!import.addressKnown) {
                 ImGui::SameLine(); ImGui::TextDisabled("Address unresolved");

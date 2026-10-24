@@ -269,6 +269,22 @@ int main() {
     CHECK(ihas(rep.verdict,  "debug"));               // anti-debug note present
     CHECK(has(rep.verdict, "https://license.example/activate")); // ranked triage lead wins
     CHECK(ihas(rep.verdict, "did not contact"));
+    CHECK(ihas(rep.verdict, "execution has not been observed"));
+    CHECK(!ihas(rep.verdict, "only the unpacker"));
+    CHECK(!ihas(rep.verdict, "contains anti-debugging checks"));
+    CHECK(std::none_of(rep.facts.begin(), rep.facts.end(), [](const auto& fact) {
+        return ihas(fact, "Packed: yes");
+    }));
+    {
+        std::vector<Capability> javaLead = {
+            {"Java runtime import", "java", 0.95f, 0, "Imports: JNI_CreateJavaVM", "test", {}, 0, false}
+        };
+        CortexInput javaInput; javaInput.capabilities = &javaLead;
+        const auto javaReport = BuildCortexReport(javaInput);
+        CHECK(ihas(javaReport.verdict, "Static evidence suggests Java-related code"));
+        CHECK(!ihas(javaReport.verdict, "A Java payload is present"));
+        CHECK(!ihas(javaReport.verdict, "real logic is in"));
+    }
 
     // ---- Per-function briefs ----
     if (const CortexFuncBrief* f = funcAt(rep, 0x401000)) {
@@ -453,6 +469,101 @@ int main() {
     CHECK(ihas(AskCortex(rep, in, "explain 0x401a00"), "microsoft x64"));   // convention surfaced
     CHECK(ihas(AskCortex(rep, in, "explain this function sub_401A00"), "reads user input"));
 
+    // Topic intent wins over broad explain/summary wording, with actual links.
+    {
+        const auto network = AnswerCortex(rep, in, "Explain this network behavior");
+        CHECK(ihas(network.text, "license.example"));
+        CHECK(network.text != rep.verdict);
+        CHECK(!network.evidence.empty());
+        CHECK(std::any_of(network.followups.begin(), network.followups.end(), [](const auto& next) {
+            return next.kind == CortexFollowupKind::NetworkTrail;
+        }));
+        CHECK(ihas(AskCortex(rep, in, "tell me about crypto"), "aes"));
+        CHECK(ihas(AskCortex(rep, in, "explain the server return value"), "WinHttpReadData"));
+        CHECK(ihas(AskCortex(rep, in, "explain this startup state"), "remembered-access"));
+        const auto returned = AnswerCortex(rep, in, "Explain the server return value");
+        CHECK(std::any_of(returned.evidence.begin(), returned.evidence.end(), [](const auto& link) {
+            return link.address == 0x401927;
+        }));
+    }
+
+    // Explicit context remains local, including valid FILE zero. A topic request
+    // can expand to binary evidence only with an explicit scope label.
+    {
+        CortexQuestionContext context;
+        context.scope = CortexScope::Instruction;
+        context.address = 0; context.hasAddress = true;
+        context.functionAddress = 0x401A00; context.hasFunction = true;
+        context.instructionText = "movzx eax, al";
+        context.instructionExplanation = "Zero-extends the 8-bit source into the 32-bit destination.";
+        const auto instruction = AnswerCortex(rep, in, "Explain this instruction", context);
+        CHECK(ihas(instruction.text, "zero-extends"));
+        CHECK(instruction.evidence.size() == 1 && instruction.evidence.front().address == 0);
+        CHECK(ihas(instruction.context, "instruction"));
+        CHECK(ihas(instruction.text, "runtime inputs have not been observed"));
+        CHECK(instruction.coverage == rep.coverage);
+        // Topic words in a local question cannot redirect it to an unrelated
+        // whole-binary report. Incidental substrings are not intent keywords.
+        for (const char* question : { "Does this instruction read from memory?",
+                                     "Explain this instruction instead",
+                                     "Explain the selected instruction's flags" }) {
+            const auto local = AnswerCortex(rep, in, question, context);
+            CHECK(ihas(local.text, "zero-extends"));
+            CHECK(local.context == "Selected FILE instruction");
+        }
+        for (const char* question : { "Explain this instead", "Explain the shared state",
+                                     "Explain what remains", "Explain the capital letters" })
+            CHECK(ihas(AnswerCortex(rep, in, question, context).text, "zero-extends"));
+        context.scope = CortexScope::Function;
+        CHECK(ihas(AnswerCortex(rep, in, "Explain this", context).text, "reads user input"));
+        const auto localNetwork = AnswerCortex(rep, in, "Does this function use the network?", context);
+        CHECK(ihas(localNetwork.text, "reads user input"));
+        CHECK(ihas(localNetwork.context, "Function at FILE:"));
+        const auto expanded = AnswerCortex(rep, in, "Explain this network behavior", context);
+        CHECK(ihas(expanded.context, "not restricted to the selection"));
+        context.functionAddress = 0xBAD;
+        CHECK(ihas(AnswerCortex(rep, in, "Explain this function", context).text, "No analyzed brief"));
+        context.scope = CortexScope::Instruction;
+        context.instructionExplanation.clear();
+        CHECK(ihas(AnswerCortex(rep, in, "Explain this", context).text, "no captured explanation"));
+        context.hasAddress = false;
+        CHECK(AnswerCortex(rep, in, "Explain this", context).evidence.empty());
+        context = {};
+        for (const char* question : {"Does this function use the network?",
+                                     "Explain the selected function's cryptography"}) {
+            const auto missing = AnswerCortex(rep, in, question, context);
+            CHECK(ihas(missing.text, "No analyzed brief"));
+            CHECK(missing.context == "Selected FILE function");
+            CHECK(missing.evidence.empty());
+        }
+        CHECK(ihas(AnswerCortex(rep, in, "Explain this function sub_401A00", context).text, "reads user input"));
+    }
+
+    // Short algorithm/API names still work as standalone words and identifiers
+    // with normal punctuation, while common inflections remain recognized.
+    CHECK(ihas(AskCortex(rep, in, "Does it use TEA?"), "cryptographic"));
+    CHECK(ihas(AskCortex(rep, in, "Does it use SHA-256?"), "hash"));
+    CHECK(ihas(AskCortex(rep, in, "Explain networking"), "license.example"));
+    CHECK(ihas(AskCortex(rep, in, "Explain packed code"), "packing/protection"));
+    CHECK(ihas(AskCortex(rep, in, "Show notable functions"), "functions"));
+
+    // Ranking scores never become displayed accuracy. Linked evidence and
+    // bounded analysis coverage are independent, and partial scopes stay clear.
+    {
+        const auto* crypto = behavior(rep, "crypto");
+        CHECK(crypto && std::string(CortexEvidenceStrength(*crypto)) == "Linked static");
+        if (crypto) CHECK(ihas(CortexEvidenceBasis(*crypto), "Execution has not been observed"));
+        CortexBehavior lone;
+        lone.confidence = 1.0f; lone.evidence = "A literal";
+        CHECK(std::string(CortexEvidenceStrength(lone)) == "Static lead");
+        auto partial = triage;
+        partial.completeness.complete = false;
+        partial.completeness.reason = "Candidate function budget reached";
+        CortexInput partialInput = in;
+        partialInput.crackmeTriage = &partial;
+        CHECK(ihas(BuildCortexReport(partialInput).coverage, "Candidate function budget reached"));
+    }
+
     // Confidence is an API contract (0..1), even when an upstream source is bad.
     {
         std::vector<Capability> badCaps = {
@@ -586,9 +697,13 @@ int main() {
     std::string md = RenderCortexMarkdown(rep);
     CHECK(has(md, "# Cortex analysis"));
     CHECK(ihas(md, "AES"));
+    CHECK(!has(md, "%"));
+    CHECK(has(md, "Analysis coverage:"));
     std::string html = RenderCortexHtml(rep);
     CHECK(has(html, "<!doctype html>"));
     CHECK(ihas(html, "AES"));
+    CHECK(has(html, "Evidence strength"));
+    CHECK(!has(html, "90%"));
     {
         CortexReport escaped;
         escaped.headline = "<script>alert('x') & stop</script>";

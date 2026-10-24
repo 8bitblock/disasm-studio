@@ -36,7 +36,7 @@ using DocumentEditCommand = std::variant<SetDocumentComment, SetDocumentName,
 enum class DocumentEditKind { Comments, Names, Bookmarks, Overrides, Annotations, Patches, AnalystMetadata, Breakpoints, Types, GameMaker, Connections };
 enum DocumentEditDomain : uint32_t {
     DocumentComments = 1, DocumentNames = 2, DocumentBookmarks = 4,
-    DocumentOverrides = 8, DocumentPatches = 16, DocumentAlgorithmLabels = 32, DocumentNotes = 64, DocumentWatches = 128, DocumentBreakpoints = 256, DocumentTypes = 512, DocumentValueAnnotations = 1024, DocumentSyntheses = 2048, DocumentGmlBreakpoints = 8192, DocumentGmlWatches = 16384, DocumentConnections = 4096
+    DocumentOverrides = 8, DocumentPatches = 16, DocumentAlgorithmLabels = 32, DocumentNotes = 64, DocumentWatches = 128, DocumentBreakpoints = 256, DocumentTypes = 512, DocumentValueAnnotations = 1024, DocumentSyntheses = 2048, DocumentGmlBreakpoints = 8192, DocumentGmlWatches = 16384, DocumentConnections = 4096, DocumentInvestigations = 32768
 };
 enum class DocumentEditStatus { Applied, Unchanged, Rejected };
 // Metadata history keeps changed values, not a copy of every annotation on
@@ -158,6 +158,8 @@ struct DocumentProjectEdit {
     std::optional<ValueAnnotationChange> valueAnnotationChange;
     struct SynthesisChange { size_t index = 0; std::optional<PjSynthesis> before, after; };
     std::optional<SynthesisChange> synthesisChange;
+    struct NotebookChange { size_t index = 0; std::optional<NotebookEntry> before, after; };
+    std::optional<NotebookChange> notebookChange;
     uint64_t notesGroup = 0, notesGroupRevision = 0;
     std::vector<DocumentTextChange> nameChanges, commentChanges;
     std::vector<DocumentOverrideChange<PjBookmark>> transferBookmarkChanges;

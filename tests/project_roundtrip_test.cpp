@@ -76,7 +76,7 @@ static void checkSchemaMigrations() {
     // Every historical version migrates independently of the domain decoders.
     // Preserve >2^53 coordinates, implicit Ungrouped membership, and sparse raw
     // decoder settings; applying migration again must be an exact fixed point.
-    for (int version = 1; version <= 6; ++version) {
+    for (int version = 1; version <= 7; ++version) {
         const std::string text = "{\"version\":" + std::to_string(version) +
             R"(,"lastCursor":"0xFEDCBA9876543210","rawMapping":{"base":"0x0","entry":"0x0","riscvCompressed":false},"patches":[{"a":"0x10","orig":"90","bytes":"CC")" +
             (version >= 4 ? R"(,"set":"0x0"})" : "}") + "]}";
@@ -121,7 +121,7 @@ static void checkSchemaMigrations() {
         R"({"version":4,"gmlBreakpoints":[]})",
         R"({"version":4,"gmlWatches":[]})",
         R"({"version":5,"valueAnnotations":[]})",
-        R"({"version":7})",
+        R"({"version":8})",
         R"({"version":3.5})",
         R"({"version":4,"patches":[{"a":"0x10","orig":"90","bytes":"CC"}]})",
         R"({"version":6,"names":[{"a":"0x123","v":"new"}],"patches":[{"a":"0x10","orig":"90","bytes":"CC","set":"0x999"}]})",
@@ -224,7 +224,7 @@ int main() {
                                     "breakpoint.hit", "{\"tid\":7}", "2026-06-12T00:00:00Z" });
 
     std::string text = SerializeProject(st);
-    CHECK(text.find("\"version\": 6") != std::string::npos);
+    CHECK(text.find("\"version\": 7") != std::string::npos);
     CHECK(text.find("\"featureBits\": 14") != std::string::npos);
     ProjectState rt;
     CHECK(DeserializeProject(text, rt));
@@ -535,7 +535,7 @@ int main() {
     ProjectState sparseV4;
     CHECK(DeserializeProject("{\"version\":4}", sparseV4));
     CHECK(sparseV4.patchSets.empty() && sparseV4.patches.empty());
-    CHECK(!DeserializeProject("{\"version\":7}", rejected));
+    CHECK(!DeserializeProject("{\"version\":8}", rejected));
     CHECK(!DeserializeProject("{\"version\":3.5}", rejected));
     CHECK(!DeserializeProject("{\"version\":3,\"functionOverrides\":[{\"a\":\"0x0\",\"action\":\"define\",\"size\":\"0x0\"}]}", rejected));
     CHECK(!DeserializeProject("{\"version\":3,\"functionOverrides\":[{\"a\":\"0xFFFFFFFFFFFFFFFF\",\"action\":\"define\",\"size\":\"0x2\"}]}", rejected));
@@ -1178,7 +1178,7 @@ int main() {
         annotated.valueAnnotations = {reused, parameter, first};
         CHECK(annotated.hasContent());
         const std::string serialized = SerializeProject(annotated);
-        CHECK(serialized.find("\"version\": 6") != std::string::npos);
+        CHECK(serialized.find("\"version\": 7") != std::string::npos);
         CHECK(serialized.find("0xF123456789ABCDEF") != std::string::npos);
         ProjectState restored;
         CHECK(DeserializeProject(serialized, restored));
@@ -1192,7 +1192,7 @@ int main() {
         CHECK(SerializeProject(restored) == serialized);
         annotated.reset();
         CHECK(annotated.valueAnnotations.empty() && !annotated.hasContent());
-        for (int version = 1; version <= 6; ++version) {
+        for (int version = 1; version <= 7; ++version) {
             CHECK(DeserializeProject("{\"version\":" + std::to_string(version) + "}", restored));
             CHECK(restored.valueAnnotations.empty());
         }

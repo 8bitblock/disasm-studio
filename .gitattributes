@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Archived source snapshots are verified by their original byte hashes.
+docs/history/2026-09-25-context/** -text -whitespace
+# Documentation byte budgets must not vary with checkout platform.
+docs/current/**/*.md text eol=lf

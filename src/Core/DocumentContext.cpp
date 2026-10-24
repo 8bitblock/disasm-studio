@@ -241,7 +241,7 @@ uint32_t editDomains(DocumentEditKind kind) {
     case DocumentEditKind::Annotations: return DocumentComments | DocumentNames | DocumentBookmarks;
     case DocumentEditKind::Overrides: return DocumentOverrides;
     case DocumentEditKind::Patches: return DocumentPatches;
-    case DocumentEditKind::AnalystMetadata: return DocumentAlgorithmLabels | DocumentNotes | DocumentWatches;
+    case DocumentEditKind::AnalystMetadata: return DocumentAlgorithmLabels | DocumentNotes | DocumentWatches | DocumentInvestigations;
     case DocumentEditKind::Breakpoints: return DocumentBreakpoints;
     case DocumentEditKind::Types: return DocumentTypes;
     case DocumentEditKind::GameMaker: return DocumentGmlBreakpoints | DocumentGmlWatches;

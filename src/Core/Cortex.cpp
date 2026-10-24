@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <map>
 #include <set>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -35,6 +36,28 @@ bool has(const std::string& hay, const char* sub) {
 // Does the lowercased haystack contain any of the given lowercase substrings?
 bool hasAny(const std::string& lowHay, std::initializer_list<const char*> subs) {
     for (const char* s : subs) if (lowHay.find(s) != std::string::npos) return true;
+    return false;
+}
+
+// Question intent uses words/phrases, not evidence-scanning substrings. Short
+// names such as TEA, SHA, API and VM must not match instead/shared/capital/etc.
+bool questionHas(const std::string& question, const char* term) {
+    const std::string_view phrase(term);
+    auto identifier = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+    size_t at = question.find(phrase);
+    while (at != std::string::npos) {
+        const size_t end = at + phrase.size();
+        if ((!at || !identifier(question[at - 1])) &&
+            (end == question.size() || !identifier(question[end]))) return true;
+        at = question.find(phrase, at + 1);
+    }
+    return false;
+}
+
+bool questionHasAny(const std::string& question, std::initializer_list<const char*> terms) {
+    for (const char* term : terms) if (questionHas(question, term)) return true;
     return false;
 }
 
@@ -620,6 +643,19 @@ const ImpRule kImpRules[] = {
 CortexReport BuildCortexReport(const CortexInput& in) {
     CortexReport rep;
     const BinaryFile* bin = in.bin;
+    rep.coverage = std::to_string(in.functions ? in.functions->size() : 0) +
+        " discovered functions; " + std::to_string(in.funcInfo ? in.funcInfo->size() : 0) +
+        " function summaries available. Static passes are bounded; this is not whole-program execution coverage.";
+    if (in.crackmeTriage && !in.crackmeTriage->completeness.complete) {
+        rep.coverage += " Network/authorization coverage is partial.";
+        if (!in.crackmeTriage->completeness.reason.empty())
+            rep.coverage += " " + in.crackmeTriage->completeness.reason;
+    }
+    if (in.crackmeTriage && !in.crackmeTriage->authorization.completeness.complete) {
+        rep.coverage += " Authorization path coverage is partial.";
+        if (!in.crackmeTriage->authorization.completeness.reason.empty())
+            rep.coverage += " " + in.crackmeTriage->authorization.completeness.reason;
+    }
 
     // ---- Behaviour merge: fold every piece of evidence into per-category buckets ----
     std::map<std::string, CortexBehavior> byCat;
@@ -647,6 +683,7 @@ CortexReport BuildCortexReport(const CortexInput& in) {
     if (in.capabilities) {
         for (const Capability& c : *in.capabilities) {
             CortexBehavior& b = bucket(c.category);
+            b.patternEvidence = true;
             b.confidence = std::max(b.confidence, confidence01(c.confidence));
             addEvidence(b, c.detail);
             // Packer/java capability names carry the specific tool ("UPX packer").
@@ -661,11 +698,13 @@ CortexReport BuildCortexReport(const CortexInput& in) {
     // contacted a server or proved runtime argument flow.
     if (in.crackmeTriage && !in.crackmeTriage->endpoints.empty()) {
         CortexBehavior& b = bucket("network");
+        b.literalEvidence = true;
         const std::vector<size_t> ranked = rankedEndpointIndices(*in.crackmeTriage);
         for (size_t rank = 0; rank < ranked.size(); ++rank) {
             const size_t endpointIndex = ranked[rank];
             const CrackmeTriageEndpoint& endpoint =
                 in.crackmeTriage->endpoints[endpointIndex];
+            b.linkedEvidence = b.linkedEvidence || !endpoint.correlationIndices.empty();
             const float confidence = endpoint.confidence == CrackmeTriageConfidence::High
                 ? 0.85f : endpoint.confidence == CrackmeTriageConfidence::Medium ? 0.65f : 0.4f;
             b.confidence = std::max(b.confidence, confidence);
@@ -693,11 +732,13 @@ CortexReport BuildCortexReport(const CortexInput& in) {
     if (in.algorithms) {
         for (const AlgoMatch& a : *in.algorithms) {
             CortexBehavior& b = bucket(a.category);
+            b.patternEvidence = true;
             b.confidence = std::max(b.confidence, confidence01(a.confidence));
             addSpecific(b.specifics, a.name);
             addEvidence(b, a.detail);
             pushAddr(b, a.address, a.addressValid);
             for (const AlgoXref& x : a.referencedBy) {
+                b.linkedEvidence = b.linkedEvidence || x.refInsnValid || x.funcAddressValid;
                 if (x.refInsnValid) pushAddr(b, x.refInsn);
                 else pushAddr(b, x.funcAddress, x.funcAddressValid);
             }
@@ -728,6 +769,7 @@ CortexReport BuildCortexReport(const CortexInput& in) {
             }
             if (hits.empty()) continue;
             CortexBehavior& b = bucket(r.cat);
+            b.importEvidence = true;
             b.confidence = std::max(b.confidence, std::min(0.9f, r.base + 0.05f * (float)(hits.size() - 1)));
             addEvidence(b, "Imports: " + joinList(hits, 10));
             pushAddr(b, addr, addrValid);
@@ -940,15 +982,17 @@ CortexReport BuildCortexReport(const CortexInput& in) {
     std::string v = rep.headline;
     if (packed) {
         auto& b = byCat["packer"];
-        v += " It " + std::string(confWord(b.confidence)) + " " +
-             (b.specifics.empty() ? "is packed" : ("is packed with " + joinList(b.specifics, 2))) +
-             ", so what you see statically is only the unpacker — run it under the debugger to reach the real code.";
+        v += " Static indicators suggest the image may be packed" +
+             (b.specifics.empty() ? std::string() : (" (" + joinList(b.specifics, 2) + ")")) +
+             ". Some payload code may be unavailable to static analysis; inspect the evidence before choosing a runtime check.";
     }
     if (byCat.count("anti-debug")) {
-        v += " It contains anti-debugging checks, so it may behave differently while a debugger is attached.";
+        v += " Static evidence suggests debugger checks; whether they execute or change behavior under a debugger remains unverified.";
     }
     if (isJava) {
-        v += " A Java payload is present — the real logic is in the embedded bytecode; open the JAR/class to analyse it.";
+        v += bin && bin->format() == BinFormat::JavaClass
+            ? " This is Java bytecode; inspect its methods and their call sites."
+            : " Static evidence suggests Java-related code or a launcher; locate a class or JAR before attributing program logic to bytecode.";
     }
     // Prefer the ranked endpoint report over whichever URL happened to appear
     // first in the generic string scan.
@@ -980,7 +1024,7 @@ CortexReport BuildCortexReport(const CortexInput& in) {
                       in.functions->size(), guessedFuncs);
         v += c;
     }
-    rep.verdict = v;
+    rep.verdict = v + " These are static findings; execution has not been observed.";
 
     // ---- Quick facts ----
     if (bin && bin->loaded()) {
@@ -1008,7 +1052,7 @@ CortexReport BuildCortexReport(const CortexInput& in) {
                             (in.crackmeTriage->completeness.complete ? " (complete bounded pass)"
                                                                      : " (partial bounded pass)"));
     }
-    if (packed) rep.facts.push_back("Packed: yes" + (byCat["packer"].specifics.empty() ? std::string() :
+    if (packed) rep.facts.push_back("Packing: static indicators" + (byCat["packer"].specifics.empty() ? std::string() :
                                      " (" + joinList(byCat["packer"].specifics, 2) + ")"));
 
     // ---- Publish behaviours (byCat is no longer read after this) ----
@@ -1043,17 +1087,48 @@ CortexReport BuildCortexReport(const CortexInput& in) {
 
 // ------------------------------------------------------------------ AskCortex ----
 
+const char* CortexEvidenceStrength(const CortexBehavior& behavior) {
+    if (behavior.linkedEvidence) return "Linked static";
+    return behavior.evidence.empty() && behavior.addresses.empty() ? "Unspecified" : "Static lead";
+}
+
+std::string CortexEvidenceBasis(const CortexBehavior& behavior) {
+    std::vector<std::string> sources;
+    if (behavior.importEvidence) sources.push_back("imports");
+    if (behavior.patternEvidence) sources.push_back("static capability or algorithm matches");
+    if (behavior.literalEvidence) sources.push_back("endpoint literals");
+    if (behavior.linkedEvidence) sources.push_back("recorded static references or correlations");
+    std::string result = sources.empty() ? "Based on the evidence listed below."
+        : "Inferred from " + joinList(sources, 4) + ".";
+    return result + " Execution has not been observed. Evidence strength is not measured accuracy.";
+}
+
 namespace {
+
+void addAnswerLink(CortexAnswer* answer, const std::string& label, uint64_t address) {
+    if (!answer || answer->evidence.size() >= 16) return;
+    for (const auto& link : answer->evidence) if (link.address == address) return;
+    answer->evidence.push_back({label, address});
+}
+
+void addFollowup(CortexAnswer* answer, CortexFollowupKind kind,
+                 const char* label, const char* question = "") {
+    if (answer) answer->followups.push_back({kind, label, question});
+}
 
 // Answer for one behaviour category, grounded in the report.
 std::string answerCategory(const CortexReport& rep, const std::string& cat,
-                           const char* yesLead, const char* noLine) {
+                           const char* yesLead, const char* noLine,
+                           CortexAnswer* answer = nullptr) {
     for (const CortexBehavior& b : rep.behaviors) {
         if (b.category != cat) continue;
         std::string a = std::string(yesLead) + " (" + confWord(b.confidence) + "). ";
         if (const CatInfo* ci = catInfo(cat)) a += std::string(ci->explain) + " ";
         if (!b.specifics.empty()) a += "Specifically: " + joinList(b.specifics, 6) + ". ";
         if (!b.evidence.empty()) a += "Evidence: " + b.evidence + ".";
+        a += " " + CortexEvidenceBasis(b);
+        for (const uint64_t address : b.addresses)
+            addAnswerLink(answer, b.title + " evidence", address);
         return a;
     }
     return noLine;
@@ -1075,7 +1150,17 @@ const CortexFuncBrief* findFunctionInQuestion(const CortexReport& rep, const std
     for (const CortexFuncBrief& f : rep.functions) {
         if (f.name.size() < 4) continue;
         std::string ln = lower(f.name);
-        if (qLower.find(ln) != std::string::npos && ln.size() > bestLen) { best = &f; bestLen = ln.size(); }
+        auto isIdentifier = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+        size_t at = qLower.find(ln);
+        while (at != std::string::npos) {
+            const size_t end = at + ln.size();
+            if ((!at || !isIdentifier(qLower[at - 1])) &&
+                (end == qLower.size() || !isIdentifier(qLower[end]))) {
+                if (ln.size() > bestLen) { best = &f; bestLen = ln.size(); }
+                break;
+            }
+            at = qLower.find(ln, at + 1);
+        }
     }
     return best;
 }
@@ -1223,73 +1308,130 @@ std::vector<size_t> MatchCortexBehaviorQuestion(const BehaviorFactReport& report
     return zenChargeAlias(query, alias) ? matchFieldQuestion(report, alias, true) : matches;
 }
 
-std::string AskCortex(const CortexReport& rep, const CortexInput& in, const std::string& question) {
+static std::string answerCortexText(const CortexReport& rep, const CortexInput& in,
+                                   const std::string& question, CortexAnswer* answer,
+                                   const CortexQuestionContext& context) {
     std::string q = lower(question);
-    // Explicit function explanations retain precedence over action tokens in
-    // names such as set_score/add_points, including an exact address request.
-    const CortexFuncBrief* namedFunction = findFunctionInQuestion(rep, q);
-    if (namedFunction && (hasAny(q, {"explain", "function", "what does", "tell me about", "0x"}) ||
-                          q == lower(namedFunction->name))) return functionAnswer(*namedFunction);
-    const auto fieldQuery = parseFieldQuestion(question);
-    const auto fieldMatches = in.behaviorFacts ? MatchCortexBehaviorQuestion(*in.behaviorFacts, question) : std::vector<size_t>{};
-    if (fieldQuery.explicitIntent || !fieldMatches.empty()) {
-        if (fieldMatches.empty()) return "No matching named field operation is established in the current bounded report. "
-            "In Binary View > Types, use Recognize game fields > Scan for a supported layout, or name the relevant object/field and bind it to the function value. Review and apply the metadata, then refresh Cortex. "
-            "A nearby game string alone does not prove what a field does.";
-        std::string answer = "Up to 12 matching decoded field operations (static evidence; names may be analyst supplied):";
-        if (std::any_of(fieldMatches.begin(), fieldMatches.end(), [&](size_t index) {
-            return !fieldSubjectMatches(fieldQuery, in.behaviorFacts->facts[index]);
-        })) answer += "\nQuery alias: 'Zen Ball' refers here to the named zen_charges field. This concerns charge availability and does not prove active-ball state.";
-        for (const size_t index : fieldMatches) {
-            const auto& fact = in.behaviorFacts->facts[index];
-            answer += "\n- " + BehaviorSummary(fact) + " at FILE:" + hex(fact.instructionVA) +
-                " (function " + hex(fact.functionVA) + ").";
-            if (!fact.evidence.empty()) answer += " " + fact.evidence;
+    auto category = [&](const char* cat, const char* yesLead, const char* noLine) {
+        return answerCategory(rep, cat, yesLead, noLine, answer);
+    };
+    auto functionAnswer = [&](const CortexFuncBrief& f) {
+        if (answer) answer->context = "Function at FILE:" + hex(f.address);
+        addAnswerLink(answer, "Inspect function", f.address);
+        addFollowup(answer, CortexFollowupKind::Functions, "Browse function evidence");
+        std::string a = f.name + " @ " + hex(f.address) + " — " + f.brief;
+        if (!f.convention.empty()) a += " Inferred calling convention: " + f.convention + ".";
+        if (!f.basis.empty()) a += " Evidence: " + f.basis + ".";
+        return a + " This is a static interpretation; execution has not been observed.";
+    };
+    auto instructionAnswer = [&]() -> std::string {
+        if (answer) answer->context = "Selected FILE instruction";
+        if (!context.hasAddress)
+            return "Select a FILE instruction and choose Ask Cortex in its inspector.";
+        addAnswerLink(answer, "Inspect instruction", context.address);
+        if (context.hasFunction)
+            addFollowup(answer, CortexFollowupKind::Question, "Explain containing function",
+                ("explain " + hex(context.functionAddress)).c_str());
+        if (context.instructionExplanation.empty())
+            return "The selected instruction has no captured explanation. Return to the instruction inspector to refresh its decoded evidence.";
+        return "FILE:" + hex(context.address) + " " + context.instructionText + "\n" +
+            context.instructionExplanation + "\nThis describes static instruction semantics; runtime inputs have not been observed by Cortex.";
+    };
+    auto selectedFunctionAnswer = [&]() -> std::string {
+        if (answer) answer->context = "Selected FILE function";
+        if (context.hasFunction) {
+            for (const auto& function : rep.functions)
+                if (function.address == context.functionAddress) return functionAnswer(function);
+            addAnswerLink(answer, "Inspect function", context.functionAddress);
         }
-        answer += "\n" + in.behaviorFacts->scope;
-        if (!in.behaviorFacts->complete) answer += " Partial scope; other relevant operations may be missing.";
-        if (fieldQuery.intent == FieldQuestion::Intent::Set || fieldQuery.intent == FieldQuestion::Intent::Decrease)
-            answer += " These operations do not by themselves prove that an ability activates or a shot consumes it.";
-        return answer;
-    }
+        return "No analyzed brief is available for the selected FILE function. Choose a function in Binary View and ask again; the whole-binary summary does not describe that function.";
+    };
+    auto authorization = [&](bool remembered, bool local = false) {
+        addFollowup(answer, CortexFollowupKind::Authorization, "Inspect authorization evidence");
+        if (in.crackmeTriage) for (const auto& flow : in.crackmeTriage->authorization.flows) {
+            if (local && !flow.localInputFlow) continue;
+            if (remembered && !flow.rememberedAccessLinked && !flow.stateReadOperationIndexValid) continue;
+            if (flow.inputLocation.addressValid) addAnswerLink(answer, "Input evidence", flow.inputLocation.address);
+            if (flow.comparisonLocation.addressValid) addAnswerLink(answer, "Comparison evidence", flow.comparisonLocation.address);
+            if (flow.decisionLocation.addressValid) addAnswerLink(answer, "Decision evidence", flow.decisionLocation.address);
+            if (answer && answer->evidence.size() >= 16) break;
+        }
+        return authorizationAnswer(in.crackmeTriage, remembered, local);
+    };
+
+    // An explicit local referent must not silently expand to global findings:
+    // "does this instruction read from memory?" is not a file-I/O question.
+    if (questionHasAny(q, { "this instruction", "selected instruction" })) return instructionAnswer();
+    if (questionHasAny(q, { "this function", "selected function" }) && context.hasFunction)
+        return selectedFunctionAnswer();
 
     // Resolve a named/addressed function before broad intent phrases such as
     // "explain this"; otherwise that question returns the whole-binary verdict.
-    if (namedFunction) return functionAnswer(*namedFunction);
+    if (const CortexFuncBrief* f = findFunctionInQuestion(rep, q)) {
+        return functionAnswer(*f);
+    }
+    // A missing selection is still a local question. Named functions above
+    // remain usable without a captured selection, but topic words must not
+    // turn "does this function use the network?" into whole-image evidence.
+    if (questionHasAny(q, { "this function", "selected function" }))
+        return selectedFunctionAnswer();
+    const auto fieldQuery = parseFieldQuestion(question);
+    const auto fieldMatches = in.behaviorFacts ? MatchCortexBehaviorQuestion(*in.behaviorFacts, question) : std::vector<size_t>{};
+    const bool genericBehaviorTopic = fieldQuery.intent == FieldQuestion::Intent::Any &&
+        questionHasAny(q, {"network", "crypto", "filesystem", "registry", "packing", "injection", "anti-debug"}) &&
+        !questionHasAny(q, {"field", "fields"});
+    if ((fieldQuery.explicitIntent && !genericBehaviorTopic) || !fieldMatches.empty()) {
+        if (fieldMatches.empty()) return "No matching named field operation is established in the current bounded report. "
+            "In Binary View > Types, use Recognize game fields > Scan for a supported layout, or name the relevant object/field and bind it to the function value. Review and apply the metadata, then refresh Cortex. "
+            "A nearby game string alone does not prove what a field does.";
+        std::string response = "Up to 12 matching decoded field operations (static evidence; names may be analyst supplied):";
+        if (std::any_of(fieldMatches.begin(), fieldMatches.end(), [&](size_t index) {
+            return !fieldSubjectMatches(fieldQuery, in.behaviorFacts->facts[index]);
+        })) response += "\nQuery alias: 'Zen Ball' refers here to the named zen_charges field. This concerns charge availability and does not prove active-ball state.";
+        for (const size_t index : fieldMatches) {
+            const auto& fact = in.behaviorFacts->facts[index];
+            addAnswerLink(answer, BehaviorSummary(fact).c_str(), fact.instructionVA);
+            response += "\n- " + BehaviorSummary(fact) + " at FILE:" + hex(fact.instructionVA) +
+                " (function " + hex(fact.functionVA) + ").";
+            if (!fact.evidence.empty()) response += " " + fact.evidence;
+        }
+        response += "\n" + in.behaviorFacts->scope;
+        if (!in.behaviorFacts->complete) response += " Partial scope; other relevant operations may be missing.";
+        if (fieldQuery.intent == FieldQuestion::Intent::Set || fieldQuery.intent == FieldQuestion::Intent::Decrease)
+            response += " These operations do not by themselves prove that an ability activates or a shot consumes it.";
+        return response;
+    }
 
-    // Overview / purpose.
-    if (hasAny(q, { "what does it do", "what is this", "overview", "summary", "purpose",
-                    "explain the", "explain this", "tell me about" }))
-        return rep.verdict;
 
     // Crypto.
-    if (hasAny(q, { "crypto", "encrypt", "decrypt", "cipher", "aes", "rc4", "rsa", "chacha", "xtea", "tea" })) {
-        std::string a = answerCategory(rep, "crypto", "Yes — it contains cryptographic code",
+    if (questionHasAny(q, { "crypto", "cryptography", "cryptographic", "encrypt", "encrypts", "encrypted", "encryption",
+                           "decrypt", "decrypts", "decrypted", "decryption", "cipher", "ciphers", "aes", "rc4", "rsa", "chacha", "chacha20", "xtea", "tea" })) {
+        std::string a = category("crypto", "Static evidence suggests cryptographic capability",
                                        "No cryptographic API calls or known crypto constants were detected.");
         std::string fns = functionsWithTag(rep, "crypto");
         if (!fns.empty()) a += " Crypto-related functions: " + fns + ".";
         return a;
     }
     // Hashing.
-    if (hasAny(q, { "hash", "sha", "md5", "digest", "checksum", "crc" }))
-        return answerCategory(rep, (has(q, "crc") || has(q, "checksum")) ? "checksum" : "hash",
-                              "Yes — it computes hashes/checksums",
+    if (questionHasAny(q, { "hash", "hashes", "hashing", "sha", "sha1", "sha256", "sha512", "md5", "digest", "digests", "checksum", "checksums", "crc", "crc32" }))
+        return category(questionHasAny(q, { "crc", "crc32", "checksum", "checksums" }) ? "checksum" : "hash",
+                              "Static evidence suggests hashing/checksum capability",
                               "No hashing or checksum constants were detected.");
     // Encoding.
-    if (hasAny(q, { "base64", "encode", "encoding" }))
-        return answerCategory(rep, "encoding", "Yes — it encodes/decodes data",
+    if (questionHasAny(q, { "base64", "encode", "encodes", "encoded", "encoding" }))
+        return category("encoding", "Static evidence suggests data encoding/decoding",
                               "No Base64/encoding alphabets were detected.");
     // Return/result questions need the typed contract + downstream-use report,
     // not the broad endpoint summary below.
-    if (hasAny(q, { "remembered access", "remember access", "already valid",
+    if (questionHasAny(q, { "remembered access", "remember access", "already valid",
                     "valid user", "next launch", "subsequent launch",
                     "persisted license", "startup state", "stored license" }))
-        return authorizationAnswer(in.crackmeTriage, true);
-    if (hasAny(q, { "local input", "local check", "password", "serial",
+        return authorization(true);
+    if (questionHasAny(q, { "local input", "local check", "password", "serial",
                     "credential", "credential check", "expected value",
                     "input compared", "input comparison" }))
-        return authorizationAnswer(in.crackmeTriage, false, true);
-    if (hasAny(q, { "accepted or denied", "allow or deny", "allow access",
+        return authorization(false, true);
+    if (questionHasAny(q, { "accepted or denied", "allow or deny", "allow access",
                     "deny access", "decline access", "accepted or declined",
                     "access accepted", "access denied", "access declined",
                     "response accepted", "response denied", "reply accepted",
@@ -1298,83 +1440,100 @@ std::string AskCortex(const CortexReport& rep, const CortexInput& in, const std:
                     "condition met", "access at launch", "launch access",
                     "license decision", "where is it accepted",
                     "where is it denied", "where is it declined" }))
-        return authorizationAnswer(in.crackmeTriage, false);
-    if (hasAny(q, { "server return", "server reply checked", "response checked",
+        return authorization(false);
+    if (questionHasAny(q, { "server return", "server reply checked", "response checked",
                     "reply checked", "return value", "expected return",
                     "request fails", "request fail", "result ignored",
                     "return ignored", "what happens with the result",
                     "what does it return", "done with the return",
-                    "done with this return" }))
+                    "done with this return" })) {
+        addFollowup(answer, CortexFollowupKind::NetworkTrail, "Inspect return-flow evidence");
+        if (in.crackmeTriage) for (const auto& flow : in.crackmeTriage->returnFlows) {
+            if (flow.callsiteValid) addAnswerLink(answer, "Network call", flow.callsite);
+            if (flow.useAddressValid) addAnswerLink(answer, "Return-value use", flow.useAddress);
+            if (flow.decisionAddressValid) addAnswerLink(answer, "Result branch", flow.decisionAddress);
+            if (answer && answer->evidence.size() >= 16) break;
+        }
         return networkReturnFlowAnswer(in.crackmeTriage);
+    }
     // Network.
-    if (hasAny(q, { "network", "socket", "http", "internet", "connect", "url", "download",
-                    "exfil", "c2", "command and control", "server", "endpoint", "reply",
-                    "license", "activation", "validation" })) {
+    if (questionHasAny(q, { "network", "networking", "socket", "sockets", "http", "https", "internet", "connect", "connects", "connecting", "connection", "connections", "url", "urls", "download", "downloads",
+                    "exfil", "exfiltrate", "exfiltration", "c2", "command and control", "server", "servers", "endpoint", "endpoints", "reply", "replies",
+                    "license", "licenses", "activation", "validation" })) {
         std::string a = rankedEndpointAnswer(in.crackmeTriage);
-        const std::string category = answerCategory(
+        const std::string categoryText = answerCategory(
             rep, "network", "Static evidence indicates network communication",
-            "No exact networking APIs or static endpoint trails were detected.");
-        if (!category.empty()) {
+            "No exact networking APIs or static endpoint trails were detected.", answer);
+        addFollowup(answer, CortexFollowupKind::NetworkTrail, "Follow network trail");
+        addFollowup(answer, CortexFollowupKind::Question, "How is the result checked?", "What happens with the result?");
+        if (!categoryText.empty()) {
             if (!a.empty()) a += " ";
-            a += category;
+            a += categoryText;
         }
         std::string fns = functionsWithTag(rep, "network");
         if (!fns.empty()) a += " Networking functions: " + fns + ".";
         return a;
     }
     // Files.
-    if (hasAny(q, { "file", "disk", "read from", "write to", "filesystem" }))
-        return answerCategory(rep, "filesystem", "Yes — it accesses files",
+    if (questionHasAny(q, { "file", "files", "disk", "disks", "read from", "write to", "filesystem" }))
+        return category("filesystem", "Static evidence suggests file access",
                               "No obvious file-I/O APIs were detected.");
     // Registry.
-    if (has(q, "registry") || has(q, "regkey"))
-        return answerCategory(rep, "registry", "Yes — it touches the registry",
+    if (questionHasAny(q, { "registry", "regkey" }))
+        return category("registry", "Static evidence suggests registry access",
                               "No registry APIs were detected.");
     // Packing.
-    if (hasAny(q, { "pack", "unpack", "obfuscat", "protect", "upx", "vmprotect", "themida" }))
-        return answerCategory(rep, "packer", "Yes — the image looks packed/protected",
-                              "No packer section names were detected — the code is probably not packed (but a custom packer can still hide).");
+    if (questionHasAny(q, { "pack", "packed", "packer", "packing", "unpack", "unpacked", "unpacker", "unpacking", "obfuscate", "obfuscated", "obfuscation", "protect", "protection", "protected", "upx", "vmprotect", "themida" }))
+        return category("packer", "Static evidence suggests packing/protection",
+                              "No recognized packer section names were detected; this does not rule out a custom packer.");
     // Injection.
-    if (hasAny(q, { "inject", "hook", "remote thread", "hollow" })) {
-        std::string a = answerCategory(rep, "injection", "Yes — it has process-injection/hooking capability",
+    if (questionHasAny(q, { "inject", "injects", "injected", "injection", "hook", "hooks", "hooking", "remote thread", "hollow", "hollowing" })) {
+        std::string a = category("injection", "Static evidence suggests process-injection/hooking capability",
                                        "No process-injection APIs were detected.");
         std::string fns = functionsWithTag(rep, "inject");
         if (!fns.empty()) a += " Related functions: " + fns + ".";
         return a;
     }
     // Anti-debug / evasion.
-    if (hasAny(q, { "debug", "anti", "vm", "sandbox", "evasion", "evade", "detect" })) {
-        std::string ad = answerCategory(rep, "anti-debug", "Yes — it checks for a debugger", "");
-        std::string ev = answerCategory(rep, "evasion", "It also uses direct syscalls to evade user-mode hooks", "");
+    if (questionHasAny(q, { "debug", "debugger", "debugging", "anti", "vm", "sandbox", "evasion", "evade", "detect", "detection" })) {
+        std::string ad = category("anti-debug", "Static evidence suggests debugger checks", "");
+        std::string ev = category("evasion", "Static evidence suggests direct syscall capability", "");
         std::string a = ad.empty() ? std::string() : ad;
         if (!ev.empty()) a += (a.empty() ? "" : " ") + ev;
         return a.empty() ? "No anti-debugging or evasion signatures were detected." : a;
     }
     // Entry point.
-    if (hasAny(q, { "entry", "entrypoint", "start", "main", "begin" })) {
+    if (questionHasAny(q, { "entry", "entrypoint", "start", "main", "begin" })) {
         for (const CortexFuncBrief& f : rep.functions)
-            if (std::find(f.tags.begin(), f.tags.end(), "entry") != f.tags.end())
+            if (std::find(f.tags.begin(), f.tags.end(), "entry") != f.tags.end()) {
+                addAnswerLink(answer, "Inspect entry", f.address);
                 return "Entry point is " + f.name + " @ " + hex(f.address) + ". " + f.brief;
-        if (in.bin && in.bin->loaded() && in.bin->hasEntryPoint())
+            }
+        if (in.bin && in.bin->loaded() && in.bin->hasEntryPoint()) {
+            addAnswerLink(answer, "Inspect entry", in.bin->entryPointVA());
             return "Entry point is at " + hex(in.bin->entryPointVA()) +
                    " (no discovered function is anchored there).";
+        }
         return "No entry point is available (no binary loaded, or a raw blob).";
     }
     // Strings.
-    if (has(q, "string")) {
+    if (questionHasAny(q, { "string", "strings" })) {
+        addFollowup(answer, CortexFollowupKind::Strings, "Explore FILE strings");
         if (!in.strings || in.strings->empty()) return "No strings were extracted.";
         std::vector<std::string> notable;
         for (const StrResult& s : *in.strings) {
             std::string ls = lower(s.text);
-            if (hasAny(ls, { "http://", "https://", "hkey_", ".dll", ".exe", "\\", "/", "key", "password", "token" }))
+            if (hasAny(ls, { "http://", "https://", "hkey_", ".dll", ".exe", "\\", "/", "key", "password", "token" })) {
                 notable.push_back(s.text.substr(0, 60));
+                addAnswerLink(answer, s.text.substr(0, 48), s.address);
+            }
             if (notable.size() >= 12) break;
         }
         if (notable.empty()) return std::to_string(in.strings->size()) + " strings were extracted; none look especially notable.";
         return "Notable strings: " + joinList(notable, 12) + ".";
     }
     // Imports.
-    if (hasAny(q, { "import", "api", "which dll", "libraries" })) {
+    if (questionHasAny(q, { "import", "imports", "api", "apis", "which dll", "libraries" })) {
         if (!in.bin || !in.bin->loaded() || in.bin->imports().empty())
             return "No imports are available (statically linked, packed, or not a PE).";
         std::map<std::string, int> byDll;
@@ -1386,22 +1545,51 @@ std::string AskCortex(const CortexReport& rep, const CortexInput& in, const std:
         return a + joinList(parts, 10) + ".";
     }
     // Function count / highlights.
-    if (hasAny(q, { "how many function", "function count", "number of function", "notable function",
-                    "interesting function", "important function", "which function" })) {
+    if (questionHasAny(q, { "how many function", "how many functions", "function count", "number of function", "number of functions", "notable function", "notable functions",
+                    "interesting function", "interesting functions", "important function", "important functions", "which function", "which functions" })) {
+        addFollowup(answer, CortexFollowupKind::Functions, "Explore functions");
         std::string a = std::to_string(rep.functions.size()) + " functions. ";
         if (!rep.highlights.empty()) {
             a += "Most notable: ";
             std::vector<std::string> hs;
-            for (const CortexFuncBrief& f : rep.highlights) hs.push_back(f.name + " (" + f.brief + ")");
+            for (const CortexFuncBrief& f : rep.highlights) {
+                hs.push_back(f.name + " (" + f.brief + ")");
+                addAnswerLink(answer, f.name, f.address);
+            }
             a += joinList(hs, 8);
         }
         return a;
     }
 
+    // Specific topics above win over generic wording. Only a generic request
+    // inherits selected context; never present whole-binary findings as local.
+    if (context.scope == CortexScope::Instruction) return instructionAnswer();
+    if (context.scope == CortexScope::Function || questionHasAny(q, { "this function", "selected function" }))
+        return selectedFunctionAnswer();
+    if (questionHasAny(q, { "what does it do", "what is this", "overview", "summary", "purpose",
+                    "explain the", "explain this", "tell me about" }))
+        return rep.verdict;
+
     // Fallback: the verdict plus a hint about what can be asked.
     return rep.verdict +
            "\n\n(Ask about: crypto, hashing, network, files, registry, packing, injection, "
            "anti-debugging, strings, imports, the entry point, a specific function, or notable functions.)";
+}
+
+CortexAnswer AnswerCortex(const CortexReport& rep, const CortexInput& in,
+                          const std::string& question, const CortexQuestionContext& context) {
+    CortexAnswer answer;
+    answer.context = context.scope == CortexScope::Binary ? "Binary FILE evidence"
+        : "Binary FILE evidence for this topic (not restricted to the selection)";
+    answer.coverage = rep.coverage;
+    answer.text = answerCortexText(rep, in, question, &answer, context);
+    if (answer.followups.empty())
+        addFollowup(&answer, CortexFollowupKind::Functions, "Explore supporting functions");
+    return answer;
+}
+
+std::string AskCortex(const CortexReport& rep, const CortexInput& in, const std::string& question) {
+    return AnswerCortex(rep, in, question).text;
 }
 
 // ------------------------------------------------------------ Markdown render ----
@@ -1410,6 +1598,7 @@ std::string RenderCortexMarkdown(const CortexReport& rep) {
     std::string m = "# Cortex analysis\n\n";
     m += "> " + rep.headline + "\n\n";
     if (!rep.verdict.empty()) m += rep.verdict + "\n\n";
+    if (!rep.coverage.empty()) m += "Analysis coverage: " + rep.coverage + "\n\n";
 
     if (!rep.facts.empty()) {
         m += "## Facts\n\n";
@@ -1420,8 +1609,8 @@ std::string RenderCortexMarkdown(const CortexReport& rep) {
     if (!rep.behaviors.empty()) {
         m += "## Behaviours\n\n";
         for (const CortexBehavior& b : rep.behaviors) {
-            char pct[16]; std::snprintf(pct, sizeof(pct), "%d%%", (int)(b.confidence * 100.0f + 0.5f));
-            m += "### " + b.title + "  _(" + pct + ")_\n\n";
+            m += "### " + b.title + "  _(" + CortexEvidenceStrength(b) + ")_\n\n";
+            m += CortexEvidenceBasis(b) + "\n\n";
             if (!b.explanation.empty()) m += b.explanation + "\n\n";
             if (!b.specifics.empty())   m += "- Specifics: " + joinList(b.specifics, 12) + "\n";
             if (!b.evidence.empty())    m += "- Evidence: " + b.evidence + "\n";
@@ -1467,6 +1656,7 @@ std::string RenderCortexHtml(const CortexReport& rep) {
         "</style></head><body><h1>Cortex analysis</h1>";
     if (!rep.headline.empty()) h += "<p class=\"headline\">" + esc(rep.headline) + "</p>";
     if (!rep.verdict.empty()) h += "<p>" + esc(rep.verdict) + "</p>";
+    if (!rep.coverage.empty()) h += "<p>Analysis coverage: " + esc(rep.coverage) + "</p>";
 
     if (!rep.facts.empty()) {
         h += "<h2>Facts</h2><ul>";
@@ -1474,10 +1664,9 @@ std::string RenderCortexHtml(const CortexReport& rep) {
         h += "</ul>";
     }
     if (!rep.behaviors.empty()) {
-        h += "<h2>Behaviours</h2><table><tr><th>Behaviour</th><th>Confidence</th><th>Evidence</th></tr>";
+        h += "<h2>Behaviours</h2><table><tr><th>Behaviour</th><th>Evidence strength</th><th>Evidence</th></tr>";
         for (const CortexBehavior& b : rep.behaviors) {
-            char pct[16]; std::snprintf(pct, sizeof(pct), "%d%%", (int)(confidence01(b.confidence) * 100.0f + 0.5f));
-            std::string detail = b.explanation;
+            std::string detail = b.explanation + " " + CortexEvidenceBasis(b);
             if (!b.specifics.empty()) {
                 if (!detail.empty()) detail += " ";
                 detail += "Specifics: " + joinList(b.specifics, 12) + ".";
@@ -1486,7 +1675,7 @@ std::string RenderCortexHtml(const CortexReport& rep) {
                 if (!detail.empty()) detail += " ";
                 detail += "Evidence: " + b.evidence;
             }
-            h += "<tr><td>" + esc(b.title) + "</td><td>" + pct + "</td><td>" + esc(detail) + "</td></tr>";
+            h += "<tr><td>" + esc(b.title) + "</td><td>" + CortexEvidenceStrength(b) + "</td><td>" + esc(detail) + "</td></tr>";
         }
         h += "</table>";
     }

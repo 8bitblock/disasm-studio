@@ -197,7 +197,7 @@ void Debugger::serviceRegisterCommands(uint64_t controlEpoch, bool eventHeld, co
         report.observedValid = work.mutation.observedValid();
         if (report.observedValid) {
             report.observed = work.mutation.observed(); report.pause = request.pause; report.pause.rip = report.observed.rip;
-            if (!report.contextRepairPending && sameProcess && sameThread) publishRegisterContextLocked(request.thread.tid,report.observed);
+            if (!report.contextRepairPending && sameProcess && sameThread) publishRegisterContextLocked(request.thread.tid,report.observed,true);
         }
         if (report.contextRepairPending || !report.observedValid) registersOwner_ = {};
     };

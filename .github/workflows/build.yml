@@ -9,16 +9,47 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DS_VCPKG_REF: abb6dda5cc32914d2e64d7d72b974dc301d1fc8a
+  VCPKG_DISABLE_METRICS: '1'
+
 jobs:
   windows-build:
     # DisasmStudio targets Visual Studio 2022; avoid the floating windows-latest
     # label (which now follows the VS 2026 Windows 2025 image).
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 240
 
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Select the shared VS 2022 toolchain and vcpkg binary cache
+        id: toolchain
+        shell: pwsh
+        run: |
+          . .\tools\BuildToolchain.ps1
+          $toolchain = Get-DsBuildToolchain
+          "VCPKG_VISUAL_STUDIO_PATH=$($toolchain.VisualStudio)" >> $env:GITHUB_ENV
+          "version=$($toolchain.Version)" >> $env:GITHUB_OUTPUT
+          $binaryCache = Join-Path $env:RUNNER_TEMP 'disasm-vcpkg-binary-cache'
+          New-Item -ItemType Directory -Force $binaryCache | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=$binaryCache" >> $env:GITHUB_ENV
+          "VCPKG_BINARY_SOURCES=clear;files,$binaryCache,readwrite" >> $env:GITHUB_ENV
+          "cache-path=$binaryCache" >> $env:GITHUB_OUTPUT
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.toolchain.outputs.cache-path }}
+          key: vcpkg-${{ runner.os }}-windows-2022-${{ steps.toolchain.outputs.version }}-${{ env.DS_VCPKG_REF }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'triplets/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-windows-2022-${{ steps.toolchain.outputs.version }}-${{ env.DS_VCPKG_REF }}-
 
       # The VS 2022 image's bundled vcpkg is from 2024 and still points at an
       # MSYS2 pkgconf archive that has been retired. Pin a current vcpkg
@@ -27,7 +58,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: microsoft/vcpkg
-          ref: abb6dda5cc32914d2e64d7d72b974dc301d1fc8a
+          ref: ${{ env.DS_VCPKG_REF }}
           path: .vcpkg
           fetch-depth: 1
 
@@ -87,6 +118,13 @@ jobs:
             -VcpkgRoot '.vcpkg' `
             -Verbosity minimal
           if ($LASTEXITCODE) { throw "Release build failed ($LASTEXITCODE)" }
+
+      - name: Save vcpkg binary cache
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.vcpkg-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.toolchain.outputs.cache-path }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
 
       - name: Run declared Core test suite
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

@@ -273,18 +273,34 @@ void ds::DecompilerUiFixtureAccess::checkDecompilerGuidedWorkbench(const std::st
           f.tab->decompDisplay_.values.empty()&&f.tab->staticDecompile_.metadata().owner.decoder==changedDecoder);
     CHECK(valueOwner.setDecoderConfiguration(originalDecoder));install(original);
 
-    // Arm every actual producer allocation. The first complete preparation
-    // leaves the next allocation armed through commit and display retirement.
-    f.ctx.clearStaticProjectHistory();const auto faultBefore=SerializeProject(f.ctx.staticProject());
-    const auto faultRevision=valueOwner.revision();size_t refusalCount=0;bool accepted=false;
+    // Measure the complete producer before sweeping each allocation. Retained
+    // substitution evidence adds per-origin payloads to the preview/result
+    // copies; the former fixed 8,192 cap stopped before current preparation
+    // completed (11,599 allocations with the pinned MSVC toolset).
+    f.ctx.clearStaticProjectHistory();const auto measureBefore=SerializeProject(f.ctx.staticProject());
     const std::string allocationSafeName="allocation_safe_value";
-    for(ptrdiff_t point=0;point<8192&&!accepted;++point) {
+    constexpr ptrdiff_t measurementBudget = 1'000'000;
+    metadataAllocationFailure = measurementBudget;
+    const bool measuredAcceptance = f.tab->saveDecompileValueName(f.ctx, valueId, allocationSafeName);
+    const ptrdiff_t producerAllocations = measurementBudget - metadataAllocationFailure;
+    metadataAllocationFailure = -1;
+    std::printf("Scoped value producer measured: %td allocations, accepted=%d\n", producerAllocations, measuredAcceptance);
+    CHECK(measuredAcceptance && producerAllocations > 25 && producerAllocations < measurementBudget);
+    if (!measuredAcceptance) return;
+    CHECK(f.tab->undoProjectEdit(f.ctx, false));
+    install(original); f.ctx.clearStaticProjectHistory();
+    CHECK(SerializeProject(f.ctx.staticProject()) == measureBefore);
+    const auto faultBefore=SerializeProject(f.ctx.staticProject());
+    const auto faultRevision=valueOwner.revision();size_t refusalCount=0;bool accepted=false;
+    // Arm every measured producer allocation. The first complete preparation
+    // leaves the next allocation armed through commit and display retirement.
+    for(ptrdiff_t point=0;point<=producerAllocations&&!accepted;++point) {
         metadataAllocationFailure=point;const bool result=f.tab->saveDecompileValueName(f.ctx,valueId,allocationSafeName);
         const auto remaining=metadataAllocationFailure;metadataAllocationFailure=-1;
         if(!result){++refusalCount;CHECK(remaining==-1&&SerializeProject(f.ctx.staticProject())==faultBefore&&valueOwner.revision()==faultRevision&&valueOwner.projectUndoCount()==0);}
         else {accepted=true;CHECK(remaining==0&&valueOwner.revision()==faultRevision+1&&valueOwner.projectUndoCount()==1);}
     }
-    CHECK(accepted&&refusalCount>25&&refusalCount<8192);
+    CHECK(accepted&&refusalCount>25&&refusalCount<=static_cast<size_t>(producerAllocations));
     CHECK(!f.tab->decompValid_&&f.tab->decompDisplay_.values.empty()&&f.tab->decompDisplay_.tokenRanges.empty()&&
         !f.tab->decompDisplay_.normalizedIR&&f.tab->decompLines_.empty()&&f.tab->decompLineTokenBegin_.empty());
     CHECK(!f.tab->saveDecompileValueName(f.ctx,valueId,"retired_action"));

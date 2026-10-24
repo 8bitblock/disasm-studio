@@ -1,5 +1,6 @@
 #pragma once
 #include "../Ui/DebuggerCommandReceipt.h"
+#include "../Ui/InvestigationNotebook.h"
 #include "../Core/StaticDecompileController.h"
 #include "../Core/LivePseudocodeController.h"
 #include "../Core/LiveListingController.h"
@@ -33,6 +34,7 @@
 #include "../Core/LivePatchOriginal.h" // session-only live-patch rollback bytes
 #include "../Core/LivePatchWorkflow.h"
 #include "../Core/RegisterEdit.h"      // bounded register value/text editor input
+#include "../Core/ExecutionChanges.h" // session/thread-owned captured register differences
 #include "../Core/Backtrace.h"         // exact paused stack ownership and caller evidence
 #include "../Core/InvestigationIndex.h" // immutable unified-omnibox snapshots
 #include "../Core/BinaryOverview.h" // bounded, evidence-bearing investigation starts
@@ -455,6 +457,8 @@ private:
     // a hovered word token is written to `nextHover` (for next frame's highlight).
     void renderHoverTokens(const char* s, unsigned int col, const std::string& hl, std::string& nextHover);
     void renderPseudocode(AppContext& ctx);
+    void renderPseudocodeExplanation(AppContext& ctx);
+    void renderSubstitutionEvidence(const SourceOrigin& origin);
     void renderDecompiler(AppContext& ctx);   // side-by-side decompiled pseudo-C | synced asm pane
     void renderDecompileGuidedControls(AppContext& ctx);
     void refreshDecompileBindings(AppContext& ctx, uint64_t functionVA);
@@ -906,6 +910,10 @@ private:
     bool submitExperimentRegisterWrite(AppContext& ctx, const DbgSnapshot& snapshot,
         std::optional<AuthorizationExperimentRegisterWrite> plan);
     void pumpRegisterCommand(AppContext& ctx);
+    ui::NotebookUiState notebookUi_;
+    RegisterObservationState registerObservation_;
+    void renderRegisterChangeTooltip(const DbgSnapshot& snapshot,
+        uint64_t Registers::*field, const char* interaction) const;
     bool      regEditFocus_ = false;
     bool      focusRegistersTab_ = false; // compact register-box edit handoff
     bool      focusBreakpointsTab_ = false;
@@ -1130,6 +1138,17 @@ private:
     void observeDecompSourceSelection(uint64_t va, bool valid);
     int decompSourceScrollLine() const;
 
+    int                      decompExplanationLine_ = -1;
+    SourceOrigin             decompHoverOrigin_;
+    uint64_t                 decompAssemblyPreviewVA_ = 0;
+    bool                     decompAssemblyPreviewValid_ = false;
+    std::shared_ptr<const SubstitutionReport> decompSubstitutionReport_;
+    std::vector<SubstitutionId> decompSubstitutionRoots_;
+    std::vector<SubstitutionId> decompSubstitutionRows_;
+    SubstitutionId           decompSubstitutionSelected_ = 0;
+    bool                     decompSubstitutionScroll_ = false;
+    bool                     decompSubstitutionIncomplete_ = false;
+    bool                     decompSubstitutionCycle_ = false;
     bool                     decompComplete_ = true;
     std::string              decompIncompleteReason_;
     std::vector<DecompileDiagnostic> decompDiagnostics_;

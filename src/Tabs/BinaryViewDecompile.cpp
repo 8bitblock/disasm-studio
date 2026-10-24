@@ -35,9 +35,8 @@ bool includesAddress(const std::vector<uint64_t>& addresses, uint64_t va) {
 bool lineHasAddress(const DecompResult& result, size_t line, uint64_t va) {
     if (line < result.lineOriginSets.size())
         for (const auto& origin : result.lineOriginSets[line])
-            if (origin.valid && origin.va == va) return true;
-    return line < result.lineOrigins.size() && result.lineOrigins[line].valid &&
-           result.lineOrigins[line].va == va;
+            if (SourceOriginContains(origin, va)) return true;
+    return line < result.lineOrigins.size() && SourceOriginContains(result.lineOrigins[line], va);
 }
 std::vector<uint64_t> lineAddresses(const DecompResult& result, size_t line) {
     std::vector<uint64_t> addresses;
@@ -284,6 +283,7 @@ void BinaryViewTab::renderDecompileSource(AppContext& ctx, bool lineNumbers) {
         if (delta) {
             decompSelectedLine_ = std::clamp(decompSelectedLine_ + delta, 0, static_cast<int>(decompLines_.size()) - 1);
             decompScrollLine_ = decompSelectedLine_;
+            decompExplanationLine_ = decompSelectedLine_;
             decompSelectedValue_ = 0;
             decompHighlightOrigins_ = lineAddresses(decompDisplay_, static_cast<size_t>(decompSelectedLine_));
             const auto origin = static_cast<size_t>(decompSelectedLine_) < decompLineOrigins_.size()
@@ -292,6 +292,7 @@ void BinaryViewTab::renderDecompileSource(AppContext& ctx, bool lineNumbers) {
         }
     }
     std::vector<uint64_t> hovered;
+    SourceOrigin hoveredOrigin;
     ImGuiListClipper clip;
     clip.Begin(static_cast<int>(decompLines_.size()), rowHeight);
     while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
@@ -352,6 +353,7 @@ void BinaryViewTab::renderDecompileSource(AppContext& ctx, bool lineNumbers) {
         else if (offset < line.size())
             draw->AddText(ImVec2(x, position.y), ImGui::GetColorU32(ImGuiCol_Text), line.data() + offset, line.data() + line.size());
         if (rowHovered) {
+            hoveredOrigin = origin;
             if (static_cast<size_t>(i) < decompDisplay_.lineOriginSets.size())
                 for (const auto& source : decompDisplay_.lineOriginSets[i]) addOrigin(hovered, source);
             else addOrigin(hovered, origin);
@@ -367,6 +369,9 @@ void BinaryViewTab::renderDecompileSource(AppContext& ctx, bool lineNumbers) {
         }
         if (clicked) {
             decompSelectedLine_ = i;
+            decompExplanationLine_ = i;
+            decompAssemblyPreviewVA_ = origin.va;
+            decompAssemblyPreviewValid_ = origin.valid;
             if (mouseActivated && ctx.decompilerGuided && hit && hit->values.size() == 1)
                 selectDecompileValue(ctx, hit->values.front().valueId);
             else { decompSelectedValue_ = 0; decompHighlightOrigins_ = lineAddresses(decompDisplay_, i); }
@@ -387,12 +392,14 @@ void BinaryViewTab::renderDecompileSource(AppContext& ctx, bool lineNumbers) {
             }
             const auto* contextValue = findValue(decompDisplay_, decompContextValue_);
             if (ImGui::MenuItem("Copy line")) ImGui::SetClipboardText(line.c_str());
+            if (ImGui::MenuItem("Explain this statement")) decompExplanationLine_ = i;
             const bool nameValue = contextValue && ImGui::MenuItem("Name this value...", nullptr, false, contextValue->aliasEligible);
             const bool showEvidence = contextValue && ImGui::MenuItem("Show name evidence");
             if (nameValue || showEvidence) {
                 ctx.decompilerGuided = true; ctx.workbenchPrefsDirty = true;
                 selectDecompileValue(ctx, decompContextValue_);
                 decompSelectedLine_ = i;
+                decompExplanationLine_ = i;
                 decompFocusValueName_ = nameValue;
             }
             if (contextValue && ImGui::MenuItem("Reset name", nullptr, false, contextValue->analystNamed && contextValue->aliasEligible)) {
@@ -417,8 +424,12 @@ void BinaryViewTab::renderDecompileSource(AppContext& ctx, bool lineNumbers) {
     uniqueAddresses(hovered);
     if (ImGui::IsWindowHovered()) {
         decompHoverOrigins_ = std::move(hovered);
+        decompHoverOrigin_ = std::move(hoveredOrigin);
         decompHoverUpdatedFrame_ = ImGui::GetFrameCount();
-    } else if (mainView_ != 6) decompHoverOrigins_.clear();
+    } else if (mainView_ != 6) {
+        decompHoverOrigins_.clear();
+        decompHoverOrigin_ = {};
+    }
 }
 
 void BinaryViewTab::renderDecompileAssembly(AppContext& ctx) {
@@ -456,7 +467,9 @@ void BinaryViewTab::renderDecompileAssembly(AppContext& ctx) {
         const bool current = (cursorLive_ ? staticCursorValid_ && staticCursorVA_ == instruction.address : cursorValid_ && cursorVA_ == instruction.address);
         const ImVec2 position = ImGui::GetCursorScreenPos();
         const float width = (std::max)(ImGui::GetContentRegionAvail().x, ImGui::CalcTextSize(text.c_str()).x);
-        if (includesAddress(decompHighlightOrigins_, instruction.address) || includesAddress(decompHoverOrigins_, instruction.address)) {
+        if (includesAddress(decompHighlightOrigins_, instruction.address) || includesAddress(decompHoverOrigins_, instruction.address) ||
+            (decompSelectedValue_ == 0 && decompSelectedLine_ >= 0 && lineHasAddress(decompDisplay_, decompSelectedLine_, instruction.address)) ||
+            SourceOriginContains(decompHoverOrigin_, instruction.address)) {
             ImVec4 color = theme::col::accent(); color.w = 0.18f;
             ImGui::GetWindowDrawList()->AddRectFilled(position, ImVec2(position.x + width, position.y + rowHeight), ImGui::GetColorU32(color));
         }
@@ -477,6 +490,7 @@ void BinaryViewTab::renderDecompileAssembly(AppContext& ctx) {
                         decompSelectedLine_ = decompScrollLine_ = static_cast<int>(line); break;
                     }
             }
+            decompExplanationLine_ = decompSelectedLine_;
         }
         if (ImGui::IsItemHovered()) {
             hovered.push_back(instruction.address);
@@ -506,9 +520,13 @@ void BinaryViewTab::renderDecompileAssembly(AppContext& ctx) {
     }
     if (ImGui::IsWindowHovered()) {
         decompHoverOrigins_ = std::move(hovered);
+        decompHoverOrigin_ = {};
         decompHoverUpdatedFrame_ = ImGui::GetFrameCount();
     }
-    if (decompHoverUpdatedFrame_ != ImGui::GetFrameCount()) decompHoverOrigins_.clear();
+    if (decompHoverUpdatedFrame_ != ImGui::GetFrameCount()) {
+        decompHoverOrigins_.clear();
+        decompHoverOrigin_ = {};
+    }
     ImGui::EndChild();
     ui::PopMono();
 }

@@ -3041,14 +3041,18 @@ project key is stable across patch/revert cycles within a session.
 
 `SerializeProject` / `DeserializeProject` (split out from filesystem I/O so they
 are unit-testable with no disk) convert `ProjectState` to and from a JSON object.
-The serialized document carries `version: 6`, the metadata fields, an optional
+The serialized document carries `version: 7`, the metadata fields, an optional
 `rawMapping` object, then arrays for annotations, named patch sets, ordered patches, and analyst
 overrides. Maps are emitted as arrays of `{a, v}` (or `{a, label}`, etc.) sorted
 by address, so unordered state remains stable and diff-friendly. The patch array
 is deliberately *not* sorted: its order defines later-wins overlap precedence.
-Versions 1–5 remain readable. Pre-v4 patches have no membership field and load into the
-implicit always-enabled Ungrouped set; every new save writes version 6 with an explicit
-hex-string set id on each patch. Version 5 adds GameMaker debug state and version 6 adds anchored decompiler value annotations; see [Guided decompiler](GUIDED_DECOMPILER.md).
+Versions 1–6 remain readable. Pre-v4 patches have no membership field and load into the
+implicit always-enabled Ungrouped set; every new save writes version 7 with an explicit
+hex-string set id on each patch. Version 5 adds GameMaker debug state. Two local version-6
+writers independently added anchored decompiler value annotations and investigation notebooks;
+the combined version-7 reader accepts either or both additive domains without inventing records.
+See [Guided decompiler](GUIDED_DECOMPILER.md) and
+[Investigation notebooks](INVESTIGATION_NOTEBOOK_AND_PRACTICE.md).
 
 The single most important serialization decision: **every address is stored as a
 hex string, not a JSON number.** The reasons:

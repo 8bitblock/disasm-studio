@@ -293,6 +293,14 @@
     <ClInclude Include="src\Tabs\BinaryViewBehavior.h"><Filter>Headers\Tabs</Filter></ClInclude>
     <ClInclude Include="src\Tabs\BinaryViewValueOrigin.h"><Filter>Headers\Tabs</Filter></ClInclude>
     <ClInclude Include="src\Core\ValueOrigin.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\ExecutionChanges.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\SubstitutionEvidence.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\InvestigationNotebook.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\PracticeBinaries.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\PracticeInvestigations.h"><Filter>Headers\Core</Filter></ClInclude>
+    <ClInclude Include="src\Ui\InvestigationHelp.h"><Filter>Headers\Ui</Filter></ClInclude>
+    <ClInclude Include="src\Ui\InvestigationNotebook.h"><Filter>Headers\Ui</Filter></ClInclude>
+    <ClInclude Include="src\Ui\PracticeInvestigations.h"><Filter>Headers\Ui</Filter></ClInclude>
     <ClInclude Include="src\Core\SignatureLibrary.h"><Filter>Headers\Core</Filter></ClInclude>
     <ClInclude Include="src\Ui\NotesEditor.h"><Filter>Headers\Ui</Filter></ClInclude>
     <ClInclude Include="src\Tabs\BinaryViewHostTab.h"><Filter>Headers\Tabs</Filter></ClInclude>

@@ -39,11 +39,14 @@ inline constexpr size_t kDocumentSynthesisEntries = 4096;
 // The UI proves alias applicability against its exact displayed result before
 // admission. Empty name resets this anchor only; the command is FILE intent.
 struct SetDocumentValueAnnotation { ValueAnnotationAnchor anchor; std::string name; };
+// Stable notebook identity; absent entry removes the row. The owner validates
+// new FILE snapshots while unchanged historical evidence stays reviewable.
+struct SetDocumentNotebookEntry { uint64_t id = 0; std::optional<NotebookEntry> entry; };
 inline constexpr size_t kDocumentWatchEntries = 4096;
 inline constexpr size_t kDocumentWatchTextBytes = 4096;
 using DocumentAnalystMetadataCommand = std::variant<SetDocumentAlgorithmLabel, ClearDocumentAlgorithmLabel,
     BatchDocumentAlgorithmLabels, SetDocumentNotes, AppendDocumentWatch, RemoveDocumentWatch,
-    SetDocumentValueAnnotation, AppendDocumentSynthesis>;
+    SetDocumentValueAnnotation, AppendDocumentSynthesis, SetDocumentNotebookEntry>;
 class PreparedDocumentAnalystMetadata {
     friend class DocumentContext;
     struct State;
