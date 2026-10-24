@@ -1,8 +1,8 @@
 # Local consolidation — 24 October 2026
 
-This consolidation covers the active local DisasmStudio worktrees, as selected by the user. Archived experiments remain preserved and are not being reintroduced. The intended canonical checkout is `C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main`, on `main`. Integration is prepared in `C:\Users\Oliver\.codex\worktrees\8840\disasm-studio-main`, on `codex/consolidate-local-2026-10-24`, before installation into that checkout.
+This consolidation covers the active local DisasmStudio worktrees, as selected by the user. Archived experiments remain preserved and are not being reintroduced. The canonical checkout is `C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main`, on `main`. Integration was prepared in `C:\Users\Oliver\.codex\worktrees\8840\disasm-studio-main`, on `codex/consolidate-local-2026-10-24`, and fast-forwarded into the canonical checkout after verifying its preserved working state.
 
-The preparation state described below is not a claim that the final merged build has passed validation or that installation has finished. Final verification and installation status are recorded separately at the end of this document.
+Final merged-build verification and installation completed as recorded below. Historical results remain separately identified.
 
 ## Sources and preservation
 
@@ -28,6 +28,7 @@ The `5b06` tree already contained the 20 October consolidation of the primary ch
 
 - The primary checkout matched all 646 recorded source hashes. The three additional 512-byte `metadata.bin`, `transfer.bin`, and `watch.bin` files were generated test inputs, not application sources.
 - `1e18` matched all 12 recorded source hashes, `a3f2` all 73, and `c4a4` all 27. Reapplying those trees over the already integrated architecture would duplicate or regress existing work.
+- `de84` matched all 34 recorded source hashes and `e87a` all 14. Their active work was already present in the combined tree.
 - The `a763` learning worktree was absent from the October manifest. Its initial audit found 44 modified tracked files and 21 new files. Its final review completed before the preservation snapshot was taken.
 - The current integration starts from the complete `5b06` source snapshot, preserves the primary checkout's ownership/build architecture, and reconciles the additional `a763` workflows. It does not replace the consolidated App or extracted project codecs with the older mutable versions from the feature tree.
 - Review documents are retained as evidence and backlog. Their inclusion does not mean every recommendation or unresolved issue has been implemented.
@@ -42,4 +43,17 @@ Practice samples preserve the embedded executables, progressive hints, source, a
 
 ## Verification and installation status
 
-The integrated Release x64 build and embedded-resource checks pass. The production static-listing and release-workbench suites pass with zero failures; native compact/desktop learning captures were reviewed. Focused semantic, persistence, document-command and debugger-controller tests pass, as do documentation/build/runner/release-package contracts. The final clean all-suite gate and canonical-checkout installation are pending. The older 20 October build results remain historical evidence only.
+The canonical checkout is on `main`, with the active source consolidation and the checked stack-fixture recovery installed. The tested source commit is `b0e566df244251b9ee46a7dcfe0c163acfb7da6a`. The final documentation commit only records these results.
+
+- A clean Release x64 rebuild, embedded managed/GameMaker resource verification, production-library boundaries and isolated startup smoke passed.
+- The final controlled gate passed **239 of 239 tests**: 228 Core, 4 Live and 7 production-object UI tests. There were no failed, unrun or excluded tests in that All invocation. Required live scrolling and patch restoration were enabled.
+- Compiler-object cache entries copied from the preceding run were revalidated against compiler, source, dependency and object hashes by the ordinary runner. Every test executed again; the application/runtime were cleanly rebuilt.
+- Native learning captures were reviewed across compact/desktop, Light/Midnight, C/Python and narrow register-tooltip layouts. Existing theme/density/zoom and native stack UI regression checks passed.
+- The gate receipt and complete logs are at `B:\DisasmStudio-validation\2026-10-24-final\2e819ad4297d\gate.json`; the All-suite summary is at `B:\DisasmStudio-validation\2026-10-24-final\2e819ad4297d\suite\20261024T115602750Z-660e0256c53f415099220f731f7a6509\summary.json`. Finished UTC: `2026-10-24T12:20:51.3800837Z`.
+- The canonical application is `build/Release/DisasmStudio.exe`; its SHA-256 is `7a00fa8f9856aa930ba183249f52911034139ea983fdcdb0a540a623f512539e`. This task did not create a distribution package or push remote changes.
+
+The first attempt under the long primary checkout path failed a generated compiler-cache path limit before application validation. The supported shorter output root resolved it. A subsequent complete run passed 238 tests and found a stack-test recovery omission after deliberate thread-handle removal. The corrected fixture now asserts revoked register authority and recaptures through checked thread selection; the final gate above passed without relaxing production behavior or existing assertions. Earlier failure logs remain preserved.
+
+For repeat verification on this machine, use `run_release_gate.ps1` with an explicit Python executable and a short `-OutputRoot`, for example `B:\DisasmStudio-validation\<run-name>`. The default long checkout output path can exceed Windows compiler path limits.
+
+The preservation audit verified nine recovery refs, all seven untouched feature-worktree statuses and 1,246 recorded changed paths, and all 25 archived snapshot refs. Original snapshots, indices, changed-file copies and verified Git bundles remain under `.git/local-consolidation/2026-10-24`. The archived experiments were preserved without integration. Original source worktrees remain available as recovery copies; `main` is the authoritative codebase for continuing work.

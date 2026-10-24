@@ -1,9 +1,9 @@
 # Consolidated DisasmStudio build
 
-The intended canonical checkout is
+The canonical checkout is
 `C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main`, on `main`.
-The 24 October integration is prepared in `8840/disasm-studio-main` on
-`codex/consolidate-local-2026-10-24`; see the
+The 24 October active-work integration is installed there. It was prepared in
+`8840/disasm-studio-main` on `codex/consolidate-local-2026-10-24`; see the
 [current consolidation record](LOCAL_CONSOLIDATION_2026_10_24.md) for its source
 snapshots, final verification and installation status. Application output is
 `build/Release/DisasmStudio.exe`. Executables left in older worktrees do not update
@@ -19,7 +19,8 @@ The source snapshot includes the main checkout and eleven feature worktrees at
 the shared base commit `3dc88629da6712969edc4a96d38c9b8c15abb554`. Original checkouts
 and their local changes were preserved. File hashes and source paths are recorded
 in [the source inventory](CONSOLIDATION_2026_10_20.json). Full local snapshots,
-conflict inputs and build logs are retained under `build/consolidation`.
+conflict inputs and build logs are retained under
+`C:\Users\Oliver\.codex\worktrees\5b06\disasm-studio-main\build\consolidation`.
 
 ## Combined work
 
@@ -36,7 +37,7 @@ conflict inputs and build logs are retained under `build/consolidation`.
 - `a3f2` and `c4a4`: live-image loading, unpacking, startup, exit and recovery fixes.
   Overlapping work uses the later fixes while retaining current ownership checks.
 - `4b4b`: repository review and its documented outstanding findings.
-- This integration: [embedded .NET / C# debugging](DOTNET_DEBUGGING.md).
+- 20 October integration: [embedded .NET / C# debugging](DOTNET_DEBUGGING.md).
 
 The 64 overlapping files required semantic reconciliation. Older mutable
 document writes, raw-address navigation and unowned result publication were
@@ -85,6 +86,6 @@ verification combines the initial sweep with the documented repaired reruns.
 The other six UI integration suites passed on the preceding combined runtime;
 the final runtime changes only the LIVE Assembly/Pseudocode entry checks, which
 the final full listing suite exercises. These snapshots are distinguished in
-`build/consolidation/verification-12.json`, with executable/runtime hashes and
+`C:\Users\Oliver\.codex\worktrees\5b06\disasm-studio-main\build\consolidation\verification-12.json`, with executable/runtime hashes and
 individual logs. All 1,117 recorded original source files were unchanged at that
 checkpoint. These results do not verify the 24 October merged executable.
