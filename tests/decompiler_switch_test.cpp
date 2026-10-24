@@ -219,6 +219,80 @@ int main() {
         if (g_fail) std::printf("--- no-join switch ---\n%s\n", o2.c_str());
     }
 
+    // 4) A natural edge from one case into another is real control flow, not an
+    // implicit break. Keep the shared target label and exact external case VA.
+    // Python's match statement has no fallthrough, so this shape must use the
+    // explicit non-match dispatch/goto-placeholder lowering.
+    {
+        MockDisassembler fd;
+        Instruction dispatch = mk(0x4000, 1, "lookupswitch",
+                                  "qword ptr [rax*8 + 0x9000]", true, true, false, 0);
+        dispatch.flow.kind = FlowKind::Switch;
+        dispatch.switchInfo.cases = {
+            { 10, 0x4001, true }, { 20, 0x4002, true }, { 30, 0x5000, true },
+        };
+        fd.at[0x4000] = dispatch;
+        fd.at[0x4001] = mk(0x4001, 1, "inc", "ecx", false, false, false, 0);
+        fd.at[0x4002] = mk(0x4002, 1, "inc", "edx", false, false, false, 0);
+        fd.at[0x4003] = mk(0x4003, 1, "ret", "", true, false, true, 0);
+        std::vector<uint8_t> bytes(4);
+        ControlFlowGraph fg = BuildCFG(bytes.data(), bytes.size(), 0x4000, fd, 20);
+        const BasicBlock* fb = nullptr;
+        for (const BasicBlock& block : fg.blocks) if (block.start == 0x4000) fb = &block;
+        CHECK(fb && fb->switchCases.size() == 3);
+        CHECK(fb && fb->switchCases[2].targetValid && fb->switchCases[2].target == 0x5000);
+        CHECK(!fg.complete); // the third case body is outside the owned extent
+
+        DecompileOptions options;
+        options.deepDataFlow = false;
+        const DecompResult c = DecompileWithMap(fg, options);
+        CHECK(c.text.find("case-to-case flow") != std::string::npos);
+        CHECK(c.text.find("goto loc_4002; /* switch fallthrough */") != std::string::npos);
+        CHECK(c.text.find("loc_4002:") != std::string::npos);
+        CHECK(c.text.find("goto loc_5000; /* external case */") != std::string::npos);
+        CHECK(c.text.find("break; /* unresolved case") == std::string::npos);
+
+        const DecompResult py = DecompileToPython(c);
+        CHECK(py.text.find("match ") == std::string::npos);
+        CHECK(py.text.find("_switch_value_0 = rax") != std::string::npos);
+        CHECK(py.text.find("if _switch_value_0 == 10:") != std::string::npos);
+        CHECK(py.text.find("goto_label(\"loc_4002\")") != std::string::npos);
+        CHECK(py.text.find("goto_label(\"loc_5000\")") != std::string::npos);
+        if (g_fail) std::printf("--- fallthrough switch C ---\n%s--- Python ---\n%s\n",
+                                c.text.c_str(), py.text.c_str());
+    }
+
+    // 5) The common two-case shape has the second case as the dispatch's
+    // immediate post-dominator.  It is still a case body, not the join after
+    // the switch: case 10 must retain its edge into case 20, and case 20's body
+    // must remain under its label.
+    {
+        MockDisassembler fd;
+        Instruction dispatch = mk(0x6000, 1, "lookupswitch", "rax", true, true, false, 0);
+        dispatch.flow.kind = FlowKind::Switch;
+        dispatch.switchInfo.cases = { { 10, 0x6001, true }, { 20, 0x6002, true } };
+        fd.at[0x6000] = dispatch;
+        fd.at[0x6001] = mk(0x6001, 1, "nop", "", false, false, false, 0);
+        fd.at[0x6002] = mk(0x6002, 1, "ret", "", true, false, true, 0);
+        std::vector<uint8_t> bytes(3);
+        const ControlFlowGraph graph = BuildCFG(bytes.data(), bytes.size(), 0x6000, fd, 20);
+        DecompileOptions options;
+        options.deepDataFlow = false;
+        const DecompResult c = DecompileWithMap(graph, options);
+        const size_t firstCase = c.text.find("case 10:");
+        const size_t fallthrough = c.text.find("goto loc_6002; /* switch fallthrough */");
+        const size_t secondCase = c.text.find("case 20:");
+        const size_t secondBody = c.text.find("loc_6002:");
+        CHECK(firstCase != std::string::npos && fallthrough > firstCase);
+        CHECK(secondCase != std::string::npos && secondBody > secondCase);
+        CHECK(c.text.find("case 10:\n        break;") == std::string::npos);
+        const DecompResult py = DecompileToPython(c);
+        CHECK(py.text.find("match ") == std::string::npos);
+        CHECK(py.text.find("goto_label(\"loc_6002\")") != std::string::npos);
+        if (g_fail) std::printf("--- two-case fallthrough C ---\n%s--- Python ---\n%s\n",
+                                c.text.c_str(), py.text.c_str());
+    }
+
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n--- decompiler output ---\n%s\n", g_fail, out.c_str()); return 1; }
     std::printf("decompiler_switch_test: all checks passed\n");
     return 0;

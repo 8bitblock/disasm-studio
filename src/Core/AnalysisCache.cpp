@@ -148,6 +148,7 @@ uint64_t DigestAnalysisOverrides(const ProjectAnalysisOverrides* overrides) {
         digest.u8(static_cast<uint8_t>(span.kind));
         digest.string(span.type);
     }
+    digest.u64(TypeRegistryDigest(overrides->types));
     return digest.finish();
 }
 

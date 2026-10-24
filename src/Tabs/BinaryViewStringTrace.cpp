@@ -1,6 +1,7 @@
 #include "BinaryViewTab.h"
 #include "../Ui/Theme.h"
 #include "../Ui/Widgets.h"
+#include "../Core/InstructionBytePattern.h"
 #include "imgui.h"
 #include <algorithm>
 #include <cstdio>
@@ -27,7 +28,8 @@ bool BinaryViewTab::stringTraceCurrent(AppContext& ctx) const {
         (!cache.codeData || cache.xrefs->classificationScopeDigest == cache.codeData->scopeDigest));
 }
 
-void BinaryViewTab::requestStringActionTrace(AppContext& ctx, uint64_t va, const std::string& text, bool live) {
+void BinaryViewTab::requestStringActionTrace(AppContext& ctx, uint64_t va, const std::string& text, bool live,
+                                            bool instructionSeed) {
     // Own the arguments before retiring state: Retry can pass its retained text.
     const std::string selectedText = text;
     if (stringTrace_.cancellation) stringTrace_.cancellation->store(true, std::memory_order_release);
@@ -37,20 +39,21 @@ void BinaryViewTab::requestStringActionTrace(AppContext& ctx, uint64_t va, const
     stringTrace_.open = stringTrace_.focus = true;
     stringTrace_.sourceVA = va; stringTrace_.fileVA = va;
     stringTrace_.sourceLive = live; stringTrace_.text = selectedText;
+    stringTrace_.instructionSeed = instructionSeed;
     stringTrace_.imageSerial = investigationImageSerial_;
     stringTrace_.imageRevision = ctx.staticBinary().imageRevision();
     if (live && frameSnap_) {
         stringTrace_.pid = frameSnap_->pid; stringTrace_.session = frameSnap_->sessionGeneration;
     }
     if (!ctx.staticBinary().loaded() || !ArchIsX86_32Or64(ctx.staticArch())) {
-        stringTrace_.status = "Load or analyze the matching x86/x64 module, then trace its string again."; return;
+        stringTrace_.status = "Load or analyze the matching x86/x64 module, then trace the clue again."; return;
     }
     if (functionsDirty_ || patchRefresh_.pending()) {
         stringTrace_.status = "Analysis is refreshing after a code change. Retry when it finishes."; return;
     }
     if (live) {
         if (!frameSnap_ || !exactLiveToStaticVA(ctx, va, stringTrace_.fileVA)) {
-            stringTrace_.status = "This LIVE string has no verified mapping to the active analyzed image. Open its matching module, or use Find references (where used) to search live memory.";
+            stringTrace_.status = "This LIVE clue has no verified mapping to the active analyzed image. Open its matching module, or use Find references (where used) to search live memory.";
             return;
         }
         stringTrace_.pid = frameSnap_->pid; stringTrace_.session = frameSnap_->sessionGeneration;
@@ -88,6 +91,7 @@ void BinaryViewTab::advanceStringActionTrace(AppContext& ctx) {
             request->requestId = stringTrace_.requestId;
             request->stringVA = stringTrace_.fileVA;
             request->stringText = stringTrace_.text;
+            request->instructionSeed = stringTrace_.instructionSeed;
             request->xrefs = cache.xrefs;
             request->cancellation = stringTrace_.cancellation;
             stringTrace_.xrefs = cache.xrefs;
@@ -109,27 +113,104 @@ void BinaryViewTab::advanceStringActionTrace(AppContext& ctx) {
 }
 
 void BinaryViewTab::adoptStringActionTraceResult(AppContext& ctx, const AnalysisResult& result) {
+    const auto retained = result.has<StringActionAnalysisOutput>() ? result.as<StringActionAnalysisOutput>().stringActionTrace : nullptr;
     if (!(result.kinds & K_StringActionTrace) || !stringTrace_.pending ||
-        result.stringActionTraceRequestId != stringTrace_.requestId ||
+        result.requestId != stringTrace_.requestId ||
         result.epoch != stringTrace_.epoch || !stringTraceCurrent(ctx)) return;
     stringTrace_.pending = false;
-    stringTrace_.result = result.stringActionTrace;
-    stringTrace_.status = result.failureValid ? result.failure : result.stringActionTrace
-        ? result.stringActionTrace->status : "No trace result was produced. Retry to refresh.";
+    stringTrace_.result = retained;
+    stringTrace_.selectedLead = retained && !retained->leads.empty() ? 0 : -1;
+    stringTrace_.status = result.has<AnalysisFailure>() ? result.as<AnalysisFailure>().failure : retained
+        ? retained->status : "No trace result was produced. Retry to refresh.";
+}
+
+bool BinaryViewTab::stringTraceSignature(AppContext& ctx, const std::vector<Instruction>& instructions,
+                                        bool wildcard, std::string& pattern, std::string& error) {
+    pattern.clear(); error.clear();
+    if (!stringTrace_.result || !stringTraceCurrent(ctx)) {
+        error = "The investigation changed. Select the clue again before using its bytes."; return false;
+    }
+    if (instructions.empty() || instructions.size() > 8) {
+        error = "No bounded decoded instruction context is available."; return false;
+    }
+    size_t total = 0;
+    uint64_t next = instructions.front().address;
+    for (const auto& in : instructions) {
+        if (in.address != next || !in.length || in.length > 15 || in.length > 64 - total ||
+            in.address > UINT64_MAX - in.length) {
+            error = "The AOB context must contain adjacent whole instructions (up to 64 bytes)."; return false;
+        }
+        std::string literal;
+        std::vector<uint8_t> expected;
+        if (!InstructionBytePattern(in, ctx.staticArch(), false, literal, error) ||
+            !ParseCompletePatchHex(literal.c_str(), expected)) return false;
+        size_t available = 0;
+        const uint8_t* bytes = ctx.staticBinary().ptrFromVA(in.address, available);
+        if (!bytes || available < expected.size() || !std::equal(expected.begin(), expected.end(), bytes)) {
+            error = "The decoded bytes changed. Refresh the investigation before preparing an AOB."; return false;
+        }
+        // Classification and executable backing still win over retained worker evidence.
+        Instruction current;
+        if (!decodeListingActionInstruction(ctx, in.address, current, error) || current.length != in.length) {
+            if (error.empty()) error = "The instruction boundary changed.";
+            return false;
+        }
+        total += in.length; next += in.length;
+    }
+    return InstructionSelectionBytePattern(instructions, ctx.staticArch(), wildcard, pattern, error);
+}
+
+bool BinaryViewTab::handoffStringTraceSignature(AppContext& ctx, const std::vector<Instruction>& instructions,
+                                               bool wildcard) {
+    std::string pattern, error;
+    if (!stringTraceSignature(ctx, instructions, wildcard, pattern, error)) {
+        ui::Toast(ui::ToastKind::Warn, error); return false;
+    }
+    const auto& binary = ctx.staticBinary();
+    ctx.pendingSignature = std::move(pattern);
+    ctx.pendingSignatureLive = false;
+    ctx.pendingSignatureTarget = {};
+    ctx.pendingSignatureOwner = MakeDocumentResultIdentity(ctx.staticDocumentId(), ctx.staticImageGeneration(),
+        binary.loaded(), binary.contentHash(), binary.imageRevision());
+    ctx.requestedTab = "Sig Scanner";
+    stringTrace_.open = false;
+    return true;
+}
+
+bool BinaryViewTab::selectStringTraceInstruction(AppContext& ctx, const Instruction& instruction) {
+    std::string pattern, error;
+    if (!stringTraceSignature(ctx, {instruction}, false, pattern, error)) {
+        ui::Toast(ui::ToastKind::Warn, error); return false;
+    }
+    // A deliberate action on the decoded trace row has the same retained-byte
+    // authority as selecting that row in Assembly. Never inherit a multi-row patch.
+    navigateToStaticView(ImageVA{instruction.address}, DocumentView::Assembly);
+    selVAs_.clear(); listingInstructions_.clearSelection();
+    selAnchorValid_ = false; selView_ = -1;
+    size_t available = 0;
+    const uint8_t* bytes = ctx.staticBinary().ptrFromVA(instruction.address, available);
+    const ListingInstructionScope scope{ctx.staticDocumentId().value,
+        ctx.staticImageGeneration(), ctx.staticDecoderConfig()};
+    listingInstructions_.bindScope(scope);
+    return listingInstructions_.retainCursor(ListingInstructionSnapshot::Capture(
+        scope, instruction, bytes, available));
 }
 
 void BinaryViewTab::renderStringActionTrace(AppContext& ctx) {
     advanceStringActionTrace(ctx);
     if (!stringTrace_.open) return;
     const float scale = theme::UiScale();
-    ImGui::SetNextWindowSize(ImVec2(780 * scale, 580 * scale), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(820 * scale, 690 * scale), ImGuiCond_FirstUseEver);
+    const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(420 * scale, work.x), std::min(320 * scale, work.y)), work);
     if (stringTrace_.focus) { ImGui::SetNextWindowFocus(); stringTrace_.focus = false; }
     if (ImGui::Begin("String action trace", &stringTrace_.open)) {
-        ui::PanelHeader("From string to value change", "FILE analysis");
+        ui::PanelHeader("From clue to behavior", "FILE analysis");
         ImGui::TextWrapped("\"%s\"", stringTrace_.text.c_str());
-        ImGui::TextDisabled("%s 0x%llX", stringTrace_.sourceLive ? "LIVE string" : "FILE string",
+        ImGui::TextDisabled("%s %s 0x%llX", stringTrace_.sourceLive ? "LIVE" : "FILE",
+            stringTrace_.instructionSeed ? "instruction" : "string",
             static_cast<unsigned long long>(stringTrace_.sourceVA));
-        ImGui::TextWrapped("Follow a message to nearby arithmetic and memory writes. Results are candidates; a message alone does not prove which game value changed.");
+        ImGui::TextWrapped("A name is a clue. Follow its calls, conditions and value changes, then observe when the selected code runs. These are static candidates, not proof of an effect.");
         if (stringTrace_.waiting || stringTrace_.pending) {
             if (ImGui::Button("Cancel")) {
                 if (stringTrace_.cancellation) stringTrace_.cancellation->store(true, std::memory_order_release);
@@ -137,26 +218,69 @@ void BinaryViewTab::renderStringActionTrace(AppContext& ctx) {
                 stringTrace_.status = "String action trace cancelled.";
             }
         } else {
+            uint64_t retryFileVA = 0;
             const bool sameSource = stringTrace_.imageSerial == investigationImageSerial_ &&
                 stringTrace_.imageRevision == ctx.staticBinary().imageRevision() &&
                 (!stringTrace_.sourceLive || (frameSnap_ && frameSnap_->pid == stringTrace_.pid &&
                     frameSnap_->sessionGeneration == stringTrace_.session &&
-                    ctx.debug.memorySessionMatches({stringTrace_.pid, stringTrace_.session})));
+                    ctx.debug.memorySessionMatches({stringTrace_.pid, stringTrace_.session}) &&
+                    exactLiveToStaticVA(ctx, stringTrace_.sourceVA, retryFileVA) &&
+                    retryFileVA == stringTrace_.fileVA));
             ImGui::BeginDisabled(!sameSource);
             if (ImGui::Button("Retry trace") && sameSource)
-                requestStringActionTrace(ctx, stringTrace_.sourceVA, stringTrace_.text, stringTrace_.sourceLive);
+                requestStringActionTrace(ctx, stringTrace_.sourceVA, stringTrace_.text, stringTrace_.sourceLive,
+                    stringTrace_.instructionSeed);
             ImGui::EndDisabled();
-            if (!sameSource) ImGui::TextWrapped("Select the string again in the current image or live session to start a new trace.");
+            if (!sameSource) ImGui::TextWrapped("%s", stringTrace_.instructionSeed
+                ? "Select the instruction again in the current image or live session to start a new trace."
+                : "Select the string again in the current image or live session to start a new trace.");
         }
         ImGui::TextWrapped("%s", stringTrace_.status.c_str());
-        ImGui::TextDisabled("Scope: up to 48 functions, 2 direct-call hops, 96 instruction edges per anchor.");
+        ImGui::TextWrapped("Scope: up to 48 functions, 2 direct-call hops, 96 instruction edges per anchor.");
         const auto result = stringTrace_.result;
         if (result) {
             if (!result->complete) ImGui::TextColored(theme::col::warn(), "Partial search — see scope below");
             const auto& candidates = result->candidates;
-            if (ui::BeginDataTable("string_action_candidates", 3,
+            const auto& leads = result->leads;
+            ImGui::SeparatorText("1. Follow the clue");
+            auto roleName = [](StringActionLeadRole role) {
+                switch (role) {
+                case StringActionLeadRole::Reference: return "Reference";
+                case StringActionLeadRole::Argument: return "Argument setup?";
+                case StringActionLeadRole::Call: return "Call";
+                case StringActionLeadRole::MemoryRead: return "State read?";
+                default: return "Condition";
+                }
+            };
+            if (!leads.empty()) {
+                if (ImGui::RadioButton("Calls and conditions", stringTrace_.selectedLead >= 0)) stringTrace_.selectedLead = 0;
+                ui::SameLineIfFits(ImGui::CalcTextSize("Value changes").x + 35 * scale); ImGui::BeginDisabled(candidates.empty());
+                if (ImGui::RadioButton("Value changes", stringTrace_.selectedLead < 0)) stringTrace_.selectedLead = -1;
+                ImGui::EndDisabled();
+            }
+            if (stringTrace_.selectedLead >= 0 && !leads.empty()) {
+                if (ui::BeginDataTable("behavior_leads", 3, ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+                    ImVec2(0, 140 * scale))) {
+                    ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 120 * scale);
+                    ImGui::TableSetupColumn("Clue", ImGuiTableColumnFlags_WidthFixed, 130 * scale);
+                    ImGui::TableSetupColumn("Instruction");
+                    ImGui::TableSetupScrollFreeze(0, 1); ImGui::TableHeadersRow();
+                    ImGuiListClipper clip; clip.Begin(static_cast<int>(leads.size()));
+                    while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+                        const auto& lead = leads[static_cast<size_t>(i)];
+                        ImGui::PushID(i); ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
+                        char address[40]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(lead.instructionVA));
+                        if (ImGui::Selectable(address, stringTrace_.selectedLead == i, ImGuiSelectableFlags_SpanAllColumns)) stringTrace_.selectedLead = i;
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", lead.evidence.c_str());
+                        ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(roleName(lead.role));
+                        ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(lead.instruction.c_str());
+                        ImGui::PopID();
+                    }
+                    ui::EndDataTable();
+                }
+            } else if (ui::BeginDataTable("string_action_candidates", 3,
                 ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
-                ImVec2(0, 170 * scale))) {
+                ImVec2(0, 140 * scale))) {
                 ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthFixed, 145 * scale);
                 ImGui::TableSetupColumn("Candidate change");
                 ImGui::TableSetupColumn("Evidence", ImGuiTableColumnFlags_WidthFixed, 100 * scale);
@@ -174,31 +298,99 @@ void BinaryViewTab::renderStringActionTrace(AppContext& ctx) {
                 }
                 ui::EndDataTable();
             }
-            if (!candidates.empty()) {
+            const StringActionTraceCandidate* candidate = nullptr;
+            const StringActionTraceLead* lead = nullptr;
+            if (stringTrace_.selectedLead >= 0 && !leads.empty()) {
+                stringTrace_.selectedLead = std::clamp(stringTrace_.selectedLead, 0, static_cast<int>(leads.size()) - 1);
+                lead = &leads[static_cast<size_t>(stringTrace_.selectedLead)];
+            } else if (!candidates.empty()) {
                 stringTrace_.selected = std::clamp(stringTrace_.selected, 0, static_cast<int>(candidates.size()) - 1);
-                const auto& candidate = candidates[static_cast<size_t>(stringTrace_.selected)];
-                ImGui::TextWrapped("%s", candidate.instruction.c_str());
-                ImGui::TextWrapped("%s", candidate.evidence.c_str());
-                if (!candidate.suggestedName.empty())
-                    ImGui::TextColored(theme::col::warn(), "Name hint: %s", candidate.suggestedName.c_str());
-                if (ImGui::Button("Show instruction")) navigateToStaticView(candidate.instructionVA, DocumentView::Assembly);
-                ImGui::SameLine();
-                if (ImGui::Button("Show function")) navigateToStaticView(candidate.functionVA, DocumentView::Pseudocode);
-                uint64_t runtime = 0;
-                const bool liveReady = frameSnap_ && ctx.debuggerStaticRuntimeVA(*frameSnap_, candidate.instructionVA, runtime);
-                ImGui::SameLine(); ImGui::BeginDisabled(!liveReady);
-                if (ImGui::Button("Open Live Assembly")) { mainView_ = 4; liveNavigate(runtime); }
+                candidate = &candidates[static_cast<size_t>(stringTrace_.selected)];
+            }
+            if (candidate || lead) {
+                const uint64_t va = lead ? lead->instructionVA : candidate->instructionVA;
+                const uint64_t function = lead ? lead->functionVA : candidate->functionVA;
+                const auto& decoded = lead ? lead->decoded : candidate->decoded;
+                const auto& context = lead ? lead->signatureContext : candidate->signatureContext;
+                ImGui::TextWrapped("%s", (lead ? lead->instruction : candidate->instruction).c_str());
+                ImGui::TextWrapped("%s", (lead ? lead->evidence : candidate->evidence).c_str());
+                if (candidate && !candidate->suggestedName.empty())
+                    ImGui::TextColored(theme::col::warn(), "Name hint: %s", candidate->suggestedName.c_str());
+                if (ImGui::Button("Show instruction")) navigateToStaticView(ImageVA{va}, DocumentView::Assembly);
+                ui::SameLineIfFits(ImGui::CalcTextSize("Show function").x + ImGui::GetStyle().FramePadding.x * 2);
+                if (ImGui::Button("Show function")) navigateToStaticView(ImageVA{function}, DocumentView::Pseudocode);
+                ui::SameLineIfFits(ImGui::CalcTextSize("Find callers").x + ImGui::GetStyle().FramePadding.x * 2);
+                if (ImGui::Button("Find callers")) startXrefSearch(ctx, function, false);
+                if (lead && lead->relatedTargetValid) {
+                    const bool callSite = lead->role == StringActionLeadRole::Argument || lead->role == StringActionLeadRole::Reference;
+                    if (ImGui::Button(callSite ? "Show related call" : "Follow destination"))
+                        navigateToStaticView(ImageVA{lead->relatedTarget}, DocumentView::Assembly);
+                    ui::SameLineIfFits(ImGui::CalcTextSize("Trace from destination").x + ImGui::GetStyle().FramePadding.x * 2);
+                    if (ImGui::Button("Trace from destination")) {
+                        requestStringActionTrace(ctx, lead->relatedTarget, "Selected destination", false, true);
+                        ImGui::End(); return;
+                    }
+                }
+                if (candidate && ImGui::CollapsingHeader("Evidence path (FILE addresses)")) {
+                    for (size_t i = 0; i < candidate->path.size(); ++i) {
+                        const auto& step = candidate->path[i];
+                        ImGui::PushID(static_cast<int>(i));
+                        char address[40]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(step.va));
+                        if (ImGui::SmallButton(address)) navigateToStaticView(ImageVA{step.va}, DocumentView::Assembly);
+                        ImGui::SameLine(); ImGui::TextWrapped("%s", step.label.c_str()); ImGui::PopID();
+                    }
+                }
+                if (ImGui::Button("Investigate behavior")) ctx.discoverBehavior(function, true, stringTrace_.text);
+                ImGui::SeparatorText("2. Observe when it runs");
+                const auto target = contextActionTarget(ctx, va, false, true, true);
+                std::string liveReason;
+                const bool liveReady = contextualActionAvailable(ctx, ContextAction::ShowLive, target, liveReason);
+                ImGui::BeginDisabled(!liveReady);
+                if (ImGui::Button("Open Live Assembly")) dispatchContextAction(ctx, ContextAction::ShowLive, target);
                 ImGui::EndDisabled();
                 if (!liveReady && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                    ImGui::SetTooltip("Requires a verified matching module in the attached process.");
-                ImGui::TextDisabled("Evidence path (FILE addresses)");
-                for (size_t i = 0; i < candidate.path.size(); ++i) {
-                    const auto& step = candidate.path[i];
-                    ImGui::PushID(static_cast<int>(i));
-                    char address[40]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(step.va));
-                    if (ImGui::SmallButton(address)) navigateToStaticView(step.va, DocumentView::Assembly);
-                    ImGui::SameLine(); ImGui::TextWrapped("%s", step.label.c_str()); ImGui::PopID();
+                    ImGui::SetTooltip("%s", liveReason.c_str());
+                ui::SameLineIfFits(ImGui::CalcTextSize("Add breakpoint").x + ImGui::GetStyle().FramePadding.x * 2);
+                ImGui::BeginDisabled(!decoded.length);
+                if (ImGui::Button("Add breakpoint") && selectStringTraceInstruction(ctx, decoded)) {
+                    addBreakpointAtCursor(ctx);
+                    if (breakpoints_.count(va)) {
+                        std::string detail;
+                        const char* state = staticBreakpointStatus(ctx, va, detail);
+                        stringTrace_.status = std::string("Breakpoint ") + state + (detail.empty() ? "." : ": " + detail) +
+                            " Check Breakpoints, then Continue and perform one action.";
+                    }
                 }
+                ImGui::EndDisabled();
+                ImGui::TextWrapped("Compare idle with one deliberate action. At a hit, inspect Registers and Call Stack. A hit during startup or text display may be setup or feedback, not activation.");
+                ImGui::SeparatorText("3. Test and reuse the location");
+                ImGui::Checkbox("Wildcard address / branch operands", &stringTrace_.wildcard);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kInstructionWildcardHelp);
+                std::string pattern, error;
+                const bool bytesReady = stringTraceSignature(ctx, context, stringTrace_.wildcard, pattern, error);
+                if (bytesReady) {
+                    ImGui::TextWrapped("AOB: %s", pattern.c_str());
+                    ImGui::TextWrapped("Original instruction: %s  |  Patch offset from match: 0 bytes", decoded.bytes.c_str());
+                } else ImGui::TextWrapped("%s", error.c_str());
+                ImGui::BeginDisabled(!bytesReady);
+                if (ImGui::Button("Copy AOB")) ImGui::SetClipboardText(pattern.c_str());
+                ui::SameLineIfFits(ImGui::CalcTextSize("Test in Sig Scanner").x + ImGui::GetStyle().FramePadding.x * 2);
+                if (ImGui::Button("Test in Sig Scanner")) handoffStringTraceSignature(ctx, context, stringTrace_.wildcard);
+                ImGui::EndDisabled();
+                ImGui::BeginDisabled(!decoded.length);
+                if (ImGui::Button("Prepare patch...") && selectStringTraceInstruction(ctx, decoded)) {
+                    if (beginStaticInstructionPatch(ctx, va)) stringTrace_.open = false;
+                }
+                ImGui::EndDisabled();
+                ImGui::TextWrapped("Scan before reusing an AOB. Multiple matches need more context; one match identifies bytes, not behavior. Immediate constants (including pushed addresses) stay literal. Save useful patterns in the signature library.");
+                if (ImGui::CollapsingHeader("How do I make it happen on demand?")) {
+                    ImGui::BulletText("A code patch changes future executions of that location while enabled. It does not invoke the code or choose when it runs.");
+                    ImGui::BulletText("A string argument may select text, a resource or a lookup. A nearby number may be a length or a flag. Follow the call and state checks before assigning meaning.");
+                    ImGui::BulletText("For a one-time state change, observe the actual field or register at the relevant pause, then use Registers or Memory Tools for an explicit value edit. Object addresses can change each run.");
+                    ImGui::BulletText("For a lasting code edit, preview the whole instruction in Patch, test one change, and use Patches > Revert to restore it. Keep the original AOB and original bytes before applying.");
+                }
+            } else {
+                ImGui::TextWrapped("No supported lead in this scope. Use Find references on the clue or start from an instruction reached during the action. An empty search does not rule out indirect or runtime-generated behavior.");
             }
             if (ImGui::CollapsingHeader("Search scope and limitations"))
                 for (const auto& limitation : result->limitations) ImGui::BulletText("%s", limitation.c_str());

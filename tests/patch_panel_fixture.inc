@@ -2,7 +2,9 @@
 // alone would miss a full-row Selectable swallowing the Revert button.
 #include "ui_capture.h"
 
-static ImGuiTable* patchPanelTable() {
+static ImGuiTable* patchPanelTable() { return ds::PatchUiFixtureAccess::patchPanelTable(); }
+
+ImGuiTable* ds::PatchUiFixtureAccess::patchPanelTable() {
     for (int index = 0; index < GImGui->Tables.GetMapSize(); ++index) {
         ImGuiTable* table = GImGui->Tables.TryGetMapData(index);
         if (table && table->LastFrameActive == ImGui::GetFrameCount() &&
@@ -12,7 +14,9 @@ static ImGuiTable* patchPanelTable() {
     return nullptr;
 }
 
-static void checkPatchPanelRestoration(const std::string& path) {
+static void checkPatchPanelRestoration(const std::string& path) { return ds::PatchUiFixtureAccess::checkPatchPanelRestoration(path); }
+
+void ds::PatchUiFixtureAccess::checkPatchPanelRestoration(const std::string& path) {
     const int failuresBefore = failures;
     const float priorScale = theme::UiScale();
     const auto priorTheme = theme::CurrentTheme();
@@ -47,14 +51,14 @@ static void checkPatchPanelRestoration(const std::string& path) {
             f.tab->cursorValid_ = false;
             // A large inventory of sets must not take height from the records.
             for (uint64_t id = 1; id <= 30; ++id)
-                f.ctx.staticProject().patchSets.push_back({id, "Experiment " + std::to_string(id), false});
+                CHECK(f.ctx.commitStaticPatchEdit(f.ctx.prepareStaticPatchEdit(CreateDocumentPatchSet{"Experiment " + std::to_string(id),false},"fixture set")).applied());
             size_t available = 0;
             const uint8_t* original = f.ctx.staticBinary().ptrFromVA(kTarget, available);
             CHECK(original && available >= 8);
             if (!original || available < 8) continue;
             const std::vector<uint8_t> pristine(original, original + 8);
-            CHECK(f.tab->applyPatchBytes(f.ctx, kTarget, {0x90, 0x90}, 2, false));
-            CHECK(f.tab->applyPatchBytes(f.ctx, kTarget + 4, {0xCC, 0xCC}, 2, false));
+            CHECK(f.tab->applyPatchBytes(f.ctx, ImageVA{kTarget}, {0x90, 0x90}, 2, false));
+            CHECK(f.tab->applyPatchBytes(f.ctx, ImageVA{kTarget + 4}, {0xCC, 0xCC}, 2, false));
             CHECK(f.ctx.staticProject().patches.size() == 2);
             const char* title = fullWorkbench ? "Patch workbench QA" : "Compact patch drawer QA";
             const ImVec2 size = fullWorkbench ? ImVec2(1366, 800) : ImVec2(420, 260);

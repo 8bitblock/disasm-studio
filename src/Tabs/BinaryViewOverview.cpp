@@ -74,7 +74,7 @@ void BinaryViewTab::renderOverview(AppContext& ctx) {
             if (binary.ptrFromVA(staticCursorVA_, available) && available) {
                 if (ImGui::SmallButton("Open current address")) {
                     mainView_ = 0;
-                    navigateTo(staticCursorVA_);
+                    navigateTo(ds::ImageVA{staticCursorVA_});
                 }
                 ImGui::SameLine();
                 ImGui::TextDisabled("0x%llX", static_cast<unsigned long long>(staticCursorVA_));
@@ -99,13 +99,13 @@ void BinaryViewTab::renderOverview(AppContext& ctx) {
             if (ImGui::SmallButton(lead.code ? "Assembly" : "Hex")) {
                 mainView_ = lead.code ? 0 : 2;
                 hexLastScrollValid_ = false;
-                navigateTo(lead.va);
+                navigateTo(ds::ImageVA{lead.va});
             }
             if (lead.code && canDecompile) {
                 wrapButton("Pseudocode");
                 if (ImGui::SmallButton("Pseudocode")) {
                     mainView_ = 1;
-                    navigateTo(lead.va);
+                    navigateTo(ds::ImageVA{lead.va});
                 }
             }
             wrapButton("References");

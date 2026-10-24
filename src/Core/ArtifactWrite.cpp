@@ -117,27 +117,30 @@ ArtifactWriteResult WriteArtifactBytes(const std::filesystem::path& destination,
         return output.write(bytes);
     }, replace);
 }
-ArtifactWriteService::~ArtifactWriteService() { if (result_.valid()) result_.wait(); }
+ArtifactWriteService::~ArtifactWriteService() { result_.join(); }
 bool ArtifactWriteService::start(std::function<ArtifactWriteResult()> ownedJob,
                                  std::string& error) {
     error.clear();
     if (pending()) { error = "A file save is still pending; wait for its result."; return false; }
     try {
-        result_ = std::async(std::launch::async, [job = std::move(ownedJob)] {
-            try { return job(); }
-            catch (const std::exception& failure) {
-                ArtifactWriteResult result; result.error = failure.what(); return result;
-            } catch (...) {
-                ArtifactWriteResult result; result.error = "Unexpected file save failure."; return result;
-            }
-        });
-        return true;
-    } catch (const std::exception& failure) { error = failure.what(); return false; }
+        return result_.start(std::move(ownedJob));
+    } catch (const std::exception& failure) {
+        try { error = failure.what(); } catch (...) { error.clear(); }
+    } catch (...) {
+        try { error = "Could not start the file save worker."; } catch (...) { error.clear(); }
+    }
+    return false;
 }
 bool ArtifactWriteService::take(ArtifactWriteResult& result) {
-    if (!result_.valid() || result_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-        return false;
-    result = result_.get();
+    if (!result_.ready()) return false;
+    try { result = result_.get(); }
+    catch (const std::exception& failure) {
+        result.success = false; result.bytes = 0; result.path.clear(); result.warning.clear();
+        try { result.error = failure.what(); } catch (...) { result.error.clear(); }
+    } catch (...) {
+        result.success = false; result.bytes = 0; result.path.clear(); result.warning.clear();
+        try { result.error = "Unexpected file save failure."; } catch (...) { result.error.clear(); }
+    }
     return true;
 }
 } // namespace ds

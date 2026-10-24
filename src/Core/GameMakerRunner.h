@@ -1,10 +1,14 @@
 #pragma once
 
-// Built-in adapter for the exact inspected x64 runner. No runner functions are
-// called: every projection uses a checked read supplied by the debugger/helper.
+// Built-in adapters for exact inspected x64 runners. No runner functions are
+// called: every projection uses a checked read supplied by the debugger/helper,
+// and every record offset comes from the profile's GmlRunnerLayout.
+#include "GameMakerDebugProtocol.h"
+#include "GameMakerRunnerLayout.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace ds {
@@ -14,10 +18,6 @@ struct GmlRunnerReader {
     void* owner = nullptr;
     GmlRunnerRead read = nullptr;
     bool copy(uint64_t address, void* output, size_t size) const noexcept;
-};
-struct GmlRunnerHookSite {
-    uint32_t rva = 0, byteCount = 0;
-    std::array<uint8_t, 16> original{};
 };
 enum class GmlRunnerCapability : uint32_t {
     InstructionStops=1u<<0, CallAwareSteps=1u<<1, Frames=1u<<2,
@@ -42,13 +42,61 @@ struct GmlRunnerProfile {
     uint32_t globalObjectRva = 0;
     uint32_t variableNamesRva = 0, variableNameCountRva = 0;
     uint32_t modernNamesFlagRva = 0;
-    uint32_t instanceVtableRva = 0, objectVtableRva = 0;
+    uint32_t instanceVtableRva = 0, objectVtableRva = 0, codeVtableRva = 0;
     uint32_t instanceRegistryRva = 0;
     GmlRunnerHookSite instanceConstructor, instanceDestructor;
     uint32_t capabilityMask=0;
+    GmlRunnerLayout layout;
+    // Body-state unwind for the dispatch relay, describing this build's exact
+    // interpreter native frame. Empty (bytes 0) for a discovered profile whose
+    // frame is unproven; a pinned profile carries its verified record.
+    uint32_t dispatchRelayUnwindBytes = 0;
+    std::array<uint8_t, kGmlRunnerRelayUnwindBytes> dispatchRelayUnwind{};
 };
+// Compiled adapters. Every entry names the exact executable SHA-256 it was
+// derived from and live-validated against; adapter ids are unique in the table.
+std::span<const GmlRunnerProfile> GmlRunnerProfiles() noexcept;
 const GmlRunnerProfile& NubbyGameMakerRunner() noexcept;
 const GmlRunnerProfile* MatchGameMakerRunner(std::string_view sha256) noexcept;
+const GmlRunnerProfile* FindGmlRunnerProfile(uint32_t adapterId) noexcept;
+// Only a pinned profile may authorize live instrumentation. An unpinned profile
+// (a signature-discovery candidate) claims no verified executable identity.
+inline bool GmlRunnerProfilePinned(const GmlRunnerProfile& profile) noexcept {
+    return !profile.sha256.empty();
+}
+// Structural self-consistency only: bounded image, in-image hook sites long
+// enough for the rel32 detour, non-overlapping sites, in-image data fields sized
+// by the layout, a valid layout and known capability bits. It proves nothing
+// about a live image.
+bool ValidateGmlRunnerProfile(const GmlRunnerProfile&, const char** error = nullptr) noexcept;
+// Every record prefix is bounded by kGmlRunnerMaxRecordBytes and contains the
+// full width of each field it names; value tags are distinct.
+bool ValidateGmlRunnerLayout(const GmlRunnerLayout&, const char** error = nullptr) noexcept;
+GmlNumericKind GmlRunnerValueKind(const GmlRunnerLayout&, uint32_t typeTag) noexcept;
+
+// The POD wire projection of a profile, and its inverse. The reconstructed
+// profile carries no name/sha256, so GmlRunnerProfilePinned() reflects only the
+// binding's pinned flag. Round-trips: GmlRunnerProfileFromBinding(MakeGmlRunnerBinding(p))
+// reproduces every field a reader or ValidateGmlRunnerImage uses.
+GmlRunnerBinding MakeGmlRunnerBinding(const GmlRunnerProfile&) noexcept;
+GmlRunnerProfile GmlRunnerProfileFromBinding(const GmlRunnerBinding&) noexcept;
+// Structural self-consistency of the binding (its reconstructed profile must be
+// valid). A pinned binding must carry its relay unwind; a discovered one may not.
+bool ValidateGmlRunnerBinding(const GmlRunnerBinding&, const char** error = nullptr) noexcept;
+
+// The single instrumentation-authority decision. Verified: a valid pinned
+// adapter, full authority. Unverified: a valid discovered adapter the user
+// explicitly authorized for this exact runner file - it may hook and read, but
+// numeric-edit authority stays denied. Refused otherwise (with a reason).
+enum class GmlAdapterTrust : uint32_t { Refused = 0, Verified, Unverified };
+struct GmlAdapterDecision {
+    GmlAdapterTrust trust = GmlAdapterTrust::Refused;
+    const char* reason = nullptr;
+    bool mayInstrument() const noexcept { return trust != GmlAdapterTrust::Refused; }
+    bool numericEdits() const noexcept { return trust == GmlAdapterTrust::Verified; }
+    bool unverified() const noexcept { return trust == GmlAdapterTrust::Unverified; }
+};
+GmlAdapterDecision DecideGmlAdapter(const GmlRunnerProfile&, bool userAuthorized) noexcept;
 // Dispatch relay has already entered the original interpreter's full native
 // frame. Register this body-state unwind record for the relay range (offsets
 // normalized to zero). The entry relay is leaf state before the first prolog op.
@@ -64,7 +112,6 @@ inline constexpr uint32_t kNubbyInterpreterNativeFrameBytes = 0x488;
 bool ValidateGmlRunnerImage(const GmlRunnerReader&, uint64_t imageBase,
                           const GmlRunnerProfile&, const char** error = nullptr) noexcept;
 
-inline constexpr uint32_t kGmlRunnerFrameMagic = 0xaabbccddu;
 inline constexpr uint32_t kGmlRunnerMaxOperandCapacity = 64u * 1024u * 1024u;
 inline constexpr uint32_t kGmlRunnerMaxObjectSlots = 65536;
 inline constexpr uint32_t kGmlRunnerMaxCodeBytes = 64u * 1024u * 1024u;
@@ -74,8 +121,8 @@ struct GmlRunnerCodeView {
     uint32_t codeIndex = 0, entryOffset = 0, bytecodeLength = 0;
     uint32_t localsCount = 0, argumentsCount = 0;
 };
-bool ReadGmlRunnerCode(const GmlRunnerReader&, uint64_t imageBase, uint64_t codeAddress,
-                       GmlRunnerCodeView&) noexcept;
+bool ReadGmlRunnerCode(const GmlRunnerReader&, uint64_t imageBase, const GmlRunnerProfile&,
+                       uint64_t codeAddress, GmlRunnerCodeView&) noexcept;
 // Code index, root blob/entry offset/length and name must then be compared with
 // the exact archive by the host. Heap bytecode contains resolved operands, so a
 // byte-for-byte comparison with data.win is intentionally not an identity test.
@@ -90,7 +137,7 @@ struct GmlRunnerContextView {
 // preInstructionOffset and operandStackTop come from ECX and RDI at the exact
 // normal dispatch site, where RBX is contextAddress. A parent context may instead
 // be read with its spilled PC and a zero operandStackTop (unavailable).
-bool ReadGmlRunnerContext(const GmlRunnerReader&, uint64_t imageBase,
+bool ReadGmlRunnerContext(const GmlRunnerReader&, uint64_t imageBase, const GmlRunnerProfile&,
     uint64_t contextAddress, uint32_t preInstructionOffset, uint64_t operandStackTop,
     GmlRunnerContextView&) noexcept;
 
@@ -102,7 +149,7 @@ struct GmlRunnerSavedFrameView {
 };
 // Saved PC is the return continuation, not the call instruction. Root anchor is
 // a sentinel; only call this logicalDepth times, stopping before that sentinel.
-bool ReadGmlRunnerSavedFrame(const GmlRunnerReader&, uint64_t imageBase,
+bool ReadGmlRunnerSavedFrame(const GmlRunnerReader&, uint64_t imageBase, const GmlRunnerProfile&,
     const GmlRunnerContextView&, uint64_t anchor, GmlRunnerSavedFrameView&) noexcept;
 
 struct GmlRunnerObjectView {
@@ -112,7 +159,7 @@ struct GmlRunnerObjectView {
     bool isInstance = false;
 };
 bool ReadGmlRunnerObject(const GmlRunnerReader&, uint64_t imageBase,
-    uint64_t objectAddress, GmlRunnerObjectView&) noexcept;
+    const GmlRunnerProfile&, uint64_t objectAddress, GmlRunnerObjectView&) noexcept;
 
 // This is the runner's raw-instance-ID registry, rather than the current GML
 // self. Read only while the target is stopped at a verified VM boundary. A
@@ -135,29 +182,29 @@ struct GmlRunnerInstanceEnumeration {
 };
 using GmlRunnerInstanceVisitor = bool (*)(void* owner, const GmlRunnerInstanceRecord&);
 bool ReadGmlRunnerInstanceRegistry(const GmlRunnerReader&, uint64_t imageBase,
-    GmlRunnerInstanceRegistryView&) noexcept;
+    const GmlRunnerProfile&, GmlRunnerInstanceRegistryView&) noexcept;
 // No allocation. Each callback receives a validated instance. Returning false
 // from the visitor or exhausting maxRecords produces a valid truncated result.
 // A false return means unreadable/inconsistent links, object, or registry;
 // previously delivered records must then remain explicitly incomplete.
 bool EnumerateGmlRunnerInstances(const GmlRunnerReader&, uint64_t imageBase,
-    uint32_t maxRecords, GmlRunnerInstanceVisitor, void* visitorOwner,
+    const GmlRunnerProfile&, uint32_t maxRecords, GmlRunnerInstanceVisitor, void* visitorOwner,
     GmlRunnerInstanceEnumeration&) noexcept;
 struct GmlRunnerVariableMapView {
     uint64_t address = 0, entries = 0;
     uint32_t capacity = 0, count = 0, mask = 0;
 };
 struct GmlRunnerVariableEntry { uint64_t valueAddress = 0; uint32_t runtimeId = 0; };
-bool ReadGmlRunnerVariableMap(const GmlRunnerReader&, uint64_t address,
+bool ReadGmlRunnerVariableMap(const GmlRunnerReader&, const GmlRunnerProfile&, uint64_t address,
     GmlRunnerVariableMapView&) noexcept;
 // Empty/deleted entries return success with valueAddress zero. Values are the
 // canonical 16-byte RValue slots. This never allocates an unmaterialized member.
-bool ReadGmlRunnerVariableEntry(const GmlRunnerReader&, const GmlRunnerVariableMapView&,
-    uint32_t slot, GmlRunnerVariableEntry&) noexcept;
+bool ReadGmlRunnerVariableEntry(const GmlRunnerReader&, const GmlRunnerProfile&,
+    const GmlRunnerVariableMapView&, uint32_t slot, GmlRunnerVariableEntry&) noexcept;
 // Fixed modern runtime name table, verified for this adapter. Returns false for
 // dynamic/unrepresented names; never guesses a VARI id from a runtime id.
 bool ReadGmlRunnerVariableName(const GmlRunnerReader&, uint64_t imageBase,
-    uint32_t runtimeId, char* output, size_t capacity) noexcept;
+    const GmlRunnerProfile&, uint32_t runtimeId, char* output, size_t capacity) noexcept;
 bool ReadGmlRunnerString(const GmlRunnerReader&, uint64_t address,
     char* output, size_t capacity) noexcept;
 

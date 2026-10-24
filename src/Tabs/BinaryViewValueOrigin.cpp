@@ -20,13 +20,14 @@ bool BinaryViewTab::valueOriginHighlights(AppContext& ctx, uint64_t va) const {
 }
 
 void BinaryViewTab::adoptValueOriginResult(AppContext& ctx, const AnalysisResult& result) {
-    if (!(result.kinds & K_ValueOrigin) || result.valueOriginRequestId != valueOrigin_.requestId ||
+    const auto retained = result.has<ValueOriginAnalysisOutput>() ? result.as<ValueOriginAnalysisOutput>().valueOrigin : nullptr;
+    if (!(result.kinds & K_ValueOrigin) || result.requestId != valueOrigin_.requestId ||
         result.epoch != valueOrigin_.epoch || !valueOrigin_.pending || !valueOriginCurrent(ctx)) return;
     valueOrigin_.pending = false;
-    valueOrigin_.result = result.valueOrigin;
+    valueOrigin_.result = retained;
     valueOrigin_.highlighted.clear();
-    valueOrigin_.status = result.failureValid ? result.failure :
-        result.valueOrigin ? result.valueOrigin->status : "Value-origin analysis did not produce a result.";
+    valueOrigin_.status = result.has<AnalysisFailure>() ? result.as<AnalysisFailure>().failure :
+        retained ? retained->status : "Value-origin analysis did not produce a result.";
     if (valueOrigin_.result)
         for (const auto& source : valueOrigin_.result->sources) valueOrigin_.highlighted.insert(source.va);
 }
@@ -139,7 +140,7 @@ void BinaryViewTab::renderValueOriginInspector(AppContext& ctx) {
                     static_cast<unsigned long long>(result->instructionVA));
         ImGui::TextWrapped("Possible source instructions are highlighted in FILE Assembly. This is static dependency evidence, not an observed runtime value.");
         if (ImGui::SmallButton("Show selected instruction"))
-            navigateToStaticView(result->instructionVA, DocumentView::Assembly);
+            navigateToStaticView(ds::ImageVA{result->instructionVA}, DocumentView::Assembly);
         if (!result->sources.empty()) {
             ImGui::Text("Sources (%zu)", result->sources.size());
             ImGui::BeginChild("sources", ImVec2(0, 150.0f * theme::UiScale()), ImGuiChildFlags_Borders);
@@ -148,7 +149,7 @@ void BinaryViewTab::renderValueOriginInspector(AppContext& ctx) {
                 const auto& source = result->sources[static_cast<size_t>(i)];
                 char address[32]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(source.va));
                 ImGui::PushID(i);
-                if (ImGui::Selectable(address)) navigateToStaticView(source.va, DocumentView::Assembly);
+                if (ImGui::Selectable(address)) navigateToStaticView(ds::ImageVA{source.va}, DocumentView::Assembly);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s", source.instruction.c_str(), source.reason.c_str());
                 ImGui::SameLine(); ImGui::TextUnformatted(source.instruction.c_str());
                 ImGui::PopID();
@@ -163,7 +164,7 @@ void BinaryViewTab::renderValueOriginInspector(AppContext& ctx) {
                 const auto& b = result->boundaries[static_cast<size_t>(i)];
                 ImGui::PushID(i);
                 char address[32]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(b.va));
-                if (ImGui::Selectable(address)) navigateToStaticView(b.va, DocumentView::Assembly);
+                if (ImGui::Selectable(address)) navigateToStaticView(ds::ImageVA{b.va}, DocumentView::Assembly);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", b.message.c_str());
                 ImGui::SameLine(); ImGui::TextUnformatted(b.message.c_str());
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", b.message.c_str());

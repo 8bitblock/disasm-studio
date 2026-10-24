@@ -1,0 +1,7 @@
+{
+  "name": "disasmstudio-javascript-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Authored offline Electron source/archive inspection fixture",
+  "main": "main.js"
+}

@@ -1,29 +1,12 @@
 // Production-object regressions: no target process or user project is used.
-namespace ds {
-// Explicit template instantiation is exempt from member access checking. Keep
-// this fixture's private member pointer here without changing the app's API or
-// class definition; the pointer retains the production method's access mangling.
-template<class Tag, typename Tag::type Member>
-struct FixturePrivateMember {
-    friend typename Tag::type fixtureMember(Tag) { return Member; }
-};
-struct ActiveDocumentMember {
-    using type = DocumentContext& (AppContext::*)();
-    friend type fixtureMember(ActiveDocumentMember);
-};
-template struct FixturePrivateMember<ActiveDocumentMember,
-    static_cast<ActiveDocumentMember::type>(&AppContext::activeStaticDocument)>;
-struct AppContextFixtureAccess {
-    static DocumentContext& active(AppContext& ctx) {
-        return (ctx.*fixtureMember(ActiveDocumentMember{}))();
-    }
-};
-}
+#include "fixtures/document_context_fixture.h"
 
-static void checkNotesAndTypesPreservation(const std::string& path) {
+static void checkNotesAndTypesPreservation(const std::string& path) { return ds::DocumentLifecycleUiFixtureAccess::checkNotesAndTypesPreservation(path); }
+
+void ds::DocumentLifecycleUiFixtureAccess::checkNotesAndTypesPreservation(const std::string& path) {
     Fixture f(path);
     const std::string note = std::string(20000, 'n') + "\nUTF-8: \xCE\xA9 \xF0\x9F\x94\x8D\n";
-    f.ctx.staticProject().notes = note;
+    CHECK(f.ctx.editStaticAnalystMetadata(f.ctx.staticDocumentEditTicket(),SetDocumentNotes{note,{}},"fixture notes").applied());
     f.tab->loadProjectState(f.ctx);
     CHECK(f.tab->notes_ == note);
     frame([&] { f.tab->saveProjectState(f.ctx); });
@@ -31,8 +14,8 @@ static void checkNotesAndTypesPreservation(const std::string& path) {
     ProjectState reopened;
     CHECK(DeserializeProject(SerializeProject(f.ctx.staticProject()), reopened));
     CHECK(reopened.notes == note);
-    f.tab->notes_ += "edited tail";
-    f.tab->notesDirty_ = true;
+    CHECK(f.tab->acceptNotesCandidate(f.ctx, note + "edited tail", f.ctx.staticDocumentEditTicket()));
+    f.tab->notes_ = f.ctx.staticProject().notes;
     CHECK(f.tab->prepareDocumentTransition(f.ctx, false, f.tab->typeStatus_));
     CHECK(f.ctx.staticProject().notes == note + "edited tail");
 
@@ -41,6 +24,7 @@ static void checkNotesAndTypesPreservation(const std::string& path) {
     draft.kind = TypeKind::Integer; draft.sizeBytes = 4;
     f.tab->typeDraftDirty_ = true;
     f.tab->typeDraftGeneration_ = f.ctx.staticImageGeneration();
+    CHECK(f.ctx.captureTypeDraftSource(f.ctx.staticDocumentId(), draft.id, f.tab->typeDraftSource_, f.tab->typeStatus_));
     f.tab->typeDraftImage_ = f.tab->investigationImageSerial_;
     std::string error;
     CHECK(!f.tab->prepareDocumentTransition(f.ctx, true, error));
@@ -65,9 +49,28 @@ static void checkNotesAndTypesPreservation(const std::string& path) {
     CHECK(f.tab->typeDraftDirty_ && f.tab->typeDraft_.name == "kept_type");
     draft.sizeBytes = 3; // unsupported scalar size, save must be atomic
     CHECK(!f.tab->saveTypeDraft(f.ctx, false, error));
+    // The refused image-clear attempt still checkpointed navigation while
+    // saving the current project. It cannot silently restamp this dirty draft.
+    CHECK(error.find("project changed") != std::string::npos);
+    CHECK(!f.tab->retryTypeDraft(f.ctx, false, error));
+    CHECK(error.find("Integer and enum size") != std::string::npos);
     CHECK(f.tab->typeDraftDirty_ && f.ctx.staticProject().typeRegistry.types.empty());
     draft.sizeBytes = 4;
-    CHECK(f.tab->saveTypeDraft(f.ctx, false, error));
+    // Conflicting definition/binding drafts are retained until resolved.
+    // A binding to a missing type must not leak the otherwise valid definition.
+    f.tab->typeBindingDraft_ = {1, kTarget, TypeBindingKind::RegisterValue, "rax", 999, "object", kTarget, true};
+    f.tab->typeBindingDirty_ = true;
+    CHECK(!f.tab->saveTypeDraft(f.ctx, false, error));
+    CHECK(f.ctx.staticProject().typeRegistry.types.empty());
+    CHECK(f.tab->typeDraftDirty_ && f.tab->typeBindingDirty_);
+    f.tab->typeBindingDraft_ = {}; f.tab->typeBindingDirty_ = false;
+    const bool savedDraft=f.tab->saveTypeDraft(f.ctx, false, error);CHECK(savedDraft);
+    if(!savedDraft) {
+        std::printf("Types preservation refusal: %s; source revision %llu, current %llu, source image %llu, current %llu\n",error.c_str(),
+            static_cast<unsigned long long>(f.tab->typeDraftSource_.ticket.revision),static_cast<unsigned long long>(f.ctx.staticDocumentEditTicket().revision),
+            static_cast<unsigned long long>(f.tab->typeDraftSource_.ticket.imageGeneration),static_cast<unsigned long long>(f.ctx.staticDocumentEditTicket().imageGeneration));
+        f.tab->discardTypeDraft(f.ctx);return;
+    }
     CHECK(!f.tab->typeDraftDirty_);
     CHECK(FindType(f.ctx.staticProject().typeRegistry, 1) != nullptr);
     CHECK(f.tab->prepareDocumentTransition(f.ctx, true, error));
@@ -114,8 +117,13 @@ static void checkNotesAndTypesPreservation(const std::string& path) {
     CHECK(FindType(owner->project().typeRegistry, 1)->name == "inactive_saved_type");
     CHECK(FindType(store->saved.typeRegistry, 1)->name == "inactive_saved_type");
     CHECK(f.ctx.staticProject().typeRegistry.types.empty());
+    CHECK(!f.tab->decompTypesSnapshot_ && f.tab->typeGlobalNames_.empty());
     CHECK(f.ctx.queueActivateStaticDocument(ownerId));
     CHECK(f.ctx.applyPendingDocumentCommand().success);
+
+    f.tab->refreshTypeAnnotations(f.ctx);
+    CHECK(f.tab->decompTypesSnapshot_ &&
+          FindType(*f.tab->decompTypesSnapshot_, 1)->name == "inactive_saved_type");
 
     // Live-module images intentionally lack a durable sidecar: a closing Save
     // must fail explicitly rather than clearing the draft and deleting its owner.
@@ -129,6 +137,7 @@ static void checkNotesAndTypesPreservation(const std::string& path) {
     draft.kind = TypeKind::Integer; draft.sizeBytes = 4;
     f.tab->typeDraftDirty_ = true;
     f.tab->typeDraftGeneration_ = owner->imageGeneration();
+    CHECK(f.ctx.captureTypeDraftSource(ownerId, draft.id, f.tab->typeDraftSource_, f.tab->typeStatus_));
     f.ctx.setTypeDraftPending(ownerId, true);
     const size_t writesBeforeEphemeral = store->writes;
     CHECK(!f.tab->saveTypeDraft(f.ctx, true, error));
@@ -139,13 +148,18 @@ static void checkNotesAndTypesPreservation(const std::string& path) {
     f.tab->discardTypeDraft(f.ctx);
 }
 
-static void checkCompletePinnedReferences(const std::string& path) {
+static void checkCompletePinnedReferences(const std::string& path) { return ds::DocumentLifecycleUiFixtureAccess::checkCompletePinnedReferences(path); }
+
+void ds::DocumentLifecycleUiFixtureAccess::checkCompletePinnedReferences(const std::string& path) {
     Fixture f(path);
     auto result = referenceResult(f);
-    auto& sources = result.xref->toTarget[0];
-    sources.clear();
-    for (size_t i = 0; i < 32768; ++i) sources.push_back(kTarget + 2 * i);
-    result.xref->acceptedEdges = sources.size();
+    auto xref = std::make_shared<XrefIndex>(*result.as<XrefAnalysisOutput>().xref);
+    auto& preparedSources = xref->toTarget[0];
+    preparedSources.clear();
+    for (size_t i = 0; i < 32768; ++i) preparedSources.push_back(kTarget + 2 * i);
+    xref->acceptedEdges = preparedSources.size();
+    result.as<XrefAnalysisOutput>().xref = std::move(xref);
+    const auto& sources = result.as<XrefAnalysisOutput>().xref->toTarget.at(0);
     CHECK(f.tab->adoptStaticXrefResult(f.ctx, result));
     f.tab->startXrefSearch(f.ctx, 0, false);
     CHECK(f.tab->pinnedXrefSources().size() == 32768);
@@ -165,8 +179,10 @@ static void checkCompletePinnedReferences(const std::string& path) {
     CHECK(f.tab->xrefFilterCursor_ == 32768);
     // Same-identity publication replacement must update even a completed pin.
     auto replacement = referenceResult(f);
-    replacement.xref->toTarget[0] = {kTarget + 12};
-    replacement.xref->acceptedEdges = 1;
+    auto replacementXref = std::make_shared<XrefIndex>(*replacement.as<XrefAnalysisOutput>().xref);
+    replacementXref->toTarget[0] = {kTarget + 12};
+    replacementXref->acceptedEdges = 1;
+    replacement.as<XrefAnalysisOutput>().xref = std::move(replacementXref);
     CHECK(f.tab->adoptStaticXrefResult(f.ctx, replacement));
     f.tab->updateStaticXrefSearch(f.ctx);
     CHECK(f.tab->pinnedXrefSources() == std::vector<uint64_t>{kTarget + 12});
@@ -175,7 +191,9 @@ static void checkCompletePinnedReferences(const std::string& path) {
     CHECK(f.tab->pinnedXrefSources().empty() && !f.tab->xrefFileHits_);
 }
 
-static void checkTypesClosePrompt(const std::string& path) {
+static void checkTypesClosePrompt(const std::string& path) { return ds::DocumentLifecycleUiFixtureAccess::checkTypesClosePrompt(path); }
+
+void ds::DocumentLifecycleUiFixtureAccess::checkTypesClosePrompt(const std::string& path) {
     Fixture f(path);
     BinaryViewHostTab host;
     auto child = std::make_unique<BinaryViewTab>(f.ctx.staticDocumentId());
@@ -185,6 +203,7 @@ static void checkTypesClosePrompt(const std::string& path) {
     child->typeDraft_.kind = TypeKind::Integer; child->typeDraft_.sizeBytes = 4;
     child->typeDraftDirty_ = true;
     child->typeDraftGeneration_ = f.ctx.staticImageGeneration();
+    CHECK(f.ctx.captureTypeDraftSource(f.ctx.staticDocumentId(), child->typeDraft_.id, child->typeDraftSource_, child->typeStatus_));
     auto* retained = child.get();
     const auto id = f.ctx.staticDocumentId();
     host.children_.emplace(id.value, std::move(child));

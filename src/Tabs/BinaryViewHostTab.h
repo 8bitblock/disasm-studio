@@ -15,6 +15,11 @@ namespace ds {
 // exactly one retained child, while only the active child may render or advance
 // bounded investigation collection in a frame.
 class BinaryViewHostTab final : public ITab {
+    friend struct AppExitTestAccess;
+    friend struct NavigationUiFixtureAccess;
+    friend struct DocumentLifecycleUiFixtureAccess;
+    friend struct WorkbenchUiFixtureAccess;
+    friend struct LiveModuleLoadTestAccess;
 public:
     const char* name() const override { return "Binary View"; }
     void render(AppContext& ctx) override;

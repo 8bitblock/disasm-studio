@@ -3,16 +3,19 @@
 // corresponding synchronous BinaryViewTab passes so they can run off the UI thread.
 //
 #include "AnalysisJobs.h"
+#include "FunctionPrototype.h"
 
 #include "AddressSpan.h"
 #include "BinaryFile.h"
 #include "Project.h"
 #include "FunctionAnalyzer.h"
 #include "FunctionNamer.h"
+#include "LibraryCode.h"
 #include "AlgoScan.h"
 #include "XrefIndex.h"
 #include "CFG.h"
 #include "Decompiler.h"
+#include "DecompileImportContracts.h"
 #include "Demangle.h"
 #include "JumpTableResolver.h"
 #include "../Disasm/IDisassembler.h"
@@ -416,7 +419,9 @@ static void ApplyGuessedNames(AnalyzeOut& out, const BinaryFile& bin,
 
     std::vector<NamerInput> in;
     in.reserve(out.functions.size());
-    for (auto& f : out.functions) in.push_back({ f.address, f.size, f.isExport, f.name });
+    for (auto& f : out.functions)
+        in.push_back({ f.address, f.size, f.isExport || f.libraryMatched, f.name,
+                       f.ownershipTruncated || f.chunks.size() > 1 });
 
     auto importNameFor = [&importMap](uint64_t va) -> std::string {
         auto it = importMap.find(va);
@@ -440,7 +445,8 @@ static void ApplyGuessedNames(AnalyzeOut& out, const BinaryFile& bin,
 
     int guessed = 0;
     for (size_t i = 0; i < out.functions.size() && i < guesses.size(); ++i) {
-        if (!guesses[i].guessed) continue;
+        out.functions[i].nameEvidence = std::move(guesses[i].evidence);
+        if (!guesses[i].guessed || out.functions[i].libraryMatched) continue;
         out.functions[i].name    = guesses[i].name;
         out.functions[i].guessed = true;
         out.functions[i].reason  = guesses[i].reason;
@@ -450,6 +456,104 @@ static void ApplyGuessedNames(AnalyzeOut& out, const BinaryFile& bin,
         char extra[48]; std::snprintf(extra, sizeof(extra), "  (+%d named by heuristics)", guessed);
         out.summary += extra;
     }
+}
+
+void ApplyLibraryCodeNames(AnalyzeOut& out, const BinaryFile& bin, Arch arch,
+                           const LibraryCodeCatalog& catalog,
+                           const std::function<bool()>& cancelled) {
+    if (!bin.loaded() || bin.isMappedImage() || !ArchIsX86_32Or64(arch)) return;
+    struct Pending { size_t index; LibraryCodeMatch match; };
+    std::vector<Pending> pending;
+    size_t budget = 64u * 1024u * 1024u;
+    bool exhausted = false;
+    size_t ambiguous = 0;
+    for (size_t i = 0; i < out.functions.size(); ++i) {
+        if (cancelled && cancelled()) return;
+        const FuncResult& function = out.functions[i];
+        if (function.isExport || function.analystDefined || function.ownershipTruncated ||
+            (!function.guessed && function.name.rfind("sub_", 0) != 0)) continue;
+        size_t available = 0;
+        const uint8_t* bytes = bin.ptrFromVA(function.address, available);
+        if (!bytes || !available) continue;
+        // The pointer's readable extent may include non-executable bytes. Only
+        // the entry's executable, file-backed section can support attribution.
+        uint64_t sectionRemaining = 0;
+        for (const Section& section : bin.sections()) {
+            uint64_t start = 0;
+            if (!section.executable || !CheckedAddressAdd(bin.imageBase(), section.virtualAddress, start) ||
+                function.address < start) continue;
+            const uint64_t extent = std::min(section.rawSize,
+                section.virtualSize ? section.virtualSize : section.rawSize);
+            if (function.address - start < extent) {
+                sectionRemaining = extent - (function.address - start);
+                break;
+            }
+        }
+        if (!sectionRemaining) continue;
+        available = static_cast<size_t>(std::min<uint64_t>(available, sectionRemaining));
+        available = std::min(available, LibraryCodeMaxBodyBytes);
+        uint64_t ownedSize = function.size;
+        if (!function.chunks.empty()) {
+            if (function.chunks.front().address != function.address) continue;
+            uint64_t previousEnd = function.address;
+            bool valid = true;
+            for (const auto& chunk : function.chunks) {
+                uint64_t end = 0;
+                if (!chunk.size || chunk.address < previousEnd ||
+                    !CheckedAddressAdd(chunk.address, chunk.size, end) ||
+                    end - function.address > LibraryCodeMaxBodyBytes) { valid = false; break; }
+                previousEnd = end;
+            }
+            if (!valid) continue;
+            ownedSize = previousEnd - function.address;
+            // A known smaller extent remains a boundary for a single chunk.
+            // For split bodies size denotes only the entry chunk by design.
+            if (function.chunks.size() == 1 && function.size)
+                ownedSize = std::min<uint64_t>(ownedSize, function.size);
+        }
+        if (ownedSize) available = static_cast<size_t>(std::min<uint64_t>(available, ownedSize));
+        if (i + 1 < out.functions.size() && out.functions[i + 1].address > function.address)
+            available = static_cast<size_t>(std::min<uint64_t>(available,
+                out.functions[i + 1].address - function.address));
+        auto match = catalog.match(arch, {bytes, available}, ownedSize, false, &budget);
+        if (match.budgetExhausted) { exhausted = true; break; }
+        if (match.state == LibraryCodeMatchState::Ambiguous) { ++ambiguous; continue; }
+        if (!match.matched() || (function.chunks.size() > 1 && match.matchedBytes != ownedSize)) continue;
+        // Do not name a body across a positively classified data island. The
+        // classifier's partial/unknown coverage is retained as such.
+        bool data = false;
+        size_t chunkIndex = 0;
+        for (size_t offset = 0; offset < match.matchedBytes; ++offset) {
+            const uint64_t address = function.address + offset;
+            const auto* span = out.codeDataValid ? out.codeData.find(address) : nullptr;
+            // Short unreachable alignment gaps need not meet the classifier's
+            // run-length threshold. Admit only literal single-byte x86 padding
+            // in Unknown gaps; never reinterpret classified code/data as padding.
+            const bool padding = (span && span->kind == CodeDataKind::Padding) ||
+                ((!span || span->kind == CodeDataKind::Unknown) &&
+                    (bytes[offset] == 0x90 || bytes[offset] == 0xcc));
+            if (span && CodeDataKindIsData(span->kind) && !padding) { data = true; break; }
+            if (function.chunks.size() > 1) {
+                while (chunkIndex < function.chunks.size() &&
+                    address - function.address >= function.chunks[chunkIndex].address - function.address +
+                        function.chunks[chunkIndex].size) ++chunkIndex;
+                if ((chunkIndex == function.chunks.size() || address < function.chunks[chunkIndex].address) &&
+                    !padding) { data = true; break; }
+            }
+        }
+        if (!data) pending.push_back({i, std::move(match)});
+    }
+    if (cancelled && cancelled()) return;
+    for (auto& entry : pending) {
+        auto& function = out.functions[entry.index];
+        function.name = std::move(entry.match.functionName);
+        function.reason = std::move(entry.match.evidence);
+        function.guessed = true; // keep catalog attribution distinct from authoritative symbols
+        function.libraryMatched = true;
+    }
+    out.summary += "; library signatures: " + std::to_string(pending.size()) + " matched";
+    if (ambiguous) out.summary += ", " + std::to_string(ambiguous) + " ambiguous (unnamed)";
+    if (exhausted) out.summary += ", comparison budget exhausted (partial)";
 }
 
 static AnalyzeOut MaterializeFunctions(std::vector<DiscoveredFunction> found,
@@ -613,6 +717,7 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
     out.codeDataValid = true;
     if (!out.summary.empty()) out.summary += "; ";
     out.summary += CodeDataSummary(out.codeData);
+    ApplyLibraryCodeNames(out, bin, decoder.arch, BuiltinLibraryCodeCatalog());
     if (guessNames && !out.functions.empty()) ApplyGuessedNames(out, bin, dis, strings);
     return out;
 }
@@ -622,7 +727,8 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
                                  const DecoderConfig& requestedDecoder,
                                  const std::function<bool()>& cancelled,
                                  const std::vector<uint64_t>& analystSeeds,
-                                 const FunctionNoreturnDecisionResolver& noreturnDecision) {
+                                 const FunctionNoreturnDecisionResolver& noreturnDecision,
+                                 const LibraryCodeCatalog* libraryCatalog) {
     if (!bin.loaded()) return {};
     const DecoderConfig decoder = DecoderConfigForImage(bin, requestedDecoder);
     auto resolveTable = [&bin, &dis, &decoder](const Instruction& instruction) {
@@ -651,6 +757,8 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
         if (!out.summary.empty()) out.summary += "; ";
         out.summary += CodeDataSummary(out.codeData);
     }
+    ApplyLibraryCodeNames(out, bin, decoder.arch,
+                          libraryCatalog ? *libraryCatalog : BuiltinLibraryCodeCatalog(), cancelled);
     if (guessNames && !out.functions.empty() && !(cancelled && cancelled()))
         ApplyGuessedNames(out, bin, dis, strings, cancelled);
     return out;
@@ -660,12 +768,13 @@ AnalyzeOut AnalyzeFunctionsNamed(const BinaryFile& bin, IDisassembler& dis,
                                  const std::vector<StrResult>& strings, bool guessNames,
                                  Arch arch, const std::function<bool()>& cancelled,
                                  const std::vector<uint64_t>& analystSeeds,
-                                 const FunctionNoreturnDecisionResolver& noreturnDecision) {
+                                 const FunctionNoreturnDecisionResolver& noreturnDecision,
+                                 const LibraryCodeCatalog* libraryCatalog) {
     DecoderConfig decoder;
     decoder.engine = dis.engine();
     decoder.arch = arch;
     return AnalyzeFunctionsNamed(bin, dis, strings, guessNames, decoder, cancelled,
-                                 analystSeeds, noreturnDecision);
+                                 analystSeeds, noreturnDecision, libraryCatalog);
 }
 
 ListingLayout MakeDefaultListingLayout(const BinaryFile& bin) {
@@ -994,332 +1103,6 @@ std::vector<ListRowR> BuildListingRows(const BinaryFile& bin,
     return rows;
 }
 
-std::vector<ListRowR> NormalizeListingCodePagesAtRoots(
-    const std::vector<ListRowR>& rows,
-    const std::vector<uint64_t>& authoritativeRoots) {
-    std::vector<uint64_t> roots = authoritativeRoots;
-    std::sort(roots.begin(), roots.end());
-    roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
-
-    std::vector<ListRowR> normalized;
-    normalized.reserve(rows.size());
-    uint32_t nextCodeRegion = 1;
-    auto allocateCodeRegion = [&]() {
-        const uint32_t allocated = nextCodeRegion;
-        ++nextCodeRegion;
-        // Reaching this wrap would require more independently represented runs
-        // than a vector-backed listing can practically contain. Keep zero
-        // reserved even for a hostile synthetic caller.
-        if (!nextCodeRegion) nextCodeRegion = 1;
-        return allocated ? allocated : nextCodeRegion++;
-    };
-
-    for (size_t first = 0; first < rows.size();) {
-        if (rows[first].type != ListingRowType::CodePage) {
-            normalized.push_back(rows[first++]);
-            continue;
-        }
-
-        // A production CodePage is always non-empty. Preserve a synthetic empty
-        // descriptor rather than silently deleting caller state, but isolate it
-        // from every real byte run.
-        if (!rows[first].aux) {
-            ListRowR empty = rows[first++];
-            empty.codeRegion = allocateCodeRegion();
-            normalized.push_back(std::move(empty));
-            continue;
-        }
-
-        const uint64_t runAddress = rows[first].addr;
-        uint64_t runBytes = rows[first].aux;
-        size_t last = first + 1;
-        while (last < rows.size() && rows[last].type == ListingRowType::CodePage &&
-               rows[last].codeRegion == rows[first].codeRegion &&
-               rows[last].sectionIndex == rows[first].sectionIndex && rows[last].aux) {
-            uint64_t expectedAddress = 0;
-            if (!CheckedAddressAdd(rows[last - 1].addr, rows[last - 1].aux,
-                                   expectedAddress) ||
-                rows[last].addr != expectedAddress ||
-                runBytes > UINT64_MAX - rows[last].aux)
-                break;
-            runBytes += rows[last].aux;
-            ++last;
-        }
-
-        // Offsets avoid an exclusive-end overflow for a valid one-byte page at
-        // UINT64_MAX. A root is in the run exactly when subtraction is safe and
-        // its offset is below the accumulated byte count.
-        std::vector<uint64_t> boundaries{0};
-        auto root = std::lower_bound(roots.begin(), roots.end(), runAddress);
-        for (; root != roots.end() && *root >= runAddress; ++root) {
-            const uint64_t offset = *root - runAddress;
-            if (offset >= runBytes) break;
-            if (offset && boundaries.back() != offset) boundaries.push_back(offset);
-        }
-
-        for (size_t boundary = 0; boundary < boundaries.size(); ++boundary) {
-            const uint64_t beginOffset = boundaries[boundary];
-            const uint64_t endOffset = boundary + 1 < boundaries.size()
-                                     ? boundaries[boundary + 1] : runBytes;
-            const uint32_t codeRegion = allocateCodeRegion();
-            for (uint64_t offset = beginOffset; offset < endOffset;) {
-                const uint64_t remaining = endOffset - offset;
-                const uint64_t pageBytes = std::min<uint64_t>(
-                    kListingCodePageBytes, remaining);
-                ListRowR page = rows[first];
-                page.addr = runAddress + offset;
-                page.aux = pageBytes;
-                page.codeRegion = codeRegion;
-                normalized.push_back(std::move(page));
-                offset += pageBytes;
-            }
-        }
-        first = last;
-    }
-    return normalized;
-}
-
-size_t LongestReadableLookback(size_t requested,
-                               const std::function<bool(size_t)>& readable) {
-    if (!requested || !readable) return 0;
-    if (readable(requested)) return requested;
-
-    size_t good = 0;
-    size_t bad = requested;
-    while (good + 1 < bad) {
-        const size_t candidate = good + (bad - good) / 2;
-        if (readable(candidate)) good = candidate;
-        else                     bad = candidate;
-    }
-    if (!good || !readable(good)) return 0;
-    return good;
-}
-
-bool ListingDecodeReaches(const uint8_t* bytes, size_t available,
-                          uint64_t from, uint64_t target,
-                          IDisassembler& dis, size_t maxSteps) {
-    if (!bytes || from > target) return false;
-    uint64_t address = from;
-    size_t offset = 0;
-    size_t steps = 0;
-    while (address < target && offset < available && steps++ < maxSteps) {
-        Instruction instruction;
-        const size_t remaining = available - offset;
-        const bool decoded = dis.decodeOne(bytes + offset, remaining, address,
-                                           instruction) &&
-                             instruction.length && instruction.length <= remaining;
-        const size_t step = decoded
-                          ? static_cast<size_t>(instruction.length)
-                          : std::min<size_t>(remaining,
-                                std::max<uint32_t>(1, dis.invalidDecodeWidth()));
-        if (!step || step > target - address) return false;
-        address += static_cast<uint64_t>(step);
-        offset += step;
-    }
-    return address == target;
-}
-
-DecodedListingPage DecodeListingCodePage(const uint8_t* bytes, size_t available,
-                                         uint64_t address, size_t pageBytes,
-                                         uint32_t prefixSkip, size_t lookaheadBytes,
-                                         IDisassembler& dis) {
-    DecodedListingPage out;
-    if (!bytes || !available || !pageBytes) return out;
-    const uint64_t room64 = ListingAddressRoom(address);
-    const size_t addressRoom = room64 > (uint64_t)std::numeric_limits<size_t>::max()
-                             ? std::numeric_limits<size_t>::max() : (size_t)room64;
-    const size_t logical = std::min(std::min(available, pageBytes), addressRoom);
-    const size_t extended = logical > std::numeric_limits<size_t>::max() - lookaheadBytes
-                          ? available : logical + lookaheadBytes;
-    const size_t decodeLimit = std::min(std::min(available, extended), addressRoom);
-    size_t off = std::min<size_t>(logical, prefixSkip);
-    out.instructions.reserve(logical / 2 + 1);
-    while (off < logical) {
-        if ((uint64_t)off > UINT64_MAX - address) break;
-        Instruction in;
-        if (!(dis.decodeOne(bytes + off, decodeLimit - off, address + off, in)
-              && in.length && in.length <= decodeLimit - off)) {
-            in = Instruction{};
-            in.address = address + off;
-            const size_t step = std::min<size_t>(decodeLimit - off,
-                                                 std::max<uint32_t>(1, dis.invalidDecodeWidth()));
-            in.length = static_cast<uint32_t>(step);
-            char hb[8], ob[8];
-            for (size_t k = 0; k < step; ++k) {
-                if (k) { in.bytes += ' '; in.operands += ", "; }
-                std::snprintf(hb, sizeof(hb), "%02X", bytes[off + k]); in.bytes += hb;
-                std::snprintf(ob, sizeof(ob), "0x%02X", bytes[off + k]); in.operands += ob;
-            }
-            in.mnemonic = "db";
-        }
-        out.instructions.push_back(std::move(in));
-        off += out.instructions.back().length;
-    }
-    if (off > logical)
-        out.nextPrefixSkip = (uint32_t)std::min<size_t>(off - logical, UINT32_MAX);
-    else if (prefixSkip > logical)
-        out.nextPrefixSkip = prefixSkip - (uint32_t)logical;
-    return out;
-}
-
-bool ListingInstructionsHaveStart(const std::vector<Instruction>& instructions, uint64_t address) {
-    const auto it = std::lower_bound(instructions.begin(), instructions.end(), address,
-        [](const Instruction& in, uint64_t value) { return in.address < value; });
-    return it != instructions.end() && it->address == address;
-}
-
-bool ListingArchNeedsPagePrefix(Arch arch) {
-    return ArchIsX86(arch) || arch == Arch::JVM || arch == Arch::GML || arch == Arch::THUMB ||
-           arch == Arch::RISCV32 || arch == Arch::RISCV64;
-}
-
-size_t ListingArchMaxInstructionBytes(Arch arch) {
-    if (arch == Arch::JVM) return 65536;
-    if (arch == Arch::GML) return 12;
-    if (arch == Arch::THUMB || arch == Arch::RISCV32 || arch == Arch::RISCV64) return 4;
-    return ArchIsX86(arch) ? 15 : ListingArchInstructionAlignment(arch);
-}
-
-size_t ListingArchInstructionAlignment(Arch arch) {
-    if (arch == Arch::THUMB || arch == Arch::RISCV32 || arch == Arch::RISCV64) return 2;
-    if (arch == Arch::ARM || arch == Arch::ARM64 || arch == Arch::MIPS ||
-        arch == Arch::MIPS64 || arch == Arch::PPC || arch == Arch::PPC64 || arch == Arch::GML)
-        return 4;
-    return 1;
-}
-
-ListingPrefixEstimate EstimateListingPagePrefix(
-    const uint8_t* bytes, size_t available, uint64_t windowAddress,
-    uint64_t pageAddress, size_t maxInstructionBytes, IDisassembler& dis,
-    size_t candidateAlignment) {
-    ListingPrefixEstimate out;
-    if (!bytes || !available || pageAddress <= windowAddress || !maxInstructionBytes)
-        return out;
-    maxInstructionBytes = std::min<size_t>(maxInstructionBytes, 15);
-    candidateAlignment = std::max<size_t>(1, std::min(candidateAlignment, maxInstructionBytes));
-
-    const uint64_t back64 = pageAddress - windowAddress;
-    size_t maxBack = std::min<size_t>(
-        maxInstructionBytes, back64 > (uint64_t)std::numeric_limits<size_t>::max()
-                           ? std::numeric_limits<size_t>::max() : (size_t)back64);
-    maxBack -= maxBack % candidateAlignment;
-    if (!maxBack || back64 > available) return out;
-
-    const size_t pageOffset = (size_t)back64;
-    const size_t bounded = std::min(available,
-        pageOffset > std::numeric_limits<size_t>::max() - maxInstructionBytes
-            ? available : pageOffset + maxInstructionBytes);
-    const size_t after = bounded > pageOffset ? bounded - pageOffset : 0;
-    out.bytesExamined = (uint32_t)std::min<size_t>(maxBack + after, UINT32_MAX);
-
-    // At most 15 candidates and 1+...+15 decode calls for x86. Votes favor the
-    // locally most common continuation count; accumulated look-behind breaks ties
-    // in favor of paths supported by more bytes, then the smaller skip wins.
-    std::vector<uint32_t> votes(maxInstructionBytes + 1, 0);
-    std::vector<uint32_t> evidence(maxInstructionBytes + 1, 0);
-    const size_t first = pageOffset - maxBack;
-    for (size_t candidate = first; candidate < pageOffset; candidate += candidateAlignment) {
-        size_t off = candidate;
-        bool valid = true;
-        while (off < pageOffset) {
-            Instruction in;
-            ++out.decodeCalls;
-            if (!dis.decodeOne(bytes + off, bounded - off, windowAddress + off, in) ||
-                !in.length || in.length > bounded - off) {
-                valid = false;
-                break;
-            }
-            off += in.length;
-        }
-        if (!valid || off < pageOffset || off - pageOffset > maxInstructionBytes)
-            continue;
-        const size_t skip = off - pageOffset;
-        ++out.candidates;
-        ++votes[skip];
-        evidence[skip] += (uint32_t)(pageOffset - candidate);
-    }
-
-    for (size_t skip = 1; skip < votes.size(); ++skip) {
-        const size_t best = out.prefixSkip;
-        if (votes[skip] > votes[best] ||
-            (votes[skip] == votes[best] && evidence[skip] > evidence[best]))
-            out.prefixSkip = (uint32_t)skip;
-    }
-    return out;
-}
-
-ListingPrefixResult BuildListingPrefixCheckpoints(
-    const uint8_t* bytes, size_t available, uint64_t startAddress,
-    uint64_t sectionPageBase, uint64_t targetPage, size_t lookaheadBytes,
-    IDisassembler& dis, const std::function<bool()>& cancelled,
-    std::atomic<uint32_t>* progress) {
-    ListingPrefixResult out;
-    if (!bytes || startAddress < sectionPageBase || targetPage < startAddress) return out;
-    const uint64_t distance64 = targetPage - startAddress;
-    if (distance64 > kListingPrefixExactByteCap) return out;
-    if (distance64 > available || distance64 > std::numeric_limits<size_t>::max()) return out;
-    const size_t distance = (size_t)distance64;
-    const uint64_t room64 = ListingAddressRoom(startAddress);
-    const size_t addressRoom = room64 > (uint64_t)std::numeric_limits<size_t>::max()
-                             ? std::numeric_limits<size_t>::max() : (size_t)room64;
-    available = std::min(available, addressRoom);
-    if (distance > available) return out;
-
-    const uint64_t baseDelta = startAddress - sectionPageBase;
-    uint64_t pageNumber = baseDelta / kListingCodePageBytes;
-    if (pageNumber > UINT64_MAX / kListingCodePageBytes) return out;
-    uint64_t boundary = sectionPageBase + pageNumber * kListingCodePageBytes;
-    if (boundary < startAddress) {
-        if (boundary > UINT64_MAX - kListingCodePageBytes) return out;
-        boundary += kListingCodePageBytes;
-    }
-    if (boundary == startAddress && boundary <= targetPage) {
-        out.checkpoints.push_back({ boundary, 0 });
-        if (boundary <= UINT64_MAX - kListingCodePageBytes)
-            boundary += kListingCodePageBytes;
-        else if (boundary != targetPage) return out;
-    }
-
-    size_t off = 0;
-    uint32_t tick = 0;
-    while (off < distance) {
-        if (((++tick & 0xFFu) == 0) && cancelled && cancelled()) return out;
-        const size_t remainingToTarget = distance - off;
-        const size_t requested = remainingToTarget > std::numeric_limits<size_t>::max() - lookaheadBytes
-                               ? available - off : remainingToTarget + lookaheadBytes;
-        const size_t decodeAvail = std::min(available - off, requested);
-        Instruction in;
-        if (!(dis.decodeOne(bytes + off, decodeAvail, startAddress + off, in) &&
-              in.length && in.length <= decodeAvail)) {
-            in = Instruction{};
-            in.address = startAddress + off;
-            in.length = (uint32_t)std::min<size_t>(
-                decodeAvail, std::max<uint32_t>(1, dis.invalidDecodeWidth()));
-        }
-        const size_t next = off + in.length;
-        while (boundary <= targetPage) {
-            const uint64_t boundaryOffset64 = boundary - startAddress;
-            if (boundaryOffset64 > next) break;
-            const uint32_t skip = boundaryOffset64 > off && boundaryOffset64 < next
-                                ? (uint32_t)std::min<uint64_t>(next - boundaryOffset64, UINT32_MAX)
-                                : 0;
-            out.checkpoints.push_back({ boundary, skip });
-            if (boundary == targetPage) break;
-            if (boundary > UINT64_MAX - kListingCodePageBytes) return out;
-            boundary += kListingCodePageBytes;
-        }
-        off = next;
-        out.bytesScanned = std::min<uint64_t>(off, distance);
-        if (progress) progress->store((uint32_t)std::min<uint64_t>(
-            out.bytesScanned, UINT32_MAX), std::memory_order_relaxed);
-    }
-    if (distance == 0 && out.checkpoints.empty())
-        out.checkpoints.push_back({ targetPage, 0 });
-    out.complete = !out.checkpoints.empty() &&
-                   out.checkpoints.back().address == targetPage;
-    return out;
-}
-
 std::vector<CallEdgeR> BuildCallEdges(const BinaryFile& bin, IDisassembler& dis,
                                       const std::vector<FuncResult>& functions,
                                       const JumpTableResolver& resolveTable,
@@ -1441,6 +1224,10 @@ static DecompileABI analystABI(Arch arch, std::string_view spelling) {
             return DecompileABI::X86Cdecl;
         if (normalized == "stdcall" || normalized == "__stdcall")
             return DecompileABI::X86Stdcall;
+        if (normalized == "thiscall" || normalized == "__thiscall")
+            return DecompileABI::X86Thiscall;
+        if (normalized == "fastcall" || normalized == "__fastcall")
+            return DecompileABI::X86Fastcall;
     }
     return DecompileABI::Unknown;
 }
@@ -1462,7 +1249,7 @@ DecompileTarget DecompileTargetForBinary(const BinaryFile& bin, Arch arch,
             bin.format() == BinFormat::MachO)
             target.abi = DecompileABI::X86Cdecl;
     }
-    if (bin.format() == BinFormat::Raw && !analystCallingConvention.empty())
+    if ((bin.format() == BinFormat::Raw || arch == Arch::X86) && !analystCallingConvention.empty())
         target.abi = analystABI(arch, analystCallingConvention);
     return target;
 }
@@ -1479,16 +1266,6 @@ void AddDecompileDiagnostic(DecompResult& result,
     result.diagnostics.push_back({kind, std::move(message)});
 }
 
-void PrependDecompileWarning(DecompResult& result) {
-    if (result.complete) return;
-    const std::string reason = result.incompleteReason.empty()
-                             ? "input was only partially analyzed"
-                             : result.incompleteReason;
-    result.text.insert(0, "// WARNING: incomplete decompilation: " + reason + "\n");
-    result.lineVA.insert(result.lineVA.begin(), 0);
-    result.lineOrigins.insert(result.lineOrigins.begin(), SourceOrigin{});
-}
-
 DecompResult DecompileRegion(const BinaryFile& bin, IDisassembler& dis,
                              const DecoderConfig& decoder,
                              uint64_t lo, uint64_t hi,
@@ -1497,7 +1274,11 @@ DecompResult DecompileRegion(const BinaryFile& bin, IDisassembler& dis,
                              const NoreturnCallResolver& isNoreturnCall,
                              const std::vector<FunctionChunk>* chunks,
                              bool ownershipTruncated,
-                             std::string_view analystCallingConvention) {
+                             std::string_view analystCallingConvention,
+                             DecompileRepresentationLevel representation,
+                             std::shared_ptr<const FunctionPrototype> prototype,
+                             std::shared_ptr<const DecompileBindingContext> bindings,
+                             const std::function<bool()>& cancelled, const TypeRegistry* types) {
     constexpr size_t kByteBudget = 16384;
     DecompResult result;
     if (!bin.loaded() || hi <= lo) {
@@ -1571,12 +1352,49 @@ DecompResult DecompileRegion(const BinaryFile& bin, IDisassembler& dis,
         return quoted + '"';
     };
 
+    // New callers share one parsed immutable prototype from the UI snapshot to
+    // every consumer. Keep old string callers source-compatible by parsing once
+    // here, then put them onto that same structural path.
+    if (!prototype && !signature.empty()) {
+        FunctionPrototype parsed;
+        if (ParseFunctionPrototype(signature, parsed))
+            prototype = std::make_shared<const FunctionPrototype>(std::move(parsed));
+    }
+    std::string effectiveConvention(analystCallingConvention);
+    if (effectiveConvention.empty() && prototype)
+        effectiveConvention = prototype->callingConvention;
+    std::string prototypeName;
+    if (prototype) {
+        prototypeName = prototype->declaratorName;
+        if (!effectiveConvention.empty() &&
+            effectiveConvention != prototype->callingConvention) {
+            FunctionPrototype adjusted = *prototype;
+            adjusted.callingConvention = effectiveConvention;
+            prototype = std::make_shared<const FunctionPrototype>(std::move(adjusted));
+        }
+    }
+
     DecompileOptions options;
+    options.representation = representation;
+    options.typeRegistry = types ? types : (bindings ? bindings->types.get() : nullptr);
+    const auto* signatureType = options.typeRegistry
+        ? FindFunctionType(*options.typeRegistry, lo) : nullptr;
+    if (signatureType && signatureType->kind == TypeKind::Function) {
+        // Stable analyst type IDs own the declaration. Legacy metadata can carry
+        // an inferred prototype, but must not replace the saved signature.
+        prototype.reset();
+        signature = {};
+        if (!signatureType->callingConvention.empty())
+            effectiveConvention = signatureType->callingConvention;
+    }
+    options.splitValueLifetimes = true;
+    options.callContractFor = MakeDecompileCallResolver(bin, decoder.arch);
     options.target = DecompileTargetForBinary(bin, decoder.arch,
-                                               analystCallingConvention);
-    options.nameFor = [&imports, names](uint64_t address) -> std::string {
+                                               effectiveConvention);
+    options.nameFor = [&imports, names, lo, prototypeName](uint64_t address) -> std::string {
         if (names) if (auto found = names->find(address); found != names->end() &&
                        !found->second.empty()) return found->second;
+        if (address == lo && !prototypeName.empty()) return prototypeName;
         if (auto found = imports.find(address); found != imports.end()) return found->second;
         return {};
     };
@@ -1586,7 +1404,11 @@ DecompResult DecompileRegion(const BinaryFile& bin, IDisassembler& dis,
         if (auto found = imports.find(address); found != imports.end()) return found->second;
         return stringAt(address);
     };
-    if (!signature.empty()) options.signature.assign(signature.data(), signature.size());
+    options.prototype = std::move(prototype);
+    options.bindings = std::move(bindings);
+    options.cancelled = cancelled;
+    if (!options.prototype && !signature.empty())
+        options.signature.assign(signature.data(), signature.size());
     auto resolveTable = [&bin, &dis, &decoder](const Instruction& instruction) {
         JumpTableResolution table = ResolveJumpTable(
             bin, dis, decoder.arch, decoder.byteOrder, instruction);
@@ -1596,17 +1418,23 @@ DecompResult DecompileRegion(const BinaryFile& bin, IDisassembler& dis,
         resolved.evidence = std::move(table.evidence);
         return resolved;
     };
-    result = DecompileWithMap(codeChunks, dis, options, 2000,
-                              resolveTable, isNoreturnCall,
-                              [&bin](const Instruction& instruction, uint64_t& target) {
-                                  return bin.resolveInstructionTarget(instruction, target);
-                              });
-    if (clipped)
-        AddDecompileDiagnostic(result, DecompileDiagnosticKind::ClippedInput,
-                               "function input exceeded the 16 KiB decompilation byte limit");
-    if (ownershipTruncated)
-        AddDecompileDiagnostic(result, DecompileDiagnosticKind::TruncatedOwnership,
-                               "function ownership discovery was truncated");
+    auto graph = BuildCFG(codeChunks, dis, 2000, resolveTable, isNoreturnCall,
+                          [&bin](const Instruction& instruction, uint64_t& target) {
+                              return bin.resolveInstructionTarget(instruction, target);
+                          });
+    // Completeness must reach the IR before it authorizes value identities.
+    // A decoded entry chunk can end cleanly while ownership remains partial.
+    auto incomplete = [&](CFGDiagnosticKind kind, const char* reason) {
+        graph.complete = false;
+        if (!graph.incompleteReason.empty()) graph.incompleteReason += "; ";
+        graph.incompleteReason += reason;
+        graph.diagnostics.push_back({kind, reason, lo, true});
+    };
+    if (clipped) incomplete(CFGDiagnosticKind::ClippedInput,
+                            "function input exceeded the 16 KiB decompilation byte limit");
+    if (ownershipTruncated) incomplete(CFGDiagnosticKind::TruncatedOwnership,
+                                       "function ownership discovery was truncated");
+    result = DecompileWithMap(graph, options);
     PrependDecompileWarning(result);
     return result;
 }

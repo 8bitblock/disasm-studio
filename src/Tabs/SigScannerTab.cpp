@@ -26,13 +26,15 @@
 namespace ds {
 
 namespace {
-bool signatureLibraryDialog(bool save, std::filesystem::path& path, std::string& error) {
+bool signatureLibraryDialog(bool save, std::filesystem::path& path, std::string& error, bool codeCatalog = false) {
     std::vector<wchar_t> file(32768, L'\0');
-    if (save) wcscpy_s(file.data(), file.size(), L"signatures.dssig.json");
+    if (save) wcscpy_s(file.data(), file.size(), codeCatalog ? L"library-code.dslib.json" : L"signatures.dssig.json");
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = GetActiveWindow();
-    dialog.lpstrFilter = L"DisasmStudio signature library\0*.dssig.json;*.json\0All files\0*.*\0";
+    dialog.lpstrFilter = codeCatalog
+        ? L"DisasmStudio library-code catalog\0*.dslib.json;*.json\0All files\0*.*\0"
+        : L"DisasmStudio signature library\0*.dssig.json;*.json\0All files\0*.*\0";
     dialog.lpstrFile = file.data();
     dialog.nMaxFile = static_cast<DWORD>(file.size());
     dialog.lpstrDefExt = L"json";
@@ -53,17 +55,18 @@ SignatureLibrary SigScannerTab::librarySnapshot() const {
     return library;
 }
 
-void SigScannerTab::adoptLibrary(SignatureLibrary library) {
+void SigScannerTab::adoptLibrary(const SignatureLibrary& library) {
+    std::vector<Sig> prepared;
+    prepared.reserve(library.entries.size());
+    for (const auto& entry : library.entries) {
+        Sig signature;
+        static_cast<LibrarySignature&>(signature) = entry;
+        prepared.push_back(std::move(signature));
+    }
     if (workerPending_ && activeWorkerKind_ == WorkerKind::Health)
         cancelWorker("Signature library changed; recompute health for the new definitions.");
     libraryLastId_ = library.lastId;
-    sigs_.clear();
-    sigs_.reserve(library.entries.size());
-    for (auto& entry : library.entries) {
-        Sig signature;
-        static_cast<LibrarySignature&>(signature) = std::move(entry);
-        sigs_.push_back(std::move(signature));
-    }
+    sigs_.swap(prepared);
     healthOwner_ = {};
     if (std::none_of(sigs_.begin(), sigs_.end(), [&](const auto& entry) { return entry.id == selectedSignatureId_; }))
         selectedSignatureId_ = 0;
@@ -71,10 +74,9 @@ void SigScannerTab::adoptLibrary(SignatureLibrary library) {
 
 void SigScannerTab::pollLibrary(AppContext& ctx) {
     if (!libraryStarted_) {
-        libraryStarted_ = true;
-        libraryStatus_ = "Loading signature library...";
         try {
-            libraryIo_ = std::async(std::launch::async, [] {
+            std::string nextStatus = "Loading signature library...";
+            const bool launched = libraryIo_.start([] {
                 LibraryIoResult result;
                 const auto path = DefaultSignatureLibraryPath();
                 const auto loaded = LoadSignatureLibraryFile(path, result.library);
@@ -85,44 +87,72 @@ void SigScannerTab::pollLibrary(AppContext& ctx) {
                         : "Signature library loaded.";
                 } else if (loaded.missing) {
                     result.library = StarterSignatureLibrary();
+                    result.retry = result.library;
+                    std::string success = "Created a persistent library with three example signatures.";
                     result.publish = true;
                     result.failed = !SaveSignatureLibraryFile(path, result.library, result.status);
-                    if (result.failed) result.retry = result.library;
-                    else result.status = "Created a persistent library with three example signatures.";
+                    if (!result.failed) { result.retry.reset(); result.status.swap(success); }
                 } else {
                     result.failed = true;
                     result.status = loaded.error + " Import a valid library or save a new signature to recover.";
                 }
                 return result;
             });
+            if (launched) { libraryStarted_ = true; libraryStatus_.swap(nextStatus); }
         } catch (const std::exception& error) {
+            libraryStarted_ = true;
             libraryFailed_ = true; libraryReady_ = true;
-            libraryStatus_ = std::string("Could not start library loading: ") + error.what();
+            try { libraryStatus_ = std::string("Could not start library loading: ") + error.what(); }
+            catch (...) { libraryStatus_.clear(); }
         }
     }
-    if (!libraryIo_.valid()) return;
-    ctx.wantContinuousRedraw = true;
-    if (libraryIo_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+    if (libraryIo_.valid()) {
+        ctx.wantContinuousRedraw = true;
+        if (!libraryIo_.ready()) return;
+        try { libraryReadyResult_.emplace(libraryIo_.get()); }
+        catch (const std::exception& error) {
+            libraryFailed_ = true; libraryReady_ = true;
+            try { libraryStatus_ = std::string("Signature library operation failed: ") + error.what(); }
+            catch (...) { libraryStatus_.clear(); }
+        } catch (...) {
+            libraryFailed_ = true; libraryReady_ = true;
+            try { libraryStatus_ = "Signature library operation failed with an unknown exception."; }
+            catch (...) { libraryStatus_.clear(); }
+        }
+    }
+    if (!libraryReadyResult_) return;
     try {
-        auto result = libraryIo_.get();
-        if (result.publish) adoptLibrary(std::move(result.library));
+        auto& result = *libraryReadyResult_;
+        if (result.publish) adoptLibrary(result.library);
         libraryFailed_ = result.failed;
         libraryStatus_ = std::move(result.status);
         if (result.publish || result.retry) libraryRetry_ = std::move(result.retry);
-    } catch (const std::exception& error) {
+        libraryReadyResult_.reset();
+    } catch (...) {
+        // The durable result remains owned for a later allocation-successful
+        // refresh. Never rerun the write or lose an already saved candidate.
         libraryFailed_ = true;
-        libraryStatus_ = std::string("Signature library operation failed: ") + error.what();
+        try { libraryStatus_ = "Library I/O completed; refreshing the retained result will retry."; }
+        catch (...) { libraryStatus_.clear(); }
+        ctx.wantContinuousRedraw = true;
     }
     libraryReady_ = true;
 }
 
+bool SigScannerTab::libraryAdmissionAvailable() {
+    if (!libraryBusy()) return true;
+    try { libraryStatus_ = "Another signature library operation is still pending; wait for its result."; }
+    catch (...) { libraryStatus_.clear(); }
+    return false;
+}
+
 void SigScannerTab::saveLibrary(SignatureLibrary candidate, std::string success) {
-    if (libraryIo_.valid()) return;
-    libraryRetry_ = candidate;
-    libraryStatus_ = "Saving signature library...";
-    libraryFailed_ = false;
+    if (!libraryAdmissionAvailable()) return;
+    std::optional<SignatureLibrary> retry;
     try {
-        libraryIo_ = std::async(std::launch::async, [candidate = std::move(candidate), success = std::move(success)]() mutable {
+        retry.emplace(candidate);
+        std::string nextStatus = "Saving signature library...";
+        const bool launched = libraryIo_.start([candidate = std::move(candidate), success = std::move(success)]() mutable {
             LibraryIoResult result;
             result.failed = !SaveSignatureLibraryFile(DefaultSignatureLibraryPath(), candidate, result.status);
             if (result.failed) result.retry = std::move(candidate);
@@ -133,25 +163,35 @@ void SigScannerTab::saveLibrary(SignatureLibrary candidate, std::string success)
             }
             return result;
         });
+        if (!launched) return;
+        libraryRetry_ = std::move(retry);
+        libraryStatus_.swap(nextStatus);
+        libraryFailed_ = false;
     } catch (const std::exception& error) {
+        if (retry) libraryRetry_ = std::move(retry);
         libraryFailed_ = true;
-        libraryStatus_ = std::string("Could not start library saving: ") + error.what();
+        try { libraryStatus_ = std::string("Could not start library saving: ") + error.what(); }
+        catch (...) { libraryStatus_.clear(); }
     }
 }
 
 void SigScannerTab::importLibrary() {
+    if (!libraryAdmissionAvailable()) return;
     std::filesystem::path path;
     std::string error;
     if (!signatureLibraryDialog(false, path, error)) {
         if (!error.empty()) { libraryStatus_ = error; libraryFailed_ = true; }
         return;
     }
-    const auto current = librarySnapshot();
-    libraryStatus_ = "Importing and saving signature library...";
-    libraryFailed_ = false;
-    libraryRetry_.reset();
+    startLibraryImport(path);
+}
+
+void SigScannerTab::startLibraryImport(const std::filesystem::path& path) {
+    if (!libraryAdmissionAvailable()) return;
     try {
-        libraryIo_ = std::async(std::launch::async, [path, current] {
+        const auto current = librarySnapshot();
+        std::string nextStatus = "Importing and saving signature library...";
+        const bool launched = libraryIo_.start([path, current] {
             LibraryIoResult result;
             std::string text;
             SignatureLibrary imported;
@@ -162,41 +202,183 @@ void SigScannerTab::importLibrary() {
             }
             if (!ParseSignatureLibrary(text, imported, result.status) ||
                 !MergeSignatureLibrary(current, imported, result.library, result.status)) return result;
+            result.retry = result.library;
+            std::string success = "Imported " + std::to_string(result.library.entries.size() - current.entries.size()) +
+                " new signatures. Existing definitions were preserved; duplicates were skipped.";
             if (!SaveSignatureLibraryFile(DefaultSignatureLibraryPath(), result.library, result.status)) {
-                result.retry = result.library;
                 return result;
             }
             result.failed = false; result.publish = true;
-            result.status = "Imported " + std::to_string(result.library.entries.size() - current.entries.size()) +
-                " new signatures. Existing definitions were preserved; duplicates were skipped.";
+            result.retry.reset(); result.status.swap(success);
             return result;
         });
+        if (!launched) return;
+        libraryStatus_.swap(nextStatus);
+        libraryFailed_ = false;
+        libraryRetry_.reset();
     } catch (const std::exception& exception) {
         libraryFailed_ = true;
-        libraryStatus_ = std::string("Could not start library import: ") + exception.what();
+        try { libraryStatus_ = std::string("Could not start library import: ") + exception.what(); }
+        catch (...) { libraryStatus_.clear(); }
     }
 }
 
 void SigScannerTab::exportLibrary() {
+    if (!libraryAdmissionAvailable()) return;
     std::filesystem::path path;
     std::string error;
     if (!signatureLibraryDialog(true, path, error)) {
         if (!error.empty()) { libraryStatus_ = error; libraryFailed_ = true; }
         return;
     }
-    const auto current = librarySnapshot();
-    libraryStatus_ = "Exporting signature library...";
-    libraryFailed_ = false;
+    startLibraryExport(path);
+}
+
+void SigScannerTab::startLibraryExport(const std::filesystem::path& path) {
+    if (!libraryAdmissionAvailable()) return;
     try {
-        libraryIo_ = std::async(std::launch::async, [path, current] {
+        const auto current = librarySnapshot();
+        std::string nextStatus = "Exporting signature library...";
+        const bool launched = libraryIo_.start([path, current] {
             LibraryIoResult result;
+            std::string success = "Signature library exported. Match counts and live addresses are excluded.";
             result.failed = !SaveSignatureLibraryFile(path, current, result.status);
-            if (!result.failed) result.status = "Signature library exported. Match counts and live addresses are excluded.";
+            if (!result.failed) result.status.swap(success);
             return result;
         });
+        if (!launched) return;
+        libraryStatus_.swap(nextStatus);
+        libraryFailed_ = false;
     } catch (const std::exception& exception) {
         libraryFailed_ = true;
-        libraryStatus_ = std::string("Could not start library export: ") + exception.what();
+        try { libraryStatus_ = std::string("Could not start library export: ") + exception.what(); }
+        catch (...) { libraryStatus_.clear(); }
+    }
+}
+
+void SigScannerTab::pollCodeDatabase(AppContext& ctx) {
+    if (!codeDatabaseStarted_) {
+        codeDatabaseStarted_ = true;
+        codeDatabaseStatus_ = "Loading library-code catalog...";
+        try {
+            codeDatabaseIo_ = std::async(std::launch::async, [] {
+                CodeDatabaseIoResult result;
+                const auto loaded = LoadLibraryCodeDatabaseFile(DefaultLibraryCodeDatabasePath(), result.database);
+                if (loaded.source != atomic_file::ReadSource::None) {
+                    result.publish = true;
+                    result.status = loaded.source == atomic_file::ReadSource::Backup
+                        ? "Recovered the library-code catalog from its backup." : "Library-code catalog loaded.";
+                } else if (loaded.missing) {
+                    result.publish = true;
+                    result.status = "No custom library-code signatures yet. Built-in signatures remain available.";
+                } else {
+                    result.failed = true;
+                    result.status = loaded.error + " Import a valid catalog to recover.";
+                }
+                return result;
+            });
+        } catch (const std::exception& error) {
+            codeDatabaseReady_ = true; codeDatabaseFailed_ = true;
+            codeDatabaseStatus_ = std::string("Could not load library-code catalog: ") + error.what();
+        }
+    }
+    if (!codeDatabaseIo_.valid()) return;
+    ctx.wantContinuousRedraw = true;
+    if (codeDatabaseIo_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+    try {
+        auto result = codeDatabaseIo_.get();
+        if (result.publish) codeDatabase_ = std::move(result.database);
+        if (result.refresh) ctx.libraryCodeRefreshRequested = true;
+        codeDatabaseFailed_ = result.failed;
+        codeDatabaseStatus_ = std::move(result.status);
+        if (result.publish || result.retry) codeDatabaseRetry_ = std::move(result.retry);
+    } catch (const std::exception& error) {
+        codeDatabaseFailed_ = true;
+        codeDatabaseStatus_ = std::string("Library-code catalog operation failed: ") + error.what();
+    }
+    codeDatabaseReady_ = true;
+}
+
+void SigScannerTab::saveCodeDatabase(LibraryCodeDatabase candidate, std::string success) {
+    if (codeDatabaseIo_.valid()) return;
+    codeDatabaseRetry_ = candidate;
+    codeDatabaseStatus_ = "Saving library-code catalog...";
+    codeDatabaseFailed_ = false;
+    try {
+        codeDatabaseIo_ = std::async(std::launch::async, [candidate = std::move(candidate), success = std::move(success)]() mutable {
+            CodeDatabaseIoResult result;
+            result.failed = !SaveLibraryCodeDatabaseFile(DefaultLibraryCodeDatabasePath(), candidate, result.status);
+            if (result.failed) result.retry = std::move(candidate);
+            else {
+                result.publish = true; result.refresh = true;
+                result.database = std::move(candidate); result.status = std::move(success);
+            }
+            return result;
+        });
+    } catch (const std::exception& error) {
+        codeDatabaseFailed_ = true;
+        codeDatabaseStatus_ = std::string("Could not start library-code saving: ") + error.what();
+    }
+}
+
+void SigScannerTab::importCodeDatabase() {
+    std::filesystem::path path;
+    std::string error;
+    if (!signatureLibraryDialog(false, path, error, true)) {
+        if (!error.empty()) { codeDatabaseStatus_ = error; codeDatabaseFailed_ = true; }
+        return;
+    }
+    const auto current = codeDatabase_;
+    codeDatabaseStatus_ = "Importing library-code signatures...";
+    codeDatabaseFailed_ = false;
+    codeDatabaseRetry_.reset();
+    try {
+        codeDatabaseIo_ = std::async(std::launch::async, [path, current] {
+            CodeDatabaseIoResult result;
+            result.failed = true;
+            std::string text;
+            LibraryCodeDatabase imported;
+            if (!atomic_file::Read(path, text, kMaxLibraryCodeDatabaseBytes)) {
+                result.status = "Cannot read the selected catalog, or it exceeds 16 MiB.";
+                return result;
+            }
+            if (!ParseLibraryCodeDatabase(text, imported, result.status) ||
+                !MergeLibraryCodeDatabase(current, imported, result.database, result.status)) return result;
+            if (!SaveLibraryCodeDatabaseFile(DefaultLibraryCodeDatabasePath(), result.database, result.status)) {
+                result.retry = result.database;
+                return result;
+            }
+            result.failed = false; result.publish = true; result.refresh = true;
+            result.status = "Imported " + std::to_string(result.database.entries.size() - current.entries.size()) +
+                " library-code signatures. Existing definitions were preserved.";
+            return result;
+        });
+    } catch (const std::exception& error) {
+        codeDatabaseFailed_ = true;
+        codeDatabaseStatus_ = std::string("Could not start catalog import: ") + error.what();
+    }
+}
+
+void SigScannerTab::exportCodeDatabase() {
+    std::filesystem::path path;
+    std::string error;
+    if (!signatureLibraryDialog(true, path, error, true)) {
+        if (!error.empty()) { codeDatabaseStatus_ = error; codeDatabaseFailed_ = true; }
+        return;
+    }
+    const auto current = codeDatabase_;
+    codeDatabaseStatus_ = "Exporting library-code signatures...";
+    codeDatabaseFailed_ = false;
+    try {
+        codeDatabaseIo_ = std::async(std::launch::async, [path, current] {
+            CodeDatabaseIoResult result;
+            result.failed = !SaveLibraryCodeDatabaseFile(path, current, result.status);
+            if (!result.failed) result.status = "Library-code catalog exported with byte definitions and provenance.";
+            return result;
+        });
+    } catch (const std::exception& error) {
+        codeDatabaseFailed_ = true;
+        codeDatabaseStatus_ = std::string("Could not start catalog export: ") + error.what();
     }
 }
 
@@ -207,50 +389,30 @@ static bool parsePattern(const std::string& in, SigPattern& pat) {
     return ParseSignature(in, pat);
 }
 
-static std::string healthFromCount(int count) {
-    return count < 0 ? "malformed" : count == 0 ? "none" : count == 1 ? "unique" : "multiple";
-}
-
 namespace {
+using WorkerImageSpec = SignatureScanService::Image;
 
-constexpr size_t kResultCap = 4096;
-constexpr size_t kHealthCountCap = 100000;
-constexpr size_t kScanChunk = 4u << 20;
-
-struct WorkerImageSpec {
-    DocumentResultIdentity owner;
-    std::string path;
-    std::string label;
-    bool raw = false;
-    bool mapped = false;
-    uint64_t base = 0;
-    uint64_t mappedSize = 0;
-    bool rawEntryExplicit = false;
-    uint64_t rawEntry = 0;
-    std::vector<AnalysisLandmark> landmarks;
-    std::vector<PjPatch> patches;
-    DecoderConfig decoder;
-    Debugger* debugger = nullptr;
-    uint32_t livePid = 0;
-    uint64_t liveGeneration = 0;
-};
+// The document records the module that produced its mapped image. No current
+// PID, path or same-base module can substitute for a missing/retired witness.
+static std::optional<OwnedModuleReadIdentity> documentMappedOwner(const AppContext& ctx) {
+    const auto& live = ctx.staticRuntimeMetadata().liveImage;
+    if (!live.valid) return std::nullopt;
+    OwnedModuleReadIdentity owner{{live.pid, live.sessionGeneration},
+        RuntimeVA{live.moduleBase}, live.moduleSize, live.moduleLoadGeneration};
+    return owner.valid() ? std::optional{owner} : std::nullopt;
+}
 
 static bool captureWorkerImage(AppContext& ctx,
                                const DocumentResultIdentity& owner,
                                WorkerImageSpec& spec,
-                               std::string& error) {
+                               std::string& error, bool& validationUnavailable) {
     const BinaryFile& binary = ctx.staticBinary();
     spec = {};
     spec.owner = owner;
-    spec.path = binary.path();
     spec.label = binary.path();
-    spec.raw = binary.format() == BinFormat::Raw && !binary.isMappedImage();
     spec.mapped = binary.isMappedImage();
     spec.base = binary.imageBase();
     spec.mappedSize = binary.bytes().size();
-    spec.rawEntryExplicit = binary.rawEntryExplicit();
-    spec.rawEntry = binary.entryPointVA();
-    spec.landmarks = binary.analysisLandmarks();
     const PjPatchSetPlan patchPlan = SnapshotActivePatchRecords(
         ctx.staticProject().patches, ctx.staticProject().patchSets,
         spec.patches);
@@ -262,314 +424,30 @@ static bool captureWorkerImage(AppContext& ctx,
     }
     spec.decoder = ctx.staticDecoderConfig();
     if (spec.mapped) {
-        const DbgSnapshot snapshot = ctx.debug.snapshot();
-        spec.debugger = &ctx.debug;
-        spec.livePid = snapshot.pid;
-        spec.liveGeneration = snapshot.sessionGeneration;
+        spec.mappedOwner = documentMappedOwner(ctx);
+        if (!spec.mappedOwner ||
+            !OwnedModuleReadRequest{*spec.mappedOwner, RuntimeVA{spec.base}, spec.mappedSize}.valid() ||
+            !SignatureScanModuleCurrent(&ctx.debug, *spec.mappedOwner, &validationUnavailable)) {
+            if (validationUnavailable) return false;
+            error = "the mapped image has no current captured module incarnation; reload it before scanning";
+            spec = {};
+            return false;
+        }
+    }
+    if (!spec.mapped) {
+        spec.snapshot = binary.snapshot();
+        std::vector<PjPatch>{}.swap(spec.patches); // snapshot already owns the ordered patches; release captured capacity
     }
     return true;
-}
-
-static bool sameLiveSession(Debugger* debugger, uint32_t pid, uint64_t generation) {
-    if (!debugger || !pid || !generation) return false;
-    const DbgSnapshot snapshot = debugger->snapshot();
-    return snapshot.attached() && snapshot.pid == pid &&
-           snapshot.sessionGeneration == generation;
-}
-
-static bool loadWorkerImage(const WorkerImageSpec& spec, BinaryFile& binary,
-                            const std::stop_token& stop,
-                            const std::function<void(uint64_t, uint64_t)>& progress,
-                            std::string& error) {
-    if (stop.stop_requested()) return false;
-    bool loaded = false;
-    if (spec.mapped) {
-        if (!sameLiveSession(spec.debugger, spec.livePid, spec.liveGeneration)) {
-            error = "the live image no longer belongs to the captured debugger session";
-            return false;
-        }
-        if (!spec.mappedSize || spec.mappedSize > (uint64_t)std::numeric_limits<size_t>::max()) {
-            error = "the mapped image size is invalid";
-            return false;
-        }
-        std::vector<uint8_t> bytes((size_t)spec.mappedSize);
-        size_t copied = 0;
-        constexpr size_t kReadChunk = 1u << 20;
-        while (copied < bytes.size() && !stop.stop_requested()) {
-            if (!sameLiveSession(spec.debugger, spec.livePid, spec.liveGeneration)) {
-                error = "the debugger target changed while the image was being read";
-                return false;
-            }
-            const size_t want = std::min(kReadChunk, bytes.size() - copied);
-            const size_t got = spec.debugger->readMemoryMasked(
-                spec.base + copied, bytes.data() + copied, want);
-            if (!sameLiveSession(spec.debugger, spec.livePid, spec.liveGeneration)) {
-                error = "the debugger target changed while the image was being read";
-                return false;
-            }
-            if (!got) break;
-            copied += got;
-            progress(copied, bytes.size());
-            if (got < want) break;
-        }
-        if (stop.stop_requested()) return false;
-        if (!copied) {
-            error = "could not read the captured live image";
-            return false;
-        }
-        bytes.resize(copied);
-        loaded = binary.loadFromMemory(std::move(bytes), spec.base, spec.label);
-    } else {
-        BinaryLoadOptions options;
-        options.cancelled = [&stop] { return stop.stop_requested(); };
-        loaded = spec.raw ? binary.loadRaw(spec.path, spec.base, options)
-                          : binary.load(spec.path, options);
-    }
-    if (!loaded) {
-        error = binary.loadErrorText().empty()
-              ? "could not reload the source image"
-              : binary.loadErrorText();
-        return false;
-    }
-    if (binary.contentHash() != spec.owner.contentHash) {
-        error = spec.mapped ? "the live image changed; reload it before scanning"
-                            : "the source file changed while the scan was queued";
-        return false;
-    }
-    if (spec.raw) {
-        if (spec.rawEntryExplicit && !binary.setRawEntryPointVA(spec.rawEntry)) {
-            error = "could not restore the Raw entry point";
-            return false;
-        }
-        if (!binary.setAnalysisLandmarks(spec.landmarks)) {
-            error = "could not restore the Raw analysis landmarks";
-            return false;
-        }
-    }
-    for (const PjPatch& patch : spec.patches) {
-        if (stop.stop_requested()) return false;
-        if (!patch.bytes.empty() &&
-            binary.writeImage(patch.address, patch.bytes.data(), patch.bytes.size()) !=
-                patch.bytes.size()) {
-            error = "a saved patch no longer maps to the source image";
-            return false;
-        }
-    }
-    return !stop.stop_requested();
-}
-
-// Scan in bounded windows so cancellation is checked at least once per 4 MiB.
-// The extra pattern tail lets matches cross a window boundary; only starts in
-// the primary window are accepted, preventing duplicates in the next window.
-template <typename Hit>
-static bool scanMaskedChunks(const std::vector<uint8_t>& bytes,
-                             const SigPattern& pattern, size_t hitLimit,
-                             const std::stop_token& stop,
-                             const std::function<void(uint64_t, uint64_t)>& progress,
-                             Hit&& onHit, bool& hitLimitReached,
-                             const std::function<bool(size_t)>& admit = {}) {
-    hitLimitReached = false;
-    if (pattern.empty() || bytes.size() < pattern.size()) {
-        progress(bytes.size(), bytes.size());
-        return !stop.stop_requested();
-    }
-    size_t accepted = 0;
-    for (size_t base = 0; base < bytes.size();) {
-        if (stop.stop_requested()) return false;
-        const size_t primary = std::min(kScanChunk, bytes.size() - base);
-        const size_t tail = std::min(pattern.size() - 1, bytes.size() - base - primary);
-        const size_t window = primary + tail;
-        const size_t room = hitLimit ? hitLimit - std::min(hitLimit, accepted) : 0;
-        const size_t localLimit = hitLimit ? room : 0;
-        const auto hits = FindAllMaskedAccepted(
-            bytes.data() + base, window, pattern, localLimit,
-            [&](size_t local) {
-                return local < primary && (!admit || admit(base + local));
-            });
-        for (const size_t local : hits) {
-            if (local >= primary) break;
-            if (!onHit(base + local)) return false;
-            ++accepted;
-            if (hitLimit && accepted >= hitLimit) {
-                hitLimitReached = true;
-                return true;
-            }
-        }
-        base += primary;
-        progress(base, bytes.size());
-    }
-    return !stop.stop_requested();
-}
-
-static uint64_t saturatingMultiply(uint64_t left, uint64_t right) {
-    if (!left || !right) return 0;
-    if (left > std::numeric_limits<uint64_t>::max() / right)
-        return std::numeric_limits<uint64_t>::max();
-    return left * right;
-}
-
-static std::string formatScanBytes(uint64_t bytes) {
-    constexpr const char* units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
-    if (bytes < 1024) return std::to_string(bytes) + " B";
-    double value = static_cast<double>(bytes);
-    size_t unit = 0;
-    while (value >= 1024.0 && unit + 1 < std::size(units)) {
-        value /= 1024.0;
-        ++unit;
-    }
-    char text[48]{};
-    std::snprintf(text, sizeof(text), "%.1f %s", value, units[unit]);
-    return text;
 }
 
 } // namespace
 
-bool SigScannerTab::scanLivePatternRanges(
-    const std::vector<LivePatternRange>& ranges,
-    const SigPattern& pattern, std::string_view patternText,
-    const LivePatternReader& reader,
-    const LivePatternSourceCurrent& sourceCurrent,
-    const LivePatternProgress& progress, const std::stop_token& stop,
-    WorkerResult& result, size_t hitCap, size_t chunkBytes) {
-    result.results.clear();
-    result.truncated = false;
-    result.scopeBytes = 0;
-    result.attemptedBytes = 0;
-    result.scannedBytes = 0;
-    result.partialChunks = 0;
-    result.unreadableChunks = 0;
-    result.error.clear();
-
-    if (pattern.empty() || pattern.mask.size() != pattern.size()) {
-        result.error = "live signature scan received an invalid or empty pattern";
-        return true;
-    }
-    if (!reader) {
-        result.error = "live signature scan has no target-memory reader";
-        return true;
-    }
-    if (sourceCurrent && !sourceCurrent()) {
-        result.error = "the debugger target changed before the live scan started";
-        return true;
-    }
-
-    for (const LivePatternRange& range : ranges) {
-        if (range.size && range.base > UINT64_MAX - range.size) {
-            result.error = "live signature scan range overflows the address space";
-            return true;
-        }
-        result.scopeBytes = result.scopeBytes > UINT64_MAX - range.size
-            ? UINT64_MAX : result.scopeBytes + range.size;
-    }
-    if (progress) progress(0, result.scopeBytes);
-
-    chunkBytes = (std::max<size_t>)(1, chunkBytes);
-    const size_t lookaheadMax = pattern.size() - 1;
-    if (chunkBytes > (std::numeric_limits<size_t>::max)() - lookaheadMax)
-        chunkBytes = (std::numeric_limits<size_t>::max)() - lookaheadMax;
-    if (!chunkBytes) chunkBytes = 1;
-
-    std::vector<uint8_t> buffer;
-    for (const LivePatternRange& range : ranges) {
-        for (uint64_t offset = 0; offset < range.size;) {
-            if (stop.stop_requested()) return false;
-            if (sourceCurrent && !sourceCurrent()) {
-                result.error = "the debugger target changed during the live scan";
-                return true;
-            }
-
-            const uint64_t remaining = range.size - offset;
-            const size_t owned = static_cast<size_t>((std::min<uint64_t>)(
-                remaining, static_cast<uint64_t>(chunkBytes)));
-            const size_t lookahead = static_cast<size_t>((std::min<uint64_t>)(
-                lookaheadMax, remaining - owned));
-            const size_t wanted = owned + lookahead;
-            buffer.resize(wanted);
-
-            size_t got = reader(range.base + offset, buffer.data(), wanted);
-            if (got > wanted) got = wanted;
-            if (stop.stop_requested()) return false;
-            if (sourceCurrent && !sourceCurrent()) {
-                result.error = "the debugger target changed during the live scan";
-                return true;
-            }
-
-            result.attemptedBytes = result.attemptedBytes > UINT64_MAX - owned
-                ? UINT64_MAX : result.attemptedBytes + owned;
-            const size_t ownedRead = (std::min)(got, owned);
-            result.scannedBytes = result.scannedBytes > UINT64_MAX - ownedRead
-                ? UINT64_MAX : result.scannedBytes + ownedRead;
-            if (!got) ++result.unreadableChunks;
-            else if (got < wanted) ++result.partialChunks;
-
-            if (got >= pattern.size()) {
-                size_t localLimit = 0;
-                if (hitCap) {
-                    localLimit = result.results.size() >= hitCap
-                        ? 1 : hitCap - result.results.size() + 1;
-                }
-                const auto hits = FindAllMaskedAccepted(
-                    buffer.data(), got, pattern, localLimit,
-                    [owned](size_t local) { return local < owned; });
-                for (const size_t local : hits) {
-                    result.results.push_back({
-                        range.base + offset + local,
-                        std::string(patternText), range.source, true });
-                    if (hitCap && result.results.size() > hitCap) {
-                        result.results.resize(hitCap);
-                        result.truncated = true;
-                        if (progress)
-                            progress(result.attemptedBytes, result.scopeBytes);
-                        return true;
-                    }
-                }
-            }
-
-            offset += owned;
-            if (progress) progress(result.attemptedBytes, result.scopeBytes);
-        }
-    }
-    return true;
-}
-
-std::string SigScannerTab::formatLiveCoverage(const WorkerResult& result,
-                                              bool& partial) {
-    const bool missingReadBytes = result.scannedBytes < result.attemptedBytes;
-    const bool unattemptedBytes = result.attemptedBytes < result.scopeBytes;
-    partial = result.truncated || !result.memoryMapComplete ||
-              result.partialChunks != 0 || result.unreadableChunks != 0 ||
-              missingReadBytes || unattemptedBytes;
-
-    std::string status = "LIVE coverage: " + formatScanBytes(result.scannedBytes) +
-        " read from " + formatScanBytes(result.scopeBytes) +
-        " enumerated readable committed memory";
-    if (!partial) return status + "; complete.";
-
-    status += "; partial";
-    if (result.truncated)
-        status += " (4,096-match cap reached; remaining memory may contain more matches)";
-    if (unattemptedBytes && !result.truncated)
-        status += "; not all enumerated memory was attempted";
-    if (result.partialChunks) {
-        status += "; " + std::to_string(result.partialChunks) + " short read";
-        if (result.partialChunks != 1) status += 's';
-    }
-    if (result.unreadableChunks) {
-        status += "; " + std::to_string(result.unreadableChunks) +
-            " unreadable chunk";
-        if (result.unreadableChunks != 1) status += 's';
-    }
-    if (missingReadBytes) {
-        status += "; " + formatScanBytes(result.attemptedBytes - result.scannedBytes) +
-            " of attempted memory was not returned";
-    }
-    if (!result.memoryMapComplete) {
-        status += "; memory map incomplete";
-        if (!result.memoryMapWarning.empty())
-            status += ": " + result.memoryMapWarning;
-    }
-    status += '.';
-    return status;
+static bool sameLiveSession(Debugger* debugger,uint32_t pid,uint64_t generation) {
+    if (!debugger || !pid || !generation) return false;
+    const auto snapshot=debugger->snapshot();
+    return (snapshot.state==DbgState::Running || snapshot.state==DbgState::Paused) &&
+        snapshot.pid==pid && snapshot.sessionGeneration==generation;
 }
 
 static DocumentResultIdentity currentStaticIdentity(const AppContext& ctx) {
@@ -580,485 +458,258 @@ static DocumentResultIdentity currentStaticIdentity(const AppContext& ctx) {
         binary.loaded() ? binary.imageRevision() : 0);
 }
 
+bool SigScannerTab::staticSourceCurrent(AppContext& ctx, const DocumentResultIdentity& owner,
+    const DecoderConfig& decoder, const std::optional<OwnedModuleReadIdentity>& mapped,
+    bool* validationUnavailable) {
+    if (!SameDocumentResultImage(owner, currentStaticIdentity(ctx)) ||
+        decoder != ctx.staticDecoderConfig() || mapped.has_value() != ctx.staticBinary().isMappedImage())
+        return false;
+    if (!mapped) return true;
+    const auto recorded = documentMappedOwner(ctx);
+    return recorded && OwnedModuleReadMatches(*mapped, *recorded) &&
+           SignatureScanModuleCurrent(&ctx.debug, *mapped, validationUnavailable);
+}
+
+// Revoke ownership before optional formatting/UI work, even under allocation pressure.
+void SigScannerTab::retireMappedEvidence() noexcept {
+    moduleValidationUnavailable_ = true;
+    if (activeMappedOwner_) {
+        requestSerial_.fetch_add(1, std::memory_order_acq_rel);
+        scanner_.cancel();
+        workerPending_ = false;
+        activeWorkerKind_ = WorkerKind::None;
+        activeWorkerOwner_ = {};
+        activeMappedOwner_.reset();
+        activeFunctionsDecoder_ = {};
+        activeLivePid_ = 0;
+        activeLiveGeneration_ = 0;
+    }
+    if (resultsMappedOwner_) {
+        staticResultsOwner_ = {};
+        resultsMappedOwner_.reset();
+        resultsPublication_ = 0;
+        results_.clear();
+        visibleResults_.clear();
+        resultsFilterDirty_ = true;
+        selectedResult_ = -1;
+        scanCompleted_ = false;
+        resultsLive_ = false;
+        resultsLivePid_ = 0;
+        resultsLiveGeneration_ = 0;
+        scanPattern_.clear();
+        scanTarget_.clear();
+        scanCoverageStatus_.clear();
+        truncated_ = scanPartial_ = false;
+        progress_ = 0;
+    }
+    if (functionsMappedOwner_) {
+        functionsOwner_ = {};
+        functionsMappedOwner_.reset();
+        functionsPublication_ = 0;
+        functions_.clear();
+        visibleFunctions_.clear();
+        functionsFilterDirty_ = true;
+        analyzeSummary_.clear();
+    }
+    if (healthMappedOwner_) {
+        healthOwner_ = {};
+        healthMappedOwner_.reset();
+        for (auto& signature : sigs_) {
+            signature.count = -1;
+            signature.countCapped = false;
+            signature.health.clear();
+        }
+    }
+}
+
+bool SigScannerTab::validateStaticSource(AppContext& ctx, const DocumentResultIdentity& owner,
+    const DecoderConfig& decoder, const std::optional<OwnedModuleReadIdentity>& mapped) {
+    bool unavailable = false;
+    const bool current = staticSourceCurrent(ctx, owner, decoder, mapped, &unavailable);
+    if (unavailable) retireMappedEvidence();
+    return current;
+}
+
+bool SigScannerTab::navigateResult(AppContext& ctx, size_t index, uint64_t publication) {
+    if (publication != resultsPublication_ || index >= results_.size()) return false;
+    const auto& result = results_[index];
+    if (result.live) {
+        if (!resultsLive_ || !sameLiveSession(&ctx.debug, resultsLivePid_, resultsLiveGeneration_)) return false;
+        ctx.gotoAddressLive(RuntimeVA{result.address}, {resultsLivePid_, resultsLiveGeneration_});
+    } else {
+        if (!validateStaticSource(ctx, staticResultsOwner_, staticResultsDecoder_, resultsMappedOwner_)) return false;
+        if (result.hasVA) ctx.gotoAddress(ImageVA{result.address});
+        else if (result.hasFileOffset && result.fileOffset < ctx.staticBinary().bytes().size())
+            ctx.gotoFileOffset(FileOffset{result.fileOffset});
+        else return false;
+    }
+    selectedResult_ = static_cast<int>(index);
+    return true;
+}
+
+bool SigScannerTab::navigateFunction(AppContext& ctx, size_t index, uint64_t publication) {
+    if (publication != functionsPublication_ || index >= functions_.size() ||
+        !validateStaticSource(ctx, functionsOwner_, functionsDecoder_, functionsMappedOwner_)) return false;
+    ctx.gotoAddress(ImageVA{functions_[index].address});
+    return true;
+}
+
 void SigScannerTab::cancelWorker(const char* status) {
     requestSerial_.fetch_add(1, std::memory_order_acq_rel);
-    if (worker_.joinable()) worker_.request_stop();
+    scanner_.cancel();
     workerPending_ = false;
     activeWorkerKind_ = WorkerKind::None;
     activeWorkerOwner_ = {};
+    activeMappedOwner_.reset();
     activeLivePid_ = 0;
     activeLiveGeneration_ = 0;
     activeFunctionsDecoder_ = {};
+    workerFailure_=false;
     workerStatus_ = status ? status : "Scan cancelled.";
 }
 
+void SigScannerTab::reportWorkerFailure(const char* message) noexcept {
+    workerFailure_=true;
+    try { workerStatus_=message; } catch (...) { workerStatus_.clear(); }
+}
+
+void SigScannerTab::startWorker(SignatureScanService::Request input) {
+    const auto kind=input.kind;
+    const auto owner=input.image.owner;
+    const auto decoder=input.image.decoder;
+    const auto mapped=input.image.mappedOwner;
+    const auto target=input.target;
+    input.request=requestSerial_.load(std::memory_order_acquire)+1;
+    if (!input.request || !scanner_.submit(std::move(input))) {
+        reportWorkerFailure(scanner_.admission()==SignatureScanService::Admission::Budget
+            ? "The signature request exceeds its input storage limit. Reduce the image or signature-library scope."
+            : "The signature worker could not prepare the request; retry when resources are available.");
+        return;
+    }
+    requestSerial_.fetch_add(1,std::memory_order_acq_rel);
+    ready_.reset();
+    workerPending_=true;
+    activeWorkerKind_=kind; activeWorkerOwner_=owner; activeFunctionsDecoder_=decoder;
+    activeMappedOwner_=mapped; activeLivePid_=target.pid; activeLiveGeneration_=target.sessionGeneration;
+    moduleValidationUnavailable_=false; workerFailure_=false; workerStatus_.clear(); progress_=0;
+}
+
+void SigScannerTab::stageWorkerResult() {
+    if (auto result=scanner_.poll()) ready_=std::move(result);
+}
+
 void SigScannerTab::scan(AppContext& ctx) {
-    SigPattern pattern;
-    const std::string patternText(patternInput_);
-    if (patternClipped_ || !parsePattern(patternText, pattern)) {
-        workerStatus_ = patternClipped_ ? "The signature was truncated. Edit or replace it before scanning."
-                                       : "Use hex byte pairs and ? or ?? wildcard bytes, for example: 48 89 ?? 24.";
-        ui::Toast(ui::ToastKind::Error, workerStatus_);
-        return;
-    }
-
-    requestedSub_ = 0; // A new scan or Binary View handoff must reveal Results.
-    if (worker_.joinable()) {
-        worker_.request_stop();
-        worker_.join();
-    }
-    {
-        std::lock_guard lock(readyMutex_);
-        ready_.reset();
-    }
-    results_.clear();
-    resultsFilterDirty_ = true;
-    selectedResult_ = -1;
-    scanPattern_ = patternText;
-    scanTarget_ = live_ ? "LIVE process memory" : ctx.staticBinary().path();
-    scanCompleted_ = false;
-    staticResultsOwner_ = {};
-    resultsLive_ = live_;
-    truncated_ = false;
-    scanPartial_ = false;
-    scanCoverageStatus_.clear();
-    progress_ = 0.0f;
-    workerDone_.store(0, std::memory_order_release);
-    workerTotal_.store(1, std::memory_order_release);
-    workerStatus_.clear();
-    const uint64_t request = requestSerial_.fetch_add(1, std::memory_order_acq_rel) + 1;
-
-    if (live_) {
-        const DbgSnapshot snapshot = ctx.debug.snapshot();
-        if (!snapshot.attached()) {
-            workerStatus_ = "No live debugger target is attached.";
-            return;
-        }
-        Debugger* debugger = &ctx.debug;
-        const uint32_t pid = snapshot.pid;
-        const uint64_t generation = snapshot.sessionGeneration;
-        scanTarget_ = "LIVE process " + std::to_string(pid);
-        workerPending_ = true;
-        activeWorkerKind_ = WorkerKind::LiveScan;
-        activeWorkerOwner_ = {};
-        activeLivePid_ = pid;
-        activeLiveGeneration_ = generation;
-        activeFunctionsDecoder_ = {};
-        resultsLivePid_ = pid;
-        resultsLiveGeneration_ = generation;
-        workerTotal_.store(1, std::memory_order_release);
-        try {
-            worker_ = std::jthread(
-                [this, request, pattern = std::move(pattern), patternText,
-                 debugger, pid, generation](std::stop_token stop) mutable {
-                    WorkerResult result;
-                    result.request = request;
-                    result.kind = WorkerKind::LiveScan;
-                    result.livePid = pid;
-                    result.liveGeneration = generation;
-                    try {
-                        if (!sameLiveSession(debugger, pid, generation)) {
-                            result.error = "the debugger target changed before the live scan started";
-                        } else {
-                            DbgRegionResult mapped = debugger->queryRegionsForSession(
-                                pid, generation);
-                            if (!sameLiveSession(debugger, pid, generation)) {
-                                result.error = "the debugger target changed while memory regions were collected";
-                            } else {
-                                result.memoryMapComplete = mapped.complete;
-                                if (!mapped.complete) {
-                                    result.memoryMapWarning = mapped.error.empty()
-                                        ? "enumeration ended before the full address space"
-                                        : mapped.error;
-                                }
-
-                                ProcessManager manager;
-                                const std::vector<ModuleInfo> modules =
-                                    manager.modules(pid);
-                                auto moduleAt = [&](uint64_t address) {
-                                    for (const ModuleInfo& module : modules) {
-                                        if (address >= module.base &&
-                                            address - module.base < module.size)
-                                            return module.name.empty()
-                                                ? module.path : module.name;
-                                    }
-                                    return std::string("live");
-                                };
-                                auto protection = [](const MemRegion& region) {
-                                    std::string text = " [";
-                                    text += region.read ? 'r' : '-';
-                                    text += region.write ? 'w' : '-';
-                                    text += region.exec ? 'x' : '-';
-                                    text += ']';
-                                    return text;
-                                };
-                                auto appendMapWarning = [&](std::string_view warning) {
-                                    result.memoryMapComplete = false;
-                                    if (!result.memoryMapWarning.empty())
-                                        result.memoryMapWarning += "; ";
-                                    result.memoryMapWarning.append(warning);
-                                };
-
-                                std::vector<LivePatternRange> ranges;
-                                ranges.reserve(mapped.regions.size());
-                                for (const MemRegion& region : mapped.regions) {
-                                    if (!region.size || !region.read ||
-                                        region.state != MEM_COMMIT ||
-                                        (region.protect &
-                                            (PAGE_GUARD | PAGE_NOACCESS)) != 0)
-                                        continue;
-                                    if (region.base > UINT64_MAX - region.size) {
-                                        appendMapWarning(
-                                            "an invalid overflowing region was skipped");
-                                        continue;
-                                    }
-                                    ranges.push_back({
-                                        region.base, region.size,
-                                        moduleAt(region.base) + protection(region) });
-                                }
-
-                                if (!sameLiveSession(debugger, pid, generation)) {
-                                    result.error =
-                                        "the debugger target changed while memory regions were prepared";
-                                } else {
-                                    LivePatternReader reader =
-                                        [debugger, pid, generation](
-                                            uint64_t address, void* output,
-                                            size_t size) {
-                                            return debugger->readMemoryMaskedForSession(
-                                                pid, generation, address,
-                                                output, size);
-                                        };
-                                    LivePatternSourceCurrent sourceCurrent =
-                                        [debugger, pid, generation] {
-                                            return sameLiveSession(
-                                                debugger, pid, generation);
-                                        };
-                                    LivePatternProgress reportProgress =
-                                        [this](uint64_t completed,
-                                               uint64_t total) {
-                                            workerTotal_.store(
-                                                (std::max<uint64_t>)(1, total),
-                                                std::memory_order_release);
-                                            workerDone_.store(
-                                                completed,
-                                                std::memory_order_release);
-                                        };
-                                    if (!scanLivePatternRanges(
-                                            ranges, pattern, patternText,
-                                            reader, sourceCurrent,
-                                            reportProgress, stop, result,
-                                            kResultCap, 1u << 20))
-                                        return;
-                                }
-                            }
-                        }
-                    } catch (const std::exception& exception) {
-                        result.error = std::string("live signature scan failed: ") + exception.what();
-                    } catch (...) {
-                        result.error = "live signature scan failed: unknown exception";
-                    }
-                    if (stop.stop_requested() ||
-                        requestSerial_.load(std::memory_order_acquire) != request) return;
-                    try {
-                        std::lock_guard lock(readyMutex_);
-                        ready_ = std::move(result);
-                    } catch (...) {
-                        // A worker entry point must never let result publication
-                        // escape into std::terminate during low-memory teardown.
-                    }
-                });
-        } catch (const std::exception& exception) {
-            workerPending_ = false;
-            activeWorkerKind_ = WorkerKind::None;
-            workerStatus_ = std::string("could not start the signature worker: ") + exception.what();
-        }
-        return;
-    }
-
-    if (!ctx.staticBinary().loaded()) {
-        workerStatus_ = "No static image is loaded.";
-        return;
-    }
-    const DocumentResultIdentity owner = currentStaticIdentity(ctx);
-    WorkerImageSpec spec;
-    std::string captureError;
-    if (!captureWorkerImage(ctx, owner, spec, captureError)) {
-        workerPending_ = false;
-        activeWorkerKind_ = WorkerKind::None;
-        workerStatus_ = "Static signature scan refused: " + captureError + ".";
-        return;
-    }
-    workerPending_ = true;
-    activeWorkerKind_ = WorkerKind::StaticScan;
-    activeWorkerOwner_ = owner;
-    activeLivePid_ = 0;
-    activeLiveGeneration_ = 0;
-    activeFunctionsDecoder_ = {};
-    resultsLivePid_ = 0;
-    resultsLiveGeneration_ = 0;
-    workerTotal_.store(std::max<uint64_t>(1, spec.mappedSize), std::memory_order_release);
     try {
-        worker_ = std::jthread(
-            [this, request, pattern = std::move(pattern), patternText,
-             spec = std::move(spec)](std::stop_token stop) mutable {
-                WorkerResult result;
-                result.request = request;
-                result.kind = WorkerKind::StaticScan;
-                result.owner = spec.owner;
-                try {
-                    BinaryFile binary;
-                    auto progress = [this](uint64_t done, uint64_t total) {
-                        workerTotal_.store(std::max<uint64_t>(1, total), std::memory_order_release);
-                        workerDone_.store(done, std::memory_order_release);
-                    };
-                    if (loadWorkerImage(spec, binary, stop, progress, result.error)) {
-                        workerDone_.store(0, std::memory_order_release);
-                        workerTotal_.store(std::max<uint64_t>(1, binary.bytes().size()),
-                                           std::memory_order_release);
-                        bool limitReached = false;
-                        scanMaskedChunks(binary.bytes(), pattern, kResultCap + 1, stop,
-                            progress,
-                            [&](size_t offset) {
-                                uint64_t address = 0;
-                                if (binary.offsetToVA(offset, address)) {
-                                    result.results.push_back({ address, patternText,
-                                                               binary.path(), false });
-                                }
-                                return !stop.stop_requested() &&
-                                       result.results.size() <= kResultCap;
-                            }, limitReached,
-                            [&](size_t offset) {
-                                uint64_t address = 0;
-                                return binary.offsetToVA(offset, address);
-                            });
-                        if (stop.stop_requested()) return;
-                        result.truncated = result.results.size() > kResultCap || limitReached;
-                        if (result.results.size() > kResultCap)
-                            result.results.resize(kResultCap);
-                        result.scannedBytes = workerDone_.load(std::memory_order_acquire);
-                    }
-                } catch (const std::exception& exception) {
-                    result.error = std::string("signature scan failed: ") + exception.what();
-                } catch (...) {
-                    result.error = "signature scan failed: unknown exception";
-                }
-                if (stop.stop_requested() ||
-                    requestSerial_.load(std::memory_order_acquire) != request) return;
-                try {
-                    std::lock_guard lock(readyMutex_);
-                    ready_ = std::move(result);
-                } catch (...) {
-                }
-            });
-    } catch (const std::exception& exception) {
-        workerPending_ = false;
-        activeWorkerKind_ = WorkerKind::None;
-        workerStatus_ = std::string("could not start the signature worker: ") + exception.what();
+        SignatureScanService::Request input;
+        input.patternText=patternInput_;
+        if (patternClipped_ || !parsePattern(input.patternText,input.pattern)) {
+            workerStatus_=patternClipped_ ? "The signature was truncated. Edit or replace it before scanning."
+                : "Use hex byte pairs and ? or ?? wildcard bytes, for example: 48 89 ?? 24.";
+            ui::Toast(ui::ToastKind::Error,workerStatus_); return;
+        }
+        input.reader=MakeSignatureScanReader(ctx.debug);
+        std::string targetLabel;
+        if (live_) {
+            const auto snapshot=ctx.debug.snapshot();
+            if (!snapshot.attached()) { workerStatus_="No live debugger target is attached."; return; }
+            input.kind=WorkerKind::LiveScan;
+            input.target={snapshot.pid,snapshot.sessionGeneration};
+            targetLabel="LIVE process "+std::to_string(snapshot.pid);
+        } else {
+            if (!ctx.staticBinary().loaded()) { workerStatus_="No static image is loaded."; return; }
+            input.kind=WorkerKind::StaticScan;
+            std::string error; bool unavailable=false;
+            if (!captureWorkerImage(ctx,currentStaticIdentity(ctx),input.image,error,unavailable)) {
+                if (unavailable) { retireMappedEvidence(); return; }
+                workerStatus_="Static signature scan refused: "+error+"."; return;
+            }
+            targetLabel=ctx.staticBinary().path();
+        }
+        auto patternText=input.patternText;
+        const auto target=input.target;
+        const auto prior=requestSerial_.load(std::memory_order_acquire);
+        startWorker(std::move(input));
+        if (requestSerial_.load(std::memory_order_acquire)==prior) return;
+        requestedSub_=0;
+        results_.clear(); resultsFilterDirty_=true; selectedResult_=-1;
+        scanPattern_=std::move(patternText); scanTarget_=std::move(targetLabel);
+        scanCompleted_=false; staticResultsOwner_={}; resultsMappedOwner_.reset();
+        resultsLive_=live_; resultsLivePid_=target.pid; resultsLiveGeneration_=target.sessionGeneration;
+        truncated_=false; scanPartial_=false; scanCoverageStatus_.clear();
+    } catch (...) {
+        reportWorkerFailure("The signature scan could not prepare its input; retry when resources are available.");
     }
 }
 
 void SigScannerTab::refreshHealth(AppContext& ctx) {
     if (!ctx.staticBinary().loaded()) return;
-    if (worker_.joinable()) {
-        worker_.request_stop();
-        worker_.join();
-    }
-    {
-        std::lock_guard lock(readyMutex_);
-        ready_.reset();
-    }
-    const DocumentResultIdentity owner = currentStaticIdentity(ctx);
-    WorkerImageSpec spec;
-    std::string captureError;
-    if (!captureWorkerImage(ctx, owner, spec, captureError)) {
-        workerPending_ = false;
-        activeWorkerKind_ = WorkerKind::None;
-        workerStatus_ = "Signature health scan refused: " + captureError + ".";
-        return;
-    }
-    std::vector<std::string> patterns;
-    patterns.reserve(sigs_.size());
-    for (const Sig& signature : sigs_) patterns.push_back(signature.pattern);
-    healthOwner_ = {};
-    for (Sig& signature : sigs_) {
-        signature.count = -1;
-        signature.countCapped = false;
-        signature.health = "pending";
-    }
-    workerDone_.store(0, std::memory_order_release);
-    workerTotal_.store(std::max<uint64_t>(1,
-        saturatingMultiply(spec.mappedSize, patterns.size())), std::memory_order_release);
-    workerStatus_.clear();
-    workerPending_ = true;
-    activeWorkerKind_ = WorkerKind::Health;
-    activeWorkerOwner_ = owner;
-    activeLivePid_ = 0;
-    activeLiveGeneration_ = 0;
-    activeFunctionsDecoder_ = {};
-    const uint64_t request = requestSerial_.fetch_add(1, std::memory_order_acq_rel) + 1;
     try {
-        worker_ = std::jthread(
-            [this, request, spec = std::move(spec),
-             patterns = std::move(patterns)](std::stop_token stop) mutable {
-                WorkerResult result;
-                result.request = request;
-                result.kind = WorkerKind::Health;
-                result.owner = spec.owner;
-                try {
-                    BinaryFile binary;
-                    auto loadProgress = [this](uint64_t done, uint64_t total) {
-                        workerTotal_.store(std::max<uint64_t>(1, total), std::memory_order_release);
-                        workerDone_.store(done, std::memory_order_release);
-                    };
-                    if (loadWorkerImage(spec, binary, stop, loadProgress, result.error)) {
-                        const uint64_t bytesPerPattern = binary.bytes().size();
-                        workerDone_.store(0, std::memory_order_release);
-                        workerTotal_.store(std::max<uint64_t>(1,
-                            saturatingMultiply(bytesPerPattern, patterns.size())),
-                            std::memory_order_release);
-                        result.health.reserve(patterns.size());
-                        uint64_t completedBase = 0;
-                        for (const std::string& text : patterns) {
-                            if (stop.stop_requested()) return;
-                            SigPattern pattern;
-                            HealthResult health;
-                            if (!parsePattern(text, pattern)) {
-                                health.count = -1;
-                                health.health = "malformed";
-                            } else {
-                                size_t count = 0;
-                                bool limitReached = false;
-                                scanMaskedChunks(binary.bytes(), pattern,
-                                    kHealthCountCap + 1, stop,
-                                    [this, completedBase](uint64_t done, uint64_t) {
-                                        workerDone_.store(completedBase + done,
-                                                          std::memory_order_release);
-                                    },
-                                    [&](size_t) {
-                                        ++count;
-                                        return !stop.stop_requested();
-                                    }, limitReached);
-                                if (stop.stop_requested()) return;
-                                health.capped = count > kHealthCountCap || limitReached;
-                                health.count = (int)std::min(count, kHealthCountCap);
-                                health.health = healthFromCount(health.count);
-                            }
-                            result.health.push_back(std::move(health));
-                            completedBase = std::min<uint64_t>(
-                                std::numeric_limits<uint64_t>::max(),
-                                completedBase + bytesPerPattern);
-                            workerDone_.store(completedBase, std::memory_order_release);
-                        }
-                    }
-                } catch (const std::exception& exception) {
-                    result.error = std::string("signature health scan failed: ") + exception.what();
-                } catch (...) {
-                    result.error = "signature health scan failed: unknown exception";
-                }
-                if (stop.stop_requested() ||
-                    requestSerial_.load(std::memory_order_acquire) != request) return;
-                try {
-                    std::lock_guard lock(readyMutex_);
-                    ready_ = std::move(result);
-                } catch (...) {
-                }
-            });
-    } catch (const std::exception& exception) {
-        workerPending_ = false;
-        activeWorkerKind_ = WorkerKind::None;
-        workerStatus_ = std::string("could not start the health worker: ") + exception.what();
-    }
+        SignatureScanService::Request input;
+        input.kind=WorkerKind::Health; input.reader=MakeSignatureScanReader(ctx.debug);
+        std::string error; bool unavailable=false;
+        if (!captureWorkerImage(ctx,currentStaticIdentity(ctx),input.image,error,unavailable)) {
+            if (unavailable) { retireMappedEvidence(); return; }
+            workerStatus_="Signature health scan refused: "+error+"."; return;
+        }
+        input.patterns.reserve(sigs_.size());
+        for (const auto& signature : sigs_) input.patterns.push_back(signature.pattern);
+        const auto prior=requestSerial_.load(std::memory_order_acquire);
+        startWorker(std::move(input));
+        if (requestSerial_.load(std::memory_order_acquire)==prior) return;
+        healthOwner_={};
+        for (auto& signature : sigs_) { signature.count=-1; signature.countCapped=false; signature.health="pending"; }
+    } catch (...) { reportWorkerFailure("The signature health request could not prepare its input; retry when resources are available."); }
 }
 
 void SigScannerTab::analyzeFunctions(AppContext& ctx) {
     if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) return;
-    if (worker_.joinable()) {
-        worker_.request_stop();
-        worker_.join();
-    }
-    {
-        std::lock_guard lock(readyMutex_);
-        ready_.reset();
-    }
-    const DocumentResultIdentity owner = currentStaticIdentity(ctx);
-    WorkerImageSpec spec;
-    std::string captureError;
-    if (!captureWorkerImage(ctx, owner, spec, captureError)) {
-        workerPending_ = false;
-        activeWorkerKind_ = WorkerKind::None;
-        workerStatus_ = "Function analysis refused: " + captureError + ".";
-        return;
-    }
-    functions_.clear();
-    functionsFilterDirty_ = true;
-    functionsOwner_ = {};
-    analyzeSummary_.clear();
-    workerDone_.store(0, std::memory_order_release);
-    workerTotal_.store(3, std::memory_order_release);
-    workerStatus_.clear();
-    workerPending_ = true;
-    activeWorkerKind_ = WorkerKind::Functions;
-    activeWorkerOwner_ = owner;
-    activeLivePid_ = 0;
-    activeLiveGeneration_ = 0;
-    activeFunctionsDecoder_ = spec.decoder;
-    const uint64_t request = requestSerial_.fetch_add(1, std::memory_order_acq_rel) + 1;
     try {
-        worker_ = std::jthread(
-            [this, request, spec = std::move(spec)](std::stop_token stop) mutable {
-                WorkerResult result;
-                result.request = request;
-                result.kind = WorkerKind::Functions;
-                result.owner = spec.owner;
-                result.decoder = spec.decoder;
-                try {
-                    BinaryFile binary;
-                    auto loadProgress = [](uint64_t, uint64_t) {};
-                    if (loadWorkerImage(spec, binary, stop, loadProgress, result.error)) {
-                        workerDone_.store(1, std::memory_order_release);
-                        std::unique_ptr<IDisassembler> disassembler = MakeDisassembler(spec.decoder);
-                        if (!disassembler) {
-                            result.error = "the function-analysis decoder could not be created";
-                        } else if (!disassembler->ready()) {
-                            result.error = "the function-analysis decoder is unavailable";
-                            if (!disassembler->errorMessage().empty())
-                                result.error += ": " + std::string(disassembler->errorMessage());
-                        } else {
-                            workerDone_.store(2, std::memory_order_release);
-                            FunctionAnalyzer analyzer;
-                            const auto cancelled = [&] { return stop.stop_requested(); };
-                            auto discovered = analyzer.analyze(
-                                binary, *disassembler, spec.decoder.arch,
-                                50000, 4000, cancelled);
-                            if (stop.stop_requested()) return;
-                            result.functions.reserve(discovered.size());
-                            for (const DiscoveredFunction& function : discovered) {
-                                result.functions.push_back(
-                                    { function.address, function.name, function.size });
-                            }
-                            result.summary = analyzer.lastSummary();
-                            result.truncated = result.summary.find("truncated") != std::string::npos;
-                            workerDone_.store(3, std::memory_order_release);
-                        }
-                    }
-                } catch (const std::exception& exception) {
-                    result.error = std::string("function analysis failed: ") + exception.what();
-                } catch (...) {
-                    result.error = "function analysis failed: unknown exception";
-                }
-                if (stop.stop_requested() ||
-                    requestSerial_.load(std::memory_order_acquire) != request) return;
-                try {
-                    std::lock_guard lock(readyMutex_);
-                    ready_ = std::move(result);
-                } catch (...) {
-                }
-            });
-    } catch (const std::exception& exception) {
-        workerPending_ = false;
-        activeWorkerKind_ = WorkerKind::None;
-        workerStatus_ = std::string("could not start the function worker: ") + exception.what();
+        SignatureScanService::Request input;
+        input.kind=WorkerKind::Functions; input.reader=MakeSignatureScanReader(ctx.debug);
+        std::string error; bool unavailable=false;
+        if (!captureWorkerImage(ctx,currentStaticIdentity(ctx),input.image,error,unavailable)) {
+            if (unavailable) { retireMappedEvidence(); return; }
+            workerStatus_="Function analysis refused: "+error+"."; return;
+        }
+        const auto prior=requestSerial_.load(std::memory_order_acquire);
+        startWorker(std::move(input));
+        if (requestSerial_.load(std::memory_order_acquire)==prior) return;
+        functions_.clear(); codeFunctionSelected_=false; functionsFilterDirty_=true; functionsOwner_={}; analyzeSummary_.clear();
+    } catch (...) { reportWorkerFailure("The function analysis request could not prepare its input; retry when resources are available."); }
+}
+
+void SigScannerTab::captureLibraryCode(AppContext& ctx) {
+    if (workerPending_ || codeDatabaseIo_.valid() || !codeDatabaseReady_ || !codeFunctionSelected_ ||
+        !codeFunctionComplete_ || live_ || ctx.staticBinary().isMappedImage() ||
+        ctx.staticProject().patchRecoveryPending ||
+        !validateStaticSource(ctx, functionsOwner_, functionsDecoder_, functionsMappedOwner_)) return;
+    try {
+        SignatureScanService::Request input;
+        input.kind = WorkerKind::LibraryCapture;
+        input.reader = MakeSignatureScanReader(ctx.debug);
+        std::string error;
+        bool unavailable = false;
+        if (!captureWorkerImage(ctx, functionsOwner_, input.image, error, unavailable)) {
+            if (unavailable) retireMappedEvidence();
+            codeDatabaseFailed_ = true;
+            codeDatabaseStatus_ = "Library-code capture refused: " + error;
+            return;
+        }
+        auto& signature = input.codeSignature;
+        signature.arch = input.image.decoder.arch;
+        signature.functionName = codeFunctionName_;
+        signature.library = codeLibraryName_;
+        signature.abi = codeAbi_;
+        signature.variant = "learned exact body";
+        signature.provenance = "Analyst asserted identity; complete FILE body, including active patches";
+        char hash[17]{};
+        std::snprintf(hash, sizeof(hash), "%016llX", static_cast<unsigned long long>(input.image.owner.contentHash));
+        signature.sourceHash = hash;
+        input.codeAddress = codeFunctionAddress_;
+        input.codeSize = codeFunctionSize_;
+        startWorker(std::move(input));
+    } catch (...) {
+        reportWorkerFailure("The library-code capture request could not prepare its input; retry when resources are available.");
     }
 }
 
@@ -1071,39 +722,50 @@ void SigScannerTab::pollWorker(AppContext& ctx,
         const bool staleLive = activeWorkerKind_ == WorkerKind::LiveScan &&
             (!snapshot.attached() || snapshot.pid != activeLivePid_ ||
              snapshot.sessionGeneration != activeLiveGeneration_);
-        const bool staleDecoder = activeWorkerKind_ == WorkerKind::Functions &&
-            activeFunctionsDecoder_ != ctx.staticDecoderConfig();
-        if (staleStatic || staleLive || staleDecoder) {
-            cancelWorker(staleLive ? "Live target changed; scan cancelled."
-                                   : staleDecoder ? "Decoder changed; function analysis cancelled."
+        const bool staleDecoder = activeWorkerOwner_ && activeFunctionsDecoder_ != ctx.staticDecoderConfig();
+        const bool staleMapped = activeWorkerOwner_ && !staleStatic && !staleDecoder &&
+            !validateStaticSource(ctx, activeWorkerOwner_, activeFunctionsDecoder_, activeMappedOwner_);
+        if (workerPending_ && (staleStatic || staleLive || staleDecoder || staleMapped)) {
+            cancelWorker(staleMapped ? "Captured live module changed; scan cancelled."
+                                   : staleLive ? "Live target changed; scan cancelled."
+                                   : staleDecoder ? "Decoder changed; scan cancelled."
                                                   : "Document changed; scan cancelled.");
         }
     }
 
+    stageWorkerResult();
     std::optional<WorkerResult> ready;
-    {
-        std::lock_guard lock(readyMutex_);
-        if (ready_) ready.swap(ready_);
-    }
+    if (ready_) ready.swap(ready_);
     if (!ready) return;
     if (ready->request != requestSerial_.load(std::memory_order_acquire)) return;
     if (ready->kind == WorkerKind::LiveScan) {
         if (!snapshot.attached() || snapshot.pid != ready->livePid ||
             snapshot.sessionGeneration != ready->liveGeneration) return;
-    } else if (!SameDocumentResultImage(ready->owner, currentIdentity)) {
-        return;
-    } else if (ready->kind == WorkerKind::Functions &&
-               ready->decoder != ctx.staticDecoderConfig()) {
+    } else if (!validateStaticSource(ctx, ready->owner, ready->decoder, ready->mappedOwner)) {
+        if (moduleValidationUnavailable_) return;
+        cancelWorker("The captured document, decoder or live module changed; result discarded.");
         return;
     }
 
+    if (ready->moduleValidationUnavailable) {
+        retireMappedEvidence();
+        return;
+    }
     workerPending_ = false;
     activeWorkerKind_ = WorkerKind::None;
     activeWorkerOwner_ = {};
+    activeMappedOwner_.reset();
     activeLivePid_ = 0;
     activeLiveGeneration_ = 0;
     activeFunctionsDecoder_ = {};
     progress_ = 1.0f;
+    workerFailure_=false;
+    if (ready->failure != WorkerResult::Failure::None) {
+        reportWorkerFailure(ready->failure == WorkerResult::Failure::Launch
+            ? "The signature worker could not start; retry when resources are available."
+            : "The signature worker failed before completion; retry when resources are available.");
+        return;
+    }
     if (!ready->error.empty()) {
         workerStatus_ = std::move(ready->error);
         ui::Toast(ui::ToastKind::Error, workerStatus_);
@@ -1121,6 +783,9 @@ void SigScannerTab::pollWorker(AppContext& ctx,
             resultsLivePid_ = resultsLive_ ? ready->livePid : 0;
             resultsLiveGeneration_ = resultsLive_ ? ready->liveGeneration : 0;
             staticResultsOwner_ = resultsLive_ ? DocumentResultIdentity{} : ready->owner;
+            staticResultsDecoder_ = ready->decoder;
+            resultsMappedOwner_ = ready->mappedOwner;
+            resultsPublication_ = ready->request;
             truncated_ = ready->truncated;
             if (resultsLive_) {
                 scanCoverageStatus_ = formatLiveCoverage(*ready, scanPartial_);
@@ -1148,6 +813,8 @@ void SigScannerTab::pollWorker(AppContext& ctx,
                 sigs_[i].countCapped = ready->health[i].capped;
             }
             healthOwner_ = ready->owner;
+            healthDecoder_ = ready->decoder;
+            healthMappedOwner_ = ready->mappedOwner;
             ui::Toast(ui::ToastKind::Info, "Signature health recomputed.");
             break;
         case WorkerKind::Functions:
@@ -1155,31 +822,149 @@ void SigScannerTab::pollWorker(AppContext& ctx,
             functionsFilterDirty_ = true;
             analyzeSummary_ = std::move(ready->summary);
             functionsOwner_ = ready->owner;
-            functionsEngine_ = ctx.staticEngine();
-            functionsArch_ = ctx.staticArch();
+            functionsDecoder_ = ready->decoder;
+            functionsMappedOwner_ = ready->mappedOwner;
+            functionsPublication_ = ready->request;
             if (ready->truncated && analyzeSummary_.find("truncated") == std::string::npos)
                 analyzeSummary_ += "; bounded result truncated";
             ui::Toast(ready->truncated ? ui::ToastKind::Warn : ui::ToastKind::Info,
                       "Function analysis completed.");
+            break;
+        case WorkerKind::LibraryCapture:
+            if (ready->learnedCode) {
+                LibraryCodeDatabase incoming;
+                incoming.lastId = 1;
+                incoming.entries.push_back({1, std::move(*ready->learnedCode)});
+                LibraryCodeDatabase candidate;
+                if (MergeLibraryCodeDatabase(codeDatabase_, incoming, candidate, codeDatabaseStatus_))
+                    saveCodeDatabase(std::move(candidate), "Saved the complete library-code signature. Active FILE analysis will refresh.");
+                else codeDatabaseFailed_ = true;
+            }
             break;
         case WorkerKind::None:
             break;
     }
 }
 
+void SigScannerTab::renderCodeDatabase(AppContext& ctx) {
+    const float s = theme::UiScale();
+    const bool busy = codeDatabaseIo_.valid();
+    ImGui::TextWrapped("Recognize complete library function bodies during FILE analysis. Built-in signatures cover a small set of canonical C routines; add exact bodies from known code to identify your own library builds.");
+    ImGui::TextDisabled("%zu built-in / %zu custom signatures", BuiltinLibraryCodeCatalog().signatures().size(), codeDatabase_.entries.size());
+    ImGui::BeginDisabled(!codeDatabaseReady_ || busy || workerPending_);
+    if (ImGui::Button("Import code catalog")) importCodeDatabase();
+    ui::SameLineIfFits(170.0f * s);
+    if (ImGui::Button("Export code catalog")) exportCodeDatabase();
+    ImGui::EndDisabled();
+    ui::SameLineIfFits(185.0f * s);
+    ImGui::BeginDisabled(!ctx.staticBinary().loaded() || ctx.staticBinary().isMappedImage() || busy || workerPending_);
+    if (ImGui::Button("Identify library code")) {
+        ctx.libraryCodeRefreshRequested = true;
+        codeDatabaseStatus_ = "Requested library identification for the active FILE image.";
+        codeDatabaseFailed_ = false;
+    }
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("Saved changes refresh the active FILE analysis. For other open files, activate each file and choose Identify library code. Matches retain their evidence; analyst names remain authoritative.");
+    if (!codeDatabaseStatus_.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, codeDatabaseFailed_ ? theme::col::bad() : theme::col::muted());
+        ImGui::TextWrapped("%s", codeDatabaseStatus_.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (codeDatabaseRetry_ && !busy) {
+        if (ImGui::Button("Retry code catalog save")) saveCodeDatabase(*codeDatabaseRetry_, "Library-code catalog saved; active FILE analysis will refresh.");
+        ui::SameLineIfFits(220.0f * s);
+        if (ImGui::Button("Discard pending catalog change")) {
+            codeDatabaseRetry_.reset(); codeDatabaseFailed_ = false;
+            codeDatabaseStatus_ = "Pending catalog change discarded; saved definitions were kept.";
+        }
+    }
+    ImGui::Separator();
+    if (codeFunctionSelected_) {
+        ImGui::Text("Learn FILE function at 0x%llX (%u bytes)", static_cast<unsigned long long>(codeFunctionAddress_), codeFunctionSize_);
+        ImGui::SetNextItemWidth(std::min(310.0f * s, ImGui::GetContentRegionAvail().x));
+        ImGui::InputTextWithHint("##code_function", "Known function name", codeFunctionName_, sizeof(codeFunctionName_));
+        ImGui::SetNextItemWidth(std::min(310.0f * s, ImGui::GetContentRegionAvail().x));
+        ImGui::InputTextWithHint("##code_library", "Library / build identity", codeLibraryName_, sizeof(codeLibraryName_));
+        ImGui::SetNextItemWidth(std::min(310.0f * s, ImGui::GetContentRegionAvail().x));
+        ImGui::InputTextWithHint("##code_abi", "ABI (or unspecified)", codeAbi_, sizeof(codeAbi_));
+        const bool validOwner = validateStaticSource(ctx, functionsOwner_, functionsDecoder_, functionsMappedOwner_);
+        const bool canLearn = codeDatabaseReady_ && !busy && !workerPending_ && !live_ &&
+            !ctx.staticBinary().isMappedImage() && !ctx.staticProject().patchRecoveryPending &&
+            validOwner && codeFunctionComplete_ && codeFunctionSize_ >= 8 && codeFunctionSize_ <= LibraryCodeMaxBodyBytes &&
+            (functionsDecoder_.arch == Arch::X86 || functionsDecoder_.arch == Arch::X64) &&
+            codeFunctionName_[0] && codeLibraryName_[0] && codeAbi_[0];
+        ImGui::BeginDisabled(!canLearn);
+        if (ui::AccentButton("Learn complete function", theme::col::accent())) captureLibraryCode(ctx);
+        ImGui::EndDisabled();
+        if (!codeFunctionComplete_) ImGui::TextColored(theme::col::warn(), "Learning requires a complete function with one contiguous owned body.");
+        else if (live_ || ctx.staticBinary().isMappedImage()) ImGui::TextColored(theme::col::warn(), "Select FILE and an on-disk image to learn a function.");
+        else if (codeFunctionSize_ < 8 || codeFunctionSize_ > LibraryCodeMaxBodyBytes)
+            ImGui::TextColored(theme::col::warn(), "Learning supports complete function bodies from 8 to 4096 bytes.");
+        ImGui::TextWrapped("The name and library are your assertion. Learning copies the complete decoded body through its return; calls, indirect jumps and image-relative/absolute memory operands are refused. A match establishes body compatibility with the recorded build, not proof of behavior or vendor identity.");
+    } else {
+        ImGui::TextWrapped("To learn a known routine, choose Analyze Functions in All Functions, then right-click its row and choose Learn library signature. Assign the known name and library before saving.");
+        if (ImGui::Button("Choose a FILE function")) requestedSub_ = 3;
+    }
+    ImGui::Separator();
+    uint64_t removeId = 0;
+    if (!codeDatabase_.entries.empty() && ui::BeginDataTable("library_code_catalog", 5,
+        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY |
+        ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX, ImVec2(0, ImGui::GetContentRegionAvail().y))) {
+        ImGui::TableSetupColumn("Function");
+        ImGui::TableSetupColumn("Library / build");
+        ImGui::TableSetupColumn("Arch / ABI");
+        ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 55.0f * s);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 75.0f * s);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clip;
+        clip.Begin(static_cast<int>(codeDatabase_.entries.size()));
+        while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+            const auto& entry = codeDatabase_.entries[static_cast<size_t>(i)];
+            const auto& signature = entry.signature;
+            ImGui::PushID(i);
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(signature.functionName.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s", signature.variant.c_str());
+                ImGui::TextWrapped("%s", signature.provenance.c_str());
+                if (!signature.sourceHash.empty()) ImGui::Text("Source FILE hash: %s", signature.sourceHash.c_str());
+                ImGui::TextUnformatted(signature.mask.empty() ? "Exact complete body" : "Masked complete body from imported catalog");
+                ImGui::EndTooltip();
+            }
+            ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(signature.library.c_str());
+            ImGui::TableSetColumnIndex(2); ImGui::Text("%s / %s", ArchName(signature.arch), signature.abi.c_str());
+            ImGui::TableSetColumnIndex(3); ImGui::Text("%zu", signature.bytes.size());
+            ImGui::TableSetColumnIndex(4);
+            ImGui::BeginDisabled(busy || workerPending_);
+            if (ImGui::SmallButton("Remove")) removeId = entry.id;
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        ui::EndDataTable();
+    }
+    if (removeId) {
+        auto candidate = codeDatabase_;
+        std::erase_if(candidate.entries, [&](const auto& entry) { return entry.id == removeId; });
+        saveCodeDatabase(std::move(candidate), "Library-code signature removed; active FILE analysis will refresh.");
+    }
+}
+
 void SigScannerTab::render(AppContext& ctx) {
     pollLibrary(ctx);
+    pollCodeDatabase(ctx);
     const DocumentResultIdentity currentIdentity = currentStaticIdentity(ctx);
     const DbgSnapshot snap = ctx.debug.snapshot();
     pollWorker(ctx, currentIdentity, snap);
+    if (scanner_.working()) ctx.wantContinuousRedraw = true;
     if (workerPending_) {
         ctx.wantContinuousRedraw = true;
-        const uint64_t total = workerTotal_.load(std::memory_order_acquire);
-        const uint64_t done = workerDone_.load(std::memory_order_acquire);
+        const auto [done,total] = scanner_.progress();
         progress_ = total ? (float)std::min<double>(1.0, (double)done / (double)total) : 0.0f;
     }
     if (staticResultsOwner_ &&
-        !SameDocumentResultImage(staticResultsOwner_, currentIdentity)) {
+        !validateStaticSource(ctx, staticResultsOwner_, staticResultsDecoder_, resultsMappedOwner_)) {
         results_.clear();
         resultsFilterDirty_ = true;
         selectedResult_ = -1;
@@ -1213,15 +998,14 @@ void SigScannerTab::render(AppContext& ctx) {
         progress_ = 0.0f;
     }
     if (functionsOwner_ &&
-        (!SameDocumentResultImage(functionsOwner_, currentIdentity) ||
-         functionsEngine_ != ctx.staticEngine() ||
-         functionsArch_ != ctx.staticArch())) {
+        !validateStaticSource(ctx, functionsOwner_, functionsDecoder_, functionsMappedOwner_)) {
         functions_.clear();
+        codeFunctionSelected_ = false;
         functionsFilterDirty_ = true;
         functionsOwner_ = {};
         analyzeSummary_.clear();
     }
-    if (healthOwner_ && !SameDocumentResultImage(healthOwner_, currentIdentity)) {
+    if (healthOwner_ && !validateStaticSource(ctx, healthOwner_, healthDecoder_, healthMappedOwner_)) {
         for (auto& signature : sigs_) {
             signature.count = -1;
             signature.health = "n/a";
@@ -1259,6 +1043,8 @@ void SigScannerTab::render(AppContext& ctx) {
         }
     }
     ui::PanelHeader("Signature Scanner", "Byte patterns, uniqueness and functions");
+    if (moduleValidationUnavailable_)
+        ImGui::TextWrapped("Module ownership could not be checked. Mapped results were retired; retry the operation.");
 
     if (!ctx.staticBinary().loaded() && !snap.attached()) {
         if (ui::AccentButton("Open Binary...", theme::col::accent())) ctx.openBinaryDialog();
@@ -1357,7 +1143,7 @@ void SigScannerTab::render(AppContext& ctx) {
     ImGui::SetNextItemWidth(std::min(190.0f * s, ImGui::GetContentRegionAvail().x));
     ImGui::InputTextWithHint("##signame", "signature name", sigName_, sizeof(sigName_));
     ui::SameLineIfFits(buttonWidth(selectedSignatureId_ ? "Update Sig" : "Save Sig") + ImGui::GetFrameHeight());
-    ImGui::BeginDisabled(workerPending_ || libraryIo_.valid() || !libraryReady_ || !validPattern || !sigName_[0]);
+    ImGui::BeginDisabled(workerPending_ || libraryBusy() || !libraryReady_ || !validPattern || !sigName_[0]);
     if (ui::ToolbarIconButton(DS_ICON_SAVE, selectedSignatureId_ ? "Update Sig" : "Save Sig",
         "Save this named pattern in your persistent signature library")) {
         auto candidate = librarySnapshot();
@@ -1395,11 +1181,11 @@ void SigScannerTab::render(AppContext& ctx) {
         if (ImGui::Button("New / save copy")) selectedSignatureId_ = 0;
     }
     ui::SameLineIfFits(buttonWidth("Import library"));
-    ImGui::BeginDisabled(!libraryReady_ || libraryIo_.valid() || workerPending_);
+    ImGui::BeginDisabled(!libraryReady_ || libraryBusy() || workerPending_);
     if (ImGui::Button("Import library")) importLibrary();
     ImGui::EndDisabled();
     ui::SameLineIfFits(buttonWidth("Export library"));
-    ImGui::BeginDisabled(!libraryReady_ || libraryIo_.valid());
+    ImGui::BeginDisabled(!libraryReady_ || libraryBusy());
     if (ImGui::Button("Export library")) exportLibrary();
     ImGui::EndDisabled();
     if (!libraryStatus_.empty()) {
@@ -1407,7 +1193,7 @@ void SigScannerTab::render(AppContext& ctx) {
         ImGui::TextWrapped("%s", libraryStatus_.c_str());
         ImGui::PopStyleColor();
     }
-    if (libraryRetry_ && !libraryIo_.valid()) {
+    if (libraryRetry_ && !libraryBusy()) {
         if (ImGui::Button("Retry library save")) saveLibrary(*libraryRetry_, "Signature library saved.");
         ui::SameLineIfFits(200.0f * s);
         if (ImGui::Button("Discard pending library change")) {
@@ -1421,6 +1207,9 @@ void SigScannerTab::render(AppContext& ctx) {
         ui::SameLineIfFits(80.0f * s);
         if (ImGui::SmallButton("Cancel##sigworker")) cancelWorker();
     }
+    if (workerFailure_ && workerStatus_.empty()) {
+        ImGui::TextWrapped("Signature work failed or could not be prepared. Retry when resources are available.");
+    }
     if (!workerStatus_.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, theme::col::warn());
         ImGui::TextWrapped("%s", workerStatus_.c_str());
@@ -1429,6 +1218,7 @@ void SigScannerTab::render(AppContext& ctx) {
         ui::SameLineIfFits(240.0f * s);
         const char* activity = activeWorkerKind_ == WorkerKind::Health ? "scoring signatures..."
                              : activeWorkerKind_ == WorkerKind::Functions ? "analyzing functions..."
+                             : activeWorkerKind_ == WorkerKind::LibraryCapture ? "validating the complete FILE function..."
                              : activeWorkerKind_ == WorkerKind::LiveScan ? "scanning live memory..."
                              : "scanning file...";
         ImGui::TextDisabled("%s", activity);
@@ -1437,7 +1227,7 @@ void SigScannerTab::render(AppContext& ctx) {
     if (ImGui::BeginTabBar("sigsub")) {
         const int selectSub = std::exchange(requestedSub_, -1);
         if (ui::BeginCountTabItem("Results", results_.size(), selectSub == 0 ? ImGuiTabItemFlags_SetSelected : 0)) {
-            ui::SearchBox("##resultfilter", "Filter address, module or pattern...", resultFilter_,
+            ui::SearchBox("##resultfilter", "Filter location, module or pattern...", resultFilter_,
                           sizeof(resultFilter_), std::min(310.0f * s, ImGui::GetContentRegionAvail().x));
             if (resultsFilterDirty_ || cachedResultFilter_ != resultFilter_) {
                 const FunctionFilter filter(resultFilter_);
@@ -1445,7 +1235,8 @@ void SigScannerTab::render(AppContext& ctx) {
                 visibleResults_.reserve(results_.size());
                 for (size_t i = 0; i < results_.size(); ++i) {
                     const auto& result = results_[i];
-                    if (filter.matches(result.module, result.sig, result.address))
+                    if (filter.matches(result.module, result.sig,
+                            result.hasVA ? result.address : result.fileOffset))
                         visibleResults_.push_back(static_cast<int>(i));
                 }
                 cachedResultFilter_ = resultFilter_;
@@ -1462,11 +1253,11 @@ void SigScannerTab::render(AppContext& ctx) {
             }
             if (!visibleResults_.empty()) {
                 ImGui::PushTextWrapPos();
-                ImGui::TextDisabled("Select a match to open its address. Right-click for copy actions.");
+                ImGui::TextDisabled("Select a match to open its location. File-only matches open in Hex. Right-click for copy actions.");
                 ImGui::PopTextWrapPos();
             } else if (!results_.empty()) {
                 if (ui::EmptyState(DS_ICON_SEARCH, "No matches in this filter",
-                        "Try an address, module name or a shorter search. Escape clears the search field.", "Clear filter"))
+                        "Try a location, module name or a shorter search. Escape clears the search field.", "Clear filter"))
                     resultFilter_[0] = '\0';
             } else if (workerPending_ && (activeWorkerKind_ == WorkerKind::StaticScan || activeWorkerKind_ == WorkerKind::LiveScan)) {
                 ui::EmptyState(DS_ICON_SEARCH, "Scanning for matches",
@@ -1483,36 +1274,48 @@ void SigScannerTab::render(AppContext& ctx) {
                     ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY |
                     ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX,
                     ImVec2(0, ImGui::GetContentRegionAvail().y))) {
-                ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 160.0f * s);
+                ImGui::TableSetupColumn("Address / file offset", ImGuiTableColumnFlags_WidthFixed, 180.0f * s);
                 ImGui::TableSetupColumn("Module / source", ImGuiTableColumnFlags_WidthStretch, 1.0f);
                 ImGui::TableSetupColumn("Pattern", ImGuiTableColumnFlags_WidthStretch, 1.0f);
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableHeadersRow();
                 ImGuiListClipper clip;   // up to 4096 rows -> only build widgets for the visible ones
                 clip.Begin((int)visibleResults_.size());
-                while (clip.Step())
+                const uint64_t publication = resultsPublication_;
+                bool retired = false;
+                while (!retired && clip.Step())
                     for (int vi = clip.DisplayStart; vi < clip.DisplayEnd; ++vi) {
                         const int i = visibleResults_[static_cast<size_t>(vi)];
                         auto& r = results_[(size_t)i];
                         ImGui::TableNextRow();
                         ImGui::PushID(i);
                         ImGui::TableSetColumnIndex(0);
-                        char al[24]; std::snprintf(al, sizeof(al), "0x%llX", (unsigned long long)r.address);
-                        // Live hits are runtime VAs -> open the live view; file hits are file VAs.
+                        char al[32];
+                        std::snprintf(al, sizeof(al), r.hasVA ? "0x%llX" : "File +0x%llX",
+                            (unsigned long long)(r.hasVA ? r.address : r.fileOffset));
+                        // Live hits are runtime VAs. A file-only match must keep
+                        // its offset identity instead of inventing a VA zero.
                         const auto navigate = [&] {
-                            selectedResult_ = i;
-                            if (r.live)
-                                ctx.gotoAddressLive(
-                                    r.address,
-                                    { resultsLivePid_, resultsLiveGeneration_ });
-                            else
-                                ctx.gotoAddress(r.address);
+                            navigateResult(ctx, static_cast<size_t>(i), publication);
                         };
                         if (ImGui::Selectable(al, selectedResult_ == i, ImGuiSelectableFlags_SpanAllColumns)) navigate();
-                        if (ImGui::BeginPopupContextItem("##result_actions")) {
-                            if (ImGui::MenuItem(r.live ? "Open in Live Assembly" : "Open in Binary View")) navigate();
+                        if (resultsPublication_ != publication) {
+                            ImGui::PopID(); retired = true; break;
+                        }
+                        char popup[64];
+                        std::snprintf(popup, sizeof(popup), "##result_actions_%llu", (unsigned long long)publication);
+                        if (ImGui::BeginPopupContextItem(popup)) {
+                            if (ImGui::MenuItem(r.live ? "Open in Live Assembly" : r.hasVA ? "Open in Binary View" : "Open file offset in Hex")) navigate();
+                            if (resultsPublication_ != publication) {
+                                ImGui::EndPopup(); ImGui::PopID(); retired = true; break;
+                            }
                             ImGui::Separator();
-                            if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(al);
+                            if (r.hasVA && ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(al);
+                            if (r.hasFileOffset && ImGui::MenuItem("Copy file offset")) {
+                                char offset[24];
+                                std::snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)r.fileOffset);
+                                ImGui::SetClipboardText(offset);
+                            }
                             if (ImGui::MenuItem("Copy pattern")) ImGui::SetClipboardText(r.sig.c_str());
                             if (ImGui::MenuItem("Copy module / source")) ImGui::SetClipboardText(r.module.c_str());
                             ImGui::EndPopup();
@@ -1524,6 +1327,7 @@ void SigScannerTab::render(AppContext& ctx) {
                         // and copy preserves the complete pattern without a huge tooltip.
                         ImGui::PopID();
                     }
+                clip.End();
                 ui::EndDataTable();
             }
             ImGui::EndTabItem();
@@ -1538,8 +1342,7 @@ void SigScannerTab::render(AppContext& ctx) {
                                      : "Scanning FILE image";
                 ImGui::TextUnformatted(activity);
                 ImGui::ProgressBar(progress_, ImVec2(-1, 0));
-                const uint64_t done = workerDone_.load(std::memory_order_acquire);
-                const uint64_t total = workerTotal_.load(std::memory_order_acquire);
+                const auto [done,total] = scanner_.progress();
                 ImGui::TextDisabled("Progress: %llu / %llu work units",
                                     (unsigned long long)done,
                                     (unsigned long long)total);
@@ -1577,7 +1380,7 @@ void SigScannerTab::render(AppContext& ctx) {
             ImGui::EndTabItem();
         }
         if (ui::BeginCountTabItem("Sig Health", sigs_.size(), selectSub == 2 ? ImGuiTabItemFlags_SetSelected : 0)) {
-            ImGui::BeginDisabled(!ctx.staticBinary().loaded() || workerPending_ || !libraryReady_ || libraryIo_.valid());
+            ImGui::BeginDisabled(!ctx.staticBinary().loaded() || workerPending_ || !libraryReady_ || libraryBusy());
             if (ui::AccentButton("Recompute health", theme::col::accent())) refreshHealth(ctx);
             ImGui::EndDisabled();
             ui::ItemTooltip("Count each saved pattern against the current FILE image, including active patches. A unique match is a useful signature candidate.");
@@ -1634,7 +1437,7 @@ void SigScannerTab::render(AppContext& ctx) {
                         }
                         if (ImGui::MenuItem("Copy pattern")) ImGui::SetClipboardText(s.pattern.c_str());
                         ImGui::Separator();
-                        if (ImGui::MenuItem("Remove from library", nullptr, false, !libraryIo_.valid() && !workerPending_))
+                        if (ImGui::MenuItem("Remove from library", nullptr, false, !libraryBusy() && !workerPending_))
                             removeSignature = s.id;
                         ImGui::EndPopup();
                     }
@@ -1715,16 +1518,35 @@ void SigScannerTab::render(AppContext& ctx) {
                 ImGui::TableHeadersRow();
                 ImGuiListClipper clip;
                 clip.Begin((int)visibleFunctions_.size());
-                while (clip.Step())
+                const uint64_t publication = functionsPublication_;
+                bool retired = false;
+                while (!retired && clip.Step())
                     for (int vi = clip.DisplayStart; vi < clip.DisplayEnd; ++vi) {
-                        auto& f = functions_[(size_t)visibleFunctions_[(size_t)vi]];
+                        const size_t functionIndex = (size_t)visibleFunctions_[(size_t)vi];
+                        auto& f = functions_[functionIndex];
                         ImGui::TableNextRow();
                         ImGui::PushID((void*)(uintptr_t)f.address);
                         ImGui::TableSetColumnIndex(0);
                         char al[24]; std::snprintf(al, sizeof(al), "0x%llX", (unsigned long long)f.address);
-                        if (ImGui::Selectable(al, false, ImGuiSelectableFlags_SpanAllColumns)) ctx.gotoAddress(f.address);
-                        if (ImGui::BeginPopupContextItem("##function_actions")) {
-                            if (ImGui::MenuItem("Open in Binary View")) ctx.gotoAddress(f.address);
+                        if (ImGui::Selectable(al, false, ImGuiSelectableFlags_SpanAllColumns)) navigateFunction(ctx, functionIndex, publication);
+                        if (functionsPublication_ != publication) {
+                            ImGui::PopID(); retired = true; break;
+                        }
+                        char popup[64];
+                        std::snprintf(popup, sizeof(popup), "##function_actions_%llu", (unsigned long long)publication);
+                        if (ImGui::BeginPopupContextItem(popup)) {
+                            if (ImGui::MenuItem("Open in Binary View")) navigateFunction(ctx, functionIndex, publication);
+                            if (functionsPublication_ != publication) {
+                                ImGui::EndPopup(); ImGui::PopID(); retired = true; break;
+                            }
+                            if (ImGui::MenuItem("Learn library signature")) {
+                                codeFunctionSelected_ = true;
+                                codeFunctionAddress_ = f.address;
+                                codeFunctionSize_ = f.size;
+                                codeFunctionComplete_ = f.completeBody;
+                                std::snprintf(codeFunctionName_, sizeof(codeFunctionName_), "%s", f.name.c_str());
+                                requestedSub_ = 4;
+                            }
                             ImGui::Separator();
                             if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(al);
                             if (ImGui::MenuItem("Copy function name")) ImGui::SetClipboardText(f.name.c_str());
@@ -1735,8 +1557,13 @@ void SigScannerTab::render(AppContext& ctx) {
                         ImGui::TableSetColumnIndex(2); ImGui::Text("%u", f.size);
                         ImGui::PopID();
                     }
+                clip.End();
                 ui::EndDataTable();
             }
+            ImGui::EndTabItem();
+        }
+        if (ui::BeginCountTabItem("Library Code", codeDatabase_.entries.size(), selectSub == 4 ? ImGuiTabItemFlags_SetSelected : 0)) {
+            renderCodeDatabase(ctx);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();

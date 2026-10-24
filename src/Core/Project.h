@@ -20,6 +20,7 @@
 #include "ConnectionSchema.h"
 #include "GameMakerDebug.h"
 #include "TypeSystem.h"
+#include "ValueAnnotation.h"
 #include "../Disasm/IDisassembler.h"
 
 namespace ds {
@@ -144,8 +145,9 @@ struct PjDataOverride {
 struct ProjectAnalysisOverrides {
     std::vector<PjFunctionOverride> functions;
     std::vector<PjDataOverride>     data;
+    TypeRegistry types;
 
-    bool empty() const { return functions.empty() && data.empty(); }
+    bool empty() const { return functions.empty() && data.empty() && types.empty(); }
 };
 
 // Make `cur` (the bytes currently at [va, va+cur.size()), as read from the patched
@@ -203,6 +205,7 @@ struct ProjectState {
     std::vector<PjFunctionOverride>           functionOverrides; // authoritative; heuristic results yield
     std::vector<PjDataOverride>               dataOverrides;     // authoritative code/data span decisions
     TypeRegistry                              typeRegistry;      // shared analyst type and global identities
+    std::vector<ValueAnnotation>               valueAnnotations; // v6 accepted scoped aliases; unmatched anchors remain saved
     std::vector<PjBookmark>                    bookmarks;
     std::vector<uint64_t>                      breakpoints;
     std::unordered_map<uint64_t, std::string>  bpConditions; // addr -> condition
@@ -246,6 +249,7 @@ struct ProjectState {
             !connection.accessToken.empty() || !connectionEvents.empty();
         return !comments.empty() || !names.empty() || !algorithmLabels.empty() ||
                !functionOverrides.empty() || !dataOverrides.empty() || !typeRegistry.empty() ||
+               !valueAnnotations.empty() ||
                !bookmarks.empty() || !breakpoints.empty() || !patches.empty() ||
                !gmlBreakpoints.empty() || !gmlWatches.empty() ||
                !patchSets.empty() ||
@@ -256,7 +260,7 @@ struct ProjectState {
     }
 
     ProjectAnalysisOverrides analysisOverrides() const {
-        return { functionOverrides, dataOverrides };
+        return { functionOverrides, dataOverrides, typeRegistry };
     }
 };
 
@@ -318,6 +322,9 @@ struct ProjectSaveResult {
 ProjectLoadResult LoadProjectDetailed(uint64_t hash, ProjectState& out);
 bool LoadProject(uint64_t hash, ProjectState& out);
 ProjectSaveResult SaveProjectDetailed(const ProjectState& st);
+// Annotation carryover must never replace another hash's existing project,
+// including a recovery-only backup or a malformed/unreadable primary.
+ProjectSaveResult SaveProjectIfAbsentDetailed(const ProjectState& st);
 // Compatibility wrapper: reports only whether authoritative state was saved.
 bool SaveProject(const ProjectState& st);
 

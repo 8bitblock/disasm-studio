@@ -27,6 +27,8 @@ int main() {
     s.samplesPassed = 256; s.samplesTotal = 256; s.z3Equivalent = true;
     s.reasoning = "I/O-equivalent on 256/256 samples";
     st.syntheses.push_back(s);
+    st.syntheses.push_back({0,8,"later at VA zero",2,7,false,"sample evidence, not proof"});
+    st.syntheses.push_back({s.address,4,"same address, distinct result",0,1,false,"different evidence"});
 
     PjHotPatch h{ 0x401100, "c", "int hot(int a){ return a + 1; }" };
     st.hotPatches.push_back(h);
@@ -42,8 +44,8 @@ int main() {
     ProjectState got;
     CHECK(DeserializeProject(txt, got));
 
-    CHECK(got.syntheses.size() == 1);
-    if (got.syntheses.size() == 1) {
+    CHECK(got.syntheses.size() == 3);
+    if (got.syntheses.size() == 3) {
         const auto& g = got.syntheses[0];
         CHECK(g.address == 0x401000);
         CHECK(g.size == 16);
@@ -51,6 +53,8 @@ int main() {
         CHECK(g.samplesPassed == 256 && g.samplesTotal == 256);
         CHECK(g.z3Equivalent == true);
         CHECK(g.reasoning == s.reasoning);
+        CHECK(got.syntheses[1].address == 0 && got.syntheses[1].samplesPassed == 2 && got.syntheses[1].samplesTotal == 7);
+        CHECK(got.syntheses[2].address == s.address && got.syntheses[2].reasoning == "different evidence");
     }
     CHECK(got.hotPatches.size() == 2);
     if (got.hotPatches.size() == 2) {

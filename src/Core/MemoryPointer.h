@@ -126,8 +126,8 @@ struct MemoryPointerResolveResult {
 };
 
 // Resolve one root-to-target chain through an exact-size supplied reader. The
-// reader can bind Debugger::readMemoryForSession so target identity remains an
-// authority check outside this platform-neutral module.
+// reader can bind Debugger::readMemory with a captured target and RuntimeVA.
+// Target identity remains an authority check outside this platform-neutral module.
 MemoryPointerResolveResult ResolveMemoryPointerChain(
     const MemoryPointerReader& reader,
     uint8_t pointerWidth,

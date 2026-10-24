@@ -1,7 +1,7 @@
 # Launch the built app, wait briefly, and report whether it stayed alive.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$exe = Join-Path $root 'build\x64\Release\DisasmStudio.exe'
+$exe = Join-Path $root 'build\Release\DisasmStudio.exe'
 if (-not (Test-Path $exe)) { Write-Host "MISSING: $exe"; exit 1 }
 $p = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
 try {

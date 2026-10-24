@@ -14,6 +14,7 @@
 #include "Core/FuncAnnotate.h"
 #include "Core/ApiInfo.h"
 #include "Core/BranchComment.h"
+#include "Core/InstructionExplanation.h"
 #include "Disasm/IDisassembler.h"
 
 #include <cstdint>
@@ -141,6 +142,49 @@ static const DirectCallFormalBindingObservation* findFormalBinding(
 }
 
 int main() {
+    // Instruction explanations preserve storage effects and decoder widths.
+    // The deliberately opaque display text ensures this is not string parsing.
+    {
+        auto explain = [](const char* mnemonic, std::vector<TypedOperand> operands) {
+            Instruction instruction = mk(0, 3, mnemonic, "<opaque>");
+            instruction.typedOperands = std::move(operands);
+            return ExplainInstruction(instruction, Arch::X64);
+        };
+        const std::string load = explain("mov", {regOp("eax", OperandAccess::Write, 32), memOp("rbx", 16, OperandAccess::Read, 32)});
+        CHECK(has(load, "load 32-bit memory"));
+        CHECK(has(load, "into eax"));
+        CHECK(has(load, "upper 32 bits of rax become zero"));
+        const std::string add = explain("add", {regOp("eax", OperandAccess::ReadWrite, 32), immOp(100)});
+        CHECK(has(add, "add 100 to eax"));
+        CHECK(!has(add, "store"));
+        const std::string store = explain("mov", {memOp("rbx", 16, OperandAccess::Write, 32), regOp("eax", OperandAccess::Read, 32)});
+        CHECK(has(store, "store eax into 32-bit memory"));
+        CHECK(!has(store, "upper 32"));
+        CHECK(has(explain("lea", {regOp("rax", OperandAccess::Write), memOp("rbx", 16, OperandAccess::Read)}), "does not read that memory"));
+        CHECK(has(explain("movzx", {regOp("eax", OperandAccess::Write, 32), regOp("al", OperandAccess::Read, 8)}), "extending with zeros"));
+        CHECK(has(explain("movsx", {regOp("eax", OperandAccess::Write, 32), regOp("al", OperandAccess::Read, 8)}), "extending the sign bit"));
+        CHECK(has(explain("mov", {regOp("ah", OperandAccess::Write, 8), immOp(1, 8)}), "other bits of rax are unchanged"));
+        CHECK(has(explain("shr", {regOp("eax", OperandAccess::ReadWrite, 32), immOp(1, 8)}), "filling with zeros"));
+        CHECK(has(explain("sar", {regOp("eax", OperandAccess::ReadWrite, 32), immOp(1, 8)}), "extending the sign bit"));
+        CHECK(has(explain("shl", {regOp("eax", OperandAccess::ReadWrite, 32), immOp(32, 8)}), "selected operand bits and flags are unchanged"));
+        CHECK(has(explain("shl", {regOp("eax", OperandAccess::ReadWrite, 32), immOp(32, 8)}), "upper 32 bits of rax become zero"));
+        CHECK(has(explain("sar", {regOp("rax", OperandAccess::ReadWrite), regOp("cl", OperandAccess::Read, 8)}), "cl & 63"));
+        const auto one = explain("imul", {regOp("ebx", OperandAccess::Read, 32)});
+        const auto two = explain("imul", {regOp("eax", OperandAccess::ReadWrite, 32), regOp("ebx", OperandAccess::Read, 32)});
+        const auto three = explain("imul", {regOp("eax", OperandAccess::Write, 32), regOp("ebx", OperandAccess::Read, 32), immOp(3, 8)});
+        CHECK(has(one, "signed multiply eax by ebx; full product goes to edx:eax"));
+        CHECK(has(two, "signed multiply eax by ebx; keep low 32 bits in eax"));
+        CHECK(has(three, "signed multiply ebx by 3; keep low 32 bits in eax"));
+        CHECK(explain("imul", {regOp("eax", OperandAccess::Write, 32), regOp("ebx", OperandAccess::Read, 32)}).empty());
+        CHECK(explain("mov", {regOp("eax", OperandAccess::Write, 64), immOp(1)}).empty());
+        Instruction unsupported = mk(0, 4, "add", "x0, x1, x2");
+        CHECK(ExplainInstruction(unsupported, Arch::ARM64).empty());
+        Instruction locked = mk(0, 4, "add", "<opaque>");
+        locked.prefixes = {InstructionPrefix::Lock};
+        locked.typedOperands = {memOp("rbx", 0, OperandAccess::ReadWrite, 32), immOp(1)};
+        CHECK(has(ExplainInstruction(locked, Arch::X64), "atomically add 1 to 32-bit memory"));
+    }
+
     // Static branch comments describe alternatives, never a live outcome.
     {
         Instruction branch = mk(0x1000, 2, "jne", "0x1010", true, false, 0x1010);
@@ -248,8 +292,7 @@ int main() {
         CHECK(n != nullptr);
         if (n) {
             CHECK(has(n->text, "jumps to 0x100A"));
-            CHECK(has(n->text, "eax < 0x10"));
-            CHECK(has(n->text, "signed"));
+            CHECK(has(n->text, "(int32_t)(eax) < (int32_t)(0x10)"));
             CHECK(has(n->text, "otherwise falls through"));
             CHECK(has(n->evidence, "cmp eax, 0x10"));
         }
@@ -295,6 +338,66 @@ int main() {
         const FnNote* p = findNote(a, NoteKind::Pattern, "comparison");
         CHECK(p != nullptr);
         if (p) CHECK(p->va == 0);
+    }
+
+    // Flag explanations retain each consumed flag's producer. Preserved carry
+    // must not become an INC predicate, and unresolved combinations stay flags.
+    {
+        auto branchText = [](std::vector<Instruction> body, const char* branch) {
+            body.push_back(mk(0x1100, 2, branch, "0x1200", true, false, 0x1200));
+            const auto annotations = annotateCompleteBlock(body);
+            const auto* note = findNote(annotations, NoteKind::Branch);
+            CHECK(note != nullptr);
+            return note ? note->text : std::string();
+        };
+        const auto cmp = mk(0x1000, 3, "cmp", "eax, 0x10");
+        const auto inc = mk(0x1003, 2, "inc", "ebx");
+        const auto carry = branchText({cmp, inc}, "jb");
+        CHECK(has(carry, "(uint32_t)(eax) < (uint32_t)(0x10)"));
+        CHECK(!has(carry, "ebx"));
+        CHECK(has(branchText({cmp, inc}, "jbe"), "carry or zero flag is set"));
+        CHECK(has(branchText({cmp, mk(0x1003, 3, "mov", "eax, 9")}, "je"), "zero flag is set"));
+        CHECK(has(branchText({cmp, mk(0x1003, 3, "shl", "ebx, 32")}, "jl"), "(int32_t)(eax)"));
+        CHECK(has(branchText({cmp, mk(0x1003, 3, "shl", "ebx, cl")}, "jl"), "sign and overflow flags differ"));
+        CHECK(has(branchText({mk(0x1000, 3, "add", "eax, 1")}, "ja"), "carry and zero flags are clear"));
+        CHECK(has(branchText({cmp, mk(0x1003, 1, "unknown", "")}, "je"), "zero flag is set"));
+        const auto sign = branchText({mk(0x1000, 3, "test", "eax, ebx")}, "js");
+        CHECK(has(sign, "&")); CHECK(has(sign, "< 0")); CHECK(!has(sign, "!= 0"));
+        Instruction typedCmp = mk(0, 3, "cmp", "<opaque>");
+        typedCmp.typedOperands = {regOp("eax", OperandAccess::Read, 32), immOp(16)};
+        const auto typed = branchText({typedCmp}, "jl");
+        CHECK(has(typed, "(int32_t)(eax) < (int32_t)(16)"));
+        const auto zeroVA = annotateCompleteBlock({typedCmp, mk(3, 2, "jl", "0x1200", true, false, 0x1200)});
+        const auto* note = findNote(zeroVA, NoteKind::Branch);
+        CHECK(note && has(note->evidence, "at 0x0"));
+    }
+
+    // Equality prose requires the actual comparator return contract and an
+    // unmodified full integer result. Similar names and unrelated constants
+    // are never enough to label a branch as strings equal/different.
+    {
+        auto comment = [](const char* callee, const char* comparison, const char* branch,
+                          const char* intervening = nullptr) {
+            AnnotateOptions options;
+            options.nameFor = [callee](uint64_t address) { return address == 0x2000 ? std::string(callee) : std::string(); };
+            std::vector<Instruction> body{mk(0x1000, 5, "call", "0x2000", true, false, 0x2000)};
+            if (intervening) body.push_back(mk(0x1005, 2, "mov", intervening));
+            body.push_back(mk(0x1008, 3, "cmp", comparison));
+            body.push_back(mk(0x100B, 2, branch, "0x1200", true, false, 0x1200));
+            const auto annotations = annotateCompleteBlock(body, options);
+            const auto* note = findNote(annotations, NoteKind::Branch);
+            CHECK(note != nullptr);
+            return note ? note->text : std::string();
+        };
+        CHECK(has(comment("kernel32.CompareStringW", "eax, 2", "je"), "contents equal"));
+        CHECK(has(comment("kernel32.CompareStringW", "eax, 2", "jne"), "contents differ or comparison failed"));
+        CHECK(!has(comment("kernel32.CompareStringW", "eax, 0", "je"), "contents equal"));
+        CHECK(!has(comment("msvcrt.strcmp", "eax, 5", "je"), "contents equal"));
+        CHECK(!has(comment("mystrcmpwrapper", "eax, 0", "je"), "contents equal"));
+        CHECK(!has(comment("msvcrt.strcmp", "eax, 0", "je", "al, 1"), "contents equal"));
+        CHECK(!has(comment("msvcrt.strcmp", "al, 0", "je"), "contents equal"));
+        CHECK(!has(comment("msvcrt.strcmp", "rax, 0", "je"), "contents equal"));
+        CHECK(has(comment("msvcrt.strcmp", "eax, 0", "je"), "contents equal"));
     }
 
     // 5) Return value ignored (overwritten before any read).
@@ -499,7 +602,7 @@ int main() {
         const FnNote* n = findNote(a, NoteKind::Loop, "jumps to");
         if (n) CHECK(has(n->text, "otherwise falls through"));
         CHECK(n != nullptr);
-        if (n) CHECK(has(n->text, "rax != 0"));
+        if (n) CHECK(has(n->text, "(uint64_t)(rax) != 0"));
     }
 
     // 8) Indirect + virtual call patterns.
@@ -809,6 +912,59 @@ int main() {
     CHECK(ApiPurpose("user32.dll.SendMessageW").empty());
     CHECK(ApiPurpose("kernel32.dll.ConnectNamedPipeW").empty());
     CHECK(ApiPurpose("totally_unknown_api").empty());
+
+    // Resolved CRT/std labels used by the small C++ input example.  These are
+    // exact PDB/import labels, not guessed source-level intent: each purpose
+    // describes only the operation that the named routine itself performs.
+    CHECK(ApiPurpose("ucrtbase.dll!strtod") == "parse text as a floating-point number");
+    CHECK(ApiPurpose("ucrtbase._strtof") == "parse text as a floating-point number");
+    CHECK(ApiPurpose("msvcrt!strtol") == "parse text as an integer");
+    CHECK(ApiPurpose("ucrtbase!isspace") == "test whether a character is whitespace");
+    CHECK(ApiPurpose("std::basic_istream<char,std::char_traits<char> >::operator>>") ==
+          "extract formatted input from a C++ stream");
+    CHECK(ApiPurpose("std::ios_base::operator!") ==
+          "test whether a C++ stream operation failed");
+    CHECK(ApiPurpose("std::ws<char,std::char_traits<char> >") ==
+          "skip leading whitespace in a C++ input stream");
+    CHECK(ApiPurpose("std::ios_base::eof") ==
+          "test whether a C++ stream reached end of input");
+    CHECK(ApiPurpose("std::getline<char,std::char_traits<char>,std::allocator<char> >") ==
+          "read one line from a C++ input stream");
+    CHECK(ApiPurpose("std::basic_ostream<char,std::char_traits<char> >::operator<<") ==
+          "write formatted output to a C++ stream");
+    CHECK(ApiPurpose("std::operator<<<std::char_traits<char> >") ==
+          "write formatted output to a C++ stream");
+
+    // Substrings and similarly named vendor helpers do not acquire standard
+    // CRT/iostream semantics merely because their names look suggestive.
+    CHECK(ApiPurpose("vendor.strtod_helper").empty());
+    CHECK(ApiPurpose("vendor::basic_istream::operator>>").empty());
+    CHECK(ApiPurpose("vendor::getline").empty());
+    CHECK(ApiPurpose("vendor::basic_ostream::operator<<").empty());
+    CHECK(ApiPurpose("std::basic_istream<char> & vendor::operator>>").empty());
+    CHECK(ApiPurpose("std::basic_ostream<char> & vendor::operator<<").empty());
+    CHECK(ApiPurpose("std::basic_istream<char>::operator>>helper").empty());
+    CHECK(ApiPurpose("std::basic_istream<char>::getline_helper").empty());
+    CHECK(ApiPurpose("std::basic_ostream<char>::operator<<vendor").empty());
+    CHECK(ApiPurpose("std::basic_ios<char>::operator!vendor").empty());
+
+    // The shared purpose is emitted as an evidence-bearing call annotation,
+    // which is the path consumed by the assembly listing's Notes layer.
+    {
+        AnnotateOptions o;
+        o.nameFor = [](uint64_t va) {
+            return va == 0x2000
+                ? std::string("std::basic_istream<char,std::char_traits<char> >::operator>>")
+                : std::string();
+        };
+        FuncAnnotations a = annotate({
+            mk(0x1000, 5, "call", "0x2000", true, false, 0x2000),
+            mk(0x1005, 1, "ret", "", true, true),
+        }, o);
+        const FnNote* streamInput = findNote(a, NoteKind::Call, "formatted input");
+        CHECK(streamInput != nullptr);
+        if (streamInput) CHECK(has(streamInput->evidence, "std::basic_istream"));
+    }
 
     // 16) Network pattern matching is exact and DLL-aware. A user-interface
     // SendMessageW call must not be mistaken for Winsock send().

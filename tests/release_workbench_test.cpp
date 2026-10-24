@@ -5,11 +5,13 @@
 #undef main
 #include "axiom_binary_view_fixture.inc"
 #include "axiom_shell_reference_fixture.inc"
+#include "live_module_load_fixture.inc"
+#include "live_instruction_cache_fixture.inc"
 
 int main() {
     char temporary[MAX_PATH]{};
     if (!GetEnvironmentVariableA("DS_STATIC_LISTING_TEST_ROOT", temporary, MAX_PATH)) return 2;
-    const std::string path = std::string(temporary) + "\\listing.raw";
+    const std::string path = ds::test::CanonicalFixtureRoot(temporary) + "\\listing.raw";
     {
         std::ofstream output(path, std::ios::binary);
         for (size_t i = 0; i < 128 * 4096 / 2; ++i) { output.put('\xFF'); output.put('\xC0'); }
@@ -40,7 +42,12 @@ int main() {
         checkWorkflowRefinement(path);
         checkAxiomBinaryView(path);
         checkAxiomShellReference();
+        LiveModuleLoadTestAccess::run(std::string(temporary) + "\\automatic-unpack.exe");
+        LiveModuleLoadTestAccess::automaticHandoff();
+        LiveModuleLoadTestAccess::automaticCancellation(std::string(temporary) + "\\automatic-unpack.exe");
+        checkLiveInstructionCacheFreshness(path);
         checkHexRefinement(path); // actual-font matrix runs after default-font fixtures
+        checkListingScaleViewport(path);
         char captureDirectory[MAX_PATH]{};
         if (GetEnvironmentVariableA("DS_UI_CAPTURE_DIR", captureDirectory, MAX_PATH)) {
             theme::SetUiScale(1.0f);

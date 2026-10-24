@@ -52,6 +52,21 @@ int main() {
     CHECK(!moved.success);
     CHECK(moved.error == LivePatchOriginalError::RuntimeMappingConflict);
 
+    // A reused module base in the same process session cannot adopt the prior
+    // pristine LIVE original, including through an overlapping new record.
+    {
+        LivePatchOriginalMap mapped;
+        const DebugMemoryModuleIdentity firstModule{RuntimeVA{0x5000},0x1000,3};
+        auto capture = PlanLivePatchOriginal(mapped,0,owner,0x1000,0x5000,{1,2,3},firstModule);
+        CHECK(capture.success && capture.original.module == firstModule);
+        mapped[0x1000] = std::move(capture.original);
+        CHECK(PlanLivePatchOriginal(mapped,3,owner,0x1000,0x5000,{4,5,6},firstModule).success);
+        auto replacement = firstModule; ++replacement.loadGeneration;
+        CHECK(PlanLivePatchOriginal(mapped,3,owner,0x1000,0x5000,{4,5,6},replacement).error == LivePatchOriginalError::RuntimeMappingConflict);
+        CHECK(PlanLivePatchOriginal(mapped,3,owner,0x1001,0x5001,{5,6},replacement).error == LivePatchOriginalError::RuntimeMappingConflict);
+        CHECK(PlanLivePatchOriginal(mapped,3,owner,0x1001,0x5001,{5,6}).error == LivePatchOriginalError::RuntimeMappingConflict);
+    }
+
     CHECK(FindLivePatchOriginal(retained, 0x1000, owner, 0x5000, 3) != nullptr);
     CHECK(FindLivePatchOriginal(retained, 0x1000,
           { owner.pid, owner.sessionGeneration + 1 }, 0x5000, 3) == nullptr);

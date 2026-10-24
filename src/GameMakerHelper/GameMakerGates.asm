@@ -13,6 +13,9 @@ EXTERN gDsGmlEntryContinuation:QWORD
 EXTERN gDsGmlInstanceConstructorContinuation:QWORD
 EXTERN gDsGmlInstanceDestructorContinuation:QWORD
 EXTERN gDsGmlFastControlSequenceAddress:QWORD
+EXTERN gDsGmlContextDepthOffset:DWORD
+EXTERN gDsGmlContextCodeOffset:DWORD
+EXTERN gDsGmlContextAnchorOffset:DWORD
 EXTERN gDsGmlFastAcceptedSequence:QWORD
 EXTERN gDsGmlFastAlwaysSlow:DWORD
 EXTERN gDsGmlFastThreads:BYTE
@@ -76,13 +79,17 @@ DispatchFastGate PROC FRAME
     jne FastSlow
     cmp qword ptr [r11+8], rbx
     jne FastSlow
-    mov eax, dword ptr [rbx+94h]
+    ; Context field offsets come from the adapter layout (zero-extended DWORDs).
+    mov r10d, dword ptr [gDsGmlContextDepthOffset]
+    mov eax, dword ptr [rbx+r10]
     cmp dword ptr [r11+4], eax
     jne FastSlow
-    mov rax, qword ptr [rbx+38h]
+    mov r10d, dword ptr [gDsGmlContextCodeOffset]
+    mov rax, qword ptr [rbx+r10]
     cmp qword ptr [r11+16], rax
     jne FastSlow
-    mov rax, qword ptr [rbx+58h]
+    mov r10d, dword ptr [gDsGmlContextAnchorOffset]
+    mov rax, qword ptr [rbx+r10]
     cmp qword ptr [r11+24], rax
     jne FastSlow
     inc dword ptr [r11+32]

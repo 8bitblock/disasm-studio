@@ -94,7 +94,8 @@ a complete search.
   address with its process/session identity. Generic memory-table files retain
   their existing format; this handoff does not make a raw address restart-stable.
 
-Project sidecars are version 5 and retain versions 1–4 compatibility. Save intent
+Saved GML intent was introduced in project version 5; the current sidecar format is
+version 6 and reads versions 1–5. Save intent
 through the normal project workflow, then reopen the same archive, attach the
 restarted game and start GML debugging again. No heap pointers or write authority
 are restored from the sidecar.
@@ -114,11 +115,16 @@ The first compiled live adapter supports the installed x64 Nubby build 25109973:
 - `data.win` SHA-256:
   `B00A69FBE77812E6CAFF3AA0250C16D24D1E16E9C70CD563BD69ECA27506B982`
 
-Other archives may be browsed when their format is understood. Other live runner
-builds require a verified compiled adapter. Unknown bytecode remains visibly
-unsupported. Packed operand-stack values, computed properties and complex-value
-edits are unavailable; there is no GML source reconstruction, YYC debugger or
-public scripting/plugin API in this version.
+Other archives may be browsed when their format is understood. A live runner with
+no exact compiled adapter can be debugged only by ticking **Authorize unverified
+adapter** in **Communications > GameMaker / GML**: signature discovery then drives
+an *unverified* session that hooks, reads frames/variables and steps, but leaves
+the executable and archive unverified and **disables value editing**. Without that
+opt-in an unrecognized runner is refused. This discovered live path is
+experimental and unproven on builds other than the one pinned above. Unknown
+bytecode remains visibly unsupported. Packed operand-stack values, computed
+properties and complex-value edits are unavailable; there is no GML source
+reconstruction, YYC debugger or public scripting/plugin API in this version.
 
 Distribute **DisasmStudio.exe** alone. Its helper is embedded, checked and extracted
 to a private cache when needed. The game executable and archive remain unchanged.

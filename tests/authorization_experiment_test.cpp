@@ -61,6 +61,7 @@ AuthorizationExperimentPauseObservation pause(
     value.threadId = request.threadId;
     value.paused = true;
     value.rip = rip;
+    value.pause = {request.target, 7, 11, request.threadId, rip};
     value.ripValid = true;
     if (wholeValue) {
         value.rax = accumulator;
@@ -439,6 +440,42 @@ void testIdentityAndResumeInvalidation() {
                                         baseRequest.threadId));
 }
 
+void testExactReturnPause() {
+    const auto req = request();
+    const auto initial = pause(req, req.module.base + 5, 7);
+    for (bool epochChange : {false, true}) {
+        AuthorizationExperiment experiment;
+        CHECK(experiment.request(req) == AuthorizationExperimentIssue::None);
+        CHECK(experiment.observePause(initial) == AuthorizationExperimentIssue::None);
+        auto force = experiment.planForce(true);
+        CHECK(force && force->pause == initial.pause);
+        auto after = initial;
+        after.rax = force->value; after.eax = static_cast<uint32_t>(after.rax);
+        after.al = static_cast<uint8_t>(after.rax);
+        CHECK(experiment.confirmWrite(*force, after));
+        CHECK(experiment.planRestore());
+        // No intervening Running observation: same thread, RIP and register
+        // values cannot make a later stop own the original Restore value.
+        if (epochChange) ++after.pause.controlEpoch; else ++after.pause.stopGeneration;
+        CHECK(experiment.observePause(after) == AuthorizationExperimentIssue::PauseChanged);
+        CHECK(!experiment.planRestore() && !experiment.planForce(false));
+    }
+    AuthorizationExperiment experiment;
+    CHECK(experiment.request(req) == AuthorizationExperimentIssue::None);
+    CHECK(experiment.observePause(initial) == AuthorizationExperimentIssue::None);
+    const auto force = experiment.planForce(true);
+    auto forged = *force; ++forged.pause.stopGeneration;
+    CHECK(!experiment.confirmWrite(forged, initial));
+    CHECK(experiment.snapshot().issue == AuthorizationExperimentIssue::StaleWritePlan);
+    auto after = initial; ++after.pause.stopGeneration;
+    CHECK(!experiment.confirmWrite(*force, after));
+    CHECK(experiment.snapshot().issue == AuthorizationExperimentIssue::PauseChanged);
+    CHECK(!experiment.snapshot().forceAvailable);
+    CHECK(experiment.request(req) == AuthorizationExperimentIssue::None);
+    auto unknown = initial; unknown.pause = {};
+    CHECK(experiment.observePause(unknown) == AuthorizationExperimentIssue::InvalidPauseIdentity);
+}
+
 void testRequestBoundsAndOverflow() {
     AuthorizationExperiment experiment;
 
@@ -503,6 +540,7 @@ int main() {
     testValidityAndVerificationFailures();
     testNoOpForceAndLateMutationRecovery();
     testIdentityAndResumeInvalidation();
+    testExactReturnPause();
     testRequestBoundsAndOverflow();
 
     if (failures != 0) {

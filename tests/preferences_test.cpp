@@ -67,6 +67,7 @@ int main() {
         expected.symbolNetwork = true;
         expected.navigatorOptionalMask = 85;
         expected.analysisQueueCollapsed = true;
+        expected.decompilerGuided = true;
         std::string text;
         CHECK(SerializePreferences(expected, bounds, text));
         CHECK(text.find("ui_zoom=110\n") != std::string::npos);
@@ -78,6 +79,8 @@ int main() {
         CHECK(parsed.symbolNetwork);
         CHECK(parsed.navigatorOptionalMask == 85);
         CHECK(parsed.analysisQueueCollapsed);
+        CHECK(parsed.decompilerGuided);
+        CHECK(text.find("decompiler_guided=1\n") != std::string::npos);
         CHECK(parsed.symbolCache == "C:\\symbols");
         CHECK(parsed.investigationRecent.size() == 2);
         CHECK(parsed.investigationRecent[0].identity == PreferenceIdentity::File);
@@ -95,6 +98,10 @@ int main() {
         CHECK(!parsed.symbolNetwork);
         CHECK(parsed.navigatorOptionalMask == 0);
         CHECK(!parsed.analysisQueueCollapsed);
+        CHECK(!parsed.decompilerGuided);
+        CHECK(!ParsePreferences("decompiler_guided=yes\n", defaults, bounds, parsed));
+        CHECK(ParsePreferences("decompiler_guided=0\n", defaults, bounds, parsed));
+        CHECK(!parsed.decompilerGuided);
         CHECK(!ParsePreferences("theme=2\nnavigator_optional=128\n", defaults, bounds, parsed));
         CHECK(!ParsePreferences("theme=2\nnavigator_optional=-1\n", defaults, bounds, parsed));
         CHECK(!ParsePreferences("theme=2\nanalysis_queue_collapsed=yes\n", defaults, bounds, parsed));

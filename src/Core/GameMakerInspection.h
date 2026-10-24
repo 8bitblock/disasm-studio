@@ -17,7 +17,7 @@ namespace ds {
 // On success stop is replaced transactionally; incomplete bounded coverage is
 // explicit in its completeness/availability fields. On failure stop is unchanged.
 bool InspectGmlFrozenInstances(const GmlRunnerReader&, uint64_t runnerBase,
-    uint64_t lifetimesAddress, uint32_t lifetimesCapacity,
+    const GmlRunnerProfile&, uint64_t lifetimesAddress, uint32_t lifetimesCapacity,
     uint32_t selectedObjectIndex, uint64_t selectedInstanceId,
     GmlHelperStop& stop, std::string* error = nullptr);
 
@@ -26,7 +26,7 @@ bool InspectGmlFrozenInstances(const GmlRunnerReader&, uint64_t runnerBase,
 // This does not write or authorize another debug event. Numeric-edit code must
 // separately compare the full fresh RValue and retain the held-event authority.
 bool ValidateGmlFrozenInstanceSlotOwnership(const GmlRunnerReader&, uint64_t runnerBase,
-    uint64_t lifetimesAddress, uint32_t lifetimesCapacity,
+    const GmlRunnerProfile&, uint64_t lifetimesAddress, uint32_t lifetimesCapacity,
     const GmlHelperStop& stop, const GmlHelperNumericSlot& slot,
     std::string* error = nullptr);
 

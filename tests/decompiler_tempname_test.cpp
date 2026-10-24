@@ -9,6 +9,8 @@
 //   (3) detected arguments (a<N>) and stack locals (local_<N>) are NEVER renamed;
 //   (4) DecompileWithMap(...).text stays equal to Decompile(...) (string forward);
 //   (5) the pass can be disabled (opt.prettyNames=false) leaving vN in place.
+//   (6) lexer-aware renaming leaves quoted text, callees, member names, and
+//       existing identifiers untouched, and selects a collision-free counter.
 //
 // Build & run (Windows, from project root, in a VS dev shell):
 //   cl /std:c++20 /EHsc /I src tests\decompiler_tempname_test.cpp ^
@@ -19,6 +21,7 @@
 #include "Core/Decompiler.h"
 #include "Disasm/IDisassembler.h"
 
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -177,6 +180,112 @@ int main() {
             CHECK(has(out, "for (; j < "));
         }
         if (g_fail) std::printf("--- tempname(5) ON ---\n%s\n--- OFF ---\n%s\n", out.c_str(), out0.c_str());
+    }
+
+    // ---- (6) literals/symbols/member names are not temporary uses ------------
+    // The loop counter's generated vN spelling is deliberately reused inside a
+    // string, a comment, a callee name, and an object member. The separate `i`
+    // parameter occupies the first friendly name, so the counter must use `j`
+    // without rewriting any of those name-bearing tokens.
+    {
+        std::vector<Instruction> ins = {
+            mk(0x2000, 5, "mov", "esi, 0"),
+            mk(0x2005, 2, "cmp", "esi, edi"),
+            mk(0x2007, 2, "jge", "", true, false, 0x2025),
+            mk(0x2009, 7, "lea", "rcx, [0x140009000]"),
+            mk(0x2010, 5, "call", "", true, false, 0x5000),
+            mk(0x2015, 7, "lea", "rcx, [0x140009010]"),
+            mk(0x201C, 5, "call", "", true, false, 0x5001),
+            mk(0x2021, 2, "inc", "esi"),
+            mk(0x2023, 2, "jmp", "", true, false, 0x2005),
+            mk(0x2025, 1, "ret", "", true, true),
+        };
+        ControlFlowGraph g = buildG(ins);
+        DecompileOptions raw;
+        raw.prettyNames = false;
+        const std::string before = Decompile(g, raw);
+        const size_t loop = before.find("for (; ");
+        const size_t loopEnd = loop == std::string::npos ? std::string::npos : before.find('\n', loop);
+        const size_t step = loopEnd == std::string::npos ? std::string::npos : before.rfind("; ", loopEnd);
+        CHECK(loop != std::string::npos && step != std::string::npos);
+        if (loop == std::string::npos || step == std::string::npos)
+            std::printf("--- tempname(6) missing temp loop ---\n%s\n", before.c_str());
+        if (loop != std::string::npos && step != std::string::npos) {
+            const size_t begin = step + 2;
+            size_t end = begin;
+            while (end < before.size() &&
+                   (std::isalnum(static_cast<unsigned char>(before[end])) || before[end] == '_'))
+                ++end;
+            const std::string counter = before.substr(begin, end - begin);
+
+            DecompileOptions pretty;
+            pretty.nameFor = [counter](uint64_t target) {
+                if (target == 0x5000) return std::string("sink");
+                if (target == 0x5001) return counter;
+                return std::string();
+            };
+            pretty.signature = "__int64 (int i = object." + counter +
+                               " /* " + counter + " */)";
+            pretty.dataRefFor = [counter](uint64_t address) {
+                if (address == 0x140009000ull) return "\"" + counter + "\"";
+                return std::string();
+            };
+            const DecompResult after = DecompileWithMap(g, pretty);
+            CHECK(has(after.text, ("int i = object." + counter +
+                                  " /* " + counter + " */").c_str()));
+            CHECK(has(after.text, ("sink(\"" + counter + "\")").c_str()));
+            CHECK(has(after.text, (counter + "(0x140009010)").c_str()));
+            CHECK(has(after.text, "__int64 j;"));
+            CHECK(has(after.text, "; j = (uint32_t)"));
+            CHECK(after.lineVA.size() == splitLines(after.text).size());
+
+            // A bare resolved data symbol can have the exact spelling of a
+            // generated temporary. The resolver occurrence must remain the
+            // binary symbol while only the generated loop variable is renamed.
+            DecompileOptions bareSymbol;
+            bareSymbol.signature = "__int64 (int i)";
+            bareSymbol.nameFor = [](uint64_t target) {
+                return target == 0x5000 || target == 0x5001
+                    ? std::string("sink") : std::string();
+            };
+            bareSymbol.dataRefFor = [counter](uint64_t address) {
+                return address == 0x140009000ull ? counter : std::string();
+            };
+            const DecompResult bareAfter = DecompileWithMap(g, bareSymbol);
+            CHECK(has(bareAfter.text, ("sink(" + counter + ")").c_str()));
+            CHECK(has(bareAfter.text, "__int64 j;") || has(bareAfter.text, "__int64 i;"));
+            CHECK(!has(bareAfter.text, "sink(j)") &&
+                  !has(bareAfter.text, "sink(i)"));
+
+            // Resolver symbols also reserve friendly-name candidates. Hiding a
+            // bare global `i` behind the internal placeholder must not let the
+            // loop counter choose i and collide when the symbol is restored.
+            DecompileOptions friendlySymbol;
+            friendlySymbol.signature = "__int64 ()";
+            friendlySymbol.nameFor = bareSymbol.nameFor;
+            friendlySymbol.dataRefFor = [](uint64_t address) {
+                return address == 0x140009000ull ? std::string("i") : std::string();
+            };
+            const DecompResult friendlyAfter = DecompileWithMap(g, friendlySymbol);
+            CHECK(has(friendlyAfter.text, "sink(i)"));
+            CHECK(has(friendlyAfter.text, "__int64 j;"));
+            CHECK(!has(friendlyAfter.text, "__int64 i;"));
+
+            // Prototype parameter identifiers are metadata, not generated
+            // temporaries. Keep the colliding parameter spelling and rename
+            // the body-owned counter independently.
+            DecompileOptions prototypeCollision;
+            prototypeCollision.signature = "__int64 (int " + counter + ")";
+            prototypeCollision.nameFor = [](uint64_t target) {
+                return target == 0x5000 || target == 0x5001
+                    ? std::string("sink") : std::string();
+            };
+            const DecompResult prototypeAfter = DecompileWithMap(g, prototypeCollision);
+            CHECK(has(prototypeAfter.text, ("int " + counter + ")").c_str()));
+            CHECK(has(prototypeAfter.text, "__int64 i;"));
+            if (g_fail) std::printf("--- tempname(6) BEFORE ---\n%s\n--- AFTER ---\n%s\n",
+                                    before.c_str(), after.text.c_str());
+        }
     }
 
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }

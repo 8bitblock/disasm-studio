@@ -35,8 +35,33 @@ jobs:
         shell: pwsh
         run: tests\validate_test_manifest.ps1
 
+      - name: Validate documentation contracts and context budgets
+        shell: pwsh
+        run: tools\maintain_docs.ps1 -Check
+
+      - name: Verify production source ownership
+        shell: pwsh
+        run: |
+          tools\validate_build_sources.ps1
+          tests\build_sources_contract_test.ps1
+
+      - name: Verify test runner timeout, quoting and object cache
+        shell: pwsh
+        run: tests\test_runner_contract_test.ps1
+
+      - name: Verify controlled release gate refusal and evidence checks
+        shell: pwsh
+        run: |
+          tests\release_gate_contract_test.ps1
+          tests\release_package_contract_test.ps1
+
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Install .NET 8 for the managed debugger fixture
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '8.0.x'
 
       # Bootstrap the pinned checkout rather than the stale copy bundled with
       # the runner. The explicit VcpkgRoot below also prevents an existing
@@ -68,9 +93,14 @@ jobs:
         shell: pwsh
         run: tests\run_core_tests.ps1 -Suite Core
 
-      # These link current production app objects. All three declarations must
+      - name: Verify whole-archive library boundaries
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: tests\check_build_boundaries.ps1
+
+      # These link the same declared runtime archive as the app. All seven declarations must
       # execute; they are deliberately excluded from the quick Core-only loop.
-      - name: Run app-object integration suites (static listing, release workbench, feature tabs)
+      - name: Run runtime integration suites (workbench, feature tabs, live observation)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         env:
@@ -84,8 +114,8 @@ jobs:
       # runner denies or starves for timing reasons (observed: "could not
       # suspend peer ... (error 5)" and waitPaused timeouts). A failure here
       # surfaces as a warning annotation, in the job summary, and in the
-      # uploaded verification logs, while release artifacts are still built.
-      - name: Run mandatory live debugger tests (x64, WOW64, authorization watch)
+      # uploaded verification logs, while explicitly diagnostic artifacts are still built.
+      - name: Run mandatory live debugger tests (native, WOW64, authorization, .NET)
         id: live_tests
         continue-on-error: true
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -114,23 +144,29 @@ jobs:
         with:
           name: DisasmStudio-verification
           path: |
-            build/test-results/**/*.log
-            build/test-results/**/summary.json
+            build/Tests/results/**/*.log
+            build/Tests/results/**/summary.json
+            build/Tests/runner-contract/**/*.log
+            build/Tests/library-boundaries/**/*.log
+            build/Tests/release-gate-contract/**/*.log
+            build/Tests/release-gate-contract/**/gate.json
+            build/Tests/release-package-contract/**/*.log
+            build/Tests/release-package-contract/**/contract.json
           if-no-files-found: warn
 
       - name: Smoke launch Release executable
         shell: pwsh
         run: tests\smoke_run.ps1
 
-      - name: Assemble release package
+      - name: Assemble diagnostic package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $package = Join-Path $PWD 'package'
           New-Item -ItemType Directory -Force $package | Out-Null
 
-          $exe = Join-Path $PWD 'build/x64/Release/DisasmStudio.exe'
-          $pdb = Join-Path $PWD 'build/x64/Release/DisasmStudio.pdb'
+          $exe = Join-Path $PWD 'build/Release/DisasmStudio.exe'
+          $pdb = Join-Path $PWD 'build/Release/DisasmStudio.pdb'
           if (!(Test-Path -LiteralPath $exe)) { throw "Missing release executable: $exe" }
           if (!(Test-Path -LiteralPath $pdb)) { throw "Missing release symbols: $pdb" }
           Copy-Item -LiteralPath $exe -Destination $package
@@ -159,6 +195,9 @@ jobs:
             productVersion = $productVersion
             embeddedFileVersion = $embeddedVersion
             embeddedProductVersion = $embeddedProductVersion
+            verificationKind = 'diagnostic'
+            controlledReleaseGate = $false
+            liveSuiteOutcome = '${{ steps.live_tests.outcome }}'
             configuration = 'Release'
             platform = 'x64'
             triplet = 'x64-windows-static'
@@ -257,16 +296,16 @@ jobs:
             }
           $checksums | Set-Content -Encoding ascii (Join-Path $package 'SHA256SUMS.txt')
 
-      - name: Upload release package
+      - name: Upload diagnostic package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: DisasmStudio-x64-Release
+          name: DisasmStudio-x64-diagnostic
           path: package
           if-no-files-found: error
 
-      - name: Upload debug symbols
+      - name: Upload diagnostic symbols
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: DisasmStudio-x64-Release-symbols
-          path: build/x64/Release/DisasmStudio.pdb
+          name: DisasmStudio-x64-diagnostic-symbols
+          path: build/Release/DisasmStudio.pdb
           if-no-files-found: error

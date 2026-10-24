@@ -259,6 +259,78 @@ static void checkLargeNamingBatches(size_t count, bool reportTime) {
     std::remove(path.c_str());
 }
 
+static void checkImportedTailNaming(const BinaryFile& bin, uint64_t base) {
+    const uint64_t at = base + 0xB00, iatRead = base + 0xF80;
+    const uint64_t iatTick = base + 0xF88, iatOrdinal = base + 0xF90;
+    ScriptDisasm dis;
+    FunctionNamer namer;
+    const auto imported = [&](uint64_t va) -> std::string {
+        if (va == iatRead) return "KERNEL32.ReadFile";
+        if (va == iatTick) return "KERNEL32.GetTickCount";
+        if (va == iatOrdinal) return "KERNEL32.#12";
+        return {};
+    };
+    const auto nameBody = [&](std::vector<Instruction> body) {
+        dis.bodies.clear();
+        dis.bodies[at] = std::move(body);
+        return namer.name(bin, dis, {{at, 16, false, "sub_100B00"}},
+                          0, false, false, imported, {}).front();
+    };
+
+    // Argument setup plus an IAT jump is an optimized API wrapper. Bytes after
+    // the terminal transfer do not donate unrelated imported operations.
+    auto guessed = nameBody({op(at, "mov", "rcx, rdx"), jumpMem(at + 1, iatRead),
+                             callMem(at + 2, iatTick), ret(at + 3)});
+    CHECK_EQ(guessed.name, "read_file");
+    CHECK(guessed.reason.find("bounded body sample") == std::string::npos);
+    guessed = nameBody({op(at, "mov", "rcx, rdx"), jumpMem(at + 1, iatTick)});
+    CHECK_EQ(guessed.name, "get_tick_count");
+    CHECK(guessed.reason.find("wrapper around GetTickCount") != std::string::npos);
+    CHECK(!nameBody({op(at, "mov", "rcx, rdx"), jumpMem(at + 1, iatOrdinal)}).guessed);
+    CHECK(!nameBody({op(at, "mov", "rcx, rdx"), op(at + 1, "jmp", "rax")}).guessed);
+    CHECK_EQ(nameBody({ret(at), jumpMem(at + 1, iatRead)}).name, "nullsub");
+
+    // Typed native tail transfers share the exact thunk path. Display spelling
+    // and stale compatibility fields cannot override the decoder's destination.
+    for (const char* mnemonic : {"b", "b.w", "j", "jal"}) {
+        Instruction tail = op(at, mnemonic);
+        tail.flow.kind = FlowKind::UnconditionalBranch;
+        tail.flow.directTargetValid = true;
+        tail.flow.directTarget = iatRead;
+        tail.branchTarget = iatTick;
+        CHECK_EQ(nameBody({tail}).name, "j_ReadFile");
+    }
+
+    // A conditional/switch transfer must not become a thunk merely because
+    // the mnemonic or an incidental memory operand resembles JMP [import].
+    for (const FlowKind kind : {FlowKind::ConditionalBranch, FlowKind::Switch}) {
+        Instruction branch = jumpMem(at, iatRead);
+        branch.flow.kind = kind;
+        CHECK(!nameBody({branch, ret(at + 1)}).guessed);
+    }
+    Instruction delayed = jumpMem(at, iatRead);
+    delayed.flow.kind = FlowKind::IndirectBranch;
+    delayed.flow.delaySlots = 1;
+    CHECK(!nameBody({delayed, op(at + 1, "nop")}).guessed);
+
+    // Resolve prepared tails through a local thunk chain without overriding a
+    // real name on an intermediate function or borrowing its body as a caller.
+    const uint64_t first = at + 0x40, second = at + 0x80;
+    dis.bodies.clear();
+    dis.bodies[at] = {op(at, "mov", "rcx, rdx"), jumpTo(at + 1, first)};
+    dis.bodies[first] = {jumpTo(first, second)};
+    dis.bodies[second] = {jumpMem(second, iatRead)};
+    const auto names = namer.name(bin, dis, {
+        {at, 8, false, "sub_100B00"},
+        {first, 8, false, "sub_100B40"},
+        {second, 8, true, "AuthoritativeReadThunk"}},
+        0, false, false, imported, {});
+    CHECK_EQ(names[0].name, "read_file");
+    CHECK_EQ(names[1].name, "j_ReadFile");
+    CHECK_EQ(names[2].name, "AuthoritativeReadThunk");
+    CHECK(!names[2].guessed);
+}
+
 int main(int argc, char** argv) {
     const uint64_t base = 0x100000;
     const uint64_t iatCreate = base + 0xE00;
@@ -271,6 +343,8 @@ int main(int argc, char** argv) {
     const uint64_t iatCryptHashData = base + 0xE70;
     const uint64_t iatCryptGetHashParam = base + 0xE80;
     const uint64_t iatMemcmp = base + 0xE90;
+    const uint64_t iatStrtod = base + 0xEA0;
+    const uint64_t iatIsspace = base + 0xEB0;
     const uint64_t stringVA = base + 0xF00;
     const uint64_t licenseKeyVA = base + 0xF20;
 
@@ -284,6 +358,7 @@ int main(int argc, char** argv) {
     CHECK(bin.loadRaw(path, base));
 
     checkStreamingAndCancellation(bin, base);
+    checkImportedTailNaming(bin, base);
     ScriptDisasm dis;
     auto importNameFor = [&](uint64_t va) -> std::string {
         if (va == iatCreate)  return "KERNEL32.CreateFileW";
@@ -296,6 +371,8 @@ int main(int argc, char** argv) {
         if (va == iatCryptHashData) return "ADVAPI32.CryptHashData";
         if (va == iatCryptGetHashParam) return "ADVAPI32.CryptGetHashParam";
         if (va == iatMemcmp) return "MSVCRT.memcmp";
+        if (va == iatStrtod) return "UCRT.strtod";
+        if (va == iatIsspace) return "UCRT.isspace";
         return {};
     };
     auto stringRefFor = [&](uint64_t va) -> std::string {
@@ -303,6 +380,96 @@ int main(int argc, char** argv) {
         if (va == licenseKeyVA) return "license key";
         return {};
     };
+
+    // Provenance keeps the decoded call site, target, literal, branch and return
+    // distinct. The function entry is not a substitute for the actual evidence.
+    {
+        const uint64_t at = base + 0xB00;
+        FunctionNamer n;
+        dis.bodies[at] = {dataRef(at, licenseKeyVA), callMem(at + 1, iatMemcmp),
+            op(at + 2, "test", "eax, eax"), jumpIf(at + 3, "jne", at + 5),
+            ret(at + 4), ret(at + 5)};
+        const std::vector<NamerInput> funcs = {{at, 8, false, "sub_100B00"}};
+        auto result = n.name(bin, dis, funcs, 0, importNameFor, stringRefFor).front();
+        CHECK_EQ(result.name, "licenseValidation");
+        CHECK(result.evidence.confidence == NameConfidence::Medium);
+        CHECK(!result.evidence.bodySampled);
+        CHECK(result.evidence.sampledInstructionCount == 6);
+        const auto observation = [&](NameEvidenceKind kind) -> const NameEvidenceObservation* {
+            for (const auto& item : result.evidence.observations)
+                if (item.kind == kind) return &item;
+            return nullptr;
+        };
+        const auto* reference = observation(NameEvidenceKind::StringReference);
+        CHECK(reference && reference->instructionVAValid && reference->instructionVA == at);
+        CHECK(reference && reference->relatedVAValid && reference->relatedVA == licenseKeyVA);
+        const auto* call = observation(NameEvidenceKind::ImportCall);
+        CHECK(call && call->instructionVAValid && call->instructionVA == at + 1);
+        CHECK(call && call->relatedVAValid && call->relatedVA == iatMemcmp);
+        CHECK(call && call->text == "MSVCRT.memcmp");
+        const auto* decision = observation(NameEvidenceKind::ResultCheck);
+        CHECK(decision && decision->instructionVAValid && decision->instructionVA == at + 3);
+        CHECK(decision && decision->relatedVAValid && decision->relatedVA == at + 1);
+
+        auto scattered = funcs; scattered[0].ownershipIncomplete = true;
+        result = n.name(bin, dis, scattered, 0, importNameFor, stringRefFor).front();
+        CHECK_EQ(result.name, "compare_buffer");
+        CHECK(result.evidence.bodySampled);
+        CHECK(result.evidence.confidence == NameConfidence::Low);
+
+        dis.bodies[at] = {callMem(at, iatRead), op(at + 1, "mov", "ecx, eax"),
+                         callMem(at + 2, iatRead), ret(at + 3)};
+        result = n.name(bin, dis, funcs, 0, importNameFor, stringRefFor).front();
+        const auto* returned = observation(NameEvidenceKind::ResultReturn);
+        CHECK(returned && returned->instructionVA == at + 3 && returned->instructionVAValid);
+        CHECK(returned && returned->relatedVA == at + 2 && returned->relatedVAValid);
+
+        dis.bodies[at] = {ret(at), callMem(at + 1, iatRead), dataRef(at + 2, licenseKeyVA)};
+        result = n.name(bin, dis, funcs, 0, importNameFor, stringRefFor).front();
+        CHECK(result.evidence.sampledInstructionCount == 1);
+        CHECK(!observation(NameEvidenceKind::ImportCall));
+        CHECK(!observation(NameEvidenceKind::StringReference));
+
+        dis.bodies[at] = {dataRef(at, licenseKeyVA), ret(at + 1)};
+        result = n.name(bin, dis, funcs, 0, importNameFor, stringRefFor).front();
+        CHECK(!result.guessed);
+        CHECK(result.evidence.confidence == NameConfidence::None);
+        CHECK(observation(NameEvidenceKind::StringReference));
+        auto named = funcs; named[0].name = "AnalystName";
+        result = n.name(bin, dis, named, 0, importNameFor, stringRefFor).front();
+        CHECK_EQ(result.name, "AnalystName");
+        CHECK(result.evidence.observations.empty());
+        CHECK(result.evidence.sampledInstructionCount == 0);
+    }
+
+    // VA zero is navigable, including a producing call at zero. A long body
+    // clips its displayed evidence independently from analyzed body coverage.
+    {
+        BinaryFile zeroBin;
+        CHECK(zeroBin.loadRaw(path, 0));
+        ScriptDisasm zeroDis;
+        zeroDis.bodies[0] = {callMem(0, 0xE20), ret(1)};
+        FunctionNamer n;
+        const auto importAtZero = [](uint64_t va) -> std::string {
+            return va == 0xE20 ? "KERNEL32.ReadFile" : "";
+        };
+        auto result = n.name(zeroBin, zeroDis, {{0, 2, false, "sub_0"}},
+                             0, false, false, importAtZero, {}).front();
+        CHECK(result.evidence.observations.size() == 2);
+        CHECK(result.evidence.observations[0].instructionVA == 0);
+        CHECK(result.evidence.observations[0].instructionVAValid);
+        CHECK(result.evidence.observations[1].relatedVA == 0);
+        CHECK(result.evidence.observations[1].relatedVAValid);
+        zeroDis.bodies[0].clear();
+        for (uint64_t va = 0; va < 40; ++va) zeroDis.bodies[0].push_back(callMem(va, 0xE20));
+        zeroDis.bodies[0].push_back(ret(40));
+        result = n.name(zeroBin, zeroDis, {{0, 41, false, "sub_0"}},
+                        0, false, false, importAtZero, {}).front();
+        CHECK(result.evidence.observations.size() == 32);
+        CHECK(result.evidence.evidenceTruncated);
+        CHECK(!result.evidence.bodySampled);
+        CHECK(result.evidence.sampledInstructionCount == 41);
+    }
 
     // Only instructions reachable from this function's entry may donate names.
     // Decoders can materialize dead bytes and the next function in a window;
@@ -655,6 +822,180 @@ int main(int argc, char** argv) {
         CHECK(r[0].guessed);
         CHECK_EQ(r[0].name, "WifiCheck");
         CHECK(r[0].reason.find("InternetGetConnectedState") != std::string::npos);
+    }
+
+    // Numeric-validator recognition is grounded in one parser call's end-pointer
+    // flow rather than the imported names alone. These two bodies mirror the
+    // tester sample's optimized and Debug MSVC shapes. In particular, the
+    // optimized form retains the isspace decision across a flag-neutral MOV,
+    // while the Debug form materializes bool through paired stack 1/0 stores.
+    {
+        const uint64_t release = base + 0xB00;
+        dis.bodies[release] = {
+            op(release,      "mov",   "rbx, rcx"),
+            op(release + 1,  "lea",   "rdx, [rsp+20h]"),
+            op(release + 2,  "mov",   "rcx, rbx"),
+            callMem(release + 3, iatStrtod),
+            op(release + 4,  "mov",   "rax, qword ptr [rsp+20h]"),
+            op(release + 5,  "movsd", "qword ptr [rdi], xmm0"),
+            op(release + 6,  "cmp",   "rax, rbx"),
+            jumpIf(release + 7, "jne", release + 10),
+            op(release + 8,  "xor",   "al, al"),
+            jumpTo(release + 9, release + 26),
+            op(release + 10, "movzx", "ecx, byte ptr [rax]"),
+            op(release + 11, "test",  "cl, cl"),
+            jumpIf(release + 12, "je", release + 24),
+            op(release + 13, "nop"),
+            op(release + 14, "movzx", "ecx, cl"),
+            callMem(release + 15, iatIsspace),
+            op(release + 16, "test",  "eax, eax"),
+            op(release + 17, "mov",   "rax, qword ptr [rsp+20h]"),
+            jumpIf(release + 18, "je", release + 24),
+            op(release + 19, "inc",   "rax"),
+            op(release + 20, "mov",   "qword ptr [rsp+20h], rax"),
+            op(release + 21, "movzx", "ecx, byte ptr [rax]"),
+            op(release + 22, "test",  "cl, cl"),
+            jumpIf(release + 23, "jne", release + 14),
+            op(release + 24, "cmp",   "byte ptr [rax], 0"),
+            op(release + 25, "sete",  "al"),
+            ret(release + 26),
+        };
+        FunctionNamer namer;
+        const auto names = namer.name(bin, dis,
+            {{release, 0x40, false, "sub_100B00"}}, 0,
+            importNameFor, stringRefFor);
+        CHECK(names.size() == 1);
+        CHECK(names[0].guessed);
+        CHECK_EQ(names[0].name, "is_number");
+        CHECK(names[0].reason.find("strtod") != std::string::npos);
+        CHECK(names[0].reason.find("isspace") != std::string::npos);
+
+        // Backward Win64 argument recovery stops at the nearest write. An
+        // earlier plausible LEA/MOV must not survive a later RDX/RCX clobber.
+        const auto validBody = dis.bodies[release];
+        auto clobbered = validBody;
+        clobbered[0] = op(release, "mov", "rcx, rbx");
+        clobbered[2] = op(release + 2, "xor", "edx, edx");
+        dis.bodies[release] = clobbered;
+        FunctionNamer rdxClobberNamer;
+        auto rejected = rdxClobberNamer.name(bin, dis,
+            {{release, 0x40, false, "sub_100B00"}}, 0,
+            importNameFor, stringRefFor);
+        CHECK(rejected.size() == 1);
+        CHECK(rejected[0].name != "is_number");
+
+        clobbered = validBody;
+        clobbered[0] = op(release, "mov", "rcx, rbx");
+        clobbered[2] = op(release + 2, "xor", "ecx, ecx");
+        dis.bodies[release] = clobbered;
+        FunctionNamer rcxClobberNamer;
+        rejected = rcxClobberNamer.name(bin, dis,
+            {{release, 0x40, false, "sub_100B00"}}, 0,
+            importNameFor, stringRefFor);
+        CHECK(rejected.size() == 1);
+        CHECK(rejected[0].name != "is_number");
+
+        // The classifier must consume the byte loaded through this parser's
+        // end pointer, and its false arm must join the same final NUL block as
+        // the loop's initial empty-tail check.
+        clobbered = validBody;
+        clobbered[14] = op(release + 14, "mov", "ecx, edx");
+        dis.bodies[release] = clobbered;
+        FunctionNamer unrelatedClassifierNamer;
+        rejected = unrelatedClassifierNamer.name(bin, dis,
+            {{release, 0x40, false, "sub_100B00"}}, 0,
+            importNameFor, stringRefFor);
+        CHECK(rejected.size() == 1);
+        CHECK(rejected[0].name != "is_number");
+
+        clobbered = validBody;
+        clobbered[18] = jumpIf(release + 18, "je", release + 25);
+        dis.bodies[release] = clobbered;
+        FunctionNamer splitTerminatorNamer;
+        rejected = splitTerminatorNamer.name(bin, dis,
+            {{release, 0x40, false, "sub_100B00"}}, 0,
+            importNameFor, stringRefFor);
+        CHECK(rejected.size() == 1);
+        CHECK(rejected[0].name != "is_number");
+        dis.bodies[release] = validBody;
+    }
+    {
+        const uint64_t debug = base + 0xB40;
+        dis.bodies[debug] = {
+            op(debug,      "mov",   "qword ptr [rbp+8], rcx"),
+            op(debug + 1,  "mov",   "qword ptr [rbp+28h], 0"),
+            op(debug + 2,  "lea",   "rdx, [rbp+28h]"),
+            op(debug + 3,  "mov",   "rcx, qword ptr [rbp+8]"),
+            callMem(debug + 4, iatStrtod),
+            op(debug + 5,  "mov",   "rax, qword ptr [rbp+8]"),
+            op(debug + 6,  "cmp",   "qword ptr [rbp+28h], rax"),
+            jumpIf(debug + 7, "jne", debug + 10),
+            op(debug + 8,  "xor",   "al, al"),
+            jumpTo(debug + 9, debug + 32),
+            op(debug + 10, "mov",   "rax, qword ptr [rbp+28h]"),
+            op(debug + 11, "movsx", "eax, byte ptr [rax]"),
+            op(debug + 12, "test",  "eax, eax"),
+            jumpIf(debug + 13, "je", debug + 24),
+            op(debug + 14, "mov",   "rax, qword ptr [rbp+28h]"),
+            op(debug + 15, "movzx", "eax, byte ptr [rax]"),
+            op(debug + 16, "mov",   "ecx, eax"),
+            callMem(debug + 17, iatIsspace),
+            op(debug + 18, "test",  "eax, eax"),
+            jumpIf(debug + 19, "je", debug + 24),
+            op(debug + 20, "mov",   "rax, qword ptr [rbp+28h]"),
+            op(debug + 21, "inc",   "rax"),
+            op(debug + 22, "mov",   "qword ptr [rbp+28h], rax"),
+            jumpTo(debug + 23, debug + 10),
+            op(debug + 24, "mov",   "rax, qword ptr [rbp+28h]"),
+            op(debug + 25, "movsx", "eax, byte ptr [rax]"),
+            op(debug + 26, "test",  "eax, eax"),
+            jumpIf(debug + 27, "jne", debug + 30),
+            op(debug + 28, "mov",   "dword ptr [rbp+0F4h], 1"),
+            jumpTo(debug + 29, debug + 31),
+            op(debug + 30, "mov",   "dword ptr [rbp+0F4h], 0"),
+            op(debug + 31, "movzx", "eax, byte ptr [rbp+0F4h]"),
+            ret(debug + 32),
+        };
+        FunctionNamer namer;
+        const auto names = namer.name(bin, dis,
+            {{debug, 0x40, false, "sub_100B40"}}, 0,
+            importNameFor, stringRefFor);
+        CHECK(names.size() == 1);
+        CHECK(names[0].guessed);
+        CHECK_EQ(names[0].name, "is_number");
+    }
+    {
+        // Similar imports and end-pointer loop, but success never verifies that
+        // the remaining byte is NUL. This is parsing work, not an is_number proof.
+        const uint64_t incomplete = base + 0xB80;
+        dis.bodies[incomplete] = {
+            op(incomplete,      "mov",   "rbx, rcx"),
+            op(incomplete + 1,  "lea",   "rdx, [rsp+20h]"),
+            callMem(incomplete + 2, iatStrtod),
+            op(incomplete + 3,  "mov",   "rax, qword ptr [rsp+20h]"),
+            op(incomplete + 4,  "cmp",   "rax, rbx"),
+            jumpIf(incomplete + 5, "jne", incomplete + 8),
+            op(incomplete + 6,  "xor",   "al, al"),
+            jumpTo(incomplete + 7, incomplete + 19),
+            op(incomplete + 8,  "movzx", "ecx, byte ptr [rax]"),
+            callMem(incomplete + 9, iatIsspace),
+            op(incomplete + 10, "test",  "eax, eax"),
+            jumpIf(incomplete + 11, "je", incomplete + 18),
+            op(incomplete + 12, "mov",   "rax, qword ptr [rsp+20h]"),
+            op(incomplete + 13, "inc",   "rax"),
+            op(incomplete + 14, "mov",   "qword ptr [rsp+20h], rax"),
+            op(incomplete + 15, "movzx", "ecx, byte ptr [rax]"),
+            op(incomplete + 16, "test",  "cl, cl"),
+            jumpIf(incomplete + 17, "jne", incomplete + 8),
+            op(incomplete + 18, "mov",   "al, 1"),
+            ret(incomplete + 19),
+        };
+        FunctionNamer namer;
+        const auto names = namer.name(bin, dis,
+            {{incomplete, 0x30, false, "sub_100B80"}}, 0,
+            importNameFor, stringRefFor);
+        CHECK(names.size() == 1);
+        CHECK(names[0].name != "is_number");
     }
 
     // Contextual names require two independent kinds of evidence.  This

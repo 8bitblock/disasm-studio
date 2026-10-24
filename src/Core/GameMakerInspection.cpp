@@ -15,11 +15,11 @@ bool fail(std::string* error, const char* message) {
 bool instanceScope(GmlVariableScope scope) {
     return scope == GmlVariableScope::SessionInstance || scope == GmlVariableScope::UniqueObject;
 }
-bool stopShape(const GmlHelperStop& stop) {
+bool stopShape(const GmlHelperStop& stop, const GmlRunnerProfile& profile) {
     const auto& id = stop.identity;
     return stop.magic == kGmlProtocolMagic && stop.version == kGmlProtocolVersion &&
         stop.byteSize == sizeof(stop) && stop.nonce && id.pid && id.tid && id.sessionGeneration &&
-        id.helperGeneration && id.stopSequence && stop.adapterId == kGmlNubbyAdapterId &&
+        id.helperGeneration && id.stopSequence && stop.adapterId == profile.adapterId &&
         stop.frameCount <= kGmlMaxFrames && stop.numericSlotCount <= kGmlMaxNumericSlots &&
         stop.instanceCount <= kGmlMaxInstances;
 }
@@ -47,7 +47,7 @@ bool sameLifetimes(const GmlRunnerReader& reader, uint64_t address,
         return fail(error, "Instance lifetime table changed or became unreadable during the held stop");
     return true;
 }
-bool loadFrozen(const GmlRunnerReader& reader, uint64_t base, uint64_t tableAddress,
+bool loadFrozen(const GmlRunnerReader& reader, uint64_t base, const GmlRunnerProfile& profile, uint64_t tableAddress,
     uint32_t capacity, FrozenRegistry& output, std::string* error) {
     if (!capacity || capacity > kGmlMaxInstanceLifetimes || (tableAddress & 7))
         return fail(error, "Invalid instance lifetime table bounds");
@@ -82,7 +82,7 @@ bool loadFrozen(const GmlRunnerReader& reader, uint64_t base, uint64_t tableAddr
         static_cast<std::vector<GmlRunnerInstanceRecord>*>(owner)->push_back(record);
         return true;
     };
-    if (!EnumerateGmlRunnerInstances(reader, base, kGmlMaxInstances, collect, &output.records, output.enumeration))
+    if (!EnumerateGmlRunnerInstances(reader, base, profile, kGmlMaxInstances, collect, &output.records, output.enumeration))
         return fail(error, "Instance registry links, counts, or object identities are inconsistent");
     std::sort(output.records.begin(), output.records.end(),
         [](const auto& a, const auto& b) { return a.object.address < b.object.address; });
@@ -103,30 +103,21 @@ bool matches(const FrozenRegistry& frozen, uint64_t address, uint64_t token,
     return record && lifetime && token && lifetime->instanceId == token &&
         record->object.instanceNumber == number && record->object.objectIndex == objectIndex;
 }
-GmlNumericKind numericKind(uint32_t tag) {
-    switch (tag) {
-    case 0: return GmlNumericKind::Real;
-    case 7: return GmlNumericKind::Int32;
-    case 10: return GmlNumericKind::Int64;
-    case 13: return GmlNumericKind::Boolean;
-    default: return GmlNumericKind::None;
-    }
-}
-bool mapUnchanged(const GmlRunnerReader& reader, uint64_t base,
+bool mapUnchanged(const GmlRunnerReader& reader, uint64_t base, const GmlRunnerProfile& profile,
     const GmlRunnerObjectView& object, const GmlRunnerVariableMapView& map) {
     GmlRunnerObjectView afterObject;
     GmlRunnerVariableMapView afterMap;
-    return ReadGmlRunnerObject(reader, base, object.address, afterObject) &&
+    return ReadGmlRunnerObject(reader, base, profile, object.address, afterObject) &&
         afterObject.isInstance && afterObject.instanceNumber == object.instanceNumber &&
         afterObject.objectIndex == object.objectIndex && afterObject.variableMap == object.variableMap &&
-        ReadGmlRunnerVariableMap(reader, object.variableMap, afterMap) &&
+        ReadGmlRunnerVariableMap(reader, profile, object.variableMap, afterMap) &&
         afterMap.entries == map.entries && afterMap.capacity == map.capacity &&
         afterMap.count == map.count && afterMap.mask == map.mask;
 }
-GmlValueAvailability appendInstance(const GmlRunnerReader& reader, uint64_t base,
+GmlValueAvailability appendInstance(const GmlRunnerReader& reader, uint64_t base, const GmlRunnerProfile& profile,
     const GmlRunnerObjectView& object, uint64_t token, uint32_t& budget, GmlHelperStop& stop) {
     GmlRunnerVariableMapView map;
-    if (!object.variableMap || !ReadGmlRunnerVariableMap(reader, object.variableMap, map))
+    if (!object.variableMap || !ReadGmlRunnerVariableMap(reader, profile, object.variableMap, map))
         return GmlValueAvailability::Unavailable;
     uint32_t found = 0;
     bool complete = true;
@@ -134,7 +125,7 @@ GmlValueAvailability appendInstance(const GmlRunnerReader& reader, uint64_t base
         if (!budget) return GmlValueAvailability::Truncated;
         --budget;
         GmlRunnerVariableEntry entry;
-        if (!ReadGmlRunnerVariableEntry(reader, map, i, entry)) return GmlValueAvailability::Unavailable;
+        if (!ReadGmlRunnerVariableEntry(reader, profile, map, i, entry)) return GmlValueAvailability::Unavailable;
         if (!entry.valueAddress) continue;
         ++found;
         GmlRValue value;
@@ -142,7 +133,7 @@ GmlValueAvailability appendInstance(const GmlRunnerReader& reader, uint64_t base
             complete = false;
             continue;
         }
-        const auto kind = numericKind(value.typeTag);
+        const auto kind = GmlRunnerValueKind(profile.layout, value.typeTag);
         if (kind == GmlNumericKind::None) continue;
         bool duplicate = false;
         for (uint32_t j = 0; j < stop.numericSlotCount; ++j)
@@ -165,24 +156,24 @@ GmlValueAvailability appendInstance(const GmlRunnerReader& reader, uint64_t base
         slot.objectIndex = object.objectIndex;
         slot.ownerObject = object.address;
         slot.runtimeInstanceNumber = object.instanceNumber;
-        if (ReadGmlRunnerVariableName(reader, base, entry.runtimeId, slot.name, sizeof(slot.name)))
+        if (ReadGmlRunnerVariableName(reader, base, profile, entry.runtimeId, slot.name, sizeof(slot.name)))
             slot.nameLength = static_cast<uint32_t>(std::strlen(slot.name));
         else complete = false;
     }
-    if (found != map.count || !mapUnchanged(reader, base, object, map)) complete = false;
+    if (found != map.count || !mapUnchanged(reader, base, profile, object, map)) complete = false;
     return complete ? GmlValueAvailability::Available : GmlValueAvailability::Unavailable;
 }
 } // namespace
 
-bool InspectGmlFrozenInstances(const GmlRunnerReader& reader, uint64_t base,
+bool InspectGmlFrozenInstances(const GmlRunnerReader& reader, uint64_t base, const GmlRunnerProfile& profile,
     uint64_t lifetimesAddress, uint32_t capacity, uint32_t selectedObjectIndex,
     uint64_t selectedInstanceId, GmlHelperStop& stop, std::string* error) {
     if (error) error->clear();
-    if (!stopShape(stop) || (selectedInstanceId && selectedObjectIndex != kGmlNoCodeIndex))
+    if (!stopShape(stop, profile) || (selectedInstanceId && selectedObjectIndex != kGmlNoCodeIndex))
         return fail(error, "Invalid held GML stop or conflicting instance selectors");
     try {
         FrozenRegistry frozen;
-        if (!loadFrozen(reader, base, lifetimesAddress, capacity, frozen, error)) return false;
+        if (!loadFrozen(reader, base, profile, lifetimesAddress, capacity, frozen, error)) return false;
         // Old helper projections may predate the Win32 event by several native
         // instructions. Every old instance identity must survive that interval.
         for (uint32_t i = 0; i < stop.instanceCount; ++i) {
@@ -229,7 +220,7 @@ bool InspectGmlFrozenInstances(const GmlRunnerReader& reader, uint64_t base,
         // does not prove that the old variable map or value addresses survived.
         uint32_t budget = kMaxInspectedMapEntries;
         for (const auto* list : {&selected, &previous}) for (const uint32_t i : *list)
-            next->instances[i].variablesAvailability = appendInstance(reader, base,
+            next->instances[i].variablesAvailability = appendInstance(reader, base, profile,
                 frozen.records[i].object, next->instances[i].instanceId, budget, *next);
         for (uint32_t i = 0; i < next->frameCount; ++i) {
             auto& frame = next->frames[i];
@@ -253,12 +244,13 @@ bool InspectGmlFrozenInstances(const GmlRunnerReader& reader, uint64_t base,
 }
 
 bool ValidateGmlFrozenInstanceSlotOwnership(const GmlRunnerReader& reader, uint64_t base,
-    uint64_t lifetimesAddress, uint32_t capacity, const GmlHelperStop& stop,
+    const GmlRunnerProfile& profile, uint64_t lifetimesAddress, uint32_t capacity, const GmlHelperStop& stop,
     const GmlHelperNumericSlot& slot, std::string* error) {
     if (error) error->clear();
-    if (!stopShape(stop) || !instanceScope(slot.scope) || !slot.instanceId || slot.frameId ||
+    if (!stopShape(stop, profile) || !instanceScope(slot.scope) || !slot.instanceId || slot.frameId ||
         slot.storage != GmlSlotStorage::Canonical || slot.availability != GmlValueAvailability::Available ||
-        slot.writable != 1 || numericKind(slot.value.typeTag) != slot.kind || slot.kind == GmlNumericKind::None)
+        slot.writable != 1 || GmlRunnerValueKind(profile.layout, slot.value.typeTag) != slot.kind ||
+        slot.kind == GmlNumericKind::None)
         return fail(error, "The selected slot is not a captured canonical instance numeric value");
     bool captured = false;
     for (uint32_t i = 0; i < stop.numericSlotCount; ++i) {
@@ -271,17 +263,17 @@ bool ValidateGmlFrozenInstanceSlotOwnership(const GmlRunnerReader& reader, uint6
     if (!captured) return fail(error, "The numeric slot does not belong to this stop snapshot");
     try {
         FrozenRegistry frozen;
-        if (!loadFrozen(reader, base, lifetimesAddress, capacity, frozen, error)) return false;
+        if (!loadFrozen(reader, base, profile, lifetimesAddress, capacity, frozen, error)) return false;
         if (!matches(frozen, slot.ownerObject, slot.instanceId, slot.runtimeInstanceNumber, slot.objectIndex))
             return fail(error, "The numeric owner was removed or its allocation identity changed");
         const auto& object = frozen.instance(slot.ownerObject)->object;
         GmlRunnerVariableMapView map;
-        if (!object.variableMap || !ReadGmlRunnerVariableMap(reader, object.variableMap, map))
+        if (!object.variableMap || !ReadGmlRunnerVariableMap(reader, profile, object.variableMap, map))
             return fail(error, "The numeric owner's canonical variable map is unavailable");
         uint32_t found = 0, matchesId = 0;
         for (uint32_t i = 0; i < map.capacity; ++i) {
             GmlRunnerVariableEntry entry;
-            if (!ReadGmlRunnerVariableEntry(reader, map, i, entry))
+            if (!ReadGmlRunnerVariableEntry(reader, profile, map, i, entry))
                 return fail(error, "The canonical variable map has an invalid entry");
             if (!entry.valueAddress) continue;
             ++found;
@@ -291,7 +283,7 @@ bool ValidateGmlFrozenInstanceSlotOwnership(const GmlRunnerReader& reader, uint6
                     return fail(error, "The canonical numeric value address changed");
             }
         }
-        if (matchesId != 1 || found != map.count || !mapUnchanged(reader, base, object, map))
+        if (matchesId != 1 || found != map.count || !mapUnchanged(reader, base, profile, object, map))
             return fail(error, "The numeric slot has no unique stable canonical map owner");
         return sameLifetimes(reader, lifetimesAddress, frozen, error);
     } catch (const std::bad_alloc&) {

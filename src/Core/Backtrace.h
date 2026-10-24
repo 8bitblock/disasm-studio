@@ -23,7 +23,7 @@ struct BacktraceStop {
 };
 
 inline bool BacktracePaused(const DbgSnapshot& snap) {
-    return snap.state == DbgState::Paused && !snap.cleanupOnly &&
+    return snap.state == DbgState::Paused && !snap.cleanupOnly && snap.registersValid &&
         DebugTargetIdentity{snap.pid, snap.sessionGeneration}.valid() && snap.activeTid;
 }
 

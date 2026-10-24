@@ -22,6 +22,7 @@
 //
 #include "Core/CFG.h"
 #include "Core/Decompiler.h"
+#include "Core/DataFlowPresentation.h"
 #include "Disasm/IDisassembler.h"
 
 #include <cstdint>
@@ -195,6 +196,158 @@ int main() {
         CHECK(has(r.text, "rax = rcx;"));    // raw lift unchanged (fold pass is deep-only)
         CHECK(has(r.text, "rax += rdx;"));
         if (g_fail) std::printf("--- folder(4b legacy) ---\n%s\n", r.text.c_str());
+    }
+
+    // ---- (6) explicit representation levels are authoritative -----------------
+    // Typed register and memory widths establish real producer semantics. A store
+    // leaves the strict scalar domain, so Mid/High exercise general model options.
+    {
+        std::vector<Instruction> ins = {
+            mk(0x3000, 3, "mov", "rax, rcx"),
+            mk(0x3003, 3, "add", "rax, rdx"),
+            mk(0x3006, 3, "mov", "qword ptr [r8], rax"),
+            mk(0x3009, 1, "ret", "", true, true),
+        };
+        const auto reg = [](const char* name, OperandAccess access) {
+            TypedOperand operand; operand.kind=OperandKind::Register;
+            operand.registerName=name; operand.widthBits=64; operand.access=access;
+            return operand;
+        };
+        TypedOperand memory; memory.kind=OperandKind::Memory; memory.baseRegister="r8";
+        memory.widthBits=64; memory.addressWidthBits=64; memory.access=OperandAccess::Write;
+        ins[0].typedOperands={reg("rax",OperandAccess::Write),reg("rcx",OperandAccess::Read)};
+        ins[1].typedOperands={reg("rax",OperandAccess::ReadWrite),reg("rdx",OperandAccess::Read)};
+        ins[2].typedOperands={memory,reg("rax",OperandAccess::Read)};
+        ins[3].flow.kind=FlowKind::Return; ins[3].registersRead={"rax","rsp"};
+        ins[3].registersWritten={"rsp"};
+        MockDisassembler typedDecoder;
+        for(const auto& instruction:ins)typedDecoder.at.emplace(instruction.address,instruction);
+        const uint8_t exactWindow[10]{};
+        ControlFlowGraph g=BuildCFG(exactWindow,sizeof(exactWindow),0x3000,typedDecoder,2000);
+        CHECK(g.complete);
+
+        DecompileOptions low;
+        low.target={Arch::X64,DecompileABI::Win64};
+        low.representation = DecompileRepresentationLevel::Low;
+        low.deepDataFlow = true; // explicit level wins over contradictory legacy flags
+        low.prettyNames = low.foldTemps = low.conditionGloss = true;
+        const DecompResult lowC = DecompileWithMap(g, low);
+        CHECK(has(lowC.text, "rax = rcx;"));
+        CHECK(has(lowC.text, "rax += rdx;"));
+        CHECK(!lowC.generalPresentation);
+
+        DecompileOptions mid=low;
+        mid.representation = DecompileRepresentationLevel::Mid;
+        mid.deepDataFlow = false;
+        mid.prettyNames = mid.foldTemps = mid.conditionGloss = true;
+        const DecompResult midC = DecompileWithMap(g, mid);
+        DecompileOptions high=mid;
+        high.representation = DecompileRepresentationLevel::High;
+        high.prettyNames = high.foldTemps = high.conditionGloss = false;
+        const DecompResult highC = DecompileWithMap(g, high);
+        CHECK(midC.generalPresentation && highC.generalPresentation);
+        if(midC.generalPresentation && highC.generalPresentation) {
+            const auto& midOptions=midC.generalPresentation->options;
+            const auto& highOptions=highC.generalPresentation->options;
+            CHECK(!midOptions.physicalNames && !midOptions.prettyNames &&
+                  !midOptions.foldTemps && !midOptions.conditionGloss);
+            CHECK(!highOptions.physicalNames && highOptions.prettyNames &&
+                  highOptions.foldTemps && highOptions.conditionGloss);
+        }
+        auto matchingMid=mid; matchingMid.deepDataFlow=true;
+        matchingMid.prettyNames=matchingMid.foldTemps=matchingMid.conditionGloss=false;
+        auto matchingHigh=high; matchingHigh.deepDataFlow=true;
+        matchingHigh.prettyNames=matchingHigh.foldTemps=matchingHigh.conditionGloss=true;
+        CHECK(midC.text==DecompileWithMap(g,matchingMid).text);
+        CHECK(highC.text==DecompileWithMap(g,matchingHigh).text);
+
+        // The retained producers establish addition modulo 64 bits and one
+        // exact-width store, independently of the different printed temporaries.
+        for(const auto* output:{&midC,&highC}) {
+            CHECK(output->complete && output->outputTokensOwned);
+            CHECK(!has(output->text,"unknown_effect("));
+            if(!output->generalPresentation) continue;
+            const auto& model=*output->generalPresentation->control->producers;
+            CHECK(model.operations.size()==4 && model.storageBits==64);
+            uint64_t sum=0;
+            CHECK(EvaluateDataFlowTyped(model,1,[&](DecompileIRValueId id)->std::optional<uint64_t> {
+                const auto& storage=model.ir->values.at(id-1).location.storage;
+                if(storage=="rax")return UINT64_MAX-1;
+                if(storage=="rdx")return 5;
+                return std::nullopt;
+            },sum));
+            CHECK(sum==3);
+            DataFlowTypedEvaluation stored;
+            CHECK(EvaluateDataFlowTypedEffects(model,2,[&](DecompileIRValueId id)->std::optional<uint64_t> {
+                const auto& storage=model.ir->values.at(id-1).location.storage;
+                if(storage=="rax")return 3;
+                if(storage=="r8")return 0x5000;
+                return std::nullopt;
+            },{},stored)==DataFlowEvaluationStatus::Ready);
+            CHECK(stored.count==1);
+            if(stored.count==1) {
+                CHECK(stored.effects[0].kind==DataFlowTypedEffect::Kind::Memory);
+                CHECK(stored.effects[0].address==0x5000 && stored.effects[0].value==3 && stored.effects[0].widthBits==64);
+            }
+            CHECK(output->text==Decompile(g,output==&midC?mid:high));
+        }
+
+        // LegacyOptions retains its own compatibility spelling and switch policy.
+        DecompileOptions legacyMid;legacyMid.target=mid.target;
+        legacyMid.prettyNames=legacyMid.foldTemps=legacyMid.conditionGloss=false;
+        const auto legacyC=DecompileWithMap(g,legacyMid);
+        CHECK(!legacyC.generalPresentation && has(legacyC.text,"a1 + a2"));
+        CHECK(EffectiveDecompileRepresentationLevel(low)==DecompileRepresentationLevel::Low);
+        CHECK(EffectiveDecompileRepresentationLevel(mid)==DecompileRepresentationLevel::Mid);
+        CHECK(EffectiveDecompileRepresentationLevel(high)==DecompileRepresentationLevel::High);
+        CHECK(std::string(DecompileRepresentationLevelName(DecompileRepresentationLevel::Mid))=="Mid");
+
+        const DecompResult lowPy=DecompileToPython(lowC);
+        const DecompResult midPy=DecompileToPython(midC);
+        const DecompResult highPy=DecompileToPython(highC);
+        CHECK(has(lowPy.text,"rax = rcx"));
+        CHECK(has(midPy.text,"def ") && has(highPy.text,"def "));
+        CHECK(midPy.generalPresentation==midC.generalPresentation && highPy.generalPresentation==highC.generalPresentation);
+        for(const auto* output:{&midC,&highC,&midPy,&highPy}) {
+            const auto lines=splitLines(output->text);
+            CHECK(output->complete && output->outputTokensOwned);
+            CHECK(output->lineVA.size()==lines.size() && output->lineOrigins.size()==lines.size() && output->lineOriginSets.size()==lines.size());
+            bool returnRead=false;
+            for(const auto& token:output->tokenRanges) {
+                CHECK(token.line<lines.size() && token.byteOffset+token.byteLength<=output->text.size());
+                for(const auto& binding:token.values) if(binding.reads && binding.irValue) {
+                    CHECK(binding.valueId && binding.valueId<=output->values.size());
+                    if(token.line<lines.size() && lines[token.line].find("return ")!=std::string::npos)
+                        for(const auto& origin:token.origins) returnRead|=origin.valid && origin.va==0x3009;
+                }
+            }
+            CHECK(returnRead);
+        }
+        CHECK(lowPy.complete==lowC.complete);
+        if(g_fail)std::printf("--- levels LOW ---\n%s\n--- MID ---\n%s\n--- HIGH ---\n%s\n",lowC.text.c_str(),midC.text.c_str(),highC.text.c_str());
+    }
+
+    // ---- (7) B2 never substitutes an expression into an lvalue ---------------
+    // This is the lexer gate used by foldTempsPass. A sole identifier occurrence
+    // is eligible only when it is a read; assignment, compound/update, wrapped
+    // partial-register destinations, and address-taking all need real storage.
+    {
+        CHECK(DecompilerCanInlineIdentifierUse("return v1;", "v1"));
+        CHECK(DecompilerCanInlineIdentifierUse("sink(v1);", "v1"));
+        CHECK(DecompilerCanInlineIdentifierUse("x = v1;", "v1"));
+        CHECK(DecompilerCanInlineIdentifierUse("if (v1 == 0) {", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("v1 = b;", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("v1 += b;", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("v1 <<= 1;", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("v1++;", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("--v1;", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("(v1)++;", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("++(v1);", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("BYTE1(v1) = b;", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("sink(&v1);", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("sink(&(v1));", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("sink(\"v1\");", "v1"));
+        CHECK(!DecompilerCanInlineIdentifierUse("int v10;", "v1"));
     }
 
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }

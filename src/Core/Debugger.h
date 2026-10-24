@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -32,18 +33,42 @@
 #include <vector>
 
 #include "Cond.h"   // CondProgram (pre-compiled breakpoint conditions)
+#include "DebuggerWakePolicy.h"
 #include "AntiDebug.h"
 #include "AuthorizationWatch.h"
+#include "ActionCapture.h"
+#include "MemoryAccessCapture.h"
 #include "AttachImagePolicy.h"
 #include "DebugTargetIdentity.h"
+#include "DebuggerCommand.h"
+#include "DebuggerStepOff.h"
+#include "DebuggerParkedBreakpoint.h"
+#include "DebuggerTemporaryBreakpoint.h"
+#include "LiveCodeObservation.h"
+#include "LiveListingObservation.h"
+#include "DebuggerMemoryCommandPolicy.h"
+#include "ProcessMemoryOwnership.h"
+#include "RegisterState.h"
+#include "DebuggerCommands.h"
+#include "DebuggerExecutionSamples.h"
+#include "DebuggerHardwareMutation.h"
+#include "DebuggerMemoryMutation.h"
 #include "DllDebugPlan.h"
 #include "NetworkObservation.h"
 #include "TraceCoverage.h"
+#include "ReturnHistory.h"
 #include "GameMakerSession.h"
+#include "OwnedTask.h"
 
 namespace ds {
+struct OwnedModuleReadIdentity;
 
 class IDisassembler;
+struct NativeMemoryApi;
+struct NativeThreadControlApi;
+struct NativeRegisterApi;
+struct NativeExecutionSampleApi;
+struct NativeHardwareApi;
 
 enum class DbgState { Detached, Running, Paused, Terminated };
 
@@ -56,6 +81,9 @@ enum class DbgLifecycleCommand { None, Attach, Detach, Launch, LaunchDll };
 // borrowed after requestLaunch returns.
 struct DbgLaunchRequest {
     std::string executable;
+    // Ordinary EXE launches with normalizePeb and breakAtEntry=false hold the
+    // CREATE_PROCESS event before TLS, because clearing BeingDebugged may omit
+    // the loader's initial breakpoint. Entry/hosted/watch plans remain separate.
     bool breakAtEntry = true;
     bool containedJob = false;
     std::optional<AuthorizationWatchPlan> authorizationPlan;
@@ -67,6 +95,7 @@ struct DbgLifecycleSnapshot {
     DbgLifecycleCommand command = DbgLifecycleCommand::None;
     uint64_t requestId = 0;
     uint32_t requestedPid = 0;
+    uint64_t expectedCreationTime = 0; // optional FILETIME captured by the process picker
     DebugTargetIdentity target{}; // exact successful completion owner
     bool busy = false;
     bool completed = false;
@@ -85,11 +114,6 @@ struct NetCaptureLogStatus {
     std::string error;
 };
 
-struct Registers {
-    uint64_t rip = 0, rsp = 0, rbp = 0, rflags = 0;
-    uint64_t rax = 0, rbx = 0, rcx = 0, rdx = 0, rsi = 0, rdi = 0;
-    uint64_t r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0, r15 = 0;
-};
 
 // Ordered observations from an explicitly recorded native user-mode run. Each
 // row is the state BEFORE its instruction executes; the last row is the held
@@ -116,15 +140,24 @@ struct ExecutionHistorySnapshot {
 // AL are derived while the same lock protects the whole RAX value, preventing a
 // UI adapter from accidentally combining aliases from different stops.
 struct PausedRegisterSnapshot {
+    DebugPauseIdentity   pause;
     DebugTargetIdentity target{};
     uint32_t             tid = 0;
     bool                 is32 = false;
     Registers            regs;
     uint32_t             eax = 0;
     uint8_t              al = 0;
+    uint64_t             memoryObservationRevision = 0;
+    bool                 memoryMutationPending = false;
+    DebugThreadIdentity  thread; // exact captured native record; zero incarnation remains unknown
 };
 
-enum class HwKind { Execute, Write, ReadWrite };
+struct DebugMemoryObservation {
+    uint64_t revision = 0;
+    bool pending = false;
+    bool valid = false; // false also means a busy lock; callers must not reuse a prior cache hit
+};
+
 
 struct MemRegion {
     uint64_t base = 0, size = 0;
@@ -149,22 +182,16 @@ DbgRegionResult CollectMemoryRegions(uint64_t maximumAddress, const RegionQuery&
                                      size_t regionLimit = 100'000);
 }
 
-// One independently verified live-memory mutation.  Batch submission is used
-// by Memory Tools' freeze scheduler so scattered address-table rows share one
-// debugger wake-up while retaining per-row success/failure results.
-struct MemoryWriteSpan {
-    uint64_t address = 0;
-    std::vector<uint8_t> bytes;
-    // False limits the transaction to already-writable, non-executable pages.
-    // True permits a temporary page-protection change; executable writes still
-    // require a user-visible debugger pause.
-    bool allowProtectionChange = false;
-};
-
 struct ThreadInfo {
     uint32_t tid = 0;
     uint64_t rip = 0;
-    bool     suspended = false;   // user-frozen via suspendThread()
+    bool     suspended = false;   // owns exactly one user suspension increment
+    uint64_t incarnation = 0;
+    uint64_t suspensionLease = 0;
+    bool ripValid = false;
+    DebugThreadIdentity identity(DebugTargetIdentity target) const noexcept {
+        return {target, tid, incarnation};
+    }
 };
 
 struct SwBreakpointInfo {
@@ -176,6 +203,10 @@ struct SwBreakpointInfo {
     bool        armed = true; // false on install/re-arm failure or while stepped off a held breakpoint
     std::string error;        // asynchronous install/re-arm failure, when present
     bool        enabled = true; // analyst intent; false retains the breakpoint without owning a trap
+    DebugSoftwareBreakpointId id;
+    DebugBreakpointBinding binding{DebugBreakpointProcessAddress{}};
+    uint64_t configurationRevision = 0;
+    bool mappingRetired = false;
 };
 
 // One loaded module of the debuggee, tracked live from LOAD_DLL/UNLOAD_DLL
@@ -194,6 +225,10 @@ struct HwBreakpointInfo {
     uint64_t address = 0;
     HwKind   kind    = HwKind::Execute;
     uint8_t  size    = 1;    // 1/2/4/8 bytes (forced to 1 for Execute)
+    DebugHardwareBreakpointId id;
+    uint64_t configurationRevision = 0;
+    DebugBreakpointBinding binding{DebugBreakpointProcessAddress{}};
+    bool mappingRetired = false;
 };
 
 // One unwound call-stack frame, produced by the real DbgHelp StackWalk64 walk of
@@ -228,11 +263,13 @@ struct CheckedRunToSnapshot {
     DebugTargetIdentity target{};
     uint32_t tid = 0;
     uint64_t address = 0;
+    DebugPauseIdentity hitPause; // populated only after the actual native stop is captured
     std::string error;
 };
 
 namespace debugger_detail {
-struct LifecycleTestAccess; // target-free deterministic worker/lifetime regression fixture
+struct LifecycleTestAccess; // deterministic worker/lifetime regression fixture
+struct HeapInventoryEvidence;
 
 // Pure reconciliation model for abandoning a temporary software breakpoint.
 // A failed byte transition may release metadata only when another persistent
@@ -258,25 +295,49 @@ TempBreakpointCleanupDisposition ClassifyTempBreakpointCleanup(
 
 } // namespace debugger_detail
 
+enum class DebugProcessExitSource { None, DebugEvent, ProcessHandle };
+struct DebugProcessExitSnapshot {
+    // Source distinguishes a debug event from a signaled exact process handle.
+    // Neither observation identifies the terminating caller or explains why.
+    bool observed = false;
+    DebugTargetIdentity target;
+    uint32_t eventTid = 0;
+    uint32_t code = 0;
+    DebugProcessExitSource source = DebugProcessExitSource::None;
+    bool codeKnown = false;
+};
+
 struct DbgSnapshot {
     size_t traceOwnedSites = 0; // physical owners, including a failed older-generation restore
     DbgState                 state = DbgState::Detached;
     bool                     cleanupOnly = false; // only Retry Detach is allowed after incomplete cleanup
     uint32_t                 pid = 0, tid = 0;     // tid = active/displayed thread
     uint64_t                 sessionGeneration = 0; // changes on every successful attach/launch
+    uint64_t                 stopGeneration = 0; // advances on each new stop or displayed-thread switch
+    uint64_t                 controlEpoch = 0; // command authority, independent of display revision
+    uint64_t                 memoryObservationRevision = 0; // invalidates cached bytes even at the same native stop
+    uint64_t                 observationRevision = 0; // session-owned code/context observation
+    bool                     memoryMutationPending = false; // no prior cached memory observation is current
     Registers                regs;
+    bool                     registersValid = false; // current captured native pause, never retained/guessed values
     std::string              lastEvent = "idle";
+    // Survives cleanup and UI auto-detach; reset by the next successful session.
+    DebugProcessExitSnapshot processExit;
     // Retained until the next session; a later ordinary event cannot erase why
     // an execution mutation was refused. Revision identifies new failures.
     std::string              mutationError;
     uint64_t                 mutationErrorRevision = 0;
     std::vector<SwBreakpointInfo> breakpoints;     // software (0xCC), with conditions
     std::vector<HwBreakpointInfo> hwBreakpoints;   // DR0-DR3 (address + kind + size)
+    std::optional<DebugHardwareEventEvidence> hardwareEvent; // last held #DB, exact cause provenance
+    size_t retainedHardwareCauseThreads = 0; // bounded pending observations for this exact session/control
     std::vector<ThreadInfo>  threads;
     std::vector<CallStackFrame> frames;             // real StackWalk64 unwind of the active thread
     uint64_t stackRevision = 0;                    // changes for every attempted unwind
     uint32_t stackTid = 0;                         // exact context used by the unwind
     uint64_t stackRip = 0, stackRsp = 0, stackRbp = 0;
+    std::vector<ReturnObservation> returns; // bounded observed RET history for this session
+    std::vector<CallObservation> calls; // observed call instances and matched return links
     std::vector<DbgModule>   modules;               // live module list (LOAD/UNLOAD_DLL events)
     std::vector<std::string> debugOutput;           // OutputDebugString capture (bounded ring)
     uint32_t                 activeTid = 0;
@@ -296,16 +357,34 @@ struct DbgSnapshot {
     std::string              dllTargetPath;
     uint64_t                 dllTargetBase = 0;
     uint64_t                 dllTargetSize = 0;
+    uint64_t                 dllTargetLoadGeneration = 0; // minted by the matching LOAD_DLL event
     std::string              dllTargetLabel;  // armed targets or most recent target hit
     std::string              dllTargetError;  // planting/retargeting failure, if any
     CheckedRunToSnapshot     checkedRunTo;    // Authorization Trail one-shot lifecycle
     bool                     containedJob = false; // kill-on-close, one-process unpack containment
     AntiDebugSessionStats    antiDebug;       // opt-in concealment coverage/telemetry
     bool                     attached() const { return state != DbgState::Detached; }
+    DebugHeldStopIdentity heldStopIdentity() const {
+        if (state != DbgState::Paused || cleanupOnly) return {};
+        const uint32_t selected = activeTid ? activeTid : tid;
+        for (const auto& thread : threads) if (thread.tid == selected)
+            return {{{pid, sessionGeneration}, controlEpoch}, stopGeneration,
+                    thread.identity({pid, sessionGeneration})};
+        return {};
+    }
+    DebugPauseIdentity pauseIdentity() const {
+        if (state != DbgState::Paused || cleanupOnly || !registersValid) return {};
+        return {{pid, sessionGeneration}, controlEpoch, stopGeneration,
+                activeTid ? activeTid : tid, regs.rip};
+    }
 };
 
+namespace debugger_detail { struct AllocationFixtureAccess; class StepSuspensionOwner; }
+
 class Debugger {
+    friend struct AdaptiveUnpackUiTestAccess;
     friend struct debugger_detail::LifecycleTestAccess;
+    friend struct debugger_detail::AllocationFixtureAccess;
 public:
     Debugger();
     ~Debugger();
@@ -315,7 +394,7 @@ public:
     // UI lifecycle commands are bounded to one outstanding operation. Zero
     // means rejected (busy, stale identity, or invalid input). No join, Win32
     // attach, or cleanup executes on the caller. Poll completion by requestId.
-    uint64_t requestAttach(uint32_t pid);
+    uint64_t requestAttach(uint32_t pid, uint64_t expectedCreationTime = 0);
     uint64_t requestLaunch(DbgLaunchRequest request, std::string* error = nullptr);
     uint64_t requestLaunchDll(DllDebugLaunchPlan plan, std::string* error = nullptr);
     uint64_t requestDetach(DebugTargetIdentity expected = {});
@@ -342,161 +421,70 @@ public:
     bool detachForSession(DebugTargetIdentity expected);
 
     // Execution control (posted to the debug thread; return immediately).
-    void cont();
-    void stepInto();
-    void stepOver();
-    void stepOut();
     void pause();   // best-effort async break
-    bool continueForSession(DebugTargetIdentity expected);
-    bool stepIntoForSession(DebugTargetIdentity expected);
-    bool stepOverForSession(DebugTargetIdentity expected);
-    bool stepOutForSession(DebugTargetIdentity expected);
     bool pauseForSession(DebugTargetIdentity expected);
-    // Explicit opt-in from an exact native pause. Records one selected thread
-    // through bounded instruction steps; does not reverse or replay execution.
-    static constexpr size_t kExecutionHistoryMaxEntries = 10000;
-    bool recordExecutionPathForSession(DebugTargetIdentity expected, uint32_t expectedTid);
-    bool executionHistorySnapshotIfChanged(ExecutionHistorySnapshot& retained) const;
-    void runToCursor(uint64_t va);   // one-shot temp breakpoint, then continue
+    // Admission and retained completion share one bounded request identity.
+    DebugAdmission submit(DebugCommand request);
+    DebugAdmission submitTraceCoverage(DebugSessionAuthority, DebugBreakpointBinding, const std::vector<uint64_t>&, size_t limit=65536);
+    DebugAdmission submitObserverStop(DebugObserverOperation operation, DebugTargetIdentity expected, uint64_t expectedEpoch);
+    DebugAdmission submitNetworkObservation(bool start, DebugSessionAuthority expected);
+    DebugAdmission submitAuthorizationWatch(const AuthorizationWatchPlan&, DebugTargetIdentity, const AuthorizationWatchOptions&, uint64_t expectedEpoch);
+    DebugAdmission submitGameMakerNumeric(GmlPauseIdentity, uint64_t revision, uint32_t slot, std::string_view value);
 
-    // Checked counterpart for a live authorization experiment.  The request is
-    // accepted only for the exact paused PID/session/thread, an executable
-    // committed continuation byte, an idle command slot, and no conflicting
-    // debugger-owned breakpoint at that address.  requestToken must be the
-    // caller's non-zero monotonically changing experiment generation. Success
-    // means the validated one-shot request was queued; DbgSnapshot publishes
-    // its exact asynchronous Pending/Armed/Failed/Hit/Cancelled lifecycle.
-    bool runToCursorForSession(DebugTargetIdentity expected,
-                               uint32_t expectedTid,
-                               uint64_t runtimeContinuation,
-                               uint64_t requestToken,
-                               std::string* error = nullptr);
-    bool runToCursorForSession(DebugTargetIdentity expected, uint64_t va);
+    DebugCommandObservation observe(DebugCommandId id) const;
+    DebugMemoryObservation memoryObservationForPause(DebugPauseIdentity expected) const;
+    // Nonblocking exact held-stop byte observation, including failed register
+    // capture. It grants no execution/register/write authority and performs no I/O.
+    LiveCodeObservationState inspectLiveCodeObservation(const LiveCodeReadOwner& expected) const noexcept;
+    LiveCodeObservationState inspectLiveListingObservation(const LiveListingReadOwner& expected) const noexcept;
+    bool liveCodeObservationCurrent(const LiveCodeReadOwner& expected) const noexcept;
+    DebugCommandCancelResult cancel(DebugCommandId id);
+    // Runs a prepared, allocation-free FILE publication inline on its owner.
+    // The callback must not throw, block, perform native I/O or call Debugger.
+    // A successful claim reserves the native transaction until owner settlement.
+    DebugCommandError publishMemoryDecision(DebugCommandId id,
+        bool (*publish)(void*) noexcept, void* context);
+    static constexpr size_t kExecutionHistoryMaxEntries = 10000;
+    bool executionHistorySnapshotIfChanged(ExecutionHistorySnapshot& retained) const;
+
 
     // Execution coverage. The supplied basic-block starts are planted as an
     // invisible, bounded set of one-shot internal software breakpoints by the
-    // debug-event thread. Calls return immediately; snapshots are thread-safe.
-    void startTraceCoverage(const std::vector<uint64_t>& basicBlockStarts,
-                            size_t maxSites = 65536);
-    bool startTraceCoverageForSession(DebugTargetIdentity expected,
-                                      const std::vector<uint64_t>& basicBlockStarts,
-                                      size_t maxSites = 65536);
-    void stopTraceCoverage();
-    bool stopTraceCoverageForSession(DebugTargetIdentity expected);
+    // debug-event thread through submit/observe. Snapshots are thread-safe.
     void clearTraceCoverage();
     bool clearTraceCoverageForSession(DebugTargetIdentity expected);
     TraceCoverageSnapshot traceCoverageSnapshot() const;
     bool traceCoverageSnapshotIfChanged(TraceCoverageSnapshot& retained) const;
+
+    // Explicit bounded gameplay/action observation. Uses the existing event
+    // owner and exact instruction signatures; never writes analyst values.
+    bool startActionCapture(const ActionCapturePlan& plan, DebugTargetIdentity expected,
+                            std::string* error = nullptr);
+    bool stopActionCaptureForSession(DebugTargetIdentity expected);
+    bool actionCaptureSnapshotIfChanged(ActionCaptureReport& retained) const;
 
     // ---- authorization / remembered-access observation --------------------
     // Plans use main-image RVAs and are bound atomically to a PID + debugger
     // session generation. Attached starts reject stale identities. The optional
     // launch plan is prepared before CreateProcess and planted at the
     // CREATE_PROCESS_DEBUG_EVENT, before TLS callbacks or the PE entry execute.
-    bool startAuthorizationWatch(
-        const AuthorizationWatchPlan& plan, DebugTargetIdentity expected,
-        const AuthorizationWatchOptions& options = {}, std::string* error = nullptr);
-    void stopAuthorizationWatch();
     void clearAuthorizationWatch();
     AuthorizationWatchSnapshot authorizationWatchSnapshot();
 
-    // Pick which thread the snapshot's registers/stack follow (while paused).
-    void setActiveThread(uint32_t tid);
-    bool setActiveThreadForSession(DebugTargetIdentity expected, uint32_t tid);
     // Queue an unwind on the existing paused debug-event owner. The held event
     // remains paused; this never executes an instruction or calls DbgHelp on UI.
-    bool refreshCallStackForSession(DebugTargetIdentity expected, uint32_t expectedTid);
+    bool refreshCallStack(DebugHeldStopIdentity expected);
 
-    // Write the active thread's general-purpose registers (valid only while
-    // Paused). Get-modify-Set preserves the unmodeled context (segment/FP/debug).
-    // Returns false if not paused / no active thread. `setRegister` patches one
-    // GP register by lowercase name (e.g. "rax", "rip", "rflags").
-    bool setRegisters(const Registers& r);
-    bool setRegister(const std::string& name, uint64_t value);
-    // Identity-atomic register edit for UI state captured from one debugger
-    // frame. PID/generation validation, paused-state validation, thread-handle
-    // selection, context write, and snapshot publication share one mtx_ lock.
-    // The editor supplies both optional guards; they reject a draft after an
-    // active-thread or paused-RIP change, including a valid RIP of zero.
-    bool setRegisterForSession(uint32_t expectedPid,
-                               uint64_t expectedSessionGeneration,
-                               const std::string& name, uint64_t value,
-                               uint32_t expectedTid = 0,
-                               const uint64_t* expectedRip = nullptr);
+    // Scalar, text-buffer and checked accumulator mutations use the exact
+    // thread-incarnation DebugRegisterRequest family through submit/observe.
+    // Capture RIP/RAX and its EAX/AL aliases from the exact native pause.
+    DebugCommandResult readPausedRegistersForPause(DebugPauseIdentity expected,
+        PausedRegisterSnapshot& out);
 
-    // Capture RIP/RAX and its EAX/AL aliases only while the exact target and
-    // active thread remain paused.  This is intentionally narrower than the
-    // general snapshot(): a successful result is suitable as one observation
-    // for AuthorizationExperiment without inferring validity from zero values.
-    bool readPausedRegistersForSession(DebugTargetIdentity expected,
-                                       uint32_t expectedTid,
-                                       PausedRegisterSnapshot& out,
-                                       std::string* error = nullptr);
-
-    // Transactional accumulator edit for a live authorization experiment.
-    // Before writing, re-read the real paused context and require both RIP and
-    // the masked prior accumulator value to match the inert write proposal.
-    // The write is read back and returned as one coherent alias snapshot.  A
-    // failed verification attempts to restore the complete original context;
-    // when a final context can still be read, `observed` is populated even on
-    // false so the caller can retain recovery for a mutation that stuck.
-    bool setAccumulatorForSessionVerified(
-        DebugTargetIdentity expected,
-        uint32_t expectedTid,
-        uint64_t expectedRip,
-        uint64_t expectedAccumulator,
-        uint64_t accumulatorCompareMask,
-        uint64_t value,
-        PausedRegisterSnapshot& observed,
-        std::string* error = nullptr);
-    // Allocate a non-executable target buffer, copy `bytes`, and point one data
-    // GPR at it. The complete operation is valid only for the exact paused
-    // PID/session/thread captured by the register editor. Successful buffers
-    // become target-owned: a live detach deliberately leaves them mapped because
-    // the debuggee may have retained the pointer; process termination reclaims
-    // them, and explicit freeRemote/freeAllRemote remains available while paused.
-    // A supplied expectedRip is checked before target allocation or mutation.
-    bool setRegisterToBufferForSession(uint32_t expectedPid,
-                                       uint64_t expectedSessionGeneration,
-                                       uint32_t expectedTid,
-                                       const std::string& name,
-                                       const std::vector<uint8_t>& bytes,
-                                       uint64_t& remoteAddress,
-                                       std::string* error = nullptr,
-                                       const uint64_t* expectedRip = nullptr);
-
-    // Freeze / thaw a single thread (Suspend/ResumeThread). Frozen threads stay
-    // stopped across continues until thawed; all are auto-thawed on detach.
-    void suspendThread(uint32_t tid);
-    void resumeThread(uint32_t tid);
-    bool suspendThreadForSession(DebugTargetIdentity expected, uint32_t tid);
-    bool resumeThreadForSession(DebugTargetIdentity expected, uint32_t tid);
-    bool isThreadSuspended(uint32_t tid);
-
-    // Software breakpoint management (thread-safe). An optional condition
-    // expression (see Cond.h) is evaluated on hit; the debuggee only stops if
-    // it is true (or empty).
-    bool addBreakpoint(uint64_t va, const std::string& condition = "");
-    bool removeBreakpoint(uint64_t va);
-    bool addBreakpointForSession(DebugTargetIdentity expected, uint64_t va,
-                                 const std::string& condition = "");
-    bool removeBreakpointForSession(DebugTargetIdentity expected, uint64_t va);
-    // Pause/resume a retained software breakpoint. Success means queued against
-    // this exact session; snapshot enabled/error report the applied result.
-    bool setBreakpointEnabledForSession(DebugTargetIdentity expected, uint64_t va,
-                                         bool enabled);
-    bool hasBreakpoint(uint64_t va);
-    // Returns false without queuing any change when `condition` is malformed or
-    // names a register the breakpoint evaluator cannot resolve. Empty remains a
-    // valid unconditional condition.
-    bool setBreakpointCondition(uint64_t va, const std::string& condition);
-    bool setBreakpointConditionForSession(DebugTargetIdentity expected, uint64_t va,
-                                          const std::string& condition);
-    // Break only on every Nth (condition-true) hit; 0/1 = every hit. Evaluated
-    // next to the condition in the int3 handler; persisted with the breakpoint.
-    void setBreakpointEveryN(uint64_t va, uint32_t n);
-    bool setBreakpointEveryNForSession(DebugTargetIdentity expected, uint64_t va,
-                                       uint32_t n);
+    // Software breakpoint mutations use submit(DebugSoftwareBreakpointRequest)
+    // and exact per-row receipts. Conditions are validated before admission;
+    // enabled/every-N edits retain the installed ID and its counters.
+    bool hasBreakpoint(DebugTargetIdentity expected, RuntimeVA address);
 
     // ---- JVM-aware debugging (Java EXEs) ----
     // Arm a one-shot break on jvm.dll!JNI_CreateJavaVM when the VM module loads.
@@ -522,14 +510,10 @@ public:
     // WinHTTP/WinINet handle lineage. They are not exposed as user breakpoints;
     // an analyst breakpoint at the same address retains visible-stop priority.
     // Events and coverage are tagged with the debugger session generation.
-    void startNetworkObservation();
-    void stopNetworkObservation();
     NetworkObservation networkObservationSnapshot();
     NetworkProbeCoverage networkProbeCoverage();
     void clearNetworkObservation();
 
-    // Compatibility toggle name retained for the existing Connections tab.
-    void enableNetTap(bool on);
     bool netTapEnabled() const { return networkObservationWant_.load(); }
     // Accept an asynchronous open request. Check netCaptureLogStatus() for
     // completion/errors; all file operations are owned by the bounded writer.
@@ -539,14 +523,11 @@ public:
     bool netCaptureLogEnabled();
     std::string netCaptureLogPath();
 
-    // Hardware breakpoint management (DR0-DR3; up to 4). Execute kind uses a
-    // 1-byte length. Returns false if all 4 slots are in use (on add).
-    bool addHardwareBreakpoint(uint64_t va, HwKind kind = HwKind::Execute, uint8_t size = 1);
-    bool removeHardwareBreakpoint(uint64_t va);
-    bool addHardwareBreakpointForSession(DebugTargetIdentity expected, uint64_t va,
-                                         HwKind kind = HwKind::Execute, uint8_t size = 1);
-    bool removeHardwareBreakpointForSession(DebugTargetIdentity expected, uint64_t va);
-    bool hasHardwareBreakpoint(uint64_t va);
+    // Hardware breakpoint mutations use submit(DebugHardwareBreakpointRequest).
+    bool startMemoryAccessCaptureForSession(DebugTargetIdentity expected, uint64_t va,
+        uint8_t size, bool readWrite, std::string* error = nullptr);
+    bool stopMemoryAccessCaptureForSession(DebugTargetIdentity expected, uint64_t token);
+    MemoryAccessCaptureSnapshot memoryAccessCaptureSnapshot();
 
     // ---- opt-in anti-anti-debug policy ----
     // Configuration is intentionally session-atomic: set it while detached, then
@@ -557,85 +538,31 @@ public:
     AntiDebugPolicy antiDebugPolicy();
     AntiDebugCapabilityReport antiDebugCapabilityReport();
 
-    // Read / write debuggee memory (valid while attached).
-    size_t readMemory(uint64_t va, void* out, size_t n);
-    // Identity-checked counterpart for addresses owned by a scan/table from a
-    // captured target. The handle remains selected and locked through the read.
-    size_t readMemoryForSession(uint32_t expectedPid,
-                                uint64_t expectedSessionGeneration,
-                                uint64_t va, void* out, size_t n);
-    // Like readMemory but substitutes our own 0xCC software-breakpoint bytes back to
-    // the saved originals (mirrors decodeAt), so the live view / analysis decode the
-    // real instructions instead of int3. Use this for any live disassembly/string read.
-    size_t readMemoryMasked(uint64_t va, void* out, size_t n);
-    // Same breakpoint-masked read, but fail closed if PID/session changes at
-    // either the remote read or mask-application boundary.
-    size_t readMemoryMaskedForSession(uint32_t expectedPid,
-                                      uint64_t expectedSessionGeneration,
-                                      uint64_t va, void* out, size_t n);
-    size_t writeMemory(uint64_t va, const void* in, size_t n);
-    // Writes only when the currently published process handle still belongs to
-    // the caller's exact debugger session. Identity selection, validation, and
-    // WriteProcessMemory are one hProcMtx_ critical section, closing the
-    // snapshot-check / detach / reattach race for target-owned UI state.
-    size_t writeMemoryForSession(uint32_t expectedPid,
-                                 uint64_t expectedSessionGeneration,
-                                 uint64_t va, const void* in, size_t n,
-                                 bool allowProtectionChange = true);
-    // Queue a bounded set under one target-identity observation and wake the
-    // running debuggee only once. Each span still uses the normal transactional
-    // read/write/verify/rollback and breakpoint-byte preservation path. The
-    // returned vector mirrors `writes`; each element is bytes committed or 0.
-    std::vector<size_t> writeMemoryBatchForSession(
-        uint32_t expectedPid, uint64_t expectedSessionGeneration,
-        const std::vector<MemoryWriteSpan>& writes);
+    // Captured-target memory observation is the public boundary. Runtime address
+    // zero is valid; malformed or overflowing spans refuse before touching output
+    // or selecting a handle. Masked reads substitute only this owner's trap bytes.
+    size_t readMemory(DebugTargetIdentity expected, RuntimeVA address, std::span<uint8_t> output);
+    size_t readMemoryMasked(DebugTargetIdentity expected, RuntimeVA address, std::span<uint8_t> output);
+    // Bounded active-first observations of this captured target only. Running
+    // samples own balanced suspension increments; paused sampling copies only
+    // an actually captured current context. No observation is write authority.
+    DebugExecutionSamples sampleExecutionContexts(DebugTargetIdentity expected,
+        size_t maxThreads = kDebugExecutionSampleLimit);
 
-    // Briefly suspend live threads to sample their contexts while the debuggee is
-    // running. The singular form samples the active/display thread first; the
-    // plural form returns a bounded active-first set. Paused sessions return their
-    // already-coherent active-thread snapshot.
-    bool sampleExecutionContext(Registers& out);
-    std::vector<Registers> sampleExecutionContexts(size_t maxThreads = 32);
-
-    // Snapshot of committed memory regions (VirtualQueryEx walk).
-    std::vector<MemRegion> regions();
-    DbgRegionResult queryRegionsForSession(uint32_t expectedPid,
-                                           uint64_t expectedSessionGeneration);
-    // Identity-checked counterpart for scan jobs whose region map belongs to a
-    // captured debugger session. Selection, identity validation, and the
-    // VirtualQueryEx walk share hProcMtx_, so a detach/reattach cannot relabel a
-    // new target's address space with an old scan generation.
-    std::vector<MemRegion> regionsForSession(uint32_t expectedPid,
-                                             uint64_t expectedSessionGeneration);
+    // Captured-session committed-region walk with explicit completeness/error.
+    // Selection, identity validation and native I/O retain the original process
+    // handle; detach/reattach cannot relabel a replacement target's regions.
+    DbgRegionResult queryRegions(DebugTargetIdentity expected);
     // Focused live-module snapshot for long-lived memory-table resolution.
     // Unlike a render-frame snapshot, callers can refresh it on a background
     // freeze tick and fail closed after detach/reattach.
-    std::vector<DbgModule> modulesForSession(uint32_t expectedPid,
-                                             uint64_t expectedSessionGeneration);
+    std::vector<DbgModule> modules(DebugTargetIdentity expected);
+    // Allocation-free observation of an already captured module. No base/name
+    // lookup may replace its target, extent or event-minted incarnation.
+    bool moduleReadOwnerMatches(const OwnedModuleReadIdentity& expected,
+                                uint64_t memoryRevision = 0);
 
-    // Allocate executable (RWX) memory in the debuggee for F2 live hot-patch detours
-    // when no on-image code cave fits. These explicit mutations require Paused;
-    // tracked regions are also released by stopped-session detach cleanup.
-    uint64_t allocRemote(size_t n);
-    void     freeRemote(uint64_t addr);
-    void     freeAllRemote();
 
-    // Whole-process state snapshot / restore for F3 in-emulator path re-seeding: capture
-    // the active thread's registers + committed readable regions (each up to perRegionCap
-    // bytes), then restore them to rewind the process to that point. restore only while
-    // Paused. Best-effort (skips unreadable pages); writeMemory handles RO->RW toggling.
-    struct MemSnapshot {
-        Registers regs;
-        struct Block { uint64_t base = 0; std::vector<uint8_t> bytes; };
-        std::vector<Block> blocks;
-    };
-    bool takeSnapshot(MemSnapshot& out, size_t perRegionCap = (1u << 20));
-    bool restoreSnapshot(const MemSnapshot& snap);
-
-    // A transient borrowed debuggee HANDLE, or null. Callers that retain or use
-    // it outside one atomic observation must use duplicateProcessHandleForSession(); the
-    // debug thread may otherwise close and the OS may recycle the raw value.
-    void* processHandle() const { return hProcessShared_.load(); }
     // Returns an owned DuplicateHandle copy only when the currently published
     // process still belongs to `expected`, or null otherwise. Identity checking
     // and duplication share hProcMtx_, so a frame snapshot cannot accidentally
@@ -645,17 +572,24 @@ public:
     // Cheap identity check for already sampled display data. No process read or
     // handle duplication; publication and comparison share hProcMtx_.
     bool memorySessionMatches(DebugTargetIdentity expected);
+    // Validate a bounded display read against the exact snapshot it started
+    // from. A matching session alone cannot detect writes or same-RIP stops.
+    bool memoryObservationMatches(const DbgSnapshot& expected);
     uint64_t processCreationTimeForSession(DebugTargetIdentity expected);
 
     DbgSnapshot snapshot();
 
     // Built-in GML connection. File verification/extraction runs on a worker;
     // bootstrap, hooks, stop authentication and writes belong to the event loop.
+    // allowUnverified lets a signature-discovered (unpinned) adapter instrument
+    // the runner. Such a session is marked unverified and never gets numeric-edit
+    // authority. Default false keeps only exact pinned adapters.
     bool connectGameMaker(std::shared_ptr<const GameMakerArchive> archive,
         const std::string& archivePath, uint64_t archiveHash,
-        const std::vector<GmlSavedBreakpoint>& breakpoints, std::string& error);
+        const std::vector<GmlSavedBreakpoint>& breakpoints, std::string& error,
+        bool allowUnverified = false);
     GameMakerSessionSnapshot gameMakerSnapshot();
-    bool setGameMakerBreakpoints(uint64_t archiveHash,
+    bool setGameMakerBreakpoints(DebugTargetIdentity expectedTarget, uint64_t expectedGeneration, uint64_t archiveHash,
         const std::vector<GmlSavedBreakpoint>& breakpoints, std::string& error);
     bool gameMakerCommand(GmlControlCommand command, GmlPauseIdentity expected,
         std::string& error);
@@ -666,6 +600,17 @@ public:
     void disconnectGameMaker();
 
 private:
+    // Serialized event-owner compatibility only. External readers must retain
+    // a captured target and use the typed public overloads above.
+    size_t readMemory(uint64_t va, void* out, size_t n);
+    size_t readMemoryMasked(uint64_t va, void* out, size_t n);
+    // Legacy allocation mechanics have no product callers. Keep them private
+    // for native ownership/cleanup regression fixtures; product text buffers
+    // are allocated by their serialized exact-owner register commands.
+    uint64_t allocRemote(size_t n);
+    void     freeRemote(uint64_t addr);
+    void     freeAllRemote();
+
     enum class Cmd {
         None,
         ServiceWrites, // wake the paused debug thread without resuming its held event
@@ -691,26 +636,95 @@ private:
         // Non-zero only for the Authorization Trail checked RunTo API. It is
         // copied into the temp-breakpoint owner and its typed snapshot status.
         uint64_t checkedRunToToken = 0;
+        std::optional<DebugPauseIdentity> exactPause;
+        DebugCommandId commandId = 0;
+        DebugHeldStopIdentity stackRefresh; // never recaptured from an ambient TID
     };
+    bool stackRefreshCurrentLocked(const CommandEnvelope&) const;
 
-    // UI-originated target writes are immutable, epoch-tagged jobs. Only the
-    // debug-event thread performs Read/WriteProcessMemory, while it owns a
-    // stopped debug event. The per-request condition variable gives callers a
-    // bounded synchronous API without exposing a borrowed process HANDLE.
-    struct MemoryWriteRequest {
-        uint64_t epoch = 0;
-        DebugTargetIdentity identity{};
-        DbgState submittedState = DbgState::Detached;
+    enum class MemoryShadowKind { User, Trace, Dll, Network, NetworkReturn, Authorization, AuthorizationReturn };
+    struct MemoryShadowEdit {
+        MemoryShadowKind kind;
         uint64_t address = 0;
-        std::vector<uint8_t> bytes;
-        bool allowProtectionChange = true;
-
-        std::mutex completionMtx;
-        std::condition_variable completionCv;
-        bool cancelRequested = false;
-        bool done = false;
-        size_t result = 0;
+        uint8_t before = 0, after = 0, logicalBefore = 0;
+        size_t spanIndex = 0;
+        bool physicalTrap = false;
     };
+    struct MemoryCommandWork {
+        DebugCommandId id = 0;
+        DebugMemoryWriteRequest request;
+        size_t payloadBytes = 0, nextSpan = 0, preparedBegin = 0, preparedCount = 0;
+        std::shared_ptr<DebugMemoryWriteReport> report;
+        std::optional<debugger_detail::ProvisionalMemoryDecision> decision;
+        std::vector<std::vector<uint8_t>> physical, expectedPhysical;
+        std::vector<MemoryShadowEdit> shadows;
+        bool cancelRequested = false, retirementRequested = false, nativePrepared = false, rollbackRequired = false, authorityLost = false;
+        DebugCommandError error = DebugCommandError::None;
+    };
+
+    struct ObserverCommandWork {
+        DebugCommandId id=0;
+        DebugObserverRequest request;
+        struct Module {uint64_t base=0,size=0,generation=0;};
+        std::vector<Module> modules; // only mappings containing submitted trace sites; at most 4096
+        bool executing=false, cancel=false, retired=false;
+        DebugCommandError error=DebugCommandError::None;
+    };
+    std::array<std::shared_ptr<ObserverCommandWork>,kDebugObserverFamilyCount> observerCommands_{};
+    DebugAdmission admitObserver(DebugObserverRequest request);
+    bool observerCommandsBlockLocked() const { for(const auto& work:observerCommands_)if(work)return true;return false; }
+    void prepareObserverCommand(size_t family);
+    void finishObserverCommand(size_t family);
+    void retireObserverCommandsLocked();
+    void releaseObserverCommandsLocked(bool exited);
+    DebugCommandCancelResult cancelObserverCommandLocked(DebugCommandId id, bool retire);
+    DebugAdmission admitGmlNumeric(const DebugGmlNumericRequest& request);
+    DebugCommandCancelResult cancelGmlNumericLocked(DebugCommandId id, bool retire);
+    void retireGmlNumericLocked();
+    bool gmlNumericCommandsBlockLocked() const;
+    bool gmlNumericRepairPendingLocked() const;
+    bool repairGmlNumericLocked(bool exited=false);
+    DebugAdmission admitThread(const DebugThreadRequest& request);
+    DebugCommandError validateThreadRequestLocked(const DebugThreadRequest& request) const;
+    DebugHeldStopIdentity heldStopIdentityLocked() const;
+    void serviceThreadCommands(uint64_t controlEpoch, const NativeThreadControlApi* api = nullptr);
+    DebugCommandCancelResult cancelThreadCommandLocked(DebugCommandId id, bool retire);
+    void retireThreadCommandsLocked();
+    void beginTargetCommandTeardownLocked();
+    void retireThreadIncarnationLocked(DebugThreadIdentity thread);
+    bool threadCommandsBlockLocked() const { return pendingThreadCommandCount_ != 0; }
+    DebugAdmission admitMemory(DebugMemoryWriteRequest request);
+    DebugCommandError validateMemoryAuthorityLocked(const DebugMemoryWriteRequest& request, bool readContext);
+    bool memoryCommandsBlockLocked() const;
+    bool otherMutationCommandsBlockLocked() const {
+        return memoryCommandsBlockLocked() || softwareBreakpointCommandsBlockLocked() || registerCommandsBlockLocked() || executionSamples_ || hardwareCommandsBlockLocked();
+    }
+    bool mutationCommandsBlockLocked() const {
+        return otherMutationCommandsBlockLocked() || observerCommandsBlockLocked() || gmlNumericCommandsBlockLocked();
+    }
+    struct RegisterCommandWork;
+    std::shared_ptr<RegisterCommandWork> pendingRegisterCommand_, activeRegisterCommand_;
+    DebugAdmission admitRegister(DebugRegisterRequest request);
+    DebugCommandError validateRegisterAuthorityLocked(const DebugRegisterRequest& request) const;
+    bool registerCommandsBlockLocked() const { return pendingRegisterCommand_ || activeRegisterCommand_; }
+    struct ExecutionSampleWork;
+    std::unique_ptr<ExecutionSampleWork> executionSamples_;
+    DebugExecutionSamples sampleExecutionContextsImpl(DebugTargetIdentity expected,
+        size_t maxThreads, const NativeExecutionSampleApi& native);
+    bool reconcileExecutionSamples();
+    void serviceRegisterCommands(uint64_t controlEpoch, bool eventHeld = true, const NativeRegisterApi* api = nullptr);
+    DebugCommandCancelResult cancelRegisterCommandLocked(DebugCommandId id, bool retire);
+    void retireRegisterCommandsLocked();
+    void retireRegisterThreadLocked(DebugThreadIdentity thread);
+    bool finishRegisterCommandLocked(DebugCommandOutcome outcome, DebugCommandError error);
+    bool pendingMemoryConflictsLocked() const;
+    DebugCommandError prepareMemoryShadowLocked(MemoryCommandWork& work, size_t first, size_t count, size_t& failedRow);
+    bool validateMemoryShadowLocked(const MemoryCommandWork& work) const noexcept;
+    void commitMemoryShadowLocked(const MemoryCommandWork& work) noexcept;
+    void finishMemoryCommandLocked(const std::shared_ptr<MemoryCommandWork>& work, DebugCommandOutcome outcome);
+    DebugCommandCancelResult cancelMemoryCommandLocked(DebugCommandId id, bool retire);
+    void retireMemoryCommandsLocked();
+    void serviceMemoryCommands(uint64_t controlEpoch, const NativeMemoryApi* api = nullptr);
 
     void   threadEntry(uint32_t pid, bool launch, std::wstring applicationPath,
                        std::wstring commandLine, bool breakAtEntry,
@@ -725,40 +739,62 @@ private:
     bool   waitForStartup(std::string& err);
     void   lifecycleWorkerLoop();
     void   captureContext(uint32_t tid);
+    void   hideProcessHandleForCleanup(); // retains allocation-ledger identity until verified close
+    void   publishRegisterContextLocked(uint32_t tid, const Registers& registers);
+    bool   registerContextCurrentLocked() const;
+    void   enterPausedStateLocked(); // caller owns mtx_; advances exact stop identity
+    void   completeCheckedRunToHitLocked();
     void   resetExecutionHistoryLocked(); // caller owns mtx_
     void   finishExecutionHistoryLocked(std::string status); // caller owns mtx_
     void   applyContext(uint32_t tid);
     CommandEnvelope waitForCommand(uint64_t controlEpoch); // blocks until an epoch-valid UI command
-    void   postCommand(Cmd c, uint64_t argument = 0);
-    bool   postCommandForSession(Cmd c, uint64_t argument,
-                                 DebugTargetIdentity expected);
-    void   requestTraceSyncBreak(DebugTargetIdentity expected = {});
+    DebugAdmission admitExecution(const DebugCommand& request, const DebugExecutionRequest& execution);
+    DebugAdmission admitRecording(const DebugCommand& request, DebugPauseIdentity expected);
+    DebugAdmission admitRunTo(const DebugCommand& request, DebugPauseIdentity expected, RuntimeVA destination);
+    void executionResumedLocked();
+    void completeExecutionPauseLocked(bool completedStep);
+    void finishExecutionFailuresLocked(bool localRecoveryRequired);
+    void rejectExecutionCommand(const CommandEnvelope& command, DebugCommandError error,
+                                std::string detail);
+    void setLifecycleCommandPending(bool pending);
+    bool executionDispatchBusyLocked() const;
+    DebugPauseState pauseStateLocked() const; // caller owns mtx_
+    DebugCommandError validateCommandPauseLocked(const CommandEnvelope& command,
+        std::optional<uint64_t> observedRip = {}) const; // caller owns mtx_
+    DebugCommandError revalidateReservedCommandLocked(const CommandEnvelope& command,
+        uint32_t observedTid, const Registers& observed); // retained-event owner, caller owns mtx_
+    bool   requestTraceSyncBreak(DebugTargetIdentity expected = {}, bool userPause = false);
     void   refreshThreadList();           // debug thread: rebuild thread list + rips
     void   unwindStack(uint32_t tid);     // debug thread: DbgHelp StackWalk64 -> frames_
     bool   evalConditionFor(uint64_t addr, uint32_t tid); // debug thread
 
     bool   writeByte(uint64_t va, uint8_t b, uint8_t* prev);
-    size_t writeMemoryOwned(std::optional<DebugTargetIdentity> expected,
-                            uint64_t va, const void* in, size_t n,
-                            bool allowProtectionChange = true);
-    void   servicePendingWrites(uint64_t controlEpoch); // debug-event thread only
-    void   performMemoryWrite(const std::shared_ptr<MemoryWriteRequest>& request,
-                              uint64_t controlEpoch);    // completes request
-    void   cancelPendingWritesLocked();                  // caller owns mtx_
     void   serviceGameMaker(bool eventHeld); // event owner; never waits for a target thread
     bool   acceptGameMakerException(uint32_t code, bool firstChance, uint32_t tid,
         uint32_t parameterCount, const uint64_t* parameters);
     bool   resumeGameMakerOwned(GmlControlCommand command);
     void   invalidateGameMakerPause();
     void   cleanupGameMakerOwned(bool alive);
+    void   retireGameMakerSessionLocked() noexcept;
+    void   reapGameMakerPreparation(bool closing = false);
     bool   gameMakerOwnsRangeLocked(uint64_t address, uint64_t size) const;
     bool   gameMakerBreakpointConflictLocked(uint64_t address, uint64_t size) const;
     void   transitionCheckedRunToLocked(CheckedRunToState state,
                                         std::string error = {});
     void   cancelCheckedRunToLocked(std::string error);
+    void   failCheckedRunToLocked(std::string error);
     bool   armBreakpoint(uint64_t va);
     bool   disarmBreakpoint(uint64_t va);
     bool   disarmAuthorizationBreakpoint(uint64_t va);
+    bool   startAuthorizationWatchImpl(const AuthorizationWatchPlan& plan,
+        DebugTargetIdentity expected, const AuthorizationWatchOptions& options,
+        std::string* error, bool actionBackend);
+    void   serviceActionCapture(bool eventHeld);
+    void   actionCaptureProbe(uint64_t va, uint32_t tid, bool canCompleteWrite);
+    void   completeActionCaptureWrite(uint64_t va, uint32_t tid);
+    uint64_t captureActionHardwareHits(uint64_t dr6, uint32_t tid);
+    void   finishActionCaptureLocked(const char* reason, bool complete);
+    void   retireActionCaptureEvidenceLocked(const char* reason);
     bool   rearmAuthorizationBreakpoint(uint64_t va);
     bool   disarmAuthorizationReturn(uint64_t va);
     bool   rearmAuthorizationReturn(uint64_t va);
@@ -776,9 +812,13 @@ private:
     // (Eip->rip, Esp->rsp, ..., Edi->rdi; r8-r15 stay 0), so the rest of the engine
     // and the UI keep working unchanged. hThread is a raw HANDLE.
     bool     ctxReadFull(void* hThread, Registers& out);
+    static bool ctxReadFullForBitness(void* hThread, bool is32, Registers& out);
     bool     ctxWriteFull(void* hThread, const Registers& r);   // get-modify-set
     uint64_t ctxReadRip(void* hThread);
     bool     ctxSetRip(void* hThread, uint64_t rip);
+    std::optional<bool> deferSuspendedBreakpointPeer(uint32_t tid, uint64_t address,
+        bool firstChance, const debugger_detail::BreakpointStepOff& stepOff,
+        const debugger_detail::StepSuspensionOwner& suspensions);
     bool     retryPendingInstructionRewinds(); // event owner, before accepting execution
     struct InstructionRewind { void* thread = nullptr; uint64_t address = 0; };
     std::unordered_map<uint32_t, InstructionRewind> pendingInstructionRewinds_; // mtx_
@@ -789,10 +829,81 @@ private:
     StepDecode decodeAt(uint64_t va);
 
     // Hardware-breakpoint helpers (debug thread).
+    struct HwSlot {
+        bool used = false; uint64_t addr = 0; HwKind kind = HwKind::Execute; uint8_t size = 1; bool actionOwner = false;
+        DebugHardwareBreakpointId id;
+        uint64_t configurationRevision = 0;
+        DebugBreakpointBinding binding{DebugBreakpointProcessAddress{}};
+        bool mappingRetired = false;
+    };
+    using HardwareSlots = std::array<HwSlot,4>;
+    struct HardwareCauseLedger {
+        struct Entry { DebugHardwareCause cause; bool occupied=false, active=false; };
+        std::array<Entry,kDebugHardwareThreadLimit> rows{};
+    };
+    struct HardwareMutationWork;
+    struct HardwareEventClearWork {
+        NativeHardwareApi native;
+        DebugSessionAuthority session;
+        DebugThreadIdentity thread;
+        uint64_t eventSequence = 0, stopGeneration = 0;
+        void* process = nullptr;
+        void* handle = nullptr;
+        debugger_detail::HardwareContext captured;
+        DebugHardwareEventEvidence evidence;
+        bool capturedValid = false, deferred = false;
+        ~HardwareEventClearWork() {
+            if(handle)native.close(handle);
+            if(process)native.close(process);
+        }
+    };
+    struct HardwareCommandWork {
+        DebugCommandId id = 0;
+        DebugHardwareBreakpointRequest request;
+        std::shared_ptr<DebugHardwareBreakpointReport> report;
+        bool retired = false;
+        uint64_t captureToken = 0;
+    };
+    struct HardwareRequiredConfiguration {
+        DebugSessionAuthority session;
+        HardwareSlots desired;
+        std::optional<DebugThreadIdentity> only;
+        NativeHardwareApi native;
+    };
+    DebugAdmission admitHardwareBreakpoint(const DebugHardwareBreakpointRequest& request,
+        bool captureStart = false, uint64_t captureStop = 0);
+    void completeMemoryAccessHardwareLocked(const HardwareCommandWork& work,
+        DebugCommandOutcome outcome, DebugCommandError error);
+    void captureMemoryAccessHit(uint32_t tid, uint64_t validatedSlots);
+    void captureMemoryAccessStep(uint32_t tid);
+    void captureMemoryAccessCaller(uint32_t tid);
+    MemoryAccessValue readMemoryAccessValue(uint64_t address, uint8_t size);
+    DebugCommandError validateHardwareAuthorityLocked(const DebugHardwareBreakpointRequest& request) const;
+    DebugCommandError validateHardwareSpecificationLocked(const DebugHardwareBreakpointSpec& specification) const;
+    DebugCommandCancelResult cancelHardwareBreakpointLocked(DebugCommandId id, bool retire);
+    void retireHardwareBreakpointCommandsLocked();
+    void serviceHardwareBreakpointCommands(uint64_t controlEpoch, const NativeHardwareApi* native = nullptr, bool eventHeld = true);
+    bool hardwareCommandsBlockLocked() const { return pendingHardwareCommandCount_ || activeHardwareCommand_ || hardwareMutation_ || requiredHardware_ || hardwareEventClear_; }
+    bool applyHardwareConfigurationLocked(const HardwareSlots& desired, bool required,
+        std::optional<DebugThreadIdentity> only, DebugCommandError& error,
+        DebugHardwareBreakpointReport* report = nullptr, const NativeHardwareApi* native = nullptr);
+    bool reconcileHardwareLocked(DebugCommandError& error, DebugHardwareBreakpointReport* report = nullptr);
+    bool reconcileHardwareEventClearLocked(bool eventHeld = true);
+    bool settleHardwareCommandRepairLocked();
+    void retireHardwareModuleLocked(DebugBreakpointModule module) noexcept;
+    bool clearHardwareForCleanup(const NativeHardwareApi* native = nullptr);
+    DebugHardwareCause captureHardwareCauseLocked(DebugThreadIdentity thread,
+        const debugger_detail::HardwareContext& context) const noexcept;
+    bool prepareHardwareCausesLocked(HardwareMutationWork& work, DebugCommandError& error);
+    void transferHardwareCauseLocked(HardwareMutationWork& work, void* handle) noexcept;
+    void consumeHardwareCauseLocked(DebugThreadIdentity thread,
+        const debugger_detail::HardwareContext& context, DebugHardwareEventEvidence& evidence, bool consume = true) noexcept;
+    bool retireHardwareCauseAtOtherEventLocked(DebugThreadIdentity thread) noexcept;
+    void retireHardwareCausesLocked(std::optional<DebugThreadIdentity> thread = {}) noexcept;
+    std::optional<DebugThreadIdentity> hardwareThreadIdentityLocked(void* handle) const noexcept;
     bool   applyHwToThread(void* hThread);
     bool   applyHwAllThreads();
-    void   applyPendingHardwareBreakpoints();
-    bool   readDr6Clear(uint32_t tid, uint64_t& dr6);
+    bool   readDr6Clear(uint32_t tid, uint64_t& dr6, DebugHardwareEventEvidence& evidence, const NativeHardwareApi* native = nullptr);
 
     enum class AntiTrapKind : uint8_t {
         QueryProcess, QuerySystem, QueryThread, SetThread, CloseHandle,
@@ -809,7 +920,8 @@ private:
     bool   installAntiTrap(uint64_t va, AntiTrapKind kind, uint8_t instructionLength,
                            uint64_t ownerImageBase, uint64_t ownerImageSize);
     bool   handleAntiTrap(uint64_t va, uint32_t tid);
-    bool   normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning = false);
+    bool   normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning = false,
+                    const debugger_detail::HeapInventoryEvidence* heapInventory = nullptr);
     bool   verifyAntiDebugSyntheticReturns();
     void   armAntiDebugForImage(uint64_t base, uint64_t size, bool mainImage,
                                 const std::string& moduleName,
@@ -850,24 +962,80 @@ private:
     std::atomic<bool>  startupDone_{false};
     std::atomic<bool>  breakRequested_{false};   // UI pressed Pause -> break into user code
     std::atomic<bool>  traceSyncBreakRequested_{false}; // coalesced target-mutation DebugBreakProcess wake-up
+    std::atomic<bool>  retiredWakeVisibility_{false}; // one unmatched INT3 remains visible after lost wake proof; never authorizes consumption
+    uint64_t internalWakeRequest_ = 0; // mtx_; monotonically increasing within exact control owner
+    struct InternalWakeExports {
+        debugger_detail::DebugWakeExport start, breakpoint;
+    };
+    std::array<InternalWakeExports,2> internalWakeExports_{}; // native and WOW64 system ntdll
+    std::array<debugger_detail::DebugWakeWitness,4> internalWakeThreads_{};
+    void rememberInternalWakeModule(const DbgModule& module, bool trustedPath);
+    void captureInternalWakeThread(uint32_t tid, RuntimeVA start);
+    bool consumeInternalWake(uint32_t tid, RuntimeVA address, bool firstChance);
+    bool retireInternalWakeThreadLocked(DebugThreadIdentity thread);
+    bool retireInternalWakeModuleLocked(uint64_t base);
     std::string        startupErr_;
     bool               initialProcessEventReady_ = false; // mtx_: bitness/main module published
+    // Friend-only regression sequencing, set before launch. Empty in production;
+    // the event owner moves/calls it once without holding a debugger lock.
+    std::function<void()> initialBreakpointTestBarrier_;
+    std::function<void()> initialBreakpointContinueTestBarrier_;
+    // Friend-only missing-delivery regression, set before startup. Consumes one
+    // real exit event only after successful acknowledgement; false in production.
+    bool omitNextExitEventForTest_ = false;
+    uint8_t failDebugHandleDuplicationForTest_ = 0; // process / initial thread / new thread
 
     // Shared state (guarded by mtx_).
     mutable std::mutex               mtx_;
     std::condition_variable          cmdCv_;
     CommandEnvelope                  pendingCommand_{};
+    DebugCommandJournal              commandJournal_;
+    DebugCommandId                   activeExecutionCommand_ = 0;
+    bool                             lifecycleCommandPending_ = false; // guarded by mtx_
+    DebugCommandOutcome              recordingEndOutcome_ = DebugCommandOutcome::Interrupted;
     uint64_t                         controlEpoch_ = 0; // invalidates commands/mutations at each session boundary
-    std::deque<std::shared_ptr<MemoryWriteRequest>> pendingWrites_;
-    std::shared_ptr<MemoryWriteRequest> activeWrite_;
-    size_t                           pendingWriteBytes_ = 0;
+    std::deque<std::shared_ptr<MemoryCommandWork>> pendingMemoryCommands_;
+    std::shared_ptr<MemoryCommandWork> activeMemoryCommand_;
+    size_t memoryCommandBytes_ = 0;
+    bool nativeWriteRecoveryPending_ = false; // owner publishes under mtx_; also gates mapping changes
+    uint64_t memoryObservationRevision_ = 1;
+    size_t nativeMemoryMutationDepth_ = 0;
+    void advanceMemoryObservationLocked() noexcept {
+        if (++memoryObservationRevision_ == 0) ++memoryObservationRevision_;
+    }
+    bool memoryMutationPendingLocked() const noexcept { return observerCommandsBlockLocked() || gmlNumericCommandsBlockLocked() || activeMemoryCommand_ || activeSoftwareBreakpointCommand_ || registerCommandsBlockLocked() || nativeWriteRecoveryPending_ || nativeMemoryMutationDepth_; }
+    struct MemoryObservationEditLocked {
+        Debugger& owner;
+        bool active = true;
+        explicit MemoryObservationEditLocked(Debugger& debugger) noexcept : owner(debugger) {
+            ++owner.nativeMemoryMutationDepth_; owner.advanceMemoryObservationLocked();
+        }
+        void finish() noexcept {
+            if (!active) return;
+            active = false; --owner.nativeMemoryMutationDepth_; owner.advanceMemoryObservationLocked();
+        }
+        ~MemoryObservationEditLocked() { finish(); }
+        MemoryObservationEditLocked(const MemoryObservationEditLocked&) = delete;
+        MemoryObservationEditLocked& operator=(const MemoryObservationEditLocked&) = delete;
+    }; // mtx_ must remain held for this scope
+    NativeDebugMemoryOwner nativeMemoryOwner_; // original process ownership, retained through failed cleanup
     DbgState                         state_   = DbgState::Detached;
+    uint64_t                         stopGeneration_ = 0;
     uint32_t                         pid_ = 0, tid_ = 0;
     uint64_t                         sessionGeneration_ = 0;
+    uint64_t                         observationRevision_ = 0;
+    void advanceObservationLocked() {
+        ++observationRevision_;
+        if (!observationRevision_) ++observationRevision_;
+    }
     ExecutionHistorySnapshot         executionHistory_; // guarded by mtx_
+    ReturnHistory                    returnHistory_; // guarded by mtx_; debug owner records
     uint32_t                         activeTid_ = 0;
     Registers                        regs_;
+    DebugPauseIdentity               registersOwner_; // absent after an unknown/failed capture
+    uint64_t                        checkedRunToHitPending_ = 0;
     std::string                      lastEvent_ = "idle";
+    DebugProcessExitSnapshot         processExit_; // guarded by mtx_; retained through detach
     std::string                      mutationError_; // guarded by mtx_
     uint64_t                         mutationErrorRevision_ = 0;
     std::string                      executionFailure_; // debug-event owner only
@@ -879,6 +1047,12 @@ private:
     bool                             nativeDebugObjectOwned_ = false; // event owner, checked native detach boundary
     bool                             hardwareReconciliationRequired_ = false; // event owner; never resume unknown DR state
     std::shared_ptr<GameMakerSession> gmlSession_; // native fields used only on event thread
+    // At most one active/retired preparation. Reconnect refuses while a retired
+    // job is unfinished; only an outside-lock reaper may consume/join it.
+    std::shared_ptr<GameMakerSession> gmlRetiredPreparation_;
+    bool gmlPreparationReaping_ = false;
+    std::string gmlRetiredPreparationError_;
+    detail::OwnedTaskHooks gmlPreparationHooks_; // private per-instance fixture seam
     GameMakerSessionSnapshot          gmlSnapshot_; // mtx_ protects publications and requests
     uint64_t                         gmlGeneration_ = 0;
     std::vector<std::pair<uint64_t, uint64_t>> gmlOwnedRanges_;
@@ -886,12 +1060,24 @@ private:
     uint64_t                         checkedRunToRevision_ = 0;
     bool                             containedJob_ = false;
     std::vector<ThreadInfo>          threadList_;        // guarded snapshot for UI
-    std::vector<std::pair<uint32_t, void*>> threadHandles_; // guarded tid -> HANDLE
+    struct ThreadHandleRecord {
+        uint32_t first = 0;
+        void* second = nullptr;
+        uint64_t incarnation = 0;
+        uint64_t suspensionLease = 0, lastReleasedSuspension = 0;
+    };
+    std::vector<ThreadHandleRecord> threadHandles_; // mtx_: exact event-owned handles
+    uint64_t nextThreadIncarnation_ = 0, nextSuspensionLease_ = 0; // never reset
+    std::array<DebugCommandId, DebugCommandJournal::capacity> pendingThreadCommands_{};
+    size_t pendingThreadCommandCount_ = 0;
     std::vector<CallStackFrame>      frames_;            // guarded: last StackWalk64 unwind
     uint64_t stackRevision_ = 0;
     uint32_t stackTid_ = 0;
     uint64_t stackRip_ = 0, stackRsp_ = 0, stackRbp_ = 0;
     void retireCallStackLocked() {
+        // These callers retire a memory/context/module observation. Publishing
+        // a new unwind alone does not change the code observation revision.
+        advanceObservationLocked();
         frames_.clear(); stackTid_ = 0;
         ++stackRevision_;
         if (!stackRevision_) ++stackRevision_;
@@ -903,33 +1089,69 @@ private:
                   uint32_t everyN = 0;                  // stop on every Nth hit (0/1 = every)
                   bool     ownsByte = true;             // false when an anti-debug trap owns the shared int3
                   bool     armed = true;
-                  std::string error; };
+                  std::string error;
+                  DebugSoftwareBreakpointId id;
+                  DebugBreakpointBinding binding{DebugBreakpointProcessAddress{}};
+                  uint64_t configurationRevision = 0;
+                  bool originalKnown = false, mappingRetired = false, enabledIntent = true; };
+    struct SoftwareBreakpointWork {
+        DebugCommandId id = 0;
+        DebugSoftwareBreakpointRequest request;
+        std::shared_ptr<DebugSoftwareBreakpointReport> report;
+        std::array<CondProgram,kDebugSoftwareBreakpointMaxRows> conditions;
+        size_t payloadBytes = 0, nextRow = 0;
+        bool cancelRequested = false, retireRequested = false;
+        DebugSoftwareBreakpointEffect recoveredEffect = DebugSoftwareBreakpointEffect::Unchanged;
+    };
+    std::array<std::unique_ptr<SoftwareBreakpointWork>,DebugCommandJournal::capacity> pendingSoftwareBreakpointCommands_{};
+    size_t pendingSoftwareBreakpointCount_ = 0, pendingSoftwareBreakpointRows_ = 0, pendingSoftwareBreakpointBytes_ = 0;
+    std::unique_ptr<SoftwareBreakpointWork> activeSoftwareBreakpointCommand_;
+    DebugAdmission admitSoftwareBreakpoint(DebugSoftwareBreakpointRequest request);
+    DebugCommandError validateSoftwareBreakpointAuthorityLocked(const DebugSoftwareBreakpointRequest& request) const;
+    DebugCommandCancelResult cancelSoftwareBreakpointCommandLocked(DebugCommandId id, bool retire);
+    void retireSoftwareBreakpointCommandsLocked();
+    bool softwareBreakpointCommandsBlockLocked() const {
+        return activeSoftwareBreakpointCommand_ || pendingSoftwareBreakpointCount_;
+    }
     std::unordered_map<uint64_t, SwBp> bps_;            // va -> {original byte, condition, compiled}
     // Disabled records retain conditions/counters but own no displaced byte.
     // Keeping these outside bps_ prevents masking reads, detachment restoration,
     // or internal-hook priority from treating an inactive record as an INT3.
     std::unordered_map<uint64_t, SwBp> disabledBps_;
-    // Bounded, oldest-first diagnostics only: failed installations never own a
-    // byte, enter bpAddrs_, mask a read, or take priority over internal hooks.
-    // Guarded by mtx_; exposed through the existing armed/error snapshot fields.
-    static constexpr size_t kMaxFailedBreakpointInstalls = 4096;
-    std::deque<SwBreakpointInfo> failedBpInstalls_;
-    void clearBreakpointInstallFailureLocked(uint64_t va);
+    std::unordered_map<uint64_t, SwBp> failedSoftwareBps_; // exact-ID failed/retired records; never mask reads or own a trap
+    using ReArmOwner = debugger_detail::BreakpointRearmOwner;
+    struct DisabledSoftwareBreakpointHit {
+        RuntimeVA address;
+        DebugSoftwareBreakpointId breakpoint;
+        DebugThreadIdentity thread;
+        DebugBreakpointBinding binding{DebugBreakpointProcessAddress{}};
+    };
+    using DisabledSoftwareBreakpointHits = std::unordered_map<uint32_t,DisabledSoftwareBreakpointHit>;
+    struct SoftwareBreakpointEventState {
+        debugger_detail::ParkedBreakpointState& parked;
+        debugger_detail::BreakpointStepOff& stepOff;
+        debugger_detail::DeferredBreakpointRearm& temporaryRearm;
+        const debugger_detail::TemporaryBreakpointState& temporary;
+        bool& transitionFailed;
+        DisabledSoftwareBreakpointHits& queuedDisabledHits;
+    };
+    void serviceSoftwareBreakpointCommands(SoftwareBreakpointEventState& event,
+        const NativeMemoryApi* supplied = nullptr);
+    void retireSoftwareBreakpointModuleLocked(DebugBreakpointModule module, SoftwareBreakpointEventState& event) noexcept;
+    bool softwareBreakpointBindingCurrentLocked(const DebugBreakpointBinding& binding) const noexcept;
+    bool disabledSoftwareBreakpointHitCurrentLocked(const DisabledSoftwareBreakpointHit& hit) const noexcept;
     // Maintained sorted vector of breakpoint addresses, mirroring bps_'s key set,
     // so readMemoryMasked can fix up its 0xCC bytes in O(log n) per read (binary
     // search of the read range) instead of scanning the whole map per byte. Kept in
     // sync wherever bps_ is mutated (debug thread) and snapshotted under mtx_.
     std::vector<uint64_t>            bpAddrs_;
     void   rebuildBpAddrs_();                            // refill bpAddrs_ from bps_ (under mtx_)
-    struct PendingBp { uint64_t va; std::string cond; };
-    std::vector<PendingBp>           pendingBpAdds_;
-    std::unordered_set<uint64_t>     applyingBpAdds_; // accepted adds in the event owner's current drain
-    std::vector<uint64_t>            pendingBpRems_;
-    std::vector<PendingBp>           pendingBpConds_;    // condition updates
-    std::vector<std::pair<uint64_t, uint32_t>> pendingBpEveryN_; // every-Nth-hit updates
-    std::vector<std::pair<uint64_t, bool>> pendingBpEnabled_; // last applied enable intent per address
     std::optional<uint64_t>         pausedUserBpAddr_; // physically restored while parked in the UI
     std::optional<uint64_t>         runtimeTempBpAddr_; // rejects live writes that would stale temp ownership
+    uint8_t                        runtimeTempBpOriginal_ = 0; // paired with address under mtx_
+    std::optional<debugger_detail::BreakpointModuleOwner> runtimeTempBpDllOwner_;
+    uint64_t                       runtimeTempBpRevision_ = 0; // monotonic across sessions
+    void retireRuntimeTempBreakpointLocked() noexcept;
 
     // ---- invisible one-shot execution coverage breakpoints ----
     TraceCoverage                    traceCoverage_;
@@ -944,6 +1166,19 @@ private:
     bool                             pendingTraceStop_ = false;
 
     // ---- repeatable authorization-watch probes ----------------------------
+    std::recursive_mutex             observerStartMtx_;
+    ActionCaptureReport             actionCapture_; // mtx_, immutable copied publications
+    bool                            actionCaptureBackend_ = false;
+    bool                            pendingActionSync_ = false;
+    struct PendingActionWrite {
+        uint64_t generation = 0, site = 0, expectedNext = 0;
+        uint64_t stackAddress = 0, expectedStackAfter = 0;
+        uint32_t tid = 0;
+        size_t eventIndex = 0;
+    };
+    std::optional<PendingActionWrite> pendingActionWrite_; // event owner, mtx_ publications
+    struct ActionCallFrame { uint64_t stackAddress = 0, returnAddress = 0, sequence = 0; };
+    std::unordered_map<uint32_t, std::vector<ActionCallFrame>> actionCallFrames_; // bounded 64 threads x 64 frames
     AuthorizationWatch               authorizationWatch_;
     struct AuthorizationBp {
         uint8_t orig = 0;
@@ -971,11 +1206,20 @@ private:
     // ---- hosted-DLL one-shot target breakpoints ----
     // A target can share an existing user/temp byte. ownsByte records which
     // mechanism must restore the byte, preventing double-restores and stale 0xCC.
+    using DllTargetOwner = debugger_detail::BreakpointModuleOwner;
+    struct DllTargetRetirement { size_t targets = 0; bool temporary = false, handoff = false; };
+    bool dllTargetOwnerCurrentLocked(const DllTargetOwner& owner) const noexcept;
+    bool dllTemporaryAccessAllowedLocked(const std::optional<DllTargetOwner>& owner,
+        uint64_t address) const noexcept;
+    DllTargetRetirement retireDllTargetModuleLocked(const DllTargetOwner& owner,
+        std::optional<DllTargetOwner>& borrowedTemporary) noexcept;
     struct DllTargetBp {
+        DllTargetOwner owner{};
         uint8_t orig = 0;
         bool ownsByte = false;
         std::vector<std::string> labels;
     };
+    bool restoreDllTargetByteLocked(uint64_t address, const DllTargetBp& breakpoint);
     std::unordered_map<uint64_t, DllTargetBp> dllTargetBps_; // guarded by mtx_
     std::vector<uint64_t>            dllTargetBpAddrs_;       // sorted mirror for masked reads
     bool                             dllHostedLaunch_ = false;
@@ -983,6 +1227,7 @@ private:
     std::string                      dllTargetPath_;
     uint64_t                         dllTargetBase_ = 0;
     uint64_t                         dllTargetSize_ = 0;
+    uint64_t                         dllTargetLoadGeneration_ = 0;
     std::string                      dllTargetLabel_;
     std::string                      dllTargetError_;
 
@@ -1098,10 +1343,24 @@ private:
     std::deque<std::string>          dbgOutput_;
 
     // Hardware breakpoints: up to 4 slots (DR0-DR3).
-    struct HwSlot { bool used = false; uint64_t addr = 0; HwKind kind = HwKind::Execute; uint8_t size = 1; };
-    HwSlot                           hwSlots_[4];
-    std::vector<HwSlot>              pendingHwAdds_;
-    std::vector<uint64_t>            pendingHwRems_;
+    HardwareSlots                    hwSlots_{};
+    MemoryAccessCaptureSnapshot memoryAccessCapture_;
+    MemoryAccessValue memoryAccessPrevious_{};
+    DebugHardwareBreakpointId memoryAccessBreakpoint_;
+    uint64_t nextMemoryAccessToken_ = 0;
+    struct MemoryAccessStep {
+        uint32_t tid = 0; uint64_t token = 0;
+        MemoryAccessInstruction instruction;
+        MemoryAccessValue before;
+    } memoryAccessStep_;
+    std::array<std::shared_ptr<HardwareCommandWork>,kDebugHardwareCommandQueueLimit> pendingHardwareCommands_{};
+    size_t pendingHardwareCommandCount_ = 0;
+    std::shared_ptr<HardwareCommandWork> activeHardwareCommand_;
+    std::shared_ptr<HardwareMutationWork> hardwareMutation_;
+    std::shared_ptr<HardwareCauseLedger> hardwareCauses_;
+    std::optional<DebugHardwareEventEvidence> hardwareEvent_;
+    std::optional<HardwareEventClearWork> hardwareEventClear_; // one exact held event; no future cause authority
+    std::optional<HardwareRequiredConfiguration> requiredHardware_;
 
     // Hide-Debugger configuration (configured while detached) and per-session
     // runtime. antiTraps_/antiTrapAddrs_/stats are guarded by mtx_ because live
@@ -1133,7 +1392,7 @@ private:
     // buffers are filtered out because a live target may retain their pointer.
     // All local tracking is cleared at the session boundary. Guarded by hProcMtx_.
     std::vector<uint64_t> remoteAllocs_;
-    // PAGE_READWRITE allocations created by setRegisterToBufferForSession.  This
+    // PAGE_READWRITE allocations transferred by verified register commands.  This
     // subset bounds repeated text-pointer edits without constraining F2 detours.
     std::unordered_set<uint64_t> remoteRegisterBuffers_;
     // Identity of hProcessShared_. Published and cleared in the same

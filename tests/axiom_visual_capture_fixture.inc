@@ -1,11 +1,14 @@
 // Optional visual evidence for the production-object feature harness.
-// Include after featureFrame/featureLoadRaw and the private-exposed tab headers.
+// Include after featureFrame/featureLoadRaw and the normally included tab headers.
 // Call captureAxiomAnalysisPages(rawPath, outputDirectory) only after the normal
 // assertions, with the production font atlas built at the current UI scale.
 // Findings below are explicitly authored fixture data, not analysis claims.
 #include "ui_capture.h"
 
 static void captureAxiomAnalysisPages(const std::string& rawPath,
+                                     const std::filesystem::path& outputDirectory) { ds::AnalysisCaptureUiFixtureAccess::captureAxiomAnalysisPages(rawPath, outputDirectory); }
+
+void ds::AnalysisCaptureUiFixtureAccess::captureAxiomAnalysisPages(const std::string& rawPath,
                                      const std::filesystem::path& outputDirectory) {
     const auto priorTheme = theme::CurrentTheme();
     theme::ApplyTheme(theme::ThemeId::Axiom);
@@ -50,8 +53,7 @@ static void captureAxiomAnalysisPages(const std::string& rawPath,
     SigScannerTab scanner;
     scanner.libraryStarted_ = scanner.libraryReady_ = true;
     scanner.staticResultsOwner_ = scanner.healthOwner_ = scanner.functionsOwner_ = identity;
-    scanner.functionsEngine_ = ctx.staticEngine();
-    scanner.functionsArch_ = ctx.staticArch();
+    scanner.staticResultsDecoder_ = scanner.healthDecoder_ = scanner.functionsDecoder_ = ctx.staticDecoderConfig();
     scanner.scanCompleted_ = true;
     scanner.progress_ = 1.0f;
     scanner.scanPattern_ = "C3";
@@ -118,9 +120,21 @@ static void captureAxiomAnalysisPages(const std::string& rawPath,
     diff.curRegion_ = 0;
     capture("binary-diff-bytes", [&] { diff.render(ctx); });
     capture("binary-diff-compact", [&] { diff.render(ctx); }, ImVec2(720, 780));
+    SectionDiffResult aligned;
+    CHECK(CompareSectionBytes(diff.left_.bytes(), diff.right_.bytes(),
+        {{".text", 0x1000, 0, 64}}, {{".text", 0x2000, 16, 64}, {".patch", 0x3000, 128, 16}}, aligned));
+    diff.secDiffs_ = std::move(aligned.sections);
+    diff.secTotalDiff_ = static_cast<size_t>(aligned.totalDiff);
+    diff.secUnmatched_ = aligned.unmatched;
+    diff.sectionAware_ = true;
+    featureFrame([&] { diff.selectSection(0); });
+    capture("binary-diff-aligned-desktop", [&] { diff.render(ctx); });
+    capture("binary-diff-aligned-compact", [&] { diff.render(ctx); }, ImVec2(720, 780));
+    featureFrame([&] { diff.selectSection(1); });
+    capture("binary-diff-added-section", [&] { diff.render(ctx); });
+    diff.sectionAware_ = false;
     diff.semanticMode_ = diff.semanticComputed_ = true;
-    diff.semanticLeft_.emplace();
-    diff.semanticRight_.emplace();
+    SemanticImage visualLeft, visualRight;
     diff.semanticDiff_.complete = true;
     for (int i = 0; i < 6; ++i) {
         SemanticFunction function;
@@ -131,8 +145,8 @@ static void captureAxiomAnalysisPages(const std::string& rawPath,
         instruction.length = 1;
         instruction.mnemonic = instruction.display = "ret";
         function.instructions.push_back(instruction);
-        diff.semanticLeft_->functions.push_back(function);
-        diff.semanticRight_->functions.push_back(function);
+        visualLeft.functions.push_back(function);
+        visualRight.functions.push_back(function);
         SemanticFunctionMatch match;
         match.leftIndex = match.rightIndex = static_cast<size_t>(i);
         match.leftAddress = match.rightAddress = function.address;
@@ -140,16 +154,23 @@ static void captureAxiomAnalysisPages(const std::string& rawPath,
         match.evidence = "Authored visual fixture: matching instruction semantics";
         diff.semanticDiff_.matched.push_back(std::move(match));
     }
+    diff.semanticTransferSource_.install(std::move(visualLeft), std::move(visualRight), {});
+    diff.semanticLeft_ = diff.semanticTransferSource_.left(); diff.semanticRight_ = diff.semanticTransferSource_.right();
     diff.semanticSelectedMatch_ = 0;
     capture("binary-diff-semantic", [&] { diff.render(ctx); });
 
     // Prior production tests can leave analyst overrides in this isolated raw
     // file's sidecar. The authored report has no analyst knowledge, so give it
     // an explicitly empty knowledge scope instead of bypassing retirement.
-    ctx.staticProject().names.clear();
-    ctx.staticProject().algorithmLabels.clear();
-    ctx.staticProject().functionOverrides.clear();
-    ctx.staticProject().dataOverrides.clear();
+    const auto authoredSeed = ctx.staticProject();
+    for (const auto& [address,name] : authoredSeed.names)
+        CHECK(ctx.editStaticAnnotations(ctx.staticDocumentEditTicket(),SetDocumentName{ImageVA{address},{}},"empty authored names").applied());
+    for (const auto& [address,label] : authoredSeed.algorithmLabels)
+        CHECK(ctx.editStaticAnalystMetadata(ctx.staticDocumentEditTicket(),ClearDocumentAlgorithmLabel{ImageVA{address}},"empty authored labels").applied());
+    for (const auto& row : authoredSeed.functionOverrides)
+        CHECK(ctx.editStaticOverrides(ctx.staticDocumentEditTicket(),SetDocumentFunctionOverride{ImageVA{row.address},std::nullopt},"empty authored functions").applied());
+    for (const auto& row : authoredSeed.dataOverrides)
+        CHECK(ctx.editStaticOverrides(ctx.staticDocumentEditTicket(),ClearDocumentDataOverride{ImageVA{row.address}},"empty authored data").applied());
     CortexTab cortex;
     cortex.observedIdentity_ = cortex.analyzedIdentity_ = MakeDocumentResultIdentity(
         ctx.staticDocumentId(), ctx.staticImageGeneration(), true,

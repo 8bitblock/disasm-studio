@@ -46,6 +46,19 @@ thread, then wait on `cmdCv_` until `startupDone_` is set, returning the
 `startupErr_` string on failure (e.g. *"DebugActiveProcess failed … run as
 Administrator / match bitness."*).
 
+### Handle ownership and exit evidence
+
+- The owner duplicates the process and initial-thread event handles before publishing either,
+  and duplicates each later thread handle before adding it to debugger maps. Windows owns the
+  original event handles; debugger cleanup closes only its duplicates. A failed duplication
+  retains the actual held event for cleanup without exposing the failed handle for controls.
+- A failed or timed-out event wait checks the exact retained process handle. Only a signaled
+  handle confirms exit without an `EXIT_PROCESS_DEBUG_EVENT`; exit code 259 remains a valid
+  terminal value. `processExit.source` distinguishes `DebugEvent` from `ProcessHandle`, and
+  `codeKnown` separates a known zero from an unavailable code. Handle evidence has event TID zero
+  and an explicit missing-event label. Stronger event evidence survives cleanup and Detach;
+  neither source identifies the terminating caller or cause.
+
 ### Attaching and launching
 
 `attach(pid, err)` calls `DebugActiveProcess(pid)` on the debug thread.
@@ -64,6 +77,14 @@ for both PE32 and PE32+), falling back to `lpStartAddress` only if that read fai
 (the field is unreliable for packed/managed images). It then arms a one-shot
 breakpoint (`TempKind::EntryPoint`) and continues, landing the user on the first
 instruction of *their* code rather than in the loader.
+
+Ordinary **Pause** uses the standard Windows break helper, then displays the retained
+selected thread if it still has a usable context. Otherwise it tries the initial
+thread and then the lowest-TID usable peer, excluding the current helper/event
+thread. Owned-handle liveness and context checks keep a retired initial thread from
+forcing selection onto the helper while workers remain. If no peer qualifies, the
+actual event thread remains visible. An explicit thread selection therefore survives
+Continue/Pause while that thread remains available.
 
 ### Debugging a DLL through a real host
 
@@ -441,8 +462,16 @@ read-only self-snapshot/rebuild, and an opt-in contained-launch smoke.
 
 ### Hide Debugger / anti-anti-debug
 
-The pre-session **Hide Debugger** policy defaults entirely off. It reversibly normalizes PEB and
-OS-heap-list-proven, region-bounded legacy-heap fields while preserving unrelated heap policy bits.
+The pre-session **Hide Debugger** policy defaults entirely off. It reversibly normalizes
+`PEB.NtGlobalFlag`. **`PEB.BeingDebugged` remains visible and unchanged** because clearing it can
+suppress Windows' initial break and the standard Pause/Detach helper. The popup and session warning
+state this limitation. Legacy-heap fields require an OS heap inventory captured before attach,
+while the exact process can run, followed by current process-identity, private-region, and legacy
+signature checks. Inventory waits at most 250 ms with cancellation and permits only one OS query
+in flight; a timed-out read-only worker may remain pending, but its late result grants no authority.
+Unavailable, busy, or incomplete inventory skips heap writes with a warning. Launches already hold
+a debug event and therefore skip this inventory-dependent normalization. Unrelated heap policy bits
+remain unchanged.
 Target-local entry traps use bounded exports from canonical matching-machine System32/SysWOW64
 `ntdll.dll` and are admitted only on executable image-owned pages. CET shadow-stack/IP validation
 disables synthetic-return hooks. The remaining traps mediate

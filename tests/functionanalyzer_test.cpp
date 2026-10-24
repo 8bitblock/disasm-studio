@@ -354,6 +354,104 @@ int main() {
     }
     if (const DiscoveredFunction* b = get(fns, kBase + 0x1030)) CHECK(b->size == 0x8);
 
+    {
+        // TLS callbacks run without an ordinary direct caller and need not have
+        // a recognizable prologue or unwind record. Seed only executable,
+        // file-backed callbacks from the loader's validated bounded TLS model.
+        auto tlsImage = buildImage();
+        const size_t dataDir = 0x80 + 4 + 20 + 112;
+        put32(tlsImage, dataDir + 9 * 8, 0x1680);
+        put32(tlsImage, dataDir + 9 * 8 + 4, 40);
+        put64(tlsImage, fo(0x1680) + 24, kBase + 0x16C0);
+        put64(tlsImage, fo(0x16C0), kBase + 0x1400);
+        put64(tlsImage, fo(0x16C8), kBase + 0x1400); // duplicate callback
+        put64(tlsImage, fo(0x16D0), kBase + 0x2000); // mapped non-executable data
+        put64(tlsImage, fo(0x16D8), 0);
+        ins(tlsImage, 0x1400, 1, 0x1420);
+        ins(tlsImage, 0x1408, 2);
+        ins(tlsImage, 0x1420, 2);
+        tlsImage.resize(0xE00);
+        put16(tlsImage, 0x80 + 4 + 2, 2);
+        put32(tlsImage, 0x80 + 4 + 20 + 56, 0x3000);
+        const size_t dataSection = 0x80 + 4 + 20 + 0xF0 + 40;
+        std::memcpy(tlsImage.data() + dataSection, ".rdata", 6);
+        put32(tlsImage, dataSection + 8, 0x200);
+        put32(tlsImage, dataSection + 12, 0x2000);
+        put32(tlsImage, dataSection + 16, 0x200);
+        put32(tlsImage, dataSection + 20, 0xC00);
+        put32(tlsImage, dataSection + 36, 0x40000040);
+        const std::string path = "fa_tls_callbacks.bin";
+        { std::ofstream f(path, std::ios::binary); f.write((const char*)tlsImage.data(), (std::streamsize)tlsImage.size()); }
+        BinaryFile tls; CHECK(tls.load(path)); std::remove(path.c_str());
+        CHECK(tls.peTls().directoryValid && tls.peTls().callbacksTerminated);
+        CHECK(tls.peTls().callbacks.size() == 3);
+        const auto callbacks = fa.analyze(tls, dis);
+        const auto* callback = get(callbacks, kBase + 0x1400);
+        const auto* callee = get(callbacks, kBase + 0x1420);
+        CHECK(callback && callback->seedKind == FunctionSeedKind::TlsCallback);
+        CHECK(callback && callback->boundaryConfidence == FunctionBoundaryConfidence::Authoritative);
+        CHECK(callee && callee->boundaryConfidence == FunctionBoundaryConfidence::Reconciled);
+        CHECK(!has(callbacks, kBase + 0x2000));
+        size_t callbackCount = 0;
+        for (const auto& function : callbacks) if (function.address == kBase + 0x1400) ++callbackCount;
+        CHECK(callbackCount == 1);
+
+        // A malformed later slot does not erase the individually validated
+        // callback prefix or invent a function at the invalid destination.
+        put64(tlsImage, fo(0x16D0), kBase + 0x3000);
+        { std::ofstream f(path, std::ios::binary); f.write((const char*)tlsImage.data(), (std::streamsize)tlsImage.size()); }
+        BinaryFile partial; CHECK(partial.load(path)); std::remove(path.c_str());
+        CHECK(partial.peTls().directoryValid && partial.peTls().callbacksTruncated);
+        const auto partialCallbacks = fa.analyze(partial, dis);
+        CHECK(has(partialCallbacks, kBase + 0x1400));
+        CHECK(!has(partialCallbacks, kBase + 0x3000));
+
+        // An invalid directory cannot confer callback authority.
+        put32(tlsImage, dataDir + 9 * 8 + 4, 8);
+        { std::ofstream f(path, std::ios::binary); f.write((const char*)tlsImage.data(), (std::streamsize)tlsImage.size()); }
+        BinaryFile malformed; CHECK(malformed.load(path)); std::remove(path.c_str());
+        CHECK(!malformed.peTls().directoryValid);
+        CHECK(!has(fa.analyze(malformed, dis), kBase + 0x1400));
+    }
+    {
+        // A noisy prologue scan must not use all function slots (or consume the
+        // discovery instruction budget) before the exact entry's call chain.
+        std::vector<uint8_t> raw(0xC0, 0);
+        rawIns(raw, 0x00, 1, 0x80);
+        rawIns(raw, 0x08, 2);
+        rawIns(raw, 0x80, 1, 0xA0);
+        rawIns(raw, 0x88, 2);
+        rawIns(raw, 0xA0, 2);
+        for (size_t offset : {0x10u, 0x30u, 0x50u}) {
+            raw[offset] = 0x55; raw[offset + 1] = 0x8B; raw[offset + 2] = 0xEC;
+        }
+        const std::string path = "fa_priority_raw.bin";
+        { std::ofstream f(path, std::ios::binary); f.write((const char*)raw.data(), (std::streamsize)raw.size()); }
+        BinaryFile rb; CHECK(rb.loadRaw(path, 0)); std::remove(path.c_str());
+        CHECK(rb.setRawEntryPointVA(0));
+        FakeDis rawDis(0);
+        const auto prioritized = fa.analyze(rb, rawDis, Arch::X86, 3, 2);
+        CHECK(prioritized.size() == 3);
+        CHECK(has(prioritized, 0) && has(prioritized, 0x80) && has(prioritized, 0xA0));
+        CHECK(get(prioritized, 0xA0) &&
+              get(prioritized, 0xA0)->boundaryConfidence == FunctionBoundaryConfidence::Reconciled);
+        CHECK(!has(prioritized, 0x10) && !has(prioritized, 0x30));
+        CHECK(fa.lastSummary().find("3-function limit") != std::string::npos);
+
+        // Once exact calls finish, classifier feedback still precedes unrelated
+        // prologue guesses and retains its heuristic boundary provenance.
+        rawIns(raw, 0x00, 2);
+        rawIns(raw, 0xA0, 2);
+        { std::ofstream f(path, std::ios::binary); f.write((const char*)raw.data(), (std::streamsize)raw.size()); }
+        BinaryFile withClassifier; CHECK(withClassifier.loadRaw(path, 0)); std::remove(path.c_str());
+        CHECK(withClassifier.setRawEntryPointVA(0));
+        const auto classifierFirst = fa.analyze(withClassifier, rawDis, Arch::X86, 2, 2, {}, {0xA0});
+        CHECK(classifierFirst.size() == 2 && has(classifierFirst, 0xA0));
+        CHECK(get(classifierFirst, 0xA0) &&
+              get(classifierFirst, 0xA0)->seedKind == FunctionSeedKind::Classifier &&
+              get(classifierFirst, 0xA0)->boundaryConfidence == FunctionBoundaryConfidence::Heuristic);
+    }
+
     // Calls create a separate function and retain caller fallthrough; a direct
     // branch to an existing root is a tail boundary and never owns the callee.
     const DiscoveredFunction* entry = get(fns, kBase + 0x1000);

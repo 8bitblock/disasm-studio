@@ -1,3 +1,4 @@
+#include "TriageReportBaseline.h"
 //
 // persistent_file_triage_test.cpp
 // Focused production-adapter regression for endpoint-free file-backed
@@ -474,6 +475,7 @@ bool containsIndex(const std::vector<size_t>& values, size_t wanted) {
 } // namespace
 
 int main() {
+    triage_baseline::Corpus baseline; triage_baseline::active = &baseline;
     BinaryFile binary;
     CHECK(loadFixture(binary), "load endpoint-free x64 PE fixture");
     CHECK(binary.format() == BinFormat::PE32Plus &&
@@ -492,29 +494,29 @@ int main() {
         },
         1);
     const uint64_t epoch = service.epoch();
-    service.requestBulk(&binary, Engine::Zydis, Arch::X64,
-                        K_CrackmeTriage, false, epoch);
+    service.requestAnalysis({.source = {.binary = &binary, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = K_CrackmeTriage});
 
     AnalysisResult result;
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::seconds(8);
     while (std::chrono::steady_clock::now() < deadline &&
-           !result.crackmeTriageValid) {
+           !result.has<TriageAnalysisOutput>()) {
         AnalysisResult next;
         while (service.tryTakeBulk(next)) {
-            if (next.epoch == epoch && next.crackmeTriageValid) {
+            if (next.epoch == epoch && next.has<TriageAnalysisOutput>()) {
                 result = std::move(next);
                 break;
             }
         }
-        if (!result.crackmeTriageValid)
+        if (!result.has<TriageAnalysisOutput>())
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
-    CHECK(result.crackmeTriageValid,
+    CHECK(result.has<TriageAnalysisOutput>(),
           "AnalysisService publishes persistent-file triage");
-    if (result.crackmeTriageValid) {
-        const CrackmeTriageReport& triage = result.crackmeTriage;
+    if (result.has<TriageAnalysisOutput>()) {
+        const CrackmeTriageReport& triage = result.as<TriageAnalysisOutput>().crackmeTriage;
+        baseline.observe(triage);
         const AuthorizationAnalysisReport& authorization =
             triage.authorization;
         CHECK(triage.endpoints.empty() && triage.apis.empty(),
@@ -624,6 +626,8 @@ int main() {
     }
 
     service.cancelAndWaitIdle();
+    CHECK(baseline.finish("persistent_file_triage_test"), "complete ordered triage report baseline");
+    triage_baseline::active = nullptr;
     if (g_fail == 0)
         std::printf("persistent_file_triage_test: all checks passed\n");
     else

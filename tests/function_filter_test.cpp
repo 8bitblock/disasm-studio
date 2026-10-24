@@ -44,6 +44,15 @@ int main() {
     CHECK(!FunctionFilter("abcdef").matches("abc", "def", 0));
     CHECK(!FunctionFilter("abc").matches("a_b_c", "", 0));
 
+    // Presentation aliases are an explicit third name field. They let a
+    // function navigator expose a canonical spelling such as is_number for an
+    // authoritative PDB symbol named isNumber without weakening literal
+    // separator matching for ordinary names.
+    CHECK(FunctionFilter("is_number").matches("isNumber", "sub_140001000",
+                                               "is_number", 0x140001000));
+    CHECK(!FunctionFilter("is_number").matches("isNumber", "sub_140001000",
+                                                {}, 0x140001000));
+
     // Exclusions search all fields and may appear before or after positive terms.
     CHECK(FunctionFilter("open -socket -0x99").matches("Open configuration", "CreateFileW", 0x100));
     CHECK(!FunctionFilter("open -CREATEFILE").matches("Open configuration", "CreateFileW", 0x100));

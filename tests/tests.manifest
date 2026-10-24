@@ -1,0 +1,282 @@
+# Test declarations: KIND|name|dependency tokens or @named set|optional timeout seconds
+# Core defaults to 120 seconds; Live to 300; Integration to 900.
+# Dependency sets preserve compile flags/order; the runner caches each source object.
+SET|Binary|src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\GameMakerArchive.cpp
+SET|Zydis|vcpkg_installed\x64-windows-static\x64-windows-static\lib\Zydis.lib vcpkg_installed\x64-windows-static\x64-windows-static\lib\Zycore.lib
+SET|Decoder|/MT /I vcpkg_installed\x64-windows-static\x64-windows-static\include
+SET|Project|src\Core\Project.cpp src\Core\ProjectAnnotationCodec.cpp src\Core\ProjectSessionCodec.cpp src\Core\ProjectPatchCodec.cpp src\Core\ProjectSchema.cpp
+SET|Decompiler|src\Core\Decompiler.cpp src\Core\DecompilePresentation.cpp src\Core\DecompileOutput.cpp src\Core\DecompileOutputWriter.cpp src\Core\DataFlowControl.cpp src\Core\DataFlowPresentation.cpp src\Core\DataFlowPresentationWriter.cpp
+SET|Persistence|src\Core\AtomicFile.cpp src\Core\Json.cpp src\Core\ConnectionSchema.cpp
+SET|Debugger|src\Core\DebuggerHardware.cpp src\Core\DebuggerRegisters.cpp src\Core\DebuggerThreads.cpp src\Core\Debugger.cpp src\Core\DebuggerMemory.cpp src\Core\DebuggerBreakpointMemory.cpp src\Core\DebuggerBreakpoints.cpp src\Core\DebuggerExecution.cpp src\Core\DebuggerObservers.cpp src\Core\Cond.cpp src\Core\AntiDebug.cpp src\Core\TraceCoverage.cpp src\Core\AuthorizationWatch.cpp src\Core\DllDebugPlan.cpp src\Core\NetworkEndpoint.cpp src\Core\NetworkApiCatalog.cpp src\Core\DebuggerMemoryAccess.cpp
+SET|AnalysisRuntime|src\Core\AnalysisService.cpp src\Core\AnalysisOutputs.cpp src\Core\AnalysisTriagePass.cpp src\Core\TriageImageEvidence.cpp src\Core\TriageFunctionEvidence.cpp src\Core\AnalysisExecutor.cpp src\Core\TriageAuthorizationEvidence.cpp src\Core\TriageEvidenceStorage.cpp src\Core\TriageInstructionFacts.cpp src\Core\TriageLineageEvidence.cpp src\Core\TriageLocalEvidence.cpp src\Core\TriagePatchAdviceEvidence.cpp src\Core\TriagePathEvidence.cpp src\Core\TriagePredicateEvidence.cpp src\Core\TriageReplyEvidence.cpp src\Core\TriageScalarEvidence.cpp src\Core\TriageTrailEvidence.cpp src\Core\BehaviorSearch.cpp src\Core\GameKnowledge.cpp src\Core\LibraryCode.cpp src\Core\LibraryCodeDatabase.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp
+SET|Analysis|src\Core\FunctionAnalyzer.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\CFG.cpp src\Core\Demangle.cpp
+SET|GameMaker|src\Core\DebuggerGameMaker.cpp src\Core\GameMakerDebug.cpp src\Core\GameMakerRunner.cpp src\Core\GameMakerHelperImage.cpp src\Core\GameMakerInspection.cpp src\Core\GameMakerRunnerDiscovery.cpp src\Core\SigMatch.cpp src\Core\ActionCapture.cpp src\Core\DebuggerActionCapture.cpp
+SET|DocumentRuntime|src\Core\DocumentContext.cpp src\Core\DocumentPatch.cpp src\Core\DocumentOverride.cpp src\Core\DocumentSemanticTransfer.cpp src\Core\DocumentAnalystMetadata.cpp src\Core\DocumentBreakpoint.cpp src\Core\DocumentTypes.cpp src\Core\Cond.cpp src\Core\AnalysisCache.cpp src\Core\AnalysisService.cpp src\Core\AnalysisOutputs.cpp src\Core\AnalysisTriagePass.cpp src\Core\TriageImageEvidence.cpp src\Core\TriageFunctionEvidence.cpp src\Core\AnalysisExecutor.cpp src\Core\ValueOrigin.cpp src\Core\StringActionTrace.cpp src\Core\CodeExport.cpp src\Core\Report.cpp src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp src\Core\Decompiler.cpp src\Core\DecompilePresentation.cpp src\Core\DecompileOutput.cpp src\Core\DecompileOutputWriter.cpp src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\FuncAnnotate.cpp src\Core\CrackmeTriage.cpp src\Core\NetworkApiCatalog.cpp src\Core\PersistentStateCatalog.cpp src\Core\ValidationApiCatalog.cpp src\Core\VerificationApiCatalog.cpp src\Core\MachineIdentityApiCatalog.cpp src\Core\AuthorizationAnalysis.cpp src\Core\AuthorizationTrail.cpp src\Core\AuthorizationPatchAdvisor.cpp src\Core\AuthorizationFieldAlias.cpp src\Core\SynthesisJob.cpp src\Core\Synthesis.cpp src\Core\PathExploreJob.cpp src\Core\PathExplore.cpp src\Core\ExprAst.cpp src\Core\SymEngine.cpp src\Core\Simplify.cpp src\Disasm\JvmDisassembler.cpp src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp src\Core\BehaviorEvidence.cpp src\Core\DocumentGameMaker.cpp src\Core\DocumentConnections.cpp src\Core\Json.cpp src\Core\ConnectionSchema.cpp src\Core\TriageAuthorizationEvidence.cpp src\Core\TriageEvidenceStorage.cpp src\Core\TriageInstructionFacts.cpp src\Core\TriageLineageEvidence.cpp src\Core\TriageLocalEvidence.cpp src\Core\TriagePatchAdviceEvidence.cpp src\Core\TriagePathEvidence.cpp src\Core\TriagePredicateEvidence.cpp src\Core\TriageReplyEvidence.cpp src\Core\TriageScalarEvidence.cpp src\Core\TriageTrailEvidence.cpp src\Core\DataFlowControl.cpp src\Core\DataFlowPresentation.cpp src\Core\DataFlowPresentationWriter.cpp src\Core\BehaviorSearch.cpp src\Core\GameKnowledge.cpp src\Core\LibraryCode.cpp src\Core\LibraryCodeDatabase.cpp src\Core\AtomicFile.cpp
+TEST|owned_module_read_test|
+TEST|triage_fact_owner_test|src\Core\TriageImageEvidence.cpp src\Core\TriageFunctionEvidence.cpp @Binary src\Core\CrackmeTriage.cpp src\Core\XrefIndex.cpp src\Core\JumpTableResolver.cpp src\Core\NetworkApiCatalog.cpp src\Core\PersistentStateCatalog.cpp src\Core\ValidationApiCatalog.cpp src\Core\VerificationApiCatalog.cpp src\Core\MachineIdentityApiCatalog.cpp src\Core\FuncAnnotate.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Decoder src\Disasm\ZydisDisassembler.cpp @Zydis
+TEST|owned_task_test|
+TEST|static_decompile_controller_test|src\Core\StaticDecompileController.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|signature_scan_service_test|src\Core\SignatureScanService.cpp src\Core\SigMatch.cpp @Analysis @Binary src\Core\LibraryCode.cpp src\Core\LibraryCodeDatabase.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp
+TEST|live_export_catalog_test|src\Core\LiveExportCatalog.cpp src\Core\Demangle.cpp
+TEST|fuzzy_test|
+TEST|function_filter_test|
+TEST|behavior_discovery_test|src\Core\BehaviorDiscovery.cpp
+TEST|action_capture_test|src\Core\ActionCapture.cpp
+TEST|behavior_evidence_test|src\Core\BehaviorEvidence.cpp src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Decompiler src\Core\CFG.cpp @Binary @Decoder src\Disasm\ZydisDisassembler.cpp @Zydis
+TEST|function_prototype_test|
+TEST|investigation_index_test|src\Core\InvestigationIndex.cpp
+TEST|investigation_service_test|src\Core\InvestigationService.cpp src\Core\InvestigationIndex.cpp
+TEST|address_span_test|src\Core\CFG.cpp
+TEST|address_inspector_test|src\Core\AddressInspector.cpp @Binary
+TEST|diffregions_test|
+TEST|semantic_diff_test|src\Core\SemanticDiff.cpp
+TEST|semantic_diff_binary_test|src\Core\SemanticDiff.cpp src\Core\SemanticDiffBinary.cpp src\Core\CFG.cpp src\Core\JumpTableResolver.cpp src\Core\FunctionAnalyzer.cpp src\Core\Demangle.cpp @Binary
+TEST|semantic_transfer_test|src\Core\SemanticTransfer.cpp
+TEST|symbol_service_test|src\Core\SymbolService.cpp src\Core\SymbolResolver.cpp src\Core\Demangle.cpp
+TEST|preferences_test|src\Core\Preferences.cpp src\Core\AtomicFile.cpp
+TEST|instr_dataref_test|
+TEST|instruction_byte_pattern_test|@Decoder @Zydis
+TEST|step_logic_test|
+TEST|debugger_hardware_command_test|
+TEST|memcompare_test|
+TEST|memory_scan_test|src\Core\MemoryScan.cpp
+TEST|memory_pointer_test|src\Core\MemoryPointer.cpp
+TEST|memory_table_test|src\Core\MemoryTable.cpp src\Core\MemoryScan.cpp src\Core\Json.cpp
+TEST|process_memory_session_test|src\Core\ProcessMemorySession.cpp
+TEST|register_edit_test|
+TEST|api_database_test|
+TEST|connection_schema_test|src\Core\ConnectionSchema.cpp src\Core\Json.cpp
+TEST|demangle_test|src\Core\Demangle.cpp
+TEST|network_endpoint_test|src\Core\NetworkEndpoint.cpp
+TEST|network_api_catalog_test|src\Core\NetworkApiCatalog.cpp
+TEST|validation_api_catalog_test|src\Core\ValidationApiCatalog.cpp
+TEST|verification_api_catalog_test|src\Core\VerificationApiCatalog.cpp
+TEST|machine_identity_api_catalog_test|src\Core\MachineIdentityApiCatalog.cpp
+TEST|authorization_trail_test|src\Core\AuthorizationTrail.cpp src\Core\AuthorizationAnalysis.cpp src\Core\PersistentStateCatalog.cpp
+TEST|authorization_patch_advisor_test|src\Core\AuthorizationPatchAdvisor.cpp
+TEST|authorization_experiment_test|src\Core\AuthorizationExperiment.cpp
+TEST|patch_set_test|@Binary
+TEST|persistent_state_catalog_test|src\Core\PersistentStateCatalog.cpp src\Core\AuthorizationAnalysis.cpp
+TEST|authorization_analysis_test|src\Core\AuthorizationAnalysis.cpp src\Core\PersistentStateCatalog.cpp
+TEST|authorization_field_alias_test|src\Core\AuthorizationFieldAlias.cpp
+TEST|authorization_watch_test|src\Core\AuthorizationWatch.cpp
+TEST|crackme_triage_test|@Decoder src\Core\AnalysisCache.cpp @AnalysisRuntime src\Core\ValueOrigin.cpp src\Core\StringActionTrace.cpp src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\FuncAnnotate.cpp src\Core\CrackmeTriage.cpp src\Core\NetworkApiCatalog.cpp src\Core\PersistentStateCatalog.cpp src\Core\ValidationApiCatalog.cpp src\Core\VerificationApiCatalog.cpp src\Core\MachineIdentityApiCatalog.cpp src\Core\AuthorizationAnalysis.cpp src\Core\AuthorizationTrail.cpp src\Core\AuthorizationPatchAdvisor.cpp src\Core\AuthorizationFieldAlias.cpp src\Core\SynthesisJob.cpp src\Core\Synthesis.cpp src\Core\PathExploreJob.cpp src\Core\PathExplore.cpp src\Core\ExprAst.cpp src\Core\SymEngine.cpp src\Core\Simplify.cpp src\Disasm\JvmDisassembler.cpp src\Disasm\ZydisDisassembler.cpp @Zydis src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp src\Core\BehaviorEvidence.cpp
+TEST|gamecontext_test|src\Core\GameContext.cpp src\Core\NetworkApiCatalog.cpp
+TEST|module_registry_test|src\Core\ModuleRegistry.cpp @Binary
+TEST|binaryfile_pe_va_test|@Binary
+TEST|binaryfile_overlay_test|@Binary
+TEST|binaryfile_exports_test|@Binary
+TEST|binaryfile_macho_test|@Binary
+TEST|binaryfile_macho_metadata_test|@Binary
+TEST|elf_symbols_test|src\Core\FunctionAnalyzer.cpp src\Core\JumpTableResolver.cpp src\Core\CFG.cpp src\Core\Demangle.cpp @Binary
+TEST|binaryfile_elf_metadata_test|@Binary
+TEST|binaryfile_resources_test|@Binary
+TEST|binary_overview_test|src\Core\BinaryOverview.cpp @Binary
+TEST|binaryfile_pe_metadata_test|@Binary
+TEST|resourcedecode_test|src\Core\ResourceDecode.cpp
+TEST|binaryfile_memimage_test|@Binary
+TEST|binaryfile_real_mode_test|src\Core\XrefIndex.cpp @Binary
+TEST|inflate_test|src\Core\Inflate.cpp
+TEST|_inflate_fuzz|/O2 src\Core\Inflate.cpp
+TEST|zipextract_test|src\Core\JavaScan.cpp src\Core\Inflate.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\SigMatch.cpp src\Core\GameMakerArchive.cpp
+TEST|runtimescan_test|src\Core\RuntimeScan.cpp src\Core\SigMatch.cpp @Binary
+TEST|javascan_test|src\Core\JavaScan.cpp src\Core\Inflate.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\SigMatch.cpp src\Core\GameMakerArchive.cpp
+TEST|techscan_multi_test|src\Core\TechScan.cpp src\Core\NetworkApiCatalog.cpp src\Core\JavaScan.cpp src\Core\RuntimeScan.cpp src\Core\Inflate.cpp src\Core\SigMatch.cpp @Binary
+TEST|sigmatch_test|src\Core\SigMatch.cpp
+TEST|algoscan_test|src\Core\AlgoScan.cpp src\Core\SigMatch.cpp @Binary
+TEST|jvmaware_test|
+TEST|excname_test|
+TEST|functionanalyzer_test|src\Core\FunctionAnalyzer.cpp src\Core\JumpTableResolver.cpp src\Core\CFG.cpp src\Core\Demangle.cpp @Binary
+TEST|jump_table_resolver_test|src\Core\JumpTableResolver.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Binary
+TEST|codedata_classifier_test|src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp @Binary
+TEST|function_namer_test|src\Core\FunctionNamer.cpp @Binary src\Core\BehaviorEvidence.cpp src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Decompiler src\Core\CFG.cpp
+TEST|backtrace_test|
+TEST|function_namer_pipeline_test|src\Core\FunctionNamer.cpp @Binary src\Core\BehaviorEvidence.cpp src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Decompiler src\Core\CFG.cpp
+TEST|string_action_trace_test|src\Core\StringActionTrace.cpp src\Core\CFG.cpp @Binary src\Core\BehaviorEvidence.cpp src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Decompiler
+TEST|analysis_cache_test|src\Core\AnalysisCache.cpp
+TEST|document_result_identity_test|
+TEST|attach_image_policy_test|
+TEST|document_context_test|@DocumentRuntime
+TEST|document_patch_test|@DocumentRuntime
+TEST|document_override_test|@DocumentRuntime @Project @Persistence
+TEST|document_semantic_transfer_test|@DocumentRuntime @Project @Persistence
+TEST|document_analyst_metadata_test|@DocumentRuntime @Project @Persistence
+TEST|document_watch_test|@DocumentRuntime @Project @Persistence
+TEST|analysis_service_test|src\Core\StaticDecompileController.cpp src\Core\AnalysisCache.cpp @AnalysisRuntime src\Core\ValueOrigin.cpp src\Core\StringActionTrace.cpp src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\FuncAnnotate.cpp src\Core\CrackmeTriage.cpp src\Core\NetworkApiCatalog.cpp src\Core\PersistentStateCatalog.cpp src\Core\ValidationApiCatalog.cpp src\Core\VerificationApiCatalog.cpp src\Core\MachineIdentityApiCatalog.cpp src\Core\AuthorizationAnalysis.cpp src\Core\AuthorizationTrail.cpp src\Core\AuthorizationPatchAdvisor.cpp src\Core\AuthorizationFieldAlias.cpp src\Core\SynthesisJob.cpp src\Core\Synthesis.cpp src\Core\PathExploreJob.cpp src\Core\PathExplore.cpp src\Core\ExprAst.cpp src\Core\SymEngine.cpp src\Core\Simplify.cpp src\Disasm\JvmDisassembler.cpp src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp src\Core\BehaviorEvidence.cpp
+TEST|listing_prefix_owner_test|src\Core\AnalysisCache.cpp @AnalysisRuntime src\Core\ValueOrigin.cpp src\Core\StringActionTrace.cpp src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\FuncAnnotate.cpp src\Core\CrackmeTriage.cpp src\Core\NetworkApiCatalog.cpp src\Core\PersistentStateCatalog.cpp src\Core\ValidationApiCatalog.cpp src\Core\VerificationApiCatalog.cpp src\Core\MachineIdentityApiCatalog.cpp src\Core\AuthorizationAnalysis.cpp src\Core\AuthorizationTrail.cpp src\Core\AuthorizationPatchAdvisor.cpp src\Core\AuthorizationFieldAlias.cpp src\Core\SynthesisJob.cpp src\Core\Synthesis.cpp src\Core\PathExploreJob.cpp src\Core\PathExplore.cpp src\Core\ExprAst.cpp src\Core\SymEngine.cpp src\Core\Simplify.cpp src\Disasm\JvmDisassembler.cpp src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp src\Core\BehaviorEvidence.cpp
+TEST|persistent_file_triage_test|src\Core\AnalysisCache.cpp @AnalysisRuntime src\Core\ValueOrigin.cpp src\Core\StringActionTrace.cpp src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\FuncAnnotate.cpp src\Core\CrackmeTriage.cpp src\Core\NetworkApiCatalog.cpp src\Core\PersistentStateCatalog.cpp src\Core\ValidationApiCatalog.cpp src\Core\VerificationApiCatalog.cpp src\Core\MachineIdentityApiCatalog.cpp src\Core\AuthorizationAnalysis.cpp src\Core\AuthorizationTrail.cpp src\Core\AuthorizationPatchAdvisor.cpp src\Core\AuthorizationFieldAlias.cpp src\Core\SynthesisJob.cpp src\Core\Synthesis.cpp src\Core\PathExploreJob.cpp src\Core\PathExplore.cpp src\Core\ExprAst.cpp src\Core\SymEngine.cpp src\Core\Simplify.cpp src\Disasm\JvmDisassembler.cpp src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp src\Core\BehaviorEvidence.cpp
+TEST|synthesisjob_test|src\Core\SynthesisJob.cpp src\Core\Synthesis.cpp src\Core\SymEngine.cpp src\Core\ExprAst.cpp src\Core\Simplify.cpp @Binary
+TEST|listing_layout_test|src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Disasm\JvmDisassembler.cpp src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp src\Core\BehaviorEvidence.cpp src\Core\LibraryCode.cpp src\Core\LibraryCodeDatabase.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp
+TEST|listing_virtual_index_test|
+TEST|graph_viewport_test|
+TEST|patch_refresh_test|
+TEST|firmware_sniffer_test|src\Core\FirmwareSniffer.cpp
+TEST|code_export_test|/DDS_CODE_EXPORT_TEST_HOOKS src\Core\CodeExport.cpp src\Core\Report.cpp src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Disasm\JvmDisassembler.cpp src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp src\Core\BehaviorEvidence.cpp src\Core\LibraryCode.cpp src\Core\LibraryCodeDatabase.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp
+TEST|trace_coverage_test|src\Core\TraceCoverage.cpp
+TEST|trace_plan_test|
+TEST|dll_debug_plan_test|src\Core\DllDebugPlan.cpp @Binary
+TEST|unpack_engine_test|src\Core\UnpackEngine.cpp
+TEST|adaptive_unpack_test|src\Core\AdaptiveUnpack.cpp src\Core\AdaptiveUnpackImports.cpp src\Core\AdaptiveUnpackService.cpp src\Core\UnpackEngine.cpp src\Core\PeUnpack.cpp @Binary
+TEST|pe_unpack_test|src\Core\PeUnpack.cpp
+TEST|static_unpack_test|src\Core\StaticUnpack.cpp src\Core\PeUnpack.cpp src\Core\PeEntryRecovery.cpp
+TEST|passive_dump_test|src\Core\PassiveDump.cpp src\Core\PeUnpack.cpp
+TEST|anti_debug_test|src\Core\AntiDebug.cpp
+TEST|livescan_service_test|src\Core\LiveScanService.cpp src\Core\LiveScanListing.cpp src\Core\LiveListingBuild.cpp src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\GameMakerArchive.cpp src\Core\BehaviorEvidence.cpp src\Core\LibraryCode.cpp src\Core\LibraryCodeDatabase.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp
+TEST|expr_simplify_test|src\Core\ExprAst.cpp src\Core\Simplify.cpp
+TEST|solver_test|src\Core\SymEngine.cpp src\Core\ExprAst.cpp src\Core\Simplify.cpp
+TEST|synthesis_test|src\Core\Synthesis.cpp src\Core\ExprAst.cpp src\Core\Simplify.cpp
+TEST|pathexplore_test|src\Core\PathExplore.cpp src\Core\ExprAst.cpp
+TEST|patchplacer_test|src\Core\PatchPlacer.cpp
+TEST|jvmclass_test|src\Core\JvmClass.cpp
+TEST|jvmdisasm_test|src\Core\JvmClass.cpp src\Disasm\JvmDisassembler.cpp src\Core\CFG.cpp src\Disasm\GmlDisassembler.cpp src\Core\GameMakerArchive.cpp
+TEST|jvmload_test|src\Core\JvmClass.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\FunctionAnalyzer.cpp src\Core\JumpTableResolver.cpp src\Core\CFG.cpp src\Core\Demangle.cpp src\Disasm\JvmDisassembler.cpp src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp
+TEST|jvmannotate_test|src\Core\JvmAnnotate.cpp src\Core\JvmClass.cpp src\Disasm\JvmDisassembler.cpp src\Disasm\GmlDisassembler.cpp src\Core\GameMakerArchive.cpp
+TEST|jdwp_test|src\Core\Jdwp.cpp
+TEST|jdwp_client_mock_test|/DDS_JDWP_TEST_HOOKS src\Core\Jdwp.cpp src\Core\JdwpClient.cpp ws2_32.lib
+TEST|project_roundtrip_test|@Project @Persistence
+TEST|type_system_test|
+TEST|project_synth_test|@Project @Persistence
+TEST|raw_project_reopen_test|@Project @Persistence @Binary
+TEST|xref_report_test|src\Core\XrefIndex.cpp src\Core\Report.cpp
+TEST|xref_arch_test|@Decoder src\Core\XrefIndex.cpp src\Core\CFG.cpp src\Disasm\ZydisDisassembler.cpp src\Disasm\CapstoneDisassembler.cpp @Zydis vcpkg_installed\x64-windows-static\x64-windows-static\lib\capstone.lib
+TEST|cond_eval_test|src\Core\Cond.cpp
+TEST|cond_compiled_test|src\Core\Cond.cpp
+TEST|patch_pristine_test|
+TEST|live_patch_original_test|
+TEST|patched_image_test|@Binary
+TEST|decompiler_linemap_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|decompiler_python_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|decompiler_switch_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|decompiler_fixes_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|dataflow_decomp_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|decompiler_tempname_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|decompiler_folder_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|decompiler_ir_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|decompiler_presentation_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Decoder src\Disasm\ZydisDisassembler.cpp @Zydis
+TEST|funcannotate_test|@Decompiler src\Core\FuncAnnotate.cpp src\Core\NetworkApiCatalog.cpp src\Core\ValidationApiCatalog.cpp src\Core\CFG.cpp src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|cortex_test|src\Core\Cortex.cpp src\Core\NetworkApiCatalog.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\AuthorizationAnalysis.cpp src\Core\PersistentStateCatalog.cpp src\Core\GameMakerArchive.cpp
+TEST|prism_test|src\Core\Prism.cpp
+LIVE_TEST|x64_debug_test|@Decoder @Debugger src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Disasm\ZydisDisassembler.cpp @Zydis ws2_32.lib winhttp.lib wininet.lib src\Core\GameMakerArchive.cpp @GameMaker
+TEST|debugger_lifecycle_test|@Decoder @Debugger src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Disasm\ZydisDisassembler.cpp @Zydis ws2_32.lib winhttp.lib wininet.lib src\Core\GameMakerArchive.cpp @GameMaker
+LIVE_TEST|wow64_debug_test|@Decoder @Debugger src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Disasm\ZydisDisassembler.cpp @Zydis ws2_32.lib winhttp.lib wininet.lib src\Core\GameMakerArchive.cpp @GameMaker
+LIVE_TEST|authorization_watch_live_test|@Decoder @Debugger src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Disasm\ZydisDisassembler.cpp @Zydis ws2_32.lib winhttp.lib wininet.lib src\Core\GameMakerArchive.cpp @GameMaker
+TEST|ui_widgets_test|@Decoder src\Ui\Widgets.cpp src\Ui\Theme.cpp src\Ui\Fonts.cpp vcpkg_installed\x64-windows-static\x64-windows-static\lib\imgui.lib
+INTEGRATION_TEST|static_listing_actions_test|tests\run_static_listing_actions_test.ps1
+INTEGRATION_TEST|release_workbench_test|tests\run_release_workbench_test.ps1
+INTEGRATION_TEST|feature_tabs_ui_test|tests\run_feature_tabs_ui_test.ps1
+TEST|signature_library_test|src\Core\SignatureLibrary.cpp src\Core\Json.cpp src\Core\SigMatch.cpp src\Core\AtomicFile.cpp
+TEST|value_origin_test|src\Core\ValueOrigin.cpp src\Core\CFG.cpp @Binary
+TEST|gamemaker_archive_test|src\Core\GameMakerArchive.cpp
+TEST|gml_disasm_test|src\Core\GameMakerArchive.cpp src\Disasm\GmlDisassembler.cpp src\Core\CFG.cpp
+TEST|gamemaker_debug_test|src\Core\GameMakerDebug.cpp
+TEST|gamemaker_helper_image_test|src\Core\GameMakerHelperImage.cpp
+TEST|gamemaker_runner_test|src\Core\GameMakerRunner.cpp
+TEST|gamemaker_runner_discovery_test|src\Core\GameMakerRunnerDiscovery.cpp src\Core\GameMakerRunner.cpp src\Core\SigMatch.cpp src\Core\GameMakerHelperImage.cpp
+TEST|gamemaker_runner_binding_test|src\Core\GameMakerRunner.cpp
+TEST|gamemaker_helper_gate_test|
+TEST|gamemaker_inspection_test|src\Core\GameMakerInspection.cpp src\Core\GameMakerRunner.cpp
+TEST|gamemaker_helper_state_test|src\Core\GameMakerDebug.cpp src\Core\GameMakerRunner.cpp
+TEST|gamemaker_hook_mutation_test|
+TEST|gamemaker_project_test|@Project @Persistence
+TEST|gamemaker_load_test|@Binary src\Disasm\GmlDisassembler.cpp @Analysis
+TEST|patch_recovery_test|@Binary @Project @Persistence
+TEST|assembler_encoding_test|@Decoder src\Disasm\Assembler.cpp src\Core\PatchCompiler.cpp vcpkg_installed\x64-windows-static\x64-windows-static\lib\keystone.lib shell32.lib
+TEST|artifact_write_test|src\Core\ArtifactWrite.cpp @Binary
+TEST|debugger_memory_mutation_test|src\Core\DebuggerBreakpointMemory.cpp
+TEST|document_navigation_test|
+TEST|listing_instruction_controller_test|src\Core\ListingInstructionController.cpp
+TEST|listing_topology_controller_test|src\Core\ListingTopologyController.cpp src\Core\ListingPage.cpp
+TEST|register_inspection_controller_test|src\Core\RegisterInspectionController.cpp
+TEST|debugger_command_test|
+TEST|debugger_wake_policy_test|
+TEST|live_text_inspection_test|src\Core\LiveTextInspection.cpp
+TEST|live_text_symbol_retry_test|src\Core\LiveTextInspection.cpp src\Core\SymbolService.cpp src\Core\SymbolResolver.cpp src\Core\Demangle.cpp
+INTEGRATION_TEST|live_text_inspection_ui_test|tests\run_live_text_inspection_ui_test.ps1
+TEST|native_watch_observation_test|src\Core\NativeWatchObservation.cpp src\Core\RegisterInspectionController.cpp src\Core\Cond.cpp
+INTEGRATION_TEST|native_watch_observation_ui_test|tests\run_native_watch_observation_ui_test.ps1
+TEST|document_breakpoint_test|@DocumentRuntime @Project @Persistence
+TEST|document_types_test|@DocumentRuntime @Project @Persistence
+TEST|debugger_memory_command_policy_test|
+TEST|document_view_checkpoint_test|@DocumentRuntime @Project @Persistence
+TEST|document_synthesis_test|@DocumentRuntime @Project @Persistence
+TEST|document_gamemaker_test|@DocumentRuntime @Project @Persistence
+TEST|gamemaker_connection_owner_test|@Decoder @Debugger src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Disasm\ZydisDisassembler.cpp @Zydis ws2_32.lib winhttp.lib wininet.lib src\Core\GameMakerArchive.cpp src\Core\GameMakerDebug.cpp src\Core\GameMakerRunner.cpp src\Core\GameMakerHelperImage.cpp src\Core\GameMakerInspection.cpp src\Core\GameMakerRunnerDiscovery.cpp src\Core\SigMatch.cpp src\Core\ActionCapture.cpp src\Core\DebuggerActionCapture.cpp
+TEST|document_connections_test|@DocumentRuntime @Project @Persistence
+TEST|debugger_thread_command_test|@Decoder @Debugger src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Disasm\ZydisDisassembler.cpp @Zydis ws2_32.lib winhttp.lib wininet.lib src\Core\GameMakerArchive.cpp @GameMaker
+TEST|document_save_snapshot_test|@DocumentRuntime @Project @Persistence
+
+TEST|native_stack_observation_test|src\Core\NativeStackObservation.cpp
+INTEGRATION_TEST|native_stack_observation_ui_test|tests\run_native_stack_observation_ui_test.ps1
+TEST|debugger_breakpoint_command_policy_test|
+TEST|debugger_breakpoint_owner_test|@Decoder @Debugger src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Disasm\ZydisDisassembler.cpp @Zydis ws2_32.lib winhttp.lib wininet.lib src\Core\GameMakerArchive.cpp @GameMaker
+
+INTEGRATION_TEST|native_text_search_ui_test|tests\run_native_text_search_ui_test.ps1
+
+TEST|decompiler_output_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Decoder src\Disasm\ZydisDisassembler.cpp @Zydis
+TEST|debugger_register_mutation_test|
+
+TEST|debugger_register_owner_test|@Decoder @Debugger src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Disasm\ZydisDisassembler.cpp @Zydis ws2_32.lib winhttp.lib wininet.lib src\Core\GameMakerArchive.cpp @GameMaker
+TEST|debugger_hardware_owner_test|@Decoder @Debugger src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Disasm\ZydisDisassembler.cpp @Zydis ws2_32.lib winhttp.lib wininet.lib src\Core\GameMakerArchive.cpp @GameMaker
+
+TEST|dataflow_typed_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|dataflow_memory_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Decoder src\Disasm\ZydisDisassembler.cpp @Zydis
+
+TEST|live_pseudocode_controller_test|src\Core\LivePseudocodeController.cpp
+TEST|live_pseudocode_service_test|src\Core\LiveScanService.cpp src\Core\LiveScanListing.cpp src\Core\LiveListingBuild.cpp src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\GameMakerArchive.cpp src\Core\BehaviorEvidence.cpp src\Core\LibraryCode.cpp src\Core\LibraryCodeDatabase.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp
+
+# Each declaration requires emitter, compilation (when native), and real execution.
+# GENERATED|test|unique phase|C11, Cpp20 or Python3|single emitter flag
+GENERATED|decompiler_presentation_test|generated-c|C11|--emit-c
+GENERATED|decompiler_presentation_test|generated-python|Python3|--emit-python
+GENERATED|dataflow_typed_test|generated-c|C11|--emit-c
+GENERATED|dataflow_typed_test|generated-python|Python3|--emit-python
+GENERATED|dataflow_memory_test|generated-c|Cpp20|--emit-c
+GENERATED|dataflow_memory_test|generated-python|Python3|--emit-python
+GENERATED|dataflow_memory_test|generated-memory-c|Cpp20|--emit-memory-c
+GENERATED|dataflow_memory_test|generated-memory-python|Python3|--emit-memory-python
+GENERATED|dataflow_memory_test|generated-boundary-c|Cpp20|--emit-boundary-c
+GENERATED|dataflow_memory_test|generated-boundary-python|Python3|--emit-boundary-python
+TEST|dataflow_call_predicate_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp|300
+GENERATED|dataflow_call_predicate_test|generated-c|C11|--emit-c
+GENERATED|dataflow_call_predicate_test|generated-python|Python3|--emit-python
+
+TEST|binary_format_parser_test|src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\GameMakerArchive.cpp
+TEST|binary_metadata_snapshot_test|@Binary
+TEST|dataflow_control_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\DataFlowControlWriter.cpp|300
+GENERATED|dataflow_control_test|generated-c|C11|--emit-c
+GENERATED|dataflow_control_test|generated-python|Python3|--emit-python
+TEST|live_listing_owner_test|src\Core\LiveListingBuild.cpp src\Core\LiveListingController.cpp
+TEST|live_listing_decode_test|src\Core\LiveListingBuild.cpp src\Core\LiveListingController.cpp @Decoder src\Disasm\ZydisDisassembler.cpp @Zydis
+TEST|live_listing_service_test|src\Core\LiveScanService.cpp src\Core\LiveScanListing.cpp src\Core\LiveListingBuild.cpp src\Core\AnalysisJobs.cpp src\Core\ListingPage.cpp src\Core\CodeDataClassifier.cpp src\Core\JumpTableResolver.cpp src\Core\Demangle.cpp src\Core\XrefIndex.cpp src\Core\BinaryFile.cpp src\Core\BinaryImageMapping.cpp src\Core\PeFormatParser.cpp src\Core\ElfFormatParser.cpp src\Core\MachOFormatParser.cpp src\Core\JvmFormatParser.cpp src\Core\GmlFormatParser.cpp src\Core\JvmClass.cpp src\Core\FunctionAnalyzer.cpp src\Core\FunctionNamer.cpp src\Core\AlgoScan.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\GameMakerArchive.cpp src\Core\BehaviorEvidence.cpp src\Core\LibraryCode.cpp src\Core\LibraryCodeDatabase.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp
+
+TEST|triage_reducer_owner_test|src\Core\TriageImageEvidence.cpp src\Core\TriageFunctionEvidence.cpp @Binary src\Core\CrackmeTriage.cpp src\Core\XrefIndex.cpp src\Core\JumpTableResolver.cpp src\Core\NetworkApiCatalog.cpp src\Core\PersistentStateCatalog.cpp src\Core\ValidationApiCatalog.cpp src\Core\VerificationApiCatalog.cpp src\Core\MachineIdentityApiCatalog.cpp src\Core\FuncAnnotate.cpp src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp @Decoder src\Disasm\ZydisDisassembler.cpp @Zydis src\Core\TriageInstructionFacts.cpp src\Core\TriagePathEvidence.cpp src\Core\TriageLocalEvidence.cpp src\Core\TriageLineageEvidence.cpp src\Core\TriageScalarEvidence.cpp src\Core\TriageReplyEvidence.cpp src\Core\TriageEvidenceStorage.cpp src\Core\TriageAuthorizationEvidence.cpp src\Core\TriagePredicateEvidence.cpp src\Core\TriageTrailEvidence.cpp src\Core\TriagePatchAdviceEvidence.cpp src\Core\AuthorizationAnalysis.cpp src\Core\AuthorizationTrail.cpp src\Core\AuthorizationFieldAlias.cpp src\Core\AuthorizationPatchAdvisor.cpp
+
+GENERATED|dataflow_control_test|generated-structured-c|C11|--emit-structured-c
+GENERATED|dataflow_control_test|generated-structured-python|Python3|--emit-structured-python
+TEST|dataflow_general_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp src\Core\DataFlowControlWriter.cpp|300
+GENERATED|dataflow_general_test|generated-c|C11|--emit-c
+GENERATED|dataflow_general_test|generated-python|Python3|--emit-python
+
+# Consolidated feature-track coverage
+TEST|behavior_search_test|src\Core\BehaviorSearch.cpp @Binary
+TEST|behavior_search_named_writes_test|src\Core\BehaviorSearch.cpp @Binary
+TEST|decompile_import_contracts_test|@Binary
+TEST|typed_api_roles_test|src\Core\CFG.cpp @Decompiler src\Core\DataFlow.cpp src\Core\DataFlowTyped.cpp
+TEST|process_picker_test|src\Core\ProcessManager.cpp user32.lib psapi.lib
+TEST|memory_access_capture_test|
+TEST|game_knowledge_test|/MT /I vcpkg_installed\x64-windows-static\x64-windows-static\include src\Core\GameKnowledge.cpp src\Core\SigMatch.cpp src\Core\CFG.cpp src\Core\DataFlow.cpp src\Disasm\ZydisDisassembler.cpp vcpkg_installed\x64-windows-static\x64-windows-static\lib\Zydis.lib vcpkg_installed\x64-windows-static\x64-windows-static\lib\Zycore.lib @Binary @Decompiler src\Core\DataFlowTyped.cpp
+TEST|library_code_test|src\Core\LibraryCode.cpp
+TEST|library_code_database_test|src\Core\LibraryCodeDatabase.cpp src\Core\LibraryCode.cpp src\Core\AtomicFile.cpp src\Core\Json.cpp
+TEST|type_propagation_test|src\Core\CFG.cpp src\Core\DataFlow.cpp @Decompiler src\Core\DataFlowTyped.cpp
+TEST|javascript_package_test|src\Core\JavaScriptPackage.cpp src\Core\Json.cpp
+TEST|javascript_source_test|src\Core\JavaScriptSource.cpp src\Core\JavaScriptAst.cpp src\Core\JavaScriptBindings.cpp src\Core\JavaScriptSyntax.cpp
+TEST|javascript_readable_test|src\Core\JavaScriptSource.cpp src\Core\JavaScriptAst.cpp src\Core\JavaScriptBindings.cpp src\Core\JavaScriptSyntax.cpp
+TEST|javascript_syntax_test|src\Core\JavaScriptSyntax.cpp
+TEST|code_beautifier_test|src\Core\CodeBeautifier.cpp
+TEST|javascript_beautifier_test|src\Core\JavaScriptBeautifier.cpp src\Core\CodeBeautifier.cpp src\Core\JavaScriptSyntax.cpp
+TEST|code_syntax_highlight_test|
+TEST|javascript_bindings_test|src\Core\JavaScriptBindings.cpp src\Core\JavaScriptSyntax.cpp
+TEST|pe_entry_recovery_test|src\Core\PeEntryRecovery.cpp
+TEST|debugger_thread_control_test|
+TEST|managed_debugger_test|src\Core\DapProtocol.cpp src\Core\ManagedDebugger.cpp src\Core\ManagedDebuggerPackage.cpp src\Core\Json.cpp
+LIVE_TEST|managed_debugger_live_test|src\Core\DapProtocol.cpp src\Core\ManagedDebugger.cpp src\Core\ManagedDebuggerPackage.cpp src\Core\Json.cpp

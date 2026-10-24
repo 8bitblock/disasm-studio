@@ -9,12 +9,13 @@
 //   - thunks/wrappers that tail-jump to one import      -> j_<API>
 //   - the image entry point / selected raw base         -> start
 //   - empty / return-only stubs                         -> nullsub / ret_zero
-//   - a recognizable set of imported APIs               -> a semantic verb
+//   - imported calls and exact terminal API transfers   -> a semantic verb
 //                                                          (read_file, net_send,
 //                                                           inject_thread, ...)
 //   - strong subject text + a complete operation         -> a contextual intent
 //                                                          (licenseHashing,
 //                                                           configDecryption, ...)
+//   - proved strto* end-pointer/whitespace/NUL predicate -> is_number
 //   - a single notable API call                         -> <api>_wrapper
 //   - a distinctive identifier-like referenced string   -> that string
 //
@@ -44,6 +45,57 @@ struct NamerInput {
     uint32_t size    = 0;     // estimated body size in bytes (0 => scan a window)
     bool     isExport = false; // already named: kept as-is, only seeds de-dup
     std::string name;          // current name (export name, or sub_<addr>)
+    bool ownershipIncomplete = false; // scattered/truncated chunks are outside this body window
+};
+
+// Confidence describes the inference, not runtime execution or a probability.
+enum class NameConfidence { None, Low, Medium, High };
+inline const char* NameConfidenceLabel(NameConfidence confidence) {
+    switch (confidence) {
+    case NameConfidence::Low: return "low";
+    case NameConfidence::Medium: return "medium";
+    case NameConfidence::High: return "high";
+    default: return "unknown";
+    }
+}
+
+enum class NameEvidenceKind {
+    AnalysisRoot, ImportCall, TailCall, StringReference,
+    ResultCheck, ResultReturn, StoredOperation, ReturnShape
+};
+inline const char* NameEvidenceKindLabel(NameEvidenceKind kind) {
+    switch (kind) {
+    case NameEvidenceKind::AnalysisRoot: return "analysis root";
+    case NameEvidenceKind::ImportCall: return "import call";
+    case NameEvidenceKind::TailCall: return "tail call";
+    case NameEvidenceKind::StringReference: return "string reference";
+    case NameEvidenceKind::ResultCheck: return "result check";
+    case NameEvidenceKind::ResultReturn: return "result return";
+    case NameEvidenceKind::StoredOperation: return "stored operation";
+    case NameEvidenceKind::ReturnShape: return "return shape";
+    }
+    return "observation";
+}
+
+struct NameEvidenceObservation {
+    NameEvidenceKind kind = NameEvidenceKind::ImportCall;
+    NameConfidence confidence = NameConfidence::High;
+    uint64_t instructionVA = 0;
+    bool instructionVAValid = false; // address zero is a valid instruction
+    uint64_t relatedVA = 0;
+    bool relatedVAValid = false; // call target, literal, or producing call
+    std::string text;
+};
+
+// The bounded entry-reachable body supplies observations, not proof of the
+// function's intent, argument identity, complete program coverage, or execution.
+// No addresses are invented when GuessFromEvidence receives only pure inputs.
+struct NameEvidenceReport {
+    NameConfidence confidence = NameConfidence::None;
+    std::vector<NameEvidenceObservation> observations; // at most 32, text <= 192 bytes
+    bool bodySampled = false;
+    bool evidenceTruncated = false;
+    uint32_t sampledInstructionCount = 0;
 };
 
 // The result for one function (parallel to the NamerInput list).
@@ -51,6 +103,7 @@ struct GuessedName {
     std::string name;          // guessed name, or the original sub_ when no guess
     std::string reason;        // human-readable basis ("calls CreateFileW, ReadFile")
     bool        guessed = false;
+    NameEvidenceReport evidence;
 };
 
 // Bounded first-use evidence for one imported API return value.  The collector
@@ -64,6 +117,22 @@ struct ApiResultUseEvidence {
     bool normalizedReturned = false; // SETcc + full-width normalization reaches RET
 };
 
+// Per-call proof for a numeric-text predicate.  Keeping these facts together
+// prevents synthesis from combining an end-pointer check from one conversion
+// with an unrelated whitespace test or Boolean result elsewhere in the body.
+// The collector currently emits complete records only for conservative Win64
+// strto* shapes; other ABIs remain unnamed rather than guessed from API names.
+struct NumericTextPredicateEvidence {
+    std::string parserApi;
+    std::string whitespaceApi;
+    bool rejectsNoConversion = false;          // proves endptr != input
+    bool whitespaceConsumesParsedTail = false; // classifier consumes *endptr
+    bool advancesParsedTail = false;           // accepted whitespace advances endptr
+    bool validatesTerminator = false;           // success requires *endptr == NUL
+    bool materializesBooleanResult = false;     // decision arms form a C++ bool-shaped 0/1 value
+    bool complete = false;                      // all facts belong to this parser call
+};
+
 // A decoder-typed stored operation and one exact string reference in the same
 // short basic block. Merely having both somewhere in a function is insufficient.
 struct StringActionNameEvidence {
@@ -74,17 +143,25 @@ struct StringActionNameEvidence {
     bool storedSubtraction = false;
     bool sameBlock = false;
 };
+struct BehaviorNameEvidence {
+    std::string name;
+    std::string reason;
+    bool exactOperation = false;
+    bool complete = false;
+};
 
 // Evidence gathered about one function body. Kept deliberately small and free of
 // engine types so the synthesis below is pure and testable.
 struct FuncEvidence {
     int  instrCount = 0;
-    int  callCount  = 0;                // direct + indirect calls
+    int  callCount  = 0;                // direct/indirect calls + resolved import tail transfers
     std::vector<std::string> apis;      // bare imported-API names called (in order, de-duped)
     std::vector<std::string> apiCallSequence; // bounded imported calls in body order (duplicates kept)
     std::vector<std::string> strings;   // referenced string literals (raw text)
     std::vector<ApiResultUseEvidence> apiResultUses; // ordered, de-duped by exact API key
+    std::vector<NumericTextPredicateEvidence> numericTextPredicates; // bounded per parser call
     std::vector<StringActionNameEvidence> stringActions; // bounded string + stored-operation evidence
+    std::vector<BehaviorNameEvidence> behaviors; // separately grounded entity + exact field behavior
     bool isThunk      = false;          // body is essentially one jmp to a single target
     std::string thunkApi;               // API a thunk tail-jumps to ("" if its target isn't an API)
     bool selfRecursive = false;
@@ -98,6 +175,8 @@ struct FuncEvidence {
     // from generic API-set evidence so socket/HTTP workers never become checks.
     bool connectivityResultChecked  = false; // predicate result feeds an equality/zero branch
     bool connectivityResultReturned = false; // direct or canonically normalized result reaches RET
+    std::vector<NameEvidenceObservation> observations; // bounded decoder-backed provenance
+    bool evidenceTruncated = false;
 };
 
 // PURE: synthesize a name + reason from evidence. Returns guessed=false (empty

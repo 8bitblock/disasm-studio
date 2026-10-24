@@ -95,6 +95,10 @@ uint64_t AuthorizationWatch::prepare(const AuthorizationWatchPlan& plan,
         sites.insert(at, candidate);
     }
 
+    std::string documentIdentity=plan.documentIdentity;
+    std::string imagePath=plan.imagePath;
+    AttachedModuleIdentity expectedModule=plan.expectedModule;
+    AuthorizationWatchSourceEvidence sourceEvidence=plan.launchSource;
     std::lock_guard<std::mutex> lock(mtx_);
     ++generation_;
     if (!generation_) ++generation_;
@@ -119,19 +123,19 @@ uint64_t AuthorizationWatch::prepare(const AuthorizationWatchPlan& plan,
     target_ = {};
     mainImageBase_ = 0;
     imageSize_ = plan.imageSize;
-    documentIdentity_ = plan.documentIdentity;
+    documentIdentity_.swap(documentIdentity);
     documentId_ = plan.documentId;
     documentImageGeneration_ = plan.documentImageGeneration;
-    imagePath_ = plan.imagePath;
+    imagePath_.swap(imagePath);
     requireExactModuleIdentity_ = plan.requireExactModuleIdentity;
-    expectedModule_ = plan.expectedModule;
+    expectedModule_ = std::move(expectedModule);
     boundModule_ = {};
     sourceEvidenceRequired_ = plan.launchSource.bytes ||
                               plan.launchSource.fileIdentity.valid;
     sourceEvidenceValidated_ = false;
     sourceEvidenceFailed_ = false;
     sourceEvidenceError_.clear();
-    sourceEvidence_ = plan.launchSource;
+    sourceEvidence_ = std::move(sourceEvidence);
     options_ = options;
     preparedSites_ = std::move(sites);
     runtimeSites_.clear();
@@ -150,25 +154,25 @@ bool AuthorizationWatch::bindTarget(uint64_t generation,
          !ExactAuthorizationWatchModuleMatch(expectedModule_, mainImage)))
         return false;
 
-    target_ = target;
-    mainImageBase_ = mainImage.base;
-    boundModule_ = mainImage;
-    runtimeSites_.clear();
-    unmappedSkippedSites_ = 0;
+    AttachedModuleIdentity bound=mainImage;
+    std::map<uint64_t,RuntimeRecord> prepared;
+    size_t unmapped=0;
     for (const AuthorizationWatchSite& site : preparedSites_) {
         if ((imageSize_ && site.moduleRva >= imageSize_) ||
             site.moduleRva > std::numeric_limits<uint64_t>::max() - mainImage.base) {
-            ++unmappedSkippedSites_;
+            ++unmapped;
             continue;
         }
         const uint64_t runtimeVa = mainImage.base + site.moduleRva;
-        RuntimeRecord& record = runtimeSites_[runtimeVa];
+        RuntimeRecord& record = prepared[runtimeVa];
         record.moduleRva = site.moduleRva;
         if (record.semantics.empty()) record.signature = site.signature;
         else if (!CodeByteSignaturesEqual(record.signature, site.signature))
             record.signature = {};
         record.semantics.push_back(site);
     }
+    target_=target;mainImageBase_=mainImage.base;boundModule_=std::move(bound);
+    runtimeSites_.swap(prepared);unmappedSkippedSites_=unmapped;
     ++revision_;
     return true;
 }

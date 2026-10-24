@@ -1,6 +1,91 @@
 // Actual BinaryViewTab navigation/preset contracts, using the existing isolated
 // production-object ImGui fixture. No target is launched or attached.
-static void checkIntentWorkflows(const std::string& path) {
+#include <type_traits>
+
+void ds::NavigationUiFixtureAccess::checkNavigationSignatures() {
+static_assert(std::is_invocable_v<decltype(&BinaryViewTab::navigateTo), BinaryViewTab&, ImageVA>);
+static_assert(!std::is_invocable_v<decltype(&BinaryViewTab::navigateTo), BinaryViewTab&, uint64_t>);
+static_assert(!std::is_invocable_v<decltype(&BinaryViewTab::navigateTo), BinaryViewTab&, RuntimeVA>);
+static_assert(!std::is_invocable_v<decltype(&BinaryViewTab::navigateToFileOffset), BinaryViewTab&, AppContext&, ImageVA>);
+static_assert(!std::is_invocable_v<decltype(&BinaryViewTab::liveNavigate), BinaryViewTab&, RuntimeVA>);
+static_assert(!std::is_invocable_v<decltype(&AppContext::gotoAddress), AppContext&, RuntimeVA>);
+static_assert(!std::is_invocable_v<decltype(&AppContext::gotoAddressLive), AppContext&, RuntimeVA>);
+}
+
+static void checkTypedNavigationRequests(Fixture& f) { return ds::NavigationUiFixtureAccess::checkTypedNavigationRequests(f); }
+
+void ds::NavigationUiFixtureAccess::checkTypedNavigationRequests(Fixture& f) {
+    f.detached.state = DbgState::Paused;
+    f.detached.registersValid = true;
+    f.detached.pid = 73;
+    f.detached.sessionGeneration = 5;
+    f.detached.activeTid = 17;
+    const DebugTargetIdentity owner{73, 5};
+    CHECK(f.tab->liveNavigate(RuntimeVA{0}, owner));
+    CHECK(f.tab->mainView_ == 4 && f.tab->cursorLive_ && f.tab->cursorValid_);
+    const DocumentLocation liveZero = f.ctx.staticNavigation().current();
+    CHECK(liveZero.va() == 0 && liveZero.addressSpace() == DocumentAddressSpace::Live);
+    CHECK(DebugTargetIdentityMatches(liveZero.target(), owner));
+
+    // An explicitly FILE request leaves the LIVE view even when both addresses
+    // have the same numeric value. File offset zero is a third distinct location.
+    f.tab->navigateTo(ImageVA{0});
+    CHECK(f.tab->mainView_ == 0 && !f.tab->cursorLive_ && f.tab->cursorValid_);
+    CHECK(f.ctx.staticNavigation().current().addressSpace() == DocumentAddressSpace::File);
+    CHECK(f.ctx.staticNavigation().backStack().back() == liveZero);
+    const DocumentLocation fileZero = f.ctx.staticNavigation().current();
+    f.tab->navigateToFileOffset(f.ctx, FileOffset{0});
+    CHECK(f.ctx.staticNavigation().current().addressSpace() == DocumentAddressSpace::FileOffset);
+    f.tab->navBack();
+    CHECK(f.ctx.staticNavigation().current() == fileZero);
+    f.tab->navBack();
+    CHECK(f.ctx.staticNavigation().current() == liveZero);
+    f.tab->navigateTo(ImageVA{8});
+
+    // Rejected ownership cannot partially select a view, alter the cursor or
+    // rewrite either side of the history, including same-PID reattachments.
+    const DocumentLocation before = f.ctx.staticNavigation().current();
+    const auto back = f.ctx.staticNavigation().backStack();
+    const auto forward = f.ctx.staticNavigation().forwardStack();
+    CHECK(!f.tab->liveNavigate(RuntimeVA{0}, {}));
+    CHECK(!f.tab->liveNavigate(RuntimeVA{0}, {73, 4}));
+    f.tab->setLiveCursor(RuntimeVA{0}, {73, 4});
+    f.tab->restoreNavigationLocation(DocumentLocation{RuntimeVA{0}, {73, 4}});
+    CHECK(f.ctx.staticNavigation().current() == before);
+    CHECK(f.ctx.staticNavigation().backStack() == back);
+    CHECK(f.ctx.staticNavigation().forwardStack() == forward);
+    CHECK(f.tab->mainView_ == 0 && !f.tab->cursorLive_ && f.tab->cursorVA_ == 8);
+
+    ++f.detached.sessionGeneration;
+    f.detached.regs.rip = 0x5000;
+    f.tab->restoreLiveCursor(f.detached);
+    CHECK(f.tab->cursorLive_ && f.tab->cursorVA_ == 0x5000);
+    CHECK(DebugTargetIdentityMatches(f.ctx.staticNavigation().current().target(), {73, 6}));
+    ++f.detached.sessionGeneration;
+    f.detached.regs.rip = 0;
+    f.tab->restoreLiveCursor(f.detached); // even an already LIVE cursor must retire its old owner
+    CHECK(f.tab->cursorLive_ && f.tab->cursorValid_ && f.tab->cursorVA_ == 0);
+    CHECK(DebugTargetIdentityMatches(f.ctx.staticNavigation().current().target(), {73, 7}));
+    f.tab->navigateTo(ImageVA{8});
+    f.detached.state = DbgState::Terminated;
+    CHECK(!f.tab->liveNavigate(RuntimeVA{0}, {73, 7}));
+    CHECK(f.tab->mainView_ == 0 && !f.tab->cursorLive_ && f.tab->cursorVA_ == 8);
+    f.detached = {};
+    f.ctx.gotoAddress(ImageVA{0});
+    const DocumentLocation queuedFile = f.ctx.requestedGoto;
+    f.ctx.gotoAddressLive(RuntimeVA{0}, {});
+    CHECK(f.ctx.requestedGoto == queuedFile); // invalid LIVE request cannot erase a valid queued request
+    f.ctx.gotoAddressLive(RuntimeVA{0}, owner);
+    CHECK(f.ctx.requestedGoto.valid() && f.ctx.requestedGoto.addressSpace() == DocumentAddressSpace::Live);
+    CHECK(DebugTargetIdentityMatches(f.ctx.requestedGoto.target(), owner));
+    f.ctx.requestedGoto = {};
+    f.ctx.staticNavigation().clear();
+    f.tab->setStaticCursor(ImageVA{0});
+}
+
+static void checkIntentWorkflows(const std::string& path) { return ds::NavigationUiFixtureAccess::checkIntentWorkflows(path); }
+
+void ds::NavigationUiFixtureAccess::checkIntentWorkflows(const std::string& path) {
     Fixture f(path);
     frame([&] {
         f.tab->applyWorkflow(f.ctx, 0);
@@ -16,46 +101,47 @@ static void checkIntentWorkflows(const std::string& path) {
         f.tab->applyWorkflow(f.ctx, 3);
         CHECK(f.ctx.requestedTab == "Binary Diff");
 
-        f.tab->navigateToStaticView(0, DocumentView::Assembly);
+        f.tab->navigateToStaticView(ds::ImageVA{0}, DocumentView::Assembly);
         f.tab->viewPins_[0] = f.ctx.staticNavigation().current();
-        CHECK(f.tab->viewPins_[0].valid && f.tab->viewPins_[0].va == 0);
+        CHECK(f.tab->viewPins_[0].valid() && f.tab->viewPins_[0].va() == 0);
         f.tab->selectRepresentation(f.ctx, 2);
-        f.tab->setStaticCursor(kTarget + 8);
+        f.tab->setStaticCursor(ds::ImageVA{kTarget + 8});
         f.tab->selectRepresentation(f.ctx, 0);
         CHECK(f.tab->cursorValid_ && f.tab->cursorVA_ == 0 && f.tab->mainView_ == 0);
         f.tab->viewPins_[0] = {};
         f.tab->selectRepresentation(f.ctx, 2);
-        f.tab->setStaticCursor(kTarget + 16);
+        f.tab->setStaticCursor(ds::ImageVA{kTarget + 16});
         f.tab->selectRepresentation(f.ctx, 0);
         CHECK(f.tab->cursorVA_ == kTarget + 16);
-        f.tab->navigateTo(0);
-        f.tab->navigateTo(kTarget);
+        f.tab->navigateTo(ds::ImageVA{0});
+        f.tab->navigateTo(ds::ImageVA{kTarget});
         f.tab->navBack();
         const size_t backSize = f.ctx.staticNavigation().backStack().size();
         const size_t forwardSize = f.ctx.staticNavigation().forwardStack().size();
         CHECK(forwardSize > 0);
-        f.tab->viewPins_[2] = {kTarget + 4, true, DocumentView::Hex, DocumentAddressSpace::File};
+        f.tab->viewPins_[2] = {ImageVA{kTarget + 4}, DocumentView::Hex};
         f.tab->selectRepresentation(f.ctx, 2);
         CHECK(f.tab->cursorVA_ == kTarget + 4);
         CHECK(f.ctx.staticNavigation().backStack().size() == backSize);
         CHECK(f.ctx.staticNavigation().forwardStack().size() == forwardSize);
         f.tab->viewPins_[2] = {};
-        f.tab->navigateToStaticView(0, DocumentView::Assembly);
+        f.tab->navigateToStaticView(ds::ImageVA{0}, DocumentView::Assembly);
         f.tab->viewPins_[0] = f.ctx.staticNavigation().current();
-        f.tab->setStaticCursor(kTarget + 2);
-        f.tab->navigateToStaticView(kTarget + 6, DocumentView::Hex);
+        f.tab->setStaticCursor(ds::ImageVA{kTarget + 2});
+        f.tab->navigateToStaticView(ds::ImageVA{kTarget + 6}, DocumentView::Hex);
         f.tab->selectRepresentation(f.ctx, 0);
         CHECK(f.tab->cursorVA_ == kTarget + 2);
 
         f.detached.state = DbgState::Paused; f.detached.pid = 42; f.detached.sessionGeneration = 2;
+        f.detached.registersValid = true;
         f.detached.regs.rip = 0x9000;
-        f.tab->viewPins_[4] = {0x8000, true, DocumentView::LiveAssembly,
-            DocumentAddressSpace::Live, {42, 1}};
+        f.tab->viewPins_[4] = {RuntimeVA{0x8000}, {42, 1}};
         f.tab->selectRepresentation(f.ctx, 4);
-        CHECK(!f.tab->viewPins_[4].valid);
+        CHECK(!f.tab->viewPins_[4].valid());
         CHECK(!f.tab->cursorValid_ || f.tab->cursorVA_ != 0x8000);
         f.detached = {};
         f.tab->selectRepresentation(f.ctx, 0);
+        checkTypedNavigationRequests(f);
     });
 
     // Shared authored type names update both inspector/hex presentation without
@@ -63,8 +149,9 @@ static void checkIntentWorkflows(const std::string& path) {
     TypeDefinition scalar; scalar.id = 1; scalar.name = "uint32_t";
     TypeDefinition structure; structure.id = 2; structure.name = "Player";
     structure.kind = TypeKind::Structure; structure.fields = {{1, "health", 1, 0}};
-    f.ctx.staticProject().typeRegistry.types = {scalar, structure};
-    f.ctx.staticProject().typeRegistry.applications = {{0, 2, "player"}};
+    CHECK(f.ctx.editStaticTypes(f.ctx.staticDocumentEditTicket(),UpsertDocumentTypeDefinition{scalar},"fixture scalar").applied());
+    CHECK(f.ctx.editStaticTypes(f.ctx.staticDocumentEditTicket(),UpsertDocumentTypeDefinition{structure},"fixture structure").applied());
+    CHECK(f.ctx.editStaticTypes(f.ctx.staticDocumentEditTicket(),ApplyDocumentType{ImageVA{0},2,"player"},"fixture application").applied());
     CHECK(ValidateTypeRegistry(f.ctx.staticProject().typeRegistry));
     f.tab->lowerAdvancedMode_ = true; f.tab->focusTypesTab_ = true;
     // ImGui queues selection while discovering a new tab. The following frame
@@ -74,7 +161,8 @@ static void checkIntentWorkflows(const std::string& path) {
         f.tab->renderLowerTabs(f.ctx, false);
     });
     CHECK(!f.tab->focusTypesTab_);
-    f.ctx.staticProject().typeRegistry.types[1].fields[0].name = "hitpoints";
+    structure.fields[0].name = "hitpoints";
+    CHECK(f.ctx.editStaticTypes(f.ctx.staticDocumentEditTicket(),UpsertDocumentTypeDefinition{structure},"rename member").applied());
     CHECK(ResolveTypeFieldAt(f.ctx.staticProject().typeRegistry, 2, 0, 4)->name == "hitpoints");
 
     // A valid persisted 64-bit identity may exhaust the monotone allocator.
@@ -82,7 +170,7 @@ static void checkIntentWorkflows(const std::string& path) {
     // zero-ID dirty draft that hides its own Save/Discard controls.
     TypeDefinition lastIdentity;
     lastIdentity.id = UINT64_MAX; lastIdentity.name = "last_identity";
-    f.ctx.staticProject().typeRegistry.types.push_back(lastIdentity);
+    CHECK(f.ctx.editStaticTypes(f.ctx.staticDocumentEditTicket(),UpsertDocumentTypeDefinition{lastIdentity},"last identity").applied());
     CHECK(ValidateTypeRegistry(f.ctx.staticProject().typeRegistry));
     CHECK(NextTypeId(f.ctx.staticProject().typeRegistry) == 0);
     std::string typeText;
@@ -120,7 +208,9 @@ static void checkIntentWorkflows(const std::string& path) {
 
 // Exercise the actual command band with long context, scaled controls, and
 // keyboard copy. Source provenance must stay visible when context is elided.
-static void checkWorkflowRefinement(const std::string& path) {
+static void checkWorkflowRefinement(const std::string& path) { return ds::NavigationUiFixtureAccess::checkWorkflowRefinement(path); }
+
+void ds::NavigationUiFixtureAccess::checkWorkflowRefinement(const std::string& path) {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGuiIO& io = ImGui::GetIO();
@@ -131,7 +221,7 @@ static void checkWorkflowRefinement(const std::string& path) {
     f.tab->functions_ = {{0, std::string(250, 'W') + "##literal_symbol", 32}};
     ++f.tab->functionsGen_;
     f.tab->funcIndexDirty_ = true;
-    frame([&] { f.tab->navigateToStaticView(0, DocumentView::Assembly); });
+    frame([&] { f.tab->navigateToStaticView(ds::ImageVA{0}, DocumentView::Assembly); });
     const float previousScale = theme::UiScale();
     const float previousFontScale = io.FontGlobalScale;
     ImVec2 breadcrumbMin, breadcrumbMax;
@@ -200,8 +290,7 @@ static void checkWorkflowRefinement(const std::string& path) {
         CHECK(std::string(ImGui::GetClipboardText()) == "FILE:0x0");
 
         // Copy retains exact FILE-offset provenance and 64-bit address digits.
-        f.tab->navigation_->replaceCurrent({UINT64_MAX, true, DocumentView::Hex,
-                                            DocumentAddressSpace::FileOffset});
+        f.tab->navigation_->replaceCurrent(DocumentLocation{FileOffset{UINT64_MAX}});
         paint();
         ImGui::ActivateItemByID(id);
         paint();
@@ -211,8 +300,7 @@ static void checkWorkflowRefinement(const std::string& path) {
         paint(); paint();
         CHECK(breadcrumbMax.y - breadcrumbMin.y >= ImGui::GetFontSize() * 2.0f);
         CHECK(window->ScrollMax.x == 0.0f);
-        f.tab->navigation_->replaceCurrent({0xFEDCBA9876543210ull, true,
-            DocumentView::LiveAssembly, DocumentAddressSpace::Live, {42, 1}});
+        f.tab->navigation_->replaceCurrent(DocumentLocation{RuntimeVA{0xFEDCBA9876543210ull}, {42, 1}});
         paint();
         ImGui::FocusWindow(window);
         ImGui::ActivateItemByID(id);

@@ -1,4 +1,5 @@
 #pragma once
+#include "../Ui/DebuggerCommandReceipt.h"
 //
 // ConnectionsTab.h
 // A standalone network-activity tab: a system-wide view of every process's TCP
@@ -13,6 +14,7 @@
 //
 #include "ITab.h"
 #include "../Core/ConnectionSchema.h"
+#include "../Core/DocumentConnections.h"
 #include "../Core/ProcessManager.h"
 #include <atomic>
 #include <condition_variable>
@@ -27,6 +29,8 @@
 namespace ds {
 
 class ConnectionsTab final : public ITab {
+    friend struct ConnectionsUiFixtureAccess;
+    friend struct CommunicationsUiFixtureAccess;
 public:
     ConnectionsTab();
     ~ConnectionsTab() override;
@@ -42,6 +46,7 @@ public:
     }
 
 private:
+    ui::DebuggerCommandReceipt observerCommandReceipt_;
     // One observed endpoint, retained across polls so closed connections persist
     // as history. Tick fields are GetTickCount() milliseconds.
     struct ConnRecord {
@@ -73,6 +78,10 @@ private:
                                     uint32_t eventsTableId = 0);
     void renderObservationLog(AppContext& ctx, bool& on, bool canStart);
     void renderLocalApiFramework(AppContext& ctx);
+    bool appendConnectionEvent(AppContext& ctx);
+    bool clearConnectionEvents(AppContext& ctx);
+    bool retryConnectionDraft(AppContext& ctx);
+    bool newConnectionDraft(AppContext& ctx);
 
     struct PollJob { uint64_t epoch = 0; bool clearHistory = false; };
     struct PollResult {
@@ -87,7 +96,7 @@ private:
 
     ProcessManager           pm_;             // used only by the polling worker
     // Local API framework (schema/config/event timeline only; no listener here).
-    uint64_t                 apiProjectHash_ = ~0ull;
+    DocumentConnectionsDraft apiDraft_, apiTimelineDraft_;
     char                     apiTokenBuf_[256] = "";
     char                     apiEventBuf_[2048] =
         "{\n"

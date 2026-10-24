@@ -184,6 +184,28 @@ int main() {
         CHECK(!EvalCompiled(p, cc2, false));   // same program, different live state
     }
 
+    // Address arithmetic is unsigned modulo 2^64, including INT64_MIN
+    // displacement negation. Both evaluator paths must preserve these bits.
+    {
+        const struct { const char* expression; uint64_t address; } extremes[] = {
+            {"[0-0x8000000000000000]",0x8000000000000000ull},
+            {"[0+0x8000000000000000]",0x8000000000000000ull},
+            {"[0x8000000000000000-0x8000000000000000]",0},
+            {"[0x7fffffffffffffff+1]",0x8000000000000000ull},
+            {"[0xffffffffffffffff+1]",0},
+            {"[0-0xffffffffffffffff]",1},
+            {"[0xffffffffffffffff+0x8000000000000000]",0x7fffffffffffffffull},
+        };
+        CondContext addressContext;unsigned reads=0;uint64_t expectedAddress=0;
+        addressContext.mem=[&](uint64_t address){CHECK(address==expectedAddress);++reads;return address;};
+        for(const auto& item:extremes) {
+            expectedAddress=item.address;uint64_t value=~item.address;CondOperand operand;
+            CHECK(CompileExpression(item.expression,operand));
+            CHECK(EvalCompiled(operand,addressContext,value)&&value==item.address);
+            CHECK(EvalExpression(item.expression,addressContext,value)&&value==item.address);
+        }
+        CHECK(reads==2*std::size(extremes));
+    }
     if (g_fail) { std::printf("\n%d CHECK(s)/mismatch(es) FAILED\n", g_fail); return 1; }
     std::printf("cond_compiled_test: all checks passed\n");
     return 0;

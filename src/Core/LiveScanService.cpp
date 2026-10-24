@@ -2,13 +2,142 @@
 // LiveScanService.cpp — see LiveScanService.h.
 //
 #include "LiveScanService.h"
+#include "CFG.h"
+#include "FunctionPrototype.h"
 #include "XrefIndex.h"     // FindRefsInBuffer
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <limits>
 
 namespace ds {
+
+namespace {
+bool TokenOwnedLiveKind(LiveKind kind) {
+    return kind == LiveKind::Pattern || kind == LiveKind::Decompile || kind == LiveKind::Listing;
+}
+
+uint64_t HashLiveBytes(const uint8_t* bytes, size_t size) {
+    uint64_t hash = 1469598103934665603ull;
+    for (size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    hash = (hash ^ static_cast<uint64_t>(size)) * 1099511628211ull;
+    return hash ? hash : 1;
+}
+} // namespace
+
+
+namespace {
+
+// Match ScanStringsBuffer's printable UTF-8 / ASCII-only UTF-16LE discovery,
+// retaining only its 512-byte preview. State, not overlapping suffix scans,
+// preserves the original address of arbitrarily long runs across chunk reads.
+class StreamingLiveStrings {
+public:
+    explicit StreamingLiveStrings(std::function<void(StrResult&&)> emit)
+        : emit_(std::move(emit)) {}
+
+    void append(const uint8_t* bytes, size_t size, uint64_t base) {
+        for (size_t i = 0; i < size; ++i) {
+            narrowByte(bytes[i], base + i);
+            wideByte(bytes[i], base + i);
+        }
+    }
+    void finishSpan() {
+        finish(narrow_, false);
+        finish(wide_, true);
+        pendingCount_ = pendingSize_ = 0;
+        wideLowValid_ = false;
+    }
+
+private:
+    struct Run {
+        uint64_t start = 0;
+        size_t characters = 0;
+        std::string text;
+        bool truncated = false;
+    } narrow_, wide_;
+    std::function<void(StrResult&&)> emit_;
+    uint8_t pending_[4]{};
+    size_t pendingCount_ = 0, pendingSize_ = 0;
+    uint64_t pendingAddress_ = 0, wideLowAddress_ = 0;
+    uint8_t wideLow_ = 0;
+    bool wideLowValid_ = false;
+
+    static bool ascii(uint8_t byte) {
+        return (byte >= 0x20 && byte < 0x7f) || byte == '\t';
+    }
+    void finish(Run& run, bool wide) {
+        if (run.characters >= 4)
+            emit_({run.start, std::move(run.text), wide, run.truncated});
+        run = {};
+    }
+    static void unit(Run& run, uint64_t address, const uint8_t* bytes, size_t size) {
+        if (!run.characters) run.start = address;
+        ++run.characters;
+        if (!run.truncated && run.text.size() + size <= 512)
+            run.text.append(reinterpret_cast<const char*>(bytes), size);
+        else run.truncated = true;
+    }
+    void narrowByte(uint8_t byte, uint64_t address) {
+        if (pendingCount_) {
+            if ((byte & 0xc0) == 0x80) {
+                pending_[pendingCount_++] = byte;
+                if (pendingCount_ != pendingSize_) return;
+                uint32_t cp = pending_[0] & (pendingSize_ == 2 ? 0x1f : pendingSize_ == 3 ? 0x0f : 0x07);
+                for (size_t i = 1; i < pendingSize_; ++i) cp = (cp << 6) | (pending_[i] & 0x3f);
+                const bool valid = cp >= (pendingSize_ == 2 ? 0x80u : pendingSize_ == 3 ? 0x800u : 0x10000u) &&
+                    cp >= 0xa0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
+                if (valid) unit(narrow_, pendingAddress_, pending_, pendingSize_);
+                else finish(narrow_, false);
+                pendingCount_ = pendingSize_ = 0;
+                return;
+            }
+            // The incomplete unit is a separator; reconsider this byte so an
+            // ASCII character after an invalid lead can begin the next run.
+            pendingCount_ = pendingSize_ = 0;
+            finish(narrow_, false);
+        }
+        if (ascii(byte)) unit(narrow_, address, &byte, 1);
+        else if (byte >= 0xc2 && byte <= 0xf4) {
+            pending_[0] = byte; pendingCount_ = 1; pendingAddress_ = address;
+            pendingSize_ = byte <= 0xdf ? 2 : byte <= 0xef ? 3 : 4;
+        } else finish(narrow_, false);
+    }
+    void wideByte(uint8_t byte, uint64_t address) {
+        if (wideLowValid_) {
+            wideLowValid_ = false;
+            if (!byte) { unit(wide_, wideLowAddress_, &wideLow_, 1); return; }
+            finish(wide_, true);
+        }
+        if (ascii(byte)) {
+            wideLow_ = byte; wideLowAddress_ = address; wideLowValid_ = true;
+        } else finish(wide_, true);
+    }
+};
+
+} // namespace
+
+std::string FormatLiveStringsStatus(const LiveScanResult& result) {
+    if (!result.complete)
+        return result.error.empty() ? "Live string scan did not complete."
+            : "Live string scan failed: " + result.error;
+    std::string status = std::to_string(result.strings.size()) + " string(s); " +
+        std::to_string(result.scannedBytes) + " of " + std::to_string(result.requestedBytes) +
+        " requested byte(s) read; " + std::to_string(result.completedRanges) + " of " +
+        std::to_string(result.requestedRanges) + " range(s) processed; " +
+        std::to_string(result.readAttempts) + " read attempt(s)";
+    if (result.truncated) status += "; partial coverage: scan limit reached";
+    if (result.scannedBytes < result.attemptedBytes)
+        status += "; partial coverage: " + std::to_string(result.attemptedBytes - result.scannedBytes) +
+            " unreadable byte(s)";
+    if (result.partialChunks || result.unreadableChunks)
+        status += "; " + std::to_string(result.partialChunks) + " short read(s), " +
+            std::to_string(result.unreadableChunks) + " zero-byte read(s), including retries";
+    if (!result.scopeWarning.empty()) status += "; " + result.scopeWarning;
+    if (!result.coverageComplete()) status += ". Missing strings remain unknown.";
+    return status;
+}
 
 std::string FormatLiveXrefStatus(const LiveScanResult& result) {
     if (!result.complete)
@@ -26,7 +155,12 @@ std::string FormatLiveXrefStatus(const LiveScanResult& result) {
     return status;
 }
 
-LiveScanService::LiveScanService(DecoderFactory factory) : factory_(std::move(factory)) {
+LiveScanService::LiveScanService(DecoderFactory factory, LiveDecompileLimits limits, LiveListingLimits listingLimits)
+    : listingBudget_(std::make_shared<LiveListingBudget>(listingLimits)), decompileBudget_(std::make_shared<LiveDecompileBudget>(limits)), factory_(std::move(factory)) {
+    decompileBudget_->limits.jobs=(std::min)(limits.jobs,decompileSlots_.size());
+    listingBudget_->limits.jobs=(std::min)(listingLimits.jobs,listingSlots_.size());
+    listingBudget_->limits.windowBytes=(std::min<size_t>)(listingLimits.windowBytes,4u<<20);
+    listingBudget_->limits.retainedBytes=(std::min<size_t>)(listingLimits.retainedBytes,64u<<20);
     unsigned hc = std::thread::hardware_concurrency();
     unsigned n  = hc > 3 ? hc - 2 : 1;
     if (n > 8) n = 8;
@@ -71,6 +205,7 @@ LiveScanService::~LiveScanService() {
 }
 
 uint64_t LiveScanService::enqueue(Job&& j) {
+    if(j.kind==LiveKind::Decompile)return enqueueDecompile(std::move(j)).token;
     uint64_t token;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -83,7 +218,7 @@ uint64_t LiveScanService::enqueue(Job&& j) {
 }
 
 void LiveScanService::publishResultLocked(LiveScanResult&& result) {
-    const bool nonPattern = result.kind != LiveKind::Pattern;
+    const bool nonPattern = !TokenOwnedLiveKind(result.kind);
     results_.push_back(std::move(result));
     if (!nonPattern) return;
 
@@ -91,18 +226,65 @@ void LiveScanService::publishResultLocked(LiveScanResult&& result) {
     constexpr size_t kMaxSharedResults = 256;
     if (nonPatternResultCount_ <= kMaxSharedResults) return;
 
-    // A Pattern completion belongs to one exact UI token and must not vanish
+    // A token-owned completion belongs to one exact UI request and must not vanish
     // merely because unrelated shared work completed later. Evict only the
     // oldest ordinary result, keeping its historical bound independent of
     // retained Pattern completions.
     const auto oldestShared = std::find_if(
         results_.begin(), results_.end(), [](const LiveScanResult& candidate) {
-            return candidate.kind != LiveKind::Pattern;
+            return !TokenOwnedLiveKind(candidate.kind);
         });
     if (oldestShared != results_.end()) {
         results_.erase(oldestShared);
         --nonPatternResultCount_;
     }
+}
+
+void LiveScanService::reapCancelledDecompilesLocked() noexcept {
+    std::erase_if(queue_,[](const Job& j){return (j.decompileLease&&j.decompileLease->cancelled.load()) || (j.listingLease&&j.listingLease->cancelled.load());});
+    std::erase_if(results_,[](const LiveScanResult& r){return (r.decompileLease&&r.decompileLease->cancelled.load()) || (r.listing&&r.listing->lease&&r.listing->lease->cancelled.load());});
+}
+
+LiveDecompileAdmission LiveScanService::enqueueDecompile(Job&& job) noexcept {
+    try {
+        const auto limits=decompileBudget_->limits;
+        const size_t metadata=MeasureLiveDecompileMetadata(job.decompileNames.get(),job.decompilePrototype.get(),limits);
+        const size_t overhead=sizeof(Job)+sizeof(LiveDecompileTicket)+sizeof(LiveDecompileLease)+1024;
+        if(metadata>limits.metadataBytes||metadata>SIZE_MAX-overhead||
+            job.decompileSignature.capacity()>limits.metadataBytes-metadata)
+            return {0,{},LiveDecompileStatus::Overloaded};
+        auto lease=std::make_shared<LiveDecompileLease>(decompileBudget_);
+        std::lock_guard lock(mtx_);
+        reapCancelledDecompilesLocked();
+        auto slot=std::find_if(decompileSlots_.begin(),decompileSlots_.end(),[](const auto& value){return value.lease.expired();});
+        if(slot==decompileSlots_.end()||!nextToken_||nextToken_==UINT64_MAX||
+            !lease->admit(metadata+overhead+job.decompileSignature.capacity()))
+            return {0,{},LiveDecompileStatus::Overloaded};
+        const uint64_t token=nextToken_;
+        job.token=token;job.decompileLease=lease;
+        queue_.push_back(std::move(job));
+        ++nextToken_;*slot={token,lease};pending_.store(true);
+        cv_.notify_one();
+        return {token,std::move(lease),LiveDecompileStatus::Pending};
+    } catch(...) {return {0,{},LiveDecompileStatus::Failed};}
+}
+
+LiveDecompileAdmission LiveScanService::requestOwnedDecompile(OwnedLiveDecompileRequest request) noexcept {
+    try {
+        if(!request.ticket||!request.ticket->requestId||!request.ticket->scope.valid()||
+            !request.ticket->metadata||!request.reader||!request.current||!request.epoch)
+            return {0,{},LiveDecompileStatus::Failed};
+        Job job;job.kind=LiveKind::Decompile;
+        const auto& scope=request.ticket->scope;
+        job.ranges={{scope.read.address.value(),scope.read.bytes}};job.decoder=scope.decoder;
+        job.epoch=request.epoch;job.reader=std::move(request.reader);job.decompileCurrent=std::move(request.current);
+        job.extentKnown=scope.extentKnown;job.extentClipped=scope.extentClipped;
+        job.decompileNames=request.ticket->metadata->names;job.decompilePrototype=request.ticket->metadata->prototype;
+        job.decompileIdentity={scope.read.stop.session.target.pid,scope.read.stop.session.target.sessionGeneration,
+            scope.read.stop.generation,request.ticket->requestId,scope.read.address.value()};
+        job.decompileTicket=std::move(request.ticket);job.previousCapture=std::move(request.previous);
+        return enqueueDecompile(std::move(job));
+    }catch(...){return {0,{},LiveDecompileStatus::Failed};}
 }
 
 uint64_t LiveScanService::requestStrings(std::vector<LiveRange> ranges, MemReader reader,
@@ -159,10 +341,42 @@ uint64_t LiveScanService::requestPattern(std::vector<LiveRange> ranges,
     return enqueue(std::move(j));
 }
 
+uint64_t LiveScanService::requestDecompile(
+    uint64_t functionVA, size_t bytes, bool extentKnown,
+    const DecoderConfig& decoder, MemReader reader, uint64_t epoch,
+    LiveDecompileIdentity identity,
+    std::shared_ptr<const DecompileNameMap> names, std::string signature,
+    bool extentClipped, uint64_t knownByteHash,
+    std::shared_ptr<const FunctionPrototype> prototype,
+    std::shared_ptr<const LiveDecompileCapture> previous) {
+    Job j;
+    j.previousCapture=std::move(previous);
+    j.kind = LiveKind::Decompile;
+    j.ranges = {{functionVA, static_cast<uint64_t>(bytes)}};
+    j.decoder = decoder;
+    j.reader = std::move(reader);
+    j.epoch = epoch;
+    j.extentKnown = extentKnown;
+    j.extentClipped = extentClipped;
+    j.knownByteHash = knownByteHash;
+    identity.functionVA = functionVA;
+    j.decompileIdentity = identity;
+    j.decompileNames = std::move(names);
+    if (!prototype && !signature.empty()) {
+        FunctionPrototype parsed;
+        if (ParseFunctionPrototype(signature, parsed))
+            prototype = std::make_shared<const FunctionPrototype>(std::move(parsed));
+    }
+    j.decompilePrototype = std::move(prototype);
+    if (!j.decompilePrototype) j.decompileSignature = std::move(signature);
+    return enqueue(std::move(j));
+}
+
 bool LiveScanService::tryTake(LiveScanResult& out) {
     std::lock_guard<std::mutex> lk(mtx_);
+    reapCancelledDecompilesLocked();
     if (results_.empty()) return false;
-    if (results_.front().kind != LiveKind::Pattern)
+    if (!TokenOwnedLiveKind(results_.front().kind))
         --nonPatternResultCount_;
     out = std::move(results_.front());
     results_.pop_front();
@@ -182,11 +396,25 @@ bool LiveScanService::tryTakePattern(uint64_t token, LiveScanResult& out) {
     return true;
 }
 
+bool LiveScanService::tryTakeDecompile(uint64_t token, LiveScanResult& out) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    reapCancelledDecompilesLocked();
+    const auto found = std::find_if(results_.begin(), results_.end(),
+        [token](const LiveScanResult& result) {
+            return result.kind == LiveKind::Decompile && result.token == token;
+        });
+    if (found == results_.end()) return false;
+    out = std::move(*found);
+    results_.erase(found);
+    return true;
+}
+
 bool LiveScanService::tryTakeNonPattern(LiveScanResult& out) {
     std::lock_guard<std::mutex> lk(mtx_);
+    reapCancelledDecompilesLocked();
     const auto found = std::find_if(results_.begin(), results_.end(),
         [](const LiveScanResult& result) {
-            return result.kind != LiveKind::Pattern;
+            return !TokenOwnedLiveKind(result.kind);
         });
     if (found == results_.end()) return false;
     --nonPatternResultCount_;
@@ -206,6 +434,22 @@ void LiveScanService::cancelPattern(uint64_t token) {
     });
     if (inFlightPatternTokens_.contains(token))
         canceledTokens_.insert(token);
+    const bool idle = queue_.empty() && inFlight_ == 0;
+    pending_.store(!idle, std::memory_order_release);
+    if (idle) progActive_.store(0, std::memory_order_relaxed);
+}
+
+void LiveScanService::cancelDecompile(uint64_t token) noexcept {
+    if (!token) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::erase_if(queue_, [token](const Job& job) {
+        return job.kind == LiveKind::Decompile && job.token == token;
+    });
+    std::erase_if(results_, [token](const LiveScanResult& result) {
+        return result.kind == LiveKind::Decompile && result.token == token;
+    });
+    for(auto& slot:decompileSlots_)if(slot.token==token)
+        if(auto lease=slot.lease.lock())lease->cancel();
     const bool idle = queue_.empty() && inFlight_ == 0;
     pending_.store(!idle, std::memory_order_release);
     if (idle) progActive_.store(0, std::memory_order_relaxed);
@@ -254,7 +498,7 @@ void LiveScanService::threadMain() {
             job = std::move(queue_.front());
             queue_.pop_front();
             ++inFlight_;
-            if (job.kind == LiveKind::Pattern)
+            if (job.kind==LiveKind::Pattern)
                 inFlightPatternTokens_.insert(job.token);
             pending_.store(true);
         }
@@ -262,17 +506,29 @@ void LiveScanService::threadMain() {
         try {
             runJob(job);
         } catch (const std::exception& exception) {
+            if(job.decompileLease)job.decompileLease->status.store(LiveDecompileStatus::Failed);
+            if(job.listingLease)job.listingLease->status.store(LiveListingStatus::Failed);
             try {
+                // Listing failures are already delivered through the bounded lease status.
+                // A generic token result has no listing owner and could never be drained.
+                if(job.listingLease)throw std::bad_alloc{};
                 LiveScanResult failure;
                 failure.kind = job.kind;
                 failure.epoch = job.epoch;
                 failure.token = job.token;
                 failure.target = job.target;
                 failure.moduleBase = job.moduleBase;
-                failure.error = std::string("live scan worker failed: ") + exception.what();
+                failure.decompileIdentity = job.decompileIdentity;
+                failure.decompileLease=job.decompileLease;failure.decompileTicket=job.decompileTicket;
+                failure.error = "live scan worker failed: ";
+                if(job.decompileLease) failure.error.append(exception.what(),strnlen(exception.what(),512));
+                else failure.error += exception.what();
+                if(job.decompileLease&&!job.decompileLease->charge(sizeof(LiveScanResult)+256+failure.error.capacity()+1))
+                    throw std::bad_alloc{};
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (epoch_.load(std::memory_order_acquire) == job.epoch &&
-                    !(job.kind == LiveKind::Pattern &&
+                    !(job.decompileLease&&job.decompileLease->cancelled.load()) &&
+                    !(TokenOwnedLiveKind(job.kind) &&
                       canceledTokens_.contains(job.token))) {
                     publishResultLocked(std::move(failure));
                 }
@@ -281,17 +537,27 @@ void LiveScanService::threadMain() {
                 // std::thread entry point and terminate the application.
             }
         } catch (...) {
+            if(job.decompileLease)job.decompileLease->status.store(LiveDecompileStatus::Failed);
+            if(job.listingLease)job.listingLease->status.store(LiveListingStatus::Failed);
             try {
+                // Listing failures are already delivered through the bounded lease status.
+                // A generic token result has no listing owner and could never be drained.
+                if(job.listingLease)throw std::bad_alloc{};
                 LiveScanResult failure;
                 failure.kind = job.kind;
                 failure.epoch = job.epoch;
                 failure.token = job.token;
                 failure.target = job.target;
                 failure.moduleBase = job.moduleBase;
+                failure.decompileIdentity = job.decompileIdentity;
+                failure.decompileLease=job.decompileLease;failure.decompileTicket=job.decompileTicket;
                 failure.error = "live scan worker failed: unknown exception";
+                if(job.decompileLease&&!job.decompileLease->charge(sizeof(LiveScanResult)+256+failure.error.capacity()+1))
+                    throw std::bad_alloc{};
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (epoch_.load(std::memory_order_acquire) == job.epoch &&
-                    !(job.kind == LiveKind::Pattern &&
+                    !(job.decompileLease&&job.decompileLease->cancelled.load()) &&
+                    !(TokenOwnedLiveKind(job.kind) &&
                       canceledTokens_.contains(job.token))) {
                     publishResultLocked(std::move(failure));
                 }
@@ -302,7 +568,13 @@ void LiveScanService::threadMain() {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             --inFlight_;
-            if (job.kind == LiveKind::Pattern) {
+            if(job.listingLease && job.listingLease->status.load()==LiveListingStatus::Pending)
+                job.listingLease->status.store(job.listingLease->cancelled.load()?LiveListingStatus::Cancelled:
+                    epoch_.load()!=job.epoch?LiveListingStatus::Retired:LiveListingStatus::Failed);
+            if(job.decompileLease && job.decompileLease->status.load()==LiveDecompileStatus::Pending)
+                job.decompileLease->status.store(job.decompileLease->cancelled.load()?LiveDecompileStatus::Cancelled:
+                    epoch_.load()!=job.epoch?LiveDecompileStatus::Retired:LiveDecompileStatus::Failed);
+            if (job.kind==LiveKind::Pattern) {
                 inFlightPatternTokens_.erase(job.token);
                 canceledTokens_.erase(job.token);
             }
@@ -322,11 +594,13 @@ void LiveScanService::threadMain() {
 }
 
 void LiveScanService::runJob(const Job& job) {
+    if(job.kind==LiveKind::Listing){runOwnedListing(job);return;}
     auto superseded = [this, e = job.epoch, token = job.token,
-                       kind = job.kind] {
+                       kind = job.kind, lease=job.decompileLease] {
+        if(lease&&lease->cancelled.load(std::memory_order_acquire))return true;
         if (quit_.load(std::memory_order_acquire)) return true;
         if (epoch_.load(std::memory_order_acquire) != e) return true;
-        if (kind != LiveKind::Pattern) return false;
+        if (kind!=LiveKind::Pattern) return false;
         std::lock_guard<std::mutex> lk(mtx_);
         return canceledTokens_.contains(token);
     };
@@ -341,19 +615,122 @@ void LiveScanService::runJob(const Job& job) {
     res.kind = job.kind; res.epoch = job.epoch; res.token = job.token;
     res.target = job.target; res.moduleBase = job.moduleBase;
     res.scopeWarning = job.scopeWarning;
+    res.decompileIdentity = job.decompileIdentity;
+    res.decompileLease=job.decompileLease;res.decompileTicket=job.decompileTicket;
 
     auto publish = [&](LiveScanResult&& value) {
+        if(superseded())return;
+        if(job.decompileLease){
+            size_t bytes=sizeof(LiveScanResult)+256;
+            auto add=[&](size_t n){if(n>SIZE_MAX-bytes)return false;bytes+=n;return true;};
+            bool measured=add(value.error.capacity()+1);
+            if(value.decompileCapture)measured=measured&&add(sizeof(LiveDecompileCapture)+128)&&add(value.decompileCapture->bytes.capacity())&&
+                add(value.decompileCapture->compatibilitySignature.capacity()+1);
+            if(value.decompileObservation){
+                const auto& output=*value.decompileObservation;
+                measured=measured&&add(sizeof(LiveDecompileObservation)+128)&&add(EstimateDecompileResultBytes(output.result))&&
+                    output.lines.capacity()<=SIZE_MAX/sizeof(std::string)&&add(output.lines.capacity()*sizeof(std::string));
+                for(const auto& line:output.lines)measured=measured&&add(line.capacity()+1);
+            }else if(!value.decompileBytesUnchanged)measured=measured&&add(EstimateDecompileResultBytes(value.decompile));
+            if(!measured||bytes>decompileBudget_->limits.singleResultBytes||!job.decompileLease->charge(bytes)){
+                job.decompileLease->status.store(LiveDecompileStatus::Overloaded);return;
+            }
+        }
         if (epoch_.load(std::memory_order_acquire) != job.epoch) return;
         std::lock_guard<std::mutex> lk(mtx_);
         if (epoch_.load(std::memory_order_acquire) != job.epoch ||
-            (job.kind == LiveKind::Pattern &&
+            (TokenOwnedLiveKind(job.kind) &&
              canceledTokens_.contains(job.token)))
             return;
+        if(job.decompileLease&&job.decompileLease->cancelled.load())return;
+        const bool success=value.complete;
         publishResultLocked(std::move(value));
+        if(job.decompileLease)job.decompileLease->status.store(success?LiveDecompileStatus::Ready:LiveDecompileStatus::Failed);
     };
 
     std::vector<uint8_t> buf;
     size_t scanned = 0;
+
+    if (job.kind == LiveKind::Strings) {
+        constexpr size_t chunkBytes = 64 * 1024;
+        constexpr size_t pageBytes = 4096;
+        for (const LiveRange& range : job.ranges) {
+            if (!range.size) continue;
+            if (range.size - 1 > UINT64_MAX - range.base ||
+                range.size > UINT64_MAX - res.requestedBytes) {
+                res.error = "live string scan range inventory overflows the address space";
+                publish(std::move(res));
+                return;
+            }
+            ++res.requestedRanges;
+            res.requestedBytes += range.size;
+        }
+        buf.resize(chunkBytes);
+        std::unordered_set<uint64_t> stringAddresses;
+        StreamingLiveStrings strings([&](StrResult&& value) {
+            if (stringAddresses.contains(value.address)) return;
+            // Only an additional distinct candidate proves an omitted result.
+            // Retain caller range priority (the UI supplies its main image first).
+            if (res.strings.size() == job.strCap) { res.truncated = true; return; }
+            stringAddresses.insert(value.address);
+            res.strings.push_back(std::move(value));
+        });
+        auto read = [&](uint64_t address, uint8_t* destination, size_t wanted) {
+            ++res.readAttempts;
+            const size_t got = (std::min)(job.reader(address, destination, wanted), wanted);
+            if (!got) ++res.unreadableChunks;
+            else if (got < wanted) ++res.partialChunks;
+            return got;
+        };
+        for (size_t r = 0; r < job.ranges.size(); ++r) {
+            if (superseded()) return;
+            const LiveRange& range = job.ranges[r];
+            if (!range.size) continue;
+            uint64_t offset = 0;
+            while (offset < range.size && res.attemptedBytes < job.byteCap) {
+                if (superseded()) return;
+                const size_t wanted = static_cast<size_t>((std::min<uint64_t>)({
+                    chunkBytes, range.size - offset, job.byteCap - res.attemptedBytes}));
+                const uint64_t address = range.base + offset;
+                res.attemptedBytes += wanted;
+                size_t got = read(address, buf.data(), wanted);
+                if (superseded()) return;
+                if (got) strings.append(buf.data(), got, address);
+                res.scannedBytes += got;
+                size_t covered = got;
+                // A bulk read may return zero across a single inaccessible page.
+                // Retry each remaining page segment once, then explicitly break
+                // text continuity across any still-missing bytes.
+                while (covered < wanted) {
+                    if (superseded()) return;
+                    const uint64_t at = address + covered;
+                    const size_t piece = (std::min)(wanted - covered,
+                        pageBytes - static_cast<size_t>(at & (pageBytes - 1)));
+                    got = read(at, buf.data(), piece);
+                    if (superseded()) return;
+                    if (got) strings.append(buf.data(), got, at);
+                    res.scannedBytes += got;
+                    if (got < piece) strings.finishSpan();
+                    covered += piece;
+                }
+                offset += wanted;
+                if (res.truncated) break;
+            }
+            strings.finishSpan(); // distinct supplied ranges never invent one string
+            if (offset == range.size) ++res.completedRanges;
+            progCur_.store(static_cast<uint32_t>((std::min<size_t>)(r + 1, UINT32_MAX)),
+                std::memory_order_relaxed);
+            if (res.truncated || res.attemptedBytes >= job.byteCap) break;
+        }
+        if (superseded()) return;
+        if (res.attemptedBytes < res.requestedBytes) res.truncated = true;
+        std::sort(res.strings.begin(), res.strings.end(), [](const StrResult& a, const StrResult& b) {
+            return a.address != b.address ? a.address < b.address : a.wide < b.wide;
+        });
+        res.complete = true;
+        publish(std::move(res));
+        return;
+    }
 
     if (job.kind == LiveKind::Pattern) {
         if (job.pattern.empty() || job.pattern.mask.size() != job.pattern.size()) {
@@ -469,14 +846,22 @@ void LiveScanService::runJob(const Job& job) {
         try {
             dis = factory_ ? factory_(job.decoder) : nullptr;
         } catch (const std::exception& exception) {
-            res.error = std::string("live xref decoder initialization failed: ") + exception.what();
+            res.error = std::string(job.kind == LiveKind::Decompile
+                ? "live decompile decoder initialization failed: "
+                : "live xref decoder initialization failed: ") + exception.what();
         } catch (...) {
-            res.error = "live xref decoder initialization failed: unknown exception";
+            res.error = job.kind == LiveKind::Decompile
+                ? "live decompile decoder initialization failed: unknown exception"
+                : "live xref decoder initialization failed: unknown exception";
         }
         if (res.error.empty() && !dis)
-            res.error = "live xref decoder factory returned null";
+            res.error = job.kind == LiveKind::Decompile
+                ? "live decompile decoder factory returned null"
+                : "live xref decoder factory returned null";
         if (res.error.empty() && !dis->ready()) {
-            res.error = "live xref decoder initialization failed";
+            res.error = job.kind == LiveKind::Decompile
+                ? "live decompile decoder initialization failed"
+                : "live xref decoder initialization failed";
             if (!dis->errorMessage().empty()) {
                 res.error += ": ";
                 res.error.append(dis->errorMessage());
@@ -486,6 +871,146 @@ void LiveScanService::runJob(const Job& job) {
             publish(std::move(res));
             return;
         }
+    }
+
+    if (job.kind == LiveKind::Decompile) {
+        if (!job.decompileIdentity.valid() || job.ranges.size() != 1 ||
+            !job.ranges[0].size || job.ranges[0].size > 16384 || job.ranges[0].size-1>UINT64_MAX-job.ranges[0].base) {
+            res.error = "live decompile received an invalid identity or extent";
+            publish(std::move(res));
+            return;
+        }
+        const LiveRange range = job.ranges[0];
+        const size_t wanted = static_cast<size_t>(range.size);
+        auto capture=std::make_shared<LiveDecompileCapture>();capture->lease=job.decompileLease;
+        capture->owner=job.decompileTicket?job.decompileTicket->scope.read:LiveCodeReadOwner{};
+        if(job.decompileTicket)capture->scope=job.decompileTicket->scope;
+        capture->decoder=job.decoder;capture->metadata=job.decompileTicket?job.decompileTicket->metadata:nullptr;
+        capture->extentKnown=job.extentKnown;capture->extentClipped=job.extentClipped;
+        if(!job.decompileTicket){
+            capture->compatibilityOwner={job.decompileIdentity.pid,job.decompileIdentity.sessionGeneration,
+                job.decompileIdentity.stopEpoch,job.decompileIdentity.functionVA};
+            capture->compatibilityNames=job.decompileNames;capture->compatibilityPrototype=job.decompilePrototype;
+            capture->compatibilitySignature=job.decompileSignature;
+        }
+        capture->owner.address=RuntimeVA{range.base};capture->owner.bytes=static_cast<uint32_t>(wanted);
+        bool ownershipBusy=false;
+        auto current=[&] {
+            ownershipBusy=false;
+            if(!job.decompileTicket)return true;
+            // Only the worker retries contention. Bound attempts and time,
+            // poll cancellation, and never read bytes with unknown ownership.
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
+            for(unsigned attempt=0;attempt<64;++attempt) {
+                if(superseded())return false;
+                const auto state=job.decompileCurrent(capture->owner);
+                if(state!=LiveCodeObservationState::Busy)return state==LiveCodeObservationState::Current;
+                if(std::chrono::steady_clock::now()>=deadline)break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ownershipBusy=true;return false;
+        };
+        if(!current()){res.error=ownershipBusy?"live function ownership check stayed busy":"live function observation retired";publish(std::move(res));return;}
+        capture->bytes.resize(wanted);
+        size_t got=0;
+        while(got<wanted){
+            if(superseded())return;
+            if(!current()){res.error=ownershipBusy?"live function ownership check stayed busy":"live function observation retired";publish(std::move(res));return;}
+            const uint64_t address=range.base+got;
+            const size_t piece=(std::min)(wanted-got,size_t(4096-(address&4095)));
+            const size_t read=job.reader(address,capture->bytes.data()+got,piece);
+            if(read>piece){res.error="live function reader returned an invalid count";publish(std::move(res));return;}
+            if(!current()){res.error=ownershipBusy?"live function ownership check stayed busy":"live function observation retired";publish(std::move(res));return;}
+            got+=read;if(read!=piece)break;
+        }
+        res.attemptedBytes=wanted;res.scannedBytes=got;res.decompileBytesRead=got;
+        if(!got){res.unreadableChunks=1;res.error="could not read live function memory";publish(std::move(res));return;}
+        capture->bytes.resize(got);
+        capture->status=got==wanted?LiveCodeReadStatus::Complete:LiveCodeReadStatus::Partial;
+        if(got<wanted)res.partialChunks=1;
+        res.decompileByteHash=HashLiveBytes(capture->bytes.data(),got);
+        res.decompileCapture=capture;
+        // A digest can accelerate equality, never establish it. Exact scope,
+        // read status and bytes distinguish equal prefixes and hash collisions.
+        if(job.previousCapture&&job.previousCapture->owner==capture->owner&&
+            job.previousCapture->scope==capture->scope&&
+            job.previousCapture->decoder==capture->decoder&&job.previousCapture->metadata==capture->metadata&&
+            job.previousCapture->extentKnown==capture->extentKnown&&job.previousCapture->extentClipped==capture->extentClipped&&
+            job.previousCapture->compatibilityOwner==capture->compatibilityOwner&&
+            job.previousCapture->compatibilityNames==capture->compatibilityNames&&
+            job.previousCapture->compatibilityPrototype==capture->compatibilityPrototype&&
+            job.previousCapture->compatibilitySignature==capture->compatibilitySignature&&
+            job.previousCapture->status==capture->status&&job.previousCapture->bytes==capture->bytes){
+            res.decompileBytesUnchanged=true;res.complete=true;publish(std::move(res));return;
+        }
+        if(superseded())return;
+        dis=factory_?factory_(job.decoder):nullptr;
+        if(!dis||!dis->ready()) {res.error="live decompile decoder initialization failed";publish(std::move(res));return;}
+        buf=std::move(capture->bytes);
+        ControlFlowGraph graph = BuildCFG(buf.data(), got, range.base, *dis, 2000);
+        if(superseded())return;
+        DecompileOptions options;
+        // Semantic/dataflow/output cancellation polls only the prepared lease
+        // and service atomics; native ownership stays at observation boundaries.
+        options.cancelled=superseded;
+        options.representation = DecompileRepresentationLevel::High;
+        options.target = {job.decoder.arch,
+            job.decoder.arch == Arch::X86 ? DecompileABI::X86Cdecl
+                                          : DecompileABI::Win64};
+        std::string prototypeName;
+        options.prototype = job.decompilePrototype;
+        if (options.prototype)
+            prototypeName = options.prototype->declaratorName;
+        else
+            options.signature = job.decompileSignature;
+        const auto names = job.decompileNames;
+        options.nameFor = [names, functionVA = range.base,
+                           prototypeName = std::move(prototypeName)](
+                              uint64_t address) -> std::string {
+            if (names) {
+                const auto found = names->find(address);
+                if (found != names->end() && !found->second.empty()) return found->second;
+            }
+            return address == functionVA ? prototypeName : std::string();
+        };
+        res.decompile = DecompileWithMap(graph, options);
+        if(superseded())return;
+        if (!job.extentKnown) {
+            AddDecompileDiagnostic(
+                res.decompile, DecompileDiagnosticKind::ClippedInput,
+                "live function extent is unknown; output is based on a capped 4 KiB window");
+        }
+        if (job.extentClipped) {
+            AddDecompileDiagnostic(
+                res.decompile, DecompileDiagnosticKind::ClippedInput,
+                "known live function extent exceeds the 16 KiB decompilation cap");
+        }
+        if (got < wanted) {
+            AddDecompileDiagnostic(
+                res.decompile, DecompileDiagnosticKind::ClippedInput,
+                "live function memory was only partially readable");
+        }
+        PrependDecompileWarning(res.decompile);
+        capture->bytes=std::move(buf);
+        if(!current()){res.error=ownershipBusy?"live function ownership check stayed busy":"live function observation retired";publish(std::move(res));return;}
+        if(job.decompileTicket){
+            auto observation=std::make_shared<LiveDecompileObservation>();
+            observation->lease=job.decompileLease;observation->scope=job.decompileTicket->scope;
+            observation->requestId=job.decompileTicket->requestId;observation->token=job.token;observation->epoch=job.epoch;
+            observation->metadata=job.decompileTicket->metadata;observation->capture=std::move(capture);
+            observation->result=std::move(res.decompile);
+            const auto& text=observation->result.text;
+            for(size_t begin=0;begin<text.size();){
+                const size_t end=text.find('\n',begin);
+                observation->lines.push_back(text.substr(begin,end==std::string::npos?end:end-begin));
+                if(end==std::string::npos)break;
+                begin=end+1;
+            }
+            res.decompileObservation=std::move(observation);
+        }
+        res.complete = true;
+        publish(std::move(res));
+        return;
     }
 
     for (size_t r = 0; r < job.ranges.size(); ++r) {
@@ -536,6 +1061,8 @@ void LiveScanService::runJob(const Job& job) {
                     break;
                 case LiveKind::Pattern:
                     break; // handled by the bounded chunk path above
+                case LiveKind::Decompile:
+                    break; // handled by the identity-bound path above
             }
         }
         progCur_.store((uint32_t)(r + 1), std::memory_order_relaxed);

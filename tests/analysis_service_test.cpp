@@ -1,3 +1,4 @@
+#include "TriageReportBaseline.h"
 //
 // analysis_service_test.cpp
 // Unit-tests the background analysis foundation (AnalysisJobs + AnalysisService)
@@ -11,7 +12,10 @@
 //      src\Core\AlgoScan.cpp src\Core\SigMatch.cpp
 //
 #include "Core/AnalysisService.h"
+#include "Core/StaticDecompileController.h"
+#include "AnalysisResultCollection.h"
 #include "Core/AnalysisJobs.h"
+#include "Core/LibraryCode.h"
 #include "Core/BinaryFile.h"
 #include "Core/Project.h"
 #include "Core/XrefIndex.h"
@@ -61,6 +65,39 @@ struct StubDisasm : IDisassembler {
     }
 };
 
+// Small deterministic call/return stream used to verify that decompiler
+// provenance survives service and cache boundaries. The direct target need not
+// be mapped: it is metadata on the call instruction and remains navigable.
+struct ProvenanceDisasm : StubDisasm {
+    ProvenanceDisasm(uint64_t entry, uint64_t callee)
+        : entry(entry), callee(callee) {}
+    uint64_t entry = 0;
+    uint64_t callee = 0;
+    bool decodeOne(const uint8_t* data, size_t size, uint64_t va,
+                   Instruction& out) override {
+        if (!data || !size) return false;
+        out = {};
+        out.address = va;
+        out.length = 1;
+        out.bytes = "90";
+        if (va == entry) {
+            out.mnemonic = "call";
+            out.operands = "0x" + std::to_string(callee);
+            out.isCall = out.isBranch = true;
+            out.branchTarget = callee;
+            out.branchTargetValid = true;
+            out.flow.kind = FlowKind::DirectCall;
+            out.flow.directTarget = callee;
+            out.flow.directTargetValid = true;
+        } else {
+            out.mnemonic = "ret";
+            out.isRet = out.isBranch = true;
+            out.flow.kind = FlowKind::Return;
+        }
+        return true;
+    }
+};
+
 struct GateDisasm : StubDisasm {
     std::shared_ptr<std::atomic<bool>> release;
     std::shared_ptr<std::atomic<int>> entered;
@@ -83,6 +120,71 @@ struct SharedCountDisasm : StubDisasm {
     bool decodeOne(const uint8_t* data, size_t size, uint64_t va, Instruction& out) override {
         calls->fetch_add(1, std::memory_order_relaxed);
         return StubDisasm::decodeOne(data, size, va, out);
+    }
+};
+
+// Exact typed load/add/store/return stream for semantic value transport. The
+// instruction bytes and widths match the small mapped fixture used below.
+struct GuidedValueDisasm : StubDisasm {
+    uint64_t entry = 0;
+    std::shared_ptr<std::atomic<size_t>> calls;
+    GuidedValueDisasm(uint64_t address, std::shared_ptr<std::atomic<size_t>> counter)
+        : entry(address), calls(std::move(counter)) {}
+    bool decodeOne(const uint8_t* data, size_t size, uint64_t va, Instruction& out) override {
+        calls->fetch_add(1, std::memory_order_relaxed);
+        if (!data || !size || va < entry) return false;
+        auto reg = [](OperandAccess access) {
+            TypedOperand operand;
+            operand.kind = OperandKind::Register;
+            operand.registerName = "eax";
+            operand.widthBits = 32;
+            operand.access = access;
+            return operand;
+        };
+        auto mem = [](const char* base, OperandAccess access) {
+            TypedOperand operand;
+            operand.kind = OperandKind::Memory;
+            operand.baseRegister = base;
+            operand.widthBits = 32;
+            operand.addressWidthBits = 64; // 8B 01 / 89 02 use the x64 default address size.
+            operand.access = access;
+            return operand;
+        };
+        out = {};
+        out.address = va;
+        switch (va - entry) {
+            case 0:
+                out.length = 2; out.bytes = "8B 01";
+                out.mnemonic = "mov"; out.operands = "eax, dword ptr [rcx]";
+                out.typedOperands = {reg(OperandAccess::Write), mem("rcx", OperandAccess::Read)};
+                break;
+            case 2: {
+                out.length = 3; out.bytes = "83 C0 64";
+                out.mnemonic = "add"; out.operands = "eax, 100";
+                TypedOperand amount;
+                amount.kind = OperandKind::Immediate;
+                amount.immediate = 100; amount.widthBits = 32;
+                amount.access = OperandAccess::Read;
+                out.typedOperands = {reg(OperandAccess::ReadWrite), amount};
+                break;
+            }
+            case 5:
+                out.length = 2; out.bytes = "89 02";
+                out.mnemonic = "mov"; out.operands = "dword ptr [rdx], eax";
+                out.typedOperands = {mem("rdx", OperandAccess::Write), reg(OperandAccess::Read)};
+                break;
+            case 7:
+                out.length = 1; out.bytes = "C3";
+                out.mnemonic = "ret";
+                out.isRet = out.isBranch = true; out.flow.kind = FlowKind::Return;
+                // Match the real decoder's hardware stack effects. RAX is a
+                // logical ABI return use supplied by IR, not a RET operand.
+                out.registersRead = {"rsp"};
+                out.registersWritten = {"rsp"};
+                break;
+            default: return false;
+        }
+        return out.length <= size;
     }
 };
 
@@ -2073,7 +2175,19 @@ static bool loadAbiFixture(const char* path, const std::vector<uint8_t>& bytes,
     return loaded;
 }
 
+#include "behavior_service_fixture.inc"
+
+#include "triage_output_accounting_fixture.inc"
+
 int main() {
+    triage_baseline::Corpus baseline; triage_baseline::active = &baseline;
+    CheckTriageRetainedAccounting();
+    if (g_fail) return 1;
+    static_assert(AnalysisDependencies(K_Xref) == (K_Xref | K_Funcs | K_Strings));
+    static_assert(AnalysisDependencies(K_Xref, true) == K_Xref);
+    static_assert(AnalysisDependencies(K_Listing) == K_Listing);
+    static_assert(AnalysisDependencies(K_CrackmeTriage, true) ==
+                  (K_CrackmeTriage | K_Strings | K_Funcs | K_Xref | K_CallGraph | K_Intent));
     const uint64_t base = 0x140000000ull;
     std::string path = writeTempBlob();
     BinaryFile bin;
@@ -2083,23 +2197,100 @@ int main() {
     CHECK(bin.machine() == MachineArch::Unknown,
           "raw loader leaves architecture selection to the caller");
 
+    // Full-body library attribution stays inside executable FILE ownership and
+    // retires on patched bytes. It is independent of optional heuristic names.
+    {
+        const auto definitions = BuiltinLibraryCodeSignatures();
+        const auto entry = std::find_if(definitions.begin(), definitions.end(), [](const auto& s) {
+            return s.arch == Arch::X64 && s.abi == "Win64" && s.functionName == "memcpy";
+        });
+        CHECK(entry != definitions.end(), "a Win64 memcpy signature exists");
+        if (entry != definitions.end()) {
+            const std::string fixturePath = path + ".library";
+            {
+                std::ofstream file(fixturePath, std::ios::binary);
+                file.write(reinterpret_cast<const char*>(entry->bytes.data()), entry->bytes.size());
+            }
+            BinaryFile image;
+            CHECK(image.loadRaw(fixturePath, 0), "library fixture loads at address zero");
+            auto inventory = [&] {
+                AnalyzeOut out;
+                out.functions.push_back({0, static_cast<uint32_t>(entry->bytes.size()), "sub_0"});
+                out.functions.front().chunks = {{0, static_cast<uint32_t>(entry->bytes.size())}};
+                return out;
+            };
+            const auto& catalog = BuiltinLibraryCodeCatalog();
+            auto exact = inventory();
+            ApplyLibraryCodeNames(exact, image, Arch::X64, catalog);
+            CHECK(exact.functions[0].name == "memcpy" && exact.functions[0].libraryMatched &&
+                  exact.functions[0].guessed && !exact.functions[0].reason.empty(),
+                  "full body at VA zero receives distinct evidenced library attribution");
+            auto bounded = inventory();
+            bounded.functions[0].size--;
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "short function extent cannot borrow its return");
+            bounded = inventory();
+            bounded.functions.push_back({4, 8, "sub_4"});
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "matching cannot cross another function entry");
+            bounded = inventory(); bounded.functions[0].isExport = true; bounded.functions[0].name = "exported_copy";
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(bounded.functions[0].name == "exported_copy", "loader symbols outrank library names");
+            bounded = inventory(); bounded.functions[0].analystDefined = true;
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "analyst function identity is preserved");
+            bounded = inventory(); bounded.functions[0].ownershipTruncated = true;
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "incomplete ownership cannot support attribution");
+            bounded = inventory();
+            bounded.functions[0].chunks = {{0, 4}, {5, static_cast<uint32_t>(entry->bytes.size() - 5)}};
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "unknown non-padding gap cannot borrow unowned code");
+            bounded = inventory(); bounded.codeDataValid = true;
+            bounded.codeData.spans.push_back({4, 1, CodeDataKind::Data});
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "typed data islands block library attribution");
+            bounded = inventory();
+            ApplyLibraryCodeNames(bounded, image, Arch::X86_16, catalog);
+            CHECK(!bounded.functions[0].libraryMatched, "real mode cannot inherit x64 library names");
+            bounded = inventory();
+            ApplyLibraryCodeNames(bounded, image, Arch::X64, catalog, [] { return true; });
+            CHECK(!bounded.functions[0].libraryMatched, "cancelled matching publishes no attribution");
+            auto conflicting = *entry; conflicting.functionName = "different_function";
+            LibraryCodeCatalog ambiguous({*entry, conflicting});
+            bounded = inventory(); ApplyLibraryCodeNames(bounded, image, Arch::X64, ambiguous);
+            CHECK(!bounded.functions[0].libraryMatched && bounded.summary.find("ambiguous") != std::string::npos,
+                  "conflicting full-body names are visible and remain unnamed");
+            StubDisasm decoder;
+            auto automatic = AnalyzeFunctionsNamed(image, decoder, {}, false, Arch::X64);
+            CHECK(!automatic.functions.empty() && automatic.functions[0].libraryMatched &&
+                  automatic.functions[0].name == "memcpy", "library matching runs with heuristic Guess off");
+            const uint8_t changed = static_cast<uint8_t>(entry->bytes[4] ^ 1);
+            CHECK(image.writeImage(4, &changed, 1) == 1, "fixture applies one-byte patch");
+            auto patched = AnalyzeFunctionsNamed(image, decoder, {}, false, Arch::X64);
+            CHECK(!patched.functions.empty() && !patched.functions[0].libraryMatched,
+                  "fresh analysis retires library attribution after a body patch");
+            std::remove(fixturePath.c_str());
+        }
+    }
+
     // Regression for the derived-cache budget: nested trail allocations must
     // count toward the 256-MiB LRU, not merely their top-level row objects.
     {
-        AnalysisResult empty;
-        AnalysisResult nested;
-        nested.crackmeTriageValid = true;
-        nested.crackmeTriage.label.assign(1024, 'L');
+        AnalysisResultCollection empty;
+        AnalysisResultCollection nested;
+        nested.as<TriageAnalysisOutput>();
+        nested.as<TriageAnalysisOutput>().crackmeTriage.label.assign(1024, 'L');
         CrackmeTriageRoute route;
         route.path.assign(2048, 'R');
-        nested.crackmeTriage.routes.push_back(std::move(route));
+        nested.as<TriageAnalysisOutput>().crackmeTriage.routes.push_back(std::move(route));
         NetworkArtifact artifact;
         artifact.value.assign(8192, 'A');
         artifact.functionAddresses.resize(32, 0x401000);
         CrackmeTriageLiteralSource source;
         source.literal.assign(4096, 'S');
         artifact.sources.push_back(std::move(source));
-        nested.crackmeTriage.artifacts.push_back(std::move(artifact));
+        nested.as<TriageAnalysisOutput>().crackmeTriage.artifacts.push_back(std::move(artifact));
         NetworkReturnFlow returnFlow;
         returnFlow.functionName.assign(2048, 'F');
         returnFlow.useInstruction.assign(4096, 'I');
@@ -2107,7 +2298,7 @@ int main() {
         returnFlow.decisionInstruction.assign(4096, 'D');
         returnFlow.evidence.assign(4096, 'E');
         returnFlow.honestyLabel.assign(2048, 'H');
-        nested.crackmeTriage.returnFlows.push_back(std::move(returnFlow));
+        nested.as<TriageAnalysisOutput>().crackmeTriage.returnFlows.push_back(std::move(returnFlow));
         NetworkReplyDecisionFlow replyDecision;
         replyDecision.functionName.assign(2048, 'N');
         replyDecision.outputRole.assign(2048, 'O');
@@ -2120,7 +2311,7 @@ int main() {
         replyDecision.fallthroughPathSummary.assign(4096, 'P');
         replyDecision.evidence.assign(4096, 'Q');
         replyDecision.honestyLabel.assign(2048, 'Y');
-        nested.crackmeTriage.replyDecisionFlows.push_back(
+        nested.as<TriageAnalysisOutput>().crackmeTriage.replyDecisionFlows.push_back(
             std::move(replyDecision));
         CrackmeTrail trail;
         trail.artifactIndices.resize(64, 0);
@@ -2128,7 +2319,7 @@ int main() {
         trail.returnFlowIndices.resize(64, 0);
         trail.replyDecisionFlowIndices.resize(64, 0);
         trail.label.assign(2048, 'T');
-        nested.crackmeTriage.trails.push_back(std::move(trail));
+        nested.as<TriageAnalysisOutput>().crackmeTriage.trails.push_back(std::move(trail));
         const size_t beforeAuthorization = EstimateAnalysisResultBytes(nested);
         PersistentStateOperation stateOperation;
         stateOperation.identity.display.assign(4096, 'P');
@@ -2138,7 +2329,7 @@ int main() {
         stateOperation.apiDll.assign(1024, 'D');
         stateOperation.apiName.assign(1024, 'N');
         stateOperation.evidence.assign(4096, 'E');
-        nested.crackmeTriage.authorization.stateOperations.push_back(
+        nested.as<TriageAnalysisOutput>().crackmeTriage.authorization.stateOperations.push_back(
             std::move(stateOperation));
         AuthorizationFlow authorizationFlow;
         authorizationFlow.id.assign(2048, 'I');
@@ -2153,13 +2344,52 @@ int main() {
         authorizationFlow.linkedStateWriteIndices.resize(64, 0);
         authorizationFlow.linkedStartupReadIndices.resize(64, 0);
         authorizationFlow.linkedStartupFlowIndices.resize(64, 0);
-        nested.crackmeTriage.authorization.flows.push_back(
+        nested.as<TriageAnalysisOutput>().crackmeTriage.authorization.flows.push_back(
             std::move(authorizationFlow));
         CHECK(EstimateAnalysisResultBytes(nested) > beforeAuthorization + 20 * 1024,
               "cache estimate includes nested authorization allocations");
         CHECK(EstimateAnalysisResultBytes(nested) >
                   EstimateAnalysisResultBytes(empty) + 32 * 1024,
               "cache estimate includes nested crackme-triage allocations");
+    }
+
+    // Naming provenance owns nested vectors and strings too. Reserved capacity
+    // must count even when only one of the bounded observation slots is used.
+    {
+        AnalysisResult result;
+        result.set<FunctionsAnalysisOutput>().functions.resize(1);
+        const size_t beforeEvidence = EstimateAnalysisResultBytes(result);
+        auto& observations = result.as<FunctionsAnalysisOutput>().functions.front().nameEvidence.observations;
+        observations.reserve(32);
+        NameEvidenceObservation observation;
+        observation.kind = NameEvidenceKind::ImportCall;
+        observation.instructionVA = 0;
+        observation.instructionVAValid = true;
+        observation.text = "calls kernel32.ReadFile";
+        observation.text.reserve(192);
+        observations.push_back(std::move(observation));
+        const size_t retained = observations.capacity() * sizeof(NameEvidenceObservation)
+                              + observations.front().text.capacity() + 1;
+        CHECK(EstimateAnalysisResultBytes(result) >= beforeEvidence + retained,
+              "cache estimate includes retained naming evidence vector and text capacity");
+    }
+
+    // Query results own their explanatory strings and paths even though they
+    // bypass the derived cache. Account for their nested resident allocations.
+    {
+        AnalysisResult empty, nested;
+        auto report = std::make_shared<BehaviorSearchResult>();
+        report->query.assign(1024, 'Q'); report->status.assign(2048, 'S');
+        report->limitations.emplace_back(4096, 'L');
+        BehaviorSearchCandidate candidate;
+        candidate.matchedText.assign(1024, 'M'); candidate.instruction.assign(1024, 'I');
+        candidate.explanation.assign(4096, 'E'); candidate.targetExpression.assign(2048, 'T');
+        candidate.valueExpression.assign(2048, 'V'); candidate.pythonPreview.assign(4096, 'P');
+        candidate.path.push_back({0, std::string(4096, 'A')});
+        report->candidates.push_back(std::move(candidate));
+        nested.set<BehaviorSearchAnalysisOutput>().behaviorSearch = std::move(report);
+        CHECK(EstimateAnalysisResultBytes(nested) >= EstimateAnalysisResultBytes(empty) + 25 * 1024,
+              "behavior-search estimate includes nested explanation and path allocations");
     }
 
     // Decompiler target selection is derived from the loaded image format, not
@@ -2511,42 +2741,40 @@ int main() {
             return std::make_unique<RawFlowDisasm>(0);
         }, 1);
         auto graphRequest = [&](std::shared_ptr<const std::vector<uint64_t>> targets) {
-            callGraphCache.requestBulk(&deadCallBin, Engine::Zydis, Arch::X64,
-                K_CallGraph, false, callGraphCache.epoch(), 0, 0, 0, false,
-                {}, {}, 0, {}, 0, {}, false, std::move(targets));
+            callGraphCache.requestAnalysis({.source = {.binary = &deadCallBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = callGraphCache.epoch(), .noreturnTargets = std::move(targets)}, .passes = K_CallGraph});
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-            AnalysisResult found;
+            AnalysisResultCollection found;
             while (std::chrono::steady_clock::now() < deadline) {
-                AnalysisResult result;
-                while (callGraphCache.tryTakeBulk(result))
-                    if (result.callGraphValid) found = std::move(result);
-                if (found.callGraphValid) break;
+                AnalysisResultCollection result;
+                while (TakeAnalysis(callGraphCache, result))
+                    if (result.has<CallGraphAnalysisOutput>()) found = std::move(result);
+                if (found.has<CallGraphAnalysisOutput>()) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             return found;
         };
-        auto hasDeadTail = [](const AnalysisResult& graph) {
-            return std::any_of(graph.callEdges.begin(), graph.callEdges.end(),
+        auto hasDeadTail = [](const AnalysisResultCollection& graph) {
+            return std::any_of(graph.as<CallGraphAnalysisOutput>().callEdges.begin(), graph.as<CallGraphAnalysisOutput>().callEdges.end(),
                 [](const CallEdgeR& edge) { return edge.from == 0 && edge.to == 12; });
         };
-        const AnalysisResult returningGraph = graphRequest({});
+        const AnalysisResultCollection returningGraph = graphRequest({});
         const ProgressSnapshot afterReturning = callGraphCache.progress();
-        const AnalysisResult terminalGraph = graphRequest(
+        const AnalysisResultCollection terminalGraph = graphRequest(
             std::make_shared<const std::vector<uint64_t>>(std::vector<uint64_t>{8}));
         const ProgressSnapshot afterTerminal = callGraphCache.progress();
-        CHECK(returningGraph.callGraphValid && hasDeadTail(returningGraph) &&
-              terminalGraph.callGraphValid && !hasDeadTail(terminalGraph),
+        CHECK(returningGraph.has<CallGraphAnalysisOutput>() && hasDeadTail(returningGraph) &&
+              terminalGraph.has<CallGraphAnalysisOutput>() && !hasDeadTail(terminalGraph),
               "call graph cache observes a changed inferred noreturn target snapshot");
         CHECK(afterTerminal.cacheMisses > afterReturning.cacheMisses,
               "changed call-graph noreturn inputs require a derived-cache miss");
-        const AnalysisResult duplicateTerminalGraph = graphRequest(
+        const AnalysisResultCollection duplicateTerminalGraph = graphRequest(
             std::make_shared<const std::vector<uint64_t>>(std::vector<uint64_t>{8, 8}));
-        CHECK(duplicateTerminalGraph.callGraphValid && !hasDeadTail(duplicateTerminalGraph) &&
+        CHECK(duplicateTerminalGraph.has<CallGraphAnalysisOutput>() && !hasDeadTail(duplicateTerminalGraph) &&
               callGraphCache.progress().cacheMisses == afterTerminal.cacheMisses &&
               callGraphCache.progress().cacheHits == afterTerminal.cacheHits + 1,
               "equivalent noreturn target sets reuse the completed call graph");
-        const AnalysisResult restoredGraph = graphRequest({});
-        CHECK(restoredGraph.callGraphValid && hasDeadTail(restoredGraph) &&
+        const AnalysisResultCollection restoredGraph = graphRequest({});
+        CHECK(restoredGraph.has<CallGraphAnalysisOutput>() && hasDeadTail(restoredGraph) &&
               callGraphCache.progress().cacheHits > afterTerminal.cacheHits,
               "clearing inferred noreturn targets restores the exact cached returning graph");
         callGraphCache.cancelAndWaitIdle();
@@ -2562,17 +2790,13 @@ int main() {
                 return std::make_unique<RawFlowDisasm>(0);
             }, 1);
             const uint64_t epoch = coalescing.epoch();
-            coalescing.requestBulk(&deadCallBin, Engine::Zydis, Arch::X64,
-                K_Decompile, false, epoch, 1, 0, 2, true);
+            coalescing.requestAnalysis({.source = {.binary = &deadCallBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch, .moduleBase = 1}, .passes = K_Decompile, .region = {0, 2, true}, .target = DecompileAnalysisInputs{}});
             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             while (!entered->load() && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::yield();
             CHECK(entered->load() == 1, "noreturn coalescing fixture holds its sole worker");
-            coalescing.requestBulk(&deadCallBin, Engine::Zydis, Arch::X64,
-                K_CallGraph, false, epoch, 0, 0, 0, false, {}, {}, 0, {}, 0, {}, false,
-                std::make_shared<const std::vector<uint64_t>>(std::vector<uint64_t>{8}));
-            coalescing.requestBulk(&deadCallBin, Engine::Zydis, Arch::X64,
-                replaceGraph ? K_CallGraph : K_Strings, false, epoch);
+            coalescing.requestAnalysis({.source = {.binary = &deadCallBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch, .noreturnTargets = std::make_shared<const std::vector<uint64_t>>(std::vector<uint64_t>{8})}, .passes = K_CallGraph});
+            coalescing.requestAnalysis({.source = {.binary = &deadCallBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = replaceGraph ? K_CallGraph : K_Strings});
             CHECK(coalescing.progress().queuedJobs == 1 &&
                   coalescing.progress().requestsCoalesced == 1,
                   "compatible graph requests merge while their worker is occupied");
@@ -2580,13 +2804,13 @@ int main() {
             deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
             while (coalescing.bulkPending() && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            AnalysisResult graph, result;
+            AnalysisResultCollection graph, result;
             bool gotStrings = false;
-            while (coalescing.tryTakeBulk(result)) {
-                gotStrings |= result.stringsValid;
-                if (result.callGraphValid) graph = std::move(result);
+            while (TakeAnalysis(coalescing, result)) {
+                gotStrings |= result.has<StringsAnalysisOutput>();
+                if (result.has<CallGraphAnalysisOutput>()) graph = std::move(result);
             }
-            CHECK(graph.callGraphValid && hasDeadTail(graph) == replaceGraph,
+            CHECK(graph.has<CallGraphAnalysisOutput>() && hasDeadTail(graph) == replaceGraph,
                   replaceGraph ? "a new graph request can clear pending inferred noreturn targets"
                                : "an unrelated coalesced pass preserves pending noreturn targets");
             CHECK(replaceGraph || gotStrings, "coalescing still publishes the requested strings pass");
@@ -2719,21 +2943,18 @@ int main() {
                                          "void analyst_root(void)", PjFunctionMode::Thumb });
         decisions->data.push_back({ 0, 4, PjDataKind::String, "char[4]" });
         const uint64_t e = overridden.epoch();
-        overridden.requestBulkWithListing(
-            &autoRaw, Engine::Zydis, Arch::X64, K_Funcs | K_Listing, false, e,
-            std::make_shared<ListingLayout>(MakeDefaultListingLayout(autoRaw)), 77,
-            {}, 0, {}, decisions);
+        overridden.requestImageAnalysis({.source = {.binary = &autoRaw, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .authority = decisions}, .passes = K_Funcs | K_Listing, .listing = {.layout = std::make_shared<ListingLayout>(MakeDefaultListingLayout(autoRaw)), .revision = 77}});
 
         bool gotFunctions = false, gotListing = false;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (std::chrono::steady_clock::now() < deadline && !(gotFunctions && gotListing)) {
-            AnalysisResult result;
-            while (overridden.tryTakeBulk(result)) {
+            AnalysisResultCollection result;
+            while (TakeAnalysis(overridden, result)) {
                 if (result.epoch != e) continue;
-                if (result.funcsValid) {
+                if (result.has<FunctionsAnalysisOutput>()) {
                     gotFunctions = true;
                     bool sawZero = false, sawFour = false;
-                    for (const FuncResult& fn : result.functions) {
+                    for (const FuncResult& fn : result.as<FunctionsAnalysisOutput>().functions) {
                         sawZero |= fn.address == 0;
                         sawFour |= fn.address == 4 && fn.size == 3 && !fn.guessed &&
                                    fn.reason.find("analyst") != std::string::npos &&
@@ -2743,16 +2964,16 @@ int main() {
                     }
                     CHECK(!sawZero && sawFour,
                           "analyst define/undefine and exact extent override heuristic functions");
-                    const CodeDataSpan* span = result.codeData ? result.codeData->find(0) : nullptr;
+                    const CodeDataSpan* span = result.classification() ? result.classification()->find(0) : nullptr;
                     CHECK(span && span->kind == CodeDataKind::String && span->size == 4 &&
                           span->confidence == CodeDataConfidence::High &&
                           span->evidence.find("analyst") != std::string::npos,
                           "analyst data span overrides heuristic code classification at VA zero");
                 }
-                if (result.listingValid) {
+                if (result.has<ListingAnalysisOutput>()) {
                     gotListing = true;
                     bool directiveAtZero = false;
-                    for (const ListRowR& row : result.listRows)
+                    for (const ListRowR& row : result.as<ListingAnalysisOutput>().listRows)
                         directiveAtZero |= row.type == ListingRowType::DataDirective &&
                                            row.addr == 0 && row.dataKind == CodeDataKind::String;
                     CHECK(directiveAtZero,
@@ -2766,6 +2987,91 @@ int main() {
         overridden.cancelAndWaitIdle();
     }
 
+    // Initial FILE browsing must not wait for whole-image function discovery.
+    // Hold the real service inside its decoder, then inspect publications before
+    // releasing it. This tests ordering independently of image size or timing.
+    for (bool cancel : { false, true }) {
+        auto release = std::make_shared<std::atomic<bool>>(false);
+        auto entered = std::make_shared<std::atomic<int>>(0);
+        AnalysisService initial([release, entered](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            return std::make_unique<GateDisasm>(release, entered);
+        }, 1);
+        struct ReleaseOnExit {
+            std::shared_ptr<std::atomic<bool>> flag;
+            ~ReleaseOnExit() { flag->store(true, std::memory_order_release); }
+        } releaseOnExit{ release };
+        auto decisions = std::make_shared<ProjectAnalysisOverrides>();
+        decisions->data.push_back({ base + 16, 4, PjDataKind::String, "char[4]" });
+        const uint64_t e = initial.epoch();
+        constexpr uint64_t revision = 91;
+        initial.requestImageAnalysis({
+            .source = {.binary = &bin, .decoder = {Engine::Zydis, Arch::X64}, .epoch = e, .authority = decisions},
+            .passes = K_Strings | K_Funcs | K_Listing,
+            .listing = {.layout = std::make_shared<ListingLayout>(MakeDefaultListingLayout(bin)), .revision = revision}});
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!entered->load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(entered->load(std::memory_order_acquire) == 1,
+              "initial-listing fixture holds function analysis before publication");
+        unsigned earlyListings = 0;
+        bool sawStrings = false, sawFunctions = false;
+        AnalysisResult result;
+        while (initial.tryTakeBulk(result)) {
+            if (result.has<StringsAnalysisOutput>()) sawStrings = true;
+            if (result.has<FunctionsAnalysisOutput>()) sawFunctions = true;
+            if (!result.has<ListingAnalysisOutput>()) continue;
+            ++earlyListings;
+            CHECK(result.as<ListingAnalysisOutput>().initial && !sawStrings && !sawFunctions && result.epoch == e &&
+                  result.moduleBase == 0 && result.listingRevision == revision,
+                  "initial listing precedes strings/functions with exact FILE identity");
+            bool header = false, page = false, directive = false, derived = false;
+            for (const auto& row : result.as<ListingAnalysisOutput>().listRows) {
+                header |= row.type == ListingRowType::RegionHeader && row.addr == base;
+                page |= row.type == ListingRowType::CodePage && row.addr == base;
+                directive |= row.type == ListingRowType::DataDirective &&
+                             row.addr == base + 16 && row.dataKind == CodeDataKind::String;
+                derived |= row.divider || row.strData || row.type == ListingRowType::Normal;
+            }
+            CHECK(header && page && directive && !derived && !result.has<FunctionsAnalysisOutput>() && !result.has<StringsAnalysisOutput>(),
+                  "initial layout is lazy, honors analyst data and invents no analysis");
+        }
+        CHECK(earlyListings == 1 && !sawFunctions,
+              "one initial listing arrives while function analysis is still held");
+        if (cancel) {
+            initial.bumpEpoch();
+        } else {
+            // Force the combined job to yield and resume. Its initial layout
+            // must not be emitted twice or consume the final listing pass bit.
+            initial.requestDecompile({.source = {.binary = &bin, .decoder = {Engine::Zydis, Arch::X64}, .epoch = e},
+                                      .region = {base + 4, base + 8, true}});
+        }
+        release->store(true, std::memory_order_release);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (initial.bulkPending() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(!initial.bulkPending(), "initial-listing fixture finishes after release");
+        unsigned finalListings = 0, functions = 0, selectedViews = 0, lateResults = 0;
+        while (initial.tryTakeBulk(result)) {
+            ++lateResults;
+            functions += result.has<FunctionsAnalysisOutput>() ? 1u : 0u;
+            selectedViews += result.has<DecompileAnalysisOutput>() ? 1u : 0u;
+            if (!result.has<ListingAnalysisOutput>()) continue;
+            ++finalListings;
+            CHECK(!result.as<ListingAnalysisOutput>().initial && result.epoch == e && result.listingRevision == revision,
+                  "final classified listing preserves requested identity after yield");
+            bool directive = false;
+            for (const auto& row : result.as<ListingAnalysisOutput>().listRows)
+                directive |= row.type == ListingRowType::DataDirective &&
+                             row.addr == base + 16 && row.dataKind == CodeDataKind::String;
+            CHECK(directive, "final classified layout retains the explicit analyst data override");
+        }
+        CHECK(cancel ? lateResults == 0 :
+              finalListings == 1 && functions == 1 && selectedViews == 1 &&
+                  initial.progress().jobsYielded >= 1,
+              "initial listing survives yield once and cancellation publishes no late results");
+        initial.cancelAndWaitIdle();
+    }
+
     // A listing-only request plans descriptors without invoking the decoder or
     // re-running function discovery. This is the critical fold/rebuild fast path.
     {
@@ -2775,21 +3081,66 @@ int main() {
         });
         const uint64_t e = listingOnly.epoch();
         auto layout = std::make_shared<ListingLayout>(MakeDefaultListingLayout(bin));
-        listingOnly.requestBulkWithListing(&bin, Engine::Zydis, Arch::X64,
-                                           K_Listing, false, e, layout, 9,
-                                           std::make_shared<const std::vector<StrResult>>(strs));
+        listingOnly.requestImageAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Listing, .listing = {.layout = layout, .strings = std::make_shared<const std::vector<StrResult>>(strs), .revision = 9}});
         bool gotListing = false;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (std::chrono::steady_clock::now() < deadline && !gotListing) {
-            AnalysisResult result;
-            while (listingOnly.tryTakeBulk(result))
-                if (result.epoch == e && result.listingValid) gotListing = true;
+            AnalysisResultCollection result;
+            while (TakeAnalysis(listingOnly, result))
+                if (result.epoch == e && result.has<ListingAnalysisOutput>()) gotListing = true;
             if (!gotListing) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         CHECK(gotListing, "K_Listing-only descriptor result delivered");
         CHECK(calls->load(std::memory_order_relaxed) == 0,
               "K_Listing-only request makes zero decoder calls");
         listingOnly.cancelAndWaitIdle();
+    }
+
+    // The typed transport owns one pass and decoder-free work has no dependency
+    // on decoder availability. Mutating a delivery cannot drain cached facts.
+    {
+        static_assert(std::is_const_v<std::remove_reference_t<
+            decltype(*std::declval<XrefAnalysisOutput>().xref)>>);
+        std::atomic<unsigned> factories{0};
+        AnalysisService noDecoder([&](const DecoderConfig&) -> std::unique_ptr<IDisassembler> {
+            ++factories;
+            return nullptr;
+        }, 1);
+        const auto epoch = noDecoder.epoch();
+        auto run = [&] {
+            noDecoder.requestImageAnalysis({.source = {.binary = &bin, .epoch = epoch},
+                .passes = K_Strings | K_Listing});
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (noDecoder.bulkPending() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+        };
+        run();
+        ds::AnalysisResult delivery;
+        size_t stringsCount = 0;
+        unsigned received = 0, initialLayouts = 0;
+        while (noDecoder.tryTakeBulk(delivery)) {
+            CHECK(delivery.pass() != 0 && (delivery.pass() & (delivery.pass() - 1)) == 0,
+                  "every completion owns exactly one typed pass");
+            CHECK(!delivery.has<AnalysisFailure>() && delivery.imageRevision == bin.imageRevision(),
+                  "decoder-free deliveries retain exact image provenance");
+            if (delivery.has<StringsAnalysisOutput>()) {
+                stringsCount = delivery.as<StringsAnalysisOutput>().strings.size();
+                delivery.as<StringsAnalysisOutput>().strings.clear();
+            }
+            if (delivery.has<ListingAnalysisOutput>() && delivery.as<ListingAnalysisOutput>().initial)
+                ++initialLayouts;
+            ++received;
+        }
+        CHECK(received == 3 && initialLayouts == 1 && factories.load() == 0,
+              "Initial layout, Strings and final Listing finish without constructing an unavailable decoder");
+        const auto hits = noDecoder.progress().cacheHits;
+        run();
+        bool restoredStrings = false;
+        while (noDecoder.tryTakeBulk(delivery))
+            if (delivery.has<StringsAnalysisOutput>())
+                restoredStrings = delivery.as<StringsAnalysisOutput>().strings.size() == stringsCount;
+        CHECK(restoredStrings && noDecoder.progress().cacheHits == hits + 2 && factories.load() == 0,
+              "delivery mutation leaves both immutable cached pass outputs intact");
     }
 
     // On-demand exact page-boundary work runs on the pool, carries the immutable
@@ -2811,88 +3162,85 @@ int main() {
         });
         const uint64_t e = prefixSvc.epoch();
         constexpr uint64_t prefixTopology = 44;
-        prefixSvc.requestListingPrefix(&prefixBin, Engine::Zydis, Arch::X64, e,
-                                       prefixBase, prefixBase,
-                                       prefixBase + kListingCodePageBytes, 33, 0,
-                                       prefixTopology);
-        AnalysisResult exact;
+        prefixSvc.requestAnalysis({.source = {.binary = &prefixBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_ListingPrefix, .region = {prefixBase, prefixBase + kListingCodePageBytes, true}, .listing = {.revision = 33}, .target = ListingPrefixAnalysisInputs{prefixBase, prefixTopology, 901, kListingCodePageBytes + 15}});
+        AnalysisResultCollection exact;
         bool gotExact = false;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (std::chrono::steady_clock::now() < deadline && !gotExact) {
-            AnalysisResult result;
-            while (prefixSvc.tryTakeBulk(result)) {
-                if (result.epoch == e && result.listingPrefixDone) {
+            AnalysisResultCollection result;
+            while (TakeAnalysis(prefixSvc, result)) {
+                if (result.epoch == e && result.has<ListingPrefixAnalysisOutput>()) {
                     exact = std::move(result); gotExact = true;
                 }
             }
             if (!gotExact) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(gotExact && exact.listingPrefixValid && exact.listingRevision == 33 &&
+        CHECK(gotExact && exact.as<ListingPrefixAnalysisOutput>().listingPrefixValid && exact.listingRevision == 33 &&
               exact.listingTopologyGeneration == prefixTopology &&
-              exact.listingPrefixTarget == prefixBase + kListingCodePageBytes,
+              exact.as<ListingPrefixAnalysisOutput>().listingPrefixTarget == prefixBase + kListingCodePageBytes,
               "K_ListingPrefix delivers revision/topology-tagged exact target result");
-        CHECK(!exact.listingPrefixCheckpoints.empty() &&
-              exact.listingPrefixCheckpoints.back().address ==
+        CHECK(!exact.as<ListingPrefixAnalysisOutput>().listingPrefixCheckpoints.empty() &&
+              exact.as<ListingPrefixAnalysisOutput>().listingPrefixCheckpoints.back().address ==
                   prefixBase + kListingCodePageBytes &&
-              exact.listingPrefixCheckpoints.back().prefixSkip == 0,
+              exact.as<ListingPrefixAnalysisOutput>().listingPrefixCheckpoints.back().prefixSkip == 0,
               "K_ListingPrefix publishes the exact page checkpoint");
         CHECK(calls->load(std::memory_order_relaxed) <= kListingPrefixExactByteCap,
               "exact prefix worker remains inside its published decode-work cap");
 
         calls->store(0, std::memory_order_relaxed);
-        prefixSvc.requestListingPrefix(&prefixBin, Engine::Zydis, Arch::X64, e,
-                                       prefixBase, prefixBase,
-                                       prefixBase + kListingPrefixExactByteCap + 1, 34);
-        AnalysisResult rejected;
+        prefixSvc.requestAnalysis({.source = {.binary = &prefixBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_ListingPrefix, .region = {prefixBase, prefixBase + kListingPrefixExactByteCap + 1, true}, .listing = {.revision = 34}, .target = ListingPrefixAnalysisInputs{prefixBase, 0, 902, kListingPrefixExactByteCap + 16}});
+        AnalysisResultCollection rejected;
         bool gotRejected = false;
         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (std::chrono::steady_clock::now() < deadline && !gotRejected) {
-            AnalysisResult result;
-            while (prefixSvc.tryTakeBulk(result)) {
-                if (result.epoch == e && result.listingPrefixDone) {
+            AnalysisResultCollection result;
+            while (TakeAnalysis(prefixSvc, result)) {
+                if (result.epoch == e && result.has<ListingPrefixAnalysisOutput>()) {
                     rejected = std::move(result); gotRejected = true;
                 }
             }
             if (!gotRejected) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(gotRejected && !rejected.listingPrefixValid &&
+        CHECK(gotRejected && !rejected.as<ListingPrefixAnalysisOutput>().listingPrefixValid &&
               calls->load(std::memory_order_relaxed) == 0,
               "over-cap prefix worker rejects without decoder work");
         prefixSvc.cancelAndWaitIdle();
         std::remove(prefixPath.c_str());
     }
 
-    // The pool emits ONE result per pass, so drain everything for `wantEpoch` and
-    // merge the per-pass valid flags. Stops early once `done(merged)` holds.
+    // Merge completed passes for `wantEpoch`; the optional initial layout is not
+    // completion of the final classified listing pass.
     auto collect = [&](int ms, uint64_t wantEpoch,
-                       const std::function<bool(const AnalysisResult&)>& done) -> AnalysisResult {
-        AnalysisResult merged; merged.epoch = wantEpoch;
+                       const std::function<bool(const AnalysisResultCollection&)>& done) -> AnalysisResultCollection {
+        AnalysisResultCollection merged; merged.epoch = wantEpoch;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
         while (std::chrono::steady_clock::now() < deadline) {
-            AnalysisResult tmp;
-            while (svc.tryTakeBulk(tmp)) {
+            AnalysisResultCollection tmp;
+            while (TakeAnalysis(svc, tmp)) {
                 if (tmp.epoch != wantEpoch) continue;
                 merged.kinds |= tmp.kinds;
-                if (tmp.stringsValid) {
-                    merged.strings = tmp.strings;
-                    merged.stringsValid = true;
-                    merged.stringsTruncated = tmp.stringsTruncated;
+                merged.decoderSignature = tmp.decoderSignature;
+                merged.overrideDigest = tmp.overrideDigest;
+                if (tmp.has<StringsAnalysisOutput>()) {
+                    merged.as<StringsAnalysisOutput>().strings = tmp.as<StringsAnalysisOutput>().strings;
+                    merged.as<StringsAnalysisOutput>();
+                    merged.as<StringsAnalysisOutput>().stringsTruncated = tmp.as<StringsAnalysisOutput>().stringsTruncated;
                 }
-                if (tmp.funcsValid)   { merged.functions = tmp.functions; merged.summary = tmp.summary;
-                                        merged.codeData = tmp.codeData; merged.funcsValid = true; }
-                if (tmp.listingValid) { merged.listRows = tmp.listRows;
-                                        merged.listingCodeBytes = tmp.listingCodeBytes;
-                                        merged.listingCodePages = tmp.listingCodePages;
-                                        merged.listingRevision = tmp.listingRevision; merged.listingValid = true; }
-                if (tmp.xref)         { merged.xref = tmp.xref; }
-                if (tmp.algosValid)   { merged.algos = tmp.algos; merged.algosValid = true; }
-                if (tmp.callGraphValid) {
-                    merged.callEdges = tmp.callEdges;
-                    merged.callGraphValid = true;
+                if (tmp.has<FunctionsAnalysisOutput>())   { merged.as<FunctionsAnalysisOutput>().functions = tmp.as<FunctionsAnalysisOutput>().functions; merged.as<FunctionsAnalysisOutput>().summary = tmp.as<FunctionsAnalysisOutput>().summary;
+                                        merged.as<FunctionsAnalysisOutput>().codeData = tmp.classification(); merged.as<FunctionsAnalysisOutput>(); }
+                if (tmp.has<ListingAnalysisOutput>() && !tmp.as<ListingAnalysisOutput>().initial) { merged.as<ListingAnalysisOutput>().listRows = tmp.as<ListingAnalysisOutput>().listRows;
+                                        merged.as<ListingAnalysisOutput>().listingCodeBytes = tmp.as<ListingAnalysisOutput>().listingCodeBytes;
+                                        merged.as<ListingAnalysisOutput>().listingCodePages = tmp.as<ListingAnalysisOutput>().listingCodePages;
+                                        merged.listingRevision = tmp.listingRevision; merged.as<ListingAnalysisOutput>(); }
+                if (tmp.as<XrefAnalysisOutput>().xref)         { merged.as<XrefAnalysisOutput>().xref = tmp.as<XrefAnalysisOutput>().xref; }
+                if (tmp.has<IntentAnalysisOutput>())   { merged.as<IntentAnalysisOutput>().algos = tmp.as<IntentAnalysisOutput>().algos; merged.as<IntentAnalysisOutput>(); }
+                if (tmp.has<CallGraphAnalysisOutput>()) {
+                    merged.as<CallGraphAnalysisOutput>().callEdges = tmp.as<CallGraphAnalysisOutput>().callEdges;
+                    merged.as<CallGraphAnalysisOutput>();
                 }
-                if (tmp.crackmeTriageValid) {
-                    merged.crackmeTriage = std::move(tmp.crackmeTriage);
-                    merged.crackmeTriageValid = true;
+                if (tmp.has<TriageAnalysisOutput>()) {
+                    merged.as<TriageAnalysisOutput>().crackmeTriage = std::move(tmp.as<TriageAnalysisOutput>().crackmeTriage);
+                    merged.as<TriageAnalysisOutput>();
                 }
                 if (tmp.moduleBase)   merged.moduleBase = tmp.moduleBase;
             }
@@ -2905,23 +3253,23 @@ int main() {
     // Bulk K_Strings round-trips with the matching epoch.
     {
         uint64_t e = svc.epoch();
-        svc.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false, e);
-        AnalysisResult got = collect(3000, e, [](const AnalysisResult& r) { return r.stringsValid; });
-        CHECK(got.stringsValid, "bulk K_Strings produced a stringsValid result");
+        svc.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Strings});
+        AnalysisResultCollection got = collect(3000, e, [](const AnalysisResultCollection& r) { return r.has<StringsAnalysisOutput>(); });
+        CHECK(got.has<StringsAnalysisOutput>(), "bulk K_Strings produced a stringsValid result");
         CHECK(e == svc.epoch(), "epoch unchanged");
-        bool h = false; for (auto& s : got.strings) if (s.text == "Hello, world!") h = true;
+        bool h = false; for (auto& s : got.as<StringsAnalysisOutput>().strings) if (s.text == "Hello, world!") h = true;
         CHECK(h, "worker scanned the ascii string");
     }
 
     // Epoch gating: a bumped epoch means no result is ever accepted as current.
     {
         uint64_t e = svc.epoch();
-        svc.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false, e);
+        svc.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Strings});
         svc.bumpEpoch();
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         while (std::chrono::steady_clock::now() < deadline) {
-            AnalysisResult got;
-            if (svc.tryTakeBulk(got)) CHECK(got.epoch != svc.epoch(), "superseded result not current-epoch");
+            AnalysisResultCollection got;
+            if (TakeAnalysis(svc, got)) CHECK(got.epoch != svc.epoch(), "superseded result not current-epoch");
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     }
@@ -2930,30 +3278,31 @@ int main() {
     {
         uint64_t e = svc.epoch();
         auto layout = std::make_shared<ListingLayout>(MakeDefaultListingLayout(bin));
-        svc.requestBulkWithListing(&bin, Engine::Zydis, Arch::X64,
-                                   K_Funcs | K_Strings | K_Listing | K_Xref,
-                                   true, e, layout, 77);
-        AnalysisResult got = collect(3000, e, [](const AnalysisResult& r) {
-            return r.stringsValid && r.funcsValid && r.listingValid && r.xref != nullptr; });
-        CHECK(got.stringsValid, "incremental: strings delivered");
-        CHECK(got.funcsValid,   "incremental: funcs delivered");
-        CHECK(got.codeData && !got.codeData->spans.empty(),
+        svc.requestImageAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .guessNames = true}, .passes = K_Funcs | K_Strings | K_Listing | K_Xref, .listing = {.layout = layout, .revision = 77}});
+        AnalysisResultCollection got = collect(3000, e, [](const AnalysisResultCollection& r) {
+            return r.has<StringsAnalysisOutput>() && r.has<FunctionsAnalysisOutput>() && r.has<ListingAnalysisOutput>() && r.as<XrefAnalysisOutput>().xref != nullptr; });
+        CHECK(got.has<StringsAnalysisOutput>(), "incremental: strings delivered");
+        CHECK(got.has<FunctionsAnalysisOutput>(),   "incremental: funcs delivered");
+        CHECK(got.decoderSignature == AnalysisIsaSignature(Arch::X64, Engine::Zydis) &&
+              got.overrideDigest == DigestAnalysisOverrides(nullptr),
+              "incremental: actual decoder and override provenance accompanies reusable results");
+        CHECK(got.classification() && !got.classification()->spans.empty(),
               "incremental: global code/data partition accompanies function discovery");
-        CHECK(got.listingValid, "incremental: listing delivered");
+        CHECK(got.has<ListingAnalysisOutput>(), "incremental: listing delivered");
         CHECK(got.listingRevision == 77, "incremental: immutable listing revision is carried to the result");
-        CHECK(got.xref != nullptr, "incremental: xrefs delivered for the raw section");
-        CHECK(got.xref && got.xref->complete &&
-              got.xref->stopReason == XrefStopReason::None,
+        CHECK(got.as<XrefAnalysisOutput>().xref != nullptr, "incremental: xrefs delivered for the raw section");
+        CHECK(got.as<XrefAnalysisOutput>().xref && got.as<XrefAnalysisOutput>().xref->complete &&
+              got.as<XrefAnalysisOutput>().xref->stopReason == XrefStopReason::None,
               "incremental: xref completeness metadata survives AnalysisService delivery");
-        CHECK(!got.functions.empty() && got.functions[0].address == base,
+        CHECK(!got.as<FunctionsAnalysisOutput>().functions.empty() && got.as<FunctionsAnalysisOutput>().functions[0].address == base,
               "incremental: raw base function delivered");
-        CHECK(!got.listRows.empty() && got.listingCodeBytes == bin.bytes().size() &&
-              got.listingCodePages == 1,
+        CHECK(!got.as<ListingAnalysisOutput>().listRows.empty() && got.as<ListingAnalysisOutput>().listingCodeBytes == bin.bytes().size() &&
+              got.as<ListingAnalysisOutput>().listingCodePages == 1,
               "incremental: complete raw code-page map delivered without an instruction cap");
-        CHECK(got.listRows[0].type == ListingRowType::RegionHeader && got.listRows[0].addr == base,
+        CHECK(got.as<ListingAnalysisOutput>().listRows[0].type == ListingRowType::RegionHeader && got.as<ListingAnalysisOutput>().listRows[0].addr == base,
               "incremental: raw listing begins with the modeled section header");
         bool basePage = false, eagerInstruction = false;
-        for (const auto& r : got.listRows) {
+        for (const auto& r : got.as<ListingAnalysisOutput>().listRows) {
             basePage |= r.type == ListingRowType::CodePage && r.addr == base;
             eagerInstruction |= r.type == ListingRowType::Normal || r.divider;
         }
@@ -2961,15 +3310,16 @@ int main() {
               "incremental: worker emits a lazy base page and no eager instruction rows");
 
         const ProgressSnapshot beforeLayoutReuse = svc.progress();
-        svc.requestBulkWithListing(&bin, Engine::Zydis, Arch::X64,
-                                   K_Funcs | K_Listing, true, e, layout, 78);
-        AnalysisResult reused = collect(3000, e, [](const AnalysisResult& r) {
-            return r.funcsValid && r.listingValid;
+        svc.requestImageAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .guessNames = true}, .passes = K_Funcs | K_Listing, .listing = {.layout = layout, .revision = 78}});
+        AnalysisResultCollection reused = collect(3000, e, [](const AnalysisResultCollection& r) {
+            return r.has<FunctionsAnalysisOutput>() && r.has<ListingAnalysisOutput>();
         });
-        CHECK(reused.funcsValid && reused.listingValid && reused.listingRevision == 78 &&
-              reused.listRows.size() == got.listRows.size() &&
-              reused.listingCodeBytes == got.listingCodeBytes,
+        CHECK(reused.has<FunctionsAnalysisOutput>() && reused.has<ListingAnalysisOutput>() && reused.listingRevision == 78 &&
+              reused.as<ListingAnalysisOutput>().listRows.size() == got.as<ListingAnalysisOutput>().listRows.size() &&
+              reused.as<ListingAnalysisOutput>().listingCodeBytes == got.as<ListingAnalysisOutput>().listingCodeBytes,
               "cached combined functions/listing request preserves the scanned-string layout");
+        CHECK(reused.decoderSignature == got.decoderSignature && reused.overrideDigest == got.overrideDigest,
+              "cached functions/listing results retain exact reusable-input provenance");
         CHECK(svc.progress().cacheMisses == beforeLayoutReuse.cacheMisses &&
               svc.progress().cacheHits == beforeLayoutReuse.cacheHits + 3,
               "combined layout reuse retains string inputs and hits the same listing cache");
@@ -2992,25 +3342,24 @@ int main() {
         CHECK(triageBin.loadRaw(triagePath, 0), "loadRaw crackme-triage service fixture");
         const uint64_t e = svc.epoch();
         const ProgressSnapshot before = svc.progress();
-        svc.requestBulk(&triageBin, Engine::Zydis, Arch::X64,
-                        K_CrackmeTriage, false, e);
-        AnalysisResult got = collect(5000, e, [](const AnalysisResult& result) {
-            return result.stringsValid && result.funcsValid && result.xref &&
-                   result.callGraphValid && result.algosValid &&
-                   result.crackmeTriageValid;
+        svc.requestAnalysis({.source = {.binary = &triageBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_CrackmeTriage});
+        AnalysisResultCollection got = collect(5000, e, [](const AnalysisResultCollection& result) {
+            return result.has<StringsAnalysisOutput>() && result.has<FunctionsAnalysisOutput>() && result.as<XrefAnalysisOutput>().xref &&
+                   result.has<CallGraphAnalysisOutput>() && result.has<IntentAnalysisOutput>() &&
+                   result.has<TriageAnalysisOutput>();
         });
         CHECK((got.kinds & K_CrackmeTriage) != 0,
               "K_CrackmeTriage result preserves its public request bit");
         CHECK((got.kinds & (K_Strings | K_Funcs | K_Xref | K_CallGraph | K_Intent)) ==
               (K_Strings | K_Funcs | K_Xref | K_CallGraph | K_Intent),
               "K_CrackmeTriage expands all approved implicit dependencies");
-        CHECK(got.stringsValid && got.funcsValid && got.xref &&
-              got.callGraphValid && got.algosValid,
+        CHECK(got.has<StringsAnalysisOutput>() && got.has<FunctionsAnalysisOutput>() && got.as<XrefAnalysisOutput>().xref &&
+              got.has<CallGraphAnalysisOutput>() && got.has<IntentAnalysisOutput>(),
               "K_CrackmeTriage dependencies are delivered for direct consumers");
-        CHECK(got.crackmeTriageValid,
+        CHECK(got.has<TriageAnalysisOutput>(),
               "K_CrackmeTriage publishes a validity-bearing report");
         bool foundHost = false, foundActivate = false, foundDeactivate = false;
-        for (const auto& endpoint : got.crackmeTriage.endpoints) {
+        for (const auto& endpoint : got.as<TriageAnalysisOutput>().crackmeTriage.endpoints) {
             if (endpoint.host != "pro.license-tmog.com") continue;
             foundHost = true;
             foundActivate = std::find(endpoint.paths.begin(), endpoint.paths.end(),
@@ -3018,25 +3367,24 @@ int main() {
             foundDeactivate = std::find(endpoint.paths.begin(), endpoint.paths.end(),
                                         "/deactivate") != endpoint.paths.end();
         }
-        for (const auto& route : got.crackmeTriage.routes)
+        for (const auto& route : got.as<TriageAnalysisOutput>().crackmeTriage.routes)
             foundDeactivate |= route.path == "/deactivate";
         CHECK(foundHost && foundActivate && foundDeactivate,
               "service triage extracts the target-shaped endpoint and routes");
-        CHECK(got.crackmeTriage.label == "Unreferenced endpoint string",
+        CHECK(got.as<TriageAnalysisOutput>().crackmeTriage.label == "Unreferenced endpoint string",
               "service triage keeps the weaker label without API/xref correlation");
-        CHECK(got.crackmeTriage.completeness.xrefsComplete,
+        CHECK(got.as<TriageAnalysisOutput>().crackmeTriage.completeness.xrefsComplete,
               "service adapter propagates xref completeness");
         const ProgressSnapshot afterMiss = svc.progress();
         CHECK(afterMiss.cacheMisses >= before.cacheMisses + 6,
               "first self-contained triage request computes and caches its dependencies");
 
-        svc.requestBulk(&triageBin, Engine::Zydis, Arch::X64,
-                        K_CrackmeTriage, false, e);
-        AnalysisResult cached = collect(5000, e, [](const AnalysisResult& result) {
-            return result.crackmeTriageValid;
+        svc.requestAnalysis({.source = {.binary = &triageBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_CrackmeTriage});
+        AnalysisResultCollection cached = collect(5000, e, [](const AnalysisResultCollection& result) {
+            return result.has<TriageAnalysisOutput>();
         });
-        CHECK(cached.crackmeTriageValid &&
-              cached.crackmeTriage.label == got.crackmeTriage.label,
+        CHECK(cached.has<TriageAnalysisOutput>() &&
+              cached.as<TriageAnalysisOutput>().crackmeTriage.label == got.as<TriageAnalysisOutput>().crackmeTriage.label,
               "identical triage request materializes the cached immutable report");
         CHECK(svc.progress().cacheHits > afterMiss.cacheHits,
               "second triage request records a derived-cache hit");
@@ -3068,26 +3416,25 @@ int main() {
             return std::make_unique<NetworkServiceDisasm>();
         });
         const uint64_t epoch = correlated.epoch();
-        correlated.requestBulk(&networkBinary, Engine::Zydis, Arch::X64,
-                               K_CrackmeTriage, false, epoch);
-        AnalysisResult result;
+        correlated.requestAnalysis({.source = {.binary = &networkBinary, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = K_CrackmeTriage});
+        AnalysisResultCollection result;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline &&
-               !result.crackmeTriageValid) {
-            AnalysisResult next;
-            while (correlated.tryTakeBulk(next)) {
-                if (next.epoch == epoch && next.crackmeTriageValid) {
+               !result.has<TriageAnalysisOutput>()) {
+            AnalysisResultCollection next;
+            while (TakeAnalysis(correlated, next)) {
+                if (next.epoch == epoch && next.has<TriageAnalysisOutput>()) {
                     result = std::move(next);
                     break;
                 }
             }
-            if (!result.crackmeTriageValid)
+            if (!result.has<TriageAnalysisOutput>())
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(result.crackmeTriageValid,
+        CHECK(result.has<TriageAnalysisOutput>(),
               "service publishes production-shaped correlated triage");
-        if (result.crackmeTriageValid) {
-            const auto& report = result.crackmeTriage;
+        if (result.has<TriageAnalysisOutput>()) {
+            const auto& report = result.as<TriageAnalysisOutput>().crackmeTriage;
             CHECK(!report.endpoints.empty() &&
                   report.endpoints.front().host == "generic-service.example.net",
                   "correlated generic service endpoint ranks first");
@@ -3355,28 +3702,26 @@ int main() {
                 return std::make_unique<NetworkServiceDisasm>();
             });
         const uint64_t epoch = dynamicEndpointService.epoch();
-        dynamicEndpointService.requestBulk(
-            &dynamicEndpointBinary, Engine::Zydis, Arch::X64,
-            K_CrackmeTriage, false, epoch);
-        AnalysisResult result;
+        dynamicEndpointService.requestAnalysis({.source = {.binary = &dynamicEndpointBinary, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = K_CrackmeTriage});
+        AnalysisResultCollection result;
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline &&
-               !result.crackmeTriageValid) {
-            AnalysisResult next;
-            while (dynamicEndpointService.tryTakeBulk(next)) {
-                if (next.epoch == epoch && next.crackmeTriageValid) {
+               !result.has<TriageAnalysisOutput>()) {
+            AnalysisResultCollection next;
+            while (TakeAnalysis(dynamicEndpointService, next)) {
+                if (next.epoch == epoch && next.has<TriageAnalysisOutput>()) {
                     result = std::move(next);
                     break;
                 }
             }
-            if (!result.crackmeTriageValid)
+            if (!result.has<TriageAnalysisOutput>())
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(result.crackmeTriageValid,
+        CHECK(result.has<TriageAnalysisOutput>(),
               "service publishes network triage without an endpoint literal");
-        if (result.crackmeTriageValid) {
-            const CrackmeTriageReport& report = result.crackmeTriage;
+        if (result.has<TriageAnalysisOutput>()) {
+            const CrackmeTriageReport& report = result.as<TriageAnalysisOutput>().crackmeTriage;
             CHECK(report.endpoints.empty(),
                   "dynamic-endpoint fixture has no static endpoint evidence");
             bool exactRead = false;
@@ -3421,28 +3766,26 @@ int main() {
                 return std::make_unique<AuthorizationServiceDisasm>();
             });
         const uint64_t epoch = authorizationService.epoch();
-        authorizationService.requestBulk(&authorizationBinary, Engine::Zydis,
-                                         Arch::X64, K_CrackmeTriage, false,
-                                         epoch);
-        AnalysisResult result;
+        authorizationService.requestAnalysis({.source = {.binary = &authorizationBinary, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = K_CrackmeTriage});
+        AnalysisResultCollection result;
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline &&
-               !result.crackmeTriageValid) {
-            AnalysisResult next;
-            while (authorizationService.tryTakeBulk(next)) {
-                if (next.epoch == epoch && next.crackmeTriageValid) {
+               !result.has<TriageAnalysisOutput>()) {
+            AnalysisResultCollection next;
+            while (TakeAnalysis(authorizationService, next)) {
+                if (next.epoch == epoch && next.has<TriageAnalysisOutput>()) {
                     result = std::move(next);
                     break;
                 }
             }
-            if (!result.crackmeTriageValid)
+            if (!result.has<TriageAnalysisOutput>())
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(result.crackmeTriageValid,
+        CHECK(result.has<TriageAnalysisOutput>(),
               "service publishes remembered-access authorization analysis");
-        if (result.crackmeTriageValid) {
-            const CrackmeTriageReport& triage = result.crackmeTriage;
+        if (result.has<TriageAnalysisOutput>()) {
+            const CrackmeTriageReport& triage = result.as<TriageAnalysisOutput>().crackmeTriage;
             const AuthorizationAnalysisReport& report = triage.authorization;
             CHECK(triage.endpoints.empty(),
                   "startup authorization remains visible without an endpoint");
@@ -3780,29 +4123,27 @@ int main() {
                     InterprocAuthorizationServiceDisasm>();
             });
         const uint64_t epoch = authorizationService.epoch();
-        authorizationService.requestBulk(&authorizationBinary, Engine::Zydis,
-                                         Arch::X64, K_CrackmeTriage, false,
-                                         epoch);
-        AnalysisResult result;
+        authorizationService.requestAnalysis({.source = {.binary = &authorizationBinary, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = K_CrackmeTriage});
+        AnalysisResultCollection result;
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline &&
-               !result.crackmeTriageValid) {
-            AnalysisResult next;
-            while (authorizationService.tryTakeBulk(next)) {
-                if (next.epoch == epoch && next.crackmeTriageValid) {
+               !result.has<TriageAnalysisOutput>()) {
+            AnalysisResultCollection next;
+            while (TakeAnalysis(authorizationService, next)) {
+                if (next.epoch == epoch && next.has<TriageAnalysisOutput>()) {
                     result = std::move(next);
                     break;
                 }
             }
-            if (!result.crackmeTriageValid)
+            if (!result.has<TriageAnalysisOutput>())
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(result.crackmeTriageValid,
+        CHECK(result.has<TriageAnalysisOutput>(),
               "service publishes interprocedural authorization trail");
-        if (result.crackmeTriageValid) {
+        if (result.has<TriageAnalysisOutput>()) {
             const AuthorizationTrailReport& trail =
-                result.crackmeTriage.authorizationTrail;
+                result.as<TriageAnalysisOutput>().crackmeTriage.authorizationTrail;
             const AuthorizationTrailPredicate* global = nullptr;
             const AuthorizationTrailPredicate* secondary = nullptr;
             for (const AuthorizationTrailPredicate& predicate :
@@ -3882,29 +4223,27 @@ int main() {
                     SharedInterprocAuthorizationServiceDisasm>();
             });
         const uint64_t sharedEpoch = sharedHelperService.epoch();
-        sharedHelperService.requestBulk(&authorizationBinary, Engine::Zydis,
-                                        Arch::X64, K_CrackmeTriage, false,
-                                        sharedEpoch);
-        AnalysisResult sharedResult;
+        sharedHelperService.requestAnalysis({.source = {.binary = &authorizationBinary, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = sharedEpoch}, .passes = K_CrackmeTriage});
+        AnalysisResultCollection sharedResult;
         const auto sharedDeadline = std::chrono::steady_clock::now() +
                                     std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < sharedDeadline &&
-               !sharedResult.crackmeTriageValid) {
-            AnalysisResult next;
-            while (sharedHelperService.tryTakeBulk(next)) {
-                if (next.epoch == sharedEpoch && next.crackmeTriageValid) {
+               !sharedResult.has<TriageAnalysisOutput>()) {
+            AnalysisResultCollection next;
+            while (TakeAnalysis(sharedHelperService, next)) {
+                if (next.epoch == sharedEpoch && next.has<TriageAnalysisOutput>()) {
                     sharedResult = std::move(next);
                     break;
                 }
             }
-            if (!sharedResult.crackmeTriageValid)
+            if (!sharedResult.has<TriageAnalysisOutput>())
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(sharedResult.crackmeTriageValid,
+        CHECK(sharedResult.has<TriageAnalysisOutput>(),
               "service publishes shared-helper negative control");
-        if (sharedResult.crackmeTriageValid) {
+        if (sharedResult.has<TriageAnalysisOutput>()) {
             const AuthorizationTrailReport& trail =
-                sharedResult.crackmeTriage.authorizationTrail;
+                sharedResult.as<TriageAnalysisOutput>().crackmeTriage.authorizationTrail;
             bool globalRetained = false;
             bool nestedPromoted = false;
             for (const AuthorizationTrailPredicate& predicate :
@@ -3965,28 +4304,26 @@ int main() {
                     AuthorizationProvenanceServiceDisasm>();
             });
         const uint64_t epoch = authorizationService.epoch();
-        authorizationService.requestBulk(&authorizationBinary, Engine::Zydis,
-                                         Arch::X64, K_CrackmeTriage, false,
-                                         epoch);
-        AnalysisResult result;
+        authorizationService.requestAnalysis({.source = {.binary = &authorizationBinary, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = K_CrackmeTriage});
+        AnalysisResultCollection result;
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline &&
-               !result.crackmeTriageValid) {
-            AnalysisResult next;
-            while (authorizationService.tryTakeBulk(next)) {
-                if (next.epoch == epoch && next.crackmeTriageValid) {
+               !result.has<TriageAnalysisOutput>()) {
+            AnalysisResultCollection next;
+            while (TakeAnalysis(authorizationService, next)) {
+                if (next.epoch == epoch && next.has<TriageAnalysisOutput>()) {
                     result = std::move(next);
                     break;
                 }
             }
-            if (!result.crackmeTriageValid)
+            if (!result.has<TriageAnalysisOutput>())
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(result.crackmeTriageValid,
+        CHECK(result.has<TriageAnalysisOutput>(),
               "service publishes authorization provenance fixture");
-        if (result.crackmeTriageValid) {
-            const CrackmeTriageReport& triage = result.crackmeTriage;
+        if (result.has<TriageAnalysisOutput>()) {
+            const CrackmeTriageReport& triage = result.as<TriageAnalysisOutput>().crackmeTriage;
             const AuthorizationTrailReport& trail = triage.authorizationTrail;
 
             auto predicateAt = [&](uint64_t address)
@@ -4268,22 +4605,21 @@ int main() {
                     return std::make_unique<MachineBindingServiceDisasm>(variant);
                 });
             const uint64_t machineEpoch = service.epoch();
-            service.requestBulk(&machineBinary, Engine::Zydis, Arch::X64,
-                                K_CrackmeTriage, false, machineEpoch);
-            AnalysisResult result;
+            service.requestAnalysis({.source = {.binary = &machineBinary, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = machineEpoch}, .passes = K_CrackmeTriage});
+            AnalysisResultCollection result;
             const auto deadline = std::chrono::steady_clock::now() +
                                   std::chrono::seconds(5);
             while (std::chrono::steady_clock::now() < deadline &&
-                   !result.crackmeTriageValid) {
-                AnalysisResult next;
-                while (service.tryTakeBulk(next)) {
+                   !result.has<TriageAnalysisOutput>()) {
+                AnalysisResultCollection next;
+                while (TakeAnalysis(service, next)) {
                     if (next.epoch == machineEpoch &&
-                        next.crackmeTriageValid) {
+                        next.has<TriageAnalysisOutput>()) {
                         result = std::move(next);
                         break;
                     }
                 }
-                if (!result.crackmeTriageValid)
+                if (!result.has<TriageAnalysisOutput>())
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(2));
             }
@@ -4312,13 +4648,13 @@ int main() {
             return false;
         };
 
-        const AnalysisResult positive = analyzeMachine(
+        const AnalysisResultCollection positive = analyzeMachine(
             MachineBindingVariant::Positive);
-        CHECK(positive.crackmeTriageValid,
+        CHECK(positive.has<TriageAnalysisOutput>(),
               "machine-binding positive analysis completes");
-        if (positive.crackmeTriageValid) {
+        if (positive.has<TriageAnalysisOutput>()) {
             const AuthorizationTrailReport& trail =
-                positive.crackmeTriage.authorizationTrail;
+                positive.as<TriageAnalysisOutput>().crackmeTriage.authorizationTrail;
             const AuthorizationTrailConclusion* machine = conclusionFor(trail);
             CHECK(machine && machine->status ==
                       AuthorizationTrailConclusionStatus::Supported,
@@ -4362,12 +4698,12 @@ int main() {
             MachineBindingVariant::UnrelatedVerifierBranch,
         };
         for (MachineBindingVariant variant : rejectedVariants) {
-            const AnalysisResult rejected = analyzeMachine(variant);
-            CHECK(rejected.crackmeTriageValid,
+            const AnalysisResultCollection rejected = analyzeMachine(variant);
+            CHECK(rejected.has<TriageAnalysisOutput>(),
                   "machine-binding negative analysis completes");
-            if (!rejected.crackmeTriageValid) continue;
+            if (!rejected.has<TriageAnalysisOutput>()) continue;
             const AuthorizationTrailConclusion* machine = conclusionFor(
-                rejected.crackmeTriage.authorizationTrail);
+                rejected.as<TriageAnalysisOutput>().crackmeTriage.authorizationTrail);
             CHECK(machine && machine->status ==
                       AuthorizationTrailConclusionStatus::Candidate,
                   "invalid machine lineage remains Candidate from capability only");
@@ -4382,13 +4718,13 @@ int main() {
                   "invalid pointer/extent/polarity/sink path cannot publish MachineIdentityFlow");
         }
 
-        const AnalysisResult incomplete = analyzeMachine(
+        const AnalysisResultCollection incomplete = analyzeMachine(
             MachineBindingVariant::IncompleteScope);
-        CHECK(incomplete.crackmeTriageValid,
+        CHECK(incomplete.has<TriageAnalysisOutput>(),
               "machine-binding incomplete-scope analysis completes");
-        if (incomplete.crackmeTriageValid) {
+        if (incomplete.has<TriageAnalysisOutput>()) {
             const AuthorizationTrailReport& trail =
-                incomplete.crackmeTriage.authorizationTrail;
+                incomplete.as<TriageAnalysisOutput>().crackmeTriage.authorizationTrail;
             const AuthorizationTrailConclusion* machine = conclusionFor(trail);
             CHECK(machine && machine->status ==
                       AuthorizationTrailConclusionStatus::Candidate &&
@@ -4401,13 +4737,13 @@ int main() {
                   "incomplete scope cannot retain a previously plausible supported flow");
         }
 
-        const AnalysisResult wrongDll = analyzeMachine(
+        const AnalysisResultCollection wrongDll = analyzeMachine(
             MachineBindingVariant::WrongMachineDll);
-        CHECK(wrongDll.crackmeTriageValid,
+        CHECK(wrongDll.has<TriageAnalysisOutput>(),
               "machine-binding wrong-DLL analysis completes");
-        if (wrongDll.crackmeTriageValid) {
+        if (wrongDll.has<TriageAnalysisOutput>()) {
             const AuthorizationTrailConclusion* machine = conclusionFor(
-                wrongDll.crackmeTriage.authorizationTrail);
+                wrongDll.as<TriageAnalysisOutput>().crackmeTriage.authorizationTrail);
             CHECK(machine && machine->status ==
                       AuthorizationTrailConclusionStatus::Unknown &&
                       !hasEvidenceAt(
@@ -4438,11 +4774,11 @@ int main() {
         BinaryFile cbin;
         CHECK(cbin.loadRaw(cpath, base), "loadRaw crypto blob");
         uint64_t e = svc.epoch();
-        svc.requestBulk(&cbin, Engine::Zydis, Arch::X64, K_Funcs | K_Xref | K_Intent, false, e);
-        AnalysisResult got = collect(3000, e, [](const AnalysisResult& r) { return r.algosValid; });
-        CHECK(got.algosValid, "K_Intent delivered an algosValid result");
+        svc.requestAnalysis({.source = {.binary = &cbin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Funcs | K_Xref | K_Intent});
+        AnalysisResultCollection got = collect(3000, e, [](const AnalysisResultCollection& r) { return r.has<IntentAnalysisOutput>(); });
+        CHECK(got.has<IntentAnalysisOutput>(), "K_Intent delivered an algosValid result");
         bool foundAes = false;
-        for (auto& m : got.algos) if (m.name == "AES Rijndael S-box") foundAes = true;
+        for (auto& m : got.as<IntentAnalysisOutput>().algos) if (m.name == "AES Rijndael S-box") foundAes = true;
         CHECK(foundAes, "AlgoScan found the planted AES S-box via the worker");
         svc.cancelAndWaitIdle();   // ensure no worker reads cbin after this scope
         std::remove(cpath.c_str());
@@ -4453,8 +4789,8 @@ int main() {
         uint64_t e = svc.epoch();
         const uint64_t modBase = 0x7FF000000000ull;
         svc.beginModuleBatch(1);
-        svc.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false, e, modBase);
-        AnalysisResult got = collect(3000, e, [](const AnalysisResult& r) { return r.stringsValid; });
+        svc.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = modBase}, .passes = K_Strings});
+        AnalysisResultCollection got = collect(3000, e, [](const AnalysisResultCollection& r) { return r.has<StringsAnalysisOutput>(); });
         CHECK(got.moduleBase == modBase, "result carries its moduleBase");
         // The batch of 1 completes and auto-resets the module counters.
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
@@ -4510,7 +4846,7 @@ int main() {
         DecoderConfig config;
         config.engine = Engine::Zydis; config.arch = Arch::X64;
         std::vector<FunctionChunk> oversized{ { base, 20000 } };
-        StubDisasm diagnosticStub;
+        ProvenanceDisasm diagnosticStub(base, base + 0x40);
         DecompResult diagnostic = DecompileRegion(
             bin, diagnosticStub, config, base, base + 8, nullptr, {}, {},
             &oversized, true);
@@ -4527,6 +4863,37 @@ int main() {
               "production decompile reports an unmapped/missing chunk tail");
         CHECK(hasDiagnostic(DecompileDiagnosticKind::TruncatedOwnership),
               "production decompile reports truncated ownership discovery");
+        size_t diagnosticLines = 0;
+        for (char c : diagnostic.text) if (c == '\n') ++diagnosticLines;
+        CHECK(diagnostic.lineVA.size() == diagnosticLines &&
+              diagnostic.lineOrigins.size() == diagnosticLines &&
+              diagnostic.lineOriginSets.size() == diagnosticLines &&
+              !diagnostic.lineOriginSets.empty() &&
+              diagnostic.lineOriginSets.front().empty(),
+              "incomplete warning preserves parallel multi-origin line metadata");
+        const size_t warningBytes = diagnostic.text.find('\n') + 1;
+        CHECK(std::all_of(diagnostic.tokenRanges.begin(), diagnostic.tokenRanges.end(),
+              [&](const DecompileTokenRange& token) {
+                  return token.byteOffset <= diagnostic.text.size() &&
+                         token.byteLength <= diagnostic.text.size() - token.byteOffset;
+              }), "incomplete warning rebuilds every token range inside returned text");
+        CHECK(std::any_of(diagnostic.calleeLinks.begin(), diagnostic.calleeLinks.end(),
+              [&](const DecompileCalleeLink& link) {
+                  return link.targetValid && link.target == base + 0x40 &&
+                         link.byteOffset >= warningBytes &&
+                         link.byteOffset <= diagnostic.text.size() &&
+                         link.byteLength <= diagnostic.text.size() - link.byteOffset;
+              }), "incomplete warning rebuilds direct-callee offsets after its prefix");
+        const auto diagnosticPython = DecompileToPython(diagnostic);
+        CHECK(diagnosticPython.incompleteWarningPresent &&
+              diagnosticPython.text.starts_with("# WARNING: incomplete decompilation: ") &&
+              diagnosticPython.text.find("function ownership discovery was truncated") != std::string::npos &&
+              diagnosticPython.incompleteReason == diagnostic.incompleteReason &&
+              diagnosticPython.diagnostics.size() == diagnostic.diagnostics.size(),
+              "language switching retains the production warning and exact incomplete reason");
+        CHECK(diagnosticPython.lineOriginSets.size() == diagnosticPython.lineOrigins.size() &&
+              !diagnosticPython.lineOriginSets.empty() && diagnosticPython.lineOriginSets.front().empty(),
+              "Python warning stays synthetic in the production source map");
     }
 
     // ---- K_Decompile bulk pass ----
@@ -4536,29 +4903,339 @@ int main() {
         uint64_t e = svc.epoch();
         auto names = std::make_shared<DecompileNameMap>();
         (*names)[base] = "worker_named_main";
-        svc.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile, false, e,
-                        /*moduleBase=*/0, /*regionLo=*/base, /*regionHi=*/base + 8,
-                        /*regionValid=*/true, names, "long (a1)", /*decompContext=*/77);
-        AnalysisResult got; got.epoch = e;
+        svc.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = /*moduleBase=*/0}, .passes = K_Decompile, .region = {/*regionLo=*/base, /*regionHi=*/base + 8, /*regionValid=*/true}, .target = DecompileAnalysisInputs{.names = names, .signature = "long (a1)", .context = /*decompContext=*/77}});
+        AnalysisResultCollection got; got.epoch = e;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
         bool have = false;
         while (std::chrono::steady_clock::now() < deadline && !have) {
-            AnalysisResult tmp;
-            while (svc.tryTakeBulk(tmp)) {
+            AnalysisResultCollection tmp;
+            while (TakeAnalysis(svc, tmp)) {
                 if (tmp.epoch != e) continue;
-                if (tmp.decompValid) { got = tmp; have = true; }
+                if (tmp.has<DecompileAnalysisOutput>()) { got = tmp; have = true; }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         CHECK(have, "K_Decompile delivered a decompValid result");
-        CHECK(got.decompVA == base, "K_Decompile result tagged with the region start VA");
+        CHECK(got.as<DecompileAnalysisOutput>().decompVA == base, "K_Decompile result tagged with the region start VA");
         CHECK(got.regionValid && got.regionLo == base && got.regionHi == base + 8,
               "K_Decompile result carries its explicit region");
-        CHECK(!got.decompText.empty(), "K_Decompile result has pseudo-C text");
-        CHECK(got.decompText.find("long worker_named_main(a1)") != std::string::npos,
+        CHECK(!got.as<DecompileAnalysisOutput>().decomp.text.empty(), "K_Decompile result has pseudo-C text");
+        CHECK(got.as<DecompileAnalysisOutput>().decomp.text.find("long worker_named_main(a1)") != std::string::npos,
               "K_Decompile transports the immutable name/signature snapshot");
-        CHECK(got.decompContext == 77, "K_Decompile echoes the caller name-context generation");
+        CHECK(got.as<DecompileAnalysisOutput>().decompContext == 77, "K_Decompile echoes the caller name-context generation");
+        CHECK(got.requestId == 77, "K_Decompile success stamps the exact caller request identity");
         svc.cancelAndWaitIdle();
+    }
+
+    // Full DecompResult provenance crosses the asynchronous result and derived
+    // cache boundaries. A changed adoption context reuses the semantic cache;
+    // it must not collapse the result back to the legacy single-line map.
+    {
+        const uint64_t callee = base + 0x40;
+        AnalysisService provenance([=](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            return std::make_unique<ProvenanceDisasm>(base, callee);
+        }, 1);
+        const uint64_t e = provenance.epoch();
+        auto names = std::make_shared<DecompileNameMap>();
+        (*names)[base] = "service_caller";
+        (*names)[callee] = "service_callee";
+        auto request = [&](uint64_t context) {
+            provenance.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Decompile, .region = {base, base + 2, true}, .target = DecompileAnalysisInputs{.names = names, .signature = "long (void)", .context = context}});
+            AnalysisResultCollection found;
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline) {
+                AnalysisResultCollection result;
+                while (TakeAnalysis(provenance, result)) {
+                    if (result.epoch == e && result.has<DecompileAnalysisOutput>() &&
+                        result.as<DecompileAnalysisOutput>().decompContext == context)
+                        return result;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return found;
+        };
+        auto metadataIntact = [&](const AnalysisResultCollection& result) {
+            if (!result.has<DecompileAnalysisOutput>() || !result.as<DecompileAnalysisOutput>().decomp.normalizedIR ||
+                result.as<DecompileAnalysisOutput>().decomp.lineOriginSets.size() != result.as<DecompileAnalysisOutput>().decomp.lineOrigins.size() ||
+                result.as<DecompileAnalysisOutput>().decomp.tokenRanges.empty() || result.as<DecompileAnalysisOutput>().decomp.calleeLinks.empty())
+                return false;
+            for (const DecompileTokenRange& token : result.as<DecompileAnalysisOutput>().decomp.tokenRanges)
+                if (token.byteOffset > result.as<DecompileAnalysisOutput>().decomp.text.size() ||
+                    token.byteLength > result.as<DecompileAnalysisOutput>().decomp.text.size() - token.byteOffset)
+                    return false;
+            for (const DecompileCalleeLink& link : result.as<DecompileAnalysisOutput>().decomp.calleeLinks) {
+                if (!link.targetValid || link.target != callee ||
+                    link.byteOffset > result.as<DecompileAnalysisOutput>().decomp.text.size() ||
+                    link.byteLength > result.as<DecompileAnalysisOutput>().decomp.text.size() - link.byteOffset)
+                    continue;
+                if (link.displayName == "service_callee" &&
+                    result.as<DecompileAnalysisOutput>().decomp.text.substr(link.byteOffset, link.byteLength) ==
+                        "service_callee") return true;
+            }
+            return false;
+        };
+
+        AnalysisResultCollection first = request(7001);
+        if (!metadataIntact(first) && first.has<DecompileAnalysisOutput>()) {
+            const auto& output = first.as<DecompileAnalysisOutput>().decomp;
+            std::printf("Provenance worker: general=%d owned=%d complete=%d reason=%s\n%s\n",
+                bool(output.generalPresentation), output.outputTokensOwned, output.complete,
+                output.incompleteReason.c_str(), output.text.c_str());
+            for (const auto& link : output.calleeLinks)
+                std::printf("  callee %llX valid=%d name=%s span=%zu/%zu\n",
+                    static_cast<unsigned long long>(link.target), link.targetValid,
+                    link.displayName.c_str(), link.byteOffset, link.byteLength);
+        }
+        CHECK(metadataIntact(first),
+              "K_Decompile transports multi-origin/token/callee/normalized-IR metadata");
+        AnalysisResultCollection stripped = first;
+        stripped.as<DecompileAnalysisOutput>().decomp.lineOriginSets.clear();
+        stripped.as<DecompileAnalysisOutput>().decomp.tokenRanges.clear();
+        stripped.as<DecompileAnalysisOutput>().decomp.calleeLinks.clear();
+        stripped.as<DecompileAnalysisOutput>().decomp.normalizedIR.reset();
+        CHECK(EstimateAnalysisResultBytes(first) > EstimateAnalysisResultBytes(stripped),
+              "derived-cache accounting includes decompiler provenance and normalized IR");
+        AnalysisResultCollection unnamed = first;
+        for (DecompileCalleeLink& link : unnamed.as<DecompileAnalysisOutput>().decomp.calleeLinks)
+            link.displayName.clear();
+        CHECK(EstimateAnalysisResultBytes(first) > EstimateAnalysisResultBytes(unnamed),
+              "derived-cache accounting includes retained callee spellings");
+        const uint64_t hitsBefore = provenance.progress().cacheHits;
+        AnalysisResultCollection cached = request(7002);
+        CHECK(metadataIntact(cached) &&
+              provenance.progress().cacheHits == hitsBefore + 1,
+              "cached K_Decompile results retain all provenance metadata");
+        provenance.cancelAndWaitIdle();
+    }
+
+    // Guided results are transported as one complete immutable value model.
+    // Accepted aliases participate in semantic cache identity independently of
+    // the caller's adoption generation, including removal of an accepted name.
+    {
+        const std::string valuePath = "ds_anajobs_guided_values_tmp.bin";
+        const uint8_t code[] = {0x8B, 0x01, 0x83, 0xC0, 0x64, 0x89, 0x02, 0xC3};
+        { std::ofstream stream(valuePath, std::ios::binary);
+          stream.write(reinterpret_cast<const char*>(code), sizeof(code)); }
+        BinaryFile valueImage;
+        CHECK(valueImage.loadRaw(valuePath, base), "load guided value worker fixture");
+        auto calls = std::make_shared<std::atomic<size_t>>(0);
+        AnalysisService guided([=](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            return std::make_unique<GuidedValueDisasm>(base, calls);
+        }, 1);
+        const uint64_t e = guided.epoch();
+        auto prototype = std::make_shared<FunctionPrototype>();
+        CHECK(ParseFunctionPrototype("uint32_t __fastcall guided_values(uint32_t *source, uint32_t *destination)",
+                                     *prototype), "parse guided worker ABI prototype");
+        DecoderConfig defaultDecoder;
+        defaultDecoder.engine = Engine::Zydis; defaultDecoder.arch = Arch::X64;
+        GuidedValueDisasm directDecoder(base, std::make_shared<std::atomic<size_t>>(0));
+        const auto defaultResult = DecompileRegion(valueImage, directDecoder, defaultDecoder,
+            base, base + sizeof(code), nullptr,
+            "uint32_t __fastcall guided_values(uint32_t *source, uint32_t *destination)");
+        if (!defaultResult.generalPresentation || !defaultResult.complete)
+            std::printf("Default guided output: general=%d owned=%d complete=%d reason=%s fallback=%s\n%s\n",
+                bool(defaultResult.generalPresentation), defaultResult.outputTokensOwned, defaultResult.complete,
+                defaultResult.incompleteReason.c_str(), defaultResult.presentationFallbackReason.c_str(),
+                defaultResult.text.c_str());
+        CHECK(defaultResult.generalPresentation && !defaultResult.presentation &&
+              defaultResult.outputTokensOwned && defaultResult.normalizedIR &&
+              defaultResult.presentationBindings && defaultResult.complete,
+              "default DecompileRegion adopts general typed memory output without an opt-in");
+        CHECK(std::any_of(defaultResult.tokenRanges.begin(), defaultResult.tokenRanges.end(),
+                  [](const auto& token) { return !token.values.empty(); }),
+              "the normal caller receives directly emitted value spans");
+        auto request = [&](uint64_t context,
+                           std::shared_ptr<const DecompileBindingContext> bindings) {
+            guided.requestAnalysis({.source = {.binary = &valueImage, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Decompile, .region = {base, base + sizeof(code), true}, .target = DecompileAnalysisInputs{.prototype = prototype, .bindings = std::move(bindings), .context = context, .representation = DecompileRepresentationLevel::High}});
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline) {
+                AnalysisResultCollection result;
+                while (TakeAnalysis(guided, result))
+                    if (result.epoch == e && result.has<DecompileAnalysisOutput>() && result.as<DecompileAnalysisOutput>().decompContext == context)
+                        return result;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return AnalysisResultCollection{};
+        };
+        auto emptyBindings = std::make_shared<DecompileBindingContext>();
+        emptyBindings->revision = 44;
+        AnalysisResultCollection first = request(8101, emptyBindings);
+        CHECK(first.has<DecompileAnalysisOutput>() && first.has<DecompileAnalysisOutput>() && first.as<DecompileAnalysisOutput>().decomp.complete,
+              "worker transports the complete Guided decompile result");
+        if (first.has<DecompileAnalysisOutput>()) {
+            const DecompResult& result = first.as<DecompileAnalysisOutput>().decomp;
+            CHECK(result.generalPresentation && !result.presentation && result.outputTokensOwned &&
+                  result.presentationBindings && result.text == defaultResult.text,
+                  "normal worker publication retains the same general model output as DecompileRegion");
+            auto noGeneralModel = result;
+            noGeneralModel.generalPresentation.reset();
+            CHECK(EstimateDecompileResultBytes(result) > EstimateDecompileResultBytes(noGeneralModel),
+                  "worker result storage charges its retained general presentation");
+            CHECK(result.instructions.size() == 4 && result.instructions.front().address == base &&
+                  result.instructions.back().address == base + 7,
+                  "Guided result retains the exact decoded instruction snapshot");
+            CHECK(result.text == first.as<DecompileAnalysisOutput>().decomp.text && result.normalizedIR == first.as<DecompileAnalysisOutput>().decomp.normalizedIR,
+                  "full result agrees with legacy decompile fields");
+            const auto eligible = std::find_if(result.values.begin(), result.values.end(),
+                [](const DecompileValueInfo& value) {
+                    return value.aliasEligible && value.storage.storage == "rax";
+                });
+            CHECK(eligible != result.values.end(), "worker preserves an eligible exact value lifetime");
+            if (eligible == result.values.end()) {
+                std::printf("Guided worker output:\n%s\n", result.text.c_str());
+                for (const auto& value : result.values)
+                    std::printf("  value %u %s / %s eligible=%d known=%d\n", value.id,
+                        value.displayName.c_str(), value.storage.storage.c_str(), value.aliasEligible, value.knownNamed);
+            }
+            if (eligible != result.values.end()) {
+                const uint32_t id = eligible->id;
+                const ValueAnnotationAnchor anchor = eligible->anchor;
+                auto hasBoundName = [&](const AnalysisResultCollection& found, const std::string& name,
+                                        bool analystNamed) {
+                    if (!found.has<DecompileAnalysisOutput>() || !found.has<DecompileAnalysisOutput>()) return false;
+                    const DecompResult& full = found.as<DecompileAnalysisOutput>().decomp;
+                    auto value = std::find_if(full.values.begin(), full.values.end(), [&](const auto& item) {
+                        return item.anchor == anchor;
+                    });
+                    if (value == full.values.end() || value->analystNamed != analystNamed ||
+                        value->displayName != name) return false;
+                    return std::any_of(full.tokenRanges.begin(), full.tokenRanges.end(), [&](const auto& token) {
+                        if (token.byteOffset > full.text.size() ||
+                            token.byteLength > full.text.size() - token.byteOffset ||
+                            full.text.substr(token.byteOffset, token.byteLength) != name) return false;
+                        return std::any_of(token.values.begin(), token.values.end(), [&](const auto& binding) {
+                            return binding.valueId == value->id;
+                        });
+                    });
+                };
+                CHECK(hasBoundName(first, eligible->displayName, false),
+                      "semantic token ranges retain exact value bindings across publication");
+                const size_t firstCalls = calls->load(std::memory_order_relaxed);
+                auto health = std::make_shared<DecompileBindingContext>(*emptyBindings);
+                health->annotations.push_back({anchor, "health"});
+                DecoderConfig exactGuided;
+                exactGuided.engine = Engine::Zydis; exactGuided.arch = Arch::X64;
+                GuidedValueDisasm truncatedDecoder(base, std::make_shared<std::atomic<size_t>>(0));
+                const auto incomplete = DecompileRegion(valueImage, truncatedDecoder, exactGuided,
+                    base, base + sizeof(code), nullptr, {}, {}, nullptr, true, {},
+                    DecompileRepresentationLevel::High, prototype, health);
+                CHECK(!incomplete.complete && incomplete.normalizedIR && !incomplete.normalizedIR->complete &&
+                      std::none_of(incomplete.values.begin(), incomplete.values.end(), [](const auto& value) {
+                          return value.aliasEligible || value.analystNamed;
+                      }), "late ownership incompleteness reaches IR and refuses saved or new value aliases");
+                CHECK(incomplete.lineOriginSets.size() == incomplete.lineOrigins.size() &&
+                      !incomplete.lineOriginSets.empty() && incomplete.lineOriginSets.front().empty(),
+                      "ownership warning retains synthetic first-line origins");
+                const auto incompletePython = DecompileToPython(incomplete);
+                CHECK(incomplete.generalPresentation && incompletePython.generalPresentation == incomplete.generalPresentation &&
+                      incompletePython.normalizedIR == incomplete.normalizedIR && incompletePython.outputTokensOwned &&
+                      incompletePython.incompleteWarningPresent &&
+                      incompletePython.text.starts_with("# WARNING: incomplete decompilation: ") &&
+                      incompletePython.incompleteReason == incomplete.incompleteReason &&
+                      incompletePython.text.find("function ownership discovery was truncated") != std::string::npos,
+                      "incomplete normal typed output retains its model and visible warning in Python");
+                AnalysisResultCollection named = request(8102, health);
+                CHECK(named.as<DecompileAnalysisOutput>().decompContext == 8102 && hasBoundName(named, "health", true),
+                      "accepted name appears in worker text and exact token/value metadata");
+                const size_t namedCalls = calls->load(std::memory_order_relaxed);
+                CHECK(namedCalls > firstCalls,
+                      "annotation contents change the cache key even with unchanged binding revision");
+                const uint64_t beforeHit = guided.progress().cacheHits;
+                AnalysisResultCollection cached = request(8102, health);
+                CHECK(hasBoundName(cached, "health", true) && cached.as<DecompileAnalysisOutput>().decomp.text == named.as<DecompileAnalysisOutput>().decomp.text &&
+                      calls->load(std::memory_order_relaxed) == namedCalls &&
+                      guided.progress().cacheHits == beforeHit + 1,
+                      "identical alias/context reuses complete cached value metadata without decoding");
+                CHECK(cached.as<DecompileAnalysisOutput>().decomp.generalPresentation ==
+                          named.as<DecompileAnalysisOutput>().decomp.generalPresentation &&
+                      cached.as<DecompileAnalysisOutput>().decomp.presentationBindings ==
+                          named.as<DecompileAnalysisOutput>().decomp.presentationBindings &&
+                      cached.as<DecompileAnalysisOutput>().decomp.outputTokensOwned,
+                      "semantic cache reuse shares the immutable general model and exact alias bindings");
+                auto gold = std::make_shared<DecompileBindingContext>(*health);
+                gold->annotations[0].name = "gold";
+                AnalysisResultCollection renamed = request(8103, gold);
+                CHECK(renamed.as<DecompileAnalysisOutput>().decompContext == 8103 && hasBoundName(renamed, "gold", true),
+                      "changed accepted alias cannot reuse the previous displayed name");
+                const size_t renamedCalls = calls->load(std::memory_order_relaxed);
+                CHECK(renamedCalls > namedCalls, "different name recomputes the semantic decompile result");
+                AnalysisResultCollection cleared = request(8104, emptyBindings);
+                CHECK(cleared.as<DecompileAnalysisOutput>().decompContext == 8104 &&
+                      hasBoundName(cleared, eligible->displayName, false) &&
+                      cleared.as<DecompileAnalysisOutput>().decomp.text == first.as<DecompileAnalysisOutput>().decomp.text,
+                      "empty annotations restore the unannotated cache while stamping the current caller generation");
+                CHECK(calls->load(std::memory_order_relaxed) == renamedCalls,
+                      "removing an alias can reuse the existing exact unannotated result");
+                CHECK(id != 0 && anchor.definitionValid && anchor.definitionVA == base,
+                      "published value uses a stable defining instruction anchor");
+            }
+        }
+        guided.cancelAndWaitIdle();
+        std::remove(valuePath.c_str());
+    }
+
+    // A normal repeated request may reuse the derived-result cache, but an
+    // explicit Refresh request must decode again and replace that cache entry.
+    // The caller context is deliberately changed each time: it is an adoption
+    // generation, not part of the semantic decompile cache key.
+    {
+        auto calls = std::make_shared<std::atomic<size_t>>(0);
+        AnalysisService refresh([calls](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            return std::make_unique<SharedCountDisasm>(calls);
+        }, 1);
+        const uint64_t e = refresh.epoch();
+        auto request = [&](uint64_t context, bool bypass,
+                           DecompileRepresentationLevel representation =
+                               DecompileRepresentationLevel::High) {
+            refresh.requestDecompile({
+                .source = {.binary = &bin, .decoder = {Engine::Zydis, Arch::X64}, .epoch = e},
+                .region = {base, base + 8, true},
+                .inputs = {.signature = "long (a1)", .context = context,
+                           .bypassCache = bypass, .representation = representation}});
+        };
+        auto awaitContext = [&](uint64_t context,
+                                DecompileRepresentationLevel representation) {
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline) {
+                AnalysisResultCollection result;
+                while (TakeAnalysis(refresh, result))
+                    if (result.has<DecompileAnalysisOutput>() && result.as<DecompileAnalysisOutput>().decompContext == context) {
+                        CHECK(result.as<DecompileAnalysisOutput>().decompRepresentation == representation,
+                              "K_Decompile preserves the selected representation level");
+                        return result.as<DecompileAnalysisOutput>().decompRepresentation == representation;
+                    }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return false;
+        };
+
+        request(901, false);
+        CHECK(awaitContext(901, DecompileRepresentationLevel::High),
+              "initial decompile populates the derived-result cache");
+        const size_t initialCalls = calls->load(std::memory_order_relaxed);
+        CHECK(initialCalls != 0, "initial decompile invokes the private decoder");
+
+        request(902, false);
+        CHECK(awaitContext(902, DecompileRepresentationLevel::High),
+              "normal repeated decompile returns a cached result");
+        CHECK(calls->load(std::memory_order_relaxed) == initialCalls,
+              "normal repeated decompile performs no decoder work");
+
+        request(903, false, DecompileRepresentationLevel::Mid);
+        CHECK(awaitContext(903, DecompileRepresentationLevel::Mid),
+              "a different representation returns its own result");
+        const size_t midCalls = calls->load(std::memory_order_relaxed);
+        CHECK(midCalls > initialCalls,
+              "representation level participates in the semantic cache key");
+
+        request(904, true);
+        CHECK(awaitContext(904, DecompileRepresentationLevel::High),
+              "cache-bypassing Refresh returns a fresh result");
+        CHECK(calls->load(std::memory_order_relaxed) > midCalls,
+              "cache-bypassing Refresh genuinely recomputes the decompile");
+        refresh.cancelAndWaitIdle();
     }
 
     {
@@ -4566,23 +5243,34 @@ int main() {
         // asks for F1 directly.  It still returns a tagged result so callers do
         // not wait forever for a pass that was silently skipped.
         const uint64_t e = svc.epoch();
-        svc.requestBulk(&bin, Engine::Capstone, Arch::THUMB, K_Synthesis,
-                        false, e, 0, base, base + 8, true);
-        AnalysisResult got;
+        svc.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Capstone, Arch::THUMB}, .epoch = e}, .passes = K_Synthesis, .region = {base, base + 8, true}, .target = SynthesisAnalysisInputs{8101}});
+        AnalysisResultCollection got;
         bool have = false;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (std::chrono::steady_clock::now() < deadline && !have) {
-            AnalysisResult tmp;
-            while (svc.tryTakeBulk(tmp)) {
-                if (tmp.epoch == e && tmp.synthValid) { got = std::move(tmp); have = true; }
+            AnalysisResultCollection tmp;
+            while (TakeAnalysis(svc, tmp)) {
+                if (tmp.epoch == e && tmp.has<SynthesisAnalysisOutput>()) { got = std::move(tmp); have = true; }
             }
             if (!have) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         CHECK(have, "unsupported K_Synthesis request returns an explicit result");
+        CHECK(got.requestId == 8101, "synthesis result retains the exact producer request ID");
         CHECK(got.regionLo == base && got.regionHi == base + 8 &&
-              got.synth.rejectedReason.find("x86/x64-only") != std::string::npos &&
-              got.synth.rejectedReason.find("Thumb") != std::string::npos,
+              got.as<SynthesisAnalysisOutput>().synth.rejectedReason.find("x86/x64-only") != std::string::npos &&
+              got.as<SynthesisAnalysisOutput>().synth.rejectedReason.find("Thumb") != std::string::npos,
               "AnalysisService rejects Thumb synthesis before symbolic execution");
+        svc.cancelAndWaitIdle();
+    }
+
+    {
+        // Admission failure must retain the same request identity as success.
+        const auto epoch = svc.epoch();
+        svc.requestAnalysis({.source = {.binary = &bin, .epoch = epoch}, .passes = K_Synthesis | K_ListingPrefix,
+            .region = {base, base + 8, true}, .target = SynthesisAnalysisInputs{8102}});
+        AnalysisResultCollection refused;
+        CHECK(TakeAnalysis(svc, refused) && refused.has<AnalysisFailure>() && refused.requestId == 8102,
+              "synthesis refusal is attributed to its exact request");
         svc.cancelAndWaitIdle();
     }
 
@@ -4598,8 +5286,7 @@ int main() {
         });
         const uint64_t e = targeted.epoch();
         for (uint64_t i = 0; i < 8; ++i)
-            targeted.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                                 false, e, 0x100 + i, base, base + 2, true);
+            targeted.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 0x100 + i}, .passes = K_Decompile, .region = {base, base + 2, true}, .target = DecompileAnalysisInputs{}});
 
         auto enteredDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!entered->load(std::memory_order_acquire)
@@ -4609,25 +5296,24 @@ int main() {
               "targeted-coalescing test occupied an analysis worker");
 
         constexpr uint64_t targetModule = 0xBEEF;
-        targeted.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                             false, e, targetModule, base, base + 4, true);
-        targeted.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Synthesis,
-                             false, e, targetModule, base + 8, base + 12, true);
+        targeted.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = targetModule}, .passes = K_Decompile, .region = {base, base + 4, true}, .target = DecompileAnalysisInputs{}});
+        targeted.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = targetModule}, .passes = K_Synthesis, .region = {base + 8, base + 12, true}, .target = SynthesisAnalysisInputs{8103}});
+        targeted.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = targetModule}, .passes = K_Synthesis, .region = {base + 8, base + 12, true}, .target = SynthesisAnalysisInputs{8104}});
         release->store(true, std::memory_order_release);
 
         bool sawDecompile = false, sawSynthesis = false;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline
                && !(sawDecompile && sawSynthesis)) {
-            AnalysisResult got;
-            while (targeted.tryTakeBulk(got)) {
+            AnalysisResultCollection got;
+            while (TakeAnalysis(targeted, got)) {
                 if (got.moduleBase != targetModule) continue;
-                if (got.decompValid) {
-                    sawDecompile = got.decompVA == base
+                if (got.has<DecompileAnalysisOutput>()) {
+                    sawDecompile = got.as<DecompileAnalysisOutput>().decompVA == base
                                 && got.regionLo == base && got.regionHi == base + 4;
                 }
-                if (got.synthValid) {
-                    sawSynthesis = got.regionLo == base + 8 && got.regionHi == base + 12;
+                if (got.has<SynthesisAnalysisOutput>()) {
+                    sawSynthesis = got.regionLo == base + 8 && got.regionHi == base + 12 && got.requestId == 8104;
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -4646,31 +5332,27 @@ int main() {
             return std::make_unique<GateDisasm>(release, entered);
         }, 1);
         const uint64_t e = priority.epoch();
-        priority.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                             false, e, 1, base, base + 2, true);
+        priority.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 1}, .passes = K_Decompile, .region = {base, base + 2, true}, .target = DecompileAnalysisInputs{}});
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!entered->load() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::yield();
         CHECK(entered->load() == 1, "priority fixture holds its sole worker");
-        priority.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings,
-                             false, e, 2);
-        priority.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile | K_Strings,
-                             false, e, 2, base, base + 3, true);
-        priority.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                             false, e, 2, base + 4, base + 8, true);
+        priority.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 2}, .passes = K_Strings});
+        priority.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 2}, .passes = K_Decompile | K_Strings, .region = {base, base + 3, true}, .target = DecompileAnalysisInputs{}});
+        priority.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 2}, .passes = K_Decompile, .region = {base + 4, base + 8, true}, .target = DecompileAnalysisInputs{}});
         CHECK((priority.pendingKinds() & (K_Strings | K_Decompile)) ==
                   (K_Strings | K_Decompile),
               "pending kind snapshot includes queued and running work");
         release->store(true, std::memory_order_release);
-        std::vector<AnalysisResult> ordered;
+        std::vector<AnalysisResultCollection> ordered;
         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (priority.bulkPending() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        AnalysisResult result;
-        while (priority.tryTakeBulk(result))
+        AnalysisResultCollection result;
+        while (TakeAnalysis(priority, result))
             if (result.moduleBase == 2) ordered.push_back(std::move(result));
-        CHECK(ordered.size() == 2 && ordered[0].decompValid &&
-                  ordered[0].decompVA == base + 4 && ordered[1].stringsValid,
+        CHECK(ordered.size() == 2 && ordered[0].has<DecompileAnalysisOutput>() &&
+                  ordered[0].as<DecompileAnalysisOutput>().decompVA == base + 4 && ordered[1].has<StringsAnalysisOutput>(),
               "latest selected function completes before separately queued bulk strings");
         CHECK(priority.progress().requestsCoalesced >= 2,
               "duplicate bulk and selected-view requests coalesce within their own lane");
@@ -4686,26 +5368,24 @@ int main() {
             return std::make_unique<GateDisasm>(release, entered);
         }, 1);
         const uint64_t e = yielding.epoch();
-        yielding.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings | K_Funcs,
-                             false, e);
+        yielding.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Strings | K_Funcs});
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!entered->load() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::yield();
         CHECK(entered->load() == 1, "yield fixture stops inside function analysis after strings");
-        yielding.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                             false, e, 0, base + 4, base + 8, true);
+        yielding.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Decompile, .region = {base + 4, base + 8, true}, .target = DecompileAnalysisInputs{}});
         release->store(true, std::memory_order_release);
         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (yielding.bulkPending() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         unsigned strings = 0, functions = 0, decomp = 0;
         bool requestedViewFirst = false;
-        AnalysisResult result;
-        while (yielding.tryTakeBulk(result)) {
+        AnalysisResultCollection result;
+        while (TakeAnalysis(yielding, result)) {
             CHECK(result.epoch == e, "priority yield does not invalidate the image epoch");
-            strings += result.stringsValid ? 1u : 0u;
-            if (result.decompValid) { ++decomp; requestedViewFirst = functions == 0; }
-            functions += result.funcsValid ? 1u : 0u;
+            strings += result.has<StringsAnalysisOutput>() ? 1u : 0u;
+            if (result.has<DecompileAnalysisOutput>()) { ++decomp; requestedViewFirst = functions == 0; }
+            functions += result.has<FunctionsAnalysisOutput>() ? 1u : 0u;
         }
         CHECK(strings == 1 && functions == 1 && decomp == 1 && requestedViewFirst,
               "selected view interrupts a running bulk pass and each pass is delivered once");
@@ -4724,33 +5404,29 @@ int main() {
         }, 1);
         const uint64_t e = bounded.epoch();
         bounded.beginModuleBatch(static_cast<uint32_t>(AnalysisService::kMaxOutstandingJobs + 2));
-        bounded.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                            false, e, 1, base, base + 2, true);
+        bounded.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 1}, .passes = K_Decompile, .region = {base, base + 2, true}, .target = DecompileAnalysisInputs{}});
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!entered->load() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::yield();
         for (size_t i = 1; i < AnalysisService::kMaxOutstandingJobs; ++i)
-            bounded.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings,
-                                false, e, 100 + i);
-        bounded.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings,
-                            false, e, 0xFFFF);
-        bounded.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                            false, e, 0xFFFE, base + 4, base + 8, true);
+            bounded.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 100 + i}, .passes = K_Strings});
+        bounded.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 0xFFFF}, .passes = K_Strings});
+        bounded.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 0xFFFE}, .passes = K_Decompile, .region = {base + 4, base + 8, true}, .target = DecompileAnalysisInputs{}});
         const ProgressSnapshot progress = bounded.progress();
         CHECK(progress.queuedJobs + progress.runningJobs == AnalysisService::kMaxOutstandingJobs &&
                   progress.requestsRejected == 2,
               "scheduler rejects overload and admits interaction within its exact outstanding cap");
         unsigned failures = 0;
-        AnalysisResult result;
-        while (bounded.tryTakeBulk(result)) failures += result.failureValid ? 1u : 0u;
+        AnalysisResultCollection result;
+        while (TakeAnalysis(bounded, result)) failures += result.has<AnalysisFailure>() ? 1u : 0u;
         CHECK(failures == 2, "rejected and displaced requests both publish a retryable failure");
         release->store(true, std::memory_order_release);
         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (bounded.bulkPending() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         bool admittedView = false;
-        while (bounded.tryTakeBulk(result))
-            admittedView |= result.moduleBase == 0xFFFE && result.decompValid;
+        while (TakeAnalysis(bounded, result))
+            admittedView |= result.moduleBase == 0xFFFE && result.has<DecompileAnalysisOutput>();
         CHECK(admittedView, "interactive work admitted during overload completes");
         CHECK(bounded.progress().modulesTotal == 0,
               "rejected module requests still complete bounded batch accounting");
@@ -4771,14 +5447,13 @@ int main() {
             return std::make_unique<GateDisasm>(release, entered);
         }, 1);
         const uint64_t e = identity.epoch();
-        identity.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                             false, e, 1, base, base + 2, true);
+        identity.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 1}, .passes = K_Decompile, .region = {base, base + 2, true}, .target = DecompileAnalysisInputs{}});
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!entered->load() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::yield();
-        identity.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false, e);
-        identity.requestBulk(&otherImage, Engine::Zydis, Arch::X64, K_Strings, false, e);
-        identity.requestBulk(&otherImage, Engine::Zydis, Arch::X86, K_Strings, false, e);
+        identity.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Strings});
+        identity.requestAnalysis({.source = {.binary = &otherImage, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Strings});
+        identity.requestAnalysis({.source = {.binary = &otherImage, .decoder = DecoderConfig{Engine::Zydis, Arch::X86}, .epoch = e}, .passes = K_Strings});
         CHECK(identity.progress().queuedJobs == 3,
               "different image or exact decoder retains independent pending ownership");
         release->store(true, std::memory_order_release);
@@ -4786,10 +5461,10 @@ int main() {
         while (identity.bulkPending() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         unsigned delivered = 0, others = 0;
-        AnalysisResult result;
-        while (identity.tryTakeBulk(result)) if (result.stringsValid) {
+        AnalysisResultCollection result;
+        while (TakeAnalysis(identity, result)) if (result.has<StringsAnalysisOutput>()) {
             ++delivered;
-            others += std::any_of(result.strings.begin(), result.strings.end(),
+            others += std::any_of(result.as<StringsAnalysisOutput>().strings.begin(), result.as<StringsAnalysisOutput>().strings.end(),
                                  [](const StrResult& text) { return text.text == "OTHER"; }) ? 1u : 0u;
         }
         CHECK(delivered == 3 && others == 2,
@@ -4809,23 +5484,20 @@ int main() {
         AnalysisService available([](Engine, Arch) -> std::unique_ptr<IDisassembler> {
             return std::make_unique<StubDisasm>();
         }, 1);
-        occupied.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                             false, occupied.epoch(), 1, base, base + 2, true);
+        occupied.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = occupied.epoch(), .moduleBase = 1}, .passes = K_Decompile, .region = {base, base + 2, true}, .target = DecompileAnalysisInputs{}});
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!entered->load() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::yield();
         CHECK(entered->load() == 1, "runnable-capacity fixture occupies its sole local worker");
-        occupied.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                             false, occupied.epoch(), 2, base + 4, base + 8, true);
+        occupied.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = occupied.epoch(), .moduleBase = 2}, .passes = K_Decompile, .region = {base + 4, base + 8, true}, .target = DecompileAnalysisInputs{}});
         available.setActiveDocument(false);
-        available.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings,
-                              false, available.epoch());
+        available.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = available.epoch()}, .passes = K_Strings});
         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (available.bulkPending() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        AnalysisResult result;
+        AnalysisResultCollection result;
         bool completed = false;
-        while (available.tryTakeBulk(result)) completed |= result.stringsValid;
+        while (TakeAnalysis(available, result)) completed |= result.has<StringsAnalysisOutput>();
         CHECK(completed && !release->load(),
               "queued work without local capacity does not strand a free global worker slot");
         CHECK(available.progress().jobsYielded == 0,
@@ -4835,7 +5507,7 @@ int main() {
         while (occupied.bulkPending() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         unsigned completedViews = 0;
-        while (occupied.tryTakeBulk(result)) completedViews += result.decompValid ? 1u : 0u;
+        while (TakeAnalysis(occupied, result)) completedViews += result.has<DecompileAnalysisOutput>() ? 1u : 0u;
         CHECK(completedViews == 2,
               "releasing an owner's admission wakes its next selected-view request");
         occupied.cancelAndWaitIdle();
@@ -4858,8 +5530,7 @@ int main() {
             return std::make_unique<GateDisasm>(releases[slot], entered);
         }, limit);
         for (unsigned i = 0; i < limit; ++i)
-            blockers.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                                 false, blockers.epoch(), 1 + i, base, base + 2, true);
+            blockers.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = blockers.epoch(), .moduleBase = 1 + i}, .passes = K_Decompile, .region = {base, base + 2, true}, .target = DecompileAnalysisInputs{}});
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (entered->load() < static_cast<int>(limit) &&
                std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
@@ -4875,10 +5546,9 @@ int main() {
         };
         AnalysisService background(factory('B'), 1), active(factory('A'), 1), view(factory('V'), 1);
         active.setActiveDocument(false);
-        background.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false, background.epoch());
-        active.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false, active.epoch());
-        view.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Decompile,
-                         false, view.epoch(), 0, base + 4, base + 8, true);
+        background.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = background.epoch()}, .passes = K_Funcs});
+        active.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = active.epoch()}, .passes = K_Funcs});
+        view.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = view.epoch()}, .passes = K_Decompile, .region = {base + 4, base + 8, true}, .target = DecompileAnalysisInputs{}});
         background.setActiveDocument(false);
         active.setActiveDocument(true); // reprioritize already-queued work after a tab switch
         {
@@ -4909,38 +5579,34 @@ int main() {
         BinaryFile zeroBin;
         CHECK(zeroBin.loadRaw(path, 0), "loadRaw at VA 0");
         uint64_t e = svc.epoch();
-        svc.requestBulk(&zeroBin, Engine::Zydis, Arch::X64, K_Decompile, false, e,
-                        /*moduleBase=*/0, /*regionLo=*/0, /*regionHi=*/8,
-                        /*regionValid=*/true);
-        AnalysisResult got;
+        svc.requestAnalysis({.source = {.binary = &zeroBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = /*moduleBase=*/0}, .passes = K_Decompile, .region = {/*regionLo=*/0, /*regionHi=*/8, /*regionValid=*/true}, .target = DecompileAnalysisInputs{}});
+        AnalysisResultCollection got;
         bool have = false;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
         while (std::chrono::steady_clock::now() < deadline && !have) {
-            AnalysisResult tmp;
-            while (svc.tryTakeBulk(tmp)) {
-                if (tmp.epoch == e && tmp.decompValid) { got = std::move(tmp); have = true; }
+            AnalysisResultCollection tmp;
+            while (TakeAnalysis(svc, tmp)) {
+                if (tmp.epoch == e && tmp.has<DecompileAnalysisOutput>()) { got = std::move(tmp); have = true; }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(have && got.regionValid && got.decompVA == 0 && !got.decompText.empty(),
+        CHECK(have && got.regionValid && got.as<DecompileAnalysisOutput>().decompVA == 0 && !got.as<DecompileAnalysisOutput>().decomp.text.empty(),
               "K_Decompile supports a real function at VA 0");
         svc.cancelAndWaitIdle();
 
         e = svc.epoch();
-        svc.requestBulk(&zeroBin, Engine::Zydis, Arch::X64, K_PathExplore, false, e,
-                        /*moduleBase=*/0, /*regionLo=*/0, /*regionHi=*/1,
-                        /*regionValid=*/true);
+        svc.requestAnalysis({.source = {.binary = &zeroBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = /*moduleBase=*/0}, .passes = K_PathExplore, .region = {/*regionLo=*/0, /*regionHi=*/1, /*regionValid=*/true}});
         have = false;
         deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
         while (std::chrono::steady_clock::now() < deadline && !have) {
-            AnalysisResult tmp;
-            while (svc.tryTakeBulk(tmp)) {
-                if (tmp.epoch == e && tmp.pathValid) { got = std::move(tmp); have = true; }
+            AnalysisResultCollection tmp;
+            while (TakeAnalysis(svc, tmp)) {
+                if (tmp.epoch == e && tmp.has<PathAnalysisOutput>()) { got = std::move(tmp); have = true; }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(have && got.regionValid && !got.pathTree.nodes.empty() &&
-              got.pathTree.nodes[0].blockVA == 0,
+        CHECK(have && got.regionValid && !got.as<PathAnalysisOutput>().pathTree.nodes.empty() &&
+              got.as<PathAnalysisOutput>().pathTree.nodes[0].blockVA == 0,
               "K_PathExplore supports a real root at VA 0");
         svc.cancelAndWaitIdle();
     }
@@ -4970,50 +5636,75 @@ int main() {
         const uint64_t e = resilient.epoch();
         constexpr uint64_t retryRevision = 91;
         constexpr uint64_t retryTopology = 13;
-        resilient.requestListingPrefix(&retryBin, Engine::Zydis, Arch::X64, e,
-                                       retryBase, retryBase,
-                                       retryBase + kListingCodePageBytes,
-                                       retryRevision, 0, retryTopology);
-        AnalysisResult failure;
+        resilient.requestAnalysis({.source = {.binary = &retryBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_ListingPrefix, .region = {retryBase, retryBase + kListingCodePageBytes, true}, .listing = {.revision = retryRevision}, .target = ListingPrefixAnalysisInputs{retryBase, retryTopology, 903, kListingCodePageBytes + 15}});
+        AnalysisResultCollection failure;
         bool gotFailure = false;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (std::chrono::steady_clock::now() < deadline && !gotFailure) {
-            AnalysisResult result;
-            while (resilient.tryTakeBulk(result)) {
-                if (result.epoch == e && result.failureValid) {
+            AnalysisResultCollection result;
+            while (TakeAnalysis(resilient, result)) {
+                if (result.epoch == e && result.has<AnalysisFailure>()) {
                     failure = std::move(result);
                     gotFailure = true;
                 }
             }
             if (!gotFailure) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        CHECK(gotFailure && failure.failure.find("intentional factory failure") != std::string::npos,
+        CHECK(gotFailure && failure.as<AnalysisFailure>().failure.find("intentional factory failure") != std::string::npos,
               "worker exception is published as a structured failure result");
-        CHECK(failure.listingPrefixDone &&
-              failure.listingPrefixTarget == retryBase + kListingCodePageBytes &&
+        CHECK(failure.has<AnalysisFailure>() &&
+              failure.regionHi == retryBase + kListingCodePageBytes &&
               failure.listingRevision == retryRevision &&
               failure.listingTopologyGeneration == retryTopology,
               "failed prefix result preserves the pending-owner identity");
         CHECK(resilient.progress().jobsFailed == 1,
               "worker failure counter is observable");
 
-        resilient.requestListingPrefix(&retryBin, Engine::Zydis, Arch::X64, e,
-                                       retryBase, retryBase,
-                                       retryBase + kListingCodePageBytes,
-                                       retryRevision, 0, retryTopology);
+        resilient.requestAnalysis({.source = {.binary = &retryBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_ListingPrefix, .region = {retryBase, retryBase + kListingCodePageBytes, true}, .listing = {.revision = retryRevision}, .target = ListingPrefixAnalysisInputs{retryBase, retryTopology, 903, kListingCodePageBytes + 15}});
         bool recovered = false;
         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (std::chrono::steady_clock::now() < deadline && !recovered) {
-            AnalysisResult result;
-            while (resilient.tryTakeBulk(result))
-                if (result.epoch == e && result.listingPrefixDone &&
-                    result.listingPrefixValid)
+            AnalysisResultCollection result;
+            while (TakeAnalysis(resilient, result))
+                if (result.epoch == e && result.has<ListingPrefixAnalysisOutput>() &&
+                    result.as<ListingPrefixAnalysisOutput>().listingPrefixValid)
                     recovered = true;
             if (!recovered) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         CHECK(recovered, "failed prefix request can be queued again and succeeds");
         resilient.cancelAndWaitIdle();
         std::remove(retryPath.c_str());
+    }
+
+    // Incompatible selected-view payloads fail before admission, with enough
+    // identity for the pending caller to retire the request even without a bin.
+    {
+        auto calls = std::make_shared<std::atomic<size_t>>(0);
+        AnalysisService invalid([calls](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            return std::make_unique<SharedCountDisasm>(calls);
+        });
+        const auto e = invalid.epoch();
+        invalid.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e, .moduleBase = 123}, .passes = K_Decompile | K_ListingPrefix, .region = {0, 8, true}, .target = DecompileAnalysisInputs{}});
+        AnalysisResultCollection rejected;
+        CHECK(TakeAnalysis(invalid, rejected) && rejected.has<AnalysisFailure>() &&
+              rejected.epoch == e && rejected.moduleBase == 123 &&
+              rejected.regionValid && rejected.regionLo == 0 && rejected.regionHi == 8 &&
+              rejected.kinds == (K_Decompile | K_ListingPrefix),
+              "incompatible typed target payload families fail with exact pending identity");
+        invalid.requestImageAnalysis({
+            .source = {.binary = &bin, .epoch = e, .moduleBase = 456},
+            .passes = K_Decompile | K_Listing, .listing = {.revision = 789}});
+        CHECK(TakeAnalysis(invalid, rejected) && rejected.has<AnalysisFailure>() &&
+              rejected.epoch == e && rejected.moduleBase == 456 &&
+              rejected.listingRevision == 789 && rejected.kinds == (K_Decompile | K_Listing),
+              "typed image requests reject targeted passes without losing caller ownership");
+        CHECK(invalid.progress().requestsRejected == 2 &&
+              invalid.progress().jobsFailed == 2 && calls->load() == 0 && !invalid.bulkPending(),
+              "invalid requests are counted and never scheduled or decoded");
+        invalid.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = e}, .passes = K_Behavior});
+        CHECK(TakeAnalysis(invalid, rejected) && rejected.has<AnalysisFailure>() &&
+              rejected.kinds == K_Behavior && invalid.progress().requestsRejected == 3,
+              "legacy trace flags require their explicit request payload");
     }
 
     // Derived results are retained behind the complete analysis identity. The
@@ -5027,9 +5718,9 @@ int main() {
         auto waitStrings = [&](uint64_t epoch) {
             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
             while (std::chrono::steady_clock::now() < deadline) {
-                AnalysisResult result;
-                while (cached.tryTakeBulk(result))
-                    if (result.epoch == epoch && result.stringsValid) return true;
+                AnalysisResultCollection result;
+                while (TakeAnalysis(cached, result))
+                    if (result.epoch == epoch && result.has<StringsAnalysisOutput>()) return true;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             return false;
@@ -5038,27 +5729,85 @@ int main() {
         const uint64_t epoch = cached.epoch();
         constexpr uint64_t patchIdentityA = 0x1111222233334444ull;
         constexpr uint64_t patchIdentityB = 0x5555666677778888ull;
-        cached.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false,
-                           epoch, 0, 0, 0, false, {}, {}, 0, {}, patchIdentityA);
+        cached.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch, .orderedPatchDigest = patchIdentityA}, .passes = K_Strings});
         CHECK(waitStrings(epoch), "first cache fixture request completes");
         const ProgressSnapshot afterMiss = cached.progress();
         CHECK(afterMiss.cacheMisses >= 1 && afterMiss.cacheHits == 0,
               "first service request records a derived-cache miss");
 
-        cached.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false,
-                           epoch, 0, 0, 0, false, {}, {}, 0, {}, patchIdentityA);
+        cached.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch, .orderedPatchDigest = patchIdentityA}, .passes = K_Strings});
         CHECK(waitStrings(epoch), "identical cache fixture request completes");
         const ProgressSnapshot afterHit = cached.progress();
         CHECK(afterHit.cacheHits == afterMiss.cacheHits + 1 &&
               afterHit.cacheMisses == afterMiss.cacheMisses,
               "identical service request reuses the immutable cached result");
 
-        cached.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false,
-                           epoch, 0, 0, 0, false, {}, {}, 0, {}, patchIdentityB);
+        auto authority = std::make_shared<ProjectAnalysisOverrides>();
+        authority->data.push_back({base, 8, PjDataKind::Code, "analyst label"});
+        cached.requestImageAnalysis({
+            .source = {.binary = &bin, .decoder = {Engine::Capstone, Arch::X86},
+                       .epoch = epoch, .guessNames = true, .authority = authority,
+                       .orderedPatchDigest = patchIdentityA}, .passes = K_Strings});
+        CHECK(waitStrings(epoch), "typed strings request with unrelated changed inputs completes");
+        const ProgressSnapshot afterProjection = cached.progress();
+        CHECK(afterProjection.cacheHits == afterHit.cacheHits + 1 &&
+              afterProjection.cacheMisses == afterHit.cacheMisses,
+              "string cache ignores decoder, guessed names and analyst code authority");
+
+        cached.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch, .orderedPatchDigest = patchIdentityB}, .passes = K_Strings});
         CHECK(waitStrings(epoch), "changed-patch cache fixture request completes");
         CHECK(cached.progress().cacheMisses == afterHit.cacheMisses + 1,
               "ordered patch digest change forces a service cache miss");
         cached.cancelAndWaitIdle();
+    }
+
+    // Current image bytes are authoritative even when a caller omits a patch
+    // digest. Pristine project hashes intentionally survive these writes.
+    {
+        const std::string editedPath = "ds_analysis_current_bytes_tmp.bin";
+        const char original[] = "ORIGINAL_STRING";
+        const char replacement[] = "REPLACED_STRING";
+        static_assert(sizeof(original) == sizeof(replacement));
+        {
+            std::ofstream output(editedPath, std::ios::binary | std::ios::trunc);
+            output.write(original, sizeof(original));
+        }
+        BinaryFile edited;
+        CHECK(edited.loadRaw(editedPath, 0), "load current-image cache fixture at VA zero");
+        const uint64_t pristine = edited.contentHash();
+        AnalysisService current([](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            return std::make_unique<StubDisasm>();
+        });
+        auto scan = [&] {
+            const uint64_t e = current.bumpEpoch();
+            current.requestImageAnalysis({.source = {.binary = &edited, .epoch = e},
+                                          .passes = K_Strings});
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline) {
+                AnalysisResultCollection result;
+                while (TakeAnalysis(current, result))
+                    if (result.epoch == e && result.has<StringsAnalysisOutput>() && !result.as<StringsAnalysisOutput>().strings.empty()) {
+                        CHECK(result.as<StringsAnalysisOutput>().strings.front().address == 0, "typed request preserves VA zero");
+                        return result.as<StringsAnalysisOutput>().strings.front().text;
+                    }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return std::string();
+        };
+        CHECK(scan() == original, "initial current-byte request records original strings");
+        const uint64_t misses = current.progress().cacheMisses;
+        CHECK(edited.writeImage(0, reinterpret_cast<const uint8_t*>(replacement), sizeof(replacement)) ==
+              sizeof(replacement) && edited.contentHash() == pristine,
+              "direct image edit retains pristine identity without a supplied patch digest");
+        CHECK(scan() == replacement && current.progress().cacheMisses == misses + 1,
+              "edited snapshot cannot reuse stale strings with a zero patch digest");
+        CHECK(edited.writeImage(0, reinterpret_cast<const uint8_t*>(original), sizeof(original)) ==
+              sizeof(original), "restore original current-byte fixture");
+        const uint64_t hits = current.progress().cacheHits;
+        CHECK(scan() == original && current.progress().cacheHits == hits + 1,
+              "semantically identical restored bytes reuse cache across allocation generations");
+        current.cancelAndWaitIdle();
+        std::remove(editedPath.c_str());
     }
 
     // File bytes alone are not a sufficient cache identity for VA-bearing
@@ -5085,30 +5834,29 @@ int main() {
         });
         auto analyzeMapping = [&](BinaryFile& binary) {
             const uint64_t epoch = mappingCached.epoch();
-            mappingCached.requestBulk(&binary, Engine::Zydis, Arch::X64,
-                                      K_CrackmeTriage, false, epoch);
-            AnalysisResult merged; merged.epoch = epoch;
+            mappingCached.requestAnalysis({.source = {.binary = &binary, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = K_CrackmeTriage});
+            AnalysisResultCollection merged; merged.epoch = epoch;
             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (std::chrono::steady_clock::now() < deadline) {
-                AnalysisResult result;
-                while (mappingCached.tryTakeBulk(result)) {
+                AnalysisResultCollection result;
+                while (TakeAnalysis(mappingCached, result)) {
                     if (result.epoch != epoch) continue;
-                    if (result.stringsValid) {
-                        merged.strings = std::move(result.strings);
-                        merged.stringsValid = true;
+                    if (result.has<StringsAnalysisOutput>()) {
+                        merged.as<StringsAnalysisOutput>().strings = std::move(result.as<StringsAnalysisOutput>().strings);
+                        merged.as<StringsAnalysisOutput>();
                     }
-                    if (result.crackmeTriageValid) {
-                        merged.crackmeTriage = std::move(result.crackmeTriage);
-                        merged.crackmeTriageValid = true;
+                    if (result.has<TriageAnalysisOutput>()) {
+                        merged.as<TriageAnalysisOutput>().crackmeTriage = std::move(result.as<TriageAnalysisOutput>().crackmeTriage);
+                        merged.as<TriageAnalysisOutput>();
                     }
                 }
-                if (merged.stringsValid && merged.crackmeTriageValid) break;
+                if (merged.has<StringsAnalysisOutput>() && merged.has<TriageAnalysisOutput>()) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             return merged;
         };
-        auto endpointLiteralVA = [](const AnalysisResult& result) {
-            for (const auto& endpoint : result.crackmeTriage.endpoints) {
+        auto endpointLiteralVA = [](const AnalysisResultCollection& result) {
+            for (const auto& endpoint : result.as<TriageAnalysisOutput>().crackmeTriage.endpoints) {
                 if (endpoint.host != "mapping.example.net") continue;
                 for (const auto& source : endpoint.sources)
                     if (source.literalAddressValid &&
@@ -5118,20 +5866,20 @@ int main() {
             return uint64_t{0};
         };
 
-        AnalysisResult firstMapping = analyzeMapping(mappingA);
+        AnalysisResultCollection firstMapping = analyzeMapping(mappingA);
         const ProgressSnapshot afterFirstMapping = mappingCached.progress();
         mappingCached.cancelAndWaitIdle();
-        AnalysisResult secondMapping = analyzeMapping(mappingB);
+        AnalysisResultCollection secondMapping = analyzeMapping(mappingB);
         const ProgressSnapshot afterSecondMapping = mappingCached.progress();
-        CHECK(firstMapping.stringsValid && firstMapping.crackmeTriageValid &&
-              secondMapping.stringsValid && secondMapping.crackmeTriageValid,
+        CHECK(firstMapping.has<StringsAnalysisOutput>() && firstMapping.has<TriageAnalysisOutput>() &&
+              secondMapping.has<StringsAnalysisOutput>() && secondMapping.has<TriageAnalysisOutput>(),
               "mapping-identity service reports complete");
         CHECK(endpointLiteralVA(firstMapping) == mappingBaseA + 8 &&
               endpointLiteralVA(secondMapping) == mappingBaseB + 8,
               "triage literal FILE VAs follow each Raw mapping base");
-        CHECK(!firstMapping.strings.empty() && !secondMapping.strings.empty() &&
-              firstMapping.strings.front().address == mappingBaseA &&
-              secondMapping.strings.front().address == mappingBaseB,
+        CHECK(!firstMapping.as<StringsAnalysisOutput>().strings.empty() && !secondMapping.as<StringsAnalysisOutput>().strings.empty() &&
+              firstMapping.as<StringsAnalysisOutput>().strings.front().address == mappingBaseA &&
+              secondMapping.as<StringsAnalysisOutput>().strings.front().address == mappingBaseB,
               "string FILE VAs follow each Raw mapping base");
         CHECK(afterSecondMapping.cacheMisses > afterFirstMapping.cacheMisses,
               "different mapping identity prevents stale service-cache reuse");
@@ -5157,43 +5905,42 @@ int main() {
         code->data.push_back({3, 2, PjDataKind::Code, {}});
         auto request = [&](uint32_t kinds, const std::shared_ptr<ProjectAnalysisOverrides>& overrides) {
             const uint64_t epoch = scopeService.epoch();
-            scopeService.requestBulk(&scopeBin, Engine::Zydis, Arch::X64, kinds, false,
-                epoch, 0, 0, 0, false, {}, {}, 0, overrides);
+            scopeService.requestAnalysis({.source = {.binary = &scopeBin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = epoch, .authority = overrides}, .passes = kinds});
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            AnalysisResult found;
+            AnalysisResultCollection found;
             while (std::chrono::steady_clock::now() < deadline) {
-                AnalysisResult result;
-                while (scopeService.tryTakeBulk(result))
-                    if (result.epoch == epoch && result.xref) found = std::move(result);
-                if (found.xref) break;
+                AnalysisResultCollection result;
+                while (TakeAnalysis(scopeService, result))
+                    if (result.epoch == epoch && result.as<XrefAnalysisOutput>().xref) found = std::move(result);
+                if (found.as<XrefAnalysisOutput>().xref) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             return found;
         };
-        AnalysisResult bulk = request(K_Funcs | K_Xref, data);
+        AnalysisResultCollection bulk = request(K_Funcs | K_Xref, data);
         const ProgressSnapshot afterBulk = scopeService.progress();
-        AnalysisResult targeted = request(K_Xref, data);
-        CHECK(bulk.xref && targeted.xref && bulk.xref->classificationApplied &&
-              bulk.xref->sources(0) && *bulk.xref->sources(0) == std::vector<uint64_t>({0}) &&
-              targeted.xref->toTarget == bulk.xref->toTarget,
+        AnalysisResultCollection targeted = request(K_Xref, data);
+        CHECK(bulk.as<XrefAnalysisOutput>().xref && targeted.as<XrefAnalysisOutput>().xref && bulk.as<XrefAnalysisOutput>().xref->classificationApplied &&
+              bulk.as<XrefAnalysisOutput>().xref->sources(0) && *bulk.as<XrefAnalysisOutput>().xref->sources(0) == std::vector<uint64_t>({0}) &&
+              targeted.as<XrefAnalysisOutput>().xref->toTarget == bulk.as<XrefAnalysisOutput>().xref->toTarget,
               "bulk and xref-only builds exclude the same analyst data island");
-        CHECK(targeted.xref && targeted.codeData &&
-              targeted.xref->classificationScopeDigest == targeted.codeData->scopeDigest &&
-              targeted.xrefImageRevision == scopeBin.imageRevision() &&
-              targeted.xrefOverrideDigest == DigestAnalysisOverrides(data.get()) &&
-              targeted.xrefDecoderSignature == AnalysisIsaSignature(Arch::X64, Engine::Zydis),
+        CHECK(targeted.as<XrefAnalysisOutput>().xref && targeted.classification() &&
+              targeted.as<XrefAnalysisOutput>().xref->classificationScopeDigest == targeted.classification()->scopeDigest &&
+              targeted.as<XrefAnalysisOutput>().xrefImageRevision == scopeBin.imageRevision() &&
+              targeted.as<XrefAnalysisOutput>().xrefOverrideDigest == DigestAnalysisOverrides(data.get()) &&
+              targeted.as<XrefAnalysisOutput>().xrefDecoderSignature == AnalysisIsaSignature(Arch::X64, Engine::Zydis),
               "cached xrefs carry their exact image/decoder/override/classification identity");
         CHECK(scopeService.progress().cacheHits == afterBulk.cacheHits + 2 &&
               scopeService.progress().cacheMisses == afterBulk.cacheMisses,
               "xref-only reuse fetches classification and xrefs without fetching strings");
-        AnalysisResult defined = request(K_Xref, code);
-        CHECK(defined.xref && defined.xref->sources(0) &&
-              *defined.xref->sources(0) == std::vector<uint64_t>({0, 3}) &&
-              bulk.xref && defined.xref->classificationScopeDigest != bulk.xref->classificationScopeDigest,
+        AnalysisResultCollection defined = request(K_Xref, code);
+        CHECK(defined.as<XrefAnalysisOutput>().xref && defined.as<XrefAnalysisOutput>().xref->sources(0) &&
+              *defined.as<XrefAnalysisOutput>().xref->sources(0) == std::vector<uint64_t>({0, 3}) &&
+              bulk.as<XrefAnalysisOutput>().xref && defined.as<XrefAnalysisOutput>().xref->classificationScopeDigest != bulk.as<XrefAnalysisOutput>().xref->classificationScopeDigest,
               "a code override restores the island reference with a new scope identity");
-        AnalysisResult restored = request(K_Xref, data);
-        CHECK(restored.xref && bulk.xref && restored.xref->toTarget == bulk.xref->toTarget &&
-              restored.xref->classificationScopeDigest == bulk.xref->classificationScopeDigest,
+        AnalysisResultCollection restored = request(K_Xref, data);
+        CHECK(restored.as<XrefAnalysisOutput>().xref && bulk.as<XrefAnalysisOutput>().xref && restored.as<XrefAnalysisOutput>().xref->toTarget == bulk.as<XrefAnalysisOutput>().xref->toTarget &&
+              restored.as<XrefAnalysisOutput>().xref->classificationScopeDigest == bulk.as<XrefAnalysisOutput>().xref->classificationScopeDigest,
               "returning to the data decision restores its exact cached index");
         scopeService.cancelAndWaitIdle();
         std::remove(scopePath.c_str());
@@ -5227,12 +5974,12 @@ int main() {
         release->store(true);
         while (origins.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
         CHECK(!origins.bulkPending(), "value-origin work completes within timeout");
-        AnalysisResult result; int received = 0;
-        while (origins.tryTakeBulk(result)) {
+        AnalysisResultCollection result; int received = 0;
+        while (TakeAnalysis(origins, result)) {
             ++received;
-            CHECK(result.valueOriginRequestId == 103 && result.valueOrigin && result.valueOrigin->valid,
+            CHECK(result.requestId == 103 && result.as<ValueOriginAnalysisOutput>().valueOrigin && result.as<ValueOriginAnalysisOutput>().valueOrigin->valid,
                   "only newest queued value-origin request publishes with exact identity");
-            CHECK(result.valueOrigin && !result.valueOrigin->complete,
+            CHECK(result.as<ValueOriginAnalysisOutput>().valueOrigin && !result.as<ValueOriginAnalysisOutput>().valueOrigin->complete,
                   "value-origin keeps an uninitialized function input visibly partial");
         }
         CHECK(received == 1 && origins.progress().requestsCoalesced != 0,
@@ -5243,20 +5990,239 @@ int main() {
         failed.requestValueOrigin(&bin, {Engine::Zydis, Arch::X64}, failed.epoch(), request(104));
         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (failed.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-        CHECK(failed.tryTakeBulk(result) && result.failureValid && result.valueOriginRequestId == 104 &&
+        CHECK(TakeAnalysis(failed, result) && result.has<AnalysisFailure>() && result.requestId == 104 &&
               (result.kinds & K_ValueOrigin), "value-origin decoder failure retains the pending request identity");
+        failed.cancelAndWaitIdle();
+    }
+
+    // A submitted job owns both the bytes and mapping metadata. The source may
+    // be patched, remapped, cleared and destroyed before its first worker read.
+    {
+        auto source = std::make_unique<BinaryFile>();
+        CHECK(source->loadRaw(path, base), "load snapshot ownership fixture");
+        auto frozen = source->snapshot();
+        CHECK(source->snapshot() == frozen && source->ownedBytes() == frozen->ownedBytes(),
+              "same-revision captures share metadata and byte storage");
+        CHECK(source->setRawEntryPointVA(base + 1), "edit snapshot fixture entry");
+        auto withEntry = source->snapshot();
+        CHECK(withEntry != frozen && withEntry->entryPointVA() == base + 1 &&
+              !frozen->rawEntryExplicit(), "entry edits invalidate the snapshot without changing old metadata");
+        CHECK(source->setAnalysisLandmarks({{base + 2, "snapshot-root", "fixture"}}),
+              "edit snapshot fixture roots");
+        auto withRoots = source->snapshot();
+        CHECK(withRoots != withEntry && withRoots->analysisLandmarks().size() == 1 &&
+              withEntry->analysisLandmarks().empty(), "root edits capture independent metadata revisions");
+        auto expected = ScanStringsImage(*source);
+        const auto expectedBytes = std::make_shared<const std::vector<uint8_t>>(source->bytes());
+        auto observed = std::make_shared<std::atomic<size_t>>(0);
+        auto mismatched = std::make_shared<std::atomic<bool>>(false);
+        struct SnapshotDecoder : StubDisasm {
+            uint64_t base;
+            std::shared_ptr<const std::vector<uint8_t>> expected;
+            std::shared_ptr<std::atomic<size_t>> observed;
+            std::shared_ptr<std::atomic<bool>> mismatched;
+            bool decodeOne(const uint8_t* data, size_t size, uint64_t va, Instruction& out) override {
+                if (data && size) {
+                    ++*observed;
+                    if (va < base || va - base >= expected->size() ||
+                        *data != (*expected)[static_cast<size_t>(va - base)]) mismatched->store(true);
+                }
+                return StubDisasm::decodeOne(data, size, va, out);
+            }
+        };
+        auto entered = std::make_shared<std::atomic<bool>>(false);
+        auto release = std::make_shared<std::atomic<bool>>(false);
+        AnalysisService owned([=](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            entered->store(true, std::memory_order_release);
+            while (!release->load(std::memory_order_acquire)) std::this_thread::yield();
+            auto decoder = std::make_unique<SnapshotDecoder>();
+            decoder->base = base; decoder->expected = expectedBytes;
+            decoder->observed = observed; decoder->mismatched = mismatched;
+            return decoder;
+        }, 1);
+        owned.requestAnalysis({.source = {.binary = source.get(), .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = owned.epoch()}, .passes = K_Strings | K_Funcs});
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!entered->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(entered->load(), "snapshot worker is gated before decoding submitted bytes");
+        const uint8_t changed = 0;
+        CHECK(source->writeImage(base, &changed, 1) == 1 &&
+              source->ownedBytes() != withRoots->ownedBytes(), "patch detaches from submitted image bytes");
+        CHECK(source->remapRaw(base + 0x100000, base + 0x100001, true, {}), "remap source while snapshot worker waits");
+        source->clear();
+        source.reset();
+        frozen.reset(); withEntry.reset(); withRoots.reset();
+        release->store(true, std::memory_order_release);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (owned.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        AnalysisResultCollection result;
+        CHECK(TakeAnalysis(owned, result) && result.has<StringsAnalysisOutput>() && result.as<StringsAnalysisOutput>().strings.size() == expected.size(),
+              "owned worker survives original image destruction");
+        bool exact = result.as<StringsAnalysisOutput>().strings.size() == expected.size();
+        for (size_t i = 0; exact && i < expected.size(); ++i)
+            exact = result.as<StringsAnalysisOutput>().strings[i].address == expected[i].address && result.as<StringsAnalysisOutput>().strings[i].text == expected[i].text;
+        CHECK(exact, "worker preserves submitted bytes and original virtual mapping");
+        CHECK(observed->load() > 0 && !mismatched->load(),
+              "post-destruction decoder reads exact submitted bytes at original addresses");
+        owned.cancelAndWaitIdle();
+    }
+
+    {
+        BinaryFile first,second;
+        CHECK(first.loadRaw(path,base)&&second.loadRaw(path,base),"load two distinct static request source objects");
+        CHECK(first.imageRevision()==second.imageRevision(),"distinct image sources intentionally share the same numeric revision");
+        StaticDecompileController controller;
+        StaticDecompileOwner owner{{90},1,first.imageRevision(),svc.epoch(),{Engine::Zydis,Arch::X64},&first};
+        controller.synchronize(owner);controller.ownershipAvailable(true);
+        StaticDecompileScope scope{owner,controller.generation(),base,base+8,0,
+            DecompileRepresentationLevel::High,false,false,{{base,8}}};
+        size_t submitted=0;
+        CHECK(!controller.request(scope,{.source={.binary=&second,.decoder=owner.decoder,.epoch=owner.epoch}},
+            [&](auto){++submitted;})&&submitted==0&&!controller.pending(),
+            "same-revision different image cannot mint a controller request or reach the executor");
+    }
+
+    // The static owner retires without joining a decoder. The existing service
+    // remains the only thread owner and its destruction still joins that work.
+    {
+        auto release=std::make_shared<std::atomic<bool>>(false);
+        auto entered=std::make_shared<std::atomic<int>>(0);
+        auto service=std::make_unique<AnalysisService>([=](Engine,Arch)->std::unique_ptr<IDisassembler> {
+            return std::make_unique<GateDisasm>(release,entered);
+        },1);
+        StaticDecompileController controller;
+        StaticDecompileOwner owner{{91},1,bin.imageRevision(),service->epoch(),{Engine::Zydis,Arch::X64},&bin};
+        controller.synchronize(owner);controller.ownershipAvailable(true);controller.refresh();
+        StaticDecompileScope scope{owner,controller.generation(),base,base+8,0,
+            DecompileRepresentationLevel::High,false,false,{{base,8}}};
+        CHECK(controller.request(scope,{.source={.binary=&bin,.decoder=owner.decoder,.epoch=owner.epoch}},
+            [&](auto request){service->requestDecompile(std::move(request));}),"static owner submits to existing executor");
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        while(!entered->load()&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+        CHECK(entered->load()>0,"static controller worker reaches the gated decoder");
+        const auto start=std::chrono::steady_clock::now();controller.retire();
+        CHECK(std::chrono::steady_clock::now()-start<std::chrono::milliseconds(100)&&!controller.pending(),
+            "static owner retirement returns without joining the held decoder");
+        std::atomic<bool> closing{false},closed{false};
+        std::thread close([&]{closing.store(true);service.reset();closed.store(true);});
+        while(!closing.load())std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK(!closed.load(),"service close still waits for the controller's retired decoder");
+        release->store(true);close.join();CHECK(closed.load()&&!controller.current(),"joined close cannot republish retired output");
+    }
+    {
+        AnalysisService failed([](Engine,Arch)->std::unique_ptr<IDisassembler>{throw std::runtime_error("static controller worker failure");},1);
+        StaticDecompileController controller;
+        StaticDecompileOwner owner{{92},1,bin.imageRevision(),failed.epoch(),{Engine::Zydis,Arch::X64},&bin};
+        controller.synchronize(owner);controller.ownershipAvailable(true);controller.refresh();
+        StaticDecompileScope scope{owner,controller.generation(),base,base+8,0,
+            DecompileRepresentationLevel::High,false,false,{{base,8}}};
+        uint64_t id=0;
+        CHECK(controller.request(scope,{.source={.binary=&bin,.decoder=owner.decoder,.epoch=owner.epoch}},
+            [&](auto request){id=request.inputs.context;failed.requestDecompile(std::move(request));}),"static failure request admitted");
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);AnalysisResult result;bool delivered=false;
+        while(!delivered&&std::chrono::steady_clock::now()<deadline) {
+            delivered=failed.tryTakeBulk(result);if(!delivered)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(delivered&&result.has<AnalysisFailure>()&&result.requestId==id,"static worker failure retains exact request identity");
+        CHECK(!controller.accept(result,owner)&&controller.state()==StaticDecompileState::Failed,
+            "exact static worker failure terminally retires its pending owner");
+    }
+
+    // Behavior searches use immutable document inventories, latest-query
+    // supersession and request-specific failure identities without cancelling
+    // unrelated analysis. Gate decoder construction to make the race repeatable.
+    {
+        auto release = std::make_shared<std::atomic<bool>>(false);
+        auto entered = std::make_shared<std::atomic<int>>(0);
+        AnalysisService searches([release, entered](Engine, Arch) -> std::unique_ptr<IDisassembler> {
+            entered->fetch_add(1, std::memory_order_acq_rel);
+            while (!release->load(std::memory_order_acquire)) std::this_thread::yield();
+            return std::make_unique<StubDisasm>();
+        }, 1);
+        auto functions = std::make_shared<std::vector<FuncResult>>();
+        auto strings = std::make_shared<std::vector<StrResult>>();
+        auto request = [](uint64_t id, const char* query) {
+            auto value = std::make_shared<BehaviorSearchRequest>();
+            value->requestId = id; value->query = query;
+            value->xrefs = std::make_shared<XrefIndex>();
+            value->cancellation = std::make_shared<std::atomic<bool>>(false);
+            return value;
+        };
+        const uint64_t epoch = searches.epoch();
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            request(201, "First query"), functions, strings);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!entered->load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(entered->load() == 1 && (searches.pendingKinds() & K_BehaviorSearch),
+              "behavior search uses the bounded worker and reports its pending kind");
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            request(202, "Old queued query"), functions, strings);
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            request(203, "Extra Life"), functions, strings);
+        searches.requestImageAnalysis({.source = {.binary = &bin, .decoder = {Engine::Zydis, Arch::X64}, .epoch = epoch}, .passes = K_Strings});
+        release->store(true, std::memory_order_release);
+        while (searches.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(!searches.bulkPending(), "superseded behavior searches finish within timeout");
+        AnalysisResult result; int behaviorResults = 0, stringResults = 0;
+        while (searches.tryTakeBulk(result)) {
+            if (result.kinds & K_BehaviorSearch) {
+                ++behaviorResults;
+                CHECK(result.requestId == 203 && result.as<BehaviorSearchAnalysisOutput>().behaviorSearch &&
+                      result.as<BehaviorSearchAnalysisOutput>().behaviorSearch->query == "Extra Life",
+                      "only the newest behavior query publishes its exact request identity");
+            }
+            if (result.has<StringsAnalysisOutput>()) ++stringResults;
+        }
+        CHECK(behaviorResults == 1 && stringResults == 1 && searches.epoch() == epoch &&
+              searches.progress().requestsCoalesced != 0,
+              "query supersession preserves unrelated strings and the document epoch");
+        auto cancelled = request(204, "Cancelled query");
+        cancelled->cancellation->store(true, std::memory_order_release);
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            cancelled, functions, strings);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (searches.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(!searches.bulkPending() && !searches.tryTakeBulk(result),
+              "explicit behavior-query cancellation publishes no stale result");
+        auto truncatedStrings = std::make_shared<std::vector<StrResult>>();
+        truncatedStrings->push_back({base, "ExtraLife", false, true});
+        searches.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, epoch,
+            request(206, "Extra Life"), functions, truncatedStrings);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (searches.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(searches.tryTakeBulk(result) && result.as<BehaviorSearchAnalysisOutput>().behaviorSearch &&
+              !result.as<BehaviorSearchAnalysisOutput>().behaviorSearch->complete &&
+              std::any_of(result.as<BehaviorSearchAnalysisOutput>().behaviorSearch->limitations.begin(), result.as<BehaviorSearchAnalysisOutput>().behaviorSearch->limitations.end(),
+                  [](const std::string& text) { return text.find("retained prefix") != std::string::npos; }),
+              "a truncated input string makes behavior-search coverage visibly partial");
+        searches.cancelAndWaitIdle();
+
+        AnalysisService failed([](Engine, Arch) -> std::unique_ptr<IDisassembler> { return {}; }, 1);
+        failed.requestBehaviorSearch(&bin, {Engine::Zydis, Arch::X64}, failed.epoch(),
+            request(205, "Decoder failure"), functions, strings);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (failed.bulkPending() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(failed.tryTakeBulk(result) && result.has<AnalysisFailure>() &&
+              result.requestId == 205 && (result.kinds & K_BehaviorSearch),
+              "behavior-query decoder failure retains the exact pending request identity");
         failed.cancelAndWaitIdle();
     }
 
     // cancelAndWaitIdle leaves the pool idle (no pending work, progress back to Idle).
     {
-        svc.requestBulk(&bin, Engine::Zydis, Arch::X64, K_Strings, false, svc.epoch());
+        svc.requestAnalysis({.source = {.binary = &bin, .decoder = DecoderConfig{Engine::Zydis, Arch::X64}, .epoch = svc.epoch()}, .passes = K_Strings});
         svc.cancelAndWaitIdle();
         CHECK(!svc.bulkPending(), "no pending work after cancelAndWaitIdle");
         CHECK(svc.progress().phase == AnalysisPhase::Idle, "progress phase Idle after cancel");
     }
 
+    #include "type_annotation_service_fixture.inc"
+
+    checkBehaviorService(bin, base);
     std::remove(path.c_str());
+    CHECK(baseline.finish("analysis_service_test"), "complete ordered triage report baseline");
+    triage_baseline::active = nullptr;
     if (g_fail == 0) std::printf("analysis_service_test: all checks passed\n");
     else             std::printf("analysis_service_test: %d FAILED\n", g_fail);
     return g_fail ? 1 : 0;

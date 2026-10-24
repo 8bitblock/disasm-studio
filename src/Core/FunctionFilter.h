@@ -1,6 +1,7 @@
 #pragma once
 // Parsed function-list search shared by the navigator and Functions drawer.
-// Whitespace-separated terms are ANDed across display name, raw name and hex VA;
+// Whitespace-separated terms are ANDed across display name, raw name, an
+// optional presentation/search alias, and hex VA;
 // a leading '-' excludes a term. Double quotes preserve spaces, including while
 // the closing quote is still being typed. Empty quoted terms are ignored; a lone
 // '-' is literal. Backslashes and non-ASCII bytes remain literal.
@@ -65,10 +66,16 @@ public:
 
     [[nodiscard]] bool matches(std::string_view displayName, std::string_view rawName,
                                uint64_t va) const noexcept {
+        return matches(displayName, rawName, {}, va);
+    }
+
+    [[nodiscard]] bool matches(std::string_view displayName, std::string_view rawName,
+                               std::string_view searchAlias, uint64_t va) const noexcept {
         char address[18]; // "0x" + at most 16 digits; string_view needs no terminator.
         std::string_view addressView;
         for (const Term& term : terms_) {
-            bool found = contains(displayName, term) || contains(rawName, term);
+            bool found = contains(displayName, term) || contains(rawName, term) ||
+                         contains(searchAlias, term);
             if (!found) {
                 if (addressView.empty()) {
                     char* begin = address + sizeof(address);

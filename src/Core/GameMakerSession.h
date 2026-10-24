@@ -28,6 +28,10 @@ struct GameMakerSessionSnapshot {
     GmlRunnerCapabilities capabilities;
     bool instructionStopsVerified = false;
     bool mappingRetained = false;
+    // A signature-discovered adapter the user authorized: hooks/reads/steps are
+    // available, but the executable and archive are not hash-verified and numeric
+    // edits are refused. False for the exact pinned Nubby adapter.
+    bool unverified = false;
     std::shared_ptr<const GameMakerArchive> archive;
     std::shared_ptr<const GmlHelperStop> stop;
     bool ready() const noexcept {

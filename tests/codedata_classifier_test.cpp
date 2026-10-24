@@ -38,6 +38,12 @@ struct FixtureDis final : IDisassembler {
             out.length = 2; out.mnemonic = "jmp";
             out.operands = "[rax*8 + 0x1000A0]";
             out.isBranch = true;
+        } else if (p[0] == 0xD0 && n >= 2) {
+            out.length = 2; out.mnemonic = "b";
+            out.isBranch = true;
+            out.flow.kind = FlowKind::ConditionalBranch;
+            out.flow.directTarget = kBase + 0x10;
+            out.flow.directTargetValid = true;
         } else if (p[0] == 0xC3) {
             out.mnemonic = "ret"; out.isRet = out.isBranch = true;
         } else {
@@ -225,6 +231,25 @@ int main(int argc, char** argv) {
     CHECK(CodeDataSummary(map).find("indirect seed") != std::string::npos,
           "human summary reports indirect-function recovery");
 
+    // A conditional transfer can retain a base mnemonic such as b/bx. Typed
+    // semantics must preserve both reachable arms during recursive traversal.
+    std::vector<uint8_t> conditionalBytes(0x20, 0x42);
+    conditionalBytes[0] = 0xD0;
+    conditionalBytes[3] = conditionalBytes[0x11] = 0xC3;
+    const std::string conditionalPath = "ds_codedata_conditional_tmp.bin";
+    { std::ofstream f(conditionalPath, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(conditionalBytes.data()), conditionalBytes.size()); }
+    BinaryFile conditionalBin;
+    CHECK(conditionalBin.loadRaw(conditionalPath, kBase), "load typed conditional fixture");
+    const auto conditionalMap = ClassifyCodeData(
+        conditionalBin, dis, x64Decoder, {{kBase, 4}}, {});
+    CHECK(conditionalMap.find(kBase + 2) &&
+          conditionalMap.find(kBase + 2)->kind == CodeDataKind::Code,
+          "typed conditional flow preserves fallthrough despite unconditional-looking mnemonic");
+    CHECK(conditionalMap.find(kBase + 0x10) &&
+          conditionalMap.find(kBase + 0x10)->kind == CodeDataKind::Code,
+          "typed conditional flow preserves its taken target");
+
     // Raw files have no loader-owned byte order. The analyst's DecoderConfig is
     // therefore authoritative for pointer and jump-table reads.
     std::vector<uint8_t> beBytes(0x80, 0x42);
@@ -287,6 +312,7 @@ int main(int argc, char** argv) {
     checkPaddingScans(benchmark ? 8192 : 128, benchmark);
 
     std::remove(path.c_str());
+    std::remove(conditionalPath.c_str());
     std::remove(bePath.c_str());
     std::remove(cappedPath.c_str());
     if (g_fail) { std::printf("codedata_classifier_test: %d failure(s)\n", g_fail); return 1; }

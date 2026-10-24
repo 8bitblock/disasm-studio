@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "BehaviorFacts.h"
 
 namespace ds {
 
@@ -65,6 +66,7 @@ struct CortexInput {
     const std::vector<StrResult>*      strings      = nullptr; // extracted string literals
     const std::vector<CortexFuncInfo>* funcInfo     = nullptr; // per-function annotation facts
     const CrackmeTriageReport*         crackmeTriage = nullptr; // bounded offline endpoint evidence
+    const BehaviorFactReport*             behaviorFacts = nullptr; // decoded effects with analyst field identities
 };
 
 // One merged behaviour conclusion (e.g. "Network communication", "Cryptography").
@@ -114,6 +116,10 @@ CortexReport BuildCortexReport(const CortexInput& in);
 // back to the verdict + a hint). Case-insensitive.
 std::string AskCortex(const CortexReport& rep, const CortexInput& in,
                       const std::string& question);
+// Result indices refer to the immutable report. Used for answer navigation as
+// well as Q&A so linked instructions always agree with the textual answer.
+std::vector<size_t> MatchCortexBehaviorQuestion(const BehaviorFactReport& report,
+                                               const std::string& question);
 
 // Render the report as Markdown (for File > Export Analysis and the tab's copy
 // button). Pure text; safe to call on an empty report.

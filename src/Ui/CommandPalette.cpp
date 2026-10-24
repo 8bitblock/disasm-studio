@@ -526,10 +526,10 @@ void CommandPalette::render(AppContext& ctx) {
                 if (hit.location.valid) {
                     // Keep the Triage workspace visible while honoring the
                     // mapped literal/callsite selected from the typed result.
-                    ctx.gotoAddress(hit.location.value);
+                    ctx.gotoAddress(ds::ImageVA{hit.location.value});
                     ctx.openCrackmeTriage(TriageWorkspaceView::NetworkTrail);
                 } else if (hit.fileOffsetValid) {
-                    ctx.openCrackmeTriageAtFileOffset(hit.fileOffset);
+                    ctx.openCrackmeTriageAtFileOffset(FileOffset{hit.fileOffset});
                 } else {
                     ctx.openCrackmeTriage(TriageWorkspaceView::NetworkTrail);
                 }
@@ -542,14 +542,28 @@ void CommandPalette::render(AppContext& ctx) {
                 close();
                 if (remember) remember(executedQuery, identity);
                 if (hit.location.valid) {
-                    ctx.gotoAddress(hit.location.value);
+                    ctx.gotoAddress(ds::ImageVA{hit.location.value});
                     ctx.openCrackmeAuthorization(hit.focusId);
                 } else if (hit.fileOffsetValid) {
                     ctx.openCrackmeAuthorizationAtFileOffset(
-                        hit.fileOffset, hit.focusId);
+                        FileOffset{hit.fileOffset}, hit.focusId);
                 } else {
                     ctx.openCrackmeAuthorization(hit.focusId);
                 }
+                return;
+            }
+            if (hit.category == InvestigationCategory::ByteResult &&
+                hit.location.identity == InvestigationIdentity::File &&
+                !hit.location.valid && hit.fileOffsetValid) {
+                const std::string executedQuery = query_;
+                const auto owner = MakeDocumentResultIdentity(
+                    ctx.staticDocumentId(), ctx.staticImageGeneration(),
+                    ctx.staticBinary().loaded(), ctx.staticBinary().contentHash(),
+                    ctx.staticBinary().imageRevision());
+                RememberQuery remember = rememberQuery_;
+                close();
+                if (remember) remember(executedQuery, InvestigationIdentity::File);
+                ctx.gotoFileOffset(FileOffset{hit.fileOffset}, owner);
                 return;
             }
             if (!hit.location.valid) {
@@ -575,9 +589,9 @@ void CommandPalette::render(AppContext& ctx) {
                               "This live result belongs to an earlier debugger session.");
                     return;
                 }
-                ctx.gotoAddressLive(address, target);
+                ctx.gotoAddressLive(ds::RuntimeVA{address}, target);
             } else {
-                ctx.gotoAddress(address);
+                ctx.gotoAddress(ds::ImageVA{address});
             }
             return;
         }

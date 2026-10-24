@@ -17,7 +17,7 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ImportGroup Label="ExtensionSettings"><Import Project="$(VCTargetsPath)\BuildCustomizations\masm.props" /></ImportGroup>
   <PropertyGroup>
-    <OutDir>$(ProjectDir)build\x64\$(Configuration)\</OutDir>
+    <OutDir>$(ProjectDir)build\$(Configuration)\</OutDir>
     <IntDir>$(ProjectDir)build\int\GameMakerHelper\x64\$(Configuration)\</IntDir>
     <TargetName>GameMakerHelper</TargetName>
   </PropertyGroup>

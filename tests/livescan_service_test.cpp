@@ -40,8 +40,14 @@ struct StubDisasm : IDisassembler {
         if (!data || size == 0) return false;
         out = Instruction{};
         out.address = va;
-        if (data[0] == 0xE8 && size >= 5) { out.length = 5; out.mnemonic = "call"; out.branchTarget = kCallTarget; }
-        else                              { out.length = 1; out.mnemonic = "nop"; }
+        if (data[0] == 0xE8 && size >= 5) {
+            out.length = 5; out.mnemonic = "call"; out.isBranch = out.isCall = true;
+            out.branchTarget = kCallTarget; out.branchTargetValid = true;
+        } else if (data[0] == 0xC3) {
+            out.length = 1; out.mnemonic = "ret"; out.isBranch = out.isRet = true;
+        } else {
+            out.length = 1; out.mnemonic = "nop";
+        }
         return true;
     }
     std::vector<Instruction> disassemble(const uint8_t*, size_t, uint64_t, size_t) override { return {}; }
@@ -63,6 +69,7 @@ int main() {
     const char* str2 = "SecondLiveString";
     std::memcpy(mem.data() + 0x70, str2, std::strlen(str2));
     mem[0x70 + (int)std::strlen(str2)] = 0x00;
+    mem[0x91] = 0xC3; // finite nop;ret fixture for live decompilation
 
     // Stub MemReader over the fake image.
     MemReader reader = [imgBase, &mem](uint64_t va, void* out, size_t n) -> size_t {
@@ -123,6 +130,223 @@ int main() {
         got = LiveScanResult{};
         CHECK(collect(3000, tok, got), "byte-capped strings job produced a result");
         CHECK(got.truncated, "a partial final range reports byte-cap truncation");
+    }
+
+    // A failed/short module-sized read cannot hide readable pages after a hole.
+    // Readers expose only authored vector storage; no process API is involved.
+    for (bool returnPrefix : {false, true}) {
+        constexpr size_t page = 4096;
+        const uint64_t base = imgBase + 0x900000;
+        std::vector<uint8_t> bytes(3 * page, 0);
+        const char first[] = "FirstReadablePage";
+        const char last[] = "LastReadablePage";
+        std::memcpy(bytes.data() + 16, first, sizeof(first));
+        std::memcpy(bytes.data() + 2 * page + 16, last, sizeof(last));
+        MemReader hole = [&, base, returnPrefix](uint64_t va, void* out, size_t n) -> size_t {
+            if (va < base || va - base >= bytes.size()) return 0;
+            const size_t offset = static_cast<size_t>(va - base);
+            const size_t count = std::min(n, bytes.size() - offset);
+            if (offset >= page && offset < 2 * page) return 0;
+            if (offset < page && count > page - offset) {
+                if (!returnPrefix) return 0;
+                std::memcpy(out, bytes.data() + offset, page - offset);
+                return page - offset;
+            }
+            std::memcpy(out, bytes.data() + offset, count);
+            return count;
+        };
+        const auto token = svc.requestStrings({{base, bytes.size()}}, hole, svc.epoch());
+        LiveScanResult got;
+        CHECK(collect(3000, token, got), "page-hole string job completed");
+        CHECK(got.strings.size() == 2 && got.strings[0].text == first &&
+              got.strings[1].text == last && got.strings[1].address == base + 2 * page + 16,
+              "strings beyond both zero and short bulk reads remain discoverable");
+        CHECK(got.complete && !got.truncated && !got.coverageComplete() &&
+              got.attemptedBytes == bytes.size() && got.scannedBytes == 2 * page &&
+              got.unreadableChunks != 0,
+              "unreadable page is explicit partial coverage, not cap truncation");
+        CHECK(got.requestedBytes == bytes.size() && got.requestedRanges == 1 &&
+              got.completedRanges == 1 && got.readAttempts >= 3,
+              "string coverage retains full scope and fallback reads without double-counting bytes");
+        CHECK(FormatLiveStringsStatus(got).find("unreadable byte(s)") != std::string::npos &&
+              FormatLiveStringsStatus(got).find("Missing strings remain unknown") != std::string::npos &&
+              FormatLiveStringsStatus(got).find("scan limit") == std::string::npos,
+              "string status distinguishes unreadable bytes from a scan budget");
+    }
+
+    // The chunked extraction must exactly match the shared whole-buffer scanner,
+    // including UTF-8 units and odd-aligned UTF-16 pairs crossing read boundaries,
+    // and long runs whose bounded preview must not turn into extra suffix rows.
+    {
+        constexpr size_t chunk = 64 * 1024;
+        const uint64_t base = imgBase + 0xA00000;
+        std::vector<uint8_t> bytes(10 * chunk + 64, 0);
+        const char ascii[] = "ChunkBoundaryAscii";
+        std::memcpy(bytes.data() + chunk - 3, ascii, sizeof(ascii));
+        const char utf8[] = "AB\xE2\x82\xAC" "UnicodeBoundary";
+        std::memcpy(bytes.data() + 2 * chunk - 3, utf8, sizeof(utf8));
+        const char wide[] = "WideBoundaryText";
+        for (size_t i = 0; i < sizeof(wide) - 1; ++i)
+            bytes[3 * chunk - 3 + 2 * i] = static_cast<uint8_t>(wide[i]);
+        std::fill_n(bytes.begin() + 4 * chunk + 100, 2 * chunk + 50, 'L');
+        for (size_t i = 0; i < chunk / 2 + 100; ++i) bytes[7 * chunk + 1 + 2 * i] = 'W';
+        const char malformed[] = "Prefix!\xE0\x80\x80" "Suffix\0"
+            "Before\xF4\xBF\xBF\xBF" "After\0"
+            "Incomplete\xE2\x82\0" "Control\xC2\x80" "Tail\0"
+            "Surrogate\xED\xA0\x80" "Suffix\0";
+        std::memcpy(bytes.data() + 9 * chunk - 8, malformed, sizeof(malformed));
+        std::vector<StrResult> expected;
+        ScanStringsBuffer(bytes.data(), bytes.size(), base, expected);
+        std::atomic<size_t> largestRead{0};
+        MemReader bounded = [&](uint64_t va, void* out, size_t n) -> size_t {
+            largestRead.store(std::max(largestRead.load(), n));
+            if (va < base || va - base >= bytes.size()) return 0;
+            const size_t offset = static_cast<size_t>(va - base);
+            const size_t count = std::min(n, bytes.size() - offset);
+            std::memcpy(out, bytes.data() + offset, count);
+            return count;
+        };
+        const auto token = svc.requestStrings({{base, bytes.size()}}, bounded, svc.epoch());
+        LiveScanResult got;
+        CHECK(collect(3000, token, got), "cross-chunk string job completed");
+        const bool same = got.strings.size() == expected.size() &&
+            std::equal(got.strings.begin(), got.strings.end(), expected.begin(),
+                [](const StrResult& a, const StrResult& b) {
+                    return a.address == b.address && a.text == b.text && a.wide == b.wide &&
+                        a.textTruncated == b.textTruncated;
+                });
+        CHECK(same, "streamed strings retain whole-buffer text, encoding, true start and preview truncation");
+        CHECK(largestRead.load() <= chunk, "string reads have a bounded 64KiB scratch extent");
+        CHECK(got.coverageComplete() && got.scannedBytes == bytes.size() &&
+              got.attemptedBytes == bytes.size(), "complete string bytes have explicit coverage");
+    }
+
+    // A large read refusal may be fully recovered by bounded page reads. Keep
+    // raw reader outcomes visible, but do not claim bytes remain missing then.
+    {
+        constexpr size_t page = 4096;
+        const uint64_t base = imgBase + 0xB00000;
+        std::vector<uint8_t> bytes(3 * page, 0);
+        const char bridge[] = "AcrossPageFallback";
+        std::memcpy(bytes.data() + page - 3, bridge, sizeof(bridge));
+        MemReader pageOnly = [&, base](uint64_t va, void* out, size_t n) -> size_t {
+            if (n > page || va < base || va - base >= bytes.size()) return 0;
+            const size_t offset = static_cast<size_t>(va - base);
+            const size_t count = std::min(n, bytes.size() - offset);
+            std::memcpy(out, bytes.data() + offset, count);
+            return count;
+        };
+        auto token = svc.requestStrings({{base, bytes.size()}}, pageOnly, svc.epoch());
+        LiveScanResult got;
+        CHECK(collect(3000, token, got), "page-recovered string job completed");
+        CHECK(got.strings.size() == 1 && got.strings[0].text == bridge &&
+              got.strings[0].address == base + page - 3,
+              "readable adjacent fallback pages preserve one original string");
+        CHECK(got.coverageComplete() && got.requestedBytes == bytes.size() &&
+              got.attemptedBytes == bytes.size() && got.scannedBytes == bytes.size() &&
+              got.unreadableChunks == 1 && got.readAttempts == 4,
+              "fully recovered bulk refusal is complete byte coverage with honest attempt counts");
+        CHECK(FormatLiveStringsStatus(got).find("partial coverage") == std::string::npos &&
+              FormatLiveStringsStatus(got).find("Missing strings") == std::string::npos,
+              "successful fallback is not mislabeled incomplete");
+
+        token = svc.requestStrings({{base, bytes.size()}, {base, bytes.size()}}, pageOnly,
+                                   svc.epoch(), 1);
+        CHECK(collect(3000, token, got), "overlapping string ranges completed");
+        CHECK(got.strings.size() == 1 && got.coverageComplete() &&
+              got.requestedRanges == 2 && got.completedRanges == 2,
+              "duplicate range addresses do not consume the string result budget");
+    }
+
+    // Gaps break continuity; a readable suffix must not be joined to a prefix
+    // across unknown bytes. Short final page reads report their missing tail.
+    {
+        const uint64_t base = imgBase + 0xC00000;
+        MemReader pieces = [base](uint64_t va, void* out, size_t n) -> size_t {
+            if (n > 4096) return 0;
+            const char* text = va == base ? "LEFT" : va == base + 8192 ? "RIGHT" : nullptr;
+            if (!text) return 0;
+            const size_t count = std::min(n, std::strlen(text));
+            std::memcpy(out, text, count);
+            return count;
+        };
+        const auto token = svc.requestStrings({{base, 12288}}, pieces, svc.epoch());
+        LiveScanResult got;
+        CHECK(collect(3000, token, got), "gapped string job completed");
+        CHECK(got.strings.size() == 2 && got.strings[0].text == "LEFT" &&
+              got.strings[1].text == "RIGHT" && got.strings[1].address == base + 8192,
+              "unknown page tails never manufacture a joined string");
+        CHECK(!got.coverageComplete() && !got.truncated && got.scannedBytes == 9 &&
+              got.partialChunks == 2 && got.readAttempts == 4,
+              "short fallback pages retain exact bytes and a bounded number of read attempts");
+    }
+
+    // Budget boundary, zero budget and an address ending at UINT64_MAX remain
+    // distinguishable from an overflowing address inventory. Invalid ranges
+    // must fail before invoking even the first supplied reader.
+    {
+        LiveScanResult got;
+        auto token = svc.requestStrings({{imgBase, mem.size()}}, reader, svc.epoch(), 100, mem.size());
+        CHECK(collect(3000, token, got) && got.coverageComplete(), "exact string byte budget is complete");
+        token = svc.requestStrings({{imgBase, mem.size()}, {imgBase + 0x1000, 1}}, reader,
+                                   svc.epoch(), 100, mem.size());
+        CHECK(collect(3000, token, got) && got.truncated && !got.coverageComplete() &&
+              got.requestedBytes == mem.size() + 1 && got.completedRanges == 1,
+              "omitted range after an exact byte budget remains visible");
+        token = svc.requestStrings({{imgBase, mem.size()}}, reader, svc.epoch(), 100, 0);
+        CHECK(collect(3000, token, got) && got.truncated && !got.readAttempts &&
+              !got.scannedBytes, "zero string byte budget preserves bounded no-read semantics");
+        std::atomic<size_t> calls{0};
+        MemReader top = [&](uint64_t, void* out, size_t n) {
+            ++calls; std::memset(out, 'T', n); return n;
+        };
+        token = svc.requestStrings({{UINT64_MAX - 3, 4}}, top, svc.epoch());
+        CHECK(collect(3000, token, got) && got.coverageComplete() && got.strings.size() == 1 &&
+              got.strings[0].address == UINT64_MAX - 3, "last address byte remains a valid string extent");
+        calls = 0;
+        token = svc.requestStrings({{imgBase, 4}, {UINT64_MAX - 3, 5}}, top, svc.epoch());
+        CHECK(collect(3000, token, got) && !got.complete && !got.error.empty() && calls == 0,
+              "overflowing string range fails before any memory read");
+        token = svc.requestStrings({{imgBase, 0}}, top, svc.epoch());
+        CHECK(collect(3000, token, got) && got.coverageComplete() && !got.requestedRanges &&
+              !got.requestedBytes && !got.readAttempts && calls == 0,
+              "empty supplied scope is explicit and never invokes the reader");
+        token = svc.requestStrings({{imgBase, mem.size()}}, reader, svc.epoch(), 0);
+        CHECK(collect(3000, token, got) && got.strings.empty() && got.truncated,
+              "zero string row cap reports a genuinely omitted candidate");
+        MemReader adjacent = [imgBase](uint64_t va, void* out, size_t n) {
+            const char* text = va == imgBase ? "AB" : "CD";
+            const size_t count = std::min<size_t>(2, n);
+            std::memcpy(out, text, count); return count;
+        };
+        token = svc.requestStrings({{imgBase, 2}, {imgBase + 2, 2}}, adjacent, svc.epoch());
+        CHECK(collect(3000, token, got) && got.coverageComplete() && got.strings.empty() &&
+              got.completedRanges == 2 && got.scannedBytes == 4,
+              "separate adjacent supplied ranges never manufacture a combined four-character string");
+    }
+
+    // The read owner can be superseded while a memory call is blocked. No page
+    // retries or stale result may escape after that callback returns.
+    {
+        std::atomic<bool> entered{false}, release{false};
+        std::atomic<size_t> calls{0};
+        MemReader held = [&](uint64_t, void*, size_t) -> size_t {
+            ++calls; entered = true;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!release && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            return 0;
+        };
+        const auto token = svc.requestStrings({{imgBase, 128 * 1024}}, held, svc.epoch());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!entered && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(entered, "held string reader reached its cancellation boundary");
+        svc.bumpEpoch(); release = true;
+        while (svc.busy() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        CHECK(!svc.busy() && calls == 1, "superseded string job performs no fallback read");
+        LiveScanResult stale;
+        bool published = false;
+        while (svc.tryTake(stale)) if (stale.token == token) published = true;
+        CHECK(!published, "superseded string result cannot publish into a replacement session");
     }
 
     // ---- Masked byte patterns ----
@@ -213,7 +437,10 @@ int main() {
     // ordinary shared completions arrive to exercise the 256-result eviction
     // bound. The ordinary queue remains bounded independently.
     {
-        LiveScanService retentionSvc(LiveScanService::DecoderFactory{});
+        LiveScanService retentionSvc([](Engine, Arch)
+                                     -> std::unique_ptr<IDisassembler> {
+            return std::make_unique<StubDisasm>();
+        });
         SigPattern pattern;
         CHECK(ParseSignature("90", pattern),
               "retained live pattern parses");
@@ -226,6 +453,25 @@ int main() {
             std::this_thread::yield();
         CHECK(!retentionSvc.busy(),
               "retained Pattern completion reached the result queue");
+
+        DecoderConfig decompileConfig;
+        decompileConfig.engine = Engine::Zydis;
+        decompileConfig.arch = Arch::X64;
+        LiveDecompileIdentity retainedIdentity;
+        retainedIdentity.pid = 41;
+        retainedIdentity.sessionGeneration = 2;
+        retainedIdentity.stopEpoch = 3;
+        retainedIdentity.requestGeneration = 4;
+        retainedIdentity.functionVA = imgBase;
+        const uint64_t decompileToken = retentionSvc.requestDecompile(
+            imgBase, 1, true, decompileConfig, reader, retentionSvc.epoch(),
+            retainedIdentity);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (retentionSvc.busy() &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(!retentionSvc.busy(),
+              "retained Decompile completion reached the result queue");
 
         constexpr size_t kOrdinaryCompletions = 300;
         for (size_t index = 0; index < kOrdinaryCompletions; ++index) {
@@ -244,6 +490,8 @@ int main() {
         CHECK(retentionSvc.tryTakePattern(patternToken, got) && got.complete &&
               got.hits == std::vector<uint64_t>{imgBase},
               "ordinary result eviction cannot discard a token-owned Pattern completion");
+        CHECK(retentionSvc.tryTakeDecompile(decompileToken, got) && got.complete,
+              "ordinary result eviction cannot discard token-owned live pseudocode");
         size_t ordinaryRetained = 0;
         while (retentionSvc.tryTakeNonPattern(got)) ++ordinaryRetained;
         CHECK(ordinaryRetained == 256,
@@ -592,6 +840,122 @@ int main() {
               got.attemptedBytes == mem.size(), "xref reports complete byte coverage separately from job completion");
         CHECK(FormatLiveXrefStatus(got).find("partial") == std::string::npos,
               "complete xref scope does not show a partial warning");
+    }
+
+    // ---- Live decompilation ----
+    // The worker owns the target-memory read, byte hash, CFG, and decompiler.
+    // Its result is routed by token and retains the exact session/stop/request
+    // identity supplied by the UI. An unknown-size window is explicitly partial.
+    {
+        DecoderConfig config;
+        config.engine = Engine::Zydis;
+        config.arch = Arch::X64;
+        LiveDecompileIdentity identity;
+        identity.pid = 77;
+        identity.sessionGeneration = 9;
+        identity.stopEpoch = 11;
+        identity.requestGeneration = 13;
+        identity.functionVA = imgBase + 0x90;
+        auto liveNames = std::make_shared<DecompileNameMap>();
+        (*liveNames)[identity.functionVA] = "renamed_live";
+        const uint64_t token = svc.requestDecompile(
+            identity.functionVA, 2, false, config, reader, svc.epoch(), identity,
+            liveNames, "void analyst_root(void)");
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (svc.busy() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(!svc.busy(), "live decompile reached the completed queue");
+
+        LiveScanResult got;
+        CHECK(!svc.tryTakeDecompile(token + 1, got),
+              "wrong token cannot consume a live decompile result");
+        CHECK(!svc.tryTakeNonPattern(got),
+              "shared result drain cannot steal token-owned live pseudocode");
+        CHECK(svc.tryTakeDecompile(token, got),
+              "matching token receives the live decompile result");
+        CHECK(got.complete && got.error.empty() && !got.decompile.text.empty(),
+              "live decompile completed on the worker");
+        CHECK(got.decompile.text.find("void renamed_live(void)") != std::string::npos &&
+              got.decompile.text.find("analyst_rootrenamed_live") == std::string::npos,
+              "live worker structurally normalizes a complete persisted prototype");
+        CHECK(got.decompileIdentity.pid == identity.pid &&
+              got.decompileIdentity.sessionGeneration == identity.sessionGeneration &&
+              got.decompileIdentity.stopEpoch == identity.stopEpoch &&
+              got.decompileIdentity.requestGeneration == identity.requestGeneration &&
+              got.decompileIdentity.functionVA == identity.functionVA,
+              "live decompile echoes exact session, stop, request, and VA identity");
+        CHECK(got.decompileByteHash != 0 && got.decompileBytesRead == 2,
+              "live decompile hashes the exact bytes read by its worker");
+        CHECK(!got.decompile.complete && std::any_of(
+                  got.decompile.diagnostics.begin(), got.decompile.diagnostics.end(),
+                  [](const DecompileDiagnostic& diagnostic) {
+                      return diagnostic.kind == DecompileDiagnosticKind::ClippedInput;
+                  }),
+              "unknown live extent remains explicitly incomplete");
+
+        const uint64_t firstHash = got.decompileByteHash;
+        const auto firstCapture = got.decompileCapture;
+        ++identity.requestGeneration;
+        const uint64_t unchangedToken = svc.requestDecompile(
+            identity.functionVA, 2, false, config, reader, svc.epoch(), identity,
+            liveNames, "void analyst_root(void)", false, firstHash, firstCapture->compatibilityPrototype, firstCapture);
+        got = {};
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!svc.tryTakeDecompile(unchangedToken, got) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(got.complete && got.decompileBytesUnchanged &&
+              got.decompileByteHash == firstHash && got.decompile.text.empty(),
+              "live byte revalidation skips decompilation when the hash is unchanged");
+
+        mem[0x90] = 0xCC;
+        ++identity.requestGeneration;
+        const uint64_t changedToken = svc.requestDecompile(
+            identity.functionVA, 2, true, config, reader, svc.epoch(), identity,
+            {}, {}, true, firstHash);
+        got = {};
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!svc.tryTakeDecompile(changedToken, got) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(got.decompileByteHash != 0 && got.decompileByteHash != firstHash,
+              "same live VA with changed bytes receives a distinct byte identity");
+        // The stub may independently retain unknown machine effects. Only the
+        // extent diagnostic distinguishes a known clipped function from an
+        // unknown-size window; do not erase unrelated honest uncertainty.
+        const bool knownExtentDiagnostic = std::any_of(
+            got.decompile.diagnostics.begin(),got.decompile.diagnostics.end(),
+            [](const DecompileDiagnostic& diagnostic) {
+                return diagnostic.kind == DecompileDiagnosticKind::ClippedInput &&
+                    diagnostic.message == "known live function extent exceeds the 16 KiB decompilation cap";
+            });
+        const bool unknownExtentDiagnostic = std::any_of(
+            got.decompile.diagnostics.begin(),got.decompile.diagnostics.end(),
+            [](const DecompileDiagnostic& diagnostic) {
+                return diagnostic.kind == DecompileDiagnosticKind::ClippedInput &&
+                    diagnostic.message.find("live function extent is unknown") != std::string::npos;
+            });
+        CHECK(!got.decompileBytesUnchanged && !got.decompile.text.empty() &&
+              !got.decompile.complete && knownExtentDiagnostic && !unknownExtentDiagnostic,
+              "changed or clipped known extents rerun decompilation with an exact limitation");
+        mem[0x90] = 0x90;
+
+        MemReader throwingDecompileReader = [](uint64_t, void*, size_t) -> size_t {
+            throw std::runtime_error("decompile read failure");
+        };
+        ++identity.requestGeneration;
+        const uint64_t failedToken = svc.requestDecompile(
+            identity.functionVA, 2, true, config, throwingDecompileReader,
+            svc.epoch(), identity);
+        got = {};
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!svc.tryTakeDecompile(failedToken, got) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        CHECK(!got.complete && got.error.find("decompile read failure") != std::string::npos &&
+              got.decompileIdentity.requestGeneration == identity.requestGeneration &&
+              got.decompileIdentity.functionVA == identity.functionVA,
+              "live decompile worker exceptions retain token identity for terminal UI handling");
     }
 
     // Keep the complete range inventory until the worker applies its byte

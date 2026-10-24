@@ -79,31 +79,30 @@ static void realTargetAcceptance(const char* path) {
         }}, 1);
     const uint64_t epoch = service.epoch();
     const auto started = std::chrono::steady_clock::now();
-    service.requestBulk(&binary, Engine::Zydis, arch,
-                        K_CrackmeTriage, false, epoch);
+    service.requestAnalysis({.source = {.binary = &binary, .decoder = DecoderConfig{Engine::Zydis, arch}, .epoch = epoch}, .passes = K_CrackmeTriage});
 
     AnalysisResult analysis;
     const auto deadline = started + std::chrono::seconds(120);
     while (std::chrono::steady_clock::now() < deadline &&
-           !analysis.crackmeTriageValid) {
+           !analysis.has<TriageAnalysisOutput>()) {
         AnalysisResult next;
         while (service.tryTakeBulk(next)) {
             if (next.epoch != epoch) continue;
-            if (next.failureValid)
-                std::printf("real target analysis failure: %s\n", next.failure.c_str());
-            if (next.crackmeTriageValid) {
+            if (next.has<AnalysisFailure>())
+                std::printf("real target analysis failure: %s\n", next.as<AnalysisFailure>().failure.c_str());
+            if (next.has<TriageAnalysisOutput>()) {
                 analysis = std::move(next);
                 break;
             }
         }
-        if (!analysis.crackmeTriageValid)
+        if (!analysis.has<TriageAnalysisOutput>())
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     service.cancelAndWaitIdle();
-    CHECK(analysis.crackmeTriageValid);
-    if (!analysis.crackmeTriageValid) return;
+    CHECK(analysis.has<TriageAnalysisOutput>());
+    if (!analysis.has<TriageAnalysisOutput>()) return;
 
-    const CrackmeTriageReport& report = analysis.crackmeTriage;
+    const CrackmeTriageReport& report = analysis.as<TriageAnalysisOutput>().crackmeTriage;
     size_t endpointIndex = report.endpoints.size();
     for (size_t i = 0; i < report.endpoints.size(); ++i)
         if (report.endpoints[i].host == "pro.license-tmog.com") {

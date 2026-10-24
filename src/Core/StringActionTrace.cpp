@@ -39,6 +39,7 @@ bool directCall(const Instruction& in, uint64_t& target) {
 struct Node {
     const Instruction* instruction = nullptr;
     std::vector<size_t> next, previous;
+    size_t block = 0;
 };
 struct FunctionNodes {
     const ControlFlowGraph* graph = nullptr;
@@ -47,18 +48,106 @@ struct FunctionNodes {
     std::vector<StringActionMutation> mutations;
     std::vector<bool> reachable;
 };
+
+std::vector<Instruction> signatureContext(const FunctionNodes& data, size_t start) {
+    std::vector<Instruction> result;
+    size_t bytes = 0;
+    for (size_t n = start; n < data.nodes.size() && result.size() < 8; ++n) {
+        const auto& in = *data.nodes[n].instruction;
+        if (data.nodes[n].block != data.nodes[start].block || !in.length || in.length > 64 - bytes) break;
+        if (!result.empty()) {
+            const auto& previous = result.back();
+            if (previous.address > UINT64_MAX - previous.length ||
+                previous.address + previous.length != in.address || InstructionEndsBlock(previous)) break;
+        }
+        result.push_back(in); bytes += in.length;
+    }
+    return result;
+}
+
+// This is a local machine-state observation, not ABI recovery. Keep stack
+// pushes and unchanged full-register constant/address setups before one call;
+// never cross blocks, calls, unknown effects or writes that can alter the stack.
+std::vector<size_t> callSetups(const FunctionNodes& data, size_t call, Arch arch, size_t distanceLimit) {
+    std::vector<size_t> result;
+    std::unordered_set<std::string> overwritten;
+    size_t next = call;
+    for (size_t remaining = std::min<size_t>(12, distanceLimit); next && remaining; --remaining) {
+        const size_t n = next - 1;
+        const auto& in = *data.nodes[n].instruction;
+        const auto& following = *data.nodes[next].instruction;
+        if (data.nodes[n].block != data.nodes[call].block || !in.length ||
+            in.address > UINT64_MAX - in.length || in.address + in.length != following.address ||
+            InstructionIsCall(in) || InstructionEndsBlock(in)) break;
+        const auto effects = LiftInstructionSemantics(in, arch);
+        const bool push = in.mnemonic == "push" && in.typedOperands.size() == 1 &&
+            OperandReads(in.typedOperands[0].access) &&
+            in.typedOperands[0].widthBits && in.typedOperands[0].widthBits <= 64 &&
+            (in.typedOperands[0].kind == OperandKind::Immediate ||
+             in.typedOperands[0].kind == OperandKind::Register ||
+             in.typedOperands[0].kind == OperandKind::Memory);
+        if (effects.repeated || effects.atomic || effects.unknownRegisterEffects ||
+            effects.unknownMemoryEffects || (!push &&
+                (effects.opcode == IntermediateOpcode::Unknown || effects.writesMemory))) break;
+        bool stackChange = false;
+        for (const auto& name : effects.registersWritten)
+            stackChange |= StringActionStackRegister(name);
+        if (stackChange && !push) break;
+        if (push && in.typedOperands[0].kind == OperandKind::Immediate &&
+            !in.typedOperands[0].pcRelative) result.push_back(n);
+        if (in.typedOperands.size() == 2 &&
+            (effects.opcode == IntermediateOpcode::Copy || effects.opcode == IntermediateOpcode::Address)) {
+            const auto& dst = in.typedOperands[0];
+            const auto& src = in.typedOperands[1];
+            const auto slice = DescribeRegisterSlice(dst.registerName, dst.widthBits, arch);
+            const auto nativeSlice = DescribeRegisterSlice(dst.registerName, 0, arch);
+            uint64_t address = 0;
+            const bool constant = src.kind == OperandKind::Immediate && OperandReads(src.access) &&
+                !src.pcRelative && src.widthBits && src.widthBits <= 64;
+            const bool addressOnly = effects.opcode == IntermediateOpcode::Address &&
+                TryGetStaticMemoryAddress(in, src, address);
+            if (dst.kind == OperandKind::Register && OperandWrites(dst.access) &&
+                !StringActionStackRegister(dst.registerName) &&
+                (dst.widthBits == 32 || (arch == Arch::X64 && dst.widthBits == 64)) &&
+                nativeSlice.widthBits == dst.widthBits &&
+                !overwritten.count(slice.storage) && (constant || addressOnly)) result.push_back(n);
+        }
+        for (const auto& name : effects.registersWritten)
+            overwritten.insert(DescribeRegisterSlice(name, 0, arch).storage);
+        next = n;
+    }
+    std::reverse(result.begin(), result.end());
+    return result;
+}
+
+bool condition(const Instruction& in) {
+    return in.flow.kind == FlowKind::ConditionalBranch || in.mnemonic == "cmp" || in.mnemonic == "test";
+}
+
+bool scalarMemoryRead(const Instruction& in) {
+    // LEA observes an address, while PUSH/POP are stack mechanics. Retain only
+    // decoder-typed scalar dereferences; never infer their runtime addresses.
+    if (in.mnemonic == "lea" || in.mnemonic == "push" || in.mnemonic == "pop" || in.isRepString) return false;
+    for (const auto& operand : in.typedOperands) {
+        if (operand.kind == OperandKind::Memory && OperandReads(operand.access) &&
+            (operand.widthBits == 8 || operand.widthBits == 16 || operand.widthBits == 32 || operand.widthBits == 64) &&
+            !StringActionStackRegister(operand.baseRegister) && !StringActionStackRegister(operand.indexRegister)) return true;
+    }
+    return false;
+}
 } // namespace
 
 StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFunction>& functions,
     Arch arch, uint64_t stringVA, const std::string& stringText,
-    const StringActionTraceLimits& limits) {
+    const StringActionTraceLimits& limits, bool instructionSeed) {
     StringActionTraceResult result;
     result.stringVA = stringVA; result.stringText = stringText.substr(0, 2048);
+    result.instructionSeed = instructionSeed;
     result.complete = true;
     auto stopped = [&] {
         if (!limits.cancelled || !limits.cancelled()) return false;
-        result.cancelled = true; result.complete = false; result.candidates.clear();
-        result.status = "String trace cancelled."; return true;
+        result.cancelled = true; result.complete = false; result.candidates.clear(); result.leads.clear();
+        result.status = "Behavior trace cancelled."; return true;
     };
     if (stopped()) return result;
     if (!ArchIsX86_32Or64(arch)) {
@@ -66,7 +155,7 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
         return result;
     }
     if (functions.size() > limits.maxInputFunctions || !limits.maxFunctions ||
-        !limits.maxReferences || !limits.maxCandidates || !limits.maxInstructionDistance) {
+        !limits.maxReferences || !limits.maxCandidates || !limits.maxLeads || !limits.maxInstructionDistance) {
         result.complete = false; result.status = "String trace input or work budget was exceeded."; return result;
     }
     const size_t count = std::min(functions.size(), limits.maxFunctions);
@@ -94,7 +183,7 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
                 }
                 const size_t index = data.nodes.size();
                 data.byVA.emplace(in.address, index);
-                data.nodes.push_back({&in, {}, {}}); blockNodes[b].push_back(index); ++total;
+                data.nodes.push_back({&in, {}, {}, b}); blockNodes[b].push_back(index); ++total;
             }
             if (blockNodes[b].size() == block.insns.size()) {
                 auto found = FindStringActionMutations(block.insns, arch);
@@ -150,24 +239,53 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
         std::vector<StringActionTraceStep> path;
         std::vector<size_t> ancestors;
     };
+    std::map<std::tuple<uint64_t, uint64_t, StringActionLeadRole>, size_t> retainedLeads;
+    const auto addLead = [&](const FunctionNodes& data, size_t node, StringActionLeadRole role,
+                             std::string evidence, bool targetValid = false, uint64_t target = 0) {
+        const auto& in = *data.nodes[node].instruction;
+        const auto key = std::make_tuple(data.graph->funcStart, in.address, role);
+        const auto found = retainedLeads.find(key);
+        if (found != retainedLeads.end()) {
+            auto& lead = result.leads[found->second];
+            if (targetValid && !lead.relatedTargetValid) {
+                lead.relatedTarget = target; lead.relatedTargetValid = true;
+                lead.evidence = std::move(evidence);
+            }
+            return;
+        }
+        if (result.leads.size() >= std::min<size_t>(128, limits.maxLeads)) {
+            limitation(result, "Navigation-lead budget reached; additional calls, conditions or input setups may exist."); return;
+        }
+        StringActionTraceLead lead;
+        lead.instructionVA = in.address; lead.functionVA = data.graph->funcStart;
+        lead.decoded = in; lead.signatureContext = signatureContext(data, node);
+        lead.instruction = InstructionText(in); lead.role = role; lead.evidence = std::move(evidence);
+        lead.relatedTargetValid = targetValid; lead.relatedTarget = target;
+        retainedLeads.emplace(key, result.leads.size()); result.leads.push_back(std::move(lead));
+    };
     std::deque<State> queue;
     size_t references = 0;
     for (size_t f = 0; f < count; ++f) for (size_t n = 0; n < decoded[f].nodes.size(); ++n) {
         if ((n & 63u) == 0 && stopped()) return result;
         const auto& data = decoded[f]; const auto& in = *data.nodes[n].instruction;
-        if (!data.reachable[n] || !referencesString(in, stringVA)) continue;
+        if (!data.reachable[n] || (instructionSeed ? in.address != stringVA : !referencesString(in, stringVA))) continue;
         if (references >= limits.maxReferences) {
             limitation(result, "String-reference budget reached; additional references may exist."); continue;
         }
         ++references;
+        addLead(data, n, StringActionLeadRole::Reference, instructionSeed
+            ? "Selected decoded instruction. Its surrounding calls and conditions are investigation leads, not proof of the requested behavior."
+            : "Decoder-verified reference to the selected string. A label may describe a lookup, setup, display or runtime action; its meaning remains unproved.");
         queue.push_back({f, n, 0, in.address,
-            {{stringVA, data.graph->funcStart, "Selected string"},
-             {in.address, data.graph->funcStart, "Decoded reference to the selected string"}}, {f}});
+            {{stringVA, data.graph->funcStart, instructionSeed ? "Selected instruction" : "Selected string"},
+             {in.address, data.graph->funcStart, instructionSeed ? "Decoded instruction anchor" : "Decoded reference to the selected string"}}, {f}});
     }
     result.valid = references != 0;
     if (!result.valid) {
         result.complete = false;
-        result.status = "No decoder-verified, entry-reachable reference to this string was found in the bounded function scope.";
+        result.status = instructionSeed
+            ? "The selected address was not an exact decoded, entry-reachable instruction in the bounded function scope."
+            : "No decoder-verified, entry-reachable reference to this string was found in the bounded function scope.";
         return result;
     }
     size_t work = 0, states = 0;
@@ -204,6 +322,46 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
             if (before[node] < 0) return after[node];
             return after[node] < 0 ? before[node] : std::min(before[node], after[node]);
         };
+        for (size_t n = 0; n < data.nodes.size(); ++n) {
+            if ((n & 63u) == 0 && stopped()) return result;
+            if (distanceTo(n) < 0) continue;
+            const auto& in = *data.nodes[n].instruction;
+            if (InstructionIsCall(in)) {
+                uint64_t target = 0;
+                const bool direct = directCall(in, target);
+                addLead(data, n, StringActionLeadRole::Call, direct
+                    ? "Decoded direct call on a bounded control-flow route to the anchor. Follow the callee or its other callers, then observe when this site executes. Call reachability does not prove runtime behavior."
+                    : "Decoded indirect call on a bounded control-flow route to the anchor. The runtime destination is unresolved; nearby names or stale direct-target metadata do not resolve it.", direct, target);
+                const auto setups = callSetups(data, n, arch, limits.maxInstructionDistance);
+                // Local setups are associated with this anchor only when the
+                // anchor itself participates, or is this exact selected call.
+                if (n == state.anchor || std::find(setups.begin(), setups.end(), state.anchor) != setups.end()) {
+                    for (size_t setup : setups) {
+                        const auto& input = *data.nodes[setup].instruction;
+                        const std::string evidence = input.mnemonic == "push"
+                            ? "An immediate is pushed before this call along a contiguous same-block route. It is a possible stack input, not a proved parameter, identifier or trigger. PUSH encoding may sign-extend its immediate; inspect the decoded width."
+                            : "A constant or static address is placed in a full register before this call with no later write to that register family in the bounded same-block route. Parameter use and calling convention are unproved.";
+                        addLead(data, setup, StringActionLeadRole::Argument, evidence, true, in.address);
+                        if (setup == state.anchor)
+                            addLead(data, setup, StringActionLeadRole::Reference,
+                                evidence + " This connects the selected setup to the nearby call, not to the named runtime behavior.", true, in.address);
+                    }
+                }
+            } else if (condition(in)) {
+                uint64_t target = 0;
+                const bool targetValid = in.flow.kind == FlowKind::ConditionalBranch && TryGetDirectTarget(in, target);
+                addLead(data, n, StringActionLeadRole::Condition,
+                    in.flow.kind == FlowKind::ConditionalBranch
+                        ? "Decoded conditional branch on a bounded route to the anchor. Inspect its comparison and observe both outcomes; the destination alone does not identify the desired behavior."
+                        : "Decoded comparison/test on a bounded route to the anchor. Its operands may reveal a selector or state check; no field meaning, accepted value or consuming branch is inferred.",
+                    targetValid, target);
+            } else if (scalarMemoryRead(in)) {
+                addLead(data, n, StringActionLeadRole::MemoryRead,
+                    "Decoder reports a non-stack scalar memory read on a bounded control-flow route to the anchor. "
+                    "Inspect this instruction while paused to locate the state it reads. Its runtime address, value, "
+                    "field meaning and relationship to any later test remain unproved; segment-relative reads also require the current thread context.");
+            }
+        }
         for (const auto& mutation : data.mutations) {
             const auto location = data.byVA.find(mutation.instructionVA);
             if (location == data.byVA.end()) continue;
@@ -216,8 +374,10 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
             candidate.producerVA = mutation.producerVA;
             candidate.producerVAValid = mutation.producerVAValid;
             candidate.instruction = mutation.instruction;
+            candidate.decoded = *data.nodes[location->second].instruction;
+            candidate.signatureContext = signatureContext(data, location->second);
             candidate.action = StringActionKindName(mutation.kind);
-            candidate.suggestedName = StringActionSuggestedName(stringText, mutation.kind);
+            candidate.suggestedName = instructionSeed ? std::string{} : StringActionSuggestedName(stringText, mutation.kind);
             const bool precedes = before[location->second] >= 0;
             candidate.confidence = (mutation.kind == StringActionKind::Write ? 0.36f : 0.78f) -
                 static_cast<float>(state.depth) * 0.12f - std::min(0.20f, distance * 0.003f) -
@@ -226,7 +386,7 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
             candidate.evidence = mutation.evidence + " A decoded control-flow path places this operation " +
                 (precedes ? "before" : "after") + " the route anchor (" + std::to_string(distance) +
                 " instruction edges, " + std::to_string(state.depth) + " direct-call hops). " +
-                "String proximity and call reachability do not prove field meaning or runtime execution.";
+                "Anchor proximity and call reachability do not prove field meaning or runtime execution.";
             candidate.path = state.path;
             if (mutation.producerVAValid)
                 candidate.path.push_back({mutation.producerVA, candidate.functionVA, "Arithmetic producer of the stored register value"});
@@ -260,7 +420,7 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
             if (entry == decoded[call.callee].byVA.end()) continue;
             auto path = state.path;
             path.push_back({data.nodes[call.source].instruction->address, data.graph->funcStart,
-                "Reachable direct call from the string's function neighborhood"});
+                "Reachable direct call from the anchor's function neighborhood"});
             path.push_back({decoded[call.callee].graph->funcStart, decoded[call.callee].graph->funcStart, "Decoded callee entry"});
             enqueue(call.callee, entry->second, std::move(path));
         }
@@ -279,9 +439,9 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
         if (a.confidence != b.confidence) return a.confidence > b.confidence;
         return std::tie(a.functionVA, a.instructionVA) < std::tie(b.functionVA, b.instructionVA);
     });
-    result.status = result.candidates.empty()
-        ? "No supported value-write candidate was found within the decoded call and instruction-distance scope."
-        : std::to_string(result.candidates.size()) + " candidate value changes linked to the string by decoded references and bounded call/control-flow paths.";
+    result.status = std::to_string(result.candidates.size()) + " candidate value changes and " +
+        std::to_string(result.leads.size()) + " navigation leads in bounded decoded call/control-flow paths. "
+        "Observe execution before treating a name, constant or nearby operation as a runtime control.";
     if (!result.complete) result.status += " Partial scope; review the limits.";
     return result;
 }
@@ -294,17 +454,19 @@ StringActionTraceResult BuildStringActionTrace(const BinaryFile& bin, IDisassemb
         (request.cancellation && request.cancellation->load(std::memory_order_acquire)); };
     StringActionTraceResult rejected;
     rejected.stringVA = request.stringVA; rejected.stringText = request.stringText.substr(0, 2048);
+    rejected.instructionSeed = request.instructionSeed;
     const auto stopped = [&] {
         if (!limits.cancelled()) return false;
-        rejected.cancelled = true; rejected.status = "String trace cancelled."; return true;
+        rejected.cancelled = true; rejected.status = "Behavior trace cancelled."; return true;
     };
     if (stopped()) return rejected;
     if (!ArchIsX86_32Or64(arch) || !request.xrefs ||
         request.functions.size() > limits.maxInputFunctions) {
-        rejected.status = "String action tracing requires x86/x64, a published reference index, and bounded function ownership.";
+        rejected.status = "Behavior tracing requires x86/x64, a published reference index, and bounded function ownership.";
         return rejected;
     }
-    const auto* sources = request.xrefs->sources(request.stringVA);
+    const std::vector<uint64_t> instructionSource{request.stringVA};
+    const auto* sources = request.instructionSeed ? &instructionSource : request.xrefs->sources(request.stringVA);
     if (!sources || sources->empty()) {
         rejected.status = "No indexed references to this string; the current index may not cover runtime-generated or indirect references.";
         return rejected;
@@ -432,7 +594,7 @@ StringActionTraceResult BuildStringActionTrace(const BinaryFile& bin, IDisassemb
         functions.push_back({std::move(graph)});
     }
     if (stopped()) return rejected;
-    auto result = TraceStringActions(functions, arch, request.stringVA, request.stringText, limits);
+    auto result = TraceStringActions(functions, arch, request.stringVA, request.stringText, limits, request.instructionSeed);
     if (result.cancelled) return result;
     if (ownershipLimited || !pending.empty())
         limitation(result, "Function/reference ownership, ambiguity or decode budget left additional scope uninspected.");

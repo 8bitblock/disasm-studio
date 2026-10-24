@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <bit>
 
 namespace ds {
 
@@ -43,7 +44,7 @@ static bool compileOperand(const std::string& tokIn, CondOperand& out) {
             baseTok = trim(inner.substr(0, op));
             uint64_t d = 0;
             if (!parseNumber(trim(inner.substr(op + 1)), d)) return false;
-            disp = (opc == '-') ? -(int64_t)d : (int64_t)d;
+            disp = std::bit_cast<int64_t>(opc == '-' ? uint64_t{0} - d : d);
         }
         // The base must itself be a number or register (no nested [ ]).
         CondOperand base;
@@ -86,7 +87,7 @@ static bool evalCompiledOperand(const CondOperand& o, const CondContext& ctx, ui
                 base = o.number;
             }
             if (!ctx.mem) return false;
-            out = ctx.mem((uint64_t)((int64_t)base + o.disp));
+            out = ctx.mem(base + static_cast<uint64_t>(o.disp));
             return true;
         }
     }

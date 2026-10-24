@@ -979,6 +979,67 @@ inline PatchSetImageResult BuildPatchSetImageForSelection(
     return result;
 }
 
+// Prepare an entire record-table change against the current image. Reuse one
+// verified pristine reconstruction instead of copying BinaryFile and comparing
+// two intermediate images. The returned differences are current -> desired,
+// including removals, disabled sets, and replacements of existing records.
+inline PatchSetImageResult BuildPatchSetTransitionImage(
+    const BinaryFile& binary,
+    const std::vector<PjPatch>& currentPatches,
+    const std::vector<PjPatchSet>& currentSets,
+    const std::vector<PjPatch>& desiredPatches,
+    const std::vector<PjPatchSet>& desiredSets,
+    bool* currentStateValidated = nullptr) {
+    PatchSetImageResult result;
+    if (currentStateValidated) *currentStateValidated = false;
+    std::vector<patched_image_detail::MappedPatchRecord> currentMapped;
+    std::vector<uint8_t> pristine;
+    if (!patched_image_detail::PreparePatchSetPristine(
+            binary, currentPatches, currentSets,
+            PatchSetImageSource::CurrentEnabledSets, result.currentPlan,
+            currentMapped, pristine, result))
+        return result;
+    if (currentStateValidated) *currentStateValidated = true;
+
+    result.desiredPlan = BuildPatchSetPlan(desiredPatches, desiredSets);
+    if (!result.desiredPlan.success) {
+        result.error = PatchSetImageError::InvalidPlan;
+        return result;
+    }
+    std::vector<patched_image_detail::MappedPatchRecord> desiredMapped;
+    const auto mask = patched_image_detail::ActiveMask(
+        desiredPatches.size(), result.desiredPlan);
+    if (!patched_image_detail::MapAndValidatePatchSetRecords(
+            binary, desiredPatches, mask, desiredMapped, result,
+            &result.desiredPlan))
+        return result;
+    for (const auto& record : desiredMapped) {
+        const PjPatch& patch = desiredPatches[record.index];
+        if (!std::equal(patch.orig.begin(), patch.orig.end(),
+                        pristine.begin() + static_cast<size_t>(record.fileOffset))) {
+            result.error = PatchSetImageError::OriginalBytesMismatch;
+            result.failedPatch = record.index;
+            result.failedAddress = patch.address;
+            return result;
+        }
+    }
+    if (!patched_image_detail::ComposePatchSetSelection(
+            binary, desiredPatches, desiredSets, {}, desiredMapped, pristine,
+            result.desiredPlan, result.image, result))
+        return result;
+    patched_image_detail::BuildPatchSetDiffSpans(
+        binary, binary.bytes(), result.image, result.changes,
+        result.changedByteCount, result.changesTruncated, result);
+    if (result.error != PatchSetImageError::None) {
+        result.image.clear();
+        return result;
+    }
+    result.success = true;
+    result.failedPatch = std::numeric_limits<size_t>::max();
+    result.failedAddress = 0;
+    return result;
+}
+
 // Compare two selections against one verified pristine reconstruction. Neither
 // selection mutates BinaryFile, and the result remains meaningful when the
 // caller's current enabled state is neither the left nor the right selection.

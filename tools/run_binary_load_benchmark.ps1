@@ -13,7 +13,8 @@ $taskRoot = Split-Path -Parent $PSScriptRoot
 if (!$SourceRoot) { $SourceRoot = Join-Path $taskRoot 'src' }
 $SourceRoot = (Resolve-Path -LiteralPath $SourceRoot).Path
 if (!$OutputRoot) {
-    $OutputRoot = Join-Path ([IO.Path]::GetTempPath()) ('ds_load_benchmark_' + [guid]::NewGuid().ToString('N'))
+    $runId = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '-' + [Guid]::NewGuid().ToString('N')
+    $OutputRoot = Join-Path (Join-Path $taskRoot 'build\Tests\binary-load-benchmark') $runId
 }
 [IO.Directory]::CreateDirectory($OutputRoot) | Out-Null
 $OutputRoot = (Resolve-Path -LiteralPath $OutputRoot).Path

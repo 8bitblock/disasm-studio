@@ -27,6 +27,7 @@ int main() {
     using namespace ds;
     DbgSnapshot snap;
     snap.state = DbgState::Paused;
+    snap.registersValid = true;
     snap.pid = 123; snap.sessionGeneration = 4;
     snap.activeTid = 456; snap.tid = 999; // displayed thread must win over event thread
     snap.regs.rip = 0x1040; snap.regs.rsp = 0x8000; snap.regs.rbp = 0x8100;

@@ -9,6 +9,8 @@ namespace ds {
 // Projects tab: backed by the on-disk recents index (LoadRecents). Lists real
 // recent targets, opens them, and shows the live project's analysis summary.
 class ProjectsTab final : public ITab {
+    friend struct ProjectsUiFixtureAccess;
+    friend struct AnalysisCaptureUiFixtureAccess;
 public:
     const char* name() const override { return "Projects"; }
     void render(AppContext& ctx) override;

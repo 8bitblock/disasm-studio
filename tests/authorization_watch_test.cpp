@@ -1,3 +1,4 @@
+#include "fixtures/software_breakpoint_fixture.h"
 #include "Core/AuthorizationWatch.h"
 #include "Core/CodeByteSignatureBuilder.h"
 #include "Core/NetworkObservation.h"
@@ -19,6 +20,21 @@
 #endif
 
 using namespace ds;
+
+#include <cstdlib>
+#include <new>
+static thread_local long preparationAllocation=-1;
+void* operator new(std::size_t count) {
+    if(preparationAllocation==0){preparationAllocation=-1;throw std::bad_alloc();}
+    if(preparationAllocation>0)--preparationAllocation;
+    if(void* value=std::malloc(count?count:1))return value;throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept {std::free(value);}
+void operator delete(void* value,std::size_t) noexcept {std::free(value);}
+void* operator new[](std::size_t count) {return ::operator new(count);}
+void operator delete[](void* value) noexcept {std::free(value);}
+void operator delete[](void* value,std::size_t) noexcept {std::free(value);}
+
 
 namespace {
 
@@ -306,7 +322,7 @@ static bool waitForAuthorizationSourceRejection(Debugger& debugger,
 }
 
 static bool continueToRejectedLoaderStop(Debugger& debugger, int timeoutMs) {
-    debugger.cont();
+    debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
     const ULONGLONG deadline = GetTickCount64() +
                                static_cast<ULONGLONG>(timeoutMs);
     do {
@@ -444,8 +460,8 @@ static void runLiveDebuggerIntegration() {
     std::snprintf(conditionText, sizeof(conditionText), "rip == 0x%llX",
                   static_cast<unsigned long long>(sharedMutationRuntimeVa));
     const std::string sharedCondition = conditionText;
-    assert(debugger.addBreakpoint(sharedMutationRuntimeVa, sharedCondition));
-    debugger.cont();
+    assert(ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,{},[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{sharedMutationRuntimeVa} ,sharedCondition); })));
+    debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
 
     // The first shared hit rejects only stale Authorization semantics. The
     // analyst breakpoint still evaluates its condition and parks normally.
@@ -462,13 +478,13 @@ static void runLiveDebuggerIntegration() {
     // Continuing single-steps the safely restored modified call and re-arms the
     // user owner. A second stop proves its hit/condition/re-arm semantics remain
     // intact after the Authorization entry metadata was retired.
-    debugger.cont();
+    debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
     assert(waitForUserBreakpointStop(debugger, sharedMutationRuntimeVa, 2,
                                      sharedCondition, 5000));
     sharedStopped = debugger.authorizationWatchSnapshot();
     assert(sharedStopped.events.empty());
     assert(sharedStopped.coverage.hitSignatureMismatches == 2);
-    debugger.cont();
+    debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, debugger.snapshot().pauseIdentity()});
 
     assert(waitForAuthorizationEvents(debugger, 6, 5000));
     const AuthorizationWatchSnapshot observed =
@@ -505,7 +521,36 @@ static void runLiveDebuggerIntegration() {
 }
 #endif
 
+
+static void testAtomicWatchReplacement() {
+    AuthorizationWatchPlan plan;plan.documentIdentity=std::string(80,'d');plan.imagePath=std::string(100,'p');plan.documentId=3;plan.documentImageGeneration=5;
+    plan.expectedModule={0x1000,0x1000,std::string(60,'n'),std::string(100,'m'),7};
+    for(uint64_t offset:{1,4,8,12}) {AuthorizationWatchSite site;site.moduleRva=offset;site.label=std::string(80,'s');plan.sites.push_back(std::move(site));}
+    const AttachedModuleIdentity first{0x1000,0x1000,"original",std::string(80,'o'),3};
+    const AttachedModuleIdentity next{0x2000,0x1000,std::string(70,'n'),std::string(80,'p'),5};
+    size_t prepareFailures=0,bindFailures=0;bool prepared=false,bound=false;
+    for(long point=0;point<96;++point) {
+        AuthorizationWatch watch;const auto generation=watch.prepare(plan);assert(watch.bindTarget(generation,{17,19},first));
+        const auto before=watch.snapshot();preparationAllocation=point;
+        try {watch.prepare(plan);preparationAllocation=-1;prepared=true;break;}
+        catch(const std::bad_alloc&){preparationAllocation=-1;++prepareFailures;}
+        const auto after=watch.snapshot();assert(after.generation==before.generation && after.revision==before.revision && after.active==before.active &&
+            after.documentIdentity==before.documentIdentity && after.imagePath==before.imagePath && after.boundModule.loadGeneration==before.boundModule.loadGeneration &&
+            after.coverage.requestedSites==before.coverage.requestedSites && watch.pendingSites(generation).size()==4);
+    }
+    for(long point=0;point<96;++point) {
+        AuthorizationWatch watch;const auto generation=watch.prepare(plan);assert(watch.bindTarget(generation,{17,19},first));
+        const auto before=watch.snapshot();preparationAllocation=point;
+        try {assert(watch.bindTarget(generation,{17,19},next));preparationAllocation=-1;bound=true;break;}
+        catch(const std::bad_alloc&){preparationAllocation=-1;++bindFailures;}
+        const auto after=watch.snapshot();assert(after.generation==before.generation && after.revision==before.revision &&
+            after.boundModule.base==before.boundModule.base && after.boundModule.path==before.boundModule.path && after.boundModule.loadGeneration==before.boundModule.loadGeneration &&
+            watch.pendingSites(generation).front().runtimeVa==first.base+1);
+    }
+    assert(prepared && bound && prepareFailures>=4 && bindFailures>=4);
+}
 int main() {
+    testAtomicWatchReplacement();
     // Launch evidence requires exact backing-file identity before it asks for a
     // single bounded content chunk. Content is then compared byte-for-byte; no
     // pathname or digest can authorize a different file.

@@ -10,6 +10,8 @@
 //   .\project_roundtrip_test.exe
 //
 #include "Core/Project.h"
+#include "Core/ProjectCodec.h"
+#include "Core/AtomicFile.h"
 #include "Core/PatchSet.h"
 #include "Core/Json.h"
 #include "Disasm/Assembler.h"
@@ -23,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ds;
@@ -68,7 +71,69 @@ private:
     std::string old_;
 };
 
+static void checkSchemaMigrations() {
+    using namespace ds::project_codec;
+    // Every historical version migrates independently of the domain decoders.
+    // Preserve >2^53 coordinates, implicit Ungrouped membership, and sparse raw
+    // decoder settings; applying migration again must be an exact fixed point.
+    for (int version = 1; version <= 6; ++version) {
+        const std::string text = "{\"version\":" + std::to_string(version) +
+            R"(,"lastCursor":"0xFEDCBA9876543210","rawMapping":{"base":"0x0","entry":"0x0","riscvCompressed":false},"patches":[{"a":"0x10","orig":"90","bytes":"CC")" +
+            (version >= 4 ? R"(,"set":"0x0"})" : "}") + "]}";
+        json::Value document;
+        CHECK(json::Parse(text, document));
+        SchemaVersion source;
+        CHECK(MigrateToCurrentSchema(document, source));
+        CHECK(static_cast<int>(source) == version);
+        CHECK(document.getInt("version") == static_cast<int>(kCurrentSchema));
+        CHECK(document.getBool("lastCursorValid"));
+        CHECK(document.find("patches")->arr.front().getStr("set") == "0x0");
+        CHECK(document.find("rawMapping")->getInt("featureBits", -1) == 0);
+        const std::string normalized = json::Dump(document);
+        CHECK(MigrateToCurrentSchema(document, source) && source == kCurrentSchema);
+        CHECK(json::Dump(document) == normalized);
+        ProjectState state;
+        CHECK(DeserializeProject(text, state));
+        CHECK(state.lastCursor == 0xFEDCBA9876543210ull && state.lastCursorValid);
+        CHECK(state.patches.size() == 1 && state.patches.front().patchSetId == 0);
+        CHECK(!state.rawRiscvCompressed && state.rawDecoderFeatureBits == 0);
+        const std::string canonical = SerializeProject(state);
+        ProjectState reread;
+        CHECK(DeserializeProject(canonical, reread) && SerializeProject(reread) == canonical);
+    }
+
+    ProjectState legacy;
+    CHECK(DeserializeProject(R"({"lastCursor":"0x0","lastCursorValid":true})", legacy));
+    CHECK(legacy.lastCursorValid && legacy.lastCursor == 0);
+    CHECK(DeserializeProject(R"({"version":1,"lastCursor":"0x123","lastCursorValid":false})", legacy));
+    CHECK(!legacy.lastCursorValid);
+    // Older readers ignored unknown membership. Migration must preserve that
+    // behavior rather than reinterpret a modern-looking extension as authority.
+    CHECK(DeserializeProject(R"({"version":3,"patches":[{"a":"0x10","orig":"90","bytes":"CC","set":true}]})", legacy));
+    CHECK(legacy.patches.size() == 1 && legacy.patches.front().patchSetId == 0);
+
+    ProjectState sentinel;
+    sentinel.hash = 0x987;
+    sentinel.names[0x55] = "preserved";
+    const std::string saved = SerializeProject(sentinel);
+    for (const char* malformed : {
+        R"({"version":3,"patchSets":[]})",
+        R"({"version":4,"gmlBreakpoints":[]})",
+        R"({"version":4,"gmlWatches":[]})",
+        R"({"version":5,"valueAnnotations":[]})",
+        R"({"version":7})",
+        R"({"version":3.5})",
+        R"({"version":4,"patches":[{"a":"0x10","orig":"90","bytes":"CC"}]})",
+        R"({"version":6,"names":[{"a":"0x123","v":"new"}],"patches":[{"a":"0x10","orig":"90","bytes":"CC","set":"0x999"}]})",
+        R"({"version":3,"rawMapping":{"base":"0x0","entry":"0x0","featureBits":0,"riscvCompressed":true}})"
+    }) {
+        CHECK(!DeserializeProject(malformed, sentinel));
+        CHECK(SerializeProject(sentinel) == saved);
+    }
+}
+
 int main() {
+    checkSchemaMigrations();
     // Notes share the parser's encoded-token budget, rather than an unrelated
     // raw-text cap. The exact boundary must survive a real project round trip.
     {
@@ -159,7 +224,7 @@ int main() {
                                     "breakpoint.hit", "{\"tid\":7}", "2026-06-12T00:00:00Z" });
 
     std::string text = SerializeProject(st);
-    CHECK(text.find("\"version\": 5") != std::string::npos);
+    CHECK(text.find("\"version\": 6") != std::string::npos);
     CHECK(text.find("\"featureBits\": 14") != std::string::npos);
     ProjectState rt;
     CHECK(DeserializeProject(text, rt));
@@ -470,7 +535,7 @@ int main() {
     ProjectState sparseV4;
     CHECK(DeserializeProject("{\"version\":4}", sparseV4));
     CHECK(sparseV4.patchSets.empty() && sparseV4.patches.empty());
-    CHECK(!DeserializeProject("{\"version\":6}", rejected));
+    CHECK(!DeserializeProject("{\"version\":7}", rejected));
     CHECK(!DeserializeProject("{\"version\":3.5}", rejected));
     CHECK(!DeserializeProject("{\"version\":3,\"functionOverrides\":[{\"a\":\"0x0\",\"action\":\"define\",\"size\":\"0x0\"}]}", rejected));
     CHECK(!DeserializeProject("{\"version\":3,\"functionOverrides\":[{\"a\":\"0xFFFFFFFFFFFFFFFF\",\"action\":\"define\",\"size\":\"0x2\"}]}", rejected));
@@ -665,6 +730,46 @@ int main() {
     {
         ScopedProjectsDir projectsDir;
         CHECK(projectsDir.set(persistenceRoot));
+
+        // Carryover installs a new hash only. Existing primary, backup-only and
+        // malformed projects must all survive unchanged, including two saves
+        // racing to install the same output hash.
+        {
+            CHECK(projectsDir.set(persistenceRoot / "carryover"));
+            ProjectState carried;
+            carried.hash = 0xCA770001;
+            carried.notes = "carried annotations";
+            CHECK(SaveProjectIfAbsentDetailed(carried).saved);
+            carried.notes = "must not replace existing annotations";
+            CHECK(!SaveProjectIfAbsentDetailed(carried).saved);
+            ProjectState original;
+            CHECK(LoadProject(carried.hash, original));
+            CHECK(original.notes == "carried annotations");
+            const fs::path carriedPath = ProjectPathForHash(carried.hash);
+            CHECK(!atomic_file::Write(carriedPath, "must not overwrite", false));
+            CHECK(LoadProject(carried.hash, original));
+            CHECK(original.notes == "carried annotations");
+            fs::rename(carriedPath, carriedPath.string() + ".bak");
+            CHECK(!SaveProjectIfAbsentDetailed(carried).saved);
+            CHECK(!fs::exists(carriedPath));
+            CHECK(LoadProject(carried.hash, original));
+            CHECK(original.notes == "carried annotations");
+            { std::ofstream broken(carriedPath); broken << "malformed but owned"; }
+            CHECK(!SaveProjectIfAbsentDetailed(carried).saved);
+            std::ifstream existing(carriedPath);
+            const std::string retained((std::istreambuf_iterator<char>(existing)), {});
+            CHECK(retained == "malformed but owned");
+
+            carried.hash = 0xCA770002;
+            ProjectSaveResult first, second;
+            std::thread a([&] { first = SaveProjectIfAbsentDetailed(carried); });
+            std::thread b([&] { second = SaveProjectIfAbsentDetailed(carried); });
+            a.join(); b.join();
+            CHECK(first.saved != second.saved);
+            CHECK(LoadProject(carried.hash, original));
+            CHECK(original.notes == carried.notes);
+            CHECK(projectsDir.set(persistenceRoot));
+        }
 
         // Exercise the real atomic save/load path for the JSON-token boundary,
         // not only the pure serializer.  The persisted representation is split,
@@ -897,6 +1002,9 @@ int main() {
     // Persist exact values, VA zero and signed enum values without JSON doubles.
     {
         ProjectState typed;
+        typed.hash = 0xA7707A7100000001ull;
+        typed.names[0] = "ReadPlayer";
+        typed.names[UINT64_MAX] = "ReadOtherPlayer";
         TypeDefinition integer; integer.id = 0xFEDCBA9876543210ull; integer.name = "i64";
         integer.sizeBytes = 8; integer.signedValue = true;
         TypeDefinition record; record.id = 2; record.name = "Player";
@@ -910,6 +1018,14 @@ int main() {
         signature.callingConvention = "Win64"; signature.parameters = { {1, "player", 2, 0} };
         typed.typeRegistry.types = { integer, record, enumeration, signature };
         typed.typeRegistry.applications = { {0, 2, "player"} };
+        typed.typeRegistry.bindings = {{1, UINT64_MAX - 32, TypeBindingKind::StackLocal, "rbp:-16", 2, "scoped_player", UINT64_MAX - 16, true},
+            {2, 0, TypeBindingKind::Signature, "signature", 4, "check", 0, false}};
+        typed.typeRegistry.functions = { {0, 4}, {UINT64_MAX, 4} };
+        typed.typeRegistry.variables = {
+            {0, TypeVariableKind::EntryRegister, "rcx", 0, integer.id, "entryValue"},
+            {UINT64_MAX, TypeVariableKind::FrameRelative, "", INT64_MIN, integer.id, "savedValue"},
+            {UINT64_MAX, TypeVariableKind::StackRelative, "", INT64_MAX - 7, integer.id, "stackValue"}
+        };
         CHECK(typed.hasContent());
         const std::string serialized = SerializeProject(typed);
         ProjectState restored;
@@ -921,8 +1037,63 @@ int main() {
         CHECK(restored.typeRegistry.types[2].enumValues[1].value == INT64_MAX);
         CHECK(restored.typeRegistry.types[3].callingConvention == "Win64");
         CHECK(restored.typeRegistry.applications.size() == 1 && restored.typeRegistry.applications[0].address == 0);
+        CHECK(restored.typeRegistry.bindings.size() == 2 && restored.typeRegistry.bindings[0].definitionValid);
+        CHECK(restored.typeRegistry.bindings[0].definitionVA == UINT64_MAX - 16);
+        CHECK(restored.typeRegistry.bindings[1].functionVA == 0);
+        CHECK(TypeRegistryDigest(restored.typeRegistry) == TypeRegistryDigest(typed.typeRegistry));
+        CHECK(restored.typeRegistry.functions.size() == 2 && restored.typeRegistry.functions[0].address == 0);
+        CHECK(restored.typeRegistry.functions[1].address == UINT64_MAX && restored.typeRegistry.functions[1].typeId == 4);
+        CHECK(restored.typeRegistry.variables.size() == 3);
+        CHECK(restored.typeRegistry.variables[0].kind == TypeVariableKind::EntryRegister &&
+              restored.typeRegistry.variables[0].registerName == "rcx" && restored.typeRegistry.variables[0].typeId == integer.id);
+        CHECK(restored.typeRegistry.variables[1].functionAddress == UINT64_MAX && restored.typeRegistry.variables[1].offset == INT64_MIN);
+        CHECK(restored.typeRegistry.variables[2].kind == TypeVariableKind::StackRelative && restored.typeRegistry.variables[2].offset == INT64_MAX - 7);
+        CHECK(TypeRegistryDigest(restored.typeRegistry) == TypeRegistryDigest(typed.typeRegistry));
         CHECK(restored.dataOverrides.empty() && restored.patches.empty());
         CHECK(SerializeProject(restored) == serialized);
+
+        // Multi-session knowledge survives the actual flushed/atomic disk
+        // writer and backup reader, including edits to a shared definition.
+        const fs::path typedRoot = persistenceRoot / "typed-annotations";
+        fsError.clear();
+        fs::create_directories(typedRoot, fsError);
+        CHECK(!fsError);
+        {
+            ScopedProjectsDir projectsDir;
+            CHECK(projectsDir.set(typedRoot));
+            const auto firstSave = SaveProjectDetailed(typed);
+            CHECK(firstSave.saved && firstSave.sidecarWritten && firstSave.error.empty());
+            ProjectState reopened;
+            CHECK(LoadProject(typed.hash, reopened));
+            CHECK(reopened.names == typed.names);
+            CHECK(TypeRegistryDigest(reopened.typeRegistry) == TypeRegistryDigest(typed.typeRegistry));
+            CHECK(reopened.typeRegistry.variables[1].offset == INT64_MIN &&
+                  reopened.typeRegistry.functions[1].address == UINT64_MAX);
+
+            const uint64_t original = TypeRegistryDigest(typed.typeRegistry);
+            reopened.names[0] = "ReadHealth";
+            FindType(reopened.typeRegistry, 2)->fields[0].name = "hitPoints";
+            reopened.typeRegistry.variables[1].name = "savedHealth";
+            const uint64_t edited = TypeRegistryDigest(reopened.typeRegistry);
+            CHECK(edited != original);
+            CHECK(SaveProject(reopened));
+            ProjectState editedReopened;
+            CHECK(LoadProject(typed.hash, editedReopened));
+            CHECK(editedReopened.names.at(0) == "ReadHealth" &&
+                  TypeRegistryDigest(editedReopened.typeRegistry) == edited);
+            CHECK(FindField(editedReopened.typeRegistry, record.fields[0].id)->name == "hitPoints");
+
+            // An interrupted/corrupted next session can still recover the
+            // previous complete annotation registry; no partial binding leaks.
+            { std::ofstream corrupt(ProjectPathForHash(typed.hash), std::ios::binary | std::ios::trunc); corrupt << "{"; }
+            ProjectState recovered;
+            const auto recovery = LoadProjectDetailed(typed.hash, recovered);
+            CHECK(recovery.loaded && recovery.recoveredFromBackup());
+            CHECK(recovered.names == typed.names && TypeRegistryDigest(recovered.typeRegistry) == original);
+        }
+        fsError.clear();
+        fs::remove_all(persistenceRoot, fsError);
+        CHECK(!fsError);
 
         json::Value tree;
         CHECK(json::Parse(serialized, tree));
@@ -934,11 +1105,140 @@ int main() {
         tree.find("typeRegistry")->find("types")->arr[2].find("enumValues")->arr[0].set("value", json::Value::Num(1));
         CHECK(!DeserializeProject(json::Dump(tree), restored));
         CHECK(json::Parse(serialized, tree));
-        tree.find("typeRegistry")->set("version", json::Value::Int(2));
+        tree.find("typeRegistry")->set("version", json::Value::Int(3));
         CHECK(!DeserializeProject(json::Dump(tree), restored));
+        auto rejectsTypeMutation = [&](auto mutation) {
+            CHECK(json::Parse(serialized, tree));
+            mutation(*tree.find("typeRegistry"));
+            restored.name = "unchanged";
+            const uint64_t before = TypeRegistryDigest(restored.typeRegistry);
+            CHECK(!DeserializeProject(json::Dump(tree), restored));
+            CHECK(restored.name == "unchanged" && TypeRegistryDigest(restored.typeRegistry) == before);
+        };
+        rejectsTypeMutation([](auto& types) { types.find("functions")->arr[0].set("typeId", json::Value::Str("0x2")); });
+        rejectsTypeMutation([](auto& types) { types.find("functions")->arr.push_back(types.find("functions")->arr[0]); });
+        rejectsTypeMutation([](auto& types) { types.find("functions")->arr[0].set("address", json::Value::Num(0)); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[0].set("functionAddress", json::Value::Num(0)); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[0].set("kind", json::Value::Str("TimelessRegister")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[0].set("registerName", json::Value::Str("ecx")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("offset", json::Value::Num(-8)); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("offset", json::Value::Str("-9223372036854775809")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("offset", json::Value::Str("9223372036854775807")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("offset", json::Value::Str("8junk")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("typeId", json::Value::Str("0x999")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("name", json::Value::Str("bad;name")); });
+        rejectsTypeMutation([](auto& types) { types.find("variables")->arr[1].set("name", json::Value::Str("player")); });
+        rejectsTypeMutation([](auto& types) { types.set("variables", json::Value::Null()); });
+        rejectsTypeMutation([](auto& types) { types.set("version", json::Value::Int(1)); });
+        rejectsTypeMutation([](auto& types) {
+            auto& members = types.obj;
+            std::erase_if(members, [](const auto& item) { return item.first == "functions"; });
+        });
+
+        // Existing v1 registries remain readable; they did not contain scoped
+        // bindings. Re-saving upgrades only the nested registry version.
+        CHECK(json::Parse(serialized, tree));
+        auto& legacyRegistry = *tree.find("typeRegistry");
+        legacyRegistry.set("version", json::Value::Int(1));
+        std::erase_if(legacyRegistry.obj, [](const auto& item) { return item.first == "functions" || item.first == "variables"; });
+        CHECK(DeserializeProject(json::Dump(tree), restored));
+        CHECK(restored.typeRegistry.types.size() == 4 && restored.typeRegistry.applications.size() == 1);
+        CHECK(restored.typeRegistry.functions.empty() && restored.typeRegistry.variables.empty());
+        CHECK(json::Parse(SerializeProject(restored), tree));
+        CHECK(tree.find("typeRegistry")->find("version")->num == 2);
         CHECK(DeserializeProject("{\"version\":1}", restored) && restored.typeRegistry.empty());
         typed.reset();
         CHECK(typed.typeRegistry.empty() && !typed.hasContent());
+    }
+
+    // Scoped value aliases survive independently of current analysis. Exact
+    // anchors, including VA zero and high bits, are durable; transient IR ids
+    // and an automatic "active" state never enter the project format.
+    {
+        ProjectState annotated;
+        annotated.hash = 0xFEDCBA9876543210ull;
+        ValueAnnotation first;
+        first.name = "health";
+        first.anchor.functionVA = 0;
+        first.anchor.definitionVA = 0;
+        first.anchor.definitionValid = true;
+        first.anchor.storage = "rax";
+        first.anchor.widthBits = 32;
+        first.anchor.fingerprint = 0xF123456789ABCDEFull;
+        ValueAnnotation reused = first;
+        reused.anchor.definitionVA = 0x123456789ABCDEFull;
+        reused.anchor.fingerprint = 0xF123456789ABCDEEull;
+        ValueAnnotation parameter = first;
+        parameter.name = "player";
+        parameter.anchor.kind = ValueAnchorKind::EntryParameter;
+        parameter.anchor.definitionValid = false;
+        parameter.anchor.parameterOrdinal = 1;
+        parameter.anchor.storage = "rcx";
+        parameter.anchor.widthBits = 64;
+        annotated.valueAnnotations = {reused, parameter, first};
+        CHECK(annotated.hasContent());
+        const std::string serialized = SerializeProject(annotated);
+        CHECK(serialized.find("\"version\": 6") != std::string::npos);
+        CHECK(serialized.find("0xF123456789ABCDEF") != std::string::npos);
+        ProjectState restored;
+        CHECK(DeserializeProject(serialized, restored));
+        CHECK(restored.valueAnnotations.size() == 3);
+        CHECK(std::find(restored.valueAnnotations.begin(), restored.valueAnnotations.end(), first) !=
+              restored.valueAnnotations.end());
+        CHECK(std::find(restored.valueAnnotations.begin(), restored.valueAnnotations.end(), reused) !=
+              restored.valueAnnotations.end());
+        CHECK(std::find(restored.valueAnnotations.begin(), restored.valueAnnotations.end(), parameter) !=
+              restored.valueAnnotations.end());
+        CHECK(SerializeProject(restored) == serialized);
+        annotated.reset();
+        CHECK(annotated.valueAnnotations.empty() && !annotated.hasContent());
+        for (int version = 1; version <= 6; ++version) {
+            CHECK(DeserializeProject("{\"version\":" + std::to_string(version) + "}", restored));
+            CHECK(restored.valueAnnotations.empty());
+        }
+
+        auto rejectedAliasField = [&](const char* key, json::Value replacement) {
+            json::Value tree;
+            CHECK(json::Parse(serialized, tree));
+            tree.find("valueAnnotations")->arr[0].set(key, std::move(replacement));
+            restored.name = "unchanged";
+            CHECK(!DeserializeProject(json::Dump(tree), restored));
+            CHECK(restored.name == "unchanged");
+        };
+        rejectedAliasField("name", json::Value::Str("health + 1"));
+        rejectedAliasField("name", json::Value::Str("return"));
+        rejectedAliasField("name", json::Value::Str("True"));
+        rejectedAliasField("name", json::Value::Str("__asm"));
+        rejectedAliasField("name", json::Value::Str(std::string(65, 'x')));
+        rejectedAliasField("function", json::Value::Num(1));
+        rejectedAliasField("definition", json::Value::Str("0x10000000000000000"));
+        rejectedAliasField("fingerprint", json::Value::Str("0x0"));
+        rejectedAliasField("width", json::Value::Int(0));
+        rejectedAliasField("width", json::Value::Num(32.5));
+        rejectedAliasField("offset", json::Value::Int(512));
+        rejectedAliasField("arch", json::Value::Str("ARM"));
+        rejectedAliasField("kind", json::Value::Str("phi"));
+        rejectedAliasField("storage", json::Value::Str("RAX"));
+        rejectedAliasField("parameter", json::Value::Int(65));
+        json::Value tree;
+        CHECK(json::Parse(serialized, tree));
+        auto& aliases = tree.find("valueAnnotations")->arr;
+        aliases.push_back(aliases.front());
+        CHECK(!DeserializeProject(json::Dump(tree), restored));
+        CHECK(json::Parse(serialized, tree));
+        tree.set("version", json::Value::Int(5));
+        CHECK(!DeserializeProject(json::Dump(tree), restored));
+        CHECK(json::Parse(serialized, tree));
+        tree.find("valueAnnotations")->arr.resize(kMaxValueAnnotations + 1,
+                                                   tree.find("valueAnnotations")->arr.front());
+        CHECK(!DeserializeProject(json::Dump(tree), restored));
+        std::vector<ValueAnnotation> invalid = {first, first};
+        CHECK(!ValidateValueAnnotations(invalid));
+        invalid.resize(kMaxValueAnnotations + 1, first);
+        CHECK(!ValidateValueAnnotations(invalid));
+        CHECK(ValueAnnotationNameValid("player_health2"));
+        CHECK(!ValueAnnotationNameValid("2health"));
+        CHECK(!ValueAnnotationNameValid("_Internal"));
     }
 
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }

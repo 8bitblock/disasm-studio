@@ -1,6 +1,8 @@
 // Links the actual listing copy/signature actions against the isolated clipboard
 // configured by main. A read failure must leave the prior clipboard untouched.
-static void checkInstructionCopy(const std::string& path) {
+static void checkInstructionCopy(const std::string& path) { return ds::ListingUiFixtureAccess::checkInstructionCopy(path); }
+
+void ds::ListingUiFixtureAccess::checkInstructionCopy(const std::string& path) {
     Fixture f(path);
     CHECK(f.clickRow(kTarget, false));
     auto copyChord = [&](bool wildcard) {

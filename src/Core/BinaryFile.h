@@ -1,10 +1,9 @@
 #pragma once
 //
 // BinaryFile.h
-// Loads a file into memory and performs lightweight PE parsing so the
-// disassembler and views have section/entry-point context to work with.
+// Owns image bytes/revisions and adopts immutable format-parser metadata.
 //
-#include "AddressSpan.h"
+#include "BinaryImageMetadata.h"
 #include "OwnedImage.h"
 
 #include <array>
@@ -17,69 +16,7 @@
 
 namespace ds {
 
-struct JvmClassFile;
-struct GameMakerArchive;
-struct Instruction;
-struct DecoderConfig;
-
-struct Section {
-    std::string name;
-    uint64_t    virtualAddress = 0; // RVA
-    uint64_t    virtualSize    = 0;
-    uint64_t    rawOffset      = 0; // file offset of raw data
-    uint64_t    rawSize        = 0;
-    uint32_t    characteristics = 0;
-    bool        executable      = false;
-};
-
-// An authoritative analysis root recovered outside the normal executable
-// headers (for example a firmware reset vector, SEC/PEI entry, or option-ROM
-// initialization entry).  The loader keeps these with the mapped image so the
-// background FunctionAnalyzer can seed and name them without borrowing UI state.
-struct AnalysisLandmark {
-    uint64_t    address = 0;       // mapped VA, including valid VA 0
-    std::string name;              // stable symbol spelling
-    std::string evidence;          // concise detector evidence for UI/tooltips
-};
-
-enum class BinFormat { Unknown, PE32, PE32Plus, ELF, MachO, Raw, JavaClass, GameMakerArchive };
-
-// Stable failure categories let the shell distinguish an unreadable path from
-// a recognized-but-invalid format and offer Open as Raw only when that is an
-// informed analyst decision. `loadErrorText()` carries a concise diagnostic.
-enum class BinaryLoadError : uint8_t {
-    None = 0,
-    OpenFailed,
-    EmptyFile,
-    FileTooLarge,
-    ReadFailed,
-    AllocationFailed,
-    Cancelled,
-    UnsupportedMachine,
-    MalformedPE,
-    MalformedELF,
-    MalformedMachO,
-    MalformedJavaClass,
-    InvalidRawMapping,
-    MalformedGameMakerArchive,
-};
-
-// Normal structured loading intentionally admits a finite in-memory image.
-// DisasmStudio currently owns the complete file plus derived analysis state, so
-// accepting an arbitrarily large allocation would make a hostile header a
-// process-wide availability bug. The shell can also provide a cancellation
-// predicate; the reader checks it between bounded chunks.
-struct BinaryLoadOptions {
-    static constexpr uint64_t kDefaultMaxBytes = 1ull * 1024ull * 1024ull * 1024ull;
-    uint64_t maxBytes = kDefaultMaxBytes;
-    size_t readChunkBytes = 4ull * 1024ull * 1024ull;
-    std::function<bool()> cancelled;
-};
-
-// The CPU the image targets, recovered from the format header so the UI can
-// auto-pick the right disassembler arch (and so ELF/Mach-O ARM images route to
-// Capstone rather than defaulting to x86/x64 off the 32/64-bit class alone).
-enum class MachineArch { Unknown, X86, X64, ARM, THUMB, ARM64, MIPS, MIPS64, PPC, PPC64, RISCV, RISCV64, JVM, GML };
+struct ParsedBinaryImage;
 
 class BinaryFile {
 public:
@@ -92,15 +29,9 @@ public:
     // PE does not encode these distinctions, so its rows retain Unknown while
     // `isCode` continues to describe the mapped target section. ELF rows carry
     // the exact st_info/st_other classification recovered from the file.
-    enum class SymbolKind : uint8_t {
-        Unknown,
-        Function,
-        Object,
-        ThreadLocal,
-        IndirectFunction,
-    };
-    enum class SymbolBinding : uint8_t { Unknown, Local, Global, Weak, Unique };
-    enum class SymbolVisibility : uint8_t { Default, Internal, Hidden, Protected, Unknown };
+    using SymbolKind = ds::SymbolKind;
+    using SymbolBinding = ds::SymbolBinding;
+    using SymbolVisibility = ds::SymbolVisibility;
 
     bool        load(const std::string& path);
     bool        load(const std::string& path, const BinaryLoadOptions& options);
@@ -111,7 +42,7 @@ public:
                         const BinaryLoadOptions& options);
     // Load a PE image already MAPPED in a live process: `bytes` is a copy of the
     // module's in-memory image starting at runtime base `base` (section data sits at
-    // its RVA, not its file PointerToRawData), `name` labels it. Sets imageBase_ to
+    // its RVA, not its file PointerToRawData), `name` labels it. Sets metadata_->imageBase_ to
     // the real runtime base (so addresses are runtime VAs, no ASLR delta) and parses
     // the PE headers/sections/imports. A non-MZ buffer falls back to Raw@base;
     // recognized but malformed/unsupported MZ input is rejected.
@@ -122,53 +53,54 @@ public:
     BinaryLoadError             loadError() const { return loadError_; }
     const std::string&          loadErrorText() const { return loadErrorText_; }
     // True when the current image came from loadFromMemory (a live process mapping).
-    bool        isMappedImage() const { return mappedImage_; }
+    bool        isMappedImage() const { return metadata_->mappedImage_; }
     void        clear();
 
     const std::string&          path()       const { return path_; }
-    BinFormat                   format()      const { return format_; }
+    BinFormat                   format()      const { return metadata_->format_; }
     const char*                 formatName()  const;
-    MachineArch                 machine()     const { return machine_; }
-    bool                        is64Bit()     const { return is64_; }
+    MachineArch                 machine()     const { return metadata_->machine_; }
+    bool                        is64Bit()     const { return metadata_->is64_; }
     // Authoritative byte order of the selected structured image/slice. Current
     // ELF and Mach-O both preserve the selected image/slice byte order.
     // PE, JVM class executable payloads, and explicit Raw mappings report false.
-    bool                        bigEndian()   const { return bigEndian_; }
+    bool                        bigEndian()   const { return metadata_->bigEndian_; }
     // Decoder-relevant ELF header metadata. e_flags is authoritative for an
     // ELF image even when every optional ISA bit is clear; `present` keeps
     // that state distinct from non-ELF formats and Raw analyst settings.
-    struct ElfDecoderMetadata {
-        bool     present = false;
-        uint32_t flags = 0;
-        bool     riscvCompressed = false; // EF_RISCV_RVC
-        bool     mipsMicro = false;        // EF_MIPS_MICROMIPS
-    };
-    const ElfDecoderMetadata& elfDecoderMetadata() const { return elfDecoderMetadata_; }
-    uint16_t                    fileCharacteristics() const { return fileCharacteristics_; }
+    using ElfDecoderMetadata = ds::ElfDecoderMetadata;
+    const ElfDecoderMetadata& elfDecoderMetadata() const { return metadata_->elfDecoderMetadata_; }
+    uint16_t                    fileCharacteristics() const { return metadata_->fileCharacteristics_; }
     bool                        isDll() const {
-        return (format_ == BinFormat::PE32 || format_ == BinFormat::PE32Plus) &&
-               (fileCharacteristics_ & 0x2000u) != 0; // IMAGE_FILE_DLL
+        return (metadata_->format_ == BinFormat::PE32 || metadata_->format_ == BinFormat::PE32Plus) &&
+               (metadata_->fileCharacteristics_ & 0x2000u) != 0; // IMAGE_FILE_DLL
     }
-    uint64_t                    imageBase()   const { return imageBase_; }
-    uint64_t                    entryPoint()  const { return entryRVA_; }
+    uint64_t                    imageBase()   const { return metadata_->imageBase_; }
+    uint64_t                    entryPoint()  const { return metadata_->entryRVA_; }
     // entryPoint() retains its historical RVA return contract.  These helpers
     // distinguish a real entry at RVA/VA zero from "no entry" and are therefore
     // the preferred interface for raw firmware.
     bool                        hasEntryPoint() const {
-        if (!entryPointPresent_) return false;
+        if (!metadata_->entryPointPresent_) return false;
         uint64_t va = 0;
-        return CheckedAddressAdd(imageBase_, entryRVA_, va);
+        return CheckedAddressAdd(metadata_->imageBase_, metadata_->entryRVA_, va);
     }
-    bool                        rawEntryExplicit() const { return format_ == BinFormat::Raw && rawEntryExplicit_; }
+    bool                        rawEntryExplicit() const { return metadata_->format_ == BinFormat::Raw && metadata_->rawEntryExplicit_; }
     uint64_t                    entryPointVA() const {
         uint64_t va = 0;
-        return CheckedAddressAdd(imageBase_, entryRVA_, va) ? va : 0;
+        return CheckedAddressAdd(metadata_->imageBase_, metadata_->entryRVA_, va) ? va : 0;
     }
     const std::vector<uint8_t>& bytes()       const { return data_.bytes(); }
     // Constant-time, immutable byte ownership for exports/extraction. Later
     // checked image writes detach; closing/replacing this document is safe.
     std::shared_ptr<const std::vector<uint8_t>> ownedBytes() const { return data_.snapshot(); }
-    const std::vector<Section>& sections()    const { return sections_; }
+    // Capture on the image owner's thread (serialized with mutations). Includes
+    // mapping, sections, symbols, roots and immutable JVM/GML parse models, not
+    // just bytes. Workers may retain it after this object changes or is destroyed.
+    // Repeated captures share one frozen revision; the cache owns no image bytes.
+    std::shared_ptr<const BinaryFile> snapshot() const;
+    const std::vector<Section>& sections()    const { return metadata_->sections_; }
+    uint32_t                    mappedHeaderBytes() const { return metadata_->sizeOfHeaders_; }
 
     // Configure the analyst/detector-selected entry and additional named roots
     // for a Raw image.  Every accepted address must be backed by the mapping;
@@ -181,7 +113,7 @@ public:
     // and advances imageRevision so existing analysis cannot reuse old VAs.
     bool remapRaw(uint64_t base, uint64_t entryVA, bool entryExplicit,
                   std::vector<AnalysisLandmark> landmarks);
-    const std::vector<AnalysisLandmark>& analysisLandmarks() const { return analysisLandmarks_; }
+    const std::vector<AnalysisLandmark>& analysisLandmarks() const { return metadata_->analysisLandmarks_; }
 
     // Stable 64-bit content hash (FNV-1a) used as the persistence sidecar key.
     // Cached on first use (at load, before any patch) so writeImage() patches do
@@ -236,40 +168,38 @@ public:
     // candidate cannot leave a valid prefix of persisted patches applied.
     bool commitPatchedImage(std::vector<uint8_t>&& replacement);
 
+    // Preparation owns the allocation before a document publishes bytes,
+    // patch records and history together. Tokens belong to this exact image.
+    class PreparedPatchImage {
+        friend class BinaryFile;
+        OwnedImage image_;
+        const BinaryFile* owner_ = nullptr;
+        uint64_t revision_ = 0;
+    public:
+        PreparedPatchImage() = default;
+        PreparedPatchImage(PreparedPatchImage&&) noexcept = default;
+        PreparedPatchImage& operator=(PreparedPatchImage&&) noexcept = default;
+        PreparedPatchImage(const PreparedPatchImage&) = delete;
+        PreparedPatchImage& operator=(const PreparedPatchImage&) = delete;
+    };
+    bool preparePatchedImage(std::vector<uint8_t>&& replacement, PreparedPatchImage& prepared) const;
+    bool acceptsPreparedPatchedImage(const PreparedPatchImage& prepared) const noexcept;
+    bool commitPreparedPatchedImage(PreparedPatchImage&& prepared) noexcept;
+
     // The first executable section, if any (used as the default disasm target).
     const Section* firstCodeSection() const;
 
     // PE export directory (RVA + size), zero if none / not a PE.
-    uint32_t exportDirRVA()  const { return exportRVA_; }
-    uint32_t exportDirSize() const { return exportSize_; }
+    uint32_t exportDirRVA()  const { return metadata_->exportRVA_; }
+    uint32_t exportDirSize() const { return metadata_->exportSize_; }
 
     // Complete PE export-address table. There is one row per exported alias;
     // an ordinal-only slot has an empty name. Forwarders retain their textual
     // target (for example "KERNEL32.Sleep"), while local targets expose their
     // VA and whether the containing section is executable. Parsed once with
     // the image so consumers do not each grow a partial PE parser.
-    struct Export {
-        uint64_t    ordinal  = 0;
-        uint64_t    rva      = 0; // PE RVA; ELF/Mach-O absolute value (image base is zero)
-        uint64_t    va       = 0;
-        uint64_t    size     = 0; // exact ELF st_size when present
-        std::string name;
-        std::string forwarder;
-        bool        forwarded = false;
-        bool        mapped    = false;
-        bool        isCode    = false;
-        SymbolKind       kind       = SymbolKind::Unknown;
-        SymbolBinding    binding    = SymbolBinding::Unknown;
-        SymbolVisibility visibility = SymbolVisibility::Unknown;
-        bool        elfSymbol      = false;
-        bool        machoSymbol    = false;
-        bool        dynamicSymbol  = false; // originated in SHT_DYNSYM
-        uint16_t    elfVersionIndex = 0;
-        std::string elfVersion;
-        bool        elfVersionHidden = false;
-        bool        elfVersionDefined = false;
-    };
-    const std::vector<Export>& exports() const { return exports_; }
+    using Export = ds::Export;
+    const std::vector<Export>& exports() const { return metadata_->exports_; }
 
     // One leaf of the PE resource directory (data directory [2]). The directory
     // is a three-level tree Type -> Name/ID -> Language; a leaf carries a data
@@ -279,169 +209,45 @@ public:
     // set. `va` is imageBase + dataRVA (for cross-view navigation); `fileOffset`
     // is the backing offset into bytes() when `mapped`. Parsed once with the
     // image, bounded like the export table so a hostile tree cannot spin/allocate.
-    struct Resource {
-        uint32_t    typeId    = 0;   // RT_* when < 0x1000 and not typeNamed
-        uint32_t    nameId    = 0;
-        uint32_t    langId    = 0;   // LANGID
-        std::string typeName;        // decoded string type (when typeNamed)
-        std::string name;            // decoded string name (when nameNamed)
-        uint32_t    dataRVA   = 0;
-        uint32_t    dataSize  = 0;
-        uint32_t    codePage  = 0;
-        uint64_t    va        = 0;   // imageBase + dataRVA (0 if it would overflow)
-        uint64_t    fileOffset= 0;   // index into bytes() when mapped
-        bool        mapped    = false;
-        bool        typeNamed = false;
-        bool        nameNamed = false;
-    };
-    const std::vector<Resource>& resources() const { return resources_; }
+    using Resource = ds::Resource;
+    const std::vector<Resource>& resources() const { return metadata_->resources_; }
     // PE resource directory (RVA + size), zero if none / not a PE.
-    uint32_t resourceDirRVA()  const { return resourceRVA_; }
-    uint32_t resourceDirSize() const { return resourceSize_; }
+    uint32_t resourceDirRVA()  const { return metadata_->resourceRVA_; }
+    uint32_t resourceDirSize() const { return metadata_->resourceSize_; }
 
     // PE TLS directory (data directory [9]). The directory stores VAs rather
     // than RVAs, including the callback-table pointer. A present-but-malformed
     // directory remains visible through `present`, while `directoryValid` and
     // the table flags make partial/hostile input explicit. Callback order is
     // preserved and capped; no consumer needs to walk target-controlled memory.
-    struct PeTlsInfo {
-        bool        present = false;
-        bool        directoryValid = false;
-        uint32_t    directoryRVA = 0;
-        uint32_t    directorySize = 0;
-        uint64_t    rawDataStartVA = 0;
-        uint64_t    rawDataEndVA = 0;
-        uint64_t    indexVA = 0;
-        uint64_t    callbackTableVA = 0;
-        uint32_t    zeroFillSize = 0;
-        uint32_t    characteristics = 0;
-        bool        rawDataRangeValid = false;
-        bool        callbackTableMapped = false;
-        bool        callbacksTerminated = false;
-        bool        callbacksTruncated = false;
-        std::vector<uint64_t> callbacks;
-    };
-    const PeTlsInfo& peTls() const { return peTls_; }
+    using PeTlsInfo = ds::PeTlsInfo;
+    const PeTlsInfo& peTls() const { return metadata_->peTls_; }
 
     // One symbol in an IMAGE_DELAYLOAD_DESCRIPTOR (data directory [13]).
     // Descriptor metadata is retained alongside its bounded symbol list so
     // tooling can distinguish delay-loading from the normal import table.
-    struct PeDelayImportSymbol {
-        uint64_t    iatVA = 0;
-        std::string name;
-        uint16_t    ordinal = 0;
-        bool        byOrdinal = false;
-    };
-    struct PeDelayImportDescriptor {
-        uint32_t    descriptorRVA = 0;
-        uint32_t    attributes = 0;
-        uint32_t    timestamp = 0;
-        std::string dll;
-        uint64_t    moduleHandleVA = 0;
-        uint64_t    iatVA = 0;
-        uint64_t    importNameTableVA = 0;
-        uint64_t    boundIatVA = 0;
-        uint64_t    unloadIatVA = 0;
-        bool        fieldsAreRVA = false;
-        bool        dllNameTerminated = false;
-        bool        descriptorValid = false;
-        bool        symbolsTerminated = false;
-        bool        symbolsTruncated = false;
-        std::vector<PeDelayImportSymbol> symbols;
-    };
-    const std::vector<PeDelayImportDescriptor>& delayImports() const { return delayImports_; }
+    using PeDelayImportSymbol = ds::PeDelayImportSymbol;
+    using PeDelayImportDescriptor = ds::PeDelayImportDescriptor;
+    const std::vector<PeDelayImportDescriptor>& delayImports() const { return metadata_->delayImports_; }
 
     // IMAGE_DEBUG_DIRECTORY records (data directory [6]). CodeView RSDS data
     // is decoded without depending on Win32 GUID types. The GUID bytes remain
     // authoritative; `codeViewGuid` is the conventional printable spelling.
-    struct PeDebugEntry {
-        uint32_t characteristics = 0;
-        uint32_t timestamp = 0;
-        uint16_t majorVersion = 0;
-        uint16_t minorVersion = 0;
-        uint32_t type = 0;
-        uint32_t dataSize = 0;
-        uint32_t dataRVA = 0;
-        uint32_t dataFileOffset = 0;
-        bool     payloadAvailable = false;
-        bool     payloadFileOffsetValid = false;
-        bool     codeViewRsds = false;
-        std::array<uint8_t, 16> codeViewGuidBytes{};
-        std::string codeViewGuid;
-        uint32_t codeViewAge = 0;
-        std::string pdbPath;
-        bool     pdbPathTerminated = false;
-    };
-    const std::vector<PeDebugEntry>& peDebugEntries() const { return peDebugEntries_; }
+    using PeDebugEntry = ds::PeDebugEntry;
+    const std::vector<PeDebugEntry>& peDebugEntries() const { return metadata_->peDebugEntries_; }
 
     // Security-relevant prefix fields from IMAGE_LOAD_CONFIG_DIRECTORY32/64
     // (data directory [10]). Presence bits distinguish an absent field in an
     // older/smaller structure from a present field whose value is zero.
-    struct PeLoadConfig {
-        bool     present = false;
-        bool     headerValid = false;
-        uint32_t directoryRVA = 0;
-        uint32_t directorySize = 0;
-        uint32_t declaredSize = 0;
-        uint32_t timestamp = 0;
-        uint16_t majorVersion = 0;
-        uint16_t minorVersion = 0;
-        uint16_t dependentLoadFlags = 0;
-        bool     dependentLoadFlagsPresent = false;
-        uint64_t securityCookieVA = 0;
-        bool     securityCookiePresent = false;
-        bool     securityCookieMapped = false;
-        uint64_t seHandlerTableVA = 0;
-        uint64_t seHandlerCount = 0;
-        bool     seHandlerTablePresent = false;
-        bool     seHandlerTableMapped = false;
-        uint64_t guardCfCheckFunctionVA = 0;
-        uint64_t guardCfDispatchFunctionVA = 0;
-        uint64_t guardCfFunctionTableVA = 0;
-        uint64_t guardCfFunctionCount = 0;
-        uint32_t guardFlags = 0;
-        bool     guardCfCheckPresent = false;
-        bool     guardCfDispatchPresent = false;
-        bool     guardCfTablePresent = false;
-        bool     guardFlagsPresent = false;
-        bool     guardCfCheckMapped = false;
-        bool     guardCfDispatchMapped = false;
-        bool     guardCfTableMapped = false;
-    };
-    const PeLoadConfig& peLoadConfig() const { return peLoadConfig_; }
+    using PeLoadConfig = ds::PeLoadConfig;
+    const PeLoadConfig& peLoadConfig() const { return metadata_->peLoadConfig_; }
 
     // Parsed x64 IMAGE_RUNTIME_FUNCTION_ENTRY plus its UNWIND_INFO prefix.
     // Raw 16-bit unwind-code slots are retained exactly (bounded globally),
     // allowing later UI/analysis decoders to interpret operation-specific
     // operand slots without reparsing untrusted image bytes.
-    struct PeRuntimeFunction {
-        uint32_t beginRVA = 0;
-        uint32_t endRVA = 0;
-        uint32_t unwindDataRVA = 0;
-        uint64_t beginVA = 0;
-        uint64_t endVA = 0;
-        bool     rangeValid = false;
-        bool     indirectEntry = false;
-        bool     unwindInfoValid = false;
-        uint8_t  unwindVersion = 0;
-        uint8_t  unwindFlags = 0;
-        uint8_t  prologSize = 0;
-        uint8_t  unwindCodeCount = 0;
-        uint8_t  frameRegister = 0;
-        uint8_t  frameOffset = 0;
-        std::vector<uint16_t> unwindCodeSlots;
-        bool     unwindCodesComplete = false;
-        uint32_t exceptionHandlerRVA = 0;
-        uint64_t exceptionHandlerVA = 0;
-        bool     exceptionHandlerPresent = false;
-        bool     exceptionHandlerMapped = false;
-        bool     chainedInfoPresent = false;
-        bool     chainedInfoValid = false;
-        uint32_t chainedBeginRVA = 0;
-        uint32_t chainedEndRVA = 0;
-        uint32_t chainedUnwindDataRVA = 0;
-    };
-    const std::vector<PeRuntimeFunction>& runtimeFunctions() const { return runtimeFunctions_; }
+    using PeRuntimeFunction = ds::PeRuntimeFunction;
+    const std::vector<PeRuntimeFunction>& runtimeFunctions() const { return metadata_->runtimeFunctions_; }
 
     // x64 PE exception directory (.pdata): the linker-emitted RUNTIME_FUNCTION
     // table, one [begin, end) VA range per function (chained-unwind continuation
@@ -453,279 +259,78 @@ public:
     // (installers, self-extractors, and Java launchers like launch4j/jpackage
     // stash payloads there — it has no VA, so vaToOffset never reaches it).
     // Zero for ELF/Mach-O/raw and for live mappings (rawOffset is an RVA there).
-    uint64_t overlayOffset() const { return overlayOffset_; }
-    uint64_t overlaySize()   const { return overlaySize_; }
-    bool     hasOverlay()    const { return overlaySize_ != 0; }
+    uint64_t overlayOffset() const { return metadata_->overlayOffset_; }
+    uint64_t overlaySize()   const { return metadata_->overlaySize_; }
+    bool     hasOverlay()    const { return metadata_->overlaySize_ != 0; }
 
     // PE security directory (data directory [4], the Authenticode certificate
     // table). Uniquely among directories its first field is a FILE OFFSET, not
     // an RVA — needed to carve a trailing cert off an appended-payload scan.
-    uint32_t securityDirOffset() const { return securityOff_; }
-    uint32_t securityDirSize()   const { return securitySize_; }
+    uint32_t securityDirOffset() const { return metadata_->securityOff_; }
+    uint32_t securityDirSize()   const { return metadata_->securitySize_; }
 
     // PE data directory [14] (CLR/COM descriptor). Nonzero RVA => .NET assembly.
-    uint32_t clrDirRVA() const { return clrRva_; }
-    uint32_t clrDirSize() const { return clrSize_; }
+    uint32_t clrDirRVA() const { return metadata_->clrRva_; }
+    uint32_t clrDirSize() const { return metadata_->clrSize_; }
 
     // Resolved PE imports and undefined ELF symbols. PE rows have a
     // concrete IAT slot. An ELF undefined symbol has no one-to-one address until
     // relocation/loader resolution, so addressKnown is false and iatVA remains 0.
-    struct Import {
-        uint64_t iatVA = 0;
-        std::string dll, name;
-        bool addressKnown = true;
-        SymbolKind       kind       = SymbolKind::Unknown;
-        SymbolBinding    binding    = SymbolBinding::Unknown;
-        SymbolVisibility visibility = SymbolVisibility::Unknown;
-        bool dynamicSymbol = false;
-        bool delayed = false;
-        bool machoSymbol = false;
-        uint16_t elfVersionIndex = 0;
-        std::string elfVersion;
-        bool elfVersionHidden = false;
-    };
-    const std::vector<Import>& imports() const { return imports_; }
+    using Import = ds::Import;
+    const std::vector<Import>& imports() const { return metadata_->imports_; }
     // PE base relocations as (VA, type) pairs (type = IMAGE_REL_BASED_*).
-    const std::vector<std::pair<uint64_t, int>>& relocations() const { return relocs_; }
+    const std::vector<std::pair<uint64_t, int>>& relocations() const { return metadata_->relocs_; }
 
     // Bounded ELF metadata. REL/RELA rows retain the encoded offset and an
     // explicit target-valid bit so a legitimate VA zero is never confused with
     // an unresolved target. ET_REL offsets are resolved through the same
     // synthetic per-section analysis addresses used by symbols and sections.
-    struct ElfRelocation {
-        uint64_t offset = 0;
-        uint64_t targetVA = 0;
-        uint64_t symbolValue = 0;
-        int64_t  addend = 0;
-        uint32_t type = 0;
-        uint32_t symbolIndex = 0;
-        std::string symbolName;
-        bool hasAddend = false;
-        bool targetValid = false;
-        bool targetMapped = false;
-        bool symbolValid = false;
-        bool symbolDefined = false;
-        bool pltRelated = false;
-        bool gotRelated = false;
-    };
-    struct ElfRelocationTable {
-        uint32_t sectionIndex = 0;
-        uint32_t targetSectionIndex = 0;
-        uint32_t symbolTableSectionIndex = 0;
-        std::string name;
-        uint64_t declaredEntries = 0;
-        uint64_t parsedEntries = 0;
-        bool hasAddends = false;
-        bool valid = false;
-        bool complete = false;
-        bool truncated = false;
-        std::vector<ElfRelocation> entries;
-    };
-    const std::vector<ElfRelocationTable>& elfRelocationTables() const { return elfRelocationTables_; }
-    bool elfRelocationsTruncated() const { return elfRelocationsTruncated_; }
+    using ElfRelocation = ds::ElfRelocation;
+    using ElfRelocationTable = ds::ElfRelocationTable;
+    const std::vector<ElfRelocationTable>& elfRelocationTables() const { return metadata_->elfRelocationTables_; }
+    bool elfRelocationsTruncated() const { return metadata_->elfRelocationsTruncated_; }
 
-    enum class ElfLinkageKind : uint8_t { Plt, Got, GotPlt };
-    struct ElfLinkageSlot {
-        uint64_t address = 0;
-        bool addressValid = false;
-        bool mapped = false;
-        bool relocationValid = false;
-        uint32_t relocationTableIndex = 0;
-        uint32_t relocationEntryIndex = 0;
-    };
-    struct ElfLinkageSection {
-        uint32_t sectionIndex = 0;
-        std::string name;
-        ElfLinkageKind kind = ElfLinkageKind::Plt;
-        uint64_t address = 0;
-        uint64_t size = 0;
-        uint64_t entrySize = 0;
-        bool addressValid = false;
-        bool mapped = false;
-        bool complete = true;
-        bool truncated = false;
-        std::vector<ElfLinkageSlot> slots;
-    };
-    const std::vector<ElfLinkageSection>& elfLinkageSections() const { return elfLinkageSections_; }
-    bool elfLinkageTruncated() const { return elfLinkageTruncated_; }
+    using ElfLinkageKind = ds::ElfLinkageKind;
+    using ElfLinkageSlot = ds::ElfLinkageSlot;
+    using ElfLinkageSection = ds::ElfLinkageSection;
+    const std::vector<ElfLinkageSection>& elfLinkageSections() const { return metadata_->elfLinkageSections_; }
+    bool elfLinkageTruncated() const { return metadata_->elfLinkageTruncated_; }
 
-    struct ElfDynamicDependency {
-        std::string name;
-        uint32_t dynamicSectionIndex = 0;
-        uint64_t stringOffset = 0;
-        bool stringValid = false;
-    };
-    struct ElfDynamicMetadata {
-        bool present = false;
-        bool valid = true;
-        bool terminated = true;
-        bool truncated = false;
-        std::vector<ElfDynamicDependency> dependencies;
-    };
-    const ElfDynamicMetadata& elfDynamic() const { return elfDynamic_; }
+    using ElfDynamicDependency = ds::ElfDynamicDependency;
+    using ElfDynamicMetadata = ds::ElfDynamicMetadata;
+    const ElfDynamicMetadata& elfDynamic() const { return metadata_->elfDynamic_; }
 
-    struct ElfVersionDefinition {
-        uint16_t index = 0;
-        uint16_t flags = 0;
-        uint32_t hash = 0;
-        std::string name;
-        uint32_t sectionIndex = 0;
-        bool valid = false;
-    };
-    struct ElfVersionRequirement {
-        uint16_t index = 0;
-        uint16_t flags = 0;
-        uint32_t hash = 0;
-        std::string name;
-        std::string file;
-        uint32_t sectionIndex = 0;
-        bool valid = false;
-    };
-    struct ElfSymbolVersion {
-        uint32_t symbolTableSectionIndex = 0;
-        uint32_t symbolIndex = 0;
-        uint16_t index = 0;
-        std::string name;
-        std::string file;
-        bool hidden = false;
-        bool definition = false;
-        bool requirement = false;
-        bool valid = false;
-    };
-    struct ElfVersionMetadata {
-        bool definitionsTruncated = false;
-        bool requirementsTruncated = false;
-        bool symbolsTruncated = false;
-        std::vector<ElfVersionDefinition> definitions;
-        std::vector<ElfVersionRequirement> requirements;
-        std::vector<ElfSymbolVersion> symbols;
-    };
-    const ElfVersionMetadata& elfVersions() const { return elfVersions_; }
+    using ElfVersionDefinition = ds::ElfVersionDefinition;
+    using ElfVersionRequirement = ds::ElfVersionRequirement;
+    using ElfSymbolVersion = ds::ElfSymbolVersion;
+    using ElfVersionMetadata = ds::ElfVersionMetadata;
+    const ElfVersionMetadata& elfVersions() const { return metadata_->elfVersions_; }
 
-    enum class ElfInitializerKind : uint8_t { Init, Fini, PreinitArray, InitArray, FiniArray };
-    struct ElfInitializer {
-        ElfInitializerKind kind = ElfInitializerKind::Init;
-        uint64_t address = 0;
-        uint64_t slotVA = 0;
-        uint32_t sectionIndex = 0;
-        bool addressValid = false;
-        bool addressMapped = false;
-        bool slotValid = false;
-        bool slotMapped = false;
-        bool fromDynamic = false;
-        bool requiresRelocation = false;
-    };
-    struct ElfInitializationMetadata {
-        bool truncated = false;
-        std::vector<ElfInitializer> entries;
-    };
-    const ElfInitializationMetadata& elfInitializers() const { return elfInitializers_; }
+    using ElfInitializerKind = ds::ElfInitializerKind;
+    using ElfInitializer = ds::ElfInitializer;
+    using ElfInitializationMetadata = ds::ElfInitializationMetadata;
+    const ElfInitializationMetadata& elfInitializers() const { return metadata_->elfInitializers_; }
 
     // Bounded Mach-O metadata. For a universal image, offsets in Slice refer to
     // the outer file and exactly one supported slice is selected by a stable
     // architecture preference. The remaining records describe that slice.
-    struct MachOSlice {
-        uint32_t cpuType = 0;
-        uint32_t cpuSubtype = 0;
-        uint64_t fileOffset = 0;
-        uint64_t fileSize = 0;
-        uint32_t alignExponent = 0;
-        bool is64Bit = false;
-        bool bigEndian = false;
-        bool structurallyValid = false;
-        bool supported = false;
-        bool selected = false;
-    };
-    struct MachOSymbol {
-        uint32_t tableIndex = 0;
-        uint64_t value = 0;
-        std::string name;
-        uint8_t type = 0;
-        uint8_t sectionIndex = 0;
-        uint16_t description = 0;
-        bool external = false;
-        bool debug = false;
-        bool undefined = false;
-        bool mapped = false;
-        bool isCode = false;
-    };
-    struct MachOBinding {
-        uint64_t address = 0;
-        uint64_t segmentOffset = 0;
-        int64_t addend = 0;
-        int32_t libraryOrdinal = 0;
-        uint32_t segmentIndex = 0;
-        uint8_t type = 0;
-        uint8_t symbolFlags = 0;
-        std::string library;
-        std::string symbol;
-        bool addressValid = false;
-        bool mapped = false;
-        bool weak = false;
-        bool lazy = false;
-    };
-    struct MachOTrieExport {
-        std::string name;
-        std::string importName;
-        uint64_t address = 0;
-        uint64_t flags = 0;
-        uint64_t other = 0;
-        int32_t libraryOrdinal = 0;
-        bool addressValid = false;
-        bool mapped = false;
-        bool reexport = false;
-        bool stubAndResolver = false;
-    };
-    enum class MachOInitializerKind : uint8_t { ModInitSection, RoutinesCommand };
-    struct MachOInitializer {
-        MachOInitializerKind kind = MachOInitializerKind::ModInitSection;
-        uint64_t slotVA = 0;
-        uint64_t targetVA = 0;
-        std::string sectionName;
-        bool slotValid = false;
-        bool targetValid = false;
-        bool targetMapped = false;
-        bool targetIsCode = false;
-    };
-    struct MachOMetadata {
-        bool universal = false;
-        bool fat64 = false;
-        bool containerBigEndian = false;
-        bool slicesTruncated = false;
-        int32_t selectedSlice = -1;
-        bool loadCommandsValid = false;
-        bool loadCommandsTruncated = false;
-        bool symbolTablePresent = false;
-        bool symbolTableValid = false;
-        bool symbolsTruncated = false;
-        bool bindingsPresent = false;
-        bool bindingsValid = false;
-        bool bindingsTruncated = false;
-        bool exportTriePresent = false;
-        bool exportTrieValid = false;
-        bool exportTrieTruncated = false;
-        bool functionStartsPresent = false;
-        bool functionStartsValid = false;
-        bool functionStartsTruncated = false;
-        bool initializersPresent = false;
-        bool initializersValid = false;
-        bool initializersTruncated = false;
-        std::vector<MachOSlice> slices;
-        std::vector<MachOSymbol> symbols;
-        std::vector<MachOBinding> bindings;
-        std::vector<MachOTrieExport> trieExports;
-        std::vector<uint64_t> functionStarts;
-        std::vector<MachOInitializer> initializers;
-    };
-    const MachOMetadata& machO() const { return machO_; }
+    using MachOSlice = ds::MachOSlice;
+    using MachOSymbol = ds::MachOSymbol;
+    using MachOBinding = ds::MachOBinding;
+    using MachOTrieExport = ds::MachOTrieExport;
+    using MachOInitializerKind = ds::MachOInitializerKind;
+    using MachOInitializer = ds::MachOInitializer;
+    using MachOMetadata = ds::MachOMetadata;
+    const MachOMetadata& machO() const { return metadata_->machO_; }
 
     // Parsed Java class file (constant pool, method table) when the loaded
     // image is BinFormat::JavaClass; null otherwise. Shared so the worker's
     // JvmDisassembler can hold it across the analysis job safely.
-    std::shared_ptr<const JvmClassFile> javaClass() const { return javaClass_; }
-    std::shared_ptr<const GameMakerArchive> gameMakerArchive() const { return gameMakerArchive_; }
+    std::shared_ptr<const JvmClassFile> javaClass() const { return metadata_->javaClass_; }
+    std::shared_ptr<const GameMakerArchive> gameMakerArchive() const { return metadata_->gameMakerArchive_; }
 
 private:
+    friend struct BehaviorImageFixtureAccess;
     // Turn the already-loaded byte buffer into one flat executable mapping.
     // Returns false when [base, base + size) cannot be represented in uint64_t.
     // This is shared by explicit raw loads, unknown files, failed structured
@@ -733,86 +338,17 @@ private:
     // section model rather than retaining partial parser state.
     bool initializeRawLayout(uint64_t base, bool mappedImage = false);
     bool rejectLoad(BinaryLoadError code, const char* message) noexcept;
-    bool parsePE();
-    bool parseELF();
-    bool parseMachO();
-    bool parseJavaClass();
-    bool parseGameMakerArchive(const std::function<bool()>& cancelled);
-    void parseExports();   // PE data directory [0]
-    void parseImports();   // PE data directory [1]
-    void parseResources(); // PE data directory [2]
-    void parseRelocs();    // PE data directory [5]
-    void parseDebugDirectory();   // PE data directory [6]
-    void parseTlsDirectory();     // PE data directory [9]
-    void parseLoadConfig();       // PE data directory [10]
-    void parseDelayImports();     // PE data directory [13]
-    void parseRuntimeFunctions(); // PE data directory [3], x64
+    bool adoptParsedFormat(ParsedBinaryImage parsed);
 
     std::string          path_;
     BinaryLoadError      loadError_ = BinaryLoadError::None;
     std::string          loadErrorText_;
     OwnedImage data_;
-    std::vector<Section> sections_;
     uint64_t             imageRevision_ = 1;
+    mutable std::weak_ptr<const BinaryFile> snapshot_;
     mutable uint64_t     hash_      = 0;       // cached contentHash of the pristine file
     mutable bool         hashValid_ = false;   // false until first contentHash() / reset by clear()
-    BinFormat            format_     = BinFormat::Unknown;
-    MachineArch          machine_    = MachineArch::Unknown;
-    bool                 is64_       = true;
-    bool                 bigEndian_  = false;
-    ElfDecoderMetadata   elfDecoderMetadata_;
-    uint16_t             fileCharacteristics_ = 0; // PE COFF Characteristics
-    bool                 mappedImage_ = false;   // image came from a live process mapping
-    uint64_t             mappedBase_  = 0;        // runtime base override for a mapped image
-    uint64_t             imageBase_  = 0;
-    uint64_t             entryRVA_   = 0;
-    bool                 entryPointPresent_ = false;
-    bool                 rawEntryExplicit_ = false;
-    std::vector<AnalysisLandmark> analysisLandmarks_;
-    uint32_t             exportRVA_  = 0;
-    uint32_t             exportSize_ = 0;
-    uint32_t             importRVA_  = 0;
-    uint32_t             importSize_ = 0;
-    uint32_t             relocRVA_   = 0;
-    uint32_t             relocSize_  = 0;
-    uint32_t             exceptRVA_  = 0;   // data dir [3]: exception directory (.pdata)
-    uint32_t             exceptSize_ = 0;
-    uint32_t             resourceRVA_  = 0; // data dir [2]: resource directory (.rsrc)
-    uint32_t             resourceSize_ = 0;
-    uint32_t             debugRVA_      = 0; // data dir [6]: IMAGE_DEBUG_DIRECTORY array
-    uint32_t             debugSize_     = 0;
-    uint32_t             tlsRVA_        = 0; // data dir [9]: IMAGE_TLS_DIRECTORY
-    uint32_t             tlsSize_       = 0;
-    uint32_t             loadConfigRVA_ = 0; // data dir [10]: IMAGE_LOAD_CONFIG_DIRECTORY
-    uint32_t             loadConfigSize_= 0;
-    uint32_t             delayImportRVA_= 0; // data dir [13]: delay-load descriptors
-    uint32_t             delayImportSize_= 0;
-    uint64_t             overlayOffset_ = 0;   // file offset of PE overlay data (0 = none)
-    uint64_t             overlaySize_   = 0;
-    uint32_t             securityOff_   = 0;   // data dir [4]: file offset (not RVA!)
-    uint32_t             securitySize_  = 0;
-    uint32_t             clrRva_        = 0;   // data dir [14]: CLR/COM descriptor
-    uint32_t             clrSize_       = 0;
-    uint32_t             sizeOfHeaders_ = 0;   // effective PE header span (declared size clamped before sections)
-    std::vector<Export>                    exports_;
-    std::vector<Resource>                  resources_;
-    std::vector<Import>                    imports_;
-    std::vector<std::pair<uint64_t, int>>  relocs_;
-    std::vector<ElfRelocationTable>        elfRelocationTables_;
-    bool                                   elfRelocationsTruncated_ = false;
-    std::vector<ElfLinkageSection>         elfLinkageSections_;
-    bool                                   elfLinkageTruncated_ = false;
-    ElfDynamicMetadata                     elfDynamic_;
-    ElfVersionMetadata                     elfVersions_;
-    ElfInitializationMetadata              elfInitializers_;
-    MachOMetadata                          machO_;
-    PeTlsInfo                              peTls_;
-    std::vector<PeDelayImportDescriptor>   delayImports_;
-    std::vector<PeDebugEntry>              peDebugEntries_;
-    PeLoadConfig                           peLoadConfig_;
-    std::vector<PeRuntimeFunction>         runtimeFunctions_;
-    std::shared_ptr<const JvmClassFile>    javaClass_;   // set for BinFormat::JavaClass
-    std::shared_ptr<const GameMakerArchive> gameMakerArchive_;
+    std::shared_ptr<const BinaryImageMetadata> metadata_ = EmptyBinaryImageMetadata();
 };
 
 // Apply loader-owned decoder metadata to a requested configuration. Structured

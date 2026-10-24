@@ -2,6 +2,7 @@
 #include "GameMakerArchive.h"
 #include "GameMakerHelperImage.h"
 #include "GameMakerRunner.h"
+#include "GameMakerRunnerDiscovery.h"
 #include "GameMakerInspection.h"
 #include "GameMakerHookMutation.h"
 #include <windows.h>
@@ -11,13 +12,23 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
-#include <future>
+#include <cassert>
 #include <limits>
 #include <utility>
 #pragma comment(lib, "bcrypt.lib")
 
 namespace ds {
 namespace {
+void retainGmlPreparationFailure(std::string& diagnostic, std::exception_ptr failure) noexcept {
+    try {
+        std::rethrow_exception(failure);
+    } catch (const std::exception& error) {
+        try { diagnostic=error.what(); } catch (...) { diagnostic.clear(); }
+    } catch (...) {
+        try { diagnostic="Unknown exception in retired GameMaker preparation."; }
+        catch (...) { diagnostic.clear(); }
+    }
+}
 std::array<GmlRunnerHookSite,4> hookSites(const GmlRunnerProfile& p) {
     return {p.instructionDispatch,p.interpreterEntry,p.instanceConstructor,p.instanceDestructor};
 }
@@ -76,6 +87,10 @@ bool readBoundedFile(const std::string& path, uint64_t maximum, std::vector<uint
     HANDLE file = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) { error = "Cannot open the runner/archive for verified reading."; return false; }
+    struct OwnedFile {
+        HANDLE value;
+        ~OwnedFile() { CloseHandle(value); }
+    } ownedFile{file};
     BY_HANDLE_FILE_INFORMATION info{};
     LARGE_INTEGER size{};
     bool ok = GetFileInformationByHandle(file,&info) && GetFileSizeEx(file,&size) &&
@@ -91,28 +106,61 @@ bool readBoundedFile(const std::string& path, uint64_t maximum, std::vector<uint
             uint64_t(size.QuadPart),
             (uint64_t(info.ftLastWriteTime.dwHighDateTime)<<32)|info.ftLastWriteTime.dwLowDateTime};
     }
-    CloseHandle(file);
     if (!ok) error = "Runner/archive file is unavailable, changed, or exceeds the bounded read limit.";
     return ok;
 }
 struct GmlPreparation {
     std::string helperPath, error;
+    // For a pinned adapter, profile points into the compiled table. For a
+    // discovered one it points at discoveredProfile after the preparation is
+    // moved into the session (repointed there, since a pointer into this value
+    // would dangle across the move).
     const GmlRunnerProfile* profile = nullptr;
+    bool discovered = false, cancelled = false;
+    GmlRunnerProfile discoveredProfile;
     AttachedFileIdentity runnerIdentity;
     std::unique_ptr<GmlHelperInitConfig> init;
 };
 GmlPreparation prepareGml(const std::string& runner, const std::string& archivePath,
-    uint64_t archiveHash, std::shared_ptr<const GameMakerArchive> archive) {
+    uint64_t archiveHash, std::shared_ptr<const GameMakerArchive> archive, bool allowUnverified,
+    const std::shared_ptr<std::atomic_bool>& cancellation) {
     GmlPreparation out;
+    const auto cancelled = [&] { out.cancelled = cancellation->load(std::memory_order_acquire); return out.cancelled; };
+    if (cancelled()) return out;
     std::vector<uint8_t> bytes;
     if (!readBoundedFile(runner,64u*1024u*1024u,bytes,&out.runnerIdentity,out.error)) return out;
+    if (cancelled()) return out;
     out.profile = MatchGameMakerRunner(GameMakerHelperSha256(bytes));
-    if (!out.profile) { out.error = "This executable hash has no verified built-in GameMaker adapter."; return out; }
+    if (!out.profile) {
+        // No pinned adapter: signature discovery may still find a structurally
+        // compatible runner, but it instruments only with explicit authorization
+        // and never gains numeric-edit authority.
+        const auto discovery = DiscoverGmlRunnerProfile(bytes);
+        if (!discovery.ok()) {
+            out.error = "This executable hash has no verified built-in GameMaker adapter, and signature "
+                        "discovery failed: " + discovery.error;
+            return out;
+        }
+        if (!allowUnverified) {
+            out.error = "This executable has no verified adapter. Signature discovery found a compatible "
+                        "runner; enable \"Authorize unverified adapter\" to debug it without edit authority.";
+            return out;
+        }
+        out.discovered = true;
+        out.discoveredProfile = discovery.profile; // pinned=0, no capabilities, no proven unwind
+    }
+    if (cancelled()) return out;
+    const GmlRunnerProfile& effective = out.discovered ? out.discoveredProfile : *out.profile;
     if (!readBoundedFile(archivePath,128u*1024u*1024u,bytes,nullptr,out.error)) return out;
     uint64_t hash = 1469598103934665603ull;
     for (auto b:bytes) { hash ^= b; hash *= 1099511628211ull; }
     hash ^= bytes.size(); hash *= 1099511628211ull;
-    if (hash != archiveHash || GameMakerHelperSha256(bytes) !=
+    if (hash != archiveHash) {
+        out.error = "The archive does not match the loaded document."; return out;
+    }
+    // Only the pinned Nubby build pins its exact data.win; other archives are
+    // trusted by parse/bytecode support alone (checked below), not a known hash.
+    if (!out.discovered && GameMakerHelperSha256(bytes) !=
         "b00a69fbe77812e6caff3aa0250c16d24d1e16e9c70cd563bd69eca27506b982") {
         out.error = "The archive does not match the inspected Nubby build and loaded document."; return out;
     }
@@ -120,8 +168,12 @@ GmlPreparation prepareGml(const std::string& runner, const std::string& archiveP
         archive->code.size() > kGmlMaxHelperCodes) {
         out.error = "Archive bytecode is unsupported or exceeds the helper code-map capacity."; return out;
     }
+    if (cancelled()) return out;
     if (!ExtractEmbeddedGameMakerHelper(out.helperPath,out.error)) return out;
     out.init = std::make_unique<GmlHelperInitConfig>();
+    out.init->adapterId = effective.adapterId;
+    out.init->binding = MakeGmlRunnerBinding(effective);
+    out.init->authorized = out.discovered ? 1u : 0u;
     out.init->archiveHash = archiveHash;
     out.init->codeCount = (uint32_t)archive->code.size();
     for (const auto& code:archive->code) {
@@ -149,12 +201,12 @@ bool validFrameLocation(const GameMakerArchive& archive,uint64_t hash,const GmlH
         location.byteOffset<=code.bytecodeLength &&
         (location.byteOffset==code.bytecodeLength || archive.isInstructionOffset(code.bytecodeOffset+location.byteOffset));
 }
-bool provePausedFrame(const GmlRunnerReader& reader,uint64_t base,const GmlHelperStop& stop,
-                      const GmlHelperFrame& wanted) {
+bool provePausedFrame(const GmlRunnerReader& reader,uint64_t base,const GmlRunnerProfile& profile,
+                      const GmlHelperStop& stop,const GmlHelperFrame& wanted) {
     if (!stop.frameCount) return false;
     const auto& top=stop.frames[0];
     GmlRunnerContextView context;
-    if (!ReadGmlRunnerContext(reader,base,top.frameAddress,top.location.byteOffset,top.operandStackTop,context))return false;
+    if (!ReadGmlRunnerContext(reader,base,profile,top.frameAddress,top.location.byteOffset,top.operandStackTop,context))return false;
     uint64_t seen[kGmlMaxFrames]{};uint32_t visits=0,frames=0;
     while(context.address && visits<kGmlMaxFrames) {
         for(uint32_t i=0;i<visits;++i)if(seen[i]==context.address)return false;
@@ -170,23 +222,23 @@ bool provePausedFrame(const GmlRunnerReader& reader,uint64_t base,const GmlHelpe
             }
             if(remaining==1)break;
             GmlRunnerSavedFrameView saved;
-            if(!ReadGmlRunnerSavedFrame(reader,base,context,anchor,saved))return false;
+            if(!ReadGmlRunnerSavedFrame(reader,base,profile,context,anchor,saved))return false;
             anchor=saved.previousAnchor;code=saved.code;local=saved.localObject;self=saved.self;
             arguments=saved.arguments;argumentCount=saved.argumentCount;offset=saved.returnOffset;
         }
         if(!context.nativeParent)break;
         uint32_t pc=0;
-        if(!reader.copy(context.nativeParent+0x8c,&pc,sizeof(pc)) ||
-            !ReadGmlRunnerContext(reader,base,context.nativeParent,pc,0,context))return false;
+        if(!reader.copy(context.nativeParent+profile.layout.context.pc,&pc,sizeof(pc)) ||
+            !ReadGmlRunnerContext(reader,base,profile,context.nativeParent,pc,0,context))return false;
     }
     return false;
 }
-bool proveNumericOwner(const GmlRunnerReader& reader,uint64_t base,const GmlHelperStop& stop,
-                       const GmlHelperNumericSlot& slot) {
+bool proveNumericOwner(const GmlRunnerReader& reader,uint64_t base,const GmlRunnerProfile& profile,
+                       const GmlHelperStop& stop,const GmlHelperNumericSlot& slot) {
     if(!slot.ownerObject)return false;
     if(slot.scope==GmlVariableScope::Global) {
         uint64_t global=0;
-        if(!reader.copy(base+NubbyGameMakerRunner().globalObjectRva,&global,sizeof(global)) || global!=slot.ownerObject)return false;
+        if(!reader.copy(base+profile.globalObjectRva,&global,sizeof(global)) || global!=slot.ownerObject)return false;
     } else {
         bool found=false;
         for(uint32_t i=0;i<stop.frameCount;++i) {
@@ -194,18 +246,18 @@ bool proveNumericOwner(const GmlRunnerReader& reader,uint64_t base,const GmlHelp
             const bool match=slot.scope==GmlVariableScope::FrameLocal ?
                 (slot.frameId==frame.frameId && slot.ownerObject==frame.localObject):
                 (slot.instanceId==frame.instanceId && slot.ownerObject==frame.selfObject);
-            if(match && provePausedFrame(reader,base,stop,frame)){found=true;break;}
+            if(match && provePausedFrame(reader,base,profile,stop,frame)){found=true;break;}
         }
         if(!found)return false;
     }
     GmlRunnerObjectView object;GmlRunnerVariableMapView map;
-    if(!ReadGmlRunnerObject(reader,base,slot.ownerObject,object) || object.objectIndex!=slot.objectIndex ||
+    if(!ReadGmlRunnerObject(reader,base,profile,slot.ownerObject,object) || object.objectIndex!=slot.objectIndex ||
        object.instanceNumber!=slot.runtimeInstanceNumber ||
-       !ReadGmlRunnerVariableMap(reader,object.variableMap,map))return false;
+       !ReadGmlRunnerVariableMap(reader,profile,object.variableMap,map))return false;
     uint32_t matches=0,live=0;
     for(uint32_t i=0;i<map.capacity;++i) {
         GmlRunnerVariableEntry entry;
-        if(!ReadGmlRunnerVariableEntry(reader,map,i,entry))return false;
+        if(!ReadGmlRunnerVariableEntry(reader,profile,map,i,entry))return false;
         if(!entry.valueAddress)continue;
         ++live;
         if(entry.runtimeId==slot.runtimeVariableId) {
@@ -216,10 +268,21 @@ bool proveNumericOwner(const GmlRunnerReader& reader,uint64_t base,const GmlHelp
     if(live!=map.count || matches!=1)return false;
     if(slot.nameLength) {
         char name[64]{};
-        if(slot.nameLength>=sizeof(name) || !ReadGmlRunnerVariableName(reader,base,slot.runtimeVariableId,name,sizeof(name)) ||
+        if(slot.nameLength>=sizeof(name) || !ReadGmlRunnerVariableName(reader,base,profile,slot.runtimeVariableId,name,sizeof(name)) ||
            std::strlen(name)!=slot.nameLength || std::memcmp(name,slot.name,slot.nameLength))return false;
     }
     return true;
+}
+// Numeric edit authority follows the session's adapter: its value tags and boolean
+// payload come from the layout, and only a pinned, valid profile validates them.
+GmlNumericLayout numericLayout(const GmlRunnerProfile& profile) {
+    const auto& values=profile.layout.values;
+    GmlNumericLayout layout;
+    layout.realTag=values.realTag;layout.int32Tag=values.int32Tag;
+    layout.int64Tag=values.int64Tag;layout.booleanTag=values.booleanTag;
+    layout.booleanEncoding=values.booleanEncoding;
+    layout.validated=GmlRunnerProfilePinned(profile) && ValidateGmlRunnerProfile(profile);
+    return layout;
 }
 uint64_t allocateNear(HANDLE process, uint64_t target) {
     SYSTEM_INFO info{}; GetSystemInfo(&info);
@@ -243,7 +306,9 @@ class GameMakerSession {
 public:
     DebugTargetIdentity target;
     DbgModule runner, helper;
-    std::future<GmlPreparation> preparation;
+    detail::OwnedTask<GmlPreparation> preparation;
+    std::shared_ptr<std::atomic_bool> cancellation;
+    bool preparationConsuming = false;
     GmlPreparation prepared;
     std::shared_ptr<const GameMakerArchive> archive;
     uint64_t hash=0, nonce=0, generation=0, commandSequence=0, stopSequence=0;
@@ -265,8 +330,10 @@ public:
     bool disablePublished=false;
     GmlControlCommand runningCommand=GmlControlCommand::None;
     GmlControlCommand resumeCommand=GmlControlCommand::None;
-    struct Edit { GmlPauseIdentity owner; uint64_t revision; uint32_t slot; std::string value; };
+    struct Edit { DebugCommandId id=0; DebugGmlNumericRequest request; };
     std::vector<Edit> edits;
+    struct NumericRepair { DebugCommandId id=0; HANDLE process=nullptr; GmlNumericEditPlan plan; bool retired=false,cancelled=false; };
+    std::optional<NumericRepair> numericRepair;
     ~GameMakerSession() {
         if(loaderThread) CloseHandle(loaderThread);
         if(initThread) CloseHandle(initThread);
@@ -274,27 +341,85 @@ public:
     }
 };
 
+void Debugger::retireGameMakerSessionLocked() noexcept {
+    if (!gmlSession_) return;
+    retireGmlNumericLocked();
+    if(gmlSession_->numericRepair)return; // original process repair retains this owner
+    if (gmlSession_->preparation.valid() || gmlSession_->preparationConsuming) {
+        assert(!gmlRetiredPreparation_);
+        if (gmlSession_->cancellation) gmlSession_->cancellation->store(true, std::memory_order_release);
+        gmlRetiredPreparation_.swap(gmlSession_);
+    } else gmlSession_.reset();
+}
+void Debugger::reapGameMakerPreparation(bool closing) {
+    std::shared_ptr<GameMakerSession> session;
+    {
+        std::lock_guard lock(mtx_);
+        if (closing) retireGameMakerSessionLocked();
+        if (gmlPreparationReaping_ || !gmlRetiredPreparation_ || gmlRetiredPreparation_->preparationConsuming ||
+            (!closing && !gmlRetiredPreparation_->preparation.ready())) return;
+        gmlPreparationReaping_ = true;
+        session = gmlRetiredPreparation_;
+        session->preparationConsuming = true;
+    }
+    std::string error;
+    try {
+        auto result = session->preparation.get();
+        // A retired worker cannot publish a helper or native capability. Retain
+        // failure diagnostics separately from any later session's authority.
+        if (!result.cancelled) error = std::move(result.error);
+    } catch (const std::exception& failure) {
+        try { error = failure.what(); } catch (...) {}
+    } catch (...) {
+        try { error = "Unknown exception in retired GameMaker preparation."; } catch (...) {}
+    }
+    {
+        std::lock_guard lock(mtx_);
+        session->preparationConsuming = false;
+        if (gmlRetiredPreparation_ == session) gmlRetiredPreparation_.reset();
+        gmlRetiredPreparationError_.swap(error);
+        gmlPreparationReaping_ = false;
+    }
+    // This final session/task destruction is deliberately outside both native
+    // owner locks, even when close had to wait for preparation to finish.
+}
 GameMakerSessionSnapshot Debugger::gameMakerSnapshot() {
-    std::lock_guard lock(mtx_); return gmlSnapshot_;
+    reapGameMakerPreparation();
+    std::lock_guard lock(mtx_);
+    auto result = gmlSnapshot_;
+    if (!gmlSession_ && result.error.empty() && !gmlRetiredPreparationError_.empty())
+        result.error = "Retired GameMaker preparation failed: " + gmlRetiredPreparationError_;
+    return result;
 }
 bool Debugger::connectGameMaker(std::shared_ptr<const GameMakerArchive> archive,
     const std::string& path, uint64_t hash, const std::vector<GmlSavedBreakpoint>& breakpoints,
-    std::string& error) {
+    std::string& error, bool allowUnverified) {
+    reapGameMakerPreparation();
     std::lock_guard lock(mtx_);
+    if (gmlRetiredPreparation_ || gmlPreparationReaping_) {
+        error = "Previous GameMaker preparation is still retiring; wait before reconnecting."; return false;
+    }
     if (cleanupOnly_ || pendingCommand_.command == Cmd::Detach) { error="Native cleanup is pending; Retry Detach first."; return false; }
     if ((state_!=DbgState::Running && state_!=DbgState::Paused) || isWow64_ || !archive || !archive->ok || !hash) {
-        error="Attach to the x64 Nubby process and open its data.win first."; return false;
+        error="Attach to the x64 GameMaker process and open its data.win first."; return false;
     }
     if (gmlSession_) { error="A GameMaker connection already belongs to this native session; detach before reconnecting."; return false; }
-    const auto runner=std::find_if(dbgModules_.begin(),dbgModules_.end(),[](const DbgModule& m){
-        return _stricmp(m.name.c_str(),"NNF_FULLVERSION.exe")==0;
-    });
-    if (runner==dbgModules_.end() || !runner->fileIdentity.valid) {
-        error="The attached image is not the installed Nubby runner with a verified backing file."; return false;
+    // The process main image (earliest loaded module with a verified backing
+    // file) is the runner; prepareGml then decides pinned vs discovered by hash.
+    // Any other exe fails runner validation downstream, so this stays fail-closed.
+    const DbgModule* runner=nullptr;
+    for (const auto& m:dbgModules_) {
+        if (!m.fileIdentity.valid) continue;
+        if (!runner || m.loadGeneration<runner->loadGeneration) runner=&m;
     }
+    if (!runner) {
+        error="The attached process has no main image with a verified backing file."; return false;
+    }
+    try {
     auto session=std::make_shared<GameMakerSession>();
     session->target={pid_,sessionGeneration_}; session->runner=*runner;
-    session->archive=std::move(archive); session->hash=hash; session->generation=++gmlGeneration_;
+    session->archive=std::move(archive); session->hash=hash; session->generation=gmlGeneration_+1;
+    if (!session->generation) ++session->generation;
     session->observedCodes.resize(session->archive->code.size());
     if (BCryptGenRandom(nullptr,(PUCHAR)&session->nonce,sizeof(session->nonce),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0 || !session->nonce) {
         error="Could not create the private helper session nonce."; return false;
@@ -304,22 +429,42 @@ bool Debugger::connectGameMaker(std::shared_ptr<const GameMakerArchive> archive,
         if(!validLocation(*session->archive,hash,bp.location)) {error="A saved GML breakpoint no longer identifies an exact instruction.";return false;}
         session->breakpoints.push_back(bp.location);
     }
-    session->preparation=std::async(std::launch::async,prepareGml,runner->path,path,hash,session->archive);
-    gmlSnapshot_={}; gmlSnapshot_.target=session->target; gmlSnapshot_.generation=session->generation;
-    gmlSnapshot_.archiveHash=hash; gmlSnapshot_.archive=session->archive;
-    gmlSnapshot_.runnerBase=runner->base; gmlSnapshot_.state=GameMakerSessionState::Preparing;
-    gmlSnapshot_.status="Verifying runner/archive and extracting the embedded helper";
-    gmlSnapshot_.requestedBreakpoints=(uint32_t)session->breakpoints.size();
+    session->cancellation = std::make_shared<std::atomic_bool>(false);
+    session->preparation.hooks_ = gmlPreparationHooks_;
+    GameMakerSessionSnapshot prepared;
+    prepared.target=session->target; prepared.generation=session->generation;
+    prepared.archiveHash=hash; prepared.archive=session->archive;
+    prepared.runnerBase=runner->base; prepared.state=GameMakerSessionState::Preparing;
+    prepared.status="Verifying runner/archive and extracting the embedded helper";
+    prepared.requestedBreakpoints=(uint32_t)session->breakpoints.size();
+    CommandEnvelope wake{Cmd::ServiceWrites,0,controlEpoch_};
+    if (!session->preparation.start([runnerPath=runner->path, path, hash,
+            archive=session->archive, allowUnverified, cancellation=session->cancellation] {
+        return prepareGml(runnerPath,path,hash,archive,allowUnverified,cancellation);
+    })) return false;
+    static_assert(std::is_nothrow_move_assignable_v<GameMakerSessionSnapshot>);
+    static_assert(std::is_nothrow_move_assignable_v<CommandEnvelope>);
+    gmlGeneration_ = session->generation;
+    gmlSnapshot_ = std::move(prepared);
     gmlSession_=std::move(session);
-    if(state_==DbgState::Paused) {if(pendingCommand_.command==Cmd::None)pendingCommand_={Cmd::ServiceWrites,0,controlEpoch_};cmdCv_.notify_all();}
+    gmlRetiredPreparationError_.clear();
+    if(state_==DbgState::Paused) {if(pendingCommand_.command==Cmd::None)pendingCommand_=std::move(wake);cmdCv_.notify_all();}
     return true;
+    } catch (const std::exception& failure) {
+        try { error = std::string("Could not start GameMaker preparation: ") + failure.what(); } catch (...) { error.clear(); }
+    } catch (...) {
+        try { error = "Could not start GameMaker preparation."; } catch (...) { error.clear(); }
+    }
+    return false;
 }
-bool Debugger::setGameMakerBreakpoints(uint64_t hash,const std::vector<GmlSavedBreakpoint>& breakpoints,std::string& error) {
+bool Debugger::setGameMakerBreakpoints(DebugTargetIdentity expectedTarget, uint64_t expectedGeneration, uint64_t hash,const std::vector<GmlSavedBreakpoint>& breakpoints,std::string& error) {
     DebugTargetIdentity target;
     {
         std::lock_guard lock(mtx_);
     if (cleanupOnly_ || pendingCommand_.command == Cmd::Detach) { error="Native cleanup is pending; Retry Detach first."; return false; }
-        if(!gmlSession_ || gmlSession_->hash!=hash || breakpoints.size()>kGmlMaxBreakpoints) {
+        if((state_ != DbgState::Running && state_ != DbgState::Paused) || !DebugTargetIdentityMatches({pid_,sessionGeneration_},expectedTarget) ||
+            !gmlSession_ || !DebugTargetIdentityMatches(gmlSession_->target, expectedTarget) || !expectedGeneration ||
+            gmlSession_->generation != expectedGeneration || gmlSession_->hash!=hash || breakpoints.size()>kGmlMaxBreakpoints) {
             error="The breakpoint list does not belong to this GameMaker connection.";return false;
         }
         std::vector<GmlCodeLocation> next;
@@ -356,16 +501,64 @@ bool Debugger::gameMakerCommand(GmlControlCommand command,GmlPauseIdentity expec
     }
     requestTraceSyncBreak(target);return true;
 }
+DebugAdmission Debugger::submitGameMakerNumeric(GmlPauseIdentity expected,uint64_t revision,uint32_t slot,std::string_view value) {
+    DebugGmlNumericRequest request;
+    if(value.empty() || value.size()>128)return {0,DebugCommandError::InvalidArgument};
+    {std::lock_guard lock(mtx_);request.session={{pid_,sessionGeneration_},controlEpoch_};
+     for(const auto& thread:threadHandles_)if(thread.first==expected.tid)request.thread={request.session.target,thread.first,thread.incarnation};}
+    request.owner=expected;request.snapshotRevision=revision;request.slot=slot;request.valueSize=static_cast<uint32_t>(value.size());
+    std::copy(value.begin(),value.end(),request.value.begin());return submit(request);
+}
 bool Debugger::editGameMakerNumeric(GmlPauseIdentity expected,uint64_t revision,uint32_t slot,std::string value,std::string& error) {
+    const auto admitted=submitGameMakerNumeric(expected,revision,slot,value);error=admitted?"":DebugCommandErrorText(admitted.error);return bool(admitted);
+}
+DebugAdmission Debugger::admitGmlNumeric(const DebugGmlNumericRequest& request) {
+    const auto checked=ValidateDebugGmlNumericRequest(request);if(checked!=DebugCommandError::None)return {0,checked};
     std::lock_guard lock(mtx_);
-    if (cleanupOnly_ || pendingCommand_.command == Cmd::Detach) { error="Native cleanup is pending; Retry Detach first."; return false; }
-    if(!gmlSession_ || state_!=DbgState::Paused || !gmlSnapshot_.stop || activeTid_!=expected.tid ||
-        !GmlPauseIdentityMatches(expected,gmlSnapshot_.stop->identity) || revision!=gmlSnapshot_.revision || slot>=gmlSnapshot_.stop->numericSlotCount ||
-        value.size()>128 || gmlSession_->edits.size()>=16) {
-        error="Numeric edit rejected: the GML stop, thread, slot, or request lifetime is invalid.";return false;
+    if(cleanupOnly_ || pendingCommand_.command==Cmd::Detach)return {0,DebugCommandError::CleanupOnly};
+    if(request.session!=DebugSessionAuthority{{pid_,sessionGeneration_},controlEpoch_})return {0,DebugCommandError::SessionChanged};
+    if(otherMutationCommandsBlockLocked() || observerCommandsBlockLocked() || !gmlSession_ || gmlSession_->numericRepair || gmlSession_->edits.size()>=16)return {0,DebugCommandError::Busy};
+    if(state_!=DbgState::Paused || !gmlSnapshot_.stop || activeTid_!=request.owner.tid ||
+       !GmlPauseIdentityMatches(request.owner,gmlSnapshot_.stop->identity) || request.snapshotRevision!=gmlSnapshot_.revision || request.slot>=gmlSnapshot_.stop->numericSlotCount)return {0,DebugCommandError::StopChanged};
+    if(std::none_of(threadHandles_.begin(),threadHandles_.end(),[&](const auto& t){return t.first==request.thread.tid && t.incarnation==request.thread.incarnation;}))return {0,DebugCommandError::ThreadChanged};
+    try {gmlSession_->edits.reserve(16);}catch(...){return {0,DebugCommandError::AllocationFailed};}
+    const auto admitted=commandJournal_.admit(request);if(!admitted)return admitted;
+    gmlSession_->edits.push_back({admitted.id,request});
+    if(pendingCommand_.command==Cmd::None)pendingCommand_={Cmd::ServiceWrites,0,controlEpoch_};cmdCv_.notify_all();return admitted;
+}
+bool Debugger::gmlNumericRepairPendingLocked() const { return gmlSession_ && gmlSession_->numericRepair.has_value(); }
+bool Debugger::gmlNumericCommandsBlockLocked() const { return gmlSession_ && (!gmlSession_->edits.empty() || gmlSession_->numericRepair); }
+DebugCommandCancelResult Debugger::cancelGmlNumericLocked(DebugCommandId id,bool retire) {
+    if(!gmlSession_)return DebugCommandCancelResult::Unknown;
+    auto& s=*gmlSession_;
+    for(auto at=s.edits.begin();at!=s.edits.end();++at)if(at->id==id) {
+        commandJournal_.completeObserver(id,retire?DebugCommandOutcome::Retired:DebugCommandOutcome::Cancelled,DebugCommandError::None);
+        s.edits.erase(at);return DebugCommandCancelResult::Cancelled;
     }
-    gmlSession_->edits.push_back({expected,revision,slot,std::move(value)});
-    if(pendingCommand_.command==Cmd::None)pendingCommand_={Cmd::ServiceWrites,0,controlEpoch_};cmdCv_.notify_all();return true;
+    if(s.numericRepair && s.numericRepair->id==id){s.numericRepair->retired=retire;s.numericRepair->cancelled=!retire;cmdCv_.notify_all();return DebugCommandCancelResult::Pending;}
+    return DebugCommandCancelResult::TooLate;
+}
+void Debugger::retireGmlNumericLocked() {
+    if(!gmlSession_)return;
+    while(!gmlSession_->edits.empty())(void)cancelGmlNumericLocked(gmlSession_->edits.back().id,true);
+    if(gmlSession_->numericRepair)gmlSession_->numericRepair->retired=true;
+}
+bool Debugger::repairGmlNumericLocked(bool exited) {
+    if(!gmlSession_ || !gmlSession_->numericRepair)return true;
+    auto& repair=*gmlSession_->numericRepair;
+    DWORD originalExit=STILL_ACTIVE;
+    const bool originalExited=WaitForSingleObject(repair.process,0)==WAIT_OBJECT_0 ||
+        (exited && GetExitCodeProcess(repair.process,&originalExit) && originalExit!=STILL_ACTIVE);
+    // Original duplicated handle and original complete slot, never a new PID or stop.
+    const DebugNumericIo io{repair.process,remoteRead,remoteWrite};
+    const DebugNumericWrite write{repair.plan.valueAddress,repair.plan.expectedValue,repair.plan.bytes,repair.plan.byteCount};
+    if(!originalExited && (exited || !RestoreDebugNumeric(io,write))) {
+        commandJournal_.observerRecovering(repair.id,DebugCommandError::RollbackFailed);return false;
+    }
+    const auto outcome=repair.retired?DebugCommandOutcome::Retired:repair.cancelled?DebugCommandOutcome::Cancelled:DebugCommandOutcome::Failed;
+    commandJournal_.completeObserver(repair.id,outcome,DebugCommandError::VerificationFailed,
+        {originalExited?DebugObserverEffect::TargetExited:DebugObserverEffect::VerifiedRestored},"Numeric edit failed; original owner settled");
+    CloseHandle(repair.process);gmlSession_->numericRepair.reset();return true;
 }
 bool Debugger::inspectGameMakerInstance(GmlPauseIdentity expected,uint32_t objectIndex,uint64_t instanceId,std::string& error) {
     std::lock_guard lock(mtx_);
@@ -385,6 +578,13 @@ void Debugger::disconnectGameMaker() {
     {
         std::lock_guard lock(mtx_);if(cleanupOnly_ || pendingCommand_.command == Cmd::Detach || !gmlSession_)return;
         gmlSession_->disableRequested=true;target=gmlSession_->target;
+        if (gmlSnapshot_.state == GameMakerSessionState::Preparing) {
+            std::string status = "GameMaker setup cancelled; preparation is retiring without target mutation";
+            retireGameMakerSessionLocked();
+            gmlSnapshot_.state = GameMakerSessionState::Disconnected;
+            gmlSnapshot_.status.swap(status); ++gmlSnapshot_.revision;
+            return;
+        }
         if(state_==DbgState::Paused){if(pendingCommand_.command==Cmd::None)pendingCommand_={Cmd::ServiceWrites,0,controlEpoch_};cmdCv_.notify_all();return;}
     }
     requestTraceSyncBreak(target);
@@ -398,12 +598,28 @@ bool Debugger::gameMakerOwnsRangeLocked(uint64_t address,uint64_t size) const {
 bool Debugger::gameMakerBreakpointConflictLocked(uint64_t address,uint64_t size) const {
     const auto within=[&](uint64_t a){return a>=address && a-address<size;};
     if(runtimeTempBpAddr_ && within(*runtimeTempBpAddr_))return true;
-    for(const auto& bp:pendingBpAdds_)if(within(bp.va))return true;
+    const auto queuedUserSite=[&](const auto& work) {
+        if(!work)return false;
+        for(size_t row=work->nextRow;row<work->request.edits.size();++row)
+            if(const auto* create=std::get_if<DebugSoftwareBreakpointCreate>(&work->request.edits[row]);
+                create&&create->enabled&&within(create->address.value()))return true;
+        return false;
+    };
+    if(queuedUserSite(activeSoftwareBreakpointCommand_))return true;
+    for(size_t i=0;i<pendingSoftwareBreakpointCount_;++i)
+        if(queuedUserSite(pendingSoftwareBreakpointCommands_[i]))return true;
     const auto has=[&](const auto& map){for(const auto& kv:map)if(within(kv.first))return true;return false;};
     if(has(bps_)||has(traceBps_)||has(antiTraps_)||has(dllTargetBps_)||has(networkProbeBps_)||
        has(networkReturnBps_)||has(authorizationBps_)||has(authorizationReturnBps_))return true;
     for(const auto& slot:hwSlots_)if(slot.used && within(slot.addr))return true;
-    for(const auto& slot:pendingHwAdds_)if(within(slot.addr))return true;
+    const auto queuedHardware=[&](const auto& work) {
+        return work && std::visit([&](const auto& edit) {
+            if constexpr(requires {edit.specification;}) return within(edit.specification.address.value());
+            else return false;
+        },work->request.edit);
+    };
+    if(queuedHardware(activeHardwareCommand_))return true;
+    for(size_t i=0;i<pendingHardwareCommandCount_;++i)if(queuedHardware(pendingHardwareCommands_[i]))return true;
     return false;
 }
 
@@ -411,7 +627,10 @@ bool Debugger::gameMakerBreakpointConflictLocked(uint64_t address,uint64_t size)
 // are polled, never waited on; code changes require eventHeld. UI mutations use
 // mtx_, so a publication cannot race a command or lose its pause identity.
 void Debugger::serviceGameMaker(bool eventHeld) {
+    reapGameMakerPreparation();
     std::unique_lock lock(mtx_);
+    if (otherMutationCommandsBlockLocked() || observerCommandsBlockLocked()) return;
+    if(eventHeld && !repairGmlNumericLocked())return;
     auto session=gmlSession_;
     if(!session || !hProcess_ || !DebugTargetIdentityMatches(session->target,{pid_,sessionGeneration_}))return;
     auto& s=*session;auto& view=gmlSnapshot_;HANDLE process=(HANDLE)hProcess_;
@@ -446,10 +665,13 @@ void Debugger::serviceGameMaker(bool eventHeld) {
             if(result || mapped) {
                 publish(GameMakerSessionState::Inert,"GML hooks restored; helper unload could not be proved, retaining its mapping");return;
             }
-            if(s.mailbox)VirtualFreeEx(process,(LPVOID)s.mailbox,0,MEM_RELEASE);
-            if(s.relay)VirtualFreeEx(process,(LPVOID)s.relay,0,MEM_RELEASE);
+            if(s.mailbox || s.relay) {
+                MemoryObservationEditLocked mutation(*this);
+                if(s.mailbox)VirtualFreeEx(process,(LPVOID)s.mailbox,0,MEM_RELEASE);
+                if(s.relay)VirtualFreeEx(process,(LPVOID)s.relay,0,MEM_RELEASE);
+            }
             gmlOwnedRanges_.clear();view.mappingRetained=false;
-            publish(GameMakerSessionState::Disconnected,"GML callbacks drained and helper unloaded");gmlSession_.reset();return;
+            publish(GameMakerSessionState::Disconnected,"GML callbacks drained and helper unloaded");retireGameMakerSessionLocked();return;
         }
         if(eventHeld) {lock.unlock();cleanupGameMakerOwned(true);return;}
         // A stop was released so its callback can drain. A fresh native event
@@ -457,21 +679,60 @@ void Debugger::serviceGameMaker(bool eventHeld) {
         lock.unlock();requestTraceSyncBreak(session->target);return;
     }
     if(view.state==GameMakerSessionState::Preparing) {
-        if(s.preparation.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return;
-        try{s.prepared=s.preparation.get();}catch(const std::exception& e){fail(e.what());return;}
-        if(s.disableRequested) {
-            publish(GameMakerSessionState::Disconnected,"GameMaker setup cancelled before target mutation");gmlSession_.reset();return;
+        if(s.preparationConsuming || !s.preparation.ready())return;
+        s.preparationConsuming = true;
+        lock.unlock();
+        GmlPreparation prepared;
+        std::exception_ptr failure;
+        try { prepared=s.preparation.get(); } catch (...) { failure=std::current_exception(); }
+        lock.lock();
+        s.preparationConsuming = false;
+        if (gmlSession_ != session || !DebugTargetIdentityMatches(session->target,{pid_,sessionGeneration_}) ||
+            view.state != GameMakerSessionState::Preparing) {
+            if (gmlRetiredPreparation_ == session) gmlRetiredPreparation_.reset();
+            if (failure) retainGmlPreparationFailure(gmlRetiredPreparationError_,failure);
+            // session owns the consumed result and releases it after lock.
+            lock.unlock(); return;
+        }
+        try {
+        if (failure) {
+            try { std::rethrow_exception(failure); }
+            catch (const std::exception& e) { fail(e.what()); }
+            catch (...) { fail("Unknown exception in GameMaker preparation."); }
+            return;
+        }
+        s.prepared=std::move(prepared);
+        if(s.disableRequested || s.prepared.cancelled) {
+            publish(GameMakerSessionState::Disconnected,"GameMaker setup cancelled before target mutation");retireGameMakerSessionLocked();return;
         }
         if(!s.prepared.error.empty() || !s.prepared.init){fail(s.prepared.error);return;}
+        // Repoint at the session-owned discovered profile now that the preparation
+        // has been moved here; a pointer into the pre-move value would dangle.
+        if(s.prepared.discovered) s.prepared.profile=&s.prepared.discoveredProfile;
         if(!SameAttachedFileIdentity(s.runner.fileIdentity,s.prepared.runnerIdentity)){fail("The runner backing file changed after attachment.");return;}
+        view.unverified=s.prepared.discovered;
         view.runnerName=std::string(s.prepared.profile->name);
         view.capabilities.adapterId=s.prepared.profile->adapterId;
-        view.capabilities.supported=s.prepared.profile->capabilityMask;
-        view.capabilities.executableVerified=view.capabilities.archiveVerified=true;
-        publish(GameMakerSessionState::Loading,"Loading the verified embedded helper; continue native execution if paused");
+        view.capabilities.supported=s.prepared.profile->capabilityMask; // 0 for a discovered adapter: no edit authority
+        view.capabilities.executableVerified=!s.prepared.discovered;
+        view.capabilities.archiveVerified=!s.prepared.discovered;
+        publish(GameMakerSessionState::Loading, s.prepared.discovered ?
+            "Loading the embedded helper for an UNVERIFIED discovered adapter (read/step only); continue native execution if paused" :
+            "Loading the verified embedded helper; continue native execution if paused");
+        } catch (const std::exception& error) {
+            // The future has been consumed. Never leave Preparing waiting for
+            // a completion that no longer exists when presentation allocates.
+            view.state=GameMakerSessionState::Failed;view.stop.reset();view.capabilities.runtimeVerified=false;++view.revision;
+            try {view.error=error.what();} catch (...) {view.error.clear();}
+            return;
+        } catch (...) {
+            view.state=GameMakerSessionState::Failed;view.stop.reset();view.capabilities.runtimeVerified=false;++view.revision;
+            try {view.error="GameMaker preparation could not be adopted.";} catch (...) {view.error.clear();}
+            return;
+        }
     }
     if(view.state==GameMakerSessionState::Loading && !s.loaderThread) {
-        if(s.disableRequested) {publish(GameMakerSessionState::Disconnected,"GameMaker setup cancelled before helper loading");gmlSession_.reset();return;}
+        if(s.disableRequested) {publish(GameMakerSessionState::Disconnected,"GameMaker setup cancelled before helper loading");retireGameMakerSessionLocked();return;}
         if(!eventHeld) {lock.unlock();requestTraceSyncBreak(session->target);return;}
         const char* error=nullptr;
         if(!ValidateGmlRunnerImage({process,remoteRead},s.runner.base,*s.prepared.profile,&error)) {
@@ -485,6 +746,7 @@ void Debugger::serviceGameMaker(bool eventHeld) {
                 loadLibrary=resolveMappedExport(module.base,module.size,"LoadLibraryW");
         if(!loadLibrary){fail("Cannot resolve the target's LoadLibraryW implementation.");return;}
         const auto path=gmlWide(s.prepared.helperPath);
+        MemoryObservationEditLocked mutation(*this);
         s.remotePath=(uint64_t)VirtualAllocEx(process,nullptr,(path.size()+1)*2,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
         if(!s.remotePath || !remoteWrite(process,s.remotePath,path.c_str(),(path.size()+1)*2)) {fail("Could not prepare the helper loader path.");return;}
         s.loaderThread=CreateRemoteThread(process,nullptr,0,(LPTHREAD_START_ROUTINE)loadLibrary,(LPVOID)s.remotePath,0,nullptr);
@@ -502,6 +764,7 @@ void Debugger::serviceGameMaker(bool eventHeld) {
         }
         if(!s.helperBase){fail("The loader exited without a verified helper module event.");return;}
         CloseHandle(s.loaderThread);s.loaderThread=nullptr;
+        MemoryObservationEditLocked mutation(*this);
         VirtualFreeEx(process,(LPVOID)s.remotePath,0,MEM_RELEASE);s.remotePath=0;
         if(s.disableRequested) {
             s.disableRequested=false;view.mappingRetained=true;
@@ -577,7 +840,7 @@ void Debugger::serviceGameMaker(bool eventHeld) {
            !s.lifetimesAddress || s.lifetimesCapacity!=kGmlMaxInstanceLifetimes) {fail("Helper instance lifetime table was not published.");return;}
         gmlOwnedRanges_.push_back({s.lifetimesAddress,sizeof(GmlHelperInstanceLifetime)*s.lifetimesCapacity});
         CloseHandle(s.initThread);s.initThread=nullptr;s.remoteHostHandle=0;
-        VirtualFreeEx(process,(LPVOID)s.config,0,MEM_RELEASE);
+        { MemoryObservationEditLocked mutation(*this); VirtualFreeEx(process,(LPVOID)s.config,0,MEM_RELEASE); }
         std::erase_if(gmlOwnedRanges_,[&](auto range){return range.first==s.config;});s.config=0;
         publish(GameMakerSessionState::Installing,"Installing debugger-owned instruction boundary hooks");
         if(s.disableRequested) {lock.unlock();cleanupGameMakerOwned(true);return;}
@@ -607,14 +870,20 @@ void Debugger::serviceGameMaker(bool eventHeld) {
             // Ownership precedes mutation: protection restoration/cache flushing
             // can fail after the full jump has already been written.
             s.hooks[i]=true;
-            if(!replaceCode(process,address,{site.original.data(),site.byteCount},{patch.data(),site.byteCount},&s.originalProtection[i])) {
+            const bool installed = [&] {
+                MemoryObservationEditLocked mutation(*this);
+                return replaceCode(process,address,{site.original.data(),site.byteCount},{patch.data(),site.byteCount},&s.originalProtection[i]);
+            }();
+            if(!installed) {
                 fail("A verified GML instruction hook could not be installed; disabling owned hooks.");
                 lock.unlock();cleanupGameMakerOwned(true);return;
             }
         }
         view.boundBreakpoints=0;
         view.capabilities.runtimeVerified=true;
-        publish(GameMakerSessionState::Running,"GML hooks installed; waiting for a validated instruction stop");
+        publish(GameMakerSessionState::Running, view.unverified ?
+            "UNVERIFIED adapter hooks installed (read/step only, no value edits); waiting for a validated instruction stop" :
+            "GML hooks installed; waiting for a validated instruction stop");
     }
     if(!eventHeld || !view.ready())return;
     if(s.breakpointUpdate || s.runningCommand!=GmlControlCommand::None) {
@@ -627,6 +896,7 @@ void Debugger::serviceGameMaker(bool eventHeld) {
         control->selectedObjectIndex=s.selectedObject;control->selectedInstanceId=s.selectedInstance;
         std::copy(s.breakpoints.begin(),s.breakpoints.end(),control->breakpoints);
         if(view.stop)control->expectedStop=view.stop->identity;
+        MemoryObservationEditLocked mutation(*this);
         if(!publishControl(process,s.mailbox,*control)){fail("Could not publish the GML control record.");return;}
         s.breakpointUpdate=false;s.runningCommand=GmlControlCommand::None;
         view.boundBreakpoints=(uint32_t)std::count_if(s.breakpoints.begin(),s.breakpoints.end(),[&](const auto& bp){return s.observedCodes[bp.codeIndex];});++view.revision;
@@ -634,33 +904,52 @@ void Debugger::serviceGameMaker(bool eventHeld) {
     if(!s.edits.empty()) {
         auto edits=std::move(s.edits);s.edits.clear();
         for(const auto& edit:edits) {
-            if(!view.stop || state_!=DbgState::Paused || activeTid_!=edit.owner.tid ||
-               !GmlPauseIdentityMatches(view.stop->identity,edit.owner) || edit.revision!=view.revision || edit.slot>=view.stop->numericSlotCount) {
-                view.lastEdit="Rejected stale GML numeric edit.";continue;
+            const auto& request=edit.request;
+            if(s.numericRepair) {commandJournal_.completeObserver(edit.id,DebugCommandOutcome::Failed,DebugCommandError::Busy);continue;}
+            commandJournal_.beginObserver(edit.id);
+            if(request.session!=DebugSessionAuthority{{pid_,sessionGeneration_},controlEpoch_} || !view.stop || state_!=DbgState::Paused || activeTid_!=request.owner.tid ||
+               !GmlPauseIdentityMatches(view.stop->identity,request.owner) || request.snapshotRevision!=view.revision || request.slot>=view.stop->numericSlotCount ||
+               std::none_of(threadHandles_.begin(),threadHandles_.end(),[&](const auto& t){return t.first==request.thread.tid && t.incarnation==request.thread.incarnation;})) {
+                view.lastEdit="Rejected stale GML numeric edit.";
+                commandJournal_.completeObserver(edit.id,DebugCommandOutcome::Failed,DebugCommandError::StopChanged,{},view.lastEdit);continue;
             }
-            const auto& slot=view.stop->numericSlots[edit.slot];GmlRValue fresh{};GmlNumericEditPlan plan;
-            std::string error;GmlNumericLayout layout;layout.validated=true;layout.booleanEncoding=GmlBooleanEncoding::Float64;
+            const auto& slot=view.stop->numericSlots[request.slot];GmlRValue fresh{};GmlNumericEditPlan plan;
+            std::string error;const auto layout=numericLayout(*s.prepared.profile);
             MEMORY_BASIC_INFORMATION region{};
             const DWORD allowed=PAGE_READWRITE|PAGE_WRITECOPY;
             if(!VirtualQueryEx(process,(LPCVOID)slot.address,&region,sizeof(region)) || region.State!=MEM_COMMIT ||
                !(region.Protect&allowed) || (region.Protect&(PAGE_GUARD|PAGE_NOACCESS)) ||
                slot.address<(uint64_t)region.BaseAddress || sizeof(GmlRValue)>region.RegionSize-(slot.address-(uint64_t)region.BaseAddress) ||
                !(slot.scope==GmlVariableScope::SessionInstance ?
-                   ValidateGmlFrozenInstanceSlotOwnership({process,remoteRead},s.runner.base,s.lifetimesAddress,s.lifetimesCapacity,*view.stop,slot):
-                   proveNumericOwner({process,remoteRead},s.runner.base,*view.stop,slot)) ||
+                   ValidateGmlFrozenInstanceSlotOwnership({process,remoteRead},s.runner.base,*s.prepared.profile,
+                       s.lifetimesAddress,s.lifetimesCapacity,*view.stop,slot):
+                   proveNumericOwner({process,remoteRead},s.runner.base,*s.prepared.profile,*view.stop,slot)) ||
                !remoteRead(process,slot.address,&fresh,sizeof(fresh)) ||
-               !PlanGmlNumericEdit(edit.owner,view.stop->identity,slot,fresh,layout,edit.value,plan,&error)) {
-                view.lastEdit=error.empty()?"Numeric storage is no longer an editable canonical value.":error;continue;
+               !PlanGmlNumericEdit(request.owner,view.stop->identity,slot,fresh,layout,std::string_view(request.value.data(),request.valueSize),plan,&error)) {
+                view.lastEdit=error.empty()?"Numeric storage is no longer an editable canonical value.":error;
+                commandJournal_.completeObserver(edit.id,DebugCommandOutcome::Failed,DebugCommandError::OriginalMismatch,{},view.lastEdit);continue;
             }
-            if(!remoteWrite(process,plan.valueAddress,plan.bytes.data(),plan.byteCount)) {
-                (void)remoteWrite(process,plan.valueAddress,&plan.expectedValue.payload,plan.byteCount);
-                view.lastEdit="Numeric write/readback failed; attempted to restore the original payload.";continue;
+            std::shared_ptr<GmlHelperStop> next;
+            try {next=std::make_shared<GmlHelperStop>(*view.stop);view.lastEdit.reserve(160);}
+            catch(...){commandJournal_.completeObserver(edit.id,DebugCommandOutcome::Failed,DebugCommandError::AllocationFailed);continue;}
+            HANDLE original=nullptr;
+            if(!DuplicateHandle(GetCurrentProcess(),process,GetCurrentProcess(),&original,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+                commandJournal_.completeObserver(edit.id,DebugCommandOutcome::Failed,DebugCommandError::ReadFailed);continue;
             }
-            GmlRValue verify{};
-            if(!remoteRead(process,slot.address,&verify,sizeof(verify)) || verify.flags!=fresh.flags || verify.typeTag!=fresh.typeTag) {
-                view.lastEdit="Numeric value metadata failed verification.";continue;
+            s.numericRepair=GameMakerSession::NumericRepair{edit.id,original,plan};
+            MemoryObservationEditLocked mutation(*this);
+            GmlRValue verify{};bool attempted=false;
+            if(!ApplyDebugNumeric({original,remoteRead,remoteWrite},{plan.valueAddress,plan.expectedValue,plan.bytes,plan.byteCount},verify,attempted)) {
+                if(!attempted) {
+                    CloseHandle(original);s.numericRepair.reset();
+                    commandJournal_.completeObserver(edit.id,DebugCommandOutcome::Failed,DebugCommandError::OriginalMismatch);continue;
+                }
+                commandJournal_.observerRecovering(edit.id,DebugCommandError::VerificationFailed);
+                view.lastEdit=repairGmlNumericLocked()?"Numeric edit failed; original payload restored.":"Numeric edit failed; original process repair retained.";continue;
             }
-            auto next=std::make_shared<GmlHelperStop>(*view.stop);next->numericSlots[edit.slot].value=verify;view.stop=std::move(next);
+            next->numericSlots[request.slot].value=verify;view.stop=std::move(next);
+            commandJournal_.completeObserver(edit.id,DebugCommandOutcome::Succeeded,DebugCommandError::None,{DebugObserverEffect::VerifiedCommitted});
+            CloseHandle(original);s.numericRepair.reset();
             view.lastEdit="Numeric value written and verified; its type and metadata were preserved.";
         }
         ++view.revision;
@@ -675,7 +964,7 @@ void Debugger::serviceGameMaker(bool eventHeld) {
         // Keep immutable publications readable by the renderer during bounded
         // remote map traversal. Queued edits retain their original revision.
         lock.unlock();
-        const bool inspected=InspectGmlFrozenInstances({process,remoteRead},s.runner.base,s.lifetimesAddress,s.lifetimesCapacity,
+        const bool inspected=InspectGmlFrozenInstances({process,remoteRead},s.runner.base,*s.prepared.profile,s.lifetimesAddress,s.lifetimesCapacity,
             object,instance,*next,&error);
         lock.lock();
         if(gmlSession_!=session || view.stop!=inspectedStop || view.revision!=inspectedRevision)return;
@@ -712,7 +1001,7 @@ bool Debugger::acceptGameMakerException(uint32_t code,bool firstChance,uint32_t 
     // shared-body extent. Loaded operands are relocated, so raw equality is wrong.
     if(!stop->frameCount)return reject("The GML stop contains no current frame.");
     GmlRunnerContextView context;
-    if(!ReadGmlRunnerContext({hProcess_,remoteRead},s.runner.base,stop->frames[0].frameAddress,
+    if(!ReadGmlRunnerContext({hProcess_,remoteRead},s.runner.base,*s.prepared.profile,stop->frames[0].frameAddress,
         stop->location.byteOffset,stop->frames[0].operandStackTop,context))return reject("The live GML interpreter context no longer validates.");
     const auto& archiveCode=s.archive->code[stop->location.codeIndex];
     char name[1024]{};
@@ -724,7 +1013,7 @@ bool Debugger::acceptGameMakerException(uint32_t code,bool firstChance,uint32_t 
     std::string inspectionError;
     const auto selectedObject=s.selectedObject;const auto selectedInstance=s.selectedInstance;
     lock.unlock();
-    const bool inspected=InspectGmlFrozenInstances({hProcess_,remoteRead},s.runner.base,s.lifetimesAddress,s.lifetimesCapacity,
+    const bool inspected=InspectGmlFrozenInstances({hProcess_,remoteRead},s.runner.base,*s.prepared.profile,s.lifetimesAddress,s.lifetimesCapacity,
         selectedObject,selectedInstance,*stop,&inspectionError);
     lock.lock();
     if(gmlSession_!=session || !gmlSnapshot_.ready())return false;
@@ -773,6 +1062,7 @@ bool Debugger::resumeGameMakerOwned(GmlControlCommand command) {
     control->anchorDepth=stop.frames[0].depth;control->breakpointCount=(uint32_t)s.breakpoints.size();
     control->selectedObjectIndex=s.selectedObject;control->selectedInstanceId=s.selectedInstance;
     std::copy(s.breakpoints.begin(),s.breakpoints.end(),control->breakpoints);
+    MemoryObservationEditLocked mutation(*this);
     if(!publishControl((HANDLE)hProcess_,s.mailbox,*control)) {
         gmlSnapshot_.error="Could not publish the resume command; the GML event remains paused.";return false;
     }
@@ -788,6 +1078,8 @@ void Debugger::invalidateGameMakerPause() {
 void Debugger::cleanupGameMakerOwned(bool alive) {
     std::lock_guard lock(mtx_);
     if(!gmlSession_)return;
+    retireGmlNumericLocked();
+    if(!repairGmlNumericLocked(!alive)){nativeWriteRecoveryPending_=true;return;}
     auto& s=*gmlSession_;const auto previousStop=gmlSnapshot_.stop;const bool heldGml=!!previousStop;gmlSnapshot_.stop.reset();
     gmlSnapshot_.capabilities.runtimeVerified=false;
     bool restored=true,releaseSession=false;
@@ -799,6 +1091,7 @@ void Debugger::cleanupGameMakerOwned(bool alive) {
         if(s.mailbox && helperOwned) {
             auto control=std::make_unique<GmlHelperControl>();control->nonce=s.nonce;
             control->commandSequence=++s.commandSequence;control->command=GmlControlCommand::Disable;
+            MemoryObservationEditLocked mutation(*this);
             restored=publishControl((HANDLE)hProcess_,s.mailbox,*control);
             s.disablePublished=restored;
         }
@@ -815,6 +1108,7 @@ void Debugger::cleanupGameMakerOwned(bool alive) {
                 const uint64_t address=s.runner.base+site.rva;
                 std::array<uint8_t,16> current{};
                 bool ok=remoteRead(hProcess_,address,current.data(),site.byteCount);
+                MemoryObservationEditLocked mutation(*this);
                 if(ok && std::memcmp(current.data(),site.original.data(),site.byteCount))
                     ok=replaceCode((HANDLE)hProcess_,address,
                         {s.patches[i].data(),site.byteCount},{site.original.data(),site.byteCount});
@@ -859,7 +1153,7 @@ void Debugger::cleanupGameMakerOwned(bool alive) {
             gmlSnapshot_.state=GameMakerSessionState::Disconnected;
             gmlSnapshot_.status="GameMaker setup cancelled before loading a helper";
             if(!s.loaderThread && !s.initThread) {
-                if(s.remotePath)VirtualFreeEx((HANDLE)hProcess_,(LPVOID)s.remotePath,0,MEM_RELEASE);
+                if(s.remotePath) { MemoryObservationEditLocked mutation(*this); VirtualFreeEx((HANDLE)hProcess_,(LPVOID)s.remotePath,0,MEM_RELEASE); }
                 releaseSession=true;gmlOwnedRanges_.clear();
             }
         }
@@ -871,9 +1165,9 @@ void Debugger::cleanupGameMakerOwned(bool alive) {
         }
     } else {
         gmlSnapshot_.mappingRetained=false;gmlSnapshot_.state=GameMakerSessionState::Disconnected;
-        gmlSnapshot_.status="GameMaker process exited";gmlOwnedRanges_.clear();
+        gmlSnapshot_.status="GameMaker process exited";gmlOwnedRanges_.clear();releaseSession=true;
     }
     s.disableRequested=false;++gmlSnapshot_.revision;
-    if(releaseSession)gmlSession_.reset();
+    if(releaseSession)retireGameMakerSessionLocked();
 }
 } // namespace ds

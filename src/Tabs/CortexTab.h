@@ -21,6 +21,8 @@ namespace ds {
 // deterministic "chat with the binary" Q&A box. No model dependency — the reasoning
 // is grounded in the static evidence and honest about its confidence.
 class CortexTab final : public ITab {
+    friend struct CortexUiFixtureAccess;
+    friend struct AnalysisCaptureUiFixtureAccess;
 public:
     CortexTab();
     ~CortexTab() override;
@@ -30,8 +32,9 @@ public:
 
 private:
     void analyze(AppContext& ctx);          // queue the pipeline on the owned worker
-    void pumpAnalysis(AppContext& ctx);     // bounded snapshot staging + result adoption
+    void pumpAnalysis(AppContext& ctx);     // cancellation + exact-identity result adoption
     void cancelAnalysis();
+    bool analysisRunning() const;
     void ask(AppContext& ctx, const std::string& q);
     void renderBehaviors(AppContext& ctx);
     void renderFunctions(AppContext& ctx);
@@ -52,6 +55,7 @@ private:
     std::vector<CortexFuncInfo> funcInfo_;   // per-function annotation facts (FuncAnnotate)
     XrefIndex                   xref_;
     CrackmeTriageReport         crackmeTriage_;
+    BehaviorFactReport             behaviorFacts_;
     CortexReport                rep_;
 
     bool     analyzed_     = false;
@@ -63,6 +67,7 @@ private:
     int      behSel_       = -1;
     char     input_[512]   = "";
     std::vector<std::pair<std::string, std::string>> chat_;   // (question, answer)
+    std::vector<std::vector<size_t>> chatBehaviorLinks_; // retained report indices, never recomputed per frame
     bool     scrollChat_   = false;
     bool     focusQuestion_ = false;
     char     functionFilter_[192] = "";

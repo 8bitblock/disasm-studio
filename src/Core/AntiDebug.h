@@ -25,7 +25,7 @@ enum class RdtscInterception : uint8_t {
 // Every switch is deliberately false/off by default.  The policy is captured at
 // attach/launch time so a session cannot become half-concealed while it is running.
 struct AntiDebugPolicy {
-    bool normalizePeb = false;               // PEB BeingDebugged + NtGlobalFlag
+    bool normalizePeb = false;               // PEB NtGlobalFlag; BeingDebugged remains unchanged for controls
     bool normalizeProcessHeap = false;       // process-heap Flags + ForceFlags
     bool hideProcessDebugQueries = false;    // NtQueryInformationProcess debug classes
     bool hideKernelDebuggerQuery = false;    // NtQuerySystemInformation class 35

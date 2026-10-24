@@ -1,6 +1,8 @@
 // The recovery destination stays on both drawer rails, including an empty
 // project and a collapsed drawer. Exercise actual mouse input and tab bounds.
-static void checkPatchTabVisibility(const std::string& path) {
+static void checkPatchTabVisibility(const std::string& path) { return ds::PatchUiFixtureAccess::checkPatchTabVisibility(path); }
+
+void ds::PatchUiFixtureAccess::checkPatchTabVisibility(const std::string& path) {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGuiIO& io = ImGui::GetIO();

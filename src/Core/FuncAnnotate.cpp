@@ -9,6 +9,8 @@
 #include "ApiDatabase.h"
 #include "ApiInfo.h"
 #include "BranchComment.h"
+#include "DataFlow.h"
+#include "InstructionExplanation.h"
 #include "NetworkApiCatalog.h"
 #include "ValidationApiCatalog.h"
 #include "InstructionReference.h"   // instrDataRef / instrImmRef: pure operand parses
@@ -587,23 +589,6 @@ bool writesMemFirstOp(const Instruction& in) {
     return true;
 }
 
-const char* jccExprOp(const std::string& m, bool& isSigned, bool& isUnsigned) {
-    isSigned = isUnsigned = false;
-    if (m == "je"  || m == "jz")  return "==";
-    if (m == "jne" || m == "jnz") return "!=";
-    if (m == "jg"  || m == "jnle"){ isSigned = true;   return ">";  }
-    if (m == "jge" || m == "jnl") { isSigned = true;   return ">="; }
-    if (m == "jl"  || m == "jnge"){ isSigned = true;   return "<";  }
-    if (m == "jle" || m == "jng") { isSigned = true;   return "<="; }
-    if (m == "ja"  || m == "jnbe"){ isUnsigned = true; return ">";  }
-    if (m == "jae" || m == "jnb") { isUnsigned = true; return ">="; }
-    if (m == "jb"  || m == "jnae"){ isUnsigned = true; return "<";  }
-    if (m == "jbe" || m == "jna") { isUnsigned = true; return "<="; }
-    if (m == "js")  return "s";     // sign set / clear handled specially
-    if (m == "jns") return "ns";
-    return nullptr;
-}
-
 bool isCondJump(const Instruction& in) {
     if (in.flow.kind != FlowKind::None)
         return in.flow.kind == FlowKind::ConditionalBranch && HasBranchTarget(in);
@@ -619,14 +604,6 @@ bool isFlagSetter(const std::string& m) {
 
 bool isFlagSetter(const Instruction& in) {
     return in.flagsWritten != 0 || isFlagSetter(in.mnemonic);
-}
-
-bool nameLooksLikeCompare(const std::string& nm) {
-    std::string n = toLower(nm);
-    return n.find("strcmp") != std::string::npos || n.find("stricmp") != std::string::npos ||
-           n.find("memcmp") != std::string::npos || n.find("wcscmp") != std::string::npos ||
-           n.find("lstrcmp") != std::string::npos || n.find("comparestring") != std::string::npos ||
-           n.find("strncmp") != std::string::npos || n.find("cmpi") != std::string::npos;
 }
 
 std::optional<NetworkApiMatch> exactNetworkApiForName(const std::string& qualified) {
@@ -749,6 +726,116 @@ bool checkedAddSigned(int64_t left, int64_t right, int64_t& result) {
         return false;
     result = left + right;
     return true;
+}
+
+// Bounded block-local provenance for explanatory comments. This deliberately
+// shares the decompiler's per-flag model and formatter, without building a
+// second data-flow graph on the annotation path. Unsupported flag producers
+// retire only the facts that can no longer be justified.
+FlagState annotationBranchFlags(const BasicBlock& block, size_t before, bool x64) {
+    FlagState flags;
+    const Arch arch = x64 ? Arch::X64 : Arch::X86;
+    for (size_t i = 0; i < before; ++i) {
+        const Instruction& instruction = block.insns[i];
+        const std::string mnemonic = toLower(instruction.mnemonic);
+        if (InstructionIsCall(instruction)) { flags.clear(); continue; }
+        const auto effects = LiftInstructionSemantics(instruction, arch);
+        const RW rw = classifyRW(instruction);
+        bool zeroShift = false;
+        if (mnemonic == "shl" || mnemonic == "sal" || mnemonic == "shr" || mnemonic == "sar") {
+            uint16_t width = 0;
+            uint64_t count = 0;
+            bool countValid = false;
+            if (instruction.typedOperands.size() == 2) {
+                width = instruction.typedOperands[0].widthBits;
+                countValid = instruction.typedOperands[1].kind == OperandKind::Immediate;
+                count = instruction.typedOperands[1].immediate;
+            } else if (instruction.typedOperands.empty()) {
+                const auto operands = splitOps(instruction.operands);
+                if (operands.size() == 2) {
+                    width = registerWidthBits(operands[0], x64);
+                    if (!width) width = textMemoryWidthBits(operands[0]);
+                    int64_t parsed = 0;
+                    countValid = parseImm(operands[1], parsed);
+                    count = static_cast<uint64_t>(parsed);
+                }
+            }
+            zeroShift = countValid && width && ((count & (width == 64 ? 63 : 31)) == 0);
+        }
+        if (zeroShift) {
+            // A zero count preserves flags and the operand bits. A 32-bit
+            // register destination still clears its parent's upper half.
+            if (x64) {
+                std::string destination;
+                if (!instruction.typedOperands.empty() && instruction.typedOperands[0].kind == OperandKind::Register)
+                    destination = instruction.typedOperands[0].registerName;
+                else if (instruction.typedOperands.empty()) {
+                    const auto operands = splitOps(instruction.operands);
+                    if (!operands.empty()) destination = operands[0];
+                }
+                if (registerWidthBits(destination, x64) == 32) {
+                    const std::string family = canonReg(destination);
+                    for (auto& flag : flags.flags)
+                        if (flag.valid && flag.widthBits > 32 &&
+                            std::find(flag.dependencies.begin(), flag.dependencies.end(), family) != flag.dependencies.end()) flag = {};
+                }
+            }
+            continue;
+        }
+        for (const auto& reg : rw.writes) flags.invalidateDependency(reg);
+        if (effects.writesMemory || writesMemFirstOp(instruction) || mnemonic == "push")
+            flags.invalidateDependency("MEM");
+
+        uint8_t written = 0;
+        if (instruction.flagsWritten & SemanticFlagBit(SemanticFlag::Carry)) written |= kX86FlagCF;
+        if (instruction.flagsWritten & SemanticFlagBit(SemanticFlag::Zero)) written |= kX86FlagZF;
+        if (instruction.flagsWritten & SemanticFlagBit(SemanticFlag::Sign)) written |= kX86FlagSF;
+        if (instruction.flagsWritten & SemanticFlagBit(SemanticFlag::Overflow)) written |= kX86FlagOF;
+        if (instruction.flagsWritten & SemanticFlagBit(SemanticFlag::Parity)) written |= kX86FlagPF;
+        if (mnemonic == "inc" || mnemonic == "dec") written |= kX86TrackedFlags & ~kX86FlagCF;
+        else if (mnemonic == "bt" || mnemonic == "btc" || mnemonic == "btr" || mnemonic == "bts")
+            written |= kX86FlagCF | kX86FlagSF | kX86FlagOF | kX86FlagPF;
+        else if (isFlagSetter(mnemonic)) written |= kX86TrackedFlags;
+        if (written) flags.clear(written);
+        const bool preservesFlags = mnemonic == "mov" || mnemonic == "movabs" || mnemonic == "movzx" ||
+            mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "xchg" ||
+            mnemonic == "not" || mnemonic == "push" || mnemonic == "pop" || mnemonic == "nop" ||
+            mnemonic == "leave" || mnemonic.rfind("set", 0) == 0 || mnemonic.rfind("cmov", 0) == 0;
+        if (!written && !preservesFlags) flags.clear();
+        if (mnemonic != "cmp" && mnemonic != "test") continue;
+        std::vector<std::string> operands;
+        uint16_t width = 0;
+        std::vector<std::string> dependencies = rw.reads;
+        bool valid = true;
+        if (!instruction.typedOperands.empty()) {
+            if (instruction.typedOperands.size() != 2) continue;
+            for (const auto& operand : instruction.typedOperands) {
+                valid &= OperandReads(operand.access);
+                std::string text = instruction_explanation_detail::operand(operand);
+                valid &= !text.empty();
+                if (operand.kind == OperandKind::Memory) dependencies.push_back("MEM");
+                if (operand.kind == OperandKind::Register) {
+                    const auto reg = DescribeRegisterSlice(operand.registerName, 0, arch);
+                    valid &= reg.widthBits && (!operand.widthBits || reg.widthBits == operand.widthBits);
+                }
+                operands.push_back(std::move(text));
+            }
+            width = instruction.typedOperands.front().widthBits;
+        } else {
+            operands = splitOps(instruction.operands);
+            if (operands.size() != 2) continue;
+            width = registerWidthBits(operands[0], x64);
+            if (!width) width = textMemoryWidthBits(operands[0]);
+            if (instruction.operands.find('[') != std::string::npos) dependencies.push_back("MEM");
+        }
+        if (!valid || !width || width > 64) continue;
+        const CmpKind kind = mnemonic == "cmp" ? CmpKind::Cmp :
+                            operands[0] == operands[1] ? CmpKind::TestZero : CmpKind::TestAnd;
+        flags.setSource(instruction.address);
+        flags.write(kX86TrackedFlags, kind, operands[0], kind == CmpKind::TestZero ? "" : operands[1],
+                    rw.reads, width, dependencies);
+    }
+    return flags;
 }
 
 // One flat, address-ordered view over the CFG with block boundaries kept.
@@ -1696,90 +1783,87 @@ FuncAnnotations AnnotateFunction(const ControlFlowGraph& g, const AnnotateOption
 
             // ---- conditional branch meaning ----
             if (isCondJump(in) && k == b.insns.size() - 1) {
-                // Find the flag setter scanning backwards in this block.
-                const Instruction* fs = nullptr;
-                for (size_t j = k; j-- > 0;) {
-                    if (isFlagSetter(b.insns[j])) { fs = &b.insns[j]; break; }
-                    if (InstructionIsCall(b.insns[j])) break;   // a call clobbers flags
+                const FlagState flags = annotationBranchFlags(b, k, x64);
+                const auto explanation = ExplainX86Condition(toLower(in.mnemonic), flags, in.address);
+                uint64_t branchTarget = 0;
+                const bool targetValid = TryGetDirectTarget(in, branchTarget);
+                const std::string targetText = targetValid ? vaHex(branchTarget) : std::string();
+                std::string text = explanation.resolved
+                    ? ConditionalBranchComment(explanation.condition, targetText)
+                    : StaticBranchComment(in, x64 ? Arch::X64 : Arch::X86);
+                std::string evidence = "The branch consumes only its required flags; ";
+                const Instruction* producer = nullptr;
+                size_t producerIndex = 0;
+                if (explanation.producerValid) {
+                    for (size_t j = 0; j < k; ++j)
+                        if (b.insns[j].address == explanation.producerVA) {
+                            producer = &b.insns[j]; producerIndex = j; break;
+                        }
                 }
-                bool sgn = false, uns = false;
-                const char* op = jccExprOp(in.mnemonic, sgn, uns);
-                std::string cond, ev;
-                if (fs && op) {
-                    std::vector<std::string> fo = splitOps(fs->operands);
-                    std::string A = fo.size() > 0 ? fo[0] : "";
-                    std::string Bp = fo.size() > 1 ? fo[1] : "";
-                    if (fs->mnemonic == "test" && fo.size() == 2 && A == Bp) {
-                        if (!std::strcmp(op, "==")) cond = A + " == 0";
-                        else if (!std::strcmp(op, "!=")) cond = A + " != 0";
-                        else if (!std::strcmp(op, "s"))  cond = A + " < 0";
-                        else if (!std::strcmp(op, "ns")) cond = A + " >= 0";
-                        else cond = A + " " + op + " 0";
-                    } else if (fs->mnemonic == "test") {
-                        cond = "(" + A + " & " + Bp + ") " + (std::strcmp(op, "==") ? "!= 0" : "== 0");
-                    } else if (fs->mnemonic == "cmp") {
-                        if (!std::strcmp(op, "s"))      cond = A + " - " + Bp + " < 0";
-                        else if (!std::strcmp(op, "ns")) cond = A + " - " + Bp + " >= 0";
-                        else cond = A + " " + op + " " + Bp + (sgn ? " (signed)" : uns ? " (unsigned)" : "");
-                    } else {   // arithmetic set the flags
-                        cond = "result of `" + fs->mnemonic + " " + fs->operands + "` " +
-                               (std::strcmp(op, "==") == 0 ? "is zero" :
-                                std::strcmp(op, "!=") == 0 ? "is non-zero" :
-                                std::string("compares ") + op + " 0");
-                    }
-                    ev = "flags set by `" + fs->mnemonic + " " + fs->operands + "` at " + vaHex(fs->address);
+                if (producer) evidence += "flags set by `" + InstructionText(*producer) + "` at " + vaHex(producer->address);
+                else evidence += "a complete common flag source is not proved in this block";
 
-                    // Did the compared value come from the previous call's return?
-                    std::vector<std::string> fsRegs; regsInText(fs->operands, fsRegs);
-                    bool usesRax = std::find(fsRegs.begin(), fsRegs.end(), "rax") != fsRegs.end();
-                    std::string callerNote, calleeNm;
-                    if (usesRax) {
-                        for (size_t j = k; j-- > 0;) {
-                            const Instruction& p = b.insns[j];
-                            if (p.address >= fs->address) continue;
-                            RW rw = classifyRW(p);
-                            bool wrAx = false;
-                            for (auto& r : rw.writes) if (r == "rax") wrAx = true;
-                            if (p.isCall) { calleeNm = callName(p); if (calleeNm.empty()) calleeNm = "the previous call"; break; }
-                            if (wrAx) break;
+                // A familiar name alone is not equality evidence. Require the
+                // full 32-bit integer return, its actual tested constant, an
+                // exact comparator contract and no intervening accumulator write.
+                const std::string branchMnemonic = toLower(in.mnemonic);
+                const bool equalityBranch = branchMnemonic == "je" || branchMnemonic == "jz";
+                const bool inequalityBranch = branchMnemonic == "jne" || branchMnemonic == "jnz";
+                if (explanation.resolved && producer && (equalityBranch || inequalityBranch)) {
+                    int64_t testedConstant = 0;
+                    bool testedReturn = false;
+                    const std::string producerMnemonic = toLower(producer->mnemonic);
+                    if (producer->typedOperands.size() == 2) {
+                        const auto& lhs = producer->typedOperands[0];
+                        const auto& rhs = producer->typedOperands[1];
+                        if (lhs.kind == OperandKind::Register && lhs.widthBits == 32 &&
+                            toLower(lhs.registerName) == "eax") {
+                            if (producerMnemonic == "test" && rhs.kind == OperandKind::Register &&
+                                rhs.widthBits == 32 && toLower(rhs.registerName) == "eax") testedReturn = true;
+                            else if (producerMnemonic == "cmp" && rhs.kind == OperandKind::Immediate) {
+                                testedReturn = true;
+                                testedConstant = static_cast<int64_t>(rhs.immediate);
+                            }
+                        }
+                    } else if (producer->typedOperands.empty()) {
+                        const auto operands = splitOps(producer->operands);
+                        if (operands.size() == 2 && toLower(operands[0]) == "eax") {
+                            if (producerMnemonic == "test" && toLower(operands[1]) == "eax") testedReturn = true;
+                            else if (producerMnemonic == "cmp") testedReturn = parseImm(operands[1], testedConstant);
                         }
                     }
-                    std::string txt;
-                    uint64_t branchTarget = 0;
-                    const bool targetValid = TryGetDirectTarget(in, branchTarget);
-                    const std::string targetText = targetValid ? vaHex(branchTarget) : std::string();
-                    if (!calleeNm.empty() && nameLooksLikeCompare(calleeNm)) {
-                        bool jumpOnNonZero = !std::strcmp(op, "!=");
-                        bool jumpOnZero    = !std::strcmp(op, "==");
-                        if (jumpOnNonZero)
-                            txt = ConditionalBranchComment(calleeNm +
-                                  " result is non-zero (strings/memory differ)", targetText);
-                        else if (jumpOnZero)
-                            txt = ConditionalBranchComment(calleeNm +
-                                  " result is zero (contents equal)", targetText);
-                        if (!txt.empty()) ev += "; " + calleeNm + " returns 0 on equality";
-                    }
-                    if (txt.empty()) {
-                        txt = ConditionalBranchComment(cond, targetText);
-                        if (!calleeNm.empty()) {
-                            txt += " — return value of " + calleeNm + " controls this branch";
-                            ev += "; value comes from " + calleeNm;
+                    if (testedReturn) {
+                        std::string callee;
+                        for (size_t j = producerIndex; j-- > 0;) {
+                            const Instruction& previous = b.insns[j];
+                            if (InstructionIsCall(previous)) { callee = callName(previous); break; }
+                            const RW rw = classifyRW(previous);
+                            if (std::find(rw.writes.begin(), rw.writes.end(), "rax") != rw.writes.end()) break;
+                            const std::string mnemonic = toLower(previous.mnemonic);
+                            if (previous.typedOperands.empty() && !isFlagSetter(mnemonic) &&
+                                !isWriteFirstOp(mnemonic) && !isRmwFirstOp(mnemonic) &&
+                                mnemonic != "nop" && mnemonic != "push" && mnemonic != "pop") break;
+                        }
+                        if (const auto contract = exactEqualityCompareForName(callee);
+                            contract && testedConstant == contract->equalityResult) {
+                            const std::string value = testedConstant == 0
+                                ? equalityBranch ? "zero" : "non-zero"
+                                : std::string(equalityBranch ? "equal to " : "different from ") + std::to_string(testedConstant);
+                            // CompareString's zero is an error, so a not-equal-to-2
+                            // branch cannot be described solely as contents differ.
+                            const std::string meaning = equalityBranch ? "contents equal" :
+                                contract->equalityResult == 0 ? "strings/memory differ" : "contents differ or comparison failed";
+                            text = ConditionalBranchComment(callee + " result is " + value + " (" + meaning + ")", targetText);
+                            evidence += "; exact " + contract->canonicalName + " contract returns " +
+                                std::to_string(contract->equalityResult) + " on equality; unmodified 32-bit return reaches this comparison";
                         }
                     }
-                    if (loopTermVAs.count(in.address)) {
-                        txt = "loop: " + txt;
-                        note(in.address, NoteKind::Loop, txt, ev + "; backward branch closes a loop", 0.7f);
-                    } else {
-                        note(in.address, NoteKind::Branch, txt, ev, 0.75f);
-                    }
-                } else if (loopTermVAs.count(in.address)) {
-                    uint64_t branchTarget = 0;
-                    const bool targetValid = TryGetDirectTarget(in, branchTarget);
-                    note(in.address, NoteKind::Loop,
-                         "loop: " + ConditionalBranchComment("its condition is true",
-                             targetValid ? vaHex(branchTarget) : std::string()),
-                         "backward conditional branch (flag source not identified)", 0.6f);
                 }
+                if (text.empty()) text = ConditionalBranchComment("its condition is true", targetText);
+                const bool loop = loopTermVAs.count(in.address) != 0;
+                if (loop) { text = "loop: " + text; evidence += "; backward branch closes a loop"; }
+                note(in.address, loop ? NoteKind::Loop : NoteKind::Branch, text, evidence,
+                     explanation.resolved ? 0.75f : 0.6f);
             }
 
             // ---- vtable pointer store: lea reg, [code]; ... mov [obj], reg ----

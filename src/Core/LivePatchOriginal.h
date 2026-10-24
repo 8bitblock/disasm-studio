@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DebugTargetIdentity.h"
+#include "DebuggerMemoryCommands.h"
 #include "PatchSet.h"
 
 #include <algorithm>
@@ -21,6 +22,7 @@ struct LivePatchOriginal {
     DebugTargetIdentity owner{};
     uint64_t runtimeVA = 0;
     std::vector<uint8_t> bytes;
+    std::optional<DebugMemoryModuleIdentity> module; // captured at mutation, never refreshed from a reused base
 };
 
 using LivePatchOriginalMap = std::unordered_map<uint64_t, LivePatchOriginal>;
@@ -92,7 +94,8 @@ inline LivePatchOriginalPlan PlanLivePatchOriginal(
     DebugTargetIdentity owner,
     uint64_t fileVA,
     uint64_t runtimeVA,
-    std::vector<uint8_t> observed) {
+    std::vector<uint8_t> observed,
+    std::optional<DebugMemoryModuleIdentity> module = {}) {
     LivePatchOriginalPlan result;
     auto fail = [&](LivePatchOriginalError error) {
         result.error = error;
@@ -112,7 +115,7 @@ inline LivePatchOriginalPlan PlanLivePatchOriginal(
     if (exact != retained.end()) {
         if (!DebugTargetIdentityMatches(exact->second.owner, owner))
             return fail(LivePatchOriginalError::OwnerConflict);
-        if (exact->second.runtimeVA != runtimeVA)
+        if (exact->second.runtimeVA != runtimeVA || exact->second.module != module)
             return fail(LivePatchOriginalError::RuntimeMappingConflict);
     }
 
@@ -134,7 +137,7 @@ inline LivePatchOriginalPlan PlanLivePatchOriginal(
         const size_t count = std::min(observed.size() - outOffset,
                                       prior.bytes.size() - priorOffset);
         if (!count) continue;
-        if (prior.runtimeVA > std::numeric_limits<uint64_t>::max() - priorOffset ||
+        if (prior.module != module || prior.runtimeVA > std::numeric_limits<uint64_t>::max() - priorOffset ||
             runtimeVA + outOffset != prior.runtimeVA + priorOffset)
             return fail(LivePatchOriginalError::RuntimeMappingConflict);
         std::copy_n(prior.bytes.begin() + priorOffset, count,
@@ -155,6 +158,7 @@ inline LivePatchOriginalPlan PlanLivePatchOriginal(
     result.original.owner = owner;
     result.original.runtimeVA = runtimeVA;
     result.original.bytes = std::move(observed);
+    result.original.module = module;
     result.retainedBytesAfter = withoutOld + result.original.bytes.size();
     return result;
 }
@@ -256,7 +260,7 @@ inline LivePatchRestorationPlan PlanLivePatchRestoration(
                                                  patch.address + patchSize);
             const size_t outOffset = static_cast<size_t>(overlapBegin - removed.address);
             const size_t priorOffset = static_cast<size_t>(overlapBegin - patch.address);
-            if (runtimeVA + outOffset != prior->second.runtimeVA + priorOffset)
+            if (prior->second.module != original->second.module || runtimeVA + outOffset != prior->second.runtimeVA + priorOffset)
                 return fail(LivePatchOriginalError::RuntimeMappingConflict);
             const size_t count = static_cast<size_t>(overlapEnd - overlapBegin);
             if (count > kMaxLivePatchOriginalBytes - composedBytes)

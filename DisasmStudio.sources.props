@@ -1,0 +1,258 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <DsRuntimeSource Include="src\App.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Ui\Theme.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Ui\Fonts.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Ui\Widgets.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Ui\ExecutionHistoryView.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Ui\CommandPalette.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Core\BinaryFile.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\BinaryImageMapping.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PeFormatParser.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ElfFormatParser.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\MachOFormatParser.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\JvmFormatParser.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\GmlFormatParser.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AddressInspector.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ListingInstructionController.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ListingPage.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ListingTopologyController.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\RegisterInspectionController.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\LiveTextInspection.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\NativeWatchObservation.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\NativeStackObservation.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ProcessManager.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\ProcessMemorySession.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\FunctionAnalyzer.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\CodeDataClassifier.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\BinaryOverview.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\JumpTableResolver.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\FunctionNamer.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\BehaviorEvidence.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\BehaviorDiscovery.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\BehaviorDiscoverySession.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\ActionCapture.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DebuggerActionCapture.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewBehavior.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewStack.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewExports.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Core\Debugger.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerBreakpointMemory.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerMemory.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerMemoryAccess.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerThreads.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerRegisters.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerHardware.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\LivePatchWorkflow.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerBreakpoints.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerExecution.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerObservers.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\ArtifactWrite.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DebuggerGameMaker.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\SymbolResolver.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\SymbolService.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\CFG.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Cond.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ConnectionSchema.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Demangle.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\LiveExportCatalog.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\NetworkEndpoint.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\NetworkApiCatalog.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ValidationApiCatalog.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\VerificationApiCatalog.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\MachineIdentityApiCatalog.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AuthorizationTrail.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AuthorizationPatchAdvisor.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AuthorizationExperiment.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AuthorizationFieldAlias.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\CrackmeTriage.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PersistentStateCatalog.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AuthorizationAnalysis.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AuthorizationWatch.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Json.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AtomicFile.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\Preferences.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\Project.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\ProjectAnnotationCodec.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ProjectSessionCodec.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ProjectPatchCodec.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ProjectSchema.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Decompiler.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DecompilePresentation.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DecompileOutput.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DecompileOutputWriter.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DataFlow.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DataFlowTyped.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ValueOrigin.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\StringActionTrace.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\SignatureLibrary.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\SignatureScanService.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\SignatureScanNative.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TechScan.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ResourceDecode.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\JavaScan.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Inflate.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\RuntimeScan.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\JvmClass.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\GameMakerArchive.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\GameMakerDebug.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\GameMakerHelperImage.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\GameMakerInspection.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\GameMakerRunner.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\GameMakerRunnerDiscovery.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Jdwp.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\JdwpClient.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JvmAttach.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\XrefIndex.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AnalysisJobs.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\AnalysisService.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\StaticDecompileController.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\AnalysisOutputs.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\AnalysisTriagePass.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriageImageEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriageFunctionEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\AnalysisExecutor.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\AnalysisCache.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DocumentContext.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DocumentPatch.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DocumentOverride.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DocumentSemanticTransfer.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DocumentAnalystMetadata.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DocumentBreakpoint.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DocumentTypes.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DocumentGameMaker.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\DocumentConnections.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\ModuleRegistry.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\InvestigationIndex.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\InvestigationService.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\CodeExport.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\FirmwareSniffer.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\TraceCoverage.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DllDebugPlan.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\UnpackEngine.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PeUnpack.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AdaptiveUnpack.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\AdaptiveUnpackImports.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\AdaptiveUnpackService.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\StaticUnpack.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PassiveDump.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\AntiDebug.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\LivePseudocodeController.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\LiveScanService.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\MemoryScan.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\MemoryPointer.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\MemoryTable.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\AlgoScan.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\FuncAnnotate.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\GameContext.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\JvmAnnotate.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\SigMatch.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PatchPlacer.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\ExprAst.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Simplify.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Synthesis.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PathExplore.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\SymEngine.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\SynthesisJob.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PathExploreJob.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PatchCompiler.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Report.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Cortex.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\Prism.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PrismSampler.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\SemanticDiff.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\SemanticDiffBinary.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\SemanticTransfer.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Disasm\ZydisDisassembler.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Disasm\CapstoneDisassembler.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Disasm\DisassemblerFactory.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Disasm\JvmDisassembler.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Disasm\GmlDisassembler.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Disasm\Assembler.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Tabs\ProjectsTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\CommunicationsTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\ConnectionsTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\SigScannerTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewTab.cpp" Component="Ui">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </DsRuntimeSource>
+    <DsRuntimeSource Include="src\Tabs\BinaryViewHostTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewOverview.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewWorkflow.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewDecompile.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewTypes.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewValueOrigin.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewStringTrace.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewGml.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\MemoryToolsTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryDiffTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryTechTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\CortexTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\PrismTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Core\DataFlowControl.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DataFlowControlWriter.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\LiveListingBuild.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\LiveListingController.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\LiveScanListing.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewLiveListing.cpp" Component="Ui" />
+  </ItemGroup>
+  <ItemGroup>
+    <DsRuntimeSource Include="src\Core\TriageAuthorizationEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriageEvidenceStorage.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriageInstructionFacts.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriageLineageEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriageLocalEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriagePatchAdviceEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriagePathEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriagePredicateEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriageReplyEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriageScalarEvidence.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\TriageTrailEvidence.cpp" Component="WindowsServices" />
+  </ItemGroup>
+  <ItemGroup>
+    <DsRuntimeSource Include="src\Core\DataFlowPresentation.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DataFlowPresentationWriter.cpp" Component="Foundation" />
+  </ItemGroup>
+  <ItemGroup>
+    <DsRuntimeSource Include="src\Core\BehaviorSearch.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\CodeBeautifier.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DapProtocol.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\GameKnowledge.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\JavaScriptAst.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptBeautifier.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptBindings.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptPackage.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptSource.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\JavaScriptSyntax.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\LibraryCode.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\LibraryCodeDatabase.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\ManagedDebugger.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\ManagedDebuggerPackage.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\PeEntryRecovery.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\TreeSitterJavaScript.c" Component="WindowsServices"><CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>Default</LanguageStandard>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <PreprocessorDefinitions>TREE_SITTER_HIDE_SYMBOLS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)third_party\tree-sitter\lib\include;$(ProjectDir)third_party\tree-sitter-javascript\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </DsRuntimeSource>
+    <DsRuntimeSource Include="src\Core\TreeSitterJavaScriptScanner.c" Component="WindowsServices"><CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>Default</LanguageStandard>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <PreprocessorDefinitions>TREE_SITTER_HIDE_SYMBOLS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)third_party\tree-sitter\lib\include;$(ProjectDir)third_party\tree-sitter-javascript\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </DsRuntimeSource>
+    <DsRuntimeSource Include="src\Core\TreeSitterRuntime.c" Component="WindowsServices"><CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>Default</LanguageStandard>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <PreprocessorDefinitions>TREE_SITTER_HIDE_SYMBOLS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)third_party\tree-sitter\lib\include;$(ProjectDir)third_party\tree-sitter-javascript\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </DsRuntimeSource>
+    <DsRuntimeSource Include="src\Tabs\BinaryViewBehaviorSearch.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\CommunicationsManaged.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\SourcesTab.cpp" Component="Ui" />
+  </ItemGroup>
+</Project>

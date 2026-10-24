@@ -18,6 +18,9 @@ build_msbuild.log
 *.VC.db
 *.VC.opendb
 
+# Reproducible graph navigation cache; retained tracked reports stay reviewable.
+/graphify-out/cache/
+
 # Local full-project backup/snapshot copies (not part of the tracked project)
 correctnress check/
 dissassembler/

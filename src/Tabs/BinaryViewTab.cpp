@@ -1,13 +1,16 @@
 #include "BinaryViewTab.h"
-#include "../Core/PatchRecovery.h"
 #include "../Core/FunctionAnalyzer.h"
 #include "../Core/FunctionNamer.h"
+#include "../Core/FunctionNamePresentation.h"
 #include "../Core/CFG.h"
 #include "../Core/Cond.h"
 #include "../Core/BranchComment.h"
 #include "../Core/CodeByteSignatureBuilder.h"
 #include "../Core/InstructionBytePattern.h"
+#include "../Core/InstructionExplanation.h"
 #include "../Core/Decompiler.h"
+#include "../Core/FunctionPrototype.h"
+#include "../Core/CodeBeautifier.h"
 #include "../Core/Demangle.h"
 #include "../Core/AnalysisService.h"
 #include "../Core/AddressSpan.h"
@@ -33,6 +36,7 @@
 #include "../Disasm/Assembler.h"
 #include "DataRef.h"
 #include "../Ui/Fonts.h"
+#include "../Ui/CodeText.h"
 #include "../Ui/Icons.h"   // DS_ICON_FOLDER for the archive banner
 #include "../Ui/Theme.h"
 #include "../Ui/Widgets.h"   // ui::Toast for one-shot patch/revert results
@@ -56,10 +60,89 @@
 #include <iterator>
 #include <limits>
 #include <string_view>
+#include <type_traits>
+#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 
 namespace ds {
+
+static DecompResult formatDecompPresentation(DecompResult result, bool beautify,
+    CodeFormatLanguage language, std::string* diagnostic = nullptr) {
+    if (diagnostic) diagnostic->clear();
+    if (!beautify) return result;
+    auto formatted = BeautifyPseudocode(result.text, language);
+    if (!formatted.complete) {
+        if (diagnostic) *diagnostic = std::move(formatted.diagnostic);
+        return result;
+    }
+    // Formatting transports the exact semantic spans. A syntax rescan must
+    // never invent value identities or silently leave old byte coordinates.
+    std::vector<size_t> outputLines{0};
+    for (size_t i = 0; i < formatted.text.size(); ++i)
+        if (formatted.text[i] == '\n' && i + 1 < formatted.text.size()) outputLines.push_back(i + 1);
+    auto mapRange = [&](size_t offset, size_t length, size_t& mapped) {
+        if (!length || offset > result.text.size() || length > result.text.size() - offset) return false;
+        mapped = CodeFormatOutputOffset(formatted, offset);
+        const size_t last = CodeFormatOutputOffset(formatted, offset + length - 1);
+        return mapped <= formatted.text.size() && length <= formatted.text.size() - mapped &&
+            last == mapped + length - 1 &&
+            result.text.compare(offset, length, formatted.text, mapped, length) == 0;
+    };
+    auto tokens = result.tokenRanges;
+    for (auto& token : tokens) {
+        size_t mapped = 0;
+        if (!mapRange(token.byteOffset, token.byteLength, mapped)) {
+            if (diagnostic) *diagnostic = "Original layout retained because formatting could not preserve an exact value span.";
+            return result;
+        }
+        token.byteOffset = mapped;
+        token.line = static_cast<size_t>(std::upper_bound(outputLines.begin(), outputLines.end(), mapped) - outputLines.begin() - 1);
+        token.column = mapped - outputLines[token.line];
+    }
+    auto callees = result.calleeLinks;
+    for (auto& callee : callees) {
+        size_t mapped = 0;
+        if (!mapRange(callee.byteOffset, callee.byteLength, mapped)) {
+            if (diagnostic) *diagnostic = "Original layout retained because formatting could not preserve an exact call link.";
+            return result;
+        }
+        callee.byteOffset = mapped;
+    }
+    std::vector<uint64_t> addresses;
+    std::vector<SourceOrigin> origins;
+    std::vector<std::vector<SourceOrigin>> originSets;
+    addresses.reserve(formatted.lineSource.size());
+    origins.reserve(formatted.lineSource.size());
+    for (uint32_t sourceLine : formatted.lineSource) {
+        const size_t index = sourceLine ? size_t(sourceLine - 1) : size_t(-1);
+        const uint64_t va = index < result.lineVA.size() ? result.lineVA[index] : 0;
+        addresses.push_back(va);
+        // An explicit origin remains authoritative even at VA zero. Only old
+        // callers without origin entries receive the legacy nonzero fallback.
+        origins.push_back(index < result.lineOrigins.size() ? result.lineOrigins[index] :
+            SourceOrigin{va, va != 0, va ? SourceOriginGranularity::Instruction : SourceOriginGranularity::Synthetic});
+        originSets.push_back(index < result.lineOriginSets.size() ? result.lineOriginSets[index]
+            : std::vector<SourceOrigin>{origins.back()});
+    }
+    for (const auto& token : tokens) {
+        if (token.line >= originSets.size()) continue;
+        auto& set = originSets[token.line];
+        for (const auto& origin : token.origins) {
+            if (!origin.valid) continue;
+            if (std::none_of(set.begin(), set.end(), [&](const auto& old) {
+                return old.va == origin.va && old.valid == origin.valid && old.granularity == origin.granularity;
+            })) set.push_back(origin);
+        }
+    }
+    result.text = std::move(formatted.text);
+    result.lineVA = std::move(addresses);
+    result.lineOrigins = std::move(origins);
+    result.lineOriginSets = std::move(originSets);
+    result.tokenRanges = std::move(tokens);
+    result.calleeLinks = std::move(callees);
+    return result;
+}
 
 // Stable table IDs retain user widths/visibility in the existing ImGui settings.
 // Navigation and execution gutters cannot be hidden; analyst text columns can.
@@ -398,41 +481,6 @@ static void bumpInvestigationSerial(uint64_t& serial) {
     if (!serial) ++serial;
 }
 
-static void setFunctionOverride(ProjectState& project, uint64_t address,
-                                PjFunctionAction action) {
-    auto it = std::find_if(project.functionOverrides.begin(), project.functionOverrides.end(),
-                           [&](const PjFunctionOverride& item) {
-                               return item.address == address;
-                           });
-    if (it == project.functionOverrides.end()) {
-        PjFunctionOverride item;
-        item.address = address;
-        item.action = action;
-        project.functionOverrides.push_back(std::move(item));
-    } else {
-        if (action == PjFunctionAction::Undefine) {
-            *it = PjFunctionOverride{}; // metadata cannot remain attached to undefine
-            it->address = address;
-        }
-        it->action = action;
-    }
-}
-
-static void setDataOverride(ProjectState& project, uint64_t address, uint64_t size,
-                            PjDataKind kind) {
-    if (!size || address > UINT64_MAX - size) return;
-    const uint64_t end = address + size;
-    project.dataOverrides.erase(
-        std::remove_if(project.dataOverrides.begin(), project.dataOverrides.end(),
-                       [&](const PjDataOverride& item) {
-                           if (!item.size || item.address > UINT64_MAX - item.size) return true;
-                           const uint64_t itemEnd = item.address + item.size;
-                           return address < itemEnd && item.address < end;
-                       }),
-        project.dataOverrides.end());
-    project.dataOverrides.push_back({ address, size, kind, {} });
-}
-
 static std::string_view projectFunctionCallingConvention(const ProjectState& project,
                                                          uint64_t address) {
     for (const PjFunctionOverride& item : project.functionOverrides)
@@ -480,8 +528,15 @@ static const char* decompileDiagnosticKindName(DecompileDiagnosticKind kind) {
         case DecompileDiagnosticKind::ClippedInput:       return "Clipped input";
         case DecompileDiagnosticKind::InstructionLimit:   return "Instruction limit";
         case DecompileDiagnosticKind::DecodeFailure:      return "Decode failure";
+        case DecompileDiagnosticKind::InvalidInstruction: return "Invalid instruction";
+        case DecompileDiagnosticKind::MissingDelaySlot:   return "Missing delay slot";
+        case DecompileDiagnosticKind::JumpTableLimit:     return "Jump-table limit";
+        case DecompileDiagnosticKind::MissingTarget:      return "Missing target";
+        case DecompileDiagnosticKind::ExternalTarget:     return "External target";
         case DecompileDiagnosticKind::MissingChunk:       return "Missing bytes";
+        case DecompileDiagnosticKind::OverlappingChunk:   return "Overlapping chunks";
         case DecompileDiagnosticKind::TruncatedOwnership: return "Truncated ownership";
+        case DecompileDiagnosticKind::AddressOverflow:    return "Address overflow";
         case DecompileDiagnosticKind::Other:              return "Analysis note";
     }
     return "Analysis note";
@@ -499,6 +554,10 @@ static void renderDecompileDiagnostics(const std::vector<DecompileDiagnostic>& d
         ImGui::TextColored(theme::col::warn(), "%s:",
                            decompileDiagnosticKindName(diagnostic.kind));
         ImGui::SameLine();
+        if (diagnostic.addressValid) {
+            ImGui::Text("0x%llX", static_cast<unsigned long long>(diagnostic.address));
+            ImGui::SameLine();
+        }
         ImGui::TextWrapped("%s", diagnostic.message.empty()
                                 ? "No additional detail was supplied."
                                 : diagnostic.message.c_str());
@@ -642,6 +701,15 @@ static uint64_t debugModuleSignature(const DbgSnapshot& snap) {
     return sig;
 }
 
+static bool exactLiveInspectionModules(std::span<const LiveInspectionModule> captured, const DbgSnapshot& snap) {
+    if (captured.size() != snap.modules.size()) return false;
+    for (size_t i=0;i<captured.size();++i) {
+        const auto& module=snap.modules[i];
+        if (captured[i] != LiveInspectionModule{RuntimeVA{module.base},module.size,module.loadGeneration}) return false;
+    }
+    return true;
+}
+
 // Allocation-free ASCII case-insensitive substring search for large side-panel
 // filters. Non-ASCII UTF-8 bytes compare exactly, so valid UTF-8 text remains safe.
 static bool containsAsciiInsensitive(std::string_view haystack, const char* needle) {
@@ -729,10 +797,10 @@ static bool lookupReg(const Registers& r, const std::string& lname, uint64_t& v)
 static std::string resolveString(const uint8_t* buf, size_t n);   // defined below; used by regHints
 
 // Build "rax=0x.. rbx=0x.." for every register referenced by the operand text,
-// in first-seen order. Used to annotate the instruction sitting at RIP. When `dbg`
-// is given (paused), a register that points to a string also shows it inline, so the
-// value a register carries is readable right on the current instruction.
-static std::string regHints(const Instruction& in, const Registers& r, Debugger* dbg = nullptr) {
+// in first-seen order. The borrowed callback supplies only an owned, bounded
+// direct-string observation; this formatter holds no ambient native reader.
+template<class ReadString>
+static std::string regHints(const Instruction& in, const Registers& r, ReadString&& readString) {
     std::string out;
     std::vector<std::string> seen;
     const std::string& s = in.operands;
@@ -749,11 +817,8 @@ static std::string regHints(const Instruction& in, const Registers& r, Debugger*
             std::snprintf(b, sizeof(b), "%s%s=0x%llX", out.empty() ? "" : "  ",
                           tok.c_str(), (unsigned long long)v);
             out += b;
-            if (dbg && v >= 0x1000) {   // does this register point to a string?
-                uint8_t tmp[64]; size_t g = dbg->readMemory(v, tmp, sizeof(tmp));
-                std::string str = resolveString(tmp, g);
-                if (!str.empty()) { out += " \""; out += str.substr(0, 24); out += "\""; }
-            }
+            if (v >= 0x1000) if (const auto text = readString(RuntimeVA{v}); text && !text->empty())
+                out += *text;
         }
         i = j;
     }
@@ -834,70 +899,7 @@ static bool windowRefillAdvanced(int8_t direction,
     return false;
 }
 
-static uint64_t alignWindowStart(Debugger& dbg, IDisassembler& dis,
-                                 uint32_t expectedPid,
-                                 uint64_t expectedSessionGeneration,
-                                 uint64_t rip, int lookback,
-                                 uint64_t anchor = 0,
-                                 bool requireEarlierStart = false) {
-    if (lookback <= 0 || !rip) return rip;
-    const size_t requestedBack = (size_t)std::min<uint64_t>(rip, (uint64_t)lookback);
-    if (!requestedBack) return rip;
-
-    // The requested lookback can straddle an unreadable allocation boundary even
-    // though a shorter suffix immediately before RIP is valid. Find the longest
-    // readable suffix instead of giving up and pinning RIP to the first row. The
-    // predicate is monotone (if [rip-N,rip) is readable, every shorter suffix is),
-    // so the boundary case costs at most log2(lookback) target reads.
-    // Live debugging is x86/x64-only. Keep a full architectural instruction of
-    // lookahead after the focus so a candidate whose final instruction crosses
-    // RIP is decoded as an overshoot, rather than mistaken for malformed bytes
-    // and byte-stepped into a false boundary.
-    constexpr size_t kLiveInstructionLookahead = 15;
-    std::vector<uint8_t> pre(requestedBack + kLiveInstructionLookahead);
-    auto readSuffix = [&](size_t back) {
-        if (!back) return true;
-        return dbg.readMemoryMaskedForSession(expectedPid,
-                                              expectedSessionGeneration,
-                                              rip - back, pre.data(), back) == back;
-    };
-    const size_t readableBack = LongestReadableLookback(requestedBack, readSuffix);
-    if (!readableBack) return rip;
-    const uint64_t base = rip - readableBack;
-    const size_t forwardRoom = static_cast<size_t>(std::min<uint64_t>(
-        kLiveInstructionLookahead, UINT64_MAX - rip));
-    const size_t lookahead = forwardRoom
-        ? dbg.readMemoryMaskedForSession(expectedPid,
-                                         expectedSessionGeneration,
-                                         rip, pre.data() + readableBack,
-                                         forwardRoom) : 0;
-    const size_t got = readableBack + lookahead;
-    // Anchor to a known function-start boundary inside the window when it cleanly
-    // reaches rip (no garbage leading rows).
-    // A normal navigation may intentionally start exactly at a known function
-    // boundary. An upward edge refill, however, must make backward progress:
-    // accepting anchor == rip would rebuild the identical window forever.
-    if (anchor && anchor >= base && anchor <= rip &&
-        (!requireEarlierStart || anchor < rip)) {
-        size_t off = (size_t)(anchor - base);
-        if (off < got && ListingDecodeReaches(pre.data() + off, got - off,
-                                              anchor, rip, dis)) return anchor;
-    }
-    for (size_t off = 0; off < readableBack; ++off) {
-        const uint64_t candidate = base + static_cast<uint64_t>(off);
-        if (ListingDecodeReaches(pre.data() + off, got - off, candidate, rip, dis))
-            return candidate;   // earliest aligned = most context
-    }
-    // Prefix/data bytes can make every trial consume the known focus as part
-    // of a different instruction (for example 66 ... 66 90 before a selected
-    // NOP). Browsing still has to expose those readable bytes. The earlier
-    // refill decodes its prefix separately at this committed boundary, emitting
-    // incomplete bytes as db, and keeps the already selected stream intact.
-    if (requireEarlierStart) return base;
-    return rip;
-}
-
-// Same trial-alignment as alignWindowStart but reading from a loaded BinaryFile,
+// FILE trial alignment reads a loaded BinaryFile,
 // so the static Assembly view can show context above a navigated address.
 static uint64_t alignBinaryStart(const BinaryFile& bin, IDisassembler& dis, uint64_t target, int lookback,
                                  uint64_t anchor = 0, bool requireEarlierStart = false) {
@@ -1085,17 +1087,37 @@ static bool makeLiveSearchPattern(std::string_view query, int kind,
         return true;
     }
 
-    if (kind == 0 || kind == 1) {
-        pattern.bytes.reserve(query.size() * (kind == 1 ? 2u : 1u));
-        pattern.mask.reserve(pattern.bytes.capacity());
-        for (unsigned char byte : query) {
-            pattern.bytes.push_back(byte);
-            pattern.mask.push_back(true);
-            if (kind == 1) {
-                pattern.bytes.push_back(0);
-                pattern.mask.push_back(true);
-            }
+    if (kind == 0) {
+        pattern.bytes.assign(query.begin(), query.end());
+        pattern.mask.assign(pattern.bytes.size(), true);
+        return true;
+    }
+
+    if (kind == 1) {
+        // ImGui input is UTF-8. Widening each source byte misses non-ASCII text
+        // and supplementary characters; convert complete Unicode scalar values.
+        if (query.size() > static_cast<size_t>(INT_MAX)) {
+            error = "The search text is too long.";
+            return false;
         }
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            query.data(), static_cast<int>(query.size()), nullptr, 0);
+        if (!count) {
+            error = "UTF-16 search requires valid UTF-8 input.";
+            return false;
+        }
+        std::wstring wide(static_cast<size_t>(count), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            query.data(), static_cast<int>(query.size()), wide.data(), count) != count) {
+            error = "Could not encode the search text as UTF-16.";
+            return false;
+        }
+        pattern.bytes.reserve(wide.size() * 2);
+        for (wchar_t unit : wide) {
+            pattern.bytes.push_back(static_cast<uint8_t>(unit & 0xFF));
+            pattern.bytes.push_back(static_cast<uint8_t>(unit >> 8));
+        }
+        pattern.mask.assign(pattern.bytes.size(), true);
         return true;
     }
 
@@ -1183,43 +1205,7 @@ static std::string resolveString(const uint8_t* buf, size_t n) {
 // mnemonic is self-explanatory or unmodelled (so the line stays uncluttered).
 static std::string instrGloss(const Instruction& in, Arch arch) {
     if (arch == Arch::GML) return DescribeGmlInstruction(in).explanation;
-    // JVM's cached stack-aware branch explanation is emitted separately.
-    if (arch != Arch::JVM) {
-        if (std::string branch = StaticBranchComment(in, arch); !branch.empty()) return branch;
-    }
-    const std::string& m = in.mnemonic;
-    std::string a, b;
-    bool two = split2(in.operands, a, b);
-    // split2 only fills a/b when there's a comma; for a single operand use it all.
-    std::string A = two ? cOperand(a) : cOperand(in.operands);
-    std::string B = two ? cOperand(b) : std::string();
-
-    if (m == "mov" || m == "movzx" || m == "movsx" || m == "movsxd" || m == "movabs") return two ? A + " = " + B : std::string();
-    if (m == "lea") { std::string r = cOperand(b); if (r.size() > 3 && r.rfind("*(", 0) == 0 && r.back() == ')') r = r.substr(2, r.size() - 3); return A + " = &" + r; }
-    if (m == "xchg" && two) return "swap " + A + ", " + B;
-    if (m == "add")  return (a == "rsp" || a == "esp") ? "free " + b + " of stack" : A + " += " + B;
-    if (m == "sub")  return (a == "rsp" || a == "esp") ? "alloc " + b + " of stack" : A + " -= " + B;
-    if (m == "and")  return A + " &= " + B;
-    if (m == "or")   return A + " |= " + B;
-    if (m == "xor")  return (two && a == b) ? A + " = 0" : A + " ^= " + B;
-    if (m == "shl" || m == "sal") return A + " <<= " + B;
-    if (m == "shr" || m == "sar") return A + " >>= " + B;
-    if (m == "imul" && two) return A + " *= " + B;
-    if (m == "inc")  return A + "++";
-    if (m == "dec")  return A + "--";
-    if (m == "neg")  return A + " = -" + A;
-    if (m == "not")  return A + " = ~" + A;
-    if (m == "cmp")  return "compare " + A + ", " + B;
-    if (m == "test") return (two && a == b) ? "is " + A + " zero?" : "test " + A + " & " + B;
-    if (m == "push") return "push " + cOperand(in.operands);
-    if (m == "pop")  return cOperand(in.operands) + " = pop()";
-    if (m == "ret" || m == "retn" || m == "retf") return "return";
-    if (m == "leave") return "tear down stack frame";
-    if (m.rfind("rep", 0) == 0 || m == "movs" || m == "movsb" || m == "movsd" || m == "movsq" ||
-        m == "stos" || m == "stosb" || m == "stosd" || m == "lods" || m == "scas" || m == "cmps")
-        return "string/block operation";
-    if (m == "syscall" || m == "sysenter") return "kernel system call";
-    return std::string();   // call / jmp handled by the target name; nop/etc. omitted
+    return ExplainInstruction(in, arch);
 }
 
 // apiPurpose() moved to Core/ApiInfo.h (ds::ApiPurpose) so the FuncAnnotate
@@ -1298,47 +1284,6 @@ static std::string modShortName(const std::string& name) {
     size_t d = b.find_last_of('.');
     if (d != std::string::npos) b = b.substr(0, d);
     return b;
-}
-
-// Parse a live module's PE export table into (va, name) pairs (best-effort, reads debuggee memory).
-static void parseExports(Debugger& dbg, uint64_t base,
-                         std::vector<std::pair<uint64_t, std::string>>& out) {
-    uint8_t dos[0x40];
-    if (dbg.readMemory(base, dos, sizeof(dos)) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') return;
-    uint32_t e_lfanew = 0; std::memcpy(&e_lfanew, dos + 0x3C, 4);
-    if (e_lfanew > 0x1000) return;
-    uint8_t pe[0x1A];
-    if (dbg.readMemory(base + e_lfanew, pe, sizeof(pe)) != sizeof(pe) || pe[0] != 'P' || pe[1] != 'E') return;
-    uint16_t magic = 0; std::memcpy(&magic, pe + 24, 2);            // optional header magic
-    bool plus = (magic == 0x20B);
-    uint32_t ddOff = e_lfanew + 24 + (plus ? 112u : 96u);          // DataDirectory[0] = export table
-    uint8_t dd[8];
-    if (dbg.readMemory(base + ddOff, dd, 8) != 8) return;
-    uint32_t expRVA = 0, expSize = 0;
-    std::memcpy(&expRVA, dd, 4); std::memcpy(&expSize, dd + 4, 4);
-    if (!expRVA) return;
-    uint8_t ed[40];
-    if (dbg.readMemory(base + expRVA, ed, sizeof(ed)) != sizeof(ed)) return;
-    uint32_t numFuncs = 0, numNames = 0, addrFuncs = 0, addrNames = 0, addrOrd = 0;
-    std::memcpy(&numFuncs, ed + 20, 4); std::memcpy(&numNames, ed + 24, 4);
-    std::memcpy(&addrFuncs, ed + 28, 4); std::memcpy(&addrNames, ed + 32, 4); std::memcpy(&addrOrd, ed + 36, 4);
-    if (numNames == 0 || numNames > 100000 || numFuncs == 0 || numFuncs > 200000) return;
-    std::vector<uint32_t> nameRVAs(numNames), eat(numFuncs);
-    std::vector<uint16_t> ords(numNames);
-    if (dbg.readMemory(base + addrNames, nameRVAs.data(), numNames * 4) != numNames * 4) return;
-    if (dbg.readMemory(base + addrOrd,   ords.data(),     numNames * 2) != numNames * 2) return;
-    if (dbg.readMemory(base + addrFuncs,  eat.data(),      numFuncs * 4) != numFuncs * 4) return;
-    out.reserve(numNames);
-    for (uint32_t i = 0; i < numNames; ++i) {
-        uint16_t o = ords[i];
-        if (o >= numFuncs) continue;
-        uint32_t funcRVA = eat[o];
-        if (funcRVA == 0 || (funcRVA >= expRVA && funcRVA < expRVA + expSize)) continue;  // 0 / forwarder
-        char nm[128] = {0};
-        if (!dbg.readMemory(base + nameRVAs[i], nm, sizeof(nm) - 1)) continue;
-        nm[sizeof(nm) - 1] = 0;
-        if (nm[0]) out.emplace_back(base + (uint64_t)funcRVA, std::string(nm));
-    }
 }
 
 void BinaryViewTab::renderWelcome(AppContext& ctx) {
@@ -1464,6 +1409,26 @@ static void nextToolbarItem(const char* label, bool checkbox = false) {
     ui::SameLineIfFits(width);
 }
 
+static bool snapshotInstructionPointerAvailable(const DbgSnapshot& snap) {
+    // Zero can be the actual stopped instruction (for example, a null execute
+    // fault). An uninitialized running snapshot does not establish that fact.
+    return snap.state == DbgState::Paused && !snap.cleanupOnly &&
+        snap.registersValid && snap.activeTid != 0;
+}
+
+void BinaryViewTab::resumeLiveFollow(const DbgSnapshot& snap) {
+    followLiveRip_ = true;
+    liveBrowseValid_ = false;
+    liveBrowseRefillDirection_ = 0;
+    liveWindowPanScrollValid_ = false;
+    liveWindowScrollSettleFrames_ = 0;
+    liveWindowScrollSampleValid_ = false;
+    lastScrolledRip_ = 0;
+    lastScrolledRipValid_ = false;
+    if (snap.state == DbgState::Paused && snapshotInstructionPointerAvailable(snap))
+        setLiveCursor(RuntimeVA{snap.regs.rip}, {snap.pid, snap.sessionGeneration});
+}
+
 // Assembly view dispatcher: a full-program listing (default) or a window around
 // the cursor. The full listing is the "see the entire app as asm" mode.
 void BinaryViewTab::renderListingToolbar(AppContext& ctx, bool live) {
@@ -1474,14 +1439,10 @@ void BinaryViewTab::renderListingToolbar(AppContext& ctx, bool live) {
                   paused ? theme::col::warn() : theme::col::good());
         ui::ItemTooltip("Execution controls are in the main toolbar. The selected debugger mode owns those controls.");
         nextToolbarItem("Follow RIP", true);
-        if (ImGui::Checkbox("Follow RIP", &followLiveRip_) && followLiveRip_) liveBrowseValid_ = false;
+        if (ImGui::Checkbox("Follow RIP", &followLiveRip_) && followLiveRip_) resumeLiveFollow(snap);
         nextToolbarItem("Sync");
-        ImGui::BeginDisabled(snap.regs.rip == 0);
-        if (ImGui::SmallButton("Sync")) {
-            followLiveRip_ = true; setLiveCursor(snap.regs.rip);
-            liveBrowseValid_ = false;
-            lastScrolledRip_ = 0; lastScrolledRipValid_ = false;
-        }
+        ImGui::BeginDisabled(!snapshotInstructionPointerAvailable(snap));
+        if (ImGui::SmallButton("Sync")) resumeLiveFollow(snap);
         ImGui::EndDisabled();
         ui::ItemTooltip("Jump to the current instruction and follow RIP.");
         nextToolbarItem("Search");
@@ -1495,12 +1456,11 @@ void BinaryViewTab::renderListingToolbar(AppContext& ctx, bool live) {
     ui::ItemTooltip("Choose the information shown in this listing.");
     if (ImGui::BeginPopup("listing_display_options")) {
         if (live) {
-            ImGui::MenuItem("Follow RIP", nullptr, &followLiveRip_);
-            if (ImGui::MenuItem("Sync to current instruction", nullptr, false, snap.regs.rip != 0)) {
-                followLiveRip_ = true; setLiveCursor(snap.regs.rip);
-                liveBrowseValid_ = false;
-                lastScrolledRip_ = 0; lastScrolledRipValid_ = false;
-            }
+            if (ImGui::MenuItem("Follow RIP", nullptr, &followLiveRip_) && followLiveRip_)
+                resumeLiveFollow(snap);
+            if (ImGui::MenuItem("Sync to current instruction", nullptr, false,
+                    snapshotInstructionPointerAvailable(snap)))
+                resumeLiveFollow(snap);
             if (ImGui::MenuItem("Search live memory", "Ctrl+F")) openFindPopup_ = true;
             ImGui::Separator();
             if (ImGui::MenuItem("Assembly", nullptr, liveMode_ == 0)) liveMode_ = 0;
@@ -1553,21 +1513,20 @@ void BinaryViewTab::renderListingToolbar(AppContext& ctx, bool live) {
             if (ImGui::MenuItem("Previous instruction", "K", false, cursorValid_)) stepAsmCursor(ctx, -1);
             if (ImGui::MenuItem("Next instruction", "J", false, cursorValid_)) stepAsmCursor(ctx, 1);
             if (ImGui::MenuItem("Rebuild listing")) {
-                ++listingLayoutRevision_;
-                if (!listingLayoutRevision_) ++listingLayoutRevision_;
-                listBuilt_ = false;
+                listingTopology_.advanceLayout();
+                listingTopology_.invalidateBuild();
             }
             ImGui::Separator();
             ImGui::TextDisabled("%.1f MiB code / %zu functions",
-                double(listingCodeBytes_) / (1024.0 * 1024.0), functions_.size());
+                double(listingTopology_.codeBytes()) / (1024.0 * 1024.0), functions_.size());
             ImGui::TextDisabled("%llu lazy pages; visible instructions are decoded on demand.",
-                static_cast<unsigned long long>(listingCodePages_));
+                static_cast<unsigned long long>(listingTopology_.codePages()));
         } else {
-            const auto found = liveIdxOf_.find(cursorVA_);
+            const auto found = liveListing_.index().find(cursorVA_);
             const bool patchable = cursorValid_ && cursorLive_ && liveMode_ == 0 &&
                 liveSessionPidSeen_ == snap.pid && liveSessionGenerationSeen_ == snap.sessionGeneration &&
-                found != liveIdxOf_.end() && found->second >= 0 &&
-                static_cast<size_t>(found->second) < liveInsns_.size();
+                found != liveListing_.index().end() && found->second >= 0 &&
+                static_cast<size_t>(found->second) < liveListing_.rows().size();
             if (ImGui::MenuItem("Patch (asm / bytes)...", nullptr, false, patchable)) {
                 beginLiveInstructionPatch(ctx, snap, cursorVA_);
             }
@@ -1629,8 +1588,8 @@ void BinaryViewTab::renderAssembly(AppContext& ctx) {
     // async string scan must re-trigger the build.) The worker adopts the same
     // signature (listingSig) when it delivers a prebuilt listing, so this guard
     // doesn't redundantly re-sweep on the UI thread after a background build.
-    uint64_t sig = listingSig(ctx);
-    if (!listBuilt_ || sig != listSig_) buildFullListing(ctx);
+    const auto sig = listingSig(ctx);
+    if (listingTopology_.needsBuild(sig)) buildFullListing(ctx);
 
     // Keep the cursor's function annotated (FuncAnnotate / JvmAnnotate, tiny LRU):
     // the per-row inline path only renders cache hits, so this is the one eager
@@ -1661,78 +1620,82 @@ void BinaryViewTab::renderAssembly(AppContext& ctx) {
 }
 
 // Cache key for the full-program listing. Shared by the UI-thread lazy build and
-// the background-worker adopt path so the two agree on when listRows_ is current.
-uint64_t BinaryViewTab::listingSig(AppContext& ctx) const {
-    return (ctx.staticBinary().loaded() ? ctx.staticBinary().contentHash() : 0)
-         ^ (ctx.staticBinary().imageRevision() * 0xA24BAED4963EE407ull)
-         ^ (functionsGen_ * 0xD6E8FEB86659FD93ull)
-         ^ (stringsGen_ * 0x9E3779B97F4A7C15ull)
-         ^ (listingLayoutRevision_ * 0x94D049BB133111EBull)
-         ^ (stringsLive_ ? 0x51A17E5ull : 0ull)
-         ^ ((uint64_t)ctx.staticArch() << 40)
-         ^ ((uint64_t)(ctx.staticDisassembler() ? ctx.staticDisassembler()->engine() : Engine::Zydis) << 44);
+// the background-worker adopt path so the two agree on when listingTopology_.rows() is current.
+
+ListingTopologyOwner BinaryViewTab::listingTopologyOwner(AppContext& ctx) const {
+    return {listingInstructionScope(ctx), ctx.staticBinary().imageRevision(),
+            ctx.staticBinary().loaded() ? ctx.staticBinary().contentHash() : 0, ctx.staticAnalysis().epoch()};
+}
+std::vector<uint64_t> BinaryViewTab::listingAuthoritativeRoots(AppContext& ctx) const {
+    std::vector<uint64_t> roots;
+    if (ctx.staticBinary().hasEntryPoint()) roots.push_back(ctx.staticBinary().entryPointVA());
+    for (const Func& function : functions_) {
+        if (!function.analystDefined && function.boundaryConfidence == FunctionBoundaryConfidence::Heuristic) continue;
+        roots.push_back(function.address);
+        if (roots.size() > listingTopology_.rootLimit()) return roots;
+        for (const FunctionChunk& chunk : function.chunks) if (chunk.size) {
+            roots.push_back(chunk.address);
+            if (roots.size() > listingTopology_.rootLimit()) return roots;
+        }
+    }
+    return roots;
+}
+ListingTopologyAccess BinaryViewTab::listingTopologyAccess(AppContext& ctx) {
+    rebuildFunctionIndexes();
+    ListingTopologyAccess access;
+    access.owner = listingTopologyOwner(ctx);
+    access.decoder = ctx.staticDisassembler();
+    access.read = [&ctx](uint64_t address, size_t cap, size_t& available) {
+        const auto* bytes = ctx.staticBinary().ptrFromVA(address, available);
+        available = std::min(available, cap); return bytes;
+    };
+    access.formatPrefix = [&ctx](uint64_t address, uint64_t span) -> std::optional<uint32_t> {
+        const auto archive = ctx.staticBinary().gameMakerArchive();
+        const auto* body = archive ? archive->codeAtOffset(address) : nullptr;
+        if (!body || address - body->bytecodeOffset >= body->decodedLength) return {};
+        const auto next = std::lower_bound(archive->instructionOffsets.begin(), archive->instructionOffsets.end(), address);
+        if (next == archive->instructionOffsets.end()) return {};
+        return static_cast<uint32_t>(std::min<uint64_t>(*next - address, span));
+    };
+    access.functionStart = [this](uint64_t address) {
+        auto found = std::lower_bound(funcIndex_.begin(), funcIndex_.end(),
+                                      std::make_pair(address, std::numeric_limits<int>::min()));
+        return found != funcIndex_.end() && found->first == address;
+    };
+    access.named = [this](uint64_t address) { return names_.find(address) != names_.end(); };
+    access.directTarget = [&ctx](const Instruction& instruction, uint64_t& target) {
+        return ctx.staticBinary().resolveInstructionTarget(instruction, target);
+    };
+    return access;
+}
+void BinaryViewTab::finishListingTopologyWork(AppContext& ctx) {
+    if (listingTopology_.takeBoundaryChanges()) markStaticBreakpointBoundariesChanged();
+    for (const auto& ticket : listingTopology_.takeRequests()) {
+        ctx.staticAnalysis().requestAnalysis({
+            .source = {.binary = &ctx.staticBinary(), .decoder = ticket.owner.scope.decoder,
+                .epoch = ticket.owner.epoch, .orderedPatchDigest = projectPatchDigest(ctx.staticProject())},
+            .passes = K_ListingPrefix, .region = {ticket.begin, ticket.target, true},
+            .listing = {.revision = ticket.layout},
+            .target = ListingPrefixAnalysisInputs{ticket.pageBase, ticket.generation, ticket.id, ticket.readBytes}});
+        ctx.wantContinuousRedraw = true;
+    }
+}
+
+ListingTopologyStamp BinaryViewTab::listingSig(AppContext& ctx) const {
+    return {listingTopologyOwner(ctx), functionsGen_, stringsGen_, listingTopology_.layoutRevision(), stringsLive_};
 }
 
 std::shared_ptr<const ListingLayout> BinaryViewTab::listingLayoutSnapshot() const {
     return std::make_shared<const ListingLayout>(listingLayout_);
 }
 
-void BinaryViewTab::listingLayoutChanged(AppContext& /*ctx*/) {
-    // Reject an older worker result immediately. Waiting until the next assembly
-    // render to advance the revision leaves a one-frame window where that stale
-    // result can set listBuilt_ back to true and swallow the user's toggle.
-    ++listingLayoutRevision_;
-    if (!listingLayoutRevision_) ++listingLayoutRevision_;
+void BinaryViewTab::listingLayoutChanged(AppContext& ctx) {
+    if (documentMatches(ctx) && projectLoaded_ &&
+        listingLayoutOwnerImage_ == ctx.staticImageGeneration())
+        (void)ctx.markStaticViewCheckpointPending(ctx.staticDocumentEditTicket());
+    listingTopology_.advanceLayout();
     listingLayoutDirty_ = true;
-    listBuilt_ = false;            // next assembly render queues the immutable snapshot
     lastAsmScrollValid_ = false;
-}
-
-uint64_t BinaryViewTab::estimatedCodePageRows(const ListRow& page, Arch arch) const {
-    if (page.type != ListingRowType::CodePage) return 1;
-    uint64_t width = 3; // x86/x64: deliberately neutral scroll estimate
-    switch (arch) {
-        case Arch::ARM: case Arch::ARM64: case Arch::MIPS: case Arch::MIPS64:
-        case Arch::PPC: case Arch::PPC64: case Arch::RISCV32: case Arch::RISCV64:
-        case Arch::GML:
-            width = 4; break;
-        case Arch::X86_16: case Arch::THUMB: case Arch::JVM:
-            width = 2; break;
-        default: break;
-    }
-    return std::max<uint64_t>(1, (page.aux + width - 1) / width);
-}
-
-uint64_t BinaryViewTab::listingLocationKey(AppContext& ctx) const {
-    return (ctx.staticBinary().loaded() ? ctx.staticBinary().contentHash() : 0)
-         ^ (ctx.staticBinary().imageRevision() * 0xA24BAED4963EE407ull)
-         ^ ((uint64_t)ctx.staticArch() << 40)
-         ^ ((uint64_t)(ctx.staticDisassembler()
-                ? ctx.staticDisassembler()->engine() : Engine::Zydis) << 44);
-}
-
-uint64_t BinaryViewTab::listingCodePageKey(AppContext& ctx) const {
-    return listingLocationKey(ctx)
-         ^ (functionsGen_ * 0xD6E8FEB86659FD93ull);
-}
-
-void BinaryViewTab::invalidateMaterializedListingPage(
-    AppContext& ctx, size_t descriptorIndex) {
-    const auto cached = codePageCache_.find(descriptorIndex);
-    if (cached == codePageCache_.end()) return;
-    codePageCache_.erase(cached);
-    if (descriptorIndex >= listRows_.size()) return;
-
-    const uint64_t estimate = estimatedCodePageRows(
-        listRows_[descriptorIndex], ctx.staticArch());
-    if (listingRowsIndex_.rows(descriptorIndex) != estimate) {
-        listingWeightsChanged_ = true;
-        if (listingViewportAnchorValid_) {
-            listingAnchorVA_ = listingViewportAnchorVA_;
-            listingAnchorPending_ = true;
-        }
-        listingRowsIndex_.updateRows(descriptorIndex, estimate);
-    }
 }
 
 // Keep the worker-built listing topology alive across an in-place edit. Only
@@ -1741,474 +1704,54 @@ void BinaryViewTab::invalidateMaterializedListingPage(
 // every authoritative function/section root starts a separate region and bounds
 // that propagation. The later semantic refresh remains the correctness fallback
 // for changed functions, classification, strings, xrefs, and call edges.
-void BinaryViewTab::invalidatePatchedListingSpan(
-    AppContext& ctx, uint64_t address, size_t byteCount, bool invalidateAuthority) {
-    listBuilt_ = true;
-    listSig_ = listingSig(ctx);                 // acknowledge the new image revision
-    listingLocKey_ = listingLocationKey(ctx);
-    codePageCacheKey_ = listingCodePageKey(ctx);
-    codePagePrefixPending_.clear();             // writeImage superseded their epoch
-    codePagePrefixPendingEpoch_ = ctx.staticAnalysis().epoch();
-    asmWindowBoundaryExact_ = false;             // retained window rows no longer prove current bytes
-    if (invalidateAuthority) listingBoundaryAuthority_.invalidateOverlapping(address, byteCount);
-    if (!byteCount || listRows_.empty()) return;
-    if (listingRowsIndex_.itemCount() != listRows_.size()) {
-        // A stale descriptor/index pairing is already unsafe to address
-        // incrementally. Repair that exceptional state once; ordinary patch
-        // edits stay on the bounded page-only path below.
-        resetListingVirtualIndex(ctx, true);
-        listBuilt_ = true;
-        listSig_ = listingSig(ctx);
-        return;
-    }
-
-    const uint64_t patchLast = SaturatingAddressAdd(
-        address, static_cast<uint64_t>(byteCount - 1));
-    auto intersectsPatch = [&](const ListRow& row) {
-        return row.type == ListingRowType::CodePage && row.aux &&
-               row.addr <= patchLast &&
-               SaturatingAddressAdd(row.addr, row.aux - 1) >= address;
-    };
-
-    struct AffectedRegion {
-        uint32_t codeRegion = 0;
-        size_t first = 0;
-        size_t last = 0;
-        uint64_t firstTouched = 0;
-    };
-    std::vector<AffectedRegion> affected;
-    auto rememberPage = [&](size_t index) {
-        if (index >= listRows_.size() || !intersectsPatch(listRows_[index])) return;
-        const ListRow& row = listRows_[index];
-        const uint64_t touched = std::max(address, row.addr);
-        auto region = std::find_if(affected.begin(), affected.end(),
-            [&](const AffectedRegion& item) { return item.codeRegion == row.codeRegion; });
-        if (region == affected.end()) {
-            affected.push_back({row.codeRegion, index, index, touched});
-        } else {
-            region->first = std::min(region->first, index);
-            region->last = std::max(region->last, index);
-            region->firstTouched = std::min(region->firstTouched, touched);
-        }
-    };
-
-    // Capture a descriptor which began before the edit, then walk only rows whose
-    // start lies inside the changed span. Normal patches therefore inspect one or
-    // two descriptors rather than sweeping the complete image.
-    size_t containing = 0;
-    size_t firstIndex = static_cast<size_t>(std::lower_bound(
-        listRows_.begin(), listRows_.end(), address,
-        [](const ListRow& row, uint64_t value) { return row.addr < value; }) - listRows_.begin());
-    if (listingRowsIndex_.itemForAddress(address, containing)) {
-        rememberPage(containing);
-        firstIndex = std::min(firstIndex, containing);
-    }
-    for (size_t index = firstIndex; index < listRows_.size(); ++index) {
-        const ListRow& row = listRows_[index];
-        if (row.addr > patchLast) break;
-        rememberPage(index);
-    }
-
-    const bool variableWidth = listingDecoderNeedsPrefix(ctx.staticDecoderConfig());
-    const uint64_t lookback = static_cast<uint64_t>(
-        std::max<size_t>(1, ListingArchMaxInstructionBytes(ctx.staticArch())) - 1);
-    for (AffectedRegion& region : affected) {
-        const uint64_t dependencyBegin = region.firstTouched > lookback
-                                       ? region.firstTouched - lookback : 0;
-        while (region.first > 0) {
-            const size_t previous = region.first - 1;
-            const ListRow& row = listRows_[previous];
-            if (row.type != ListingRowType::CodePage ||
-                row.codeRegion != region.codeRegion || !row.aux ||
-                SaturatingAddressAdd(row.addr, row.aux - 1) < dependencyBegin)
-                break;
-            region.first = previous;
-        }
-
-        std::vector<size_t> stalePages;
-        stalePages.reserve(codePageCache_.size());
-        for (const auto& cached : codePageCache_) {
-            const size_t owner = cached.first;
-            if (owner < region.first || owner >= listRows_.size()) continue;
-            const ListRow& row = listRows_[owner];
-            if (row.type != ListingRowType::CodePage || row.codeRegion != region.codeRegion)
-                continue;
-            if (variableWidth || owner <= region.last) stalePages.push_back(owner);
-        }
-        for (size_t owner : stalePages)
-            invalidateMaterializedListingPage(ctx, owner);
-
-        if (!variableWidth) continue;
-        // The first invalidated descriptor inherits an unchanged boundary from
-        // its predecessor. Every derived checkpoint after it may depend on the
-        // newly decoded bytes and must be proven again.
-        auto checkpoint = codePagePrefixSkip_.upper_bound(region.first);
-        while (checkpoint != codePagePrefixSkip_.end()) {
-            const size_t owner = checkpoint->first;
-            if (owner >= listRows_.size()) {
-                codePagePrefixEstimated_.erase(owner);
-                checkpoint = codePagePrefixSkip_.erase(checkpoint);
-                continue;
-            }
-            const ListRow& row = listRows_[owner];
-            if (row.type != ListingRowType::CodePage || row.codeRegion != region.codeRegion)
-                break;
-            if (codePageRootCheckpoints_.count(owner)) break;
-            codePagePrefixEstimated_.erase(owner);
-            checkpoint = codePagePrefixSkip_.erase(checkpoint);
-        }
-    }
-
-    // Xref targets are recomputed after the quiet period. Retire only the bounded
-    // set of materialized pages which actually contain a synthetic location row;
-    // all other decoded pages and the full descriptor index stay resident.
-    listingLocTargets_.clear();
-    std::vector<size_t> labelledPages;
-    labelledPages.reserve(codePageCache_.size());
-    for (const auto& cached : codePageCache_) {
-        if (std::any_of(cached.second.rows.begin(), cached.second.rows.end(),
-                [](const CodePageRow& row) {
-                    return row.row.type == ListingRowType::LocationLabel;
-                }))
-            labelledPages.push_back(cached.first);
-    }
-    for (size_t owner : labelledPages)
-        invalidateMaterializedListingPage(ctx, owner);
+void BinaryViewTab::invalidatePatchedListingSpan(AppContext& ctx, uint64_t address,
+    size_t byteCount, bool invalidateAuthority) {
+    retireLibraryCodeNames(ctx);
+    if (listingTopology_.invalidatePatchedSpan(listingTopologyOwner(ctx), address, byteCount))
+        listingTopology_.acknowledgeBuild(listingSig(ctx));
+    asmWindowBoundaryExact_ = false;
+    if (invalidateAuthority) listingInstructions_.invalidateSpan(ImageVA{address}, byteCount);
+    finishListingTopologyWork(ctx);
 }
 
 void BinaryViewTab::resetListingVirtualIndex(AppContext& ctx, bool clearLocations) {
-    ++listingTopologyGeneration_;
-    if (!listingTopologyGeneration_) ++listingTopologyGeneration_;
-    const uint64_t locKey = listingLocationKey(ctx);
-    const bool sameImage = !clearLocations && locKey == listingLocKey_;
-    if (!sameImage) {
-        listingLocTargets_.clear();
-        listingViewportAnchorValid_ = false;
-        listingAnchorPending_ = false;
-    }
-    listingLocKey_ = locKey;
-    codePageCache_.clear();
-    codePagePrefixSkip_.clear();
-    codePageRootCheckpoints_.clear();
-    codePagePrefixEstimated_.clear();
-    codePageRegionFirst_.clear();
-    codePageUseClock_ = 0;
-    codePagePrefixPending_.clear();
-    codePagePrefixPendingEpoch_ = ctx.staticAnalysis().epoch();
-    // Clearing decoded pages restores coarse weights. Preserve a same-image
-    // viewport by address across late xrefs, string delivery, and listing-layout
-    // refreshes; those used to remap the scrollbar without any recovery anchor.
-    listingWeightsChanged_ = sameImage && listingViewportAnchorValid_;
-    if (listingWeightsChanged_) {
-        listingAnchorVA_ = listingViewportAnchorVA_;
-        listingAnchorPending_ = true;
-    }
-    codePageCacheKey_ = listingCodePageKey(ctx);
-    std::vector<VirtualListingItem> items;
-    items.reserve(listRows_.size());
-    for (size_t i = 0; i < listRows_.size(); ++i) {
-        const ListRow& row = listRows_[i];
-        VirtualListingItem item;
-        item.rows = row.type == ListingRowType::CodePage
-                  ? estimatedCodePageRows(row, ctx.staticArch()) : 1;
-        if (row.type == ListingRowType::CodePage) {
-            item.address = row.addr;
-            item.byteSize = row.aux;
-            const bool continuesPrior = i > 0 &&
-                listRows_[i - 1].type == ListingRowType::CodePage &&
-                listRows_[i - 1].sectionIndex == row.sectionIndex &&
-                listRows_[i - 1].codeRegion == row.codeRegion &&
-                listRows_[i - 1].addr <= UINT64_MAX - listRows_[i - 1].aux &&
-                listRows_[i - 1].addr + listRows_[i - 1].aux == row.addr;
-            // A classifier split starts a new display region, not necessarily a
-            // new instruction stream.  Record its extent for bounded lookup, but
-            // do not manufacture boundary authority at the first byte.
-            if (!continuesPrior) codePageRegionFirst_[row.codeRegion] = i;
-        } else if (row.type == ListingRowType::DataDirective && row.dataSize) {
-            item.address = row.addr;
-            item.byteSize = row.dataSize;
-        }
-        items.push_back(item);
-    }
-    listingRowsIndex_.reset(items);
-
-    // Exact roots are supplied by the loader/analyst or reconciled discovery,
-    // never by a classifier-created code island. Listing descriptors are
-    // normalized at adoption so every such root begins its own descriptor and
-    // instruction stream. `prefixSkip` is exclusively predecessor-owned
-    // continuation bytes; using an interior root's byte delta here used to hide
-    // everything before that function and created a hard upward-scroll wall.
-    auto seedExactRoot = [&](uint64_t address) {
-        if (ctx.staticArch() == Arch::THUMB) address &= ~uint64_t{1};
-        size_t owner = 0;
-        if (!listingRowsIndex_.itemForAddress(address, owner) ||
-            owner >= listRows_.size() ||
-            listRows_[owner].type != ListingRowType::CodePage ||
-            address != listRows_[owner].addr)
-            return;
-        codePagePrefixSkip_[owner] = 0;
-        codePagePrefixEstimated_.erase(owner);
-        codePageRootCheckpoints_.insert(owner);
-    };
-    if (ctx.staticBinary().hasEntryPoint())
-        seedExactRoot(ctx.staticBinary().entryPointVA());
-    for (const Func& function : functions_) {
-        if (!function.analystDefined &&
-            function.boundaryConfidence == FunctionBoundaryConfidence::Heuristic)
-            continue;
-        seedExactRoot(function.address);
-        for (const FunctionChunk& chunk : function.chunks)
-            if (chunk.size) seedExactRoot(chunk.address);
-    }
-
-    if (!listRows_.empty()) {
-        for (auto it = listingLocTargets_.begin(); it != listingLocTargets_.end();) {
-            size_t owner = 0;
-            if (!listingRowsIndex_.itemForAddress(*it, owner)) it = listingLocTargets_.erase(it);
-            else ++it;
-        }
-    }
+    if (!listingTopology_.reset(listingTopologyOwner(ctx), listingAuthoritativeRoots(ctx), clearLocations))
+        ui::Toast(ui::ToastKind::Warn, listingTopology_.diagnostic());
+    finishListingTopologyWork(ctx);
 }
 
 void BinaryViewTab::invalidateListingPageRows(uint64_t address) {
-    // User names are rendered dynamically, but adding/removing one can suppress or
-    // restore the synthetic loc_ row at that address. Invalidate only its already
-    // materialized page. Keep the exact virtual weight until rematerialization so a
-    // rename cannot make the viewport jump to a coarse estimate; the ordinary
-    // weight-change anchor corrects the possible one-row delta on the next draw.
-    size_t owner = 0;
-    if (!listingRowsIndex_.itemForAddress(address, owner) || owner >= listRows_.size() ||
-        listRows_[owner].type != ListingRowType::CodePage)
-        return;
-    codePageCache_.erase(owner);
-}
-
-bool BinaryViewTab::resolveListingCodePagePrefix(AppContext& ctx, size_t descriptorIndex) {
-    if (descriptorIndex >= listRows_.size()) return false;
-    const ListRow& target = listRows_[descriptorIndex];
-    if (target.type != ListingRowType::CodePage) return false;
-
-    if (ctx.staticArch() == Arch::GML) {
-        const auto archive = ctx.staticBinary().gameMakerArchive();
-        const auto* body = archive ? archive->codeAtOffset(target.addr) : nullptr;
-        if (body && target.addr - body->bytecodeOffset < body->decodedLength) {
-            const auto next = std::lower_bound(archive->instructionOffsets.begin(),
-                                               archive->instructionOffsets.end(), target.addr);
-            if (next != archive->instructionOffsets.end()) {
-                codePagePrefixSkip_[descriptorIndex] = static_cast<uint32_t>(
-                    std::min<uint64_t>(*next - target.addr, target.aux));
-                codePagePrefixEstimated_.erase(descriptorIndex);
-                return true;
-            }
-        }
-    }
-
-    // A fixed-width ISA can establish a boundary from architectural alignment
-    // alone. Variable-width streams (including microMIPS) must inherit their
-    // prefix from an authoritative/reconciled root or an exact predecessor.
-    if (!listingDecoderNeedsPrefix(ctx.staticDecoderConfig())) {
-        const size_t alignment = std::max<size_t>(
-            1, ArchInstructionAlignment(ctx.staticDecoderConfig()));
-        const uint64_t remainder = target.addr % alignment;
-        uint64_t prefix = remainder ? alignment - remainder : 0;
-        prefix = std::min<uint64_t>(prefix, target.aux);
-        codePagePrefixSkip_[descriptorIndex] = static_cast<uint32_t>(prefix);
-        codePagePrefixEstimated_.erase(descriptorIndex);
-        return true;
-    }
-    auto region = codePageRegionFirst_.find(target.codeRegion);
-    if (region == codePageRegionFirst_.end() || region->second > descriptorIndex) return false;
-    const size_t sectionFirst = region->second;
-    const uint64_t sectionBase = listRows_[sectionFirst].addr;
-
-    auto paintProvisional = [&]() {
-        uint32_t estimatedSkip = 0;
-        if (ctx.staticArch() != Arch::JVM) {
-            const size_t backtrack = ListingArchMaxInstructionBytes(ctx.staticArch());
-            const size_t alignment = ArchInstructionAlignment(ctx.staticDecoderConfig());
-            const uint64_t sectionDelta = target.addr - sectionBase;
-            const size_t back = (size_t)std::min<uint64_t>(sectionDelta, backtrack);
-            if (back) {
-                const uint64_t windowVA = target.addr - back;
-                size_t available = 0;
-                if (const uint8_t* window = ctx.staticBinary().ptrFromVA(windowVA, available)) {
-                    estimatedSkip = EstimateListingPagePrefix(
-                        window, available, windowVA, target.addr, backtrack,
-                        *ctx.staticDisassembler(), alignment).prefixSkip;
-                }
-            }
-        }
-        codePagePrefixSkip_[descriptorIndex] = estimatedSkip;
-        codePagePrefixEstimated_.insert(descriptorIndex);
-        return true;
-    };
-
-    // Function discovery can publish before the worker's matching descriptor
-    // topology. Never treat checkpoints rooted in those retained old rows as
-    // proof for the new function set; bounded provisional painting keeps the
-    // listing usable until the normalized replacement is adopted atomically.
-    if (listingTopologyPending_) return paintProvisional();
-
-    // An exact checkpoint is final. A provisional estimate is only a paint
-    // fallback: revisit it on every visible/on-demand request so it can queue
-    // once the four-job prefix window has capacity, or reconcile synchronously
-    // after a nearer exact predecessor arrives.
-    if (codePagePrefixSkip_.find(descriptorIndex) != codePagePrefixSkip_.end() &&
-        !codePagePrefixEstimated_.count(descriptorIndex))
-        return true;
-
-    // Find the closest EXACT checkpoint established by an authoritative chunk
-    // root or an exact predecessor decode. Provisional guesses are intentionally
-    // skipped: they may paint rows, but can never become proof for another page.
-    size_t cursor = 0;
-    bool haveExactAnchor = false;
-    auto known = codePagePrefixSkip_.upper_bound(descriptorIndex);
-    while (known != codePagePrefixSkip_.begin()) {
-        --known;
-        if (known->first < sectionFirst) break;
-        if (known->first < listRows_.size() &&
-            listRows_[known->first].type == ListingRowType::CodePage &&
-            listRows_[known->first].codeRegion == target.codeRegion &&
-            !codePagePrefixEstimated_.count(known->first)) {
-            cursor = known->first;
-            haveExactAnchor = true;
-            break;
-        }
-    }
-    // An unrooted classifier/prologue island remains display-only. In particular,
-    // do not dereference or silently invent a zero-prefix `sectionFirst` anchor.
-    if (!haveExactAnchor) return paintProvisional();
-
-    const size_t lookahead = ListingArchMaxInstructionBytes(ctx.staticArch());
-    // Only a genuinely near target may be propagated on the render thread.
-    // Advancing one page per repaint for a far provisional target would quietly
-    // become a linear section-front sweep. Nearer <=64 KiB work is queued below;
-    // farther targets intentionally stay provisional.
-    const size_t synchronousEnd = descriptorIndex - cursor <= kCodePagePrefixSyncPages
-                                ? descriptorIndex : cursor;
-    while (cursor < synchronousEnd) {
-        const size_t next = cursor + 1;
-        const ListRow& page = listRows_[cursor];
-        if (next >= listRows_.size() || page.type != ListingRowType::CodePage ||
-            listRows_[next].type != ListingRowType::CodePage ||
-            page.codeRegion != target.codeRegion ||
-            listRows_[next].codeRegion != target.codeRegion ||
-            page.addr > UINT64_MAX - page.aux || listRows_[next].addr != page.addr + page.aux)
-            return false;
-
-        size_t available = 0;
-        const uint8_t* bytes = ctx.staticBinary().ptrFromVA(page.addr, available);
-        if (!bytes || !available) return false;
-        const size_t logical = (size_t)std::min<uint64_t>(available, page.aux);
-        const uint32_t prefix = codePagePrefixSkip_.find(cursor)->second;
-        const DecodedListingPage decoded = DecodeListingCodePage(
-            bytes, available, page.addr, logical, prefix, lookahead, *ctx.staticDisassembler());
-        if (codePageRootCheckpoints_.count(next)) {
-            // This page begins from an independent exact stream. It bounds the
-            // predecessor walk even if the predecessor would cross the page with
-            // a different continuation count.
-            cursor = next;
-            continue;
-        }
-        const bool reconcilesEstimate = codePagePrefixEstimated_.count(next) != 0;
-        const auto nextKnown = codePagePrefixSkip_.find(next);
-        if (reconcilesEstimate || nextKnown == codePagePrefixSkip_.end() ||
-            nextKnown->second != decoded.nextPrefixSkip) {
-            codePageCache_.erase(next);
-            const uint64_t estimateRows = estimatedCodePageRows(listRows_[next], ctx.staticArch());
-            if (listingRowsIndex_.rows(next) != estimateRows) listingWeightsChanged_ = true;
-            listingRowsIndex_.updateRows(next, estimateRows);
-        }
-        codePagePrefixSkip_[next] = decoded.nextPrefixSkip;
-        codePagePrefixEstimated_.erase(next);
-        cursor = next;
-    }
-    if (codePagePrefixSkip_.find(descriptorIndex) != codePagePrefixSkip_.end() &&
-        !codePagePrefixEstimated_.count(descriptorIndex))
-        return true;
-
-    // Start from the closest exact instruction boundary. Exact background
-    // preparation is allowed only inside a strict 64 KiB budget; farther random
-    // access falls through to the constant-work local estimate below.
-    const ListRow& provenPage = listRows_[cursor];
-    const auto proven = codePagePrefixSkip_.find(cursor);
-    if (proven == codePagePrefixSkip_.end() || codePagePrefixEstimated_.count(cursor))
-        return paintProvisional();
-    const uint32_t provenSkip = proven->second;
-    uint64_t startVA = provenPage.addr;
-    if (provenSkip > UINT64_MAX - startVA) return false;
-    startVA += provenSkip;
-    if (startVA > target.addr) {
-        const uint64_t continued = startVA - target.addr;
-        if (continued > UINT32_MAX) return false;
-        codePagePrefixSkip_[descriptorIndex] = (uint32_t)continued;
-        codePagePrefixEstimated_.erase(descriptorIndex);
-        return true;
-    }
-
-    if (startVA == target.addr) {
-        // The continuation from the earlier checkpoint ends exactly at this
-        // page. The target therefore begins on a real instruction boundary;
-        // carrying the earlier page's skip would hide valid target-page bytes.
-        codePagePrefixSkip_[descriptorIndex] = 0;
-        codePagePrefixEstimated_.erase(descriptorIndex);
-        return true;
-    }
-
-    const uint64_t epoch = ctx.staticAnalysis().epoch();
-    if (codePagePrefixPendingEpoch_ != epoch) {
-        codePagePrefixPending_.clear();
-        codePagePrefixPendingEpoch_ = epoch;
-    }
-    const uint64_t exactDistance = target.addr - startVA;
-    if (exactDistance <= kListingPrefixExactByteCap &&
-        !codePagePrefixPending_.count(descriptorIndex) && codePagePrefixPending_.size() < 4) {
-        ctx.staticAnalysis().requestListingPrefix(&ctx.staticBinary(), ctx.staticDecoderConfig(), epoch,
-                                          startVA, sectionBase, target.addr,
-                                          listingLayoutRevision_,
-                                          projectPatchDigest(ctx.staticProject()),
-                                          listingTopologyGeneration_);
-        codePagePrefixPending_[descriptorIndex] = startVA;
-        ctx.wantContinuousRedraw = true;
-    }
-
-    return paintProvisional();
+    listingTopology_.invalidatePageRows(address);
 }
 
 bool BinaryViewTab::listingInstructionBoundaryExact(uint64_t address) const {
     if (!asmFullProgram_ && asmWindowBoundaryExact_ &&
         ListingInstructionsHaveStart(asmWindowInsns_, address)) return true;
-    size_t owner = 0;
-    if (!listingRowsIndex_.itemForAddress(address, owner) || owner >= listRows_.size() ||
-        listRows_[owner].type != ListingRowType::CodePage)
-        return false;
-    const auto page = codePageCache_.find(owner);
-    return page != codePageCache_.end() && page->second.boundaryExact &&
-           ListingInstructionsHaveStart(page->second.insns, address);
+    return listingTopology_.boundaryExact(address);
 }
 
 bool BinaryViewTab::listingInstructionBoundaryActionable(uint64_t address) const {
-    return listingBoundaryAuthority_.actionable(
-        address, listingInstructionBoundaryExact(address));
+    return listingInstructions_.actionable(
+        ImageVA{address}, listingInstructionBoundaryExact(address));
 }
 
 bool BinaryViewTab::listingDisplayedInstructionStart(uint64_t address) const {
     size_t owner = 0;
     bool currentCodeOwner = false;
-    if (listingRowsIndex_.itemForAddress(address, owner) &&
-        owner < listRows_.size()) {
+    if (listingTopology_.index().itemForAddress(address, owner) &&
+        owner < listingTopology_.rows().size()) {
         // A current data/string classification wins over any instruction left in
         // an older window cache. Only a CodePage descriptor may supply mutation
         // authority for a static instruction row.
-        if (listRows_[owner].type != ListingRowType::CodePage) return false;
+        if (listingTopology_.rows()[owner].type != ListingRowType::CodePage) return false;
         currentCodeOwner = true;
-        const auto page = codePageCache_.find(owner);
-        if (page != codePageCache_.end() &&
+        const auto page = listingTopology_.pages().find(owner);
+        if (page != listingTopology_.pages().end() &&
             ListingInstructionsHaveStart(page->second.insns, address))
             return true;
     }
     if (asmFullProgram_) return false;
-    if (!listRows_.empty() && !currentCodeOwner) return false;
+    if (!listingTopology_.rows().empty() && !currentCodeOwner) return false;
     return std::any_of(asmWindowInsns_.begin(), asmWindowInsns_.end(),
         [&](const Instruction& instruction) { return instruction.address == address; });
 }
@@ -2227,8 +1770,8 @@ bool BinaryViewTab::decodeListingActionInstruction(
         return false;
     }
     size_t owner = 0;
-    if (listingRowsIndex_.itemForAddress(address, owner) && owner < listRows_.size() &&
-        listRows_[owner].type != ListingRowType::CodePage) {
+    if (listingTopology_.index().itemForAddress(address, owner) && owner < listingTopology_.rows().size() &&
+        listingTopology_.rows()[owner].type != ListingRowType::CodePage) {
         error = "This address is classified as data. Use Hex or an explicit code override.";
         return false;
     }
@@ -2268,117 +1811,160 @@ bool BinaryViewTab::decodeListingActionInstruction(
 }
 
 void BinaryViewTab::rememberListingSelection(AppContext& ctx) {
-    ++listingSelectionVersion_;
-    for (auto it = listingSelectedInstructions_.begin(); it != listingSelectedInstructions_.end();) {
-        if (!selVAs_.count(it->first)) it = listingSelectedInstructions_.erase(it);
-        else ++it;
-    }
-    listingSelectedBytes_ = 0;
-    for (const auto& item : listingSelectedInstructions_) listingSelectedBytes_ += item.second.bytes.size();
+    listingInstructions_.bindScope(listingInstructionScope(ctx));
+    std::vector<ImageVA> selected;
+    selected.reserve(selVAs_.size());
+    for (uint64_t address : selVAs_) selected.emplace_back(address);
+    listingInstructions_.pruneSelection(selected);
     const auto scope = listingInstructionScope(ctx);
+    ListingRetentionError retentionError = ListingRetentionError::None;
     auto capture = [&](const Instruction& in) {
-        if (!selVAs_.count(in.address) || listingSelectedInstructions_.count(in.address)) return;
-        if (listingSelectedInstructions_.size() >= kListingInstructionRecordCap ||
-            in.length > kListingInstructionRetainedByteCap - listingSelectedBytes_) return;
+        if (!selVAs_.count(in.address) || listingInstructions_.selectedSnapshot(ImageVA{in.address})) return;
         size_t available = 0;
         const uint8_t* bytes = ctx.staticBinary().ptrFromVA(in.address, available);
-        auto record = ListingInstructionSnapshot::Capture(scope, in, bytes, available);
-        if (!record.valid()) return;
-        listingSelectedBytes_ += record.bytes.size();
-        listingSelectedInstructions_.emplace(in.address, std::move(record));
+        if (!listingInstructions_.retainSelected(ListingInstructionSnapshot::Capture(scope, in, bytes, available)) &&
+            retentionError == ListingRetentionError::None)
+            retentionError = listingInstructions_.lastRetentionError();
     };
-    for (const auto& page : codePageCache_) for (const auto& in : page.second.insns) capture(in);
+    for (const auto& page : listingTopology_.pages()) for (const auto& in : page.second.insns) capture(in);
     if (!asmFullProgram_) for (const auto& in : asmWindowInsns_) capture(in);
+    if (retentionError != ListingRetentionError::None)
+        ui::Toast(ui::ToastKind::Warn, ListingRetentionMessage(retentionError));
 }
 
 bool BinaryViewTab::listingActionInstruction(
     AppContext& ctx, uint64_t address, Instruction& instruction, std::string& error) {
+    // Validation cannot relabel a retained row from an older image/decoder.
+    // Lifecycle and explicit selection handlers bind the current scope.
     if (!decodeListingActionInstruction(ctx, address, instruction, error)) return false;
-    ListingInstructionSnapshot displayed;
-    const ListingInstructionSnapshot* record = nullptr;
-    if (auto selected = listingSelectedInstructions_.find(address);
-        selVAs_.count(address) && selected != listingSelectedInstructions_.end()) record = &selected->second;
-    else if (listingCursorInstruction_.valid() && cursorValid_ && cursorVA_ == address &&
-             listingCursorInstruction_.instruction.address == address) record = &listingCursorInstruction_;
-    else {
-        const Instruction* shown = nullptr;
-        size_t owner = 0;
-        if (listingRowsIndex_.itemForAddress(address, owner)) {
-            if (const auto page = codePageCache_.find(owner); page != codePageCache_.end()) {
-                for (const auto& in : page->second.insns) if (in.address == address) { shown = &in; break; }
-            }
-        }
-        if (!shown && !asmFullProgram_) {
-            for (const auto& in : asmWindowInsns_) if (in.address == address) { shown = &in; break; }
-        }
-        if (shown) {
-            size_t available = 0;
-            const uint8_t* bytes = ctx.staticBinary().ptrFromVA(address, available);
-            displayed = ListingInstructionSnapshot::Capture(listingInstructionScope(ctx), *shown, bytes, available);
-            record = &displayed;
-        }
+    const Instruction* shown = nullptr;
+    size_t owner = 0;
+    if (listingTopology_.index().itemForAddress(address, owner)) {
+        if (const auto page = listingTopology_.pages().find(owner); page != listingTopology_.pages().end())
+            for (const auto& in : page->second.insns) if (in.address == address) { shown = &in; break; }
     }
+    if (!shown && !asmFullProgram_)
+        for (const auto& in : asmWindowInsns_) if (in.address == address) { shown = &in; break; }
     size_t available = 0;
     const uint8_t* bytes = ctx.staticBinary().ptrFromVA(address, available);
-    if (!record || !record->matches(listingInstructionScope(ctx), instruction, bytes, available)) {
-        error = record ? "The selected instruction changed. Select its current row again."
-                       : "Select a decoded instruction row first; this address has no retained instruction.";
-        return false;
-    }
-    return true;
+    const auto scope = listingInstructionScope(ctx);
+    ListingInstructionSnapshot displayed;
+    if (shown) displayed = ListingInstructionSnapshot::Capture(scope, *shown, bytes, available);
+    ListingInstructionObservation current{ListingInstructionSnapshot::Capture(scope, instruction, bytes, available), {}};
+    ListingInstructionSnapshot validated;
+    return listingInstructions_.validateAction(ImageVA{address}, selVAs_.count(address) != 0,
+        cursorValid_ && !cursorLive_ ? std::optional<ImageVA>{ImageVA{cursorVA_}} : std::nullopt,
+        shown ? &displayed : nullptr, current, validated, error);
 }
 
 bool BinaryViewTab::acceptListingInstructionBoundary(AppContext& ctx, uint64_t address) {
-    Instruction in;
+    Instruction instruction;
     std::string error;
-    if (!listingActionInstruction(ctx, address, in, error)) {
-        ui::Toast(ui::ToastKind::Warn, error);
+    if (listingActionInstruction(ctx, address, instruction, error)) {
+        size_t available = 0;
+        const uint8_t* bytes = ctx.staticBinary().ptrFromVA(address, available);
+        if (listingInstructions_.acceptValidated(ListingInstructionSnapshot::Capture(
+                listingInstructionScope(ctx), instruction, bytes, available), error)) return true;
+    }
+    ui::Toast(ui::ToastKind::Warn, error);
+    return false;
+}
+
+bool BinaryViewTab::staticInstructionFollowDestination(
+    AppContext& ctx, const Instruction& instruction, DocumentLocation& destination,
+    std::string& error) const {
+    destination = {};
+    error.clear();
+    uint64_t target = 0;
+    // Decoder control flow (including a resolved real-mode far transfer) wins
+    // over any memory operand. Do not reinterpret an unresolved far pointer.
+    if (ctx.staticBinary().resolveInstructionTarget(instruction, target)) {
+        destination = DocumentLocation{ImageVA{target}, DocumentView::Assembly};
+        return true;
+    }
+    if (instruction.farTarget.valid) {
+        error = "The segment:offset target has no mapped alias in this image.";
+        return false;
+    }
+
+    bool found = false;
+    for (const TypedOperand& operand : instruction.typedOperands) {
+        uint64_t candidate = 0;
+        if (operand.kind == OperandKind::Memory) {
+            if (!TryGetStaticMemoryAddress(instruction, operand, candidate)) {
+                error = "The memory operand needs runtime registers or has no exact static address.";
+                return false;
+            }
+        } else if (operand.kind == OperandKind::Pointer && !operand.pcRelative &&
+                   !instruction.isBranch && !instruction.isCall &&
+                   instruction.flow.kind == FlowKind::None) {
+            candidate = operand.immediate;
+        } else continue; // Ordinary immediates are values, not proved pointers.
+        if (found && target != candidate) {
+            error = "This instruction has more than one static operand target. Choose an address explicitly.";
+            return false;
+        }
+        target = candidate;
+        found = true;
+    }
+    if (!found) {
+        error = "This instruction has no resolved control-flow or typed static operand target.";
         return false;
     }
     size_t available = 0;
-    const uint8_t* bytes = ctx.staticBinary().ptrFromVA(address, available);
-    const auto record = ListingInstructionSnapshot::Capture(listingInstructionScope(ctx), in, bytes, available);
-    (void)listingBoundaryAuthority_.acceptDisplayed(record);
-    const auto accepted = listingBoundaryAuthority_.acceptedSnapshot(address);
-    if (!accepted || !accepted->matches(listingInstructionScope(ctx), in, bytes, available)) {
-        ui::Toast(ui::ToastKind::Warn, "The retained instruction limit was reached; reopen this document to reset temporary instruction choices.");
+    if (!ctx.staticBinary().ptrFromVA(target, available) || !available) {
+        error = "The operand target is not backed by bytes in this FILE image.";
         return false;
     }
+    // This is an address handoff only: never read the operand's pointer value,
+    // and never infer that a LEA or decoder-proven pointer dereferences memory.
+    destination = DocumentLocation{ImageVA{target}, DocumentView::Hex};
+    return true;
+}
+
+bool BinaryViewTab::followStaticInstruction(AppContext& ctx, uint64_t address) {
+    Instruction instruction;
+    DocumentLocation destination;
+    std::string error;
+    if (!listingActionInstruction(ctx, address, instruction, error) ||
+        !validateListingInstructionBoundary(ctx, address, error) ||
+        !staticInstructionFollowDestination(ctx, instruction, destination, error)) {
+        ui::Toast(ui::ToastKind::Warn, "Follow refused: " + error);
+        return false;
+    }
+    // Preserve the chosen instruction as the back-history anchor even when its
+    // context menu was opened without first moving the existing cursor.
+    setStaticCursor(ImageVA{address});
+    // An explicit follow must reveal the operand again even when Hex last
+    // visited the same VA and the analyst subsequently panned its viewport.
+    if (destination.view == DocumentView::Hex) hexLastScrollValid_ = false;
+    navigateToStaticView(ImageVA{destination.va()}, destination.view);
+    staticInstructionFollowFrame_ = ImGui::GetFrameCount();
     return true;
 }
 
 bool BinaryViewTab::validateListingInstructionBoundary(AppContext& ctx, uint64_t address, std::string& error) {
-    Instruction in;
-    if (!decodeListingActionInstruction(ctx, address, in, error)) return false;
-    const auto accepted = listingBoundaryAuthority_.acceptedSnapshot(address);
-    if (accepted) {
-        size_t available = 0;
-        const uint8_t* bytes = ctx.staticBinary().ptrFromVA(address, available);
-        if (accepted->matches(listingInstructionScope(ctx), in, bytes, available)) return true;
-        listingBoundaryAuthority_.erase(address);
-        error = "The accepted instruction changed. Select it again to accept its current start.";
-        return false;
-    }
-    if (listingInstructionBoundaryExact(address)) return true;
-    error = "Awaiting instruction boundary validation; select the row and set its breakpoint to accept it.";
-    return false;
+    Instruction instruction;
+    if (!decodeListingActionInstruction(ctx, address, instruction, error)) return false;
+    size_t available = 0;
+    const uint8_t* bytes = ctx.staticBinary().ptrFromVA(address, available);
+    return listingInstructions_.validateBoundary(ImageVA{address},
+        {ListingInstructionSnapshot::Capture(listingInstructionScope(ctx), instruction, bytes, available), {}},
+        listingInstructionBoundaryExact(address), error);
 }
 
 bool BinaryViewTab::restoreListingInstructionBoundary(AppContext& ctx, uint64_t address, std::string& error) {
-    if (listRows_.empty() || listingTopologyPending_) {
+    if (listingTopology_.rows().empty() || listingTopology_.topologyPending()) {
         error = "Awaiting the current instruction classification.";
         return false;
     }
-    Instruction in;
-    if (!decodeListingActionInstruction(ctx, address, in, error)) return false;
+    listingInstructions_.bindScope(listingInstructionScope(ctx));
+    Instruction instruction;
+    if (!decodeListingActionInstruction(ctx, address, instruction, error)) return false;
     size_t available = 0;
     const uint8_t* bytes = ctx.staticBinary().ptrFromVA(address, available);
-    const auto record = ListingInstructionSnapshot::Capture(listingInstructionScope(ctx), in, bytes, available);
-    (void)listingBoundaryAuthority_.acceptDisplayed(record);
-    const auto accepted = listingBoundaryAuthority_.acceptedSnapshot(address);
-    if (accepted && accepted->matches(listingInstructionScope(ctx), in, bytes, available)) return true;
-    error = "The retained instruction limit was reached.";
-    return false;
+    return listingInstructions_.acceptValidated(ListingInstructionSnapshot::Capture(
+        listingInstructionScope(ctx), instruction, bytes, available), error);
 }
 
 bool BinaryViewTab::prepareInstructionPatchDraft(const std::vector<Instruction>& instructions, Arch arch) {
@@ -2428,7 +2014,7 @@ bool BinaryViewTab::beginStaticInstructionPatch(AppContext& ctx, uint64_t addres
     std::vector<ListingInstructionSnapshot> records;
     for (uint64_t va : addresses) {
         if (!acceptListingInstructionBoundary(ctx, va)) return false;
-        records.push_back(*listingBoundaryAuthority_.acceptedSnapshot(va));
+        records.push_back(*listingInstructions_.acceptedSnapshot(ImageVA{va}));
     }
     patchInstructionRecords_ = std::move(records);
     patchLiveOriginal_.clear();
@@ -2483,31 +2069,21 @@ bool BinaryViewTab::applyStaticInstructionPatch(AppContext& ctx, uint64_t addres
         ui::Toast(ui::ToastKind::Warn, originalError);
         return false;
     }
-    if (!applyPatchBytes(ctx, address, std::move(bytes), span, padNop, nullptr, outcome, true)) return false;
-    // The patch action explicitly chose this start. Only the replacement's first
-    // complete instruction inherits that choice; neighbors remain unproven.
+    if (!applyPatchBytes(ctx, ImageVA{address}, std::move(bytes), span, padNop, outcome, true)) return false;
+    return true;
+}
+
+void BinaryViewTab::retainPatchedInstructionBoundary(AppContext& ctx, uint64_t address) {
+    // Only the explicitly chosen replacement start inherits analyst authority.
+    listingInstructions_.bindScope(listingInstructionScope(ctx));
     Instruction replacement;
     std::string error;
-    if (decodeListingActionInstruction(ctx, address, replacement, error)) {
-        size_t available = 0;
-        const uint8_t* current = ctx.staticBinary().ptrFromVA(address, available);
-        auto record = ListingInstructionSnapshot::Capture(listingInstructionScope(ctx), replacement, current, available);
-        (void)listingBoundaryAuthority_.acceptDisplayed(record);
-        if (selVAs_.count(address)) {
-            auto old = listingSelectedInstructions_.find(address);
-            const size_t prior = old == listingSelectedInstructions_.end() ? 0 : old->second.bytes.size();
-            if (listingSelectedBytes_ >= prior &&
-                record.bytes.size() <= kListingInstructionRetainedByteCap - (listingSelectedBytes_ - prior) &&
-                (old != listingSelectedInstructions_.end() || listingSelectedInstructions_.size() < kListingInstructionRecordCap)) {
-                listingSelectedInstructions_[address] = record;
-                listingSelectedBytes_ = listingSelectedBytes_ - prior + record.bytes.size();
-                ++listingSelectionVersion_;
-            }
-        }
-        if (cursorValid_ && cursorVA_ == address) listingCursorInstruction_ = record;
-    }
-    armPendingStaticBreakpoints(ctx);
-    return true;
+    if (!decodeListingActionInstruction(ctx, address, replacement, error)) return;
+    size_t available = 0;
+    const uint8_t* bytes = ctx.staticBinary().ptrFromVA(address, available);
+    listingInstructions_.replaceAfterPatch(
+        {ListingInstructionSnapshot::Capture(listingInstructionScope(ctx), replacement, bytes, available), {}},
+        selVAs_.count(address) != 0, cursorValid_ && !cursorLive_ && cursorVA_ == address);
 }
 
 BinaryViewTab::ContextActionTarget BinaryViewTab::contextActionTarget(
@@ -2534,7 +2110,7 @@ BinaryViewTab::ContextActionTarget BinaryViewTab::cursorActionTarget(AppContext&
     // than an instruction. Their row menus pass precise origin granularity;
     // the global palette only offers Run when a listing proves this start.
     const bool exactInstruction = cursorLive_
-        ? mainView_ == 4 && liveMode_ == 0 && liveIdxOf_.count(cursorVA_) != 0
+        ? mainView_ == 4 && liveMode_ == 0 && liveListing_.index().count(cursorVA_) != 0
         : mainView_ == 0 && listingInstructionBoundaryActionable(cursorVA_);
     return contextActionTarget(ctx, cursorVA_, cursorLive_,
         cursorValid_ && (mainView_ != 0 || exactInstruction), exactInstruction);
@@ -2550,6 +2126,17 @@ bool BinaryViewTab::contextualActionAvailable(AppContext& ctx, ContextAction act
              target.decoder != ctx.staticDecoderConfig())
         reason = "The selected document, image, or decoder changed. Select its current address again.";
     if (!reason.empty()) return false;
+
+    if (action == ContextAction::TraceBehavior) {
+        if (!target.instruction) {
+            reason = "Behavior tracing requires an exact instruction start.";
+            return false;
+        }
+        if (!ArchIsX86_32Or64(ctx.staticArch())) {
+            reason = "Behavior tracing currently supports x86 and x64 instructions.";
+            return false;
+        }
+    }
 
     const DbgSnapshot fallback = ctx.frameDebugSnapshot || frameSnap_ ? DbgSnapshot{} : ctx.debug.snapshot();
     const DbgSnapshot& snap = ctx.frameDebugSnapshot ? *ctx.frameDebugSnapshot : frameSnap_ ? *frameSnap_ : fallback;
@@ -2623,6 +2210,12 @@ bool BinaryViewTab::dispatchContextAction(AppContext& ctx, ContextAction action,
         ui::Toast(ui::ToastKind::Warn, "The debugger session or modules changed; action cancelled.");
         return false;
     }
+    if(target.live && target.instruction && mainView_==4 && liveMode_==0) {
+        Instruction canonical;
+        if(!liveInstructionForCopy(ctx,snap,target.address,canonical,reason)) {
+            ui::Toast(ui::ToastKind::Warn,reason);return false;
+        }
+    }
     uint64_t fileVA = target.address;
     if (target.live && action != ContextAction::RunToCursor) {
         uint64_t base = 0, size = 0;
@@ -2635,6 +2228,9 @@ bool BinaryViewTab::dispatchContextAction(AppContext& ctx, ContextAction action,
         }
     }
     switch (action) {
+    case ContextAction::TraceBehavior:
+        requestStringActionTrace(ctx, target.address, "Selected instruction", target.live, true);
+        break;
     case ContextAction::Rename: {
         annPopupVA_ = fileVA;
         const std::string name = annName(ctx, fileVA);
@@ -2652,25 +2248,25 @@ bool BinaryViewTab::dispatchContextAction(AppContext& ctx, ContextAction action,
     case ContextAction::Bookmark:
         if (std::none_of(bookmarks_.begin(), bookmarks_.end(),
                          [&](const auto& bookmark) { return bookmark.address == fileVA; })) {
-            bookmarks_.push_back({fileVA, "bookmark"});
-            projectDirty_ = true;
+            if (!applyProjectEdit(ctx, AddDocumentBookmarks{{{fileVA, "bookmark"}}}, "bookmark")) return false;
         }
         break;
     case ContextAction::ShowStatic:
-        navigateToStaticView(fileVA, DocumentView::Assembly);
+        navigateToStaticView(ds::ImageVA{fileVA}, DocumentView::Assembly);
         break;
     case ContextAction::ShowLive: {
         uint64_t runtimeVA = 0;
         if (!ctx.debuggerStaticRuntimeVA(snap, fileVA, runtimeVA)) return false;
         liveMode_ = 0;
-        liveNavigate(runtimeVA);
+        liveNavigate(RuntimeVA{runtimeVA}, {snap.pid, snap.sessionGeneration});
         break;
     }
     case ContextAction::RunToCursor: {
         uint64_t runtimeVA = target.address;
         if (snap.state != DbgState::Paused || ctx.gmlExecutionMode ||
             (!target.live && !ctx.debuggerStaticRuntimeVA(snap, fileVA, runtimeVA)) ||
-            !ctx.debug.runToCursorForSession(target.liveOwner, runtimeVA)) {
+            !ctx.debug.submit(DebugRunToRequest{snap.pauseIdentity(), RuntimeVA{runtimeVA}, 0,
+                DebugRunToSharing::AllowSupportedOwners})) {
             ui::Toast(ui::ToastKind::Warn, "Run to cursor was rejected; the paused target or exact address mapping changed.");
             return false;
         }
@@ -2691,9 +2287,20 @@ void BinaryViewTab::renderContextActionMenu(AppContext& ctx, const ContextAction
             ImGui::SetTooltip("%s", reason.c_str());
     };
     if (annotations) {
+        item("Trace behavior from here", ContextAction::TraceBehavior);
         item("Rename symbol...", ContextAction::Rename);
         item("Set comment...", ContextAction::Comment);
         item("Add bookmark here", ContextAction::Bookmark);
+        if (!target.live) {
+            std::string reason;
+            const bool available = ArchSupportsDecompiler(ctx.staticArch()) &&
+                contextualActionAvailable(ctx, ContextAction::Comment, target, reason);
+            if (ImGui::MenuItem("Explain field behavior in Python", nullptr, false, available)) {
+                pseudoLang_ = 1;
+                behaviorOpenRequested_ = true;
+                navigateToStaticView(ImageVA{target.address}, DocumentView::Pseudocode);
+            }
+        }
     }
     if (debugging) {
         item(target.live ? "Show this address in Assembly" : "Show this address in Live Assembly",
@@ -2702,282 +2309,24 @@ void BinaryViewTab::renderContextActionMenu(AppContext& ctx, const ContextAction
     }
 }
 
-BinaryViewTab::CodePageCache* BinaryViewTab::ensureListingCodePage(
-    AppContext& ctx, size_t descriptorIndex) {
-    if (descriptorIndex >= listRows_.size() || !ctx.staticDisassembler()) return nullptr;
-    const ListRow& descriptor = listRows_[descriptorIndex];
-    if (descriptor.type != ListingRowType::CodePage || !descriptor.aux) return nullptr;
-
-    const uint64_t key = listingCodePageKey(ctx);
-    if (key != codePageCacheKey_) resetListingVirtualIndex(ctx, false);
-
-    const size_t lookahead = ListingArchMaxInstructionBytes(ctx.staticArch());
-    if (!resolveListingCodePagePrefix(ctx, descriptorIndex)) return nullptr;
-
-    auto hit = codePageCache_.find(descriptorIndex);
-    if (hit != codePageCache_.end()) {
-        hit->second.lastUse = ++codePageUseClock_;
-        return &hit->second;
-    }
-
-    size_t available = 0;
-    const uint8_t* bytes = ctx.staticBinary().ptrFromVA(descriptor.addr, available);
-    if (!bytes || !available) return nullptr;
-    const size_t limit = (size_t)std::min<uint64_t>(available, descriptor.aux);
-    const size_t nextDescriptor = descriptorIndex + 1;
-    const bool continuesCodeRegion = nextDescriptor < listRows_.size() &&
-        listRows_[nextDescriptor].type == ListingRowType::CodePage &&
-        listRows_[nextDescriptor].codeRegion == descriptor.codeRegion &&
-        descriptor.addr <= UINT64_MAX - descriptor.aux &&
-        listRows_[nextDescriptor].addr == descriptor.addr + descriptor.aux;
-    // A classified data island is a hard decode boundary. Lookahead is permitted
-    // only when the next bytes belong to the same contiguous code run.
-    const size_t decodeAvailable = continuesCodeRegion ? available : limit;
-    // Native instructions can begin in this page and end in the next. Give the
-    // decoder bounded lookahead (x86's architectural maximum is 15 bytes) and
-    // transfer ownership of the covered prefix to this page. JVM switch opcodes
-    // can be longer, so allow a still-bounded 64 KiB lookahead there.
-    CodePageCache page;
-    DecodedListingPage decoded = DecodeListingCodePage(
-        bytes, decodeAvailable, descriptor.addr, limit, codePagePrefixSkip_[descriptorIndex],
-        lookahead, *ctx.staticDisassembler());
-    page.insns = std::move(decoded.instructions);
-    page.boundaryExact = codePagePrefixEstimated_.count(descriptorIndex) == 0;
-
-    // Propagate a cross-boundary instruction's covered bytes. If the next page was
-    // already viewed under an unknown/older checkpoint, invalidate just that page;
-    // it will rematerialize with the exact prefix suppressed.
-    const uint32_t nextSkip = decoded.nextPrefixSkip;
-    if (continuesCodeRegion) {
-        auto known = codePagePrefixSkip_.find(nextDescriptor);
-        const bool knownEstimated = codePagePrefixEstimated_.count(nextDescriptor) != 0;
-        const bool nextEstimated = !page.boundaryExact;
-        // A provisional stream can never overwrite a later exact checkpoint.
-        // Nor may any predecessor overwrite an independent authoritative root.
-        if (!codePageRootCheckpoints_.count(nextDescriptor) &&
-            !(nextEstimated && known != codePagePrefixSkip_.end() && !knownEstimated) &&
-            (known == codePagePrefixSkip_.end() || known->second != nextSkip ||
-             knownEstimated != nextEstimated)) {
-            // Reconciliation retires only provisional descendants. Independent
-            // exact section/function checkpoints remain valid and bound the work.
-            for (auto it = codePagePrefixSkip_.lower_bound(nextDescriptor);
-                 it != codePagePrefixSkip_.end();) {
-                const size_t owner = it->first;
-                if (owner >= listRows_.size() ||
-                    listRows_[owner].type != ListingRowType::CodePage ||
-                    listRows_[owner].codeRegion != descriptor.codeRegion)
-                    break;
-                if (!codePageRootCheckpoints_.count(owner) &&
-                    (owner == nextDescriptor || codePagePrefixEstimated_.count(owner))) {
-                    codePagePrefixEstimated_.erase(owner);
-                    it = codePagePrefixSkip_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            std::vector<size_t> stalePages;
-            for (const auto& cached : codePageCache_) {
-                if (cached.first >= nextDescriptor && cached.first < listRows_.size() &&
-                    listRows_[cached.first].type == ListingRowType::CodePage &&
-                    listRows_[cached.first].codeRegion == descriptor.codeRegion &&
-                    (cached.first == nextDescriptor || !cached.second.boundaryExact))
-                    stalePages.push_back(cached.first);
-            }
-            for (size_t stale : stalePages) {
-                codePageCache_.erase(stale);
-                const uint64_t estimate = estimatedCodePageRows(listRows_[stale], ctx.staticArch());
-                if (listingRowsIndex_.rows(stale) != estimate) listingWeightsChanged_ = true;
-                listingRowsIndex_.updateRows(stale, estimate);
-            }
-            codePagePrefixSkip_[nextDescriptor] = nextSkip;
-            if (nextEstimated) codePagePrefixEstimated_.insert(nextDescriptor);
-            else               codePagePrefixEstimated_.erase(nextDescriptor);
-        }
-    }
-
-    // First collect every visible direct/switch target. This makes backward targets
-    // in the same page receive a label during this single materialization pass.
-    std::vector<size_t> invalidatePages;
-    auto rememberTarget = [&](uint64_t target) {
-        size_t owner = 0;
-        if (!listingRowsIndex_.itemForAddress(target, owner)) return;
-        if (owner >= listRows_.size() || listRows_[owner].type != ListingRowType::CodePage)
-            return; // classified data targets are navigable, never synthetic code labels
-        if (!listingLocTargets_.insert(target).second || owner == descriptorIndex) return;
-        if (codePageCache_.find(owner) != codePageCache_.end()) invalidatePages.push_back(owner);
-    };
-    if (page.boundaryExact) {
-        markStaticBreakpointBoundariesChanged();
-        for (const Instruction& in : page.insns) {
-            uint64_t directTarget = 0;
-            if (ctx.staticBinary().resolveInstructionTarget(in, directTarget))
-                rememberTarget(directTarget);
-            for (uint64_t target : in.extraTargets) rememberTarget(target);
-        }
-    }
-    std::sort(invalidatePages.begin(), invalidatePages.end());
-    invalidatePages.erase(std::unique(invalidatePages.begin(), invalidatePages.end()),
-                          invalidatePages.end());
-    for (size_t owner : invalidatePages) {
-        codePageCache_.erase(owner);
-        const uint64_t estimate = estimatedCodePageRows(listRows_[owner], ctx.staticArch());
-        if (listingRowsIndex_.rows(owner) != estimate) listingWeightsChanged_ = true;
-        listingRowsIndex_.updateRows(owner, estimate);
-    }
-
-    std::unordered_set<uint64_t> functionStarts;
-    if (funcIndexDirty_) {
-        funcIndex_.clear();
-        funcIndex_.reserve(functions_.size());
-        for (int i = 0; i < (int)functions_.size(); ++i)
-            funcIndex_.push_back({ functions_[(size_t)i].address, i });
-        std::sort(funcIndex_.begin(), funcIndex_.end());
-        funcIndexDirty_ = false;
-    }
-    auto function = std::lower_bound(funcIndex_.begin(), funcIndex_.end(),
-                                     std::make_pair(descriptor.addr, std::numeric_limits<int>::min()));
-    for (; function != funcIndex_.end() &&
-           AddressInSpan(descriptor.addr, (size_t)descriptor.aux, function->first);
-         ++function) {
-        functionStarts.insert(function->first);
-    }
-
-    page.rows.reserve(page.insns.size() + functionStarts.size() + 16);
-    for (int i = 0; i < (int)page.insns.size(); ++i) {
-        const uint64_t address = page.insns[(size_t)i].address;
-        if (functionStarts.count(address)) {
-            ListRow header; header.addr = address; header.divider = true;
-            page.rows.push_back({ header, -1 });
-        } else if (listingLocTargets_.count(address) && names_.find(address) == names_.end()) {
-            ListRow label; label.addr = address; label.type = ListingRowType::LocationLabel;
-            page.rows.push_back({ label, -1 });
-        }
-        ListRow row; row.addr = address;
-        page.rows.push_back({ row, i });
-    }
-    if (listingRowsIndex_.rows(descriptorIndex) != page.rows.size())
-        listingWeightsChanged_ = true;
-    listingRowsIndex_.updateRows(descriptorIndex, page.rows.size());
-
-    if (codePageCache_.size() >= kCodePageCacheCap) {
-        auto victim = std::min_element(codePageCache_.begin(), codePageCache_.end(),
-            [](const auto& a, const auto& b) { return a.second.lastUse < b.second.lastUse; });
-        if (victim != codePageCache_.end()) codePageCache_.erase(victim);
-    }
-    page.lastUse = ++codePageUseClock_;
-    return &codePageCache_.emplace(descriptorIndex, std::move(page)).first->second;
+const BinaryViewTab::CodePageCache* BinaryViewTab::ensureListingCodePage(AppContext& ctx, size_t descriptorIndex) {
+    if (!(listingTopology_.owner() == listingTopologyOwner(ctx))) resetListingVirtualIndex(ctx, false);
+    const auto* page = listingTopology_.ensurePage(listingTopologyAccess(ctx), descriptorIndex);
+    finishListingTopologyWork(ctx);
+    return page;
 }
 
-bool BinaryViewTab::findListingInstructionOwner(AppContext& ctx, size_t descriptorIndex,
-                                                 uint64_t address, size_t& ownerOut,
-                                                 int& instructionOut) {
-    if (descriptorIndex >= listRows_.size() ||
-        listRows_[descriptorIndex].type != ListingRowType::CodePage)
-        return false;
-    const uint32_t codeRegion = listRows_[descriptorIndex].codeRegion;
-    const size_t maxBytes = std::max<size_t>(1, ListingArchMaxInstructionBytes(ctx.staticArch()));
-    const size_t maxBackPages = 1 + (maxBytes - 1) / kListingCodePageBytes;
-    size_t owner = descriptorIndex;
-    for (size_t depth = 0; depth <= maxBackPages; ++depth) {
-        if (CodePageCache* page = ensureListingCodePage(ctx, owner)) {
-            for (int i = (int)page->insns.size() - 1; i >= 0; --i) {
-                const Instruction& in = page->insns[(size_t)i];
-                if (AddressInSpan(in.address, in.length, address)) {
-                    ownerOut = owner;
-                    instructionOut = i;
-                    return true;
-                }
-                if (in.address < address && address - in.address >= maxBytes) break;
-            }
-        }
-        if (depth == maxBackPages || owner == 0) break;
-        const size_t previous = owner - 1;
-        if (listRows_[previous].type != ListingRowType::CodePage ||
-            listRows_[previous].codeRegion != codeRegion)
-            break;
-        uint64_t previousEnd = 0;
-        if (!CheckedAddressAdd(listRows_[previous].addr, listRows_[previous].aux,
-                               previousEnd) || previousEnd != listRows_[owner].addr)
-            break;
-        owner = previous;
-    }
-    return false;
+
+
+bool BinaryViewTab::locateListingAddress(AppContext& ctx, uint64_t address, uint64_t& virtualRow, bool instructionOnly) {
+    if (!(listingTopology_.owner() == listingTopologyOwner(ctx))) resetListingVirtualIndex(ctx, false);
+    const bool found = listingTopology_.locateAddress(listingTopologyAccess(ctx), address, virtualRow, instructionOnly);
+    finishListingTopologyWork(ctx);
+    return found;
 }
 
-bool BinaryViewTab::locateListingAddress(AppContext& ctx, uint64_t address,
-                                         uint64_t& virtualRow, bool instructionOnly) {
-    size_t descriptor = 0;
-    if (listingRowsIndex_.itemForAddress(address, descriptor)) {
-        if (descriptor >= listRows_.size()) return false;
-        if (listRows_[descriptor].type != ListingRowType::CodePage) {
-            if (instructionOnly) return false;
-            virtualRow = listingRowsIndex_.rowOfItem(descriptor);
-            return true;
-        }
-        size_t owner = descriptor;
-        int ownerInstruction = -1;
-        if (findListingInstructionOwner(ctx, descriptor, address, owner,
-                                        ownerInstruction)) {
-            if (CodePageCache* owningPage = ensureListingCodePage(ctx, owner)) {
-                for (size_t ri = 0; ri < owningPage->rows.size(); ++ri) {
-                    if (owningPage->rows[ri].insnIndex == ownerInstruction) {
-                        virtualRow = listingRowsIndex_.rowOfItem(owner) + ri;
-                        return true;
-                    }
-                }
-            }
-        }
-        CodePageCache* page = ensureListingCodePage(ctx, descriptor);
-        if (!page || page->insns.empty()) return false;
-        int chosenInsn = -1;
-        for (int i = 0; i < (int)page->insns.size(); ++i) {
-            const Instruction& in = page->insns[(size_t)i];
-            if (AddressInSpan(in.address, in.length, address)) { chosenInsn = i; break; }
-            if (in.address > address) { chosenInsn = i; break; }
-        }
-        if (chosenInsn < 0) chosenInsn = (int)page->insns.size() - 1;
-        for (size_t i = 0; i < page->rows.size(); ++i) {
-            if (page->rows[i].insnIndex == chosenInsn) {
-                virtualRow = listingRowsIndex_.rowOfItem(descriptor) + i;
-                return true;
-            }
-            if (!instructionOnly && page->rows[i].row.addr == address &&
-                page->rows[i].row.type == ListingRowType::LocationLabel) {
-                virtualRow = listingRowsIndex_.rowOfItem(descriptor) + i;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Non-code rows are already materialized and sparse. Exact lookup preserves
-    // data/string/header navigation without giving them address-span precedence.
-    auto it = std::lower_bound(listRows_.begin(), listRows_.end(), address,
-        [](const ListRow& row, uint64_t value) { return row.addr < value; });
-    for (; it != listRows_.end() && it->addr == address; ++it) {
-        if (it->type == ListingRowType::CodePage) continue;
-        const size_t item = (size_t)(it - listRows_.begin());
-        virtualRow = listingRowsIndex_.rowOfItem(item);
-        return true;
-    }
-    return false;
-}
-
-void BinaryViewTab::absorbListingTargets(AppContext& ctx, const XrefIndex& index) {
-    std::vector<uint64_t> changed;
-    for (const auto& target : index.toTarget) {
-        size_t descriptor = 0;
-        if (listingRowsIndex_.itemForAddress(target.first, descriptor) &&
-            descriptor < listRows_.size() &&
-            listRows_[descriptor].type == ListingRowType::CodePage)
-            if (listingLocTargets_.insert(target.first).second)
-                changed.push_back(target.first);
-    }
-    // A location target changes at most one lazy page's synthetic label row.
-    // Rebuilding the complete virtual index here used to throw away every decoded
-    // page after xref analysis, even though the listing topology was unchanged.
-    for (uint64_t address : changed) invalidateListingPageRows(address);
-    (void)ctx;
+void BinaryViewTab::absorbListingTargets(AppContext&, const XrefIndex& index) {
+    for (const auto& target : index.toTarget) listingTopology_.absorbTarget(target.first);
 }
 
 // Queue the complete listing plan/build. This intentionally performs no image
@@ -2986,22 +2335,19 @@ void BinaryViewTab::absorbListingTargets(AppContext& ctx, const XrefIndex& index
 // analysis epoch so an old layout result can be dropped without cancelling
 // function/string/xref work already running for the same image.
 void BinaryViewTab::buildFullListing(AppContext& ctx) {
-    listBuilt_ = true;
+    listingTopology_.acknowledgeBuild(listingSig(ctx));
     if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) {
-        listRows_.clear();
-        std::vector<Strng>().swap(retainedListingStrings_);
-        listingUsesRetainedStrings_ = false;
-        listingCodeBytes_ = listingCodePages_ = 0;
+        listingTopology_.clear(listingTopologyOwner(ctx));
+        std::vector<Strng>().swap(retainedListingStrings_); listingUsesRetainedStrings_ = false;
         resetListingVirtualIndex(ctx, false);
-        listSig_ = listingSig(ctx);
+        listingTopology_.acknowledgeBuild(listingSig(ctx));
         return;
     }
     // Keep the current immutable descriptor/index snapshot on screen until the
     // worker publishes its replacement. Patch, layout, and string refreshes are
     // therefore frame-atomic and never collapse the main view to an empty state.
-    ++listingLayoutRevision_;
-    if (!listingLayoutRevision_) ++listingLayoutRevision_; // keep zero as an untagged/default result
-    listSig_ = listingSig(ctx);
+    listingTopology_.advanceLayout();
+    listingTopology_.acknowledgeBuild(listingSig(ctx));
     lastAsmScrollValid_ = false;
     auto stringSnapshot = std::make_shared<std::vector<StrResult>>();
     if (!stringsLive_) {
@@ -3010,22 +2356,28 @@ void BinaryViewTab::buildFullListing(AppContext& ctx) {
             stringSnapshot->push_back({ string.address, string.text, string.wide,
                                         string.textTruncated });
     }
-    ctx.staticAnalysis().requestBulkWithListing(&ctx.staticBinary(), ctx.staticDecoderConfig(),
-                                        K_Listing, guessNames_, ctx.staticAnalysis().epoch(),
-                                        listingLayoutSnapshot(), listingLayoutRevision_,
-                                        std::move(stringSnapshot), 0, codeDataMap_,
-                                        projectOverridesSnapshot(ctx.staticProject()),
-                                        projectPatchDigest(ctx.staticProject()));
+    ctx.staticAnalysis().requestImageAnalysis({
+        .source = {.binary = &ctx.staticBinary(), .decoder = ctx.staticDecoderConfig(),
+            .epoch = ctx.staticAnalysis().epoch(), .guessNames = guessNames_,
+            .authority = projectOverridesSnapshot(ctx.staticProject()),
+            .orderedPatchDigest = projectPatchDigest(ctx.staticProject())},
+        .passes = K_Listing,
+        .listing = {.layout = listingLayoutSnapshot(), .strings = std::move(stringSnapshot),
+            .codeData = codeDataMap_, .revision = listingTopology_.layoutRevision()}});
 }
 
 void BinaryViewTab::renderAsmFuncHeader(AppContext& ctx, uint64_t addr) {
     ImGui::TableNextRow();
     ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(theme::col::chrome()));
     const Func* metadata = nullptr;
-    for (const Func& function : functions_)
-        if (function.address == addr) { metadata = &function; break; }
-    const std::string analystName = annName(ctx, addr);
-    std::string nm = symbolFor(ctx, addr);
+    uint64_t canonical=addr;
+    if(renderingLiveListing_) {
+        (void)exactLiveToStaticVA(ctx,addr,canonical);
+        if(const auto index=liveListingDividers_.owner(RuntimeVA{addr});index && *index<functions_.size())
+            metadata=&functions_[*index];
+    } else metadata = funcAt(addr);
+    const std::string analystName=annName(ctx,canonical);
+    std::string nm=symbolFor(ctx,addr,renderingLiveListing_);
     if (nm.empty() || nm.find("+0x") != std::string::npos) { char b[28]; std::snprintf(b, sizeof(b), "sub_%llX", (unsigned long long)addr); nm = b; }
     // A later PDB/export result may supersede Func::name. Only tint/badge the
     // header when the text on screen is still the active heuristic name.
@@ -3037,10 +2389,10 @@ void BinaryViewTab::renderAsmFuncHeader(AppContext& ctx, uint64_t addr) {
                        "%s:", nm.c_str());
     if (guessedName) {
         ImGui::SameLine(0.0f, 7.0f * theme::UiScale());
-        ui::Badge("guessed", theme::col::warn());
+        ui::Badge(metadata->libraryMatched ? "library signature" : "guessed", theme::col::warn());
         if (ImGui::IsItemHovered()) {
             auto reason = guessReason_.find(addr);
-            ImGui::SetTooltip("Heuristic name - %s",
+            ImGui::SetTooltip("%s - %s", metadata->libraryMatched ? "Library signature" : "Heuristic name",
                               reason != guessReason_.end()
                                   ? reason->second.c_str() : "evidence-based guess");
         }
@@ -3051,6 +2403,18 @@ void BinaryViewTab::renderAsmFuncHeader(AppContext& ctx, uint64_t addr) {
         if (summaryStarted) ImGui::SameLine(0, 6.0f * theme::UiScale());
         summaryStarted = true;
     };
+    if (showHints_) {
+        const std::string intent = FunctionNameIntent(nm);
+        if (!intent.empty()) {
+            appendSummary();
+            ImGui::TextColored(theme::col::commentText(), "; %s", intent.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s from the %s function name; verify against the instructions.",
+                    guessedName ? "Suggested" : "Intent derived",
+                    guessedName ? "heuristically guessed" : "resolved");
+            }
+        }
+    }
     std::string boundaryPhrase;
     if (metadata) {
         boundaryPhrase = std::string(FunctionBoundaryConfidenceName(
@@ -3161,7 +2525,7 @@ void BinaryViewTab::renderListingRegionHeader(AppContext& ctx, const ListRow& ro
     } else {
         label = "section (no longer modeled)";
     }
-    if (ImGui::Selectable(label.c_str())) navigateTo(row.addr);
+    if (ImGui::Selectable(label.c_str())) navigateTo(ds::ImageVA{row.addr});
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click the +/- marker to fold or unfold; click the label to focus its source address.");
     ImGui::PopID();
     ImGui::PopID();
@@ -3178,12 +2542,12 @@ void BinaryViewTab::renderListingDataRow(AppContext& ctx, const ListRow& row) {
     }
     ImGui::TableSetColumnIndex(2);
     char address[32]; std::snprintf(address, sizeof(address), "  0x%llX", (unsigned long long)row.addr);
-    if (ImGui::Selectable(address)) navigateTo(row.addr);
+    if (ImGui::Selectable(address)) navigateTo(ds::ImageVA{row.addr});
     if (ImGui::BeginPopupContextItem("data_actions")) {
         size_t mapped = 0;
         const bool available = ctx.staticBinary().ptrFromVA(row.addr, mapped) && mapped;
         if (ImGui::MenuItem("Edit bytes in Hex", nullptr, false, available)) {
-            navigateTo(row.addr); mainView_ = 2;
+            navigateTo(ds::ImageVA{row.addr}); mainView_ = 2;
         }
         if (ImGui::MenuItem("Edit analyst override...", nullptr, false, available))
             openAnalystOverrideEditor(ctx, row.addr, std::max<uint32_t>(1, row.dataSize));
@@ -3290,7 +2654,7 @@ void BinaryViewTab::renderListingDataRow(AppContext& ctx, const ListRow& row) {
 const BinaryViewTab::AnnEntry* BinaryViewTab::annotationsFor(AppContext& ctx, uint64_t va, bool buildIfMissing) {
     if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) return nullptr;
     if (!ArchIsX86_32Or64(ctx.staticArch())) return nullptr;   // flat x86/x64 heuristics only
-    uint64_t sig = listingSig(ctx);
+    const auto sig = listingSig(ctx);
     if (sig != annSig_) { annLru_.clear(); annSig_ = sig; }
     const Func* f = funcContaining(va);
     if (!f) return nullptr;
@@ -3481,7 +2845,7 @@ void BinaryViewTab::renderAnnotationsTab(AppContext& ctx) {
             else      std::snprintf(lbl, sizeof(lbl), "(function)");
             if (ImGui::Selectable(lbl, annSel_ == i, ImGuiSelectableFlags_SpanAllColumns)) {
                 annSel_ = i;
-                if (n.sourceValid) gotoStatic(ctx, n.va);
+                if (n.sourceValid) gotoStatic(ctx, ds::ImageVA{n.va});
             }
             ImGui::TableSetColumnIndex(1); ImGui::TextDisabled("%s", NoteKindName(n.kind));
             ImGui::TableSetColumnIndex(2);
@@ -3513,7 +2877,7 @@ void BinaryViewTab::renderAnnotationsTab(AppContext& ctx) {
         ImGui::TextWrapped("%s", n.evidence.c_str());
         ImGui::Separator();
         if (n.sourceValid) {
-            if (ImGui::SmallButton("Go to instruction")) gotoStatic(ctx, n.va);
+            if (ImGui::SmallButton("Go to instruction")) gotoStatic(ctx, ds::ImageVA{n.va});
             ImGui::SameLine();
             if (ImGui::SmallButton("Override (set comment)...")) {
                 // User override: a persistent comment at the address wins visually
@@ -3543,7 +2907,7 @@ const BinaryViewTab::JvmAnnEntry* BinaryViewTab::jvmAnnotationsFor(AppContext& c
     if (ctx.staticArch() != Arch::JVM || !ctx.staticBinary().loaded() || !ctx.staticDisassembler()) return nullptr;
     auto cf = ctx.staticBinary().javaClass();
     if (!cf || !cf->ok) return nullptr;
-    uint64_t sig = listingSig(ctx);
+    const auto sig = listingSig(ctx);
     if (sig != jvmAnnSig_) { jvmAnnLru_.clear(); jvmAnnSig_ = sig; }
     const JvmMethod* m = cf->methodAtOffset(va);
     if (!m) return nullptr;
@@ -3609,7 +2973,7 @@ void BinaryViewTab::renderJavaTab(AppContext& ctx) {
                 char lbl[160];
                 std::snprintf(lbl, sizeof(lbl), "%s  (conf %.2f) -> go", ae->ann.pretty.c_str(), ae->ann.checkConfidence);
                 ImGui::PushID((int)mm.codeOffset);
-                if (ImGui::SmallButton(lbl)) gotoStatic(ctx, mm.codeOffset);
+                if (ImGui::SmallButton(lbl)) gotoStatic(ctx, ds::ImageVA{mm.codeOffset});
                 if (ImGui::IsItemHovered() && !ae->ann.checkEvidence.empty())
                     ImGui::SetTooltip("heuristic: %s", ae->ann.checkEvidence.c_str());
                 ImGui::PopID();
@@ -3663,7 +3027,7 @@ void BinaryViewTab::renderJavaTab(AppContext& ctx) {
                         ImGui::TableNextRow(); ImGui::PushID((int)i);
                         ImGui::TableSetColumnIndex(0);
                         char b[16]; std::snprintf(b, sizeof(b), "%llu", (unsigned long long)(n.bci - cur->fn));
-                        if (ImGui::Selectable(b, false, ImGuiSelectableFlags_SpanAllColumns)) gotoStatic(ctx, n.bci);
+                        if (ImGui::Selectable(b, false, ImGuiSelectableFlags_SpanAllColumns)) gotoStatic(ctx, ds::ImageVA{n.bci});
                         ImGui::TableSetColumnIndex(1);
                         if (n.stackBefore < 0) ImGui::TextColored(theme::col::muted(), "--");
                         else ImGui::Text("%d->%d", n.stackBefore, n.stackAfter < 0 ? n.stackBefore : n.stackAfter);
@@ -3696,7 +3060,7 @@ void BinaryViewTab::renderJavaTab(AppContext& ctx) {
                         ImGui::TableNextColumn();
                         ImGui::PushID((void*)(uintptr_t)f.bci);
                         char b[16]; std::snprintf(b, sizeof(b), "%llu", (unsigned long long)(f.bci - cur->fn));
-                        if (ImGui::Selectable(b)) gotoStatic(ctx, f.bci);
+                        if (ImGui::Selectable(b)) gotoStatic(ctx, ds::ImageVA{f.bci});
                         ImGui::PopID();
                         ImGui::TableNextColumn(); ImGui::TextUnformatted(f.text.c_str());
                         if (ImGui::IsItemHovered() && !f.evidence.empty()) ImGui::SetTooltip("%s", f.evidence.c_str());
@@ -3717,7 +3081,7 @@ void BinaryViewTab::renderJavaTab(AppContext& ctx) {
                         std::snprintf(lbl, sizeof(lbl), "%s  %s%s%s%s", c.kind.c_str(),
                                       c.owner.empty() ? "" : (JvmShortClassName(c.owner) + ".").c_str(),
                                       c.name.c_str(), c.descriptor.c_str(), c.local ? "  [local]" : "");
-                        if (ImGui::Selectable(lbl)) gotoStatic(ctx, c.bci);
+                        if (ImGui::Selectable(lbl)) gotoStatic(ctx, ds::ImageVA{c.bci});
                         ImGui::PopID();
                     }
                     ImGui::TreePop();
@@ -3729,7 +3093,7 @@ void BinaryViewTab::renderJavaTab(AppContext& ctx) {
                         std::snprintf(lbl, sizeof(lbl), "%s%s  %s.%s : %s",
                                       f.put ? "put" : "get", f.isStatic ? "static" : "field",
                                       JvmShortClassName(f.owner).c_str(), f.name.c_str(), f.type.c_str());
-                        if (ImGui::Selectable(lbl)) gotoStatic(ctx, f.bci);
+                        if (ImGui::Selectable(lbl)) gotoStatic(ctx, ds::ImageVA{f.bci});
                         ImGui::PopID();
                     }
                     ImGui::TreePop();
@@ -3739,7 +3103,7 @@ void BinaryViewTab::renderJavaTab(AppContext& ctx) {
                         ImGui::PushID((void*)(uintptr_t)s.bci);
                         char lbl[220];
                         std::snprintf(lbl, sizeof(lbl), "\"%.180s\"", s.text.c_str());
-                        if (ImGui::Selectable(lbl)) gotoStatic(ctx, s.bci);
+                        if (ImGui::Selectable(lbl)) gotoStatic(ctx, ds::ImageVA{s.bci});
                         ImGui::PopID();
                     }
                     ImGui::TreePop();
@@ -3792,6 +3156,7 @@ uint64_t BinaryViewTab::gameContextSig(AppContext& ctx) const {
     h ^= functionsGen_ * 0xD6E8FEB86659FD93ull;
     h ^= (uint64_t)algos_.size() << 33;
     h ^= (uint64_t)namesGen_ << 49;
+    h ^= staticFunctionNamesGeneration_ * 0x94D049BB133111EBull;
     h ^= stringsLive_ ? 0xA51D0001ull : 0;
     if (!functions_.empty()) h ^= functions_.front().address ^ (functions_.back().address << 11);
     if (!algos_.empty()) h ^= algos_.front().address ^ (algos_.back().address << 13);
@@ -3819,8 +3184,9 @@ const GameContextReport& BinaryViewTab::gameContextFor(AppContext& ctx) {
     in.functions.reserve(functions_.size());
     for (const Func& f : functions_) {
         std::string overrideName = annName(ctx, f.address);
-        const bool shownGuess = f.guessed && overrideName.empty();
-        std::string nm = overrideName.empty() ? f.name : overrideName;
+        const bool pdbNamed = staticFunctionNames_.contains(f.address);
+        const bool shownGuess = f.guessed && overrideName.empty() && !pdbNamed;
+        std::string nm = functionDisplayName(f.address, f.name);
         std::string reason;
         if (shownGuess)
             if (auto it = guessReason_.find(f.address); it != guessReason_.end()) reason = it->second;
@@ -4315,6 +3681,7 @@ triageAuthorizationExperimentObservation(
     const PausedRegisterSnapshot& registers,
     const AttachedModuleIdentity& module) {
     AuthorizationExperimentPauseObservation observation;
+    observation.pause = registers.pause;
     observation.target = registers.target;
     observation.module = module;
     observation.threadId = registers.tid;
@@ -4332,6 +3699,10 @@ triageAuthorizationExperimentObservation(
 
 void BinaryViewTab::updateAuthorizationExperiment(
     AppContext& ctx, const DbgSnapshot& snapshot) {
+    if (registerCommand_ && registerCommand_->experiment) {
+        pumpRegisterCommand(ctx);
+        if (registerCommand_) return; // receipt owns force/restore confirmation and any native repair
+    }
     const AuthorizationExperimentSnapshot before =
         authorizationExperiment_.snapshot();
     if (before.state == AuthorizationExperimentState::Empty ||
@@ -4341,14 +3712,15 @@ void BinaryViewTab::updateAuthorizationExperiment(
     bool checkedRunToHit = false;
     bool checkedRunToPendingOrArmed = false;
     if (before.state == AuthorizationExperimentState::BreakRequested) {
-        const CheckedRunToSnapshot& runTo = snapshot.checkedRunTo;
-        const bool matchingRunTo = runTo.requestToken != 0 &&
-            runTo.requestToken == before.generation &&
-            DebugTargetIdentityMatches(runTo.target,
+        const auto runTo = ctx.debug.observe(authorizationRunToCommand_);
+        const auto* request = std::get_if<DebugRunToRequest>(&runTo.request);
+        const bool matchingRunTo = runTo.phase != DebugCommandPhase::Expired && request &&
+            request->correlation == before.generation &&
+            DebugTargetIdentityMatches(request->pause.target,
                                        before.request.target) &&
-            runTo.tid == before.request.threadId &&
+            request->pause.tid == before.request.threadId &&
             before.breakTarget.valid &&
-            runTo.address == before.breakTarget.runtimeContinuation;
+            request->destination.value() == before.breakTarget.runtimeContinuation;
         if (!matchingRunTo) {
             authorizationExperiment_.failBreakRequest(
                 AuthorizationExperimentIssue::RunToCancelled);
@@ -4356,20 +3728,18 @@ void BinaryViewTab::updateAuthorizationExperiment(
                 "the debugger no longer reports the exact checked RunTo request for this experiment";
             return;
         }
-        if (runTo.state == CheckedRunToState::Failed ||
-            runTo.state == CheckedRunToState::Cancelled) {
+        if (runTo.terminal() && runTo.outcome != DebugCommandOutcome::Succeeded) {
             const AuthorizationExperimentIssue lifecycleIssue =
-                runTo.state == CheckedRunToState::Failed
+                runTo.outcome == DebugCommandOutcome::Failed
                     ? AuthorizationExperimentIssue::RunToArmFailed
                     : AuthorizationExperimentIssue::RunToCancelled;
             authorizationExperiment_.failBreakRequest(lifecycleIssue);
-            authorizationExperimentError_ = runTo.error.empty()
+            authorizationExperimentError_ = runTo.detail[0] == 0
                 ? AuthorizationExperimentIssueText(lifecycleIssue)
-                : runTo.error;
+                : runTo.detail.data();
             return;
         }
-        if (runTo.state == CheckedRunToState::Pending ||
-            runTo.state == CheckedRunToState::Armed) {
+        if (!runTo.terminal()) {
             checkedRunToPendingOrArmed = true;
             // Pauses on unrelated breakpoints do not consume or invalidate an
             // armed call instance. The typed terminal transition decides what
@@ -4388,7 +3758,12 @@ void BinaryViewTab::updateAuthorizationExperiment(
                     before.request.module, waitingModule) &&
                 snapshot.state != DbgState::Running)
                 return;
-        } else if (runTo.state == CheckedRunToState::Hit) {
+        } else if (runTo.outcome == DebugCommandOutcome::Succeeded) {
+            if (!runTo.stop.valid() || runTo.stop != snapshot.pauseIdentity()) {
+                authorizationExperiment_.failBreakRequest(AuthorizationExperimentIssue::RunToCancelled);
+                authorizationExperimentError_ = "the exact checked RunTo return pause is no longer current";
+                return;
+            }
             checkedRunToHit = true;
         } else {
             authorizationExperiment_.failBreakRequest(
@@ -4443,11 +3818,9 @@ void BinaryViewTab::updateAuthorizationExperiment(
 
     PausedRegisterSnapshot registers;
     std::string error;
-    if (!ctx.debug.readPausedRegistersForSession(
-            target, threadId, registers, &error)) {
-        authorizationExperimentError_ = error.empty()
-            ? "the exact paused return registers could not be captured"
-            : std::move(error);
+    const auto readResult = ctx.debug.readPausedRegistersForPause(snapshot.pauseIdentity(), registers);
+    if (!readResult) {
+        authorizationExperimentError_ = DebugCommandErrorText(readResult.error);
         return;
     }
     const AuthorizationExperimentIssue issue =
@@ -4670,7 +4043,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                     if (f.addressValid) {
                         char a[24]; std::snprintf(a, sizeof(a), "0x%llX", (unsigned long long)f.address);
                         if (ImGui::Selectable(a, false, ImGuiSelectableFlags_SpanAllColumns))
-                            gotoStatic(ctx, f.address);
+                            gotoStatic(ctx, ds::ImageVA{f.address});
                     } else ImGui::TextDisabled("-");
                     ImGui::TableNextColumn(); ImGui::TextWrapped("%s", f.detail.c_str());
                     if (ImGui::IsItemHovered() && !f.evidence.empty())
@@ -4765,7 +4138,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                         "Open API call 0x%llX",
                                         (unsigned long long)flow.callsite);
                                     if (ImGui::SmallButton(callLabel))
-                                        gotoStatic(ctx, flow.callsite);
+                                        gotoStatic(ctx, ds::ImageVA{flow.callsite});
                                 }
                                 if (flow.decisions.empty()) {
                                     ImGui::TextColored(
@@ -4805,7 +4178,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                         if (!valid) return;
                                         if (haveButton) ImGui::SameLine();
                                         if (ImGui::SmallButton(text))
-                                            gotoStatic(ctx, address);
+                                            gotoStatic(ctx, ds::ImageVA{address});
                                         haveButton = true;
                                     };
                                     statusButton("Open comparison",
@@ -4836,7 +4209,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                                     sizeof(hopLabel), "0x%llX",
                                                     (unsigned long long)hop.address);
                                                 if (ImGui::SmallButton(hopLabel))
-                                                    gotoStatic(ctx, hop.address);
+                                                    gotoStatic(ctx, ds::ImageVA{hop.address});
                                                 ImGui::SameLine();
                                             }
                                             ImGui::TextWrapped("%s%s%s%s%s",
@@ -5049,7 +4422,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                               "0x%llX##%s",
                                               (unsigned long long)address, id);
                                 if (ImGui::SmallButton(label))
-                                    gotoStatic(ctx, address);
+                                    gotoStatic(ctx, ds::ImageVA{address});
                                 if (ImGui::IsItemHovered() && !tooltip.empty())
                                     ImGui::SetTooltip("%s", tooltip.c_str());
                             };
@@ -5131,7 +4504,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                             uint64_t sourceVA = 0;
                             if (triageSourceAddress(source, sourceVA)) {
                                 char label[40]; std::snprintf(label, sizeof(label), "0x%llX##source", (unsigned long long)sourceVA);
-                                if (ImGui::Selectable(label)) gotoStatic(ctx, sourceVA);
+                                if (ImGui::Selectable(label)) gotoStatic(ctx, ds::ImageVA{sourceVA});
                             } else if (source.fileOffsetValid &&
                                        source.literalFileOffset < ctx.staticBinary().bytes().size()) {
                                 char label[48];
@@ -5160,7 +4533,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                 std::snprintf(label, sizeof(label), "owner 0x%llX",
                                               (unsigned long long)artifact.functionAddress);
                                 if (ImGui::SmallButton(label)) {
-                                    gotoStatic(ctx, artifact.functionAddress);
+                                    gotoStatic(ctx, ds::ImageVA{artifact.functionAddress});
                                 }
                                 ImGui::SameLine();
                             }
@@ -5180,7 +4553,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                         char literalLabel[56];
                                         std::snprintf(literalLabel, sizeof(literalLabel),
                                                       "literal 0x%llX", (unsigned long long)sourceVA);
-                                        if (ImGui::SmallButton(literalLabel)) gotoStatic(ctx, sourceVA);
+                                        if (ImGui::SmallButton(literalLabel)) gotoStatic(ctx, ds::ImageVA{sourceVA});
                                         ImGui::SameLine();
                                     } else if (source.fileOffsetValid &&
                                                source.literalFileOffset < ctx.staticBinary().bytes().size()) {
@@ -5285,14 +4658,14 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                     std::snprintf(callsite, sizeof(callsite), "0x%llX",
                                                   (unsigned long long)correlation.apiCallsite);
                                     if (ImGui::SmallButton(callsite))
-                                        gotoStatic(ctx, correlation.apiCallsite);
+                                        gotoStatic(ctx, ds::ImageVA{correlation.apiCallsite});
                                 } else ImGui::TextDisabled("-");
                                 ImGui::TableNextColumn();
                                 if (flow && flow->useAddressValid) {
                                     char use[40];
                                     std::snprintf(use, sizeof(use), "0x%llX",
                                                   (unsigned long long)flow->useAddress);
-                                    if (ImGui::SmallButton(use)) gotoStatic(ctx, flow->useAddress);
+                                    if (ImGui::SmallButton(use)) gotoStatic(ctx, ds::ImageVA{flow->useAddress});
                                     if (ImGui::IsItemHovered() && !flow->useInstruction.empty())
                                         ImGui::SetTooltip("%s", flow->useInstruction.c_str());
                                 } else ImGui::TextDisabled("-");
@@ -5302,11 +4675,11 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                     std::snprintf(decision, sizeof(decision), "0x%llX",
                                                   (unsigned long long)flow->decisionAddress);
                                     if (ImGui::SmallButton(decision))
-                                        gotoStatic(ctx, flow->decisionAddress);
+                                        gotoStatic(ctx, ds::ImageVA{flow->decisionAddress});
                                     if (flow->decisionTargetValid) {
                                         ImGui::SameLine(0, 3.0f * scale);
                                         if (ImGui::SmallButton("target"))
-                                            gotoStatic(ctx, flow->decisionTarget);
+                                            gotoStatic(ctx, ds::ImageVA{flow->decisionTarget});
                                     }
                                     if (ImGui::IsItemHovered() &&
                                         !flow->decisionInstruction.empty())
@@ -5387,7 +4760,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                                                  bool valid) {
                                             if (!valid) return;
                                             if (ImGui::SmallButton(label))
-                                                gotoStatic(ctx, address);
+                                                gotoStatic(ctx, ds::ImageVA{address});
                                             ImGui::SameLine();
                                         };
                                         lineageButton("Open comparison",
@@ -5420,7 +4793,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                                         "0x%llX",
                                                         (unsigned long long)hop.address);
                                                     if (ImGui::SmallButton(hopLabel))
-                                                        gotoStatic(ctx, hop.address);
+                                                        gotoStatic(ctx, ds::ImageVA{hop.address});
                                                     ImGui::SameLine();
                                                 }
                                                 ImGui::TextWrapped("%s%s%s%s%s",
@@ -5625,7 +4998,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                         char label[64];
                         std::snprintf(label, sizeof(label), "0x%llX##%s",
                             (unsigned long long)location.address, id);
-                        if (ImGui::SmallButton(label)) gotoStatic(ctx, location.address);
+                        if (ImGui::SmallButton(label)) gotoStatic(ctx, ds::ImageVA{location.address});
                         return true;
                     }
                     if (location.functionAddressValid) {
@@ -5633,7 +5006,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                         std::snprintf(label, sizeof(label), "fn 0x%llX##%s",
                             (unsigned long long)location.functionAddress, id);
                         if (ImGui::SmallButton(label))
-                            gotoStatic(ctx, location.functionAddress);
+                            gotoStatic(ctx, ds::ImageVA{location.functionAddress});
                         return true;
                     }
                     if (location.fileOffsetValid &&
@@ -6740,16 +6113,13 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                 authorizationExperimentError_ =
                                     "the independently checked runtime continuation did not match the experiment plan";
                             } else {
-                                std::string error;
-                                if (!ctx.debug.runToCursorForSession(
-                                        experimentTarget, experimentTid,
-                                        runtimeContinuation,
-                                        requested.generation, &error)) {
+                                const auto admission = ctx.debug.submit(DebugRunToRequest{
+                                    experimentSnap.pauseIdentity(), RuntimeVA{runtimeContinuation}, requested.generation});
+                                if (!admission) {
                                     authorizationExperiment_.reset();
-                                    authorizationExperimentError_ = error.empty()
-                                        ? "the debugger refused the exact one-shot continuation"
-                                        : std::move(error);
+                                    authorizationExperimentError_ = DebugCommandErrorText(admission.error);
                                 } else {
+                                    authorizationRunToCommand_ = admission.id;
                                     authorizationExperimentError_.clear();
                                     ui::Toast(ui::ToastKind::Info,
                                         "Running to the exact instruction after the selected predicate call.");
@@ -6785,68 +6155,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
 
                         auto performExperimentWrite =
                             [&](std::optional<AuthorizationExperimentRegisterWrite> plan) {
-                            if (!plan) {
-                                authorizationExperimentError_ =
-                                    "the selected return edit is not available at this pause";
-                                return;
-                            }
-                            PausedRegisterSnapshot observed;
-                            std::string error;
-                            if (!ctx.debug.setAccumulatorForSessionVerified(
-                                    plan->target, plan->threadId,
-                                    plan->expectedRip,
-                                    plan->expectedAccumulator,
-                                    plan->accumulatorCompareMask, plan->value,
-                                    observed, &error)) {
-                                authorizationExperiment_.cancelPendingWrite();
-                                const std::string writeFailure = error.empty()
-                                    ? "the verified accumulator write was refused"
-                                    : std::move(error);
-                                // Verification failure and rollback failure are
-                                // independent. If the debugger could still read
-                                // one coherent final context, immediately feed
-                                // it back so a stuck mutation becomes Forced and
-                                // retains its one-click restore handle.
-                                if (observed.target.valid() && observed.tid) {
-                                    const DbgSnapshot failedWriteSnapshot =
-                                        ctx.debug.snapshot();
-                                    AttachedModuleIdentity failedWriteModule;
-                                    if (triageAuthorizationExperimentModule(
-                                            ctx, failedWriteSnapshot,
-                                            failedWriteModule) &&
-                                        ExactAuthorizationExperimentModuleMatch(
-                                            plan->module,
-                                            failedWriteModule)) {
-                                        (void)authorizationExperiment_.observePause(
-                                            triageAuthorizationExperimentObservation(
-                                                observed,
-                                                failedWriteModule));
-                                    }
-                                }
-                                authorizationExperimentError_ = writeFailure;
-                                return;
-                            }
-                            const DbgSnapshot fresh = ctx.debug.snapshot();
-                            AttachedModuleIdentity freshModule;
-                            if (!triageAuthorizationExperimentModule(
-                                    ctx, fresh, freshModule) ||
-                                !ExactAuthorizationExperimentModuleMatch(
-                                    plan->module, freshModule)) {
-                                authorizationExperiment_.cancelPendingWrite();
-                                authorizationExperimentError_ =
-                                    "the module identity changed before the register write could be confirmed";
-                                return;
-                            }
-                            if (!authorizationExperiment_.confirmWrite(
-                                    *plan,
-                                    triageAuthorizationExperimentObservation(
-                                        observed, freshModule))) {
-                                authorizationExperimentError_ =
-                                    AuthorizationExperimentIssueText(
-                                        authorizationExperiment_.snapshot().issue);
-                                return;
-                            }
-                            authorizationExperimentError_.clear();
+                            (void)submitExperimentRegisterWrite(ctx, experimentSnap, std::move(plan));
                         };
 
                         AuthorizationExperimentSnapshot experiment =
@@ -6901,7 +6210,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                 else ImGui::TextDisabled("RAX = unavailable (x86)");
                             }
 
-                            ImGui::BeginDisabled(!experiment.forceAvailable);
+                            ImGui::BeginDisabled(registerCommand_ || !experiment.forceAvailable);
                             if (ImGui::Button("Force return true")) {
                                 performExperimentWrite(
                                     authorizationExperiment_.planForce(true));
@@ -6915,7 +6224,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                             }
                             ImGui::EndDisabled();
                             ImGui::SameLine();
-                            ImGui::BeginDisabled(!experiment.restoreAvailable);
+                            ImGui::BeginDisabled(registerCommand_ || !experiment.restoreAvailable);
                             if (ImGui::Button("Restore captured return")) {
                                 performExperimentWrite(
                                     authorizationExperiment_.planRestore());
@@ -6924,6 +6233,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                             ImGui::EndDisabled();
                             ImGui::SameLine();
                             const bool clearWouldLoseLiveState =
+                                (registerCommand_ && registerCommand_->experiment) ||
                                 experiment.state ==
                                     AuthorizationExperimentState::BreakRequested ||
                                 experiment.state ==
@@ -7044,15 +6354,18 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                             std::snprintf(applyLabel, sizeof(applyLabel),
                                 "Add force-%s patch", effect);
                             if (ImGui::SmallButton(applyLabel)) {
-                                if (applyPatchBytes(ctx, suggestion.address,
+                                if (applyPatchBytes(ctx, ImageVA{suggestion.address},
                                         suggestion.replacementBytes,
                                         static_cast<uint32_t>(
                                             suggestion.originalBytes.size()),
-                                        false, nullptr, nullptr, true)) {
-                                    ui::Toast(ui::ToastKind::Success,
-                                        std::string("Safe predicate suggestion recorded in '") +
-                                        projectPatchSetName(ctx.staticProject(),
-                                            patchDestinationSetId_) + "'.");
+                                        false, nullptr)) {
+                                    try {
+                                        if (livePatchWorkflow_) ui::Toast(ui::ToastKind::Info,patchStatus_);
+                                        else ui::Toast(ui::ToastKind::Success,
+                                            std::string("Safe predicate suggestion recorded in '") +
+                                            projectPatchSetName(ctx.staticProject(),
+                                                patchDestinationSetId_) + "'.");
+                                    } catch (const std::bad_alloc&) { }
                                 }
                             }
                             ImGui::EndDisabled();
@@ -7416,7 +6729,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                         static_cast<int>(index);
                                     if (operation.location.addressValid) {
                                         gotoStatic(ctx,
-                                                   operation.location.address);
+                                                   ds::ImageVA{operation.location.address});
                                     } else if (operation.location.fileOffsetValid &&
                                                operation.location.fileOffset <
                                                    ctx.staticBinary().bytes().size()) {
@@ -7583,9 +6896,11 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                         ? "Start the existing bounded Server Watch alongside this network-backed authorization flow."
                         : "No authorization flow in this report is backed by a network reply.");
                 ImGui::SameLine();
+                authorizationCommandReceipt_.render(ctx.debug,"Authorization Watch");
+                networkCommandReceipt_.render(ctx.debug,"Server Watch");
                 if (watch.active) {
                     if (ImGui::Button("Stop Authorization Watch")) {
-                        ctx.debug.stopAuthorizationWatch();
+                        authorizationCommandReceipt_.accept(ctx.debug.submitObserverStop(DebugObserverOperation::AuthorizationStop,{dbg->pid,dbg->sessionGeneration},dbg->controlEpoch));
                         authorizationWatchError_.clear();
                     }
                 } else if (liveTarget) {
@@ -7609,13 +6924,13 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                             });
                         if (!hasSignedSite) {
                             error = "No watch site has a complete decoded static instruction signature; no target byte was changed.";
-                        } else if (ctx.debug.startAuthorizationWatch(
+                        } else if (authorizationCommandReceipt_.accept(ctx.debug.submitAuthorizationWatch(
                                 signedPlan,
-                                { dbg->pid, dbg->sessionGeneration }, options, &error)) {
+                                { dbg->pid, dbg->sessionGeneration }, options,dbg->controlEpoch))) {
                             authorizationWatchError_.clear();
                             if (networkBackedAuthorization &&
                                 authorizationWatchAlsoNetwork_)
-                                ctx.debug.startNetworkObservation();
+                                networkCommandReceipt_.accept(ctx.debug.submitNetworkObservation(true,{{dbg->pid,dbg->sessionGeneration},dbg->controlEpoch}));
                         } else authorizationWatchError_ = std::move(error);
                     }
                     ImGui::EndDisabled();
@@ -7808,7 +7123,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                 "LIVE 0x%llX##runtime", (unsigned long long)event.runtimeVa);
                             ImGui::BeginDisabled(!eventNavigationExact);
                             if (ImGui::SmallButton(runtimeLabel))
-                                ctx.gotoAddressLive(event.runtimeVa, event.target);
+                                ctx.gotoAddressLive(ds::RuntimeVA{event.runtimeVa}, event.target);
                             ImGui::EndDisabled();
                             if (!eventNavigationExact && ImGui::IsItemHovered(
                                     ImGuiHoveredFlags_AllowWhenDisabled))
@@ -7829,7 +7144,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                     "FILE 0x%llX##static",
                                     (unsigned long long)staticVa);
                                 if (ImGui::SmallButton(staticLabel))
-                                    gotoStatic(ctx, staticVa);
+                                    gotoStatic(ctx, ds::ImageVA{staticVa});
                             } else if (!eventNavigationExact) {
                                 ImGui::SameLine();
                                 ImGui::TextDisabled("FILE unavailable");
@@ -7868,7 +7183,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                         char label[56];
                         std::snprintf(label, sizeof(label), "0x%llX##%s",
                             (unsigned long long)location.address, id);
-                        if (ImGui::SmallButton(label)) gotoStatic(ctx, location.address);
+                        if (ImGui::SmallButton(label)) gotoStatic(ctx, ds::ImageVA{location.address});
                         return;
                     }
                     if (location.fileOffsetValid &&
@@ -8055,7 +7370,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                                     std::snprintf(label, sizeof(label), "0x%llX",
                                         (unsigned long long)hop.address);
                                     if (ImGui::SmallButton(label))
-                                        gotoStatic(ctx, hop.address);
+                                        gotoStatic(ctx, ds::ImageVA{hop.address});
                                     ImGui::SameLine();
                                 }
                                 ImGui::TextWrapped("%s%s%s%s%s",
@@ -8217,7 +7532,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                     ImGui::TableNextColumn();
                     char a[24]; std::snprintf(a, sizeof(a), "0x%llX", (unsigned long long)s.address);
                     if (ImGui::Selectable(a, false, ImGuiSelectableFlags_SpanAllColumns))
-                        gotoStatic(ctx, s.address);
+                        gotoStatic(ctx, ds::ImageVA{s.address});
                     ImGui::TableNextColumn(); ImGui::TextDisabled("%s", cat.c_str());
                     ImGui::TableNextColumn(); ImGui::TextUnformatted(s.text.c_str());
                     if (ImGui::IsItemHovered() && !s.evidence.empty())
@@ -8249,7 +7564,7 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
                     ImGui::TableNextColumn();
                     char a[24]; std::snprintf(a, sizeof(a), "0x%llX", (unsigned long long)f.address);
                     if (ImGui::Selectable(a, false, ImGuiSelectableFlags_SpanAllColumns))
-                        gotoStatic(ctx, f.address);
+                        gotoStatic(ctx, ds::ImageVA{f.address});
                     ImGui::TableNextColumn(); ImGui::TextDisabled("%s", kind.c_str());
                     ImGui::TableNextColumn(); ImGui::TextUnformatted(f.name.c_str());
                     if (ImGui::IsItemHovered() && !f.evidence.empty())
@@ -8332,7 +7647,7 @@ void BinaryViewTab::assemblyRowSelection(
     if (!clicked && !addressActivated && !context && !dragged) return;
 
     const auto selectSingle = [&]() {
-        listingSelectedInstructions_.clear();
+        listingInstructions_.clearSelection();
         selVAs_.clear();
         selVAs_.insert(in.address);
         selAnchorVA_ = in.address;
@@ -8360,7 +7675,7 @@ void BinaryViewTab::assemblyRowSelection(
     } else if (dragged || (io.KeyShift && selAnchorValid_ && selView_ == view)) {
         selectRowRange();
     } else if (io.KeyCtrl && selView_ == view) {
-        listingSelectedInstructions_.erase(in.address);
+        listingInstructions_.deselect(ImageVA{in.address});
         if (selVAs_.count(in.address)) selVAs_.erase(in.address);
         else if (selVAs_.size() < kListingInstructionRecordCap) selVAs_.insert(in.address);
         selAnchorVA_ = in.address;
@@ -8376,10 +7691,10 @@ void BinaryViewTab::assemblyRowSelection(
             liveBrowseVA_ = cursorValid_ ? cursorVA_ : in.address;
             liveBrowseValid_ = true;
         }
-        setLiveCursor(in.address);
+        setLiveCursor(ds::RuntimeVA{in.address}, frameLiveTarget());
         followLiveRip_ = false;
     } else {
-        setStaticCursor(in.address);
+        setStaticCursor(ds::ImageVA{in.address});
         if (clicked || context || dragged) {
             lastAsmScroll_ = in.address;
             lastAsmScrollValid_ = true;
@@ -8388,8 +7703,10 @@ void BinaryViewTab::assemblyRowSelection(
         }
         size_t available = 0;
         const uint8_t* bytes = ctx.staticBinary().ptrFromVA(in.address, available);
-        listingCursorInstruction_ = ListingInstructionSnapshot::Capture(
-            listingInstructionScope(ctx), in, bytes, available);
+        const bool retainedCursor = listingInstructions_.retainCursor(ListingInstructionSnapshot::Capture(
+            listingInstructionScope(ctx), in, bytes, available));
+        if (!retainedCursor && !selVAs_.count(in.address))
+            ui::Toast(ui::ToastKind::Warn, ListingRetentionMessage(listingInstructions_.lastRetentionError()));
         rememberListingSelection(ctx);
     }
     if (clicked) {
@@ -8407,11 +7724,9 @@ void BinaryViewTab::assemblyRowSelection(
 void BinaryViewTab::selectRange(AppContext& ctx, uint64_t a, uint64_t b) {
     if (a > b) { uint64_t t = a; a = b; b = t; }
     selVAs_.clear();
-    for (auto it = listingSelectedInstructions_.begin(); it != listingSelectedInstructions_.end();) {
-        if (it->first < a || it->first > b) it = listingSelectedInstructions_.erase(it);
-        else { selVAs_.insert(it->first); ++it; }
-    }
-    for (const auto& cached : codePageCache_) {
+    for (ImageVA address : listingInstructions_.retainedSelectionInRange(ImageVA{a}, ImageVA{b}))
+        selVAs_.insert(address.value());
+    for (const auto& cached : listingTopology_.pages()) {
         for (const Instruction& in : cached.second.insns) {
             if (in.address >= a && in.address <= b && selVAs_.size() < kListingInstructionRecordCap)
                 selVAs_.insert(in.address);
@@ -8432,32 +7747,20 @@ void BinaryViewTab::asmSelectionMenu(AppContext& ctx, const DbgSnapshot& snap) {
     std::sort(sel.begin(), sel.end());
     if (sel.empty()) return;
     const uint64_t lo = sel.front(), hi = sel.back();
-    uint64_t selectionKey = listingSelectionVersion_;
-    auto mixSelectionKey = [&](uint64_t value) {
-        selectionKey ^= value + 0x9e3779b97f4a7c15ull + (selectionKey << 6) + (selectionKey >> 2);
-    };
-    mixSelectionKey(ctx.staticDocumentId().value);
-    mixSelectionKey(ctx.staticImageGeneration());
-    mixSelectionKey(ctx.staticBinary().imageRevision());
-    mixSelectionKey(AnalysisIsaSignature(ctx.staticDecoderConfig()));
-    mixSelectionKey(listingTopologyGeneration_);
-    mixSelectionKey(functionsGen_);
-    mixSelectionKey(listingTopologyPending_);
-    for (uint64_t va : sel) mixSelectionKey(va);
-    if (listingSelectionCheckKey_ != selectionKey) {
-        listingSelectionChecked_.clear(); listingSelectionError_.clear();
-        listingSelectionCanNop_ = true;
-        for (uint64_t va : sel) {
-            Instruction in;
-            if (!listingActionInstruction(ctx, va, in, listingSelectionError_)) break;
+    std::vector<ImageVA> addresses;
+    addresses.reserve(sel.size());
+    for (uint64_t address : sel) addresses.emplace_back(address);
+    const ListingSelectionIdentity selectionIdentity{ctx.staticBinary().imageRevision(),
+        listingTopology_.generation(), listingTopology_.layoutRevision(), functionsGen_, listingTopology_.topologyPending(), listingInstructionScope(ctx)};
+    const auto& checked = listingInstructions_.checkSelection(selectionIdentity, addresses,
+        [&](ImageVA address, Instruction& in, std::string& error) {
+            return listingActionInstruction(ctx, address.value(), in, error);
+        }, [&](uint32_t length) {
             std::vector<uint8_t> fill;
-            listingSelectionCanNop_ &= ArchitectureNopFill(ctx.staticDecoderConfig(), in.length, fill);
-            listingSelectionChecked_.push_back(std::move(in));
-        }
-        listingSelectionCheckKey_ = selectionKey;
-    }
-    const auto& selectedInstructions = listingSelectionChecked_;
-    const auto& selectionError = listingSelectionError_;
+            return ArchitectureNopFill(ctx.staticDecoderConfig(), length, fill);
+        });
+    const auto& selectedInstructions = checked.instructions;
+    const auto& selectionError = checked.error;
     const bool selectionDisplayed = selectedInstructions.size() == sel.size();
     bool contiguous = selectionDisplayed;
     uint64_t selectedSpan = 0;
@@ -8465,7 +7768,7 @@ void BinaryViewTab::asmSelectionMenu(AppContext& ctx, const DbgSnapshot& snap) {
         if (selectedSpan > UINT64_MAX - lo || in.address != lo + selectedSpan) contiguous = false;
         selectedSpan += in.length;
     }
-    const bool selectionBoundariesActionable = std::all_of(sel.begin(), sel.end(),
+    const bool selectionBoundariesActionable = selectionDisplayed && selectionError.empty() && std::all_of(sel.begin(), sel.end(),
         [&](uint64_t va) { return listingInstructionBoundaryActionable(va); });
     const bool liveBreakpointArch = ArchSupportsDebugger(ctx.staticArch());
 
@@ -8508,18 +7811,14 @@ void BinaryViewTab::asmSelectionMenu(AppContext& ctx, const DbgSnapshot& snap) {
         std::string text;
         for (uint64_t va : sel) {
             Instruction in2;
-            if (decodeAt(va, in2)) { text += InstructionText(in2); text += '\n'; }
+            if(!decodeAt(va,in2)){ui::Toast(ui::ToastKind::Warn,"Selected LIVE instructions changed; copy cancelled.");return;}
+            text+=InstructionText(in2);text+='\n';
         }
         ImGui::SetClipboardText(text.c_str());
     }
-    const bool canNopSelection = selectionDisplayed && listingSelectionCanNop_;
-    if (ImGui::MenuItem("NOP out selection", nullptr, false, canNopSelection) && acceptSelection()) {
-        for (uint64_t va : sel) {
-            Instruction in2; std::vector<uint8_t> fill;
-            if (decodeAt(va, in2) && ArchitectureNopFill(ctx.staticDecoderConfig(), in2.length, fill))
-                if (!applyStaticInstructionPatch(ctx, va, std::move(fill), in2.length, false)) break;
-        }
-    }
+    const bool canNopSelection = selectionDisplayed && checked.canNop;
+    if (ImGui::MenuItem("NOP out selection", nullptr, false, canNopSelection))
+        applySelectionNops(ctx, snap, sel, false);
     if (!canNopSelection && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("%s", !selectionDisplayed ? selectionError.c_str()
             : "No exact NOP replacement exists for one or more selected instructions.");
@@ -8544,15 +7843,10 @@ void BinaryViewTab::asmSelectionMenu(AppContext& ctx, const DbgSnapshot& snap) {
         else{
         size_t pending = 0;
         for (uint64_t va : sel) {
-            const bool added = breakpoints_.insert(va).second;
             uint64_t runtimeVA = 0;
-            if (added) resetStaticBreakpointArming(va);
-            if (!staticBreakpointRuntimeVA(ctx, va, runtimeVA) && snap.attached()) {
-                ++pending;
-            }
+            if (!staticBreakpointRuntimeVA(ctx, va, runtimeVA) && snap.attached()) ++pending;
         }
-        projectDirty_ = true;
-        armPendingStaticBreakpoints(ctx);
+        if (!addFileBreakpointIntents(ctx, sel)) pending = 0;
         if (pending) {
             if (!liveBreakpointArch)
                 ui::Toast(ui::ToastKind::Info,
@@ -8579,7 +7873,9 @@ void BinaryViewTab::asmSelectionMenu(AppContext& ctx, const DbgSnapshot& snap) {
     }
     if (ImGui::MenuItem("Bookmark selection", nullptr, false,
                         selectionBoundariesActionable)) {
-        for (uint64_t va : sel) bookmarks_.push_back({ va, "bookmark" });
+        AddDocumentBookmarks edit;
+        for (uint64_t va : sel) edit.bookmarks.push_back({va, "bookmark"});
+        applyProjectEdit(ctx, std::move(edit), "bookmark selection");
     }
     ImGui::Separator();
     {   // span end = end of the last selected instruction
@@ -8620,16 +7916,8 @@ void BinaryViewTab::liveSelectionMenu(AppContext& ctx, const DbgSnapshot& snap) 
     const uint64_t lo = sel.front(), hi = sel.back();
 
     auto decodeAt = [&](uint64_t va, Instruction& out) -> bool {
-        // Mask our 0xCC breakpoints and decode with the debuggee-bitness decoder: this
-        // drives NOP-out (in2.length sizes the patch) and signature creation, so a stray
-        // int3 or an x64-decoded WOW64 target would otherwise patch/scan the wrong bytes.
-        uint8_t mem[16];
-        size_t got = ctx.debug.readMemoryMaskedForSession(
-            snap.pid, snap.sessionGeneration, va, mem, sizeof(mem));
-        IDisassembler* d = liveDecoder(ctx, snap.is32);
-        return got && d && d->decodeOne(mem, got, va, out) && out.length && out.length <= got;
+        std::string error;return liveInstructionForCopy(ctx,snap,va,out,error);
     };
-
     auto selectedSignature = [&](bool wildcard) -> std::string {
         // Ctrl-click can select disjoint rows. Never scan their intervening code
         // or turn the selected rows into a nonexistent contiguous byte range.
@@ -8695,19 +7983,20 @@ void BinaryViewTab::liveSelectionMenu(AppContext& ctx, const DbgSnapshot& snap) 
         std::string text;
         for (uint64_t va : sel) {
             Instruction in2;
-            if (decodeAt(va, in2)) { text += InstructionText(in2); text += '\n'; }
+            if(!decodeAt(va,in2)){ui::Toast(ui::ToastKind::Warn,"Selected LIVE instructions changed; copy cancelled.");return;}
+            text+=InstructionText(in2);text+='\n';
         }
         ImGui::SetClipboardText(text.c_str());
     }
     if (ImGui::MenuItem("NOP out selection##livesel")) {
-        for (uint64_t va : sel) { Instruction in2; if (decodeAt(va, in2)) applyPatchBytes(ctx, va, std::vector<uint8_t>(in2.length, 0x90), in2.length, false); }
+        applySelectionNops(ctx, snap, sel, true);
     }
     if (ImGui::MenuItem("Patch selection (asm / bytes)...", "P"))
         beginLiveInstructionPatch(ctx, snap, lo);
     if (ImGui::MenuItem("Add breakpoints on selection##livesel")) {
         for (uint64_t va : sel)
-            if (snap.attached() && !ctx.debug.hasBreakpoint(va))
-                ctx.debug.addBreakpointForSession(frameTarget, va);
+            if (snap.attached() && !breakpointInfo(snap,va))
+                if(!createSoftwareBreakpoint(ctx,snap,RuntimeVA{va}))break;
     }
     std::vector<uint64_t> bookmarkFileVAs;
     bookmarkFileVAs.reserve(sel.size());
@@ -8722,8 +8011,9 @@ void BinaryViewTab::liveSelectionMenu(AppContext& ctx, const DbgSnapshot& snap) 
     }
     if (ImGui::MenuItem("Bookmark selection##livesel", nullptr, false,
                         bookmarkMappingExact)) {
-        for (uint64_t fileVA : bookmarkFileVAs)
-            bookmarks_.push_back({ fileVA, "bookmark" });
+        AddDocumentBookmarks edit;
+        for (uint64_t fileVA : bookmarkFileVAs) edit.bookmarks.push_back({fileVA, "bookmark"});
+        applyProjectEdit(ctx, std::move(edit), "bookmark selection");
     }
     if (!bookmarkMappingExact &&
         ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -8746,38 +8036,20 @@ static void copyInstructionPatterns(std::span<const Instruction> instructions,
 bool BinaryViewTab::liveInstructionForCopy(AppContext& ctx, const DbgSnapshot& snap,
                                           uint64_t address, Instruction& out, std::string& error) {
     error.clear();
-    const auto found = liveIdxOf_.find(address);
-    if (!snap.attached() || !liveSessionIdentityValid_ || liveSessionPidSeen_ != snap.pid ||
-        liveSessionGenerationSeen_ != snap.sessionGeneration || found == liveIdxOf_.end() ||
-        found->second < 0 || static_cast<size_t>(found->second) >= liveInsns_.size()) {
-        error = "The selected live rows are no longer displayed in this session. Refresh the selection.";
-        return false;
+    const auto owner=liveListing_.current();
+    const auto* displayed=LiveListingController::selected(owner,RuntimeVA{address});
+    if(!owner || !displayed || liveListingScope(ctx,snap,owner->scope.read.address,owner->scope.read.bytes)!=owner->scope) {
+        error="The selected live rows are no longer current. Refresh the selection.";return false;
     }
-    const Instruction& displayed = liveInsns_[found->second];
-    uint8_t current[16]{};
-    if (displayed.address != address || !displayed.length || displayed.length > sizeof(current) ||
-        ctx.debug.readMemoryMaskedForSession(snap.pid, snap.sessionGeneration, address,
-                                            current, displayed.length) != displayed.length) {
-        error = "A selected live instruction could not be read completely. Refresh the selection.";
-        return false;
+    const auto target=owner->scope.read.session.target;
+    const auto reader=[&](uint64_t va,void* bytes,size_t count) {
+        return ctx.debug.readMemoryMasked(target,RuntimeVA{va},std::span<uint8_t>{static_cast<uint8_t*>(bytes),count});
+    };
+    if(!LiveListingController::validateRow(owner,RuntimeVA{address},reader,
+        [&](const auto& expected){return ctx.debug.inspectLiveListingObservation(expected);})) {
+        error="Live instruction ownership or bytes changed since display. Refresh the selection.";return false;
     }
-    // Read just the displayed span, including an instruction at a page end.
-    // Compare logical bytes without decoding a different instruction boundary.
-    const Arch arch = snap.is32 ? Arch::X86 : Arch::X64;
-    std::string expected;
-    if (!InstructionBytePattern(displayed, arch, false, expected, error)) return false;
-    std::string actual;
-    for (uint32_t i = 0; i < displayed.length; ++i) {
-        char hex[4]; std::snprintf(hex, sizeof(hex), "%02X", current[i]);
-        if (i) actual += ' ';
-        actual += hex;
-    }
-    if (actual != expected) {
-        error = "Live instruction bytes changed since display. Refresh the selection before copying.";
-        return false;
-    }
-    out = displayed;
-    return true;
+    out=*displayed;return true;
 }
 
 void BinaryViewTab::copyAssemblyBytes(AppContext& ctx, const DbgSnapshot& snap,
@@ -8841,10 +8113,10 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
                                  bool autoScrollHere, bool boundaryExact) {
     const DebugTargetIdentity frameTarget{ snap.pid, snap.sessionGeneration };
     if (cursorValid_ && cursorVA_ == in.address &&
-        (!listingCursorInstruction_.valid() || listingCursorInstruction_.instruction.address != in.address)) {
+        (!listingInstructions_.cursorSnapshot() || listingInstructions_.cursorSnapshot()->instruction.address != in.address)) {
         size_t available = 0;
         const uint8_t* bytes = ctx.staticBinary().ptrFromVA(in.address, available);
-        listingCursorInstruction_ = ListingInstructionSnapshot::Capture(listingInstructionScope(ctx), in, bytes, available);
+        (void)listingInstructions_.retainCursor(ListingInstructionSnapshot::Capture(listingInstructionScope(ctx), in, bytes, available));
     }
     ImGui::TableNextRow();
     ImGui::PushID((void*)(uintptr_t)in.address);
@@ -8886,7 +8158,7 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
     std::string actionError;
     const bool displayedInstructionStart = listingActionInstruction(ctx, in.address, actionInstruction, actionError);
     std::string boundaryError;
-    const bool analystBoundary = listingBoundaryAuthority_.analystAccepted(in.address) &&
+    const bool analystBoundary = listingInstructions_.analystAccepted(ImageVA{in.address}) &&
                                   validateListingInstructionBoundary(ctx, in.address, boundaryError);
     const bool boundaryActionable = displayedInstructionStart &&
                                     (boundaryExact || analystBoundary);
@@ -8962,8 +8234,12 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
     else if (analystBoundary && ImGui::IsItemHovered())
         ImGui::SetTooltip("! analyst-selected instruction boundary");
     if (boundaryActionable && ImGui::IsItemHovered() &&
-        ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && staticTargetValid)
-        navigateTo(staticTarget);
+        ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        DocumentLocation destination;
+        std::string error;
+        if (staticInstructionFollowDestination(ctx, in, destination, error))
+            followStaticInstruction(ctx, in.address);
+    }
     ImGui::PopStyleColor();
     if (autoScrollHere && cursorValid_ && in.address == cursorVA_ &&
         (!lastAsmScrollValid_ || cursorVA_ != lastAsmScroll_)) {
@@ -8980,17 +8256,14 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
         ImGui::BeginDisabled(!canArmStaticBp);
         ImGui::Separator();
         {   // Hardware breakpoint (DR0-DR3): execute, or data write / read-write.
-            HwKind curKind = HwKind::Execute; bool hasHw = false;
-            for (const auto& h : snap.hwBreakpoints) if (h.address == runtimeBpVA) { curKind = h.kind; hasHw = true; break; }
+            const HwBreakpointInfo* capturedHw=nullptr;
+            for(const auto& h:snap.hwBreakpoints)if(h.address==runtimeBpVA){capturedHw=&h;break;}
+            const bool hasHw=capturedHw!=nullptr;const HwKind curKind=hasHw?capturedHw->kind:HwKind::Execute;
             if (ImGui::BeginMenu("Hardware breakpoint (DR)")) {
                 if (ImGui::MenuItem("Execute", nullptr, hasHw && curKind == HwKind::Execute,
                                     hasHw || displayedInstructionStart) &&
                     ((hasHw && curKind == HwKind::Execute) || acceptListingInstructionBoundary(ctx, in.address))) {
-                    ctx.debug.removeHardwareBreakpointForSession(frameTarget, runtimeBpVA);
-                    if (!(hasHw && curKind == HwKind::Execute))
-                        if (!ctx.debug.addHardwareBreakpointForSession(
-                            frameTarget, runtimeBpVA, HwKind::Execute, 1))
-                            ui::Toast(ui::ToastKind::Warn, "Hardware breakpoint request was rejected by the debugger.");
+                    submitHardwareBreakpointEdit(ctx,snap,capturedHw,RuntimeVA{runtimeBpVA},HwKind::Execute,1,hasHw&&curKind==HwKind::Execute);
                 }
                 ImGui::Separator();
                 ImGui::BeginDisabled(!boundaryActionable);
@@ -9000,18 +8273,15 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
                 ImGui::RadioButton("4", &hwSizeSel_, 4); ImGui::SameLine();
                 ImGui::RadioButton("8", &hwSizeSel_, 8);
                 if (ImGui::MenuItem("Break on write", nullptr, hasHw && curKind == HwKind::Write)) {
-                    ctx.debug.removeHardwareBreakpointForSession(frameTarget, runtimeBpVA);
-                    ctx.debug.addHardwareBreakpointForSession(
-                        frameTarget, runtimeBpVA, HwKind::Write, (uint8_t)hwSizeSel_);
+                    submitHardwareBreakpointEdit(ctx,snap,capturedHw,RuntimeVA{runtimeBpVA},HwKind::Write,static_cast<uint8_t>(hwSizeSel_),false);
                 }
                 if (ImGui::MenuItem("Break on read/write", nullptr, hasHw && curKind == HwKind::ReadWrite)) {
-                    ctx.debug.removeHardwareBreakpointForSession(frameTarget, runtimeBpVA);
-                    ctx.debug.addHardwareBreakpointForSession(
-                        frameTarget, runtimeBpVA, HwKind::ReadWrite, (uint8_t)hwSizeSel_);
+                    submitHardwareBreakpointEdit(ctx,snap,capturedHw,RuntimeVA{runtimeBpVA},HwKind::ReadWrite,static_cast<uint8_t>(hwSizeSel_),false);
                 }
                 ImGui::EndDisabled();
                 if (hasHw && ImGui::MenuItem("Remove"))
-                    ctx.debug.removeHardwareBreakpointForSession(frameTarget, runtimeBpVA);
+                    submitHardwareBreakpointEdit(ctx,snap,capturedHw,RuntimeVA{runtimeBpVA},curKind,1,true);
+                if(hardwareBreakpointNotice_[0])ImGui::TextWrapped("%s",hardwareBreakpointNotice_.data());
                 ImGui::EndMenu();
             }
         }
@@ -9046,6 +8316,7 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
             auto ei = condEditError_.find(in.address);
             condPopupError_ = ei != condEditError_.end() ? ei->second : std::string();
             condPopupLive_ = false; condPopupPid_ = 0;
+            condPopupEditTicket_ = breakpointEditTicket_;
             condPopupSessionGeneration_ = 0;
             closeCondPopup_ = false;
             openCondPopup_ = true;
@@ -9063,7 +8334,7 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
                     RegisterSlice reg;
                     if (!ValueOriginRegister(name, ctx.staticArch(), reg) || !offered.insert(name).second) continue;
                     if (ImGui::MenuItem(name.c_str())) {
-                        setStaticCursor(in.address);
+                        setStaticCursor(ds::ImageVA{in.address});
                         evidenceInspectorCollapsed_ = false;
                         valueOrigin_.selectedRegister = name;
                         valueOrigin_.reveal = true;
@@ -9080,9 +8351,13 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
             ImGui::SetClipboardText(text.c_str());
         }
         uint64_t directTarget = staticTarget;
-        if (staticTargetValid &&
-            ImGui::MenuItem("Follow target", nullptr, false, boundaryActionable))
-            navigateTo(directTarget);
+        DocumentLocation followDestination;
+        std::string followError;
+        if (staticInstructionFollowDestination(ctx, in, followDestination, followError) &&
+            ImGui::MenuItem(followDestination.view == DocumentView::Hex
+                                ? "Follow operand in Hex" : "Follow target",
+                            "Enter", false, boundaryActionable))
+            followStaticInstruction(ctx, in.address);
         // In-encoding switch cases (JVM tableswitch/lookupswitch): jump to any case.
         const bool structuredSwitch = !in.switchInfo.cases.empty() ||
                                       in.switchInfo.defaultTargetValid;
@@ -9099,7 +8374,7 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
                 char lbl[48];
                 std::snprintf(lbl, sizeof(lbl), "case %lld -> 0x%llX",
                               (long long)key, (unsigned long long)target);
-                if (ImGui::MenuItem(lbl, nullptr, false, valid)) navigateTo(target);
+                if (ImGui::MenuItem(lbl, nullptr, false, valid)) navigateTo(ds::ImageVA{target});
             }
             if (caseCount > 64) ImGui::TextDisabled("(%zu more)", caseCount - 64);
             const bool defaultValid = structuredSwitch
@@ -9111,7 +8386,7 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
                 char lbl[48];
                 std::snprintf(lbl, sizeof(lbl), "default -> 0x%llX",
                               (unsigned long long)defaultTarget);
-                if (ImGui::MenuItem(lbl)) navigateTo(defaultTarget);
+                if (ImGui::MenuItem(lbl)) navigateTo(ds::ImageVA{defaultTarget});
             }
             ImGui::EndMenu();
         }
@@ -9192,10 +8467,12 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
         }
         ImGui::Separator();
         if (selAnchorValid_ && selAnchorVA_ != in.address && ImGui::MenuItem("Select from anchor to here"))
-            { selectRange(ctx, selAnchorVA_, in.address); setStaticCursor(in.address); }
+            { selectRange(ctx, selAnchorVA_, in.address); setStaticCursor(ds::ImageVA{in.address}); }
         if (ImGui::MenuItem(selVAs_.count(in.address) ? "Remove line from selection" : "Add line to selection")) {
-            listingSelectedInstructions_.erase(in.address);
+            listingInstructions_.deselect(ImageVA{in.address});
             if (selVAs_.count(in.address)) selVAs_.erase(in.address);
+            else if (selVAs_.size() >= kListingInstructionRecordCap)
+                ui::Toast(ui::ToastKind::Warn, ListingRetentionMessage(ListingRetentionError::RecordLimit));
             else if (selVAs_.insert(in.address).second && !selAnchorValid_) {
                 selAnchorVA_ = in.address; selAnchorValid_ = true;
             }
@@ -9205,24 +8482,18 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
         if (ImGui::MenuItem("Edit analyst override..."))
             openAnalystOverrideEditor(ctx, in.address, in.length);
         if (ImGui::MenuItem("Define function here", nullptr, false, boundaryActionable)) {
-            setFunctionOverride(ctx.staticProject(), in.address, PjFunctionAction::Define);
-            ctx.markProjectDirty();
-            functionsDirty_ = true;
+            applyProjectOverride(ctx, DefineDocumentFunction{ImageVA{in.address}}, "function definition");
         }
         const bool exactFunction = std::any_of(functions_.begin(), functions_.end(),
             [&](const Func& function) { return function.address == in.address; });
         if (ImGui::MenuItem("Undefine function here", nullptr, false,
                             boundaryActionable && exactFunction)) {
-            setFunctionOverride(ctx.staticProject(), in.address, PjFunctionAction::Undefine);
-            ctx.markProjectDirty();
-            functionsDirty_ = true;
+            applyProjectOverride(ctx, UndefineDocumentFunction{ImageVA{in.address}}, "function undefinition");
         }
         if (ImGui::BeginMenu("Mark instruction bytes as", boundaryActionable && in.length)) {
             auto mark = [&](const char* label, PjDataKind kind) {
                 if (ImGui::MenuItem(label)) {
-                    setDataOverride(ctx.staticProject(), in.address, in.length, kind);
-                    ctx.markProjectDirty();
-                    functionsDirty_ = true;
+                    applyProjectOverride(ctx, SetDocumentDataOverride{ImageVA{in.address}, in.length, kind, {}}, "code/data override");
                 }
             };
             mark("Code", PjDataKind::Code);
@@ -9241,16 +8512,7 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
             });
         if (ImGui::MenuItem("Clear analyst code/data mark", nullptr, false,
                             hasDataOverride)) {
-            ctx.staticProject().dataOverrides.erase(
-                std::remove_if(ctx.staticProject().dataOverrides.begin(), ctx.staticProject().dataOverrides.end(),
-                               [&](const PjDataOverride& item) {
-                                   return item.size && item.address <= in.address &&
-                                          item.address <= UINT64_MAX - item.size &&
-                                          in.address < item.address + item.size;
-                               }),
-                ctx.staticProject().dataOverrides.end());
-            ctx.markProjectDirty();
-            functionsDirty_ = true;
+            applyProjectOverride(ctx, ClearDocumentDataOverride{ImageVA{in.address}}, "code/data override removal");
         }
         ImGui::EndPopup();
     }
@@ -9304,6 +8566,7 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
         if (commentStarted) ImGui::SameLine(0, 6.0f * theme::UiScale());
         commentStarted = true;
     };
+    std::string calleeIntent, calleeIntentEvidence;
     if (staticTargetValid || in.farTarget.valid) {
         appendComment();
         if (in.farTarget.valid) {
@@ -9327,18 +8590,49 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
             else
                 ImGui::SetTooltip("The segment:offset target has no mapped alias in this image.");
         }
-        if (boundaryActionable && staticTargetValid && ImGui::IsItemClicked()) navigateTo(staticTarget);
+        if (boundaryActionable && staticTargetValid && ImGui::IsItemClicked())
+            followStaticInstruction(ctx, in.address);
         if (showNames_ && staticTargetValid) {
             std::string nm = symbolFor(ctx, staticTarget);
             if (!nm.empty()) {
-                appendComment(); ImGui::TextColored(theme::col::linkText(), "%s", nm.c_str());
+                const Func* targetFunction = funcContaining(staticTarget);
+                const bool functionTarget = in.isCall ||
+                    staticFunctionNames_.contains(staticTarget) ||
+                    (targetFunction && targetFunction->address == staticTarget);
+                const bool guessedTarget = functionTarget && targetFunction &&
+                    targetFunction->address == staticTarget && targetFunction->guessed &&
+                    annName(ctx, staticTarget).empty() && nm == targetFunction->name;
+                const std::string targetText = std::string(functionTarget
+                    ? "; function: " : "; target: ") + nm;
+                appendComment();
+                ImGui::TextColored(theme::col::linkText(), "%s", targetText.c_str());
                 if (ImGui::IsItemHovered()) {
                     if (boundaryActionable) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                     else ImGui::SetTooltip("Following a target requires a proven or analyst-selected instruction boundary.");
                 }
-                if (boundaryActionable && ImGui::IsItemClicked()) navigateTo(staticTarget);
+                if (boundaryActionable && ImGui::IsItemClicked()) followStaticInstruction(ctx, in.address);
+                if (showHints_ && functionTarget) {
+                    calleeIntent = FunctionNameIntent(nm);
+                    if (guessedTarget) {
+                        const auto reason = guessReason_.find(staticTarget);
+                        calleeIntentEvidence = "Suggested from a heuristically guessed callee name - " +
+                            (reason != guessReason_.end() ? reason->second : "evidence-based guess") +
+                            ". Verify against the callee instructions.";
+                    } else calleeIntentEvidence = "Intent derived from the resolved function name; verify against the callee instructions.";
+                }
             }
         }
+    }
+    // Authored notes have a stable place ahead of generated prose in this
+    // clipped column. Destination links remain first and always actionable.
+    if (auto cit = comments_.find(in.address); cit != comments_.end() && !cit->second.empty()) {
+        appendComment(); ImGui::TextColored(theme::col::stringText(), "; %s", cit->second.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Your comment: %s", cit->second.c_str());
+    }
+    if (!calleeIntent.empty()) {
+        appendComment();
+        ImGui::TextColored(theme::col::commentText(), "; %s", calleeIntent.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", calleeIntentEvidence.c_str());
     }
     bool dataComment = false;
     if (showMemoryValues_ && !gmlInstruction) {
@@ -9358,13 +8652,13 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
             if (auto it = importMap_.find(ref); it != importMap_.end()) {       // call/jmp through the IAT
                 std::string txt = it->second;
                 std::string purpose = ApiPurpose(it->second);
-                if (!purpose.empty()) txt += "  (" + purpose + ")";
-                appendComment(); ImGui::TextColored(theme::col::commentText(), "; %s", txt.c_str());
+                if (!purpose.empty()) txt += " â " + purpose;
+                appendComment(); ImGui::TextColored(theme::col::commentText(), "; import: %s", txt.c_str());
                 dataComment = true;
             } else {
                 size_t av = 0; const uint8_t* pp = ctx.staticBinary().ptrFromVA(ref, av);
                 if (pp) { std::string s = resolveString(pp, std::min(av, (size_t)80));
-                          if (!s.empty()) { appendComment(); ImGui::TextColored(theme::col::stringText(), "; \"%.50s\"", s.c_str()); dataComment = true; } }
+                          if (!s.empty()) { appendComment(); ImGui::TextColored(theme::col::stringText(), "; string: \"%.50s\"", s.c_str()); dataComment = true; } }
             }
         }
     }
@@ -9398,14 +8692,23 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
     }
     // Branch outcomes stay visible alongside strings and decoder annotations.
     // A detailed branch note already supplies both paths, so avoid repeating it.
+    const auto namedBehavior = decompBehaviorByVA_.find(in.address);
+    const bool showNamedBehavior = showHints_ && decompValid_ && !decompPending_ &&
+        !functionsDirty_ && namedBehavior != decompBehaviorByVA_.end();
     const bool branchHint = in.isBranch && !in.isCall && !in.isRet && ctx.staticArch() != Arch::JVM;
-    if (!gmlInstruction && showHints_ && (branchHint ? !branchExplained : (!dataComment && !annShown))) {
+    if (!gmlInstruction && showHints_ && !showNamedBehavior && (branchHint ? !branchExplained : (!dataComment && !annShown))) {
         std::string g = instrGloss(in, ctx.staticArch());
         if (!g.empty()) {
             appendComment();
             ImGui::TextColored(theme::col::commentText(), "; %s", g.c_str());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", g.c_str());
         }
+    }
+    if (showNamedBehavior) {
+        appendComment();
+        const auto summary = BehaviorSummary(decompBehaviors_[namedBehavior->second]);
+        ImGui::TextColored(theme::col::commentText(), "; %s", summary.c_str());
+        if (ImGui::IsItemHovered()) renderBehaviorTooltip(in.address);
     }
     // JVM bytecode: plain-language stack effect / branch meaning (JvmAnnotate).
     // The CP-resolved comment already occupies the dataComment channel, so this
@@ -9419,9 +8722,6 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
                 appendComment(); ImGui::TextColored(theme::col::commentText(), "; %s", eit->second.c_str());
             }
         }
-    }
-    if (auto cit = comments_.find(in.address); cit != comments_.end() && !cit->second.empty()) {
-        appendComment(); ImGui::TextColored(theme::col::stringText(), "; %s", cit->second.c_str());
     }
     {   // anti-analysis / timing / privileged instruction flag
         const std::string& m = in.mnemonic;
@@ -9504,9 +8804,11 @@ static bool drawAnalysisProgress(AppContext& ctx, bool withCancel) {
 
 void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
     const DbgSnapshot& snap = *frameSnap_;
-    if (listRows_.empty() || listingRowsIndex_.empty()) {
+    if (!listingTopology_.diagnostic().empty())
+        ImGui::TextColored(theme::col::warn(), "%s", listingTopology_.diagnostic().c_str());
+    if (listingTopology_.rows().empty() || listingTopology_.index().empty()) {
         if (ctx.staticAnalysis().bulkPending()) {
-            if (drawAnalysisProgress(ctx, true) && decompOwnershipPending_)
+            if (drawAnalysisProgress(ctx, true) && staticDecompile_.waitingForOwnership())
                 retireUnavailableDecompOwnership();
         } else {
             bool anyVisible = listingLayout_.peHeaderVisible;
@@ -9523,11 +8825,8 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
     // A prefix result or same-image index reset can change weights before this
     // view is entered. Latch that change to the last real top address instead of
     // clearing it and letting the scrollbar silently remap to another page.
-    if (listingWeightsChanged_ && listingViewportAnchorValid_) {
-        listingAnchorVA_ = listingViewportAnchorVA_;
-        listingAnchorPending_ = true;
-    }
-    listingWeightsChanged_ = false;
+    listingTopology_.beginViewport();
+    listingTopology_.settleWeights();
     bool frameAnchorValid = false;
     uint64_t frameAnchorVA = 0;
     std::vector<size_t> deferredCodePages;
@@ -9552,6 +8851,12 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
 
+        // Zoom, DPI and density changes rebuild fonts/metrics while ImGui keeps
+        // the table's pixel scroll. Recover the last visible address before that
+        // old pixel offset can be interpreted using a different row height.
+        const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
+        listingTopology_.reflowRows(rowHeight);
+
         // Jump to the cursor's row when navigation moved it (goto, xref, etc.).
         uint64_t scrollToRow = UINT64_MAX;
         bool restoringAnchor = false;
@@ -9561,7 +8866,7 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
             // Explicit navigation always wins over a geometry-recovery anchor.
             // Leaving the latter queued would center the requested address now
             // and snap back to the old viewport on the following frame.
-            listingAnchorPending_ = false;
+            listingTopology_.cancelAnchor();
             bool exact = locateListingAddress(ctx, cursorVA_, scrollToRow);
             scrollAddressValid = exact;
             scrollAddress = cursorVA_;
@@ -9585,14 +8890,14 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
                 }
             }
             lastAsmScroll_ = cursorVA_; lastAsmScrollValid_ = true; // don't retrigger (incl. Hex bounce)
-            if (!exact && !inExec && !listRows_.empty()) {
+            if (!exact && !inExec && !listingTopology_.rows().empty()) {
                 mainView_ = 2;            // show the data byte/text in the Hex view
             }
-        } else if (listingAnchorPending_) {
-            restoringAnchor = locateListingAddress(ctx, listingAnchorVA_, scrollToRow, false);
+        } else if (listingTopology_.anchorPending()) {
+            restoringAnchor = locateListingAddress(ctx, listingTopology_.anchorAddress(), scrollToRow, false);
             scrollAddressValid = restoringAnchor;
-            scrollAddress = listingAnchorVA_;
-            listingAnchorPending_ = false;
+            scrollAddress = listingTopology_.anchorAddress();
+            listingTopology_.cancelAnchor();
         }
 
         const std::string hoverTok = hoverToken_;
@@ -9606,8 +8911,7 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
         // mutation, then reconcile that location against the new index.
         ListingVirtualIndex::Location preflightAnchor;
         bool preflightAnchorValid = false;
-        const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
-        const uint64_t rowsBeforePreflight = listingRowsIndex_.totalRows();
+        const uint64_t rowsBeforePreflight = listingTopology_.index().totalRows();
         if (rowsBeforePreflight && rowHeight > 0.0f) {
             const double rawTop = std::max(0.0, (double)ImGui::GetScrollY()) /
                                   (double)rowHeight;
@@ -9621,7 +8925,7 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
                                         ? UINT64_MAX : (uint64_t)std::ceil(viewportD);
             const uint64_t focusRow = scrollAddressValid ? scrollToRow : viewportTopRow;
             if (!scrollAddressValid)
-                preflightAnchorValid = listingRowsIndex_.locate(viewportTopRow, preflightAnchor);
+                preflightAnchorValid = listingTopology_.index().locate(viewportTopRow, preflightAnchor);
 
             // For a goto/xref, settle pages around the requested row rather than
             // the old viewport. For ordinary scrolling, retain the current top
@@ -9638,16 +8942,16 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
             const uint64_t lastRow = after > rowsBeforePreflight - 1 - focusRow
                                    ? rowsBeforePreflight - 1 : focusRow + after;
             ListingVirtualIndex::Location firstLocation, lastLocation;
-            if (listingRowsIndex_.locate(firstRow, firstLocation) &&
-                listingRowsIndex_.locate(lastRow, lastLocation)) {
+            if (listingTopology_.index().locate(firstRow, firstLocation) &&
+                listingTopology_.index().locate(lastRow, lastLocation)) {
                 std::vector<size_t> visiblePages;
                 visiblePages.reserve(8);
                 const size_t maxItems = 512; // hostile tiny descriptors remain bounded per frame
                 size_t inspected = 0;
                 for (size_t item = firstLocation.item;
-                     item <= lastLocation.item && item < listRows_.size() && inspected < maxItems;
+                     item <= lastLocation.item && item < listingTopology_.rows().size() && inspected < maxItems;
                      ++item, ++inspected) {
-                    if (listRows_[item].type == ListingRowType::CodePage)
+                    if (listingTopology_.rows()[item].type == ListingRowType::CodePage)
                         visiblePages.push_back(item);
                 }
                 // Two passes settle the only invalidation cycle: a decoded page
@@ -9656,7 +8960,7 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
                 for (int pass = 0; pass < 2; ++pass) {
                     bool allPresent = true;
                     for (size_t item : visiblePages) {
-                        if (codePageCache_.find(item) != codePageCache_.end()) continue;
+                        if (listingTopology_.pages().find(item) != listingTopology_.pages().end()) continue;
                         allPresent = false;
                         (void)ensureListingCodePage(ctx, item);
                     }
@@ -9677,17 +8981,17 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
             } else {
                 scrollToRow = UINT64_MAX;
             }
-        } else if (listingWeightsChanged_ && preflightAnchorValid &&
-            listingRowsIndex_.reconcile(preflightAnchor, scrollToRow)) {
+        } else if (listingTopology_.weightsChanged() && preflightAnchorValid &&
+            listingTopology_.index().reconcile(preflightAnchor, scrollToRow)) {
             restoringAnchor = true;
         }
-        if (scrollToRow != UINT64_MAX) listingAnchorPending_ = false;
+        if (scrollToRow != UINT64_MAX) listingTopology_.cancelAnchor();
         // All expected viewport geometry changes are now reflected by scrollToRow.
         // Any later change is an unexpected cache miss handled after clipper.End().
-        listingWeightsChanged_ = false;
+        listingTopology_.settleWeights();
 
         ImGuiListClipper clipper;
-        const uint64_t total64 = listingRowsIndex_.totalRows();
+        const uint64_t total64 = listingTopology_.index().totalRows();
         const int total = (int)std::min<uint64_t>(total64, (uint64_t)INT_MAX);
         clipper.Begin(total, ImGui::GetTextLineHeightWithSpacing());
         if (scrollToRow != UINT64_MAX && scrollToRow < (uint64_t)total)
@@ -9695,15 +8999,15 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
         while (clipper.Step()) {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
                 ListingVirtualIndex::Location location;
-                if (!listingRowsIndex_.locate((uint64_t)i, location) ||
-                    location.item >= listRows_.size()) continue;
-                const ListRow& descriptor = listRows_[location.item];
+                if (!listingTopology_.index().locate((uint64_t)i, location) ||
+                    location.item >= listingTopology_.rows().size()) continue;
+                const ListRow& descriptor = listingTopology_.rows()[location.item];
                 const ListRow* rowPtr = &descriptor;
                 const Instruction* instruction = nullptr;
                 bool instructionBoundaryExact = true;
                 if (descriptor.type == ListingRowType::CodePage) {
-                    auto cached = codePageCache_.find(location.item);
-                    if (cached == codePageCache_.end()) {
+                    auto cached = listingTopology_.pages().find(location.item);
+                    if (cached == listingTopology_.pages().end()) {
                         deferredCodePages.push_back(location.item);
                         // Keep the clipper's uniform row contract intact for this
                         // one placeholder frame. Materialization happens only after
@@ -9713,11 +9017,11 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
                         if (location.localRow == 0)
                             ImGui::TextDisabled("  0x%llX", (unsigned long long)descriptor.addr);
                         ImGui::TableSetColumnIndex(4);
-                        if (location.localRow == 0) ImGui::TextDisabled("Decoding page...");
+                        if (location.localRow == 0) ImGui::TextDisabled("%s", listingTopology_.diagnostic().empty()
+                            ? "Decoding page..." : listingTopology_.diagnostic().c_str());
                         continue;
                     }
-                    CodePageCache* page = &cached->second;
-                    page->lastUse = ++codePageUseClock_;
+                    const CodePageCache* page = listingTopology_.touchPage(location.item);
                     if (location.localRow >= page->rows.size()) continue;
                     instructionBoundaryExact = page->boundaryExact;
                     const CodePageRow& materialized = page->rows[(size_t)location.localRow];
@@ -9769,7 +9073,7 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
                         }
                         ImGui::TableSetColumnIndex(2);
                         char addrLbl[40]; std::snprintf(addrLbl, sizeof(addrLbl), "  0x%llX", (unsigned long long)row.addr);
-                        if (ImGui::Selectable(addrLbl, false, ImGuiSelectableFlags_SpanAllColumns)) navigateTo(row.addr);
+                        if (ImGui::Selectable(addrLbl, false, ImGuiSelectableFlags_SpanAllColumns)) navigateTo(ds::ImageVA{row.addr});
                         ImGui::TableSetColumnIndex(4);
                         ImGui::TextColored(theme::col::warn(), st.wide ? "L\"%s%s\"" : "\"%s%s\"",
                                            st.text.c_str(), st.textTruncated ? "..." : "");
@@ -9799,13 +9103,9 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
         ctx.wantContinuousRedraw = true;
     }
     if (frameAnchorValid) {
-        listingViewportAnchorVA_ = frameAnchorVA;
-        listingViewportAnchorValid_ = true;
+        listingTopology_.rememberViewport(frameAnchorVA);
     }
-    if (listingWeightsChanged_ && listingViewportAnchorValid_) {
-        listingAnchorVA_ = listingViewportAnchorVA_;
-        listingAnchorPending_ = true;
-    }
+    listingTopology_.beginViewport();
     drawRowGlows(tableMin.x, tableMin.y, tableMin.x + tableAvail.x, tableMin.y + tableAvail.y, listingDrawList);
     if (showJumpArrows_) drawAsmArrows(tableMin.x, tableMin.y, tableMin.x + tableAvail.x, tableMin.y + tableAvail.y, listingDrawList);
 }
@@ -9834,7 +9134,7 @@ void BinaryViewTab::renderAssemblyWindow(AppContext& ctx) {
         uint64_t va = focusVA;
         size_t size = 0;
         const uint8_t* p = codeWindow(ctx, va, focusValid, size);
-        if (!cursorValid_ && p) setStaticCursor(va);
+        if (!cursorValid_ && p) setStaticCursor(ds::ImageVA{va});
         if (!p) {
             // A failed edge probe must not throw away the last useful window.
             // Direct navigation to an unmapped address still reports the normal
@@ -9942,10 +9242,10 @@ void BinaryViewTab::renderAssemblyWindow(AppContext& ctx) {
         bool exactWindowRegionValid = false;
         if (asmWindowBoundaryExact_ && !insns.empty()) {
             size_t rootOwner = 0;
-            if (listingRowsIndex_.itemForAddress(insns.front().address, rootOwner) &&
-                rootOwner < listRows_.size() &&
-                listRows_[rootOwner].type == ListingRowType::CodePage) {
-                exactWindowRegion = listRows_[rootOwner].codeRegion;
+            if (listingTopology_.index().itemForAddress(insns.front().address, rootOwner) &&
+                rootOwner < listingTopology_.rows().size() &&
+                listingTopology_.rows()[rootOwner].type == ListingRowType::CodePage) {
+                exactWindowRegion = listingTopology_.rows()[rootOwner].codeRegion;
                 exactWindowRegionValid = true;
             }
         }
@@ -9955,10 +9255,10 @@ void BinaryViewTab::renderAssemblyWindow(AppContext& ctx) {
             bool rowBoundaryExact = false;
             if (exactWindowRegionValid) {
                 size_t owner = 0;
-                rowBoundaryExact = listingRowsIndex_.itemForAddress(in.address, owner) &&
-                    owner < listRows_.size() &&
-                    listRows_[owner].type == ListingRowType::CodePage &&
-                    listRows_[owner].codeRegion == exactWindowRegion;
+                rowBoundaryExact = listingTopology_.index().itemForAddress(in.address, owner) &&
+                    owner < listingTopology_.rows().size() &&
+                    listingTopology_.rows()[owner].type == ListingRowType::CodePage &&
+                    listingTopology_.rows()[owner].codeRegion == exactWindowRegion;
             }
             const bool rowAutoScroll = cursorValid_ && in.address == cursorVA_ &&
                 (!lastAsmScrollValid_ || cursorVA_ != lastAsmScroll_);
@@ -10163,13 +9463,13 @@ void BinaryViewTab::drawRowGlows(float x0, float y0, float x1, float y1, ImDrawL
 // Move +/- N exact decoded instructions, materializing at most the pages crossed
 // by the explicit command. Function and loc_ header rows never affect stepping.
 void BinaryViewTab::stepAsmCursor(AppContext& ctx, int delta) {
-    if (listRows_.empty() || delta == 0 || !cursorValid_) return;
+    if (listingTopology_.rows().empty() || delta == 0 || !cursorValid_) return;
     size_t descriptor = 0;
-    if (!listingRowsIndex_.itemForAddress(cursorVA_, descriptor)) return;
-    CodePageCache* page = nullptr;
+    if (!listingTopology_.index().itemForAddress(cursorVA_, descriptor)) return;
+    const CodePageCache* page = nullptr;
     int insn = -1;
     size_t owner = descriptor;
-    if (findListingInstructionOwner(ctx, descriptor, cursorVA_, owner, insn)) {
+    if (listingTopology_.findInstructionOwner(listingTopologyAccess(ctx), descriptor, cursorVA_, owner, insn)) {
         descriptor = owner;
         page = ensureListingCodePage(ctx, descriptor);
     } else {
@@ -10194,28 +9494,28 @@ void BinaryViewTab::stepAsmCursor(AppContext& ctx, int delta) {
         size_t other = descriptor;
         for (;;) {
             if (direction > 0) {
-                if (++other >= listRows_.size()) return;
+                if (++other >= listingTopology_.rows().size()) return;
             } else {
                 if (other == 0) return;
                 --other;
             }
-            if (listRows_[other].type == ListingRowType::CodePage) break;
+            if (listingTopology_.rows()[other].type == ListingRowType::CodePage) break;
         }
         for (;;) {
             descriptor = other;
             page = ensureListingCodePage(ctx, descriptor);
             if (page && !page->insns.empty()) break;
             if (direction > 0) {
-                do { if (++other >= listRows_.size()) return; }
-                while (listRows_[other].type != ListingRowType::CodePage);
+                do { if (++other >= listingTopology_.rows().size()) return; }
+                while (listingTopology_.rows()[other].type != ListingRowType::CodePage);
             } else {
                 do { if (other == 0) return; --other; }
-                while (listRows_[other].type != ListingRowType::CodePage);
+                while (listingTopology_.rows()[other].type != ListingRowType::CodePage);
             }
         }
         insn = direction > 0 ? 0 : (int)page->insns.size() - 1;
     }
-    setStaticCursor(page->insns[(size_t)insn].address);
+    setStaticCursor(ds::ImageVA{page->insns[(size_t)insn].address});
     asmWindowBrowseValid_ = false;
     asmWindowPanScrollValid_ = false;
     lastAsmScrollValid_ = false;
@@ -10306,29 +9606,18 @@ static std::string patchSetTransitionFailure(
 }
 
 bool BinaryViewTab::restoreSavedPatches(AppContext& ctx, bool announce) {
-    ProjectState& project = ctx.staticProject();
-    const auto restored = RecoverSavedPatchSelection(ctx.staticBinary(), project,
-        [&](std::vector<uint8_t> image) {
-            ctx.staticCodeExport().cancelAndWaitIdle();
-            return ctx.commitStaticPatchedImage(std::move(image),
-                DocumentLiveImageCommit::InvalidateMappedIdentity);
-        });
-    if (!restored.success) {
-        std::string detail;
-        switch (restored.error) {
-        case PatchRecoveryError::ImageChanged:
-            detail = "the pristine recovery image changed; reopen this document before retrying";
-            break;
-        case PatchRecoveryError::CommitFailed:
-            detail = "the complete private image could not be committed";
-            break;
-        default:
-            detail = patchSetTransitionFailure(restored.selection, project.patches, project.patchSets);
-            break;
-        }
-        projectPatchWarning_ = "Saved patch recovery failed: " + detail + ". All " +
+    return finishSavedPatchRecovery(ctx, ctx.recoverStaticSavedPatches(), announce);
+}
+
+bool BinaryViewTab::finishSavedPatchRecovery(AppContext& ctx,
+    const DocumentPatchRecoveryResult& restored, bool announce) {
+    const ProjectState& project = ctx.staticProject();
+    if (restored.recordsChanged) ctx.notifyDocumentProjectEdited();
+    if (!restored.recovered()) {
+        projectPatchWarning_ = "Saved patch recovery failed: " + restored.error + " All " +
             std::to_string(project.patches.size()) +
             " record(s) remain saved and unapplied. Retry recovery or forget a specific record in Patches.";
+        if (restored.historyBarrier) projectPatchWarning_ += " Undo history was cleared after forgetting the selected unapplied record.";
         patchStatus_ = projectPatchWarning_;
         if (announce) ui::Toast(ui::ToastKind::Error, patchStatus_);
         return false;
@@ -10337,50 +9626,84 @@ bool BinaryViewTab::restoreSavedPatches(AppContext& ctx, bool announce) {
     patchSetDiagnostic_.clear();
     patchCompareValid_ = false;
     if (announce) {
-        if (restored.imageChanged) invalidatePatchSetImage(ctx);
+        if (restored.imageChanged) invalidatePatchSetImage(ctx, restored.selection.get());
         // Breakpoint intent was previously decoded against pristine bytes.
         restoreSavedBreakpointBoundaries(ctx);
         patchStatus_ = "Saved patch selection recovered: " +
             std::to_string(activeProjectPatchCount(project)) + " active record(s).";
+        if (restored.historyBarrier) patchStatus_ += " Undo history was cleared after forgetting the selected unapplied record.";
         ui::Toast(ui::ToastKind::Success, patchStatus_);
     }
     return true;
 }
 
 bool BinaryViewTab::forgetUnrestoredPatch(AppContext& ctx, size_t index) {
-    if (!ForgetUnrestoredPatch(ctx.staticBinary(), ctx.staticProject(), index)) {
-        patchStatus_ = "Cannot forget this record: its recovery image or row is stale.";
+    const auto result = ctx.recoverStaticSavedPatches(ForgetSavedDocumentPatch{index});
+    if (!result.accepted()) {
+        patchStatus_ = "Cannot forget this record: " + result.error;
         ui::Toast(ui::ToastKind::Error, patchStatus_);
         return false;
     }
-    ctx.markProjectDirty();
     patchCompareValid_ = false;
-    // Refresh the diagnostic and apply only after every remaining record passes.
-    // Explicitly forgetting one record never implicitly forgets another.
-    restoreSavedPatches(ctx, true);
+    // Core owns the explicit history barrier and the complete remaining
+    // selection. An invalid remainder is retained without a partial image.
+    finishSavedPatchRecovery(ctx, result, true);
     return true;
 }
 
-void BinaryViewTab::invalidatePatchSetImage(AppContext& ctx) {
+void BinaryViewTab::invalidatePatchSetImage(
+    AppContext& ctx, const PatchSetImageResult* transition) {
     codeExportStarted_ = false;
     codeExportStatus_ = "Code export cancelled because the active patch experiment changed.";
-    // A set transition can alter disjoint locations across the complete image.
-    // Retire every materialized decode page once, then let the normal bounded
-    // worker rebuild the semantic products after the edit quiet period.
-    listingBoundaryAuthority_.eraseIf([&](const ListingInstructionSnapshot& record) {
+    // Reconcile accepted starts against actual bytes, but preserve decode pages
+    // outside the changed spans and their variable-width boundary dependencies.
+    listingInstructions_.bindScope(listingInstructionScope(ctx));
+    listingInstructions_.reconcileBytes([&](ImageVA address) {
         size_t available = 0;
-        const uint8_t* bytes = ctx.staticBinary().ptrFromVA(record.instruction.address, available);
-        return !record.matches(listingInstructionScope(ctx), record.instruction, bytes, available);
+        const uint8_t* bytes = ctx.staticBinary().ptrFromVA(address.value(), available);
+        return std::span<const uint8_t>{bytes, bytes ? available : 0};
     });
-    invalidatePatchedListingSpan(
-        ctx, 0, (std::numeric_limits<size_t>::max)(), false);
+    bool precise = transition && !transition->changesTruncated &&
+        transition->changes.size() <= PatchRefreshDebouncer::kDefaultMaxSpans;
+    if (precise) {
+        // offsetToVA chooses one mapping. Overlapping raw sections can expose
+        // the same changed bytes at another VA, so use the conservative path
+        // when the returned span does not describe every section alias.
+        for (const auto& change : transition->changes) {
+            const uint64_t end = change.fileOffset + change.after.size();
+            for (const auto& section : ctx.staticBinary().sections()) {
+                const uint64_t overlap = std::max(change.fileOffset, section.rawOffset);
+                if (overlap >= end || overlap < section.rawOffset ||
+                    overlap - section.rawOffset >= section.rawSize) continue;
+                uint64_t base = 0, mapped = 0, expected = 0;
+                if (!change.addressValid ||
+                    !CheckedAddressAdd(ctx.staticBinary().imageBase(), section.virtualAddress, base) ||
+                    !CheckedAddressAdd(base, overlap - section.rawOffset, mapped) ||
+                    !CheckedAddressAdd(change.address, overlap - change.fileOffset, expected) ||
+                    mapped != expected) precise = false;
+            }
+        }
+    }
+    if (precise) {
+        // Even a file-only edit must acknowledge the new image revision so the
+        // normal listing cache key does not discard every retained page later.
+        invalidatePatchedListingSpan(ctx, 0, 0, false);
+        for (const auto& change : transition->changes)
+            if (change.addressValid)
+                invalidatePatchedListingSpan(ctx, change.address, change.after.size(), false);
+    } else {
+        invalidatePatchedListingSpan(
+            ctx, 0, (std::numeric_limits<size_t>::max)(), false);
+    }
+    // A local byte edit can change global function discovery, call targets and
+    // data references; semantic products still retire together until rebuilt.
     patchRefresh_.noteUnknown(PatchRefreshDebouncer::Clock::now(),
                               std::chrono::milliseconds(200));
-    pseudoVA_ = 0;
+    retireLivePseudocode();
     decompVA_ = 0;
     decompValid_ = false;
     decompPending_ = false;
-    decompLru_.clear();
+    retireStaticDecompilation();
     functionsDirty_ = true;
     xrefIndex_.clear();
     xrefIndexSig_ = ~0ull;
@@ -10431,103 +9754,498 @@ bool BinaryViewTab::renderPatchDestinationCombo(
 }
 
 bool BinaryViewTab::transitionPatchSetState(
-    AppContext& ctx, std::vector<PjPatch> desiredPatches,
-    std::vector<PjPatchSet> desiredSets, const char* action,
+    AppContext& ctx, const DocumentPatchCommand& command, const char* action,
     DocumentLiveImageCommit liveImageCommit,
     bool exactLiveStateChanged, bool announce) {
-    const ProjectState& current = ctx.staticProject();
-    if (current.patchRecoveryPending) {
-        patchSetDiagnostic_ = "Patch change refused: recover the retained saved records in Patches first.";
-        patchStatus_ = patchSetDiagnostic_;
-        if (announce) ui::Toast(ui::ToastKind::Error, patchStatus_);
-        return false;
+    return commitPatchTransaction(ctx, ctx.prepareStaticPatchEdit(command, action), action,
+        liveImageCommit, exactLiveStateChanged, announce);
+}
+
+static std::optional<DebugMemoryModuleIdentity> capturedPatchModule(const DbgSnapshot& snap, uint64_t address, size_t size) {
+    for (const auto& module : snap.modules)
+        if (module.loadGeneration && address >= module.base && address-module.base < module.size &&
+            size && size <= module.size-(address-module.base))
+            return DebugMemoryModuleIdentity{RuntimeVA{module.base},module.size,module.loadGeneration};
+    return {};
+}
+
+BinaryViewTab::PendingStackWrite::~PendingStackWrite() {
+    if (debugger && command) (void)debugger->cancel(command);
+}
+
+bool BinaryViewTab::submitStackEdit(AppContext& ctx, const DbgSnapshot& snap) {
+    if (stackWrite_) { stackWriteStatus_ = "A stack write is still pending verification or recovery."; return false; }
+    if (!stackEdit_ || stackEdit_->scope.owner.inspection.owner.pause != snap.pauseIdentity() ||
+        stackEdit_->scope.owner.inspection.owner.registers != snap.regs ||
+        stackEdit_->scope.owner.inspection.owner.is32 != snap.is32 || !validateStackAction(ctx,*stackEdit_)) {
+        stackWriteStatus_ = "Stack draft expired after the paused context changed."; return false;
     }
-    PatchSetImageResult baseline;
-    PatchSetImageResult desired;
+    const char* end = std::find(stackEditBuf_,stackEditBuf_+sizeof(stackEditBuf_),'\0');
+    uint64_t value = 0;
+    const auto parsed = std::from_chars(stackEditBuf_,end,value,16);
+    if (end == stackEditBuf_ || end == stackEditBuf_+sizeof(stackEditBuf_) ||
+        parsed.ec != std::errc{} || parsed.ptr != end || (snap.is32 && value > UINT32_MAX)) {
+        stackWriteStatus_ = "Enter a complete hexadecimal value that fits this stack slot."; return false;
+    }
     try {
-        // First prove and reconstruct the canonical pristine image from the
-        // currently enabled state. Baseline explicitly disables every set,
-        // including the implicit legacy Ungrouped set.
-        baseline = BuildPatchSetImageForSelection(
-            ctx.staticBinary(), current.patches, current.patchSets,
-            patchBaselineOverrides(current.patchSets),
-            PatchSetImageSource::CurrentEnabledSets);
-        if (!baseline.success) {
-            patchSetDiagnostic_ = std::string(action) + " refused: " +
-                patchSetTransitionFailure(baseline, current.patches,
-                                          current.patchSets) + ".";
-            patchStatus_ = patchSetDiagnostic_;
-            if (announce) ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
-            return false;
-        }
-
-        // Keep the loader's exact VA/file mapping while replacing only its byte
-        // vector with the privately-built pristine image. The second core call
-        // then validates every desired record against pristine bytes and builds
-        // the requested enabled selection without publishing a prefix.
-        BinaryFile pristine = ctx.staticBinary();
-        if (!pristine.commitPatchedImage(std::move(baseline.image))) {
-            patchSetDiagnostic_ = std::string(action) +
-                " refused: the private pristine image could not be installed.";
-            patchStatus_ = patchSetDiagnostic_;
-            if (announce) ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
-            return false;
-        }
-        desired = BuildPatchSetImageForSelection(
-            pristine, desiredPatches, desiredSets, {},
-            PatchSetImageSource::Pristine);
+        auto pending = std::make_unique<PendingStackWrite>();
+        pending->debugger = &ctx.debug; pending->pause = stackEdit_->scope.owner.inspection.owner.pause; pending->attempt = stackEditAttempt_;
+        pending->rsp = stackEdit_->scope.owner.inspection.owner.registers.rsp; pending->is32 = stackEdit_->scope.owner.inspection.owner.is32;
+        const size_t width = snap.is32 ? 4 : 8;
+        DebugMemoryWriteSpan span; span.address = stackEdit_->address;
+        span.bytes.resize(width); std::memcpy(span.bytes.data(),&value,width);
+        span.expectedOriginal.emplace(width); std::memcpy(span.expectedOriginal->data(),&stackEdit_->original,width);
+        DebugMemoryWriteRequest request{stackEdit_->scope.owner.inspection.owner.pause,DebugMemoryWritePolicy::Immediate,{std::move(span)}};
+        std::string status = "Stack write queued; awaiting native verification.";
+        const auto admitted = ctx.debug.submit(std::move(request));
+        if (!admitted) { stackWriteStatus_ = DebugCommandErrorText(admitted.error); return false; }
+        pending->command = admitted.id; stackWrite_ = std::move(pending); stackWriteStatus_.swap(status);
+        stackEdit_.reset(); return true;
     } catch (const std::bad_alloc&) {
-        patchSetDiagnostic_ = std::string(action) +
-            " refused: there was not enough memory to prepare the transaction.";
-        patchStatus_ = patchSetDiagnostic_;
-        if (announce) ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
-        return false;
-    } catch (const std::length_error&) {
-        patchSetDiagnostic_ = std::string(action) +
-            " refused: the transaction exceeded a bounded container limit.";
-        patchStatus_ = patchSetDiagnostic_;
-        if (announce) ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
+        stackWriteStatus_ = "Stack write refused: not enough memory to prepare it."; return false;
+    }
+}
+
+void BinaryViewTab::pumpStackWrite(const DbgSnapshot& snap) {
+    if (stackEdit_ && (!stackObservations_.owns(stackEdit_->scope) ||
+        stackEdit_->scope.owner.inspection.owner.pause != snap.pauseIdentity() ||
+        stackEdit_->scope.owner.inspection.owner.registers != snap.regs ||
+        stackEdit_->scope.owner.inspection.owner.is32 != snap.is32 ||
+        stackEdit_->scope.owner.inspection.owner.memoryObservationRevision != snap.memoryObservationRevision)) {
+        stackEdit_.reset(); stackWriteStatus_ = "Stack draft expired after the paused context changed.";
+    }
+    if (!stackWrite_) return;
+    if (stackWrite_->pause != snap.pauseIdentity() || stackWrite_->attempt != stackEditAttempt_ ||
+        stackWrite_->rsp != snap.regs.rsp || stackWrite_->is32 != snap.is32) {
+        stackWrite_.reset(); stackWriteStatus_ = "Stack write observation retired after owner change."; return;
+    }
+    const auto receipt = stackWrite_->debugger->observe(stackWrite_->command);
+    if (!receipt.terminal() && receipt.phase != DebugCommandPhase::Expired) {
+        if (receipt.phase == DebugCommandPhase::Recovering) stackWriteStatus_ = "Stack write requires native recovery.";
+        return;
+    }
+    const bool committed = receipt.memoryResult && receipt.memoryResult->rowCount == 1 &&
+        receipt.memoryResult->rows[0].effect == DebugMemoryRowEffect::VerifiedCommitted;
+    stackWriteStatus_ = committed ? "Stack write verified." : receipt.effect == DebugCommandEffect::VerifiedRestored
+        ? "Stack write failed; original bytes verified restored." : receipt.error != DebugCommandError::None
+        ? DebugCommandErrorText(receipt.error) : "Stack write did not complete; reread the current slot.";
+    if (committed) ++liveGen_;
+    stackWrite_.reset();
+}
+
+bool BinaryViewTab::queueLivePatch(AppContext& ctx, const DbgSnapshot& snap, PreparedDocumentPatch&& file,
+    std::vector<DebugMemoryWriteSpan>&& writes, LivePatchOriginalMap&& originals,
+    std::unordered_map<uint64_t,uint64_t>&& owners, std::vector<uint64_t>&& boundaries,
+    const char* action, bool popup, bool save, bool hotPatch, bool preserveMappedIdentity) {
+    pumpFilePatchRefresh(ctx);
+    if (livePatchWorkflow_ || filePatchRefresh_ || !snap.pauseIdentity().valid() || !file.ready()) {
+        patchStatus_ = "Patch refused: an exact paused context and a prepared FILE edit are required, with no earlier patch pending.";
         return false;
     }
-
-    if (!desired.success) {
-        patchSetDiagnostic_ = std::string(action) + " refused: " +
-            patchSetTransitionFailure(desired, desiredPatches,
-                                      desiredSets) + ".";
-        patchStatus_ = patchSetDiagnostic_;
-        if (announce) ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
+    try {
+        for (auto& write : writes) {
+            if (!write.module) write.module = capturedPatchModule(snap,write.address.value(),write.bytes.size());
+            if (!write.module) {
+                patchStatus_ = "Patch refused: the exact destination module incarnation is unavailable."; return false;
+            }
+        }
+        auto pending = std::make_unique<PendingLivePatch>();
+        pending->document = ctx.staticDocumentEditTicket();
+        pending->originals = std::move(originals); pending->owners = std::move(owners);
+        for (const auto& [address,original] : pending->originals) pending->originalBytes += original.bytes.size();
+        pending->selectedBoundaries = std::move(boundaries); pending->action = action;
+        pending->popup = popup; pending->save = save; pending->hotPatch = hotPatch;
+        DebugMemoryWriteRequest request{snap.pauseIdentity(),DebugMemoryWritePolicy::Provisional,std::move(writes)};
+        pending->workflow = std::make_unique<LivePatchWorkflow>(ctx.debug,pending->document.document,std::move(file),std::move(request),preserveMappedIdentity);
+        std::string queued = pending->action + " queued; awaiting native verification.";
+        const auto admitted = pending->workflow->start();
+        if (!admitted) { patchStatus_ = DebugCommandErrorText(admitted.error); return false; }
+        patchStatus_.swap(queued);
+        livePatchWorkflow_ = std::move(pending); // every owned publication value was prepared before admission
+        return true;
+    } catch (const std::bad_alloc&) {
+        patchStatus_ = "Patch refused: not enough memory to prepare the complete FILE/LIVE transaction.";
         return false;
     }
+}
 
-    const bool imageChanged = desired.image != ctx.staticBinary().bytes();
-    uint64_t changedBytes = 0;
-    if (imageChanged)
-        for (size_t i = 0; i < desired.image.size(); ++i)
-            if (desired.image[i] != ctx.staticBinary().bytes()[i])
-                ++changedBytes;
-    if (imageChanged) {
-        ctx.staticCodeExport().cancelAndWaitIdle();
-        if (!ctx.commitStaticPatchedImage(std::move(desired.image),
-                                          liveImageCommit)) {
-            patchSetDiagnostic_ = std::string(action) +
-                " failed: the complete private image was rejected; project state was not changed.";
-            patchStatus_ = patchSetDiagnostic_;
-            if (announce) ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
-            return false;
+void BinaryViewTab::retirePatchPublicationAuthority() noexcept {
+    // Emergency postcommit retirement uses only bounded clears and scalar
+    // assignments. Refresh may allocate later; FILE/native originals are never
+    // swapped back or lost when optional presentation allocation fails.
+    codeExportStarted_ = false; codeExportStatus_.clear();
+    listingInstructions_.clear(); patchInstructionRecords_.clear();
+    listingTopology_.retireDecodeAuthority();
+    asmWindowInsns_.clear(); asmWindowFuncSet_.clear(); asmWindowKey_ = ~0ull;
+    asmWindowBoundaryExact_ = false;
+    staticDecompile_.ownershipAvailable(false);
+    retireStaticDecompilation();
+    retireLivePseudocode();
+    functionsDirty_ = true; xrefIndex_.clear(); xrefIndexSig_ = ~0ull;
+    algos_.clear(); algosScanned_ = false; algoSel_ = -1;
+    crackmeTriageValid_ = false; crackmeTriagePending_ = true;
+    patchCompareValid_ = false; hexPatchedSig_ = ~0ull;
+    ++liveGen_;
+}
+
+static RegisterObservation registerObservation(const DbgSnapshot& snap);
+
+BinaryViewTab::PendingRegisterCommand::~PendingRegisterCommand() {
+    if (debugger && id) (void)debugger->cancel(id);
+}
+
+bool BinaryViewTab::submitRegisterEdit(AppContext& ctx, const DbgSnapshot& snapshot) {
+    if (registerCommand_) return false;
+    std::optional<PreparedRegisterEdit> intent;
+    std::unique_ptr<PendingRegisterCommand> pending;
+    DebugRegisterRequest request;
+    try {
+        intent = registerInspection_.prepare(registerObservation(snapshot));
+        if (!intent) return false;
+        pending = std::make_unique<PendingRegisterCommand>();
+        pending->draftGeneration = intent->generation;
+        pending->document = ctx.staticDocumentId(); pending->imageGeneration = ctx.staticImageGeneration();
+        pending->imageRevision = ctx.staticBinary().imageRevision(); pending->decoder = ctx.staticDecoderConfig();
+        request.pause = intent->pause; request.thread = {intent->pause.target,intent->pause.tid,intent->threadIncarnation};
+        request.is32 = intent->is32; request.field = static_cast<DebugRegister>(intent->row);
+        request.correlation = intent->generation;
+        if (intent->value.kind == RegisterEditKind::HexValue) request.value = DebugRegisterScalar{intent->value.value};
+        else request.value = DebugRegisterText{std::move(intent->value.bytes),intent->value.kind == RegisterEditKind::Utf16Text ?
+            DebugRegisterTextEncoding::Utf16LE : DebugRegisterTextEncoding::Bytes};
+        pending->request = ValidateDebugRegisterRequest(request).description;
+    } catch (const std::bad_alloc&) {
+        std::snprintf(registerCommandStatus_.data(),registerCommandStatus_.size(),"%s","Register command storage is unavailable.");
+        return false;
+    }
+    const auto admitted = ctx.debug.submit(std::move(request));
+    std::snprintf(registerCommandStatus_.data(),registerCommandStatus_.size(),"%s",
+        admitted ? "Register write queued." : DebugCommandErrorText(admitted.error));
+    if (!admitted) {
+        try { registerInspection_.complete(intent->generation,false,registerCommandStatus_.data()); }
+        catch (const std::bad_alloc&) { /* Bounded command status still reports the refusal. */ }
+        return false;
+    }
+    // All retained UI ownership exists before admission. Nothing fallible may
+    // separate a native receipt from its cancellation/adoption owner.
+    pending->debugger = &ctx.debug; pending->id = admitted.id;
+    registerCommand_ = std::move(pending);
+    return true;
+}
+
+bool BinaryViewTab::submitExperimentRegisterWrite(AppContext& ctx, const DbgSnapshot& snapshot,
+    std::optional<AuthorizationExperimentRegisterWrite> plan) {
+    if (!plan || registerCommand_) return false;
+    std::unique_ptr<PendingRegisterCommand> pending;
+    DebugRegisterRequest request;
+    try {
+        pending = std::make_unique<PendingRegisterCommand>();
+        pending->document = ctx.staticDocumentId(); pending->imageGeneration = ctx.staticImageGeneration();
+        pending->imageRevision = ctx.staticBinary().imageRevision(); pending->decoder = ctx.staticDecoderConfig();
+        request.pause = plan->pause; request.is32 = snapshot.is32; request.field = DebugRegister::Rax;
+        request.value = DebugRegisterScalar{plan->value}; request.original = DebugRegisterCompare{plan->expectedAccumulator,plan->accumulatorCompareMask};
+        request.sourceModule = DebugRegisterModule{RuntimeVA{plan->module.base},plan->module.size,plan->module.loadGeneration};
+        request.correlation = plan->writeId;
+        if (snapshot.pauseIdentity() == plan->pause) for (const auto& row : snapshot.threads)
+            if (row.tid == plan->threadId) request.thread = row.identity(plan->target);
+        pending->request = ValidateDebugRegisterRequest(request).description;
+        pending->experiment = std::move(plan);
+    } catch (const std::bad_alloc&) {
+        authorizationExperiment_.cancelPendingWrite();
+        authorizationExperimentError_.clear();
+        std::snprintf(registerCommandStatus_.data(),registerCommandStatus_.size(),"%s","Return-register command storage is unavailable.");
+        return false;
+    }
+    const auto admitted = ctx.debug.submit(std::move(request));
+    if (!admitted) {
+        authorizationExperiment_.cancelPendingWrite();
+        std::snprintf(registerCommandStatus_.data(),registerCommandStatus_.size(),"%s",DebugCommandErrorText(admitted.error));
+        try { authorizationExperimentError_ = registerCommandStatus_.data(); }
+        catch (const std::bad_alloc&) { authorizationExperimentError_.clear(); }
+        return false;
+    }
+    pending->debugger = &ctx.debug; pending->id = admitted.id;
+    registerCommand_ = std::move(pending);
+    // Status storage for the pending operation is bounded and already owned.
+    std::snprintf(registerCommandStatus_.data(),registerCommandStatus_.size(),"%s","Return-register write queued.");
+    authorizationExperimentError_.clear();
+    return true;
+}
+
+void BinaryViewTab::pumpRegisterCommand(AppContext& ctx) {
+    if (!registerCommand_) return;
+    try {
+    const auto receipt = ctx.debug.observe(registerCommand_->id);
+    if (!receipt.terminal() && receipt.phase != DebugCommandPhase::Expired) {
+        std::snprintf(registerCommandStatus_.data(),registerCommandStatus_.size(),"%s",
+            receipt.phase == DebugCommandPhase::Recovering ? "Register repair is pending; execution remains paused." : "Register write pending.");
+        return;
+    }
+    const auto& pending = *registerCommand_;
+    const auto* description = std::get_if<DebugRegisterDescription>(&receipt.request);
+    const auto& report = receipt.registerResult;
+    const bool belongs = description && description->correlation == pending.request.correlation &&
+        description->pause == pending.request.pause && description->thread == pending.request.thread &&
+        description->field == pending.request.field && description->is32 == pending.request.is32 &&
+        description->sourceModule == pending.request.sourceModule;
+    const bool sameDocument = pending.document == ctx.staticDocumentId() && pending.imageGeneration == ctx.staticImageGeneration() &&
+        pending.imageRevision == ctx.staticBinary().imageRevision() && pending.decoder == ctx.staticDecoderConfig();
+    PausedRegisterSnapshot current;
+    const bool currentContext = belongs && report && report->observedValid && sameDocument &&
+        ctx.debug.readPausedRegistersForPause(report->pause,current) && current.thread == report->thread &&
+        current.is32 == report->is32 && current.regs == report->observed && !current.memoryMutationPending;
+    const bool succeeded = belongs && receipt.outcome == DebugCommandOutcome::Succeeded;
+    const bool appliedHere = succeeded && currentContext;
+    char status[256];
+    if (receipt.phase == DebugCommandPhase::Expired) std::snprintf(status,sizeof(status),"%s","Register command receipt expired; current values require a new capture.");
+    else if (succeeded && !currentContext) std::snprintf(status,sizeof(status),"%s","Register write completed at its captured stop; that result is no longer current.");
+    else if (appliedHere && report->buffer) std::snprintf(status,sizeof(status),"%s points to %s text at 0x%llX (%zu bytes).",
+        kDebugRegisters[static_cast<size_t>(description->field)].disp,
+        description->encoding == DebugRegisterTextEncoding::Utf16LE ? "UTF-16LE" : "UTF-8/byte",
+        static_cast<unsigned long long>(report->buffer->value()),report->bufferBytes);
+    else if (appliedHere) std::snprintf(status,sizeof(status),"%s saved as 0x%llX / TID %u.",
+        kDebugRegisters[static_cast<size_t>(description->field)].disp,
+        static_cast<unsigned long long>(report->observed.*kDebugRegisters[static_cast<size_t>(description->field)].f),report->thread.tid);
+    else if (receipt.outcome == DebugCommandOutcome::Cancelled) std::snprintf(status,sizeof(status),"%s","Register write cancelled before native dispatch.");
+    else std::snprintf(status,sizeof(status),"%s",DebugCommandErrorText(receipt.error));
+
+    // Prepare optional text before consuming the one-shot UI owner. A failure
+    // here leaves the immutable terminal receipt available for the next frame.
+    std::string message(status);
+    if (pending.experiment) {
+        // Prepare the model as well as its text before one-shot publication.
+        // confirmWrite can consume or invalidate a plan before a later allocation.
+        auto candidate = authorizationExperiment_;
+        const auto experiment = candidate.snapshot();
+        const auto& plan = *pending.experiment;
+        const bool sameAttempt = experiment.generation == plan.experimentGeneration && experiment.pendingWrite &&
+            experiment.pendingWrite->writeId == plan.writeId;
+        if (sameAttempt) {
+            AttachedModuleIdentity module;
+            const auto snapshot = ctx.debug.snapshot();
+            const bool exactModule = sameDocument && triageAuthorizationExperimentModule(ctx,snapshot,module) &&
+                ExactAuthorizationExperimentModuleMatch(plan.module,module);
+            if (appliedHere && exactModule) {
+                if (!candidate.confirmWrite(plan,triageAuthorizationExperimentObservation(current,module)))
+                    message = AuthorizationExperimentIssueText(candidate.snapshot().issue);
+                else message.clear();
+            } else {
+                candidate.cancelPendingWrite();
+                if (currentContext && exactModule)
+                    (void)candidate.observePause(triageAuthorizationExperimentObservation(current,module));
+            }
+            static_assert(std::is_nothrow_move_assignable_v<AuthorizationExperiment>);
+            authorizationExperiment_ = std::move(candidate);
+            authorizationExperimentError_ = std::move(message);
+        }
+    } else if (sameDocument) {
+        registerInspection_.complete(pending.draftGeneration,appliedHere,std::move(message));
+        regEditFocus_ = !appliedHere && registerInspection_.row() >= 0;
+    }
+    std::snprintf(registerCommandStatus_.data(),registerCommandStatus_.size(),"%s",status);
+    if (succeeded && sameDocument) ++liveGen_;
+    registerCommand_.reset(); // terminal adoption and live generation are one-shot
+    } catch (const std::bad_alloc&) {
+        // Rendering must not throw or consume the receipt when optional UI
+        // preparation fails. Native effects and repair remain with the owner.
+        std::snprintf(registerCommandStatus_.data(),registerCommandStatus_.size(),"%s",
+            "Register command result is retained; UI update will retry.");
+    }
+}
+
+BinaryViewTab::PendingThreadCommand::~PendingThreadCommand() {
+    if (debugger && id) (void)debugger->cancel(id);
+}
+
+bool BinaryViewTab::submitThreadCommand(AppContext& ctx, const DbgSnapshot& snap, const ThreadInfo& thread,
+    DebugThreadOperation operation, bool follow) {
+    if (threadCommand_) return false;
+    std::unique_ptr<PendingThreadCommand> pending;
+    try { pending = std::make_unique<PendingThreadCommand>(); }
+    catch (const std::bad_alloc&) {
+        std::snprintf(threadCommandStatus_.data(),threadCommandStatus_.size(),"%s",
+            "Thread command refused: pending observation storage is unavailable.");
+        return false;
+    }
+    pending->document = ctx.staticDocumentId();
+    pending->imageGeneration = ctx.staticImageGeneration();
+    pending->imageRevision = ctx.staticBinary().imageRevision();
+    pending->follow = follow;
+    DebugThreadRequest request{{{snap.pid,snap.sessionGeneration},snap.controlEpoch},
+        thread.identity({snap.pid,snap.sessionGeneration}),operation};
+    if (operation == DebugThreadOperation::Select) request.heldStop = snap.heldStopIdentity();
+    if (operation == DebugThreadOperation::Thaw) request.suspensionLease = thread.suspensionLease;
+    const auto admitted = ctx.debug.submit(request);
+    std::snprintf(threadCommandStatus_.data(),threadCommandStatus_.size(),"%s",
+        admitted ? "Thread command pending." : DebugCommandErrorText(admitted.error));
+    if (!admitted) return false;
+    pending->debugger = &ctx.debug; pending->id = admitted.id;
+    threadCommand_ = std::move(pending); return true;
+}
+
+void BinaryViewTab::pumpThreadCommand(AppContext& ctx) {
+    if (!threadCommand_) return;
+    const auto receipt = ctx.debug.observe(threadCommand_->id);
+    if (!receipt.terminal() && receipt.phase != DebugCommandPhase::Expired) return;
+    auto pending = std::move(threadCommand_); // consume terminal adoption once
+    const bool succeeded = receipt.outcome == DebugCommandOutcome::Succeeded;
+    std::snprintf(threadCommandStatus_.data(),threadCommandStatus_.size(),"%s", succeeded ?
+        "Thread command completed." : receipt.phase == DebugCommandPhase::Expired ?
+        "Thread command receipt expired." : DebugCommandErrorText(receipt.error));
+    if (!succeeded || !pending->follow || !receipt.threadResult || !receipt.threadResult->instruction) return;
+    const auto current = ctx.debug.snapshot();
+    const auto& result = *receipt.threadResult;
+    const bool exactThread = std::any_of(current.threads.begin(),current.threads.end(),[&](const auto& row) {
+        return row.identity({current.pid,current.sessionGeneration}) == result.thread;
+    });
+    if (pending->document != ctx.staticDocumentId() ||
+        pending->imageGeneration != ctx.staticImageGeneration() ||
+        pending->imageRevision != ctx.staticBinary().imageRevision() ||
+        !current.pauseIdentity().valid() || !(current.pauseIdentity() == result.pause) || !exactThread) {
+        std::snprintf(threadCommandStatus_.data(),threadCommandStatus_.size(),"%s",
+            "Thread selection completed; its captured instruction is no longer current.");
+        return;
+    }
+    liveNavigate(*result.instruction,result.thread.target);
+}
+
+void BinaryViewTab::pumpLivePatch(AppContext& ctx) {
+    pumpFilePatchRefresh(ctx);
+    if (!livePatchWorkflow_) return;
+    auto& pending = *livePatchWorkflow_;
+    const auto current = ctx.staticDocumentEditTicket();
+    const bool sameImage = current.document == pending.document.document && current.imageGeneration == pending.document.imageGeneration;
+    if (sameImage) ctx.pollStaticLivePatch(*pending.workflow);
+    else pending.workflow->poll(nullptr);
+    const auto& receipt = pending.workflow->receipt();
+    if (!sameImage) { livePatchWorkflow_.reset(); return; }
+    if (pending.workflow->filePublished() && !pending.fileAdopted) {
+        pending.fileAdopted = true;
+        pending.refreshPending = true;
+        livePatchOriginals_.swap(pending.originals); livePatchSetOwners_.swap(pending.owners);
+        livePatchOriginalBytes_ = pending.originalBytes;
+        ++liveGen_;
+        if (pending.popup && patchPopupOutcome_.command == receipt.id) patchPopupOutcome_.staticCommitted = true;
+    }
+    if (pending.refreshPending) {
+        const auto& result = pending.workflow->fileResult();
+        try {
+            if (result.applied()) ctx.notifyDocumentProjectEdited();
+            if (result.patchTransition && result.patchTransition->changedByteCount) invalidatePatchSetImage(ctx,result.patchTransition.get());
+            normalizePatchDestination(ctx.staticProject()); patchCompareValid_ = false; patchSetDiagnostic_.clear();
+            for (auto address : pending.selectedBoundaries) retainPatchedInstructionBoundary(ctx,address);
+            pending.refreshPending = false;
+        } catch (const std::bad_alloc&) {
+            retirePatchPublicationAuthority();
+            patchStatus_.clear();
+            return; // preserve the committed maps and retry presentation next frame
+        }
+        if (result.historyBarrier) {
+            try { ui::Toast(ui::ToastKind::Warn,"Patch applied; its prepared edit exceeded the undo budget, so history was cleared."); }
+            catch (const std::bad_alloc&) { }
         }
     }
+    if (!receipt.terminal() && receipt.phase != DebugCommandPhase::Expired) {
+        patchStatus_ = receipt.phase == DebugCommandPhase::Recovering
+            ? "Patch requires native recovery; original bytes remain owned by the debugger."
+            : receipt.phase == DebugCommandPhase::RollingBack ? "Restoring the native patch; FILE publication was refused or cancelled."
+            : pending.fileAdopted ? "FILE patch published; native completion pending."
+            : "Patch pending native verification; FILE remains unchanged.";
+        if (pending.hotPatch) hotStatus_ = patchStatus_;
+        return;
+    }
+    const bool committed = pending.fileAdopted && receipt.effect == DebugCommandEffect::VerifiedCommitted;
+    if (pending.fileAdopted && !committed && ctx.staticBinary().isMappedImage()) ctx.invalidateStaticDebugImageIdentity();
+    if (pending.popup && patchPopupOutcome_.command == receipt.id) {
+        patchPopupOutcome_.pending = false; patchPopupOutcome_.liveComplete = committed;
+        size_t committedBytes = 0;
+        if (receipt.memoryResult) for (size_t i=0;i<receipt.memoryResult->rowCount;++i)
+            committedBytes += receipt.memoryResult->rows[i].committedBytes;
+        patchPopupOutcome_.liveBytesWritten = committedBytes;
+    }
+    const char* terminalMessage = committed ? "FILE and exact-pause LIVE bytes verified."
+        : receipt.effect == DebugCommandEffect::VerifiedRestored ? "Patch did not publish; owned LIVE bytes verified restored."
+        : receipt.effect == DebugCommandEffect::Unchanged ? "Patch did not publish; LIVE was unchanged."
+        : receipt.effect == DebugCommandEffect::TargetExited ? "Patch target exited; byte restoration is not claimed."
+        : "Patch did not complete; inspect its retained native byte evidence before another edit.";
+    char terminalStatus[384];
+    std::snprintf(terminalStatus,sizeof(terminalStatus),"%s%s%s",committed ? pending.action.c_str() : "",
+        committed ? ": " : "",terminalMessage);
+    const bool save = pending.save && pending.fileAdopted;
+    const bool hotPatch = pending.hotPatch;
+    // The immutable terminal receipt is adopted once before optional messages.
+    // A late status allocation cannot retain this owner or double-count bytes.
+    livePatchWorkflow_.reset();
+    try {
+        patchStatus_ = terminalStatus;
+        if (hotPatch) hotStatus_ = patchStatus_;
+    } catch (const std::bad_alloc&) {
+        patchStatus_.clear(); if (hotPatch) hotStatus_.clear();
+    }
+    try { armPendingStaticBreakpoints(ctx); } catch (const std::bad_alloc&) { }
+    if (save) {
+        try { saveProjectState(ctx); } catch (const std::bad_alloc&) { /* document remains dirty */ }
+    }
+    try { ui::Toast(committed ? ui::ToastKind::Success : ui::ToastKind::Warn,terminalStatus); }
+    catch (const std::bad_alloc&) { }
+}
 
-    ProjectState& project = ctx.staticProject();
-    project.patches.swap(desiredPatches);
-    project.patchSets.swap(desiredSets);
-    normalizePatchDestination(project);
-    patchCompareValid_ = false;
-    patchSetDiagnostic_.clear();
-    ctx.markProjectDirty();
-    if (imageChanged) invalidatePatchSetImage(ctx);
+void BinaryViewTab::pumpFilePatchRefresh(AppContext& ctx) noexcept {
+    if (!filePatchRefresh_) return;
+    auto& pending = *filePatchRefresh_;
+    const auto current = ctx.staticDocumentEditTicket();
+    if (current.document != pending.document.document || current.imageGeneration != pending.document.imageGeneration ||
+        current.imageRevision != pending.document.imageRevision || ctx.staticDecoderConfig() != pending.decoder) {
+        // Old presentation must never label or grant instruction authority to
+        // a replacement image. The original FILE commit remains accepted.
+        filePatchRefresh_.reset();
+        return;
+    }
+    try {
+        if (pending.notify) ctx.notifyDocumentProjectEdited();
+        normalizePatchDestination(ctx.staticProject());
+        patchCompareValid_ = false; patchSetDiagnostic_.clear();
+        if (pending.transition && pending.transition->changedByteCount)
+            invalidatePatchSetImage(ctx,pending.transition.get());
+        for (const auto address : pending.selectedBoundaries) retainPatchedInstructionBoundary(ctx,address);
+        if (!pending.selectedBoundaries.empty()) armPendingStaticBreakpoints(ctx);
+        patchStatus_ = pending.status;
+        if (pending.historyBarrier)
+            ui::Toast(ui::ToastKind::Warn,"Patch applied; the prepared edit exceeded the undo budget, so history was cleared.");
+        if (pending.announce) ui::Toast(pending.warning ? ui::ToastKind::Warn : ui::ToastKind::Success,patchStatus_);
+        filePatchRefresh_.reset();
+    } catch (...) {
+        // No optional postcommit presentation exception can turn acceptance
+        // into refusal or skip retirement. One bounded owner retries later.
+        retirePatchPublicationAuthority();
+        patchStatus_.clear();
+    }
+}
 
-    char status[256];
-    std::snprintf(status, sizeof(status),
+bool BinaryViewTab::commitPatchTransaction(AppContext& ctx, PreparedDocumentPatch&& prepared,
+    const char* action, DocumentLiveImageCommit liveImageCommit,
+    bool exactLiveStateChanged, bool announce, std::vector<uint64_t> selectedBoundaries) {
+    pumpFilePatchRefresh(ctx);
+    if (livePatchWorkflow_ || filePatchRefresh_) { patchStatus_ = "A patch is still pending verification, recovery or display refresh."; return false; }
+    PendingFilePatchRefresh refresh;
+    refresh.decoder = ctx.staticDecoderConfig();
+    refresh.selectedBoundaries = std::move(selectedBoundaries);
+    refresh.announce = announce;
+    const auto result = ctx.commitStaticPatchEdit(std::move(prepared), liveImageCommit);
+    if (!result.accepted()) {
+        patchSetDiagnostic_ = std::string(action) + " refused: " + result.error;
+        patchStatus_ = patchSetDiagnostic_;
+        if (announce) ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
+        return false;
+    }
+    const uint64_t changedBytes = result.patchTransition ? result.patchTransition->changedByteCount : 0;
+    // The remaining mandatory adoption consists only of no-throw moves,
+    // shared ownership and fixed-size formatting. Caller follow-up may now
+    // publish scalar outcomes and prepared maps even if refresh fails.
+    refresh.document = ctx.staticDocumentEditTicket();
+    refresh.transition = result.patchTransition;
+    refresh.notify = result.applied(); refresh.historyBarrier = result.historyBarrier;
+    refresh.warning = frameSnap_ && frameSnap_->attached() && changedBytes && !exactLiveStateChanged;
+    std::snprintf(refresh.status, sizeof(refresh.status),
                   "%s: %llu static byte(s) changed%s.", action,
                   static_cast<unsigned long long>(changedBytes),
                   frameSnap_ && frameSnap_->attached()
@@ -10535,17 +10253,15 @@ bool BinaryViewTab::transitionPatchSetState(
                           ? "; matching exact-session live bytes changed"
                           : "; the live target was not changed"
                       : "");
-    patchStatus_ = status;
-    if (announce)
-        ui::Toast(frameSnap_ && frameSnap_->attached() && imageChanged &&
-                          !exactLiveStateChanged
-                      ? ui::ToastKind::Warn : ui::ToastKind::Success,
-                  patchStatus_);
+    static_assert(std::is_nothrow_move_constructible_v<PendingFilePatchRefresh>);
+    filePatchRefresh_.emplace(std::move(refresh));
+    pumpFilePatchRefresh(ctx);
     return true;
 }
 
 void BinaryViewTab::revertPatchAt(AppContext& ctx, uint64_t va,
                                   size_t exactIndex) {
+    if (livePatchWorkflow_) { patchStatus_ = "A FILE/LIVE patch is still pending verification or recovery."; return; }
     if (ctx.staticProject().patchRecoveryPending) {
         patchStatus_ = "Patch revert refused: saved records were not applied; use Forget record in Patches.";
         ui::Toast(ui::ToastKind::Error, patchStatus_);
@@ -10658,9 +10374,8 @@ void BinaryViewTab::revertPatchAt(AppContext& ctx, uint64_t va,
                 write.rollback.resize(write.desired.size());
                 // The checked writer consumes logical bytes and maintains its
                 // own breakpoint traps. Never capture physical INT3 overlays.
-                if (ctx.debug.readMemoryMaskedForSession(
-                        liveOwner.pid, liveOwner.sessionGeneration, write.runtimeVA,
-                        write.rollback.data(), write.rollback.size()) != write.rollback.size()) {
+                if (ctx.debug.readMemoryMasked(liveOwner, RuntimeVA{write.runtimeVA},
+                    std::span<uint8_t>{write.rollback.data(), write.rollback.size()}) != write.rollback.size()) {
                     patchStatus_ = "Patch revert refused: exact-session live rollback capture was incomplete.";
                     ui::Toast(ui::ToastKind::Error, patchStatus_);
                     return;
@@ -10677,132 +10392,50 @@ void BinaryViewTab::revertPatchAt(AppContext& ctx, uint64_t va,
         }
     }
 
-    size_t attemptedLiveWrites = 0;
-    bool liveWriteComplete = true;
-    for (; attemptedLiveWrites < liveWrites.size(); ++attemptedLiveWrites) {
-        const RevertLiveWrite& write = liveWrites[attemptedLiveWrites];
-        if (ctx.debug.writeMemoryForSession(
-                liveOwner.pid, liveOwner.sessionGeneration, write.runtimeVA,
-                write.desired.data(), write.desired.size()) != write.desired.size()) {
-            ++attemptedLiveWrites; // a short write may still have mutated a prefix
-            liveWriteComplete = false;
-            break;
-        }
-    }
-
-    auto rollbackLive = [&]() {
-        bool complete = true;
-        while (attemptedLiveWrites) {
-            const RevertLiveWrite& write = liveWrites[--attemptedLiveWrites];
-            if (ctx.debug.writeMemoryForSession(
-                    liveOwner.pid, liveOwner.sessionGeneration, write.runtimeVA,
-                    write.rollback.data(), write.rollback.size()) != write.rollback.size())
-                complete = false;
-        }
-        return complete;
-    };
-
-    if (!liveWriteComplete) {
-        const bool rolledBack = rollbackLive();
-        if (!rolledBack && ctx.staticBinary().isMappedImage())
-            ctx.invalidateStaticDebugImageIdentity();
-        patchStatus_ = rolledBack
-            ? "Patch revert failed; the exact-session live writes were rolled back and the patch remains recorded."
-            : "Patch revert failed and live rollback was incomplete; patch authority was retained for recovery.";
-        ui::Toast(rolledBack ? ui::ToastKind::Error : ui::ToastKind::Warn, patchStatus_);
+    auto preparedFile = ctx.prepareStaticPatchEdit(RemoveDocumentPatch{removeIndex}, "Patch revert");
+    if (!preparedFile.ready()) {
+        commitPatchTransaction(ctx, std::move(preparedFile), "Patch revert",
+            DocumentLiveImageCommit::InvalidateMappedIdentity, false, false);
+        patchStatus_ += " No bytes changed; the patch remains recorded.";
+        ui::Toast(ui::ToastKind::Error, patchStatus_);
         return;
     }
-
-    if (!transitionPatchSetState(ctx, std::move(remaining),
-                                 std::move(retainedSets),
-                                 "Patch revert",
-                                 hadLiveOriginal
-                                     ? DocumentLiveImageCommit::PreserveVerifiedIdentity
-                                     : DocumentLiveImageCommit::InvalidateMappedIdentity,
-                                 hadLiveOriginal,
-                                 false)) {
-        // Keep the actual validation/commit failure visible. The old generic
-        // rollback message discarded the only explanation of a refused revert
-        // and even claimed LIVE rollback for a FILE-only action.
-        const bool hadLiveWrites = attemptedLiveWrites != 0;
-        const bool rolledBack = rollbackLive();
-        if (!rolledBack && ctx.staticBinary().isMappedImage())
-            ctx.invalidateStaticDebugImageIdentity();
-        if (hadLiveWrites) {
-            patchStatus_ += rolledBack
-                ? " Exact-session live writes were rolled back; the patch remains recorded."
-                : " Exact-session live rollback was incomplete; patch authority was retained.";
-        } else {
-            patchStatus_ += " No bytes changed; the patch remains recorded.";
+    if (hadLiveOriginal) {
+        if (!liveOriginal->module || capturedPatchModule(revertSnap,liveOriginal->runtimeVA,revSize) != liveOriginal->module) {
+            patchStatus_ = "Patch revert refused: the retained original module incarnation is no longer current.";
+            return;
         }
-        ui::Toast(rolledBack ? ui::ToastKind::Error : ui::ToastKind::Warn, patchStatus_);
-        return;
-    }
-
-    // A retained runtime original proves ownership of the writes, not that the
-    // final composed selection is byte-identical: a surviving static-only
-    // overlap is intentionally not introduced into the process above. Verify
-    // every touched logical span after the static commit before preserving the
-    // mapped module stamp.
-    bool exactLiveSelection = hadLiveOriginal;
-    if (exactLiveSelection) {
-        try {
-            for (const RevertLiveWrite& write : liveWrites) {
-                size_t staticAvailable = 0;
-                const uint8_t* staticBytes =
-                    ctx.staticBinary().ptrFromVA(write.fileVA, staticAvailable);
-                std::vector<uint8_t> observed(write.desired.size());
-                if (!staticBytes || staticAvailable < observed.size() ||
-                    ctx.debug.readMemoryMaskedForSession(
-                        liveOwner.pid, liveOwner.sessionGeneration,
-                        write.runtimeVA, observed.data(), observed.size()) !=
-                        observed.size() ||
-                    !std::equal(observed.begin(), observed.end(), staticBytes)) {
-                    exactLiveSelection = false;
-                    break;
-                }
+        // Compose the future FILE span from its pristine original and the
+        // prepared selection. LIVE can intentionally retain a different
+        // relocated original or exclude static-only survivors.
+        auto expectedFile = it->orig;
+        if (const auto& transition = preparedFile.preview().patchTransition) {
+            for (size_t index : transition->desiredPlan.activePatchIndices) {
+                if (index >= remaining.size()) { patchStatus_ = "Patch revert refused: prepared selection changed."; return; }
+                const auto& patch = remaining[index];
+                const uint64_t begin = (std::max)(fileVA,patch.address);
+                const uint64_t end = (std::min)(fileVA + revSize,patch.address + patch.bytes.size());
+                if (begin < end) std::copy_n(patch.bytes.begin() + static_cast<size_t>(begin-patch.address),
+                    static_cast<size_t>(end-begin),expectedFile.begin()+static_cast<size_t>(begin-fileVA));
             }
-        } catch (const std::bad_alloc&) {
-            exactLiveSelection = false;
-        } catch (const std::length_error&) {
-            exactLiveSelection = false;
         }
+        auto originals = livePatchOriginals_; auto owners = livePatchSetOwners_;
+        originals.erase(fileVA); owners.erase(fileVA);
+        std::vector<DebugMemoryWriteSpan> writes;
+        bool exactMirror = true;
+        for (auto& write : liveWrites) {
+            exactMirror &= write.desired == expectedFile;
+            writes.push_back({RuntimeVA{write.runtimeVA},std::move(write.desired),true,std::move(write.rollback),liveOriginal->module});
+        }
+        (void)queueLivePatch(ctx,revertSnap,std::move(preparedFile),std::move(writes),std::move(originals),
+            std::move(owners),{},"Patch revert",false,false,false,exactMirror);
+        return;
     }
-    if (hadLiveOriginal && !exactLiveSelection &&
-        ctx.staticBinary().isMappedImage())
-        ctx.invalidateStaticDebugImageIdentity();
-
-    if (auto liveIt = livePatchOriginals_.find(fileVA);
-        hadLiveOriginal && liveIt != livePatchOriginals_.end()) {
-        const size_t released = liveIt->second.bytes.size();
-        livePatchOriginalBytes_ = released <= livePatchOriginalBytes_
-            ? livePatchOriginalBytes_ - released : 0;
-        livePatchOriginals_.erase(liveIt);
-        livePatchSetOwners_.erase(fileVA);
-    }
-
-    ++liveGen_;   // a live byte may have changed: invalidate the cached live decode
-    char tm[256];
-    ui::ToastKind toastKind = ui::ToastKind::Info;
-    if (!revertSnap.attached()) {
-        std::snprintf(tm, sizeof(tm), "Reverted static patch at 0x%llX.",
-                      (unsigned long long)fileVA);
-    } else if (!hadLiveOriginal) {
-        toastKind = ui::ToastKind::Warn;
-        std::snprintf(tm, sizeof(tm),
-                      "Static patch reverted at 0x%llX; live target unchanged (no matching session original).",
-                      (unsigned long long)fileVA);
-    } else if (!exactLiveSelection) {
-        toastKind = ui::ToastKind::Warn;
-        std::snprintf(tm, sizeof(tm),
-                      "Static patch reverted at 0x%llX, but exact live/static byte identity could not be verified; capture a fresh live image before static-to-runtime actions.",
-                      (unsigned long long)fileVA);
-    } else {
-        std::snprintf(tm, sizeof(tm), "Reverted static and live patch at 0x%llX.",
-                      (unsigned long long)fileVA);
-    }
-    patchStatus_ = tm;
-    ui::Toast(toastKind, patchStatus_);
+    std::string acceptedStatus = "Static patch reverted; the live target was unchanged (no matching session original).";
+    if (!commitPatchTransaction(ctx,std::move(preparedFile),"Static patch reverted",
+            DocumentLiveImageCommit::InvalidateMappedIdentity,false,false)) return;
+    patchStatus_.swap(acceptedStatus);
+    try { ui::Toast(ui::ToastKind::Info,patchStatus_); } catch (const std::bad_alloc&) { }
 }
 
 // Run the static function analysis (entry point + exports + prologue scan +
@@ -10810,6 +10443,7 @@ void BinaryViewTab::revertPatchAt(AppContext& ctx, uint64_t va,
 // Shared by the "Analyze" buttons and the auto-analysis on binary load.
 void BinaryViewTab::analyzeFunctions(AppContext& ctx) {
     if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) return;
+    retireLibraryCodeNames(ctx);
     // The ordinary dirty path owns discovery, code/data classification, and
     // authoritative override application on the analysis pool. This also keeps
     // the explicit Analyze action from running a whole-image scan in render().
@@ -10825,13 +10459,16 @@ void BinaryViewTab::analyzeFunctions(AppContext& ctx) {
 // so the side panel can colour them; they are recomputed each analyze and never
 // persisted (user renames still win and are saved separately). See FunctionNamer.
 void BinaryViewTab::guessFunctionNames(AppContext& ctx) {
-    guessReason_.clear();
-    for (auto& f : functions_) f.guessed = false;
+    nameEvidence_.clear();
+    for (auto& f : functions_)
+        if (!f.libraryMatched) { f.guessed = false; guessReason_.erase(f.address); }
     if (!guessNames_ || !ctx.staticBinary().loaded() || !ctx.staticDisassembler() || functions_.empty()) return;
 
     std::vector<NamerInput> in;
     in.reserve(functions_.size());
-    for (auto& f : functions_) in.push_back({ f.address, f.size, f.isExport, f.name });
+    for (auto& f : functions_)
+        in.push_back({ f.address, f.size, f.isExport || f.libraryMatched, f.name,
+                       f.ownershipTruncated || f.chunks.size() > 1 });
 
     // Imports: an IAT-slot / import-target VA -> "dll.func". Restricted to the
     // import map so the guesser never recurses into the sub_ names we're replacing.
@@ -10858,6 +10495,9 @@ void BinaryViewTab::guessFunctionNames(AppContext& ctx) {
 
     int n = 0;
     for (size_t i = 0; i < functions_.size() && i < guesses.size(); ++i) {
+        if (guesses[i].evidence.sampledInstructionCount ||
+            !guesses[i].evidence.observations.empty())
+            nameEvidence_[functions_[i].address] = std::move(guesses[i].evidence);
         if (!guesses[i].guessed) continue;
         functions_[i].name    = guesses[i].name;
         functions_[i].guessed = true;
@@ -10872,31 +10512,53 @@ void BinaryViewTab::guessFunctionNames(AppContext& ctx) {
     symCacheFile_.clear(); symCacheLive_.clear(); // resolved names changed
 }
 
-// Function containing `addr` (greatest function start <= addr), by binary search
-// over a lazily-built sorted index. Replaces the per-frame linear scans of
-// functions_ in symbolFor / the status bar / the live views. Returns nullptr when
-// there is no function at or before the address.
+void BinaryViewTab::rebuildFunctionIndexes() {
+    if (!funcIndexDirty_) return;
+    funcIndex_.clear();
+    funcIndex_.reserve(functions_.size());
+    funcOwnershipIndex_.clear();
+    size_t ownershipRangeCount = functions_.size(); // explicit entry singleton
+    for (const Func& function : functions_)
+        ownershipRangeCount += function.chunks.empty() ? 1 : function.chunks.size();
+    funcOwnershipIndex_.reserve(ownershipRangeCount);
+
+    for (size_t i = 0; i < functions_.size(); ++i) {
+        const Func& function = functions_[i];
+        funcIndex_.push_back({function.address, static_cast<int>(i)});
+        // Func::contains treats the exact entry as owned even when discovery
+        // supplied only distant chunks, so preserve that one-byte authority.
+        funcOwnershipIndex_.add(i, function.address, function.address, 1);
+        if (function.chunks.empty()) {
+            funcOwnershipIndex_.add(i, function.address,
+                                    function.address, function.size);
+        } else {
+            for (const FunctionChunk& chunk : function.chunks)
+                funcOwnershipIndex_.add(i, function.address,
+                                        chunk.address, chunk.size);
+        }
+    }
+    std::sort(funcIndex_.begin(), funcIndex_.end());
+    funcOwnershipIndex_.finalize();
+    funcIndexDirty_ = false;
+}
+
+// Function containing `addr`, resolved against exact owned chunks. The interval
+// index keeps ordinary lookups logarithmic while still finding a cold chunk below
+// its logical function entry. Returns nullptr when no function owns the address.
+const BinaryViewTab::Func* BinaryViewTab::funcAt(uint64_t address) {
+    rebuildFunctionIndexes();
+    auto it = std::upper_bound(funcIndex_.begin(), funcIndex_.end(), address,
+        [](uint64_t value, const auto& row) { return value < row.first; });
+    return it != funcIndex_.begin() && std::prev(it)->first == address
+        ? &functions_[static_cast<size_t>(std::prev(it)->second)] : nullptr;
+}
+
 const BinaryViewTab::Func* BinaryViewTab::funcContaining(uint64_t addr) {
     if (functions_.empty()) return nullptr;
-    if (funcIndexDirty_) {
-        funcIndex_.clear();
-        funcIndex_.reserve(functions_.size());
-        for (int i = 0; i < (int)functions_.size(); ++i) funcIndex_.push_back({ functions_[i].address, i });
-        std::sort(funcIndex_.begin(), funcIndex_.end());
-        funcIndexDirty_ = false;
-    }
-    // upper_bound on the address key -> first start strictly greater than addr; the
-    // element before it is the greatest start <= addr.
-    auto it = std::upper_bound(funcIndex_.begin(), funcIndex_.end(),
-                               std::make_pair(addr, 0),
-                               [](const std::pair<uint64_t,int>& a, const std::pair<uint64_t,int>& b) {
-                                   return a.first < b.first;
-                               });
-    while (it != funcIndex_.begin()) {
-        --it;
-        const Func& candidate = functions_[(size_t)it->second];
-        if (candidate.contains(addr)) return &candidate;
-    }
+    rebuildFunctionIndexes();
+    const size_t owner = funcOwnershipIndex_.owner(addr);
+    if (owner < functions_.size() && functions_[owner].contains(addr))
+        return &functions_[owner];
     return nullptr;
 }
 
@@ -10905,34 +10567,36 @@ const BinaryViewTab::Func* BinaryViewTab::funcContaining(uint64_t addr) {
 // Live mode (stringsLive_) walks the attached process's committed memory and uses
 // the region base + offset directly. Usage is cross-referenced via "Find references".
 void BinaryViewTab::queueStringActionDependencies(AppContext& ctx, uint32_t kinds) {
-    ctx.staticAnalysis().requestBulk(&ctx.staticBinary(), ctx.staticDecoderConfig(), kinds,
-        guessNames_, stringTrace_.epoch, 0, 0, 0, false, {}, {}, 0,
-        projectOverridesSnapshot(ctx.staticProject()), projectPatchDigest(ctx.staticProject()));
+    ctx.staticAnalysis().requestAnalysis({.source = {.binary = &ctx.staticBinary(), .decoder = ctx.staticDecoderConfig(), .epoch = stringTrace_.epoch, .guessNames = guessNames_, .authority = projectOverridesSnapshot(ctx.staticProject()), .orderedPatchDigest = projectPatchDigest(ctx.staticProject())}, .passes = kinds});
 }
 
 void BinaryViewTab::scanStrings(AppContext& ctx) {
     // A scan produces a new string-row topology. Give it a unique layout token
     // so an older concurrent listing-only result cannot bind stale indices after
     // this request publishes its replacement strings.
-    ++listingLayoutRevision_;
-    if (!listingLayoutRevision_) ++listingLayoutRevision_;
+    listingTopology_.advanceLayout();
+    if (!listingTopology_.removeStringRows(listingTopologyOwner(ctx), listingAuthoritativeRoots(ctx))) {
+        listingTopology_.acknowledgeBuild(listingSig(ctx));
+        ui::Toast(ui::ToastKind::Warn, listingTopology_.diagnostic());
+        return;
+    }
     strings_.clear();
     ++stringsGen_;
     stringsScanned_ = false;
     stringsScanning_ = false;
     stringsTruncated_ = false;
+    stringsCoverageIncomplete_ = false;
+    stringsLiveStatus_.clear();
     stringsToken_ = 0; // any older live result can no longer match
+    stringsLiveOwner_ = {};
 
     // Existing code/divider rows remain useful while the worker scans, but every
     // string row indexes the old strings_ vector. Remove only those rows and stamp
     // the new signature so the render thread never falls back to a decode sweep.
-    listRows_.erase(std::remove_if(listRows_.begin(), listRows_.end(),
-                    [](const ListRow& r) { return r.strData; }), listRows_.end());
     std::vector<Strng>().swap(retainedListingStrings_);
     listingUsesRetainedStrings_ = false;
-    resetListingVirtualIndex(ctx, false);
-    listBuilt_ = true;
-    listSig_ = listingSig(ctx);
+    finishListingTopologyWork(ctx);
+    listingTopology_.acknowledgeBuild(listingSig(ctx));
 
     if (stringsLive_) {
         // LIVE: scan the attached process's module images OFF the render thread (reading
@@ -10942,6 +10606,7 @@ void BinaryViewTab::scanStrings(AppContext& ctx) {
         const DbgSnapshot& snap = *frameSnap_;
         stringsScanLive_ = true;
         if (!snap.attached()) return;
+        stringsLiveOwner_ = {snap.pid, snap.sessionGeneration};
         ProcessManager pm;
         std::vector<ModuleInfo> mods = pm.modules(snap.pid);
         const uint64_t mainBase = liveMainBase(ctx);
@@ -10954,7 +10619,9 @@ void BinaryViewTab::scanStrings(AppContext& ctx) {
         for (const auto& m : mods) if (m.size) ranges.push_back({ m.base, (uint64_t)m.size });
         MemReader reader = [dbg = &ctx.debug, pid = snap.pid,
                             generation = snap.sessionGeneration](uint64_t va, void* out, size_t n) {
-            return dbg->readMemoryMaskedForSession(pid, generation, va, out, n);
+            if (!out && n) return size_t{0};
+            return dbg->readMemoryMasked(DebugTargetIdentity{pid, generation}, RuntimeVA{va},
+                std::span<uint8_t>{reinterpret_cast<uint8_t*>(out), n});
         };
         stringsScanning_ = true;
         stringsToken_ = ctx.livescan.requestStrings(std::move(ranges), std::move(reader), ctx.livescan.epoch());
@@ -10967,12 +10634,40 @@ void BinaryViewTab::scanStrings(AppContext& ctx) {
     stringsScanLive_ = false;
     if (!ctx.staticBinary().loaded()) return;
     stringsScanning_ = true;
-    ctx.staticAnalysis().requestBulkWithListing(&ctx.staticBinary(), ctx.staticDecoderConfig(),
-                                        K_Strings | K_Listing, guessNames_, ctx.staticAnalysis().epoch(),
-                                        listingLayoutSnapshot(), listingLayoutRevision_,
-                                        {}, 0, codeDataMap_,
-                                        projectOverridesSnapshot(ctx.staticProject()),
-                                        projectPatchDigest(ctx.staticProject()));
+    ctx.staticAnalysis().requestImageAnalysis({
+        .source = {.binary = &ctx.staticBinary(), .decoder = ctx.staticDecoderConfig(),
+            .epoch = ctx.staticAnalysis().epoch(), .guessNames = guessNames_,
+            .authority = projectOverridesSnapshot(ctx.staticProject()),
+            .orderedPatchDigest = projectPatchDigest(ctx.staticProject())},
+        .passes = K_Strings | K_Listing,
+        .listing = {.layout = listingLayoutSnapshot(), .codeData = codeDataMap_,
+            .revision = listingTopology_.layoutRevision()}});
+}
+
+void BinaryViewTab::searchStringBytes(AppContext& ctx, bool wide) {
+    SigPattern pattern;
+    std::string error;
+    if (!makeLiveSearchPattern(strFilter_, wide ? 1 : 0, pattern, error)) {
+        ui::Toast(ui::ToastKind::Warn, error);
+        return;
+    }
+    // Use the existing owned-input worker and result navigation. The query is
+    // literal and independent of the inventory's count and preview limits.
+    static constexpr char digits[] = "0123456789ABCDEF";
+    std::string signature;
+    signature.reserve(pattern.bytes.size() * 3);
+    for (uint8_t byte : pattern.bytes) {
+        if (!signature.empty()) signature.push_back(' ');
+        signature.push_back(digits[byte >> 4]);
+        signature.push_back(digits[byte & 15]);
+    }
+    if (stringsLive_) {
+        if (!frameSnap_) return;
+        handoffLiveSignature(ctx, std::move(signature),
+            {frameSnap_->pid, frameSnap_->sessionGeneration});
+    } else if (ctx.staticBinary().loaded()) {
+        handoffStaticSignature(ctx, std::move(signature));
+    }
 }
 
 void BinaryViewTab::invalidateArchitectureAnalysis(AppContext& ctx) {
@@ -10982,16 +10677,17 @@ void BinaryViewTab::invalidateArchitectureAnalysis(AppContext& ctx) {
     patchRefresh_.reset();
     cancelTraceSeedPlan(ctx, true);
     ctx.staticCodeExport().cancel();
-    functions_.clear(); guessReason_.clear(); fnSummary_.clear();
+    functions_.clear(); guessReason_.clear(); nameEvidence_.clear(); fnSummary_.clear();
     codeDataMap_.reset();
     ++functionsGen_; funcIndex_.clear(); funcIndexDirty_ = true;
     invalidateNameDependentCaches();
-    listRows_.clear(); listingCodeBytes_ = listingCodePages_ = 0;
+    listingTopology_.clear(listingTopologyOwner(ctx));
+        std::vector<Strng>().swap(retainedListingStrings_); listingUsesRetainedStrings_ = false;
     std::vector<Strng>().swap(retainedListingStrings_); listingUsesRetainedStrings_ = false;
-    listBuilt_ = true; listSig_ = listingSig(ctx);
-    listingBoundaryAuthority_.clear();
-    listingSelectedInstructions_.clear(); listingSelectedBytes_ = 0;
-    listingCursorInstruction_ = {}; patchInstructionRecords_.clear();
+    listingTopology_.acknowledgeBuild(listingSig(ctx));
+    listingInstructions_.clear();
+    listingInstructions_.bindScope(listingInstructionScope(ctx));
+    patchInstructionRecords_.clear();
     resetListingVirtualIndex(ctx, true);
     asmWindowKey_ = asmWindowCursor_ = ~0ull;
     asmWindowInsns_.clear(); asmWindowFuncSet_.clear();
@@ -11006,12 +10702,12 @@ void BinaryViewTab::invalidateArchitectureAnalysis(AppContext& ctx) {
     cfgView_ = {}; cfgViewNeedsCenter_ = true; cfgViewCursorValid_ = false;
     cfgDragBlock_ = -1; cfgPanActive_ = false;
     algos_.clear(); algosScanned_ = false; algoSel_ = -1;
-    annLru_.clear(); annSig_ = ~0ull;
-    jvmAnnLru_.clear(); jvmAnnSig_ = ~0ull;
+    annLru_.clear(); annSig_ = {};
+    jvmAnnLru_.clear(); jvmAnnSig_ = {};
     textHits_.clear(); textStatus_.clear(); textSearchActive_ = false;
     bumpInvestigationSerial(investigationTextResultsSerial_);
     textSearchSpans_.clear(); textSearchLiveBuffer_.clear();
-    synth_ = {}; synthHave_ = synthPending_ = false;
+    synth_ = {}; synthHave_ = synthPending_ = false; synthSource_ = {}; synthStatus_.clear();
     pathTree_ = {}; pathHave_ = pathPending_ = false; pathStatus_.clear();
     functionsDirty_ = true;
 }
@@ -11021,6 +10717,10 @@ bool BinaryViewTab::documentMatches(const AppContext& ctx) const {
 }
 
 void BinaryViewTab::retireUnloadedImage(AppContext& ctx) {
+    filePatchRefresh_.reset();
+    livePatchWorkflow_.reset();
+    stackWrite_.reset();
+    threadCommand_.reset(); registerCommand_.reset(); stackEdit_.reset();
     pendingGoto_ = {}; gotoStatus_.clear();
     ++investigationImageSerial_;
     if (!investigationImageSerial_) ++investigationImageSerial_;
@@ -11041,29 +10741,31 @@ void BinaryViewTab::retireUnloadedImage(AppContext& ctx) {
     retireUnavailableDecompOwnership();
 
     projectLoaded_ = false;
-    projectDirty_ = false;
+    listingLayoutDirty_ = false;
+    projectCheckpointError_ = nullptr;
+    bookmarksDirty_ = false;
+    watchGeneration_ = ~uint64_t{0}; watchEditTicket_ = {};
+    watchObservations_.reset();
+    breakpointGeneration_ = ~uint64_t{0}; breakpointEditTicket_ = {};
+    nativeBreakpointIntents_.clear(); nativeBreakpointIntentIndex_.clear(); nativeBreakpointIntentNotice_ = nullptr;
+    ctx.clearStaticProjectHistory();
     livePatchOriginals_.clear(); livePatchSetOwners_.clear(); livePatchOriginalBytes_ = 0;
     staticCursorVA_ = 0; staticCursorValid_ = false;
     if (mainView_ != 4) { cursorVA_ = 0; cursorValid_ = false; cursorLive_ = false; }
     comments_.clear(); names_.clear(); bookmarks_.clear(); breakpoints_.clear(); disabledBreakpoints_.clear();
-    listingBoundaryAuthority_.clear();
-    listingSelectedInstructions_.clear(); listingSelectedBytes_ = 0;
-    listingCursorInstruction_ = {}; patchInstructionRecords_.clear();
+    listingInstructions_.clear();
+    listingInstructions_.bindScope(listingInstructionScope(ctx));
+    patchInstructionRecords_.clear();
     condBuf_.clear(); everyNBuf_.clear(); watches_.clear();
     watchProgs_.clear(); watchOk_.clear();
-    functions_.clear(); guessReason_.clear(); fnSummary_.clear(); ++functionsGen_;
+    functions_.clear(); guessReason_.clear(); nameEvidence_.clear(); fnSummary_.clear(); ++functionsGen_;
+    funcIndex_.clear(); funcOwnershipIndex_.clear(); funcIndexDirty_ = true;
     strings_.clear(); ++stringsGen_;
     stringsAutoPid_ = 0; stringsAutoSessionGeneration_ = 0;
     std::vector<Strng>().swap(retainedListingStrings_); listingUsesRetainedStrings_ = false;
     codeDataMap_.reset();
     xrefIndex_.clear(); xrefIndexSig_ = xrefRequestedSig_ = ~0ull;
-    listRows_.clear(); listingCodeBytes_ = listingCodePages_ = 0; listBuilt_ = false;
-    ++listingTopologyGeneration_;
-    if (!listingTopologyGeneration_) ++listingTopologyGeneration_;
-    listingTopologyPending_ = false;
-    codePagePrefixPending_.clear();
-    listingViewportAnchorValid_ = false;
-    listingAnchorPending_ = false;
+    listingTopology_.clear(listingTopologyOwner(ctx), false);
     asmWindowBrowseValid_ = false; asmWindowPanScrollValid_ = false;
     importMap_.clear();
     searchHits_.clear(); textHits_.clear();
@@ -11076,12 +10778,14 @@ void BinaryViewTab::retireUnloadedImage(AppContext& ctx) {
     textSearchImageRevision_ = textSearchImageSerial_ = 0;
     symbolIndex_.clear(); gotoMatches_.clear(); symbolIndexSig_ = ~0ull;
     symCacheFile_.clear(); symCacheLive_.clear(); symbols_.reset(); symbolContextValid_ = false;
+    clearStaticFunctionSymbols();
     analysisIsaSig_ = ~0ull;
     authorizationExperiment_.reset();
     authorizationExperimentError_.clear();
 }
 
 void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
+    livePatchWorkflow_.reset();
     // An inactive child may miss both detach and reattach edges. When it becomes
     // active in a newer debugger generation, discard only that child's LIVE
     // projections before treating the current snapshot as a fresh attach. The
@@ -11107,31 +10811,26 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
         condPopupLive_ = false;
         condPopupPid_ = 0; condPopupSessionGeneration_ = 0;
     }
-    regEditIdx_ = -1; regEditFocus_ = false; focusRegistersTab_ = false;
-    regEditOwner_ = {}; regEditTid_ = 0; regEditRip_ = 0;
-    regEditStatus_.clear(); regEditStatusError_ = false;
-    stackEditAddr_ = 0; stackEditFocus_ = false;
-    regsAtLastStop_ = {}; regsAtPrevStop_ = {};
-    modExports_.clear();
+    registerCommand_.reset();
+    registerInspection_.reset(); regEditFocus_ = false; focusRegistersTab_ = false;
+    stackEdit_.reset(); stackEditFocus_ = false; stackWrite_.reset(); stackWriteStatus_.clear();
+    liveExports_.retire();
     liveModules_.clear(); liveModulesPid_ = 0;
     liveMainBase_ = 0; liveMainBasePid_ = 0;
     symbolLiveModulesSig_ = ~0ull;
-    liveInsns_.clear(); liveIdxOf_.clear(); liveFuncSet_.clear(); liveBuf_.clear();
-    liveDecodeBoundaries_.clear();
-    liveCacheSig_ = ~0ull; liveCacheStart_ = 0; liveCacheFocusVA_ = 0; ++liveGen_;
+    liveListing_.retire();liveListingAnchor_.retire();liveListingDividers_.retire();
+    liveListingIntentValid_=false;liveFuncSet_.clear();++liveGen_;
     liveBrowseValid_ = false; liveBrowseVA_ = 0;
     liveBrowseRefillDirection_ = 0;
     liveWindowPanScrollValid_ = false;
     liveWindowScrollSettleFrames_ = 0;
     liveWindowScrollSampleValid_ = false;
     followLiveRip_ = true;
-    ptrDescCache_.clear(); strCmtCache_.clear();
-    ptrDescCacheKey_ = strCmtCacheKey_ = 0;
-    pseudoVA_ = 0; pseudoText_.clear();
+    liveTextInspection_.reset();
+    retireLivePseudocode();
     callStack_.clear(); callStackCacheValid_ = false; callStackReal_ = false;
     callStackStop_ = {}; callStackStatus_.clear(); callStackScanRequested_ = false;
     lastScrolledRip_ = 0; lastScrolledRipValid_ = false;
-    lastStopRip_ = 0; haveTwoStops_ = false;
     ctx.livescan.cancelPattern(liveFindPatternToken_);
     ctx.livescan.cancelPattern(byteSearchLiveToken_);
     liveFindHits_.clear(); liveFindStatus_.clear(); openFindPopup_ = false;
@@ -11155,7 +10854,7 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
         textSearchTotal_ = 0; textSearchUnreadable_ = 0;
         textSearchImageRevision_ = textSearchImageSerial_ = 0;
         textSearchIsaSig_ = 0;
-        textSearchSessionGeneration_ = 0; textSearchPid_ = 0;
+        textSearchTarget_.sessionGeneration = 0; textSearchTarget_.pid = 0;
         textHitsLive_ = false;
         bumpInvestigationSerial(investigationTextResultsSerial_);
     }
@@ -11163,6 +10862,8 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
         strings_.clear(); ++stringsGen_;
         stringsScanned_ = false; stringsScanning_ = false;
         stringsTruncated_ = false;
+        stringsCoverageIncomplete_ = false;
+        stringsLiveStatus_.clear();
         stringsToken_ = 0;
     }
     if (stringsScanLive_) stringsScanning_ = false;
@@ -11188,6 +10889,8 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
 
     if (navigation_) navigation_->retireLiveLocations();
     retainedLiveCursorValid_ = false;
+    retainedLiveCursorOwner_ = {};
+    stringsLiveOwner_ = {};
     if (pendingGoto_.active && pendingGoto_.live) {
         pendingGoto_ = {};
         gotoStatus_ = "Symbol navigation retired because the debugger session changed.";
@@ -11213,17 +10916,24 @@ bool BinaryViewTab::synchronizeDocumentImage(AppContext& ctx) {
     const uint64_t generation = ctx.staticImageGeneration();
     const bool changed = !observedImageGenerationValid_ ||
                          observedImageGeneration_ != generation;
-    observedImageGeneration_ = generation;
-    observedImageGenerationValid_ = true;
-
     // Compatibility consumption for callers which still raise the old global
     // edge. It is deliberately not an identity input: DocumentContext's exact
     // image generation is the sole reload authority.
+    if (!changed) { ctx.binaryJustLoaded = false; return true; }
+    try {
+        if (ctx.staticBinary().loaded()) onBinaryLoaded(ctx);
+        else                             retireUnloadedImage(ctx);
+    } catch (const std::bad_alloc&) {
+        // Partial presentation refresh cannot authorize a checkpoint or consume
+        // the image edge. A later frame retries the same exact owner.
+        projectLoaded_ = false;
+        observedImageGenerationValid_ = false;
+        projectCheckpointError_ = "The document view could not be loaded: insufficient memory. Retry to keep its saved state.";
+        return false;
+    }
+    observedImageGeneration_ = generation;
+    observedImageGenerationValid_ = true;
     ctx.binaryJustLoaded = false;
-    if (!changed) return true;
-
-    if (ctx.staticBinary().loaded()) onBinaryLoaded(ctx);
-    else                             retireUnloadedImage(ctx);
     return true;
 }
 
@@ -11238,7 +10948,7 @@ BinaryViewTab::paletteSymbols(AppContext& ctx) {
 bool BinaryViewTab::prepareDocumentTransition(AppContext& ctx, bool closing,
                                               std::string& error) {
     error.clear();
-    if (closing && typeDraftDirty_) {
+    if (closing && hasUnsavedTypeDraft()) {
         ctx.setTypeDraftPending(documentId_, true);
         error = "Save or discard the unsaved Types draft before closing this document.";
         return false;
@@ -11258,6 +10968,10 @@ bool BinaryViewTab::prepareDocumentTransition(AppContext& ctx, bool closing,
     // otherwise safe document transition.
     const DbgSnapshot transitionDebug = ctx.debug.snapshot();
     updateAuthorizationExperiment(ctx, transitionDebug);
+    if (registerCommand_ && registerCommand_->experiment) {
+        error = "Wait for the Authorization Trail register command and any required repair before switching or closing this document.";
+        return false;
+    }
     const AuthorizationExperimentSnapshot experiment =
         authorizationExperiment_.snapshot();
     if (experiment.state ==
@@ -11270,17 +10984,30 @@ bool BinaryViewTab::prepareDocumentTransition(AppContext& ctx, bool closing,
         return false;
     }
 
-    saveProjectState(ctx);
+    if (!saveProjectState(ctx)) {
+        error = projectCheckpointError_ ? projectCheckpointError_ : "The outgoing view could not be saved.";
+        return false;
+    }
+    pumpLivePatch(ctx);
+    livePatchWorkflow_.reset();
+    stackWrite_.reset();
+    threadCommand_.reset(); registerCommand_.reset(); stackEdit_.reset();
     pendingGoto_ = {}; // a deferred lookup must never jump after a document switch
-    if (closing) symbols_.cancelAndWaitIdle();
+    liveExports_.retire();
+    if (closing) { symbols_.cancelAndWaitIdle(); liveExports_.close(); }
     return true;
 }
 
 void BinaryViewTab::retireDocument(AppContext& ctx) {
+    filePatchRefresh_.reset();
+    livePatchWorkflow_.reset();
+    stackWrite_.reset();
+    threadCommand_.reset(); registerCommand_.reset(); stackEdit_.reset();
     // SymbolService may be resolving against this document's image path. Join it
     // explicitly before DocumentManager is allowed to release the Core owner.
     // The service remains restartable if the surrounding close later fails.
     symbols_.cancelAndWaitIdle();
+    liveExports_.close();
     ctx.livescan.cancelPattern(liveFindPatternToken_);
     ctx.livescan.cancelPattern(byteSearchLiveToken_);
     liveFindPatternToken_ = 0;
@@ -11432,13 +11159,14 @@ void BinaryViewTab::advanceInvestigationSnapshot(
             const size_t end = std::min<size_t>(functions_.size(), 50000);
             while (investigationCollectIndex_ < end && canCopy()) {
                 const Func& function = functions_[investigationCollectIndex_++];
-                auto renamed = ctx.staticProject().names.find(function.address);
-                std::string name = renamed != ctx.staticProject().names.end()
-                                 ? renamed->second : function.name;
+                std::string name = functionDisplayName(function.address,
+                                                       function.name);
                 if (name.empty()) name = "sub_" + investigationHex(function.address);
                 std::string evidence = function.analystDefined
                     ? "authoritative analyst-defined function"
-                    : function.guessed ? "heuristic function name" : "discovered function";
+                    : staticFunctionNames_.contains(function.address)
+                        ? "exact PDB function symbol"
+                        : function.guessed ? "heuristic function name" : "discovered function";
                 investigationCollecting_->functions.push_back({
                     location(true, function.address, currentIdentity),
                     investigationText(name), investigationText(function.prototype), evidence });
@@ -11538,13 +11266,16 @@ void BinaryViewTab::advanceInvestigationSnapshot(
             }
             const size_t end = std::min<size_t>(searchHits_.size(), 50000);
             while (investigationCollectIndex_ < end && canCopy()) {
-                const uint64_t hit = searchHits_[investigationCollectIndex_++];
+                const ByteSearchHit& hit = searchHits_[investigationCollectIndex_++];
                 investigationCollecting_->byteResults.push_back({
-                    location(true, hit, liveResult ? InvestigationIdentity::Live
-                                                   : InvestigationIdentity::File),
+                    location(hit.hasVA, hit.address, liveResult ? InvestigationIdentity::Live
+                                                              : InvestigationIdentity::File),
                     investigationText(byteSearchResultQuery_.empty()
                                       ? "byte-pattern hit" : byteSearchResultQuery_),
-                    "byte-pattern search result at " + investigationHex(hit) });
+                    std::string(hit.hasVA ? "byte-pattern search result at "
+                                         : "byte-pattern search result at file offset ") +
+                        investigationHex(hit.hasVA ? hit.address : hit.fileOffset),
+                    hit.fileOffset, !liveResult && hit.hasFileOffset });
                 ++copied;
             }
             if (investigationCollectIndex_ >= end)
@@ -11553,12 +11284,7 @@ void BinaryViewTab::advanceInvestigationSnapshot(
             continue;
         }
         case InvestigationCollectPhase::TextResults: {
-            const bool resultOwnerCurrent = textHitsLive_
-                ? attached && textSearchPid_ == debugSnapshot->pid &&
-                  textSearchSessionGeneration_ == debugSnapshot->sessionGeneration
-                : fileReady && textSearchImageSerial_ == investigationImageSerial_ &&
-                  textSearchImageRevision_ == ctx.staticBinary().imageRevision() &&
-                  textSearchIsaSig_ == AnalysisIsaSignature(ctx.staticDecoderConfig());
+            const bool resultOwnerCurrent = currentTextSearch(ctx);
             if (!resultOwnerCurrent) {
                 nextPhase(InvestigationCollectPhase::Xrefs); continue;
             }
@@ -12133,12 +11859,16 @@ void BinaryViewTab::advanceInvestigationSnapshot(
 // section, clears state tied to the previous binary, and runs a first analysis
 // so functions / names / references are ready immediately.
 void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
+    filePatchRefresh_.reset();
+    livePatchWorkflow_.reset();
+    stackWrite_.reset();
+    threadCommand_.reset(); registerCommand_.reset(); stackEdit_.reset();
     // Analyst-selected instruction starts belong to one exact image/ISA. Saved
     // breakpoint intent is validated only after restoring the final patch image.
     patchRefresh_.reset();
-    listingBoundaryAuthority_.clear();
-    listingSelectedInstructions_.clear(); listingSelectedBytes_ = 0;
-    listingCursorInstruction_ = {}; patchInstructionRecords_.clear();
+    listingInstructions_.clear();
+    listingInstructions_.bindScope(listingInstructionScope(ctx));
+    patchInstructionRecords_.clear();
     if (!ctx.staticBinary().loaded()) return;
     ++investigationImageSerial_;
     if (!investigationImageSerial_) ++investigationImageSerial_;
@@ -12154,7 +11884,7 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
                          ctx.staticBinary().ptrFromVA(entry, avail) != nullptr && avail != 0;
         }
     }
-    setStaticCursor(entry, haveCursor);
+    setStaticCursor(ds::ImageVA{entry}, haveCursor);
     asmWindowBrowseValid_ = false;
     asmWindowPanScrollValid_ = false;
     lastAsmScrollValid_ = false; // force re-centering, including VA 0 / UINT64_MAX
@@ -12162,7 +11892,7 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     runtimeBannerDismissed_ = false;   // new binary: re-show the runtime-wrapper/archive banner if detected
     if (navigation_) {
         navigation_->clear();
-        setStaticCursor(entry, haveCursor);
+        setStaticCursor(ds::ImageVA{entry}, haveCursor);
     }
     pendingGoto_ = {}; gotoStatus_.clear();
     ctx.livescan.cancelPattern(byteSearchLiveToken_);
@@ -12178,16 +11908,18 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     stringsAutoPid_ = 0; stringsAutoSessionGeneration_ = 0;
     std::vector<Strng>().swap(retainedListingStrings_); listingUsesRetainedStrings_ = false;
     stringsScanned_ = false; stringsLive_ = false; stringsTruncated_ = false;
+    stringsCoverageIncomplete_ = false;
+    stringsLiveStatus_.clear();
     stringsScanning_ = false; stringsScanLive_ = false; xrefScanning_ = false;
     textHits_.clear(); textStatus_.clear(); textSearchActive_ = false;
     textSearchSpans_.clear(); textSearchLiveBuffer_.clear();
     textSearchImageRevision_ = textSearchImageSerial_ = 0;
-    textSearchSessionGeneration_ = 0; textSearchPid_ = 0;
+    textSearchTarget_.sessionGeneration = 0; textSearchTarget_.pid = 0;
     bumpInvestigationSerial(investigationTextResultsSerial_);
     stringsToken_ = 0; xrefToken_ = 0;                                 // ignore any of their late results (tokens are >= 1)
     functions_.clear(); ++functionsGen_;
     codeDataMap_.reset();
-    funcIndexDirty_ = true; guessReason_.clear(); fnSummary_.clear();
+    funcIndexDirty_ = true; guessReason_.clear(); nameEvidence_.clear(); fnSummary_.clear();
     xrefIndex_.clear(); xrefIndexSig_ = xrefRequestedSig_ = ~0ull;
     xrefHits_.clear(); xrefFileHits_.reset(); xrefStatus_.clear();
     bumpInvestigationSerial(investigationXrefSerial_);
@@ -12210,6 +11942,7 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     symCacheFile_.clear(); symCacheLive_.clear();
     symbols_.reset();
     symbolContextValid_ = false;
+    clearStaticFunctionSymbols();
     codeExportStarted_ = false; codeExportStatus_.clear(); openCodeExportPopup_ = false;
     projectPatchWarning_.clear();
     patchDestinationSetId_ = 0;
@@ -12225,11 +11958,11 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     patchRevertSetConfirm_ = false;
     patchRevertSetId_ = 0;
     livePatchOriginals_.clear(); livePatchSetOwners_.clear(); livePatchOriginalBytes_ = 0;
-    decompBoundedRangeVA_ = 0; decompBoundedRangeValid_ = false;
+    staticDecompile_.retireBounded();
     retireUnavailableDecompOwnership();
-    listRows_.clear(); listingCodeBytes_ = listingCodePages_ = 0; listBuilt_ = true;
+    listingTopology_.clear(listingTopologyOwner(ctx), true);
     resetListingVirtualIndex(ctx, true);
-    listingTopologyPending_ = false;
+
 
     // Filtered-row vectors contain indices into image-owned tables. BinaryFile
     // replacement can restart imageRevision() at the same value, so revision-only
@@ -12261,7 +11994,7 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     resourceSel_ = -1; resourcePreviewFor_ = -2; resourcePreviewSig_ = ~0ull;
     resourcePreviewText_ = false; resourcePreviewMeta_.clear(); resourcePreviewBody_.clear();
     resourceSaveBytes_.clear(); resourceSaveName_.clear(); resourceSaveLabel_.clear();
-    // IAT->"dll.func" map (cheap, read on the UI thread by symbolFor/dataRefToken).
+    // IAT->"dll.func" map (cheap, read on the UI thread by symbolFor).
     importMap_.clear();
     for (const auto& im : ctx.staticBinary().imports())
         if (im.addressKnown) importMap_[im.iatVA] = im.dll + "." + DemangleForLabel(im.name);
@@ -12270,20 +12003,22 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     // on the main rail, and never intercepts a saved cursor or a live handoff.
     mainView_ = 0;
     overviewSideRequest_ = 0;
+    behaviorGuideOpen_ = behaviorGuideFocus_ = false;
+    behaviorGuideQuery_[0] = 0;
+    behaviorGuideResults_.clear();
+    behaviorGuideImage_ = ~0ull;
     overviewImportsRequest_ = false;
     overviewFunctions_.reset();
     overviewImageSerial_ = 0;
     analysisIsaSig_ = AnalysisIsaSignature(ctx.staticDecoderConfig());
-    listSig_ = listingSig(ctx);  // layout is now restored; worker owns the rebuild
+    listingTopology_.acknowledgeBuild(listingSig(ctx));  // layout is now restored; worker owns the rebuild
     // Re-apply saved patches to the in-memory image so the disassembly shows them
     // across sessions. The content hash was already cached from the pristine file
     // (above), so these writes don't change the project's sidecar key. Do this BEFORE
     // kicking off the background analysis so functions/strings reflect the patched bytes.
-    // A freshly loaded image starts a new recovery attempt. Runtime recovery
-    // state is never serialized, and a reused document gets new byte authority.
-    ctx.staticProject().patchRecoveryPending = false;
-    ctx.staticProject().patchRecoveryImageRevision = 0;
-    if (!ctx.staticProject().patches.empty()) restoreSavedPatches(ctx);
+    // The document established recovery authority when installing this image.
+    // A tab must never rebase pending recovery onto an edited byte revision.
+    if (ctx.staticProject().patchRecoveryPending) restoreSavedPatches(ctx);
     restoreSavedBreakpointBoundaries(ctx);
     // Every live capture owns a new byte snapshot. The registry cache can come
     // from older self-modified code or a different decoder; analyze this image
@@ -12293,26 +12028,617 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     // render() swaps the results in atomically as each pass finishes (incremental
     // delivery: strings/functions appear first, the heavier listing/xref follow). The
     // live string scan stays on the UI thread.
-    decompOwnershipPending_ = true;
     uint64_t e = ctx.staticAnalysis().bumpEpoch();
+    staticDecompile_.synchronize(staticDecompileOwner(ctx));
+    staticDecompile_.ownershipPending();
     stringsScanning_ = true;
     stringsScanLive_ = false;
-    ctx.staticAnalysis().requestBulkWithListing(&ctx.staticBinary(), ctx.staticDecoderConfig(),
-                                        K_Funcs | K_Strings | K_Listing | K_Xref | K_Intent |
-                                        K_CrackmeTriage,
-                                        guessNames_, e, listingLayoutSnapshot(), listingLayoutRevision_,
-                                        {}, 0, {}, projectOverridesSnapshot(ctx.staticProject()),
-                                        projectPatchDigest(ctx.staticProject()));
+    ctx.staticAnalysis().requestImageAnalysis({
+        .source = {.binary = &ctx.staticBinary(), .decoder = ctx.staticDecoderConfig(),
+            .epoch = e, .guessNames = guessNames_,
+            .authority = projectOverridesSnapshot(ctx.staticProject()),
+            .orderedPatchDigest = projectPatchDigest(ctx.staticProject())},
+        .passes = K_Funcs | K_Strings | K_Listing | K_Xref | K_Intent | K_CrackmeTriage,
+        .listing = {.layout = listingLayoutSnapshot(), .revision = listingTopology_.layoutRevision()}});
 }
 
-// Re-parse every watch expression into its compiled operand form. Called when
-// watches_ changes (load / add / remove) so the per-frame Watch-tab eval uses
-// EvalCompiled instead of re-parsing the string each frame.
-void BinaryViewTab::recompileWatches() {
-    watchProgs_.assign(watches_.size(), CondOperand{});
-    watchOk_.assign(watches_.size(), false);
-    for (size_t i = 0; i < watches_.size(); ++i)
-        watchOk_[i] = CompileExpression(watches_[i], watchProgs_[i]);
+DebugAdmission BinaryViewTab::submitHardwareBreakpointEdit(AppContext& ctx,const DbgSnapshot& snapshot,
+    const HwBreakpointInfo* captured,RuntimeVA address,HwKind kind,uint8_t size,bool remove) {
+    const auto refuse=[&](DebugCommandError error) {
+        std::snprintf(hardwareBreakpointNotice_.data(),hardwareBreakpointNotice_.size(),
+            "Hardware breakpoint request refused: %s.",DebugCommandErrorText(error));
+        return DebugAdmission{0,error};
+    };
+    auto slot=std::find_if(hardwareBreakpointCommands_.begin(),hardwareBreakpointCommands_.end(),[](const auto& value){return !value.active;});
+    if(slot==hardwareBreakpointCommands_.end())return refuse(DebugCommandError::Busy);
+    PendingHardwareBreakpoint prepared;
+    prepared.request.session={{snapshot.pid,snapshot.sessionGeneration},snapshot.controlEpoch};
+    prepared.request.is32=snapshot.is32;
+    if(snapshot.state==DbgState::Paused)prepared.request.heldStop=snapshot.heldStopIdentity();
+    else if(snapshot.state!=DbgState::Running)return refuse(DebugCommandError::LifecycleBusy);
+    DebugHardwareBreakpointSpec specification{address,DebugBreakpointProcessAddress{},kind,size};
+    bool matched=false;
+    for(const auto& module:snapshot.modules)if(module.size&&address.value()>=module.base&&address.value()-module.base<module.size) {
+        if(matched)return refuse(DebugCommandError::ModuleChanged);
+        matched=true;specification.binding=DebugBreakpointModule{RuntimeVA{module.base},module.size,module.loadGeneration};
+    }
+    if(captured) {
+        if(!captured->id.valid()||!captured->configurationRevision||captured->mappingRetired)return refuse(DebugCommandError::ModuleChanged);
+        prepared.request.edit=remove?DebugHardwareBreakpointEdit{DebugHardwareBreakpointRemove{captured->id,captured->configurationRevision}}:
+            DebugHardwareBreakpointEdit{DebugHardwareBreakpointReplace{captured->id,captured->configurationRevision,specification}};
+        prepared.binding=remove?captured->binding:specification.binding;
+    }else {
+        if(remove)return refuse(DebugCommandError::InvalidArgument);
+        prepared.request.edit=DebugHardwareBreakpointCreate{specification};prepared.binding=specification.binding;
+    }
+    const auto admission=ctx.debug.submit(prepared.request);
+    if(!admission)return refuse(admission.error);
+    prepared.command=admission.id;prepared.active=true;
+    static_assert(std::is_nothrow_copy_assignable_v<PendingHardwareBreakpoint>);
+    *slot=prepared; // bounded receipt owner exists before admission; no allocation after it
+    std::snprintf(hardwareBreakpointNotice_.data(),hardwareBreakpointNotice_.size(),"Hardware breakpoint request queued; native completion is pending.");
+    ctx.wantContinuousRedraw=true;return admission;
+}
+
+void BinaryViewTab::pumpHardwareBreakpointCommands(AppContext& ctx) {
+    if(!frameSnap_)return;
+    const auto& snapshot=*frameSnap_;
+    for(auto& pending:hardwareBreakpointCommands_)if(pending.active) {
+        bool current=DebugSessionAuthority{{snapshot.pid,snapshot.sessionGeneration},snapshot.controlEpoch}==pending.request.session;
+        if(pending.request.heldStop)current&=snapshot.heldStopIdentity()==*pending.request.heldStop;
+        if(const auto* module=std::get_if<DebugBreakpointModule>(&pending.binding)) {
+            size_t matches=0;
+            for(const auto& loaded:snapshot.modules)if(loaded.base==module->base.value()) {
+                current&=loaded.size==module->size&&loaded.loadGeneration==module->loadGeneration;++matches;
+            }
+            current&=matches==1;
+        }
+        if(!current)ctx.debug.cancel(pending.command);
+        const auto receipt=ctx.debug.observe(pending.command);
+        if(!receipt.terminal()&&receipt.phase!=DebugCommandPhase::Expired) {
+            ctx.wantContinuousRedraw=true;
+            if(receipt.phase==DebugCommandPhase::Recovering)
+                std::snprintf(hardwareBreakpointNotice_.data(),hardwareBreakpointNotice_.size(),"Hardware breakpoint repair is pending; the original threads remain owned.");
+            continue;
+        }
+        const int frame=ImGui::GetFrameCount();
+        if(pending.terminalObservedFrame<0)pending.terminalObservedFrame=frame;
+        if(pending.terminalObservedFrame==frame){ctx.wantContinuousRedraw=true;continue;}
+        // The frame snapshot now follows terminal receipt publication. Never
+        // adopt a same-address replacement as this command's installed row.
+        bool installed=false;
+        if(receipt.hardwareResult) {
+            const auto& result=*receipt.hardwareResult;
+            const auto found=std::find_if(snapshot.hwBreakpoints.begin(),snapshot.hwBreakpoints.end(),[&](const auto& row){return row.id==result.breakpoint;});
+            installed=result.present ? found!=snapshot.hwBreakpoints.end()&&!found->mappingRetired&&
+                found->configurationRevision==result.configurationRevision&&found->address==result.specification.address.value()&&
+                found->kind==result.specification.kind&&found->size==result.specification.size&&found->binding==result.specification.binding:
+                found==snapshot.hwBreakpoints.end()&&std::none_of(snapshot.hwBreakpoints.begin(),snapshot.hwBreakpoints.end(),
+                    [&](const auto& row){return row.address==result.specification.address.value();});
+        }
+        pending.active=false;
+        if(!current)std::snprintf(hardwareBreakpointNotice_.data(),hardwareBreakpointNotice_.size(),"A hardware command completed or retired for a prior target, module or stop.");
+        else if(receipt.phase==DebugCommandPhase::Expired)std::snprintf(hardwareBreakpointNotice_.data(),hardwareBreakpointNotice_.size(),"Hardware completion expired; inspect the current native rows before retrying.");
+        else if(receipt.outcome!=DebugCommandOutcome::Succeeded)std::snprintf(hardwareBreakpointNotice_.data(),hardwareBreakpointNotice_.size(),"Hardware breakpoint request did not complete: %s.",DebugCommandErrorText(receipt.error));
+        else if(!installed)std::snprintf(hardwareBreakpointNotice_.data(),hardwareBreakpointNotice_.size(),"Hardware command completed; its exact installed configuration has since changed.");
+        else std::snprintf(hardwareBreakpointNotice_.data(),hardwareBreakpointNotice_.size(),"Hardware breakpoint configuration verified on the captured native threads.");
+    }
+}
+
+// Prepare the expression and compiled mirrors together. Parse failures remain
+// visible rows; allocation failures publish neither half of the mirror.
+DebugAdmission BinaryViewTab::submitSoftwareBreakpointEdit(AppContext& ctx,const DbgSnapshot& snapshot,
+    DebugSoftwareBreakpointEdit edit) {
+    const auto refuse=[&](DebugCommandError error) {
+        std::snprintf(softwareBreakpointNotice_.data(),softwareBreakpointNotice_.size(),"Breakpoint request refused: %s.",DebugCommandErrorText(error));
+        return DebugAdmission{0,error};
+    };
+    if(snapshot.state!=DbgState::Running&&snapshot.state!=DbgState::Paused) return refuse(DebugCommandError::LifecycleBusy);
+    PendingSoftwareBreakpoint* slot=nullptr;
+    for(size_t i=0;i<softwareBreakpointCommands_.size();++i) {
+        auto& candidate=softwareBreakpointCommands_[(softwareBreakpointCommandCursor_+i)%softwareBreakpointCommands_.size()];
+        if(!candidate.active) { slot=&candidate;break; }
+    }
+    if(!slot)return refuse(DebugCommandError::Busy);
+    try {
+        PendingSoftwareBreakpoint prepared;
+        prepared.session={{snapshot.pid,snapshot.sessionGeneration},snapshot.controlEpoch};
+        if(const auto* create=std::get_if<DebugSoftwareBreakpointCreate>(&edit)) {
+            prepared.address=create->address;prepared.binding=create->binding;
+        } else {
+            prepared.breakpoint=std::visit([](const auto& value)->DebugSoftwareBreakpointId {
+                if constexpr(requires { value.breakpoint; })return value.breakpoint;
+                else return {};
+            },edit);
+            prepared.address=prepared.breakpoint.address;
+            const auto* captured=breakpointInfo(snapshot,prepared.address.value());
+            if(captured&&captured->id==prepared.breakpoint)prepared.binding=captured->binding;
+            else {
+                const auto pending=std::find_if(softwareBreakpointCommands_.begin(),softwareBreakpointCommands_.end(),[&](const auto& value) {
+                    return value.active&&value.breakpoint==prepared.breakpoint&&value.session==prepared.session;
+                });
+                if(pending==softwareBreakpointCommands_.end())return refuse(DebugCommandError::BreakpointConflict);
+                prepared.binding=pending->binding; // exact ID from our admitted Create, never an address-only lookup
+            }
+        }
+        DebugSoftwareBreakpointRequest request{prepared.session};
+        if(snapshot.state==DbgState::Paused)request.heldStop=snapshot.heldStopIdentity();
+        request.edits.push_back(std::move(edit));
+        const auto admission=ctx.debug.submit(std::move(request));
+        if(!admission)return refuse(admission.error);
+        prepared.command=admission.id;prepared.active=true;
+        if(!prepared.breakpoint.valid())prepared.breakpoint={admission.id,1,prepared.address};
+        *slot=prepared; // fixed storage prepared before admission; no fallible bookkeeping
+        softwareBreakpointCommandCursor_=(size_t(slot-softwareBreakpointCommands_.data())+1)%softwareBreakpointCommands_.size();
+        std::snprintf(softwareBreakpointNotice_.data(),softwareBreakpointNotice_.size(),"Breakpoint request queued; native completion is pending.");
+        ctx.wantContinuousRedraw=true;
+        return admission;
+    } catch(...) { return refuse(DebugCommandError::AllocationFailed); }
+}
+
+DebugAdmission BinaryViewTab::createSoftwareBreakpoint(AppContext& ctx,const DbgSnapshot& snapshot,
+    RuntimeVA address,std::string condition,uint32_t everyN,bool enabled,std::optional<uint8_t> expectedLogicalByte) {
+    DebugSoftwareBreakpointCreate create{address,DebugBreakpointProcessAddress{},std::move(condition),everyN,enabled,expectedLogicalByte};
+    bool found=false;
+    for(const auto& module:snapshot.modules)if(module.size&&address.value()>=module.base&&address.value()-module.base<module.size) {
+        if(found)return {0,DebugCommandError::ModuleChanged};
+        found=true;create.binding=DebugBreakpointModule{RuntimeVA{module.base},module.size,module.loadGeneration};
+    }
+    return submitSoftwareBreakpointEdit(ctx,snapshot,std::move(create));
+}
+
+void BinaryViewTab::pumpSoftwareBreakpointCommands(AppContext& ctx) {
+    if(!frameSnap_)return;
+    const auto& snapshot=*frameSnap_;
+    for(auto& pending:softwareBreakpointCommands_)if(pending.active) {
+        bool current=DebugSessionAuthority{{snapshot.pid,snapshot.sessionGeneration},snapshot.controlEpoch}==pending.session;
+        if(const auto* module=std::get_if<DebugBreakpointModule>(&pending.binding)) {
+            size_t matches=0;
+            for(const auto& loaded:snapshot.modules)if(loaded.base==module->base.value()) {
+                if(loaded.size!=module->size||loaded.loadGeneration!=module->loadGeneration)current=false;
+                ++matches;
+            }
+            current&=matches==1;
+        }
+        if(!current)ctx.debug.cancel(pending.command);
+        const auto receipt=ctx.debug.observe(pending.command);
+        if(!receipt.terminal()&&receipt.phase!=DebugCommandPhase::Expired) { ctx.wantContinuousRedraw=true;continue; }
+        pending.active=false;
+        if(!current)std::snprintf(softwareBreakpointNotice_.data(),softwareBreakpointNotice_.size(),"A prior breakpoint request retired after its target or module changed.");
+        else if(receipt.phase==DebugCommandPhase::Expired)
+            std::snprintf(softwareBreakpointNotice_.data(),softwareBreakpointNotice_.size(),"Breakpoint completion expired; inspect the current native row before retrying.");
+        else if(receipt.outcome!=DebugCommandOutcome::Succeeded)
+            std::snprintf(softwareBreakpointNotice_.data(),softwareBreakpointNotice_.size(),"Breakpoint request did not complete: %s.",DebugCommandErrorText(receipt.error));
+        else std::snprintf(softwareBreakpointNotice_.data(),softwareBreakpointNotice_.size(),"Breakpoint request completed against its captured native owner.");
+    }
+}
+
+BinaryViewTab::NativeBreakpointIntentOwner BinaryViewTab::captureNativeBreakpointIntentOwner(
+    AppContext& ctx, const DbgSnapshot& snapshot) const {
+    NativeBreakpointIntentOwner owner;
+    const auto ticket = ctx.staticDocumentEditTicket();
+    owner.document = ticket.document; owner.imageGeneration = ticket.imageGeneration; owner.imageRevision = ticket.imageRevision;
+    owner.target = {snapshot.pid, snapshot.sessionGeneration}; owner.controlEpoch=snapshot.controlEpoch; owner.arch = ctx.staticArch();
+    owner.imageBase = ctx.staticBinary().imageBase(); owner.mapping = ctx.staticRuntimeMetadata().liveImage;
+    if (snapshot.modules.size() > 4096) throw std::length_error("Too many loaded modules to retain breakpoint command ownership.");
+    size_t bytes = 0;
+    for (const auto& module : snapshot.modules) {
+        bytes += module.name.size() + module.path.size();
+        if (bytes > 4u * 1024u * 1024u) throw std::length_error("Loaded module identity exceeds the breakpoint ownership budget.");
+    }
+    owner.modules = snapshot.modules;
+    return owner;
+}
+bool BinaryViewTab::nativeBreakpointIntentOwnerMatches(AppContext& ctx, const DbgSnapshot& snapshot,
+    const NativeBreakpointIntentOwner& owner) const noexcept {
+    const auto ticket = ctx.staticDocumentEditTicket(); const auto& mapping = ctx.staticRuntimeMetadata().liveImage;
+    if ((snapshot.state != DbgState::Paused && snapshot.state != DbgState::Running) ||
+        !DebugTargetIdentityMatches({snapshot.pid, snapshot.sessionGeneration}, owner.target) || snapshot.controlEpoch!=owner.controlEpoch ||
+        ticket.document != owner.document || ticket.imageGeneration != owner.imageGeneration ||
+        ticket.imageRevision != owner.imageRevision || ctx.staticArch() != owner.arch ||
+        ctx.staticBinary().imageBase() != owner.imageBase || snapshot.modules.size() != owner.modules.size() ||
+        mapping.valid != owner.mapping.valid || mapping.pid != owner.mapping.pid ||
+        mapping.sessionGeneration != owner.mapping.sessionGeneration || mapping.moduleBase != owner.mapping.moduleBase ||
+        mapping.moduleSize != owner.mapping.moduleSize || mapping.moduleLoadGeneration != owner.mapping.moduleLoadGeneration ||
+        mapping.moduleName != owner.mapping.moduleName || mapping.modulePath != owner.mapping.modulePath) return false;
+    for (size_t i = 0; i < snapshot.modules.size(); ++i) {
+        const auto& a = snapshot.modules[i]; const auto& b = owner.modules[i];
+        if (a.base != b.base || a.size != b.size || a.loadGeneration != b.loadGeneration || a.name != b.name || a.path != b.path ||
+            a.fileIdentity.valid != b.fileIdentity.valid || a.fileIdentity.volumeSerial != b.fileIdentity.volumeSerial ||
+            a.fileIdentity.fileIndex != b.fileIdentity.fileIndex || a.fileIdentity.fileSize != b.fileIdentity.fileSize ||
+            a.fileIdentity.lastWriteTime != b.fileIdentity.lastWriteTime) return false;
+    }
+    return true;
+}
+bool BinaryViewTab::syncFileBreakpointIntent(AppContext& ctx) {
+    if (!documentMatches(ctx) || !projectLoaded_) return false;
+    const auto ticket = ctx.staticDocumentEditTicket(); const auto generation = ctx.staticBreakpointGeneration();
+    if (breakpointGeneration_ != generation || breakpointEditTicket_.document != ticket.document ||
+        breakpointEditTicket_.imageGeneration != ticket.imageGeneration) {
+        try {
+            const auto& project = std::as_const(ctx).staticProject();
+            if (project.breakpoints.size() > kDocumentBreakpointEntries) return false;
+            std::unordered_set<uint64_t> addresses(project.breakpoints.begin(), project.breakpoints.end()), disabled;
+            std::unordered_map<uint64_t, std::string> conditions;
+            std::unordered_map<uint64_t, uint32_t> every;
+            for (uint64_t address : project.bpDisabled) if (addresses.contains(address)) disabled.insert(address);
+            for (const auto& [address, text] : project.bpConditions) if (addresses.contains(address)) conditions.emplace(address, text);
+            for (const auto& [address, value] : project.bpEveryN) if (addresses.contains(address) && value > 1) every.emplace(address, value);
+            breakpoints_.swap(addresses); disabledBreakpoints_.swap(disabled); condBuf_.swap(conditions); everyNBuf_.swap(every);
+            breakpointGeneration_ = generation; staticBreakpointSweepDirty_ = true;
+        } catch (const std::bad_alloc&) { return false; }
+    }
+    breakpointEditTicket_ = ticket;
+    return true;
+}
+bool BinaryViewTab::applyFileBreakpointEdit(AppContext& ctx, const DocumentBreakpointCommand& command,
+    const char* label, const DocumentEditTicket* expected, std::string* error) {
+    if (!documentMatches(ctx) || !projectLoaded_) return false;
+    try {
+        auto prepared = ctx.prepareStaticBreakpointEdit(expected ? *expected : breakpointEditTicket_, command, label);
+        return publishFileBreakpointEdit(ctx, std::move(prepared), &command, error);
+    } catch (const std::exception& failure) {
+        if (error) *error = failure.what();
+        else ui::Toast(ui::ToastKind::Warn, failure.what());
+        return false;
+    }
+}
+bool BinaryViewTab::addFileBreakpointIntents(AppContext& ctx, std::span<const uint64_t> addresses) {
+    try {
+        if (addresses.size() > kDocumentBreakpointEntries) {
+            ui::Toast(ui::ToastKind::Warn, "Breakpoint selection exceeds the 65,536 address limit."); return false;
+        }
+        AddDocumentBreakpoints command; command.addresses.reserve(addresses.size());
+        for (uint64_t address : addresses) command.addresses.push_back(ImageVA{address});
+        return applyFileBreakpointEdit(ctx, command, "add breakpoint intents");
+    } catch (const std::bad_alloc&) {
+        ui::Toast(ui::ToastKind::Warn, "Insufficient memory to prepare breakpoint intent; the previous values were kept."); return false;
+    }
+}
+bool BinaryViewTab::setFileBreakpointCondition(AppContext& ctx, uint64_t address, std::string_view condition,
+    bool create, const DocumentEditTicket* expected, std::string* error) {
+    try {
+        return applyFileBreakpointEdit(ctx, SetDocumentBreakpointCondition{ImageVA{address}, std::string(condition), create},
+            "set breakpoint condition", expected, error);
+    } catch (const std::bad_alloc&) {
+        if (error) *error = "Insufficient memory to prepare the breakpoint condition; the saved value was kept.";
+        return false;
+    }
+}
+bool BinaryViewTab::replayFileBreakpointEdit(AppContext& ctx, bool redo) {
+    try {
+        if (!syncFileBreakpointIntent(ctx)) return false;
+        auto prepared = ctx.prepareStaticBreakpointReplay(breakpointEditTicket_, redo);
+        return publishFileBreakpointEdit(ctx, std::move(prepared), nullptr, nullptr);
+    } catch (const std::exception& error) { ui::Toast(ui::ToastKind::Warn, error.what()); return false; }
+}
+bool BinaryViewTab::publishFileBreakpointEdit(AppContext& ctx, PreparedDocumentBreakpoint&& prepared,
+    const DocumentBreakpointCommand* immediateCommand, std::string* error) {
+    const auto refuse = [&](const std::string& message) {
+        if (error) *error = message; else ui::Toast(ui::ToastKind::Warn, message);
+        return false;
+    };
+    if (!prepared.ready()) return refuse(prepared.preview().error);
+    PreparedDocumentBreakpointMirror mirror;
+    if (!mirror.prepare(breakpoints_, disabledBreakpoints_, condBuf_, everyNBuf_, prepared.preview().breakpointChanges))
+        return refuse("The displayed FILE breakpoint intent changed; refresh and retry.");
+    NativeBreakpointIntentOwner owner;
+    std::vector<NativeBreakpointIntent> pending;
+    std::unordered_map<uint64_t, size_t> indices;
+    const bool attached = frameSnap_ && frameSnap_->attached();
+    if (attached) {
+        owner = captureNativeBreakpointIntentOwner(ctx, *frameSnap_);
+        if (nativeBreakpointIntentOwnerMatches(ctx, *frameSnap_, nativeBreakpointIntentOwner_)) {
+            for (const auto& entry : nativeBreakpointIntents_) if (entry.active) {
+                indices.emplace(entry.fileVA, pending.size()); pending.push_back(entry);
+            }
+        }
+        for (const auto& change : prepared.preview().breakpointChanges) {
+            const auto [at, inserted] = indices.emplace(change.address.value(), pending.size());
+            NativeBreakpointIntent entry; entry.fileVA = change.address.value(); entry.allowArming = immediateCommand != nullptr;
+            if (inserted) pending.push_back(entry); else pending[at->second] = entry;
+        }
+        // A no-op saved value can still be an explicit retry of a refused native
+        // enable/condition operation. It never consumes document redo/history.
+        if (immediateCommand) std::visit([&](const auto& operation) {
+            using T = std::decay_t<decltype(operation)>;
+            if constexpr (!std::is_same_v<T, AddDocumentBreakpoints>) {
+                const auto [at, inserted] = indices.emplace(operation.address.value(), pending.size());
+                NativeBreakpointIntent entry; entry.fileVA = operation.address.value();
+                if (inserted) pending.push_back(entry); else pending[at->second] = entry;
+            }
+        }, *immediateCommand);
+        if (pending.size() > kDocumentBreakpointEntries) return refuse("Native breakpoint acknowledgement is overloaded; wait for pending rows before retrying.");
+    }
+    // Every fallible FILE value, mirror, history node and acknowledgement slot
+    // exists before an existing native setter can accept its queue request.
+    bool nativeCurrent = false;
+    if (attached) {
+        const auto current = ctx.debug.snapshot();
+        nativeCurrent = nativeBreakpointIntentOwnerMatches(ctx, current, owner);
+    }
+    bool nativeAccepted = true;
+    if (immediateCommand) std::visit([&](const auto& operation) {
+        using T = std::decay_t<decltype(operation)>;
+        if constexpr (!std::is_same_v<T, AddDocumentBreakpoints>) {
+            if constexpr (std::is_same_v<T, SetDocumentBreakpointEnabled>)
+                if (attached && !nativeCurrent) { nativeAccepted = false; return; }
+            uint64_t runtime = 0;
+            const bool mapped = attached && staticBreakpointRuntimeVA(ctx, operation.address.value(), runtime);
+            DebugSoftwareBreakpointId installed;
+            if(mapped)if(const auto* live=breakpointInfo(*frameSnap_,runtime))installed=live->id;
+            if (const auto at = staticBreakpointArming_.find(operation.address.value()); mapped && at != staticBreakpointArming_.end() &&
+                at->second.queued && at->second.pid == owner.target.pid &&
+                at->second.sessionGeneration == owner.target.sessionGeneration && at->second.controlEpoch==owner.controlEpoch &&
+                at->second.runtimeVA == runtime) installed=at->second.breakpoint;
+            if (!installed.valid()) return;
+            if (!nativeCurrent) { nativeAccepted = false; return; }
+            DebugAdmission admission;
+            if constexpr (std::is_same_v<T, SetDocumentBreakpointEnabled>)
+                admission=submitSoftwareBreakpointEdit(ctx,*frameSnap_,DebugSoftwareBreakpointEnabled{installed,operation.enabled});
+            else if constexpr (std::is_same_v<T, SetDocumentBreakpointCondition>)
+                admission=submitSoftwareBreakpointEdit(ctx,*frameSnap_,DebugSoftwareBreakpointCondition{installed,operation.condition});
+            else if constexpr(std::is_same_v<T,RemoveDocumentBreakpoint>)
+                admission=submitSoftwareBreakpointEdit(ctx,*frameSnap_,DebugSoftwareBreakpointRemove{installed});
+            else admission=submitSoftwareBreakpointEdit(ctx,*frameSnap_,DebugSoftwareBreakpointEveryN{installed,operation.everyN > 1 ? operation.everyN : 0});
+            nativeAccepted=bool(admission);
+            if (nativeAccepted) {
+                auto& entry = pending[indices.at(operation.address.value())]; entry.admitted = true; entry.admittedFrame = ImGui::GetFrameCount();
+                entry.command=admission.id;entry.breakpoint=installed;
+            }
+        }
+    }, *immediateCommand);
+    if (!nativeAccepted) return refuse("FILE breakpoint intent is unchanged: the current debugger session or module owner refused this request.");
+    auto result = ctx.commitStaticBreakpointEdit(std::move(prepared));
+    // The UI/document owner does not reenter document mutation while the native
+    // session call waits. A successful setter therefore has no fallible FILE
+    // preparation after admission; ticket refusal here is an invariant failure.
+    IM_ASSERT(result.accepted());
+    if (!result.accepted()) return refuse(result.error);
+    mirror.commit(breakpoints_, disabledBreakpoints_, condBuf_, everyNBuf_);
+    breakpointGeneration_ = ctx.staticBreakpointGeneration(); breakpointEditTicket_ = ctx.staticDocumentEditTicket();
+    nativeBreakpointIntents_.swap(pending); nativeBreakpointIntentIndex_.swap(indices);
+    nativeBreakpointIntentOwner_ = std::move(owner); nativeBreakpointIntentCursor_ = 0;
+    nativeBreakpointIntentNotice_ = nullptr; staticBreakpointSweepDirty_ = true;
+    if (result.applied()) ctx.notifyDocumentProjectEdited();
+    if (error) error->clear();
+    // Publication is irrevocable. Optional native queue work and diagnostics may
+    // fail independently without restoring a stale UI mirror or returning false.
+    try {
+        for (const auto& change : result.breakpointChanges) {
+            if (!change.after) {
+                resetStaticBreakpointArming(change.address.value());
+            } else if (!change.before && immediateCommand) resetStaticBreakpointArming(change.address.value());
+            else if (change.after && immediateCommand) {
+                if (const auto at = staticBreakpointArming_.find(change.address.value()); at != staticBreakpointArming_.end() && !at->second.queued)
+                    staticBreakpointArming_.erase(at);
+            }
+        }
+        if (!immediateCommand && attached) nativeBreakpointIntentNotice_ = "FILE breakpoint history restored. Native changes need an explicit action against the current installed owner.";
+        if (immediateCommand) armPendingStaticBreakpoints(ctx);
+        if (result.historyBarrier) ui::Toast(ui::ToastKind::Warn, "Breakpoint intent saved; this large edit exceeded the 8 MiB undo budget and cleared history.");
+    } catch (const std::exception&) {
+        nativeBreakpointIntentNotice_ = "FILE breakpoint intent was saved; its optional native update needs a current action retry.";
+        staticBreakpointSweepDirty_ = true;
+    }
+    return true;
+}
+void BinaryViewTab::serviceFileBreakpointReconciliation(AppContext& ctx) {
+    const int frame = ImGui::GetFrameCount();
+    if (nativeBreakpointIntents_.empty() || nativeBreakpointIntentFrame_ == frame) return;
+    nativeBreakpointIntentFrame_ = frame;
+    if (!frameSnap_ || !nativeBreakpointIntentOwnerMatches(ctx, *frameSnap_, nativeBreakpointIntentOwner_)) {
+        nativeBreakpointIntents_.clear(); nativeBreakpointIntentIndex_.clear();
+        nativeBreakpointIntentNotice_ = "FILE breakpoint intent is retained; native acknowledgement was retired after the document, session or module incarnation changed.";
+        return;
+    }
+    const size_t checks = std::min<size_t>(128, nativeBreakpointIntents_.size());
+    for (size_t i = 0; i < checks; ++i) {
+        auto& entry = nativeBreakpointIntents_[nativeBreakpointIntentCursor_++ % nativeBreakpointIntents_.size()];
+        if (!entry.active || entry.error || entry.admittedFrame == frame) continue;
+        uint64_t runtime = 0;
+        if (!staticBreakpointRuntimeVA(ctx, entry.fileVA, runtime)) {
+            entry.error = "FILE intent is retained; the runtime mapping is not currently verified."; continue;
+        }
+        const auto* live = breakpointInfo(*frameSnap_, runtime);
+        if(!entry.command) {
+            const auto pending=staticBreakpointArming_.find(entry.fileVA);
+            if(pending!=staticBreakpointArming_.end()&&pending->second.command) {
+                entry.command=pending->second.command;entry.breakpoint=pending->second.breakpoint;
+                entry.admitted=true;
+            }
+        }
+        if(entry.command) {
+            const auto receipt=ctx.debug.observe(entry.command);
+            if(!receipt.terminal()&&receipt.phase!=DebugCommandPhase::Expired) { ctx.wantContinuousRedraw=true;continue; }
+            if(receipt.phase==DebugCommandPhase::Expired) { entry.error="Native completion expired; FILE intent is retained. Retry with the current installed row.";continue; }
+            if(receipt.outcome!=DebugCommandOutcome::Succeeded||!receipt.softwareBreakpointResult||
+                receipt.softwareBreakpointResult->rowCount!=1||
+                !(receipt.softwareBreakpointResult->rows[0].breakpoint==entry.breakpoint)) {
+                entry.error=receipt.error==DebugCommandError::None?"Native request retired; FILE intent is retained.":DebugCommandErrorText(receipt.error);
+                continue;
+            }
+            const auto& completed=receipt.softwareBreakpointResult->rows[0];
+            if(entry.terminalObservedFrame<0)entry.terminalObservedFrame=frame;
+            if(entry.terminalObservedFrame==frame) { ctx.wantContinuousRedraw=true;continue; }
+            if((completed.present&&(!live||!(live->id==entry.breakpoint)||live->configurationRevision!=completed.configurationRevision))||
+               (!completed.present&&live)) {
+                entry.error="The installed breakpoint changed after this completion; FILE intent is retained.";continue;
+            }
+        }
+        const bool present = breakpoints_.contains(entry.fileVA);
+        const bool enabled = present && !disabledBreakpoints_.contains(entry.fileVA);
+        const auto condition = condBuf_.find(entry.fileVA); const auto every = everyNBuf_.find(entry.fileVA);
+        const std::string_view text = condition == condBuf_.end() ? std::string_view{} : condition->second;
+        const uint32_t nth = every == everyNBuf_.end() ? 0 : every->second;
+        const bool observed = !present ? !live : !live ? !enabled :
+            live->error.empty() && live->enabled == enabled && live->condition == text &&
+            (live->everyN > 1 ? live->everyN : 0) == nth;
+        if (observed) { entry.active = false; continue; }
+        if (live && !live->error.empty()) entry.error = "The native breakpoint reported a failure; FILE intent is retained.";
+        else if (!entry.allowArming && !entry.admitted)
+            entry.error = "FILE history is restored; retry the native action against the current module and installed breakpoint.";
+        else if (!entry.admitted && present && enabled) {
+            const auto pending = staticBreakpointArming_.find(entry.fileVA);
+            if (pending != staticBreakpointArming_.end() && pending->second.queued) {
+                entry.admitted = true; entry.admittedFrame = pending->second.queuedFrame;
+                entry.command=pending->second.command;entry.breakpoint=pending->second.breakpoint;
+            }
+        }
+    }
+}
+
+bool BinaryViewTab::syncWatchExpressions(AppContext& ctx) {
+    if (!documentMatches(ctx) || !projectLoaded_) return false;
+    const auto ticket = ctx.staticDocumentEditTicket();
+    const auto generation = ctx.staticWatchGeneration();
+    if (watchGeneration_ != generation || watchEditTicket_.document != ticket.document ||
+        watchEditTicket_.imageGeneration != ticket.imageGeneration) {
+        try {
+            const auto& saved = std::as_const(ctx).staticProject().watches;
+            if (saved.size() > kDocumentWatchEntries || std::any_of(saved.begin(), saved.end(), [](const auto& text) { return text.size() > kDocumentWatchTextBytes; })) {
+                ui::Toast(ui::ToastKind::Warn, "Saved watches exceed the project expression limits; their view was not compiled."); return false;
+            }
+            auto expressions = saved;
+            std::vector<CondOperand> programs(expressions.size());
+            std::vector<bool> valid(expressions.size(), false);
+            for (size_t i = 0; i < expressions.size(); ++i)
+                valid[i] = CompileExpression(expressions[i], programs[i]);
+            watches_.swap(expressions); watchProgs_.swap(programs); watchOk_.swap(valid);
+            watchGeneration_ = generation;
+        } catch (const std::bad_alloc&) {
+            ui::Toast(ui::ToastKind::Warn, "Saved watches are retained; their compiled view could not be refreshed yet.");
+            return false;
+        }
+    }
+    watchEditTicket_ = ticket;
+    return true;
+}
+
+bool BinaryViewTab::applyWatchEdit(AppContext& ctx, const DocumentAnalystMetadataCommand& command, const char* label) {
+    if (!documentMatches(ctx) || !projectLoaded_) return false;
+    const auto result = ctx.editStaticAnalystMetadata(watchEditTicket_, command, label);
+    if (!result.accepted()) { ui::Toast(ui::ToastKind::Warn, result.error); return false; }
+    if (result.applied()) {
+        ctx.notifyDocumentProjectEdited();
+        // A committed intent remains accepted if its optional mirror refresh
+        // fails; the stale generation retries before drawing the Watch body.
+        try { syncWatchExpressions(ctx); } catch (const std::bad_alloc&) {}
+    }
+    return true;
+}
+bool BinaryViewTab::appendWatchExpression(AppContext& ctx, std::string_view expression) {
+    try { return applyWatchEdit(ctx, AppendDocumentWatch{std::string(expression)}, "add watch expression"); }
+    catch (const std::bad_alloc&) {
+        ui::Toast(ui::ToastKind::Warn, "Insufficient memory to prepare the watch; the previous expressions were kept."); return false;
+    }
+}
+bool BinaryViewTab::removeWatchExpression(AppContext& ctx, size_t index) {
+    if (index >= watches_.size()) return false;
+    try { return applyWatchEdit(ctx, RemoveDocumentWatch{index, watches_[index]}, "remove watch expression"); }
+    catch (const std::bad_alloc&) {
+        ui::Toast(ui::ToastKind::Warn, "Insufficient memory to remove the watch; the previous expressions were kept."); return false;
+    }
+}
+
+static bool currentWatchDocumentOwner(AppContext& ctx, const NativeWatchOwner& owner) {
+    const auto ticket=ctx.staticDocumentEditTicket();
+    return ticket.document==owner.intent.document && ticket.imageGeneration==owner.intent.imageGeneration &&
+        ticket.revision==owner.projectRevision && ticket.imageRevision==owner.imageRevision &&
+        ctx.staticWatchGeneration()==owner.intent.watchGeneration;
+}
+static bool currentNativeWatchOwner(AppContext& ctx, const NativeWatchOwner& owner) {
+    if(!currentWatchDocumentOwner(ctx,owner))return false;
+    PausedRegisterSnapshot observed;
+    return ctx.debug.readPausedRegistersForPause(owner.pause,observed) &&
+        observed.pause==owner.pause && observed.regs==owner.registers && observed.is32==owner.is32 &&
+        observed.memoryObservationRevision==owner.memoryRevision && !observed.memoryMutationPending;
+}
+std::optional<NativeWatchScope> BinaryViewTab::watchObservationScope(AppContext& ctx,const DbgSnapshot& snap) {
+    watchObservations_.beginFrame(static_cast<uint64_t>(ImGui::GetFrameCount()));
+    const auto ticket=ctx.staticDocumentEditTicket();
+    if(!documentMatches(ctx) || !projectLoaded_ || watchGeneration_!=ctx.staticWatchGeneration() ||
+        watchEditTicket_.document!=ticket.document || watchEditTicket_.imageGeneration!=ticket.imageGeneration ||
+        watches_.size()!=watchProgs_.size() || watches_.size()!=watchOk_.size()) {
+        watchObservations_.reset();return {};
+    }
+    NativeWatchOwner owner;
+    owner.intent={ticket.document,ticket.imageGeneration,watchGeneration_};
+    owner.projectRevision=ticket.revision;owner.imageRevision=ticket.imageRevision;
+    owner.pause=snap.pauseIdentity();owner.registers=snap.regs;owner.is32=snap.is32;
+    owner.memoryRevision=snap.memoryObservationRevision;owner.memoryPending=snap.memoryMutationPending;
+    const auto memory=ctx.debug.memoryObservationForPause(owner.pause);
+    if(!memory.valid || memory.pending || memory.revision!=owner.memoryRevision) {
+        watchObservations_.validateMemory(watchObservations_.scope(),memory.revision,memory.pending,false);return {};
+    }
+    if(!watchObservations_.bind(owner.intent,watchProgs_,watchOk_) || !watchObservations_.observe(owner))return {};
+    const auto scope=watchObservations_.scope();
+    if(!watchObservations_.validate(scope,[&]{return currentNativeWatchOwner(ctx,owner);}))return {};
+    return scope;
+}
+NativeWatchValue BinaryViewTab::watchValueForRow(AppContext& ctx,const NativeWatchScope& scope,size_t row) {
+    if(!watchObservations_.owns(scope))return {WatchValueState::Stale};
+    if(!currentWatchDocumentOwner(ctx,scope.owner)) {
+        watchObservations_.observe({});return {WatchValueState::Stale};
+    }
+    const auto memory=ctx.debug.memoryObservationForPause(scope.owner.pause);
+    if(!watchObservations_.validateMemory(scope,memory.revision,memory.pending,memory.valid))return {WatchValueState::Stale};
+    struct Capture {AppContext& context;const NativeWatchOwner& owner;} capture{ctx,scope.owner};
+    return watchObservations_.evaluate(scope,row,NativeWatchObservation::Reader{&capture,
+        [](void* data,RuntimeVA address,unsigned bytes)->std::optional<uint64_t>{
+            auto& capture=*static_cast<Capture*>(data);
+            if(bytes!=4 && bytes!=8)return {};
+            uint8_t buffer[8];
+            const auto target=capture.owner.pause.target;
+            if(capture.context.debug.readMemoryMasked(target, address,
+                std::span<uint8_t>{buffer, bytes})!=bytes)return {};
+            uint64_t value=0;std::memcpy(&value,buffer,bytes);return value;
+        },
+        [](void* data){auto& capture=*static_cast<Capture*>(data);return currentNativeWatchOwner(capture.context,capture.owner);}});
+}
+void BinaryViewTab::renderNativeWatchRows(AppContext& ctx,const DbgSnapshot& snap,float scale) {
+    const bool paused=snap.pauseIdentity().valid();
+    if(!paused)ImGui::TextDisabled("Values evaluate while the debuggee is paused.");
+    int removeAt=-1;
+    ui::PushMono();
+    if(ui::BeginDataTable("watches",4,ImGuiTableFlags_RowBg|ImGuiTableFlags_ScrollY|ImGuiTableFlags_ScrollX)) {
+        ImGui::TableSetupColumn("Expression",ImGuiTableColumnFlags_WidthFixed,200*scale);
+        ImGui::TableSetupColumn("Hex",ImGuiTableColumnFlags_WidthFixed,170*scale);
+        ImGui::TableSetupColumn("Signed",ImGuiTableColumnFlags_WidthFixed,150*scale);
+        ImGui::TableSetupColumn("Actions",ImGuiTableColumnFlags_WidthFixed,70*scale);
+        ImGui::TableSetupScrollFreeze(0,1);ImGui::TableHeadersRow();
+        const auto scope=watchObservationScope(ctx,snap);
+        const float rowHeight=ImGui::GetTextLineHeight()+2*ImGui::GetStyle().CellPadding.y;
+        ImGuiListClipper clipper;clipper.Begin(static_cast<int>(watches_.size()),rowHeight);
+        while(clipper.Step())for(int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i) {
+            ImGui::TableNextRow(ImGuiTableRowFlags_None,rowHeight);ImGui::PushID(i);
+            ImGui::TableSetColumnIndex(0);
+            const auto& expression=watches_[i];const auto newline=expression.find_first_of("\r\n");
+            if(!watchOk_[i])ImGui::PushStyleColor(ImGuiCol_Text,theme::col::bad());
+            ImGui::TextUnformatted(expression.data(),expression.data()+(newline==std::string::npos?expression.size():newline));
+            if(!watchOk_[i])ImGui::PopStyleColor();
+            if(ImGui::IsItemHovered())ImGui::SetTooltip("%s%s",expression.c_str(),watchOk_[i]?"":"\nParse error: expected a register, number, or [base +/- disp].");
+            const auto value=scope?watchValueForRow(ctx,*scope,static_cast<size_t>(i)):NativeWatchValue{};
+            ImGui::TableSetColumnIndex(1);
+            if(value.known())ImGui::Text("0x%016llX",static_cast<unsigned long long>(value.value));
+            else {
+                ImGui::TextDisabled(paused?"?":"-");
+                if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",
+                    value.state==WatchValueState::UnsupportedRegister?"This register is unavailable in the captured native context.":
+                    value.state==WatchValueState::Deferred?"This visible row is waiting for the next observation budget.":
+                    "No complete observation belongs to the current paused context.");
+            }
+            ImGui::TableSetColumnIndex(2);
+            if(value.known())ImGui::Text("%lld",static_cast<long long>(value.signedValue()));else ImGui::TextDisabled("-");
+            ImGui::TableSetColumnIndex(3);if(ImGui::SmallButton("remove"))removeAt=i;
+            ImGui::PopID();
+        }
+        ui::EndDataTable();
+    }
+    ui::PopMono();
+    if(removeAt>=0)removeWatchExpression(ctx,static_cast<size_t>(removeAt));
+    if(watches_.empty())ImGui::TextDisabled("Add expressions (registers, [mem], constants) to watch them each stop.");
+    if(paused && *watchObservations_.diagnostic())ImGui::TextDisabled("%s",watchObservations_.diagnostic());
 }
 
 // Pull persisted analysis (ctx.staticProject(), populated on load) into the tab's live
@@ -12355,10 +12681,13 @@ void BinaryViewTab::loadProjectState(AppContext& ctx) {
         if (kv.second > 1 && breakpoints_.count(kv.first))
             everyNBuf_[kv.first] = kv.second;
     notes_ = p.notes;
-    notesDirty_ = false;
+    notesSession_ = {}; notesEditError_.clear();
     notesReloadEditor_ = true;
-    watches_ = p.watches;
-    recompileWatches();   // parse once; per-frame eval uses the compiled form
+    watches_.clear(); watchProgs_.clear(); watchOk_.clear();
+    watchGeneration_ = ~uint64_t{0}; watchEditTicket_ = {};
+    watchObservations_.reset();
+    breakpointGeneration_ = ~uint64_t{0}; breakpointEditTicket_ = {};
+    nativeBreakpointIntents_.clear(); nativeBreakpointIntentIndex_.clear(); nativeBreakpointIntentNotice_ = nullptr;
     listingLayout_ = MakeDefaultListingLayout(ctx.staticBinary());
     if (p.listingLayoutSaved) {
         listingLayout_.peHeaderVisible = p.peHeaderVisible;
@@ -12369,8 +12698,7 @@ void BinaryViewTab::loadProjectState(AppContext& ctx) {
             listingLayout_.sections.push_back({ s.rva, s.name, s.visible, s.folded });
         ReconcileListingLayout(ctx.staticBinary(), listingLayout_);
     }
-    ++listingLayoutRevision_;
-    if (!listingLayoutRevision_) ++listingLayoutRevision_;
+    listingTopology_.advanceLayout();
     listingLayoutDirty_ = false;
     cursorLive_ = false;
     if (p.lastCursorValid) {
@@ -12378,89 +12706,337 @@ void BinaryViewTab::loadProjectState(AppContext& ctx) {
         const uint64_t savedCursor = ctx.staticArch() == Arch::THUMB
                                    ? (p.lastCursor & ~uint64_t{1}) : p.lastCursor;
         if (ctx.staticBinary().ptrFromVA(savedCursor, avail)) {
-            setStaticCursor(savedCursor);
+            setStaticCursor(ds::ImageVA{savedCursor});
         }
     }
 
     // onBinaryLoaded restores patches before validating saved breakpoint sites.
     decompVA_ = 0; decompValid_ = false;
     projectLoaded_ = true;
-    projectDirty_  = false;   // freshly loaded: tab state matches ctx.staticProject()
+    bookmarksDirty_ = false;
+    annotationGeneration_ = ctx.staticAnnotationGeneration();
+    overrideGeneration_ = ctx.staticOverrideGeneration();
+    analystMetadataGeneration_ = ctx.staticAnalystMetadataGeneration();
+    syncWatchExpressions(ctx);
+    breakpointGeneration_ = ctx.staticBreakpointGeneration(); breakpointEditTicket_ = ctx.staticDocumentEditTicket();
+    listingLayoutOwnerImage_ = ctx.staticImageGeneration();
+    listingLayoutOwnerGeneration_ = ctx.staticViewLayoutGeneration();
 }
 
-// Mirror the tab's live editing state back into ctx.staticProject() so the App can flush
-// it to the sidecar on close / exit. Cheap (annotation maps are user-sized).
-void BinaryViewTab::saveProjectState(AppContext& ctx) {
-    // Only mirror back once we've actually pulled this image's saved state in,
-    // so an end-of-frame sync can never clobber freshly-loaded annotations.
-    if (!ctx.staticBinary().loaded() || !projectLoaded_) return;
-    ProjectState& p = ctx.staticProject();
-    bool changed = false;
-    // Small / user-sized state: cheap to mirror every frame, so it is always current
-    // for the App's flush on close/switch/exit (no dirty tracking needed).
-    if (p.bookmarks.size() != bookmarks_.size()) changed = true;
-    else for (size_t i = 0; i < bookmarks_.size(); ++i) {
-        if (p.bookmarks[i].address != bookmarks_[i].address ||
-            p.bookmarks[i].label != bookmarks_[i].label) {
-            changed = true;
-            break;
+// Checkpoint view preferences before save/close. Analyst metadata, including
+// synthesis acceptance, is document-owned and is never mirrored back here.
+bool BinaryViewTab::saveProjectState(AppContext& ctx) {
+    if (!documentMatches(ctx)) {
+        projectCheckpointError_ = "The retained view does not own this loaded document.";
+        return false;
+    }
+    if (!ctx.staticBinary().loaded()) return !listingLayoutDirty_;
+    if (!projectLoaded_) {
+        projectCheckpointError_ = "The document view has not loaded its saved state yet.";
+        return false;
+    }
+    // Byte and unrelated metadata edits preserve this image's immutable mapping
+    // and section identities. Only an unchanged saved-layout generation allows
+    // rebasing these preferences onto the current exact transaction ticket.
+    if (listingLayoutOwnerImage_ != ctx.staticImageGeneration() ||
+        listingLayoutOwnerGeneration_ != ctx.staticViewLayoutGeneration()) {
+        projectCheckpointError_ = "The saved listing layout or image changed. Use Reload saved layout in Sections to review it.";
+        return false;
+    }
+    // Preserve the existing visible annotation refresh, but a failed optional
+    // mirror must not escape the save boundary or acknowledge a pending view.
+    try {
+        if (!syncProjectAnnotations(ctx)) {
+            projectCheckpointError_ = "The view could not refresh its annotations. Retry to keep the pending layout.";
+            return false;
         }
+    } catch (const std::bad_alloc&) {
+        projectCheckpointError_ = "The view could not refresh its annotations: insufficient memory. Retry to keep the pending layout.";
+        return false;
     }
-    p.bookmarks.clear();
-    for (const auto& b : bookmarks_) p.bookmarks.push_back({ b.address, b.label });
-    std::vector<uint64_t> persistedBreakpoints(breakpoints_.begin(), breakpoints_.end());
-    std::sort(persistedBreakpoints.begin(), persistedBreakpoints.end());
-    if (p.breakpoints != persistedBreakpoints) changed = true;
-    p.breakpoints = std::move(persistedBreakpoints);
-    std::unordered_set<uint64_t> persistedDisabled;
-    for (uint64_t address : disabledBreakpoints_)
-        if (breakpoints_.count(address)) persistedDisabled.insert(address);
-    if (p.bpDisabled != persistedDisabled) changed = true;
-    p.bpDisabled = std::move(persistedDisabled);
-    std::unordered_map<uint64_t, std::string> persistedConditions;
-    for (const auto& kv : condBuf_) if (!kv.second.empty()) persistedConditions[kv.first] = kv.second;
-    if (p.bpConditions != persistedConditions) changed = true;
-    p.bpConditions = std::move(persistedConditions);
-    std::unordered_map<uint64_t, uint32_t> persistedEveryN;
-    for (const auto& kv : everyNBuf_) if (kv.second > 1) persistedEveryN[kv.first] = kv.second;
-    if (p.bpEveryN != persistedEveryN) changed = true;
-    p.bpEveryN = std::move(persistedEveryN);
-    // Large notes need no full-text comparison/copy on unchanged frames. An
-    // accepted editor change is mirrored once, before close/switch/autosave.
-    if (notesDirty_) {
-        if (p.notes != notes_) { p.notes = notes_; changed = true; }
-        notesDirty_ = false;
+    const auto result = ctx.checkpointStaticView(ctx.staticDocumentEditTicket(),
+        ImageVA{staticCursorVA_}, staticCursorValid_, listingLayoutDirty_ ? &listingLayout_ : nullptr);
+    if (!result.accepted) {
+        if (projectCheckpointError_ != result.error) {
+            projectCheckpointError_ = result.error;
+            try { ui::Toast(ui::ToastKind::Error, result.error); } catch (const std::bad_alloc&) {}
+        }
+        return false;
     }
-    if (p.watches != watches_) changed = true;
-    p.watches = watches_;
-    // A Live Assembly cursor is a debugger-session VA. Keep the sidecar's last
-    // cursor in FILE space so a runtime RIP cannot replace the next-open anchor.
-    if (p.lastCursor != staticCursorVA_ || p.lastCursorValid != staticCursorValid_) changed = true;
-    p.lastCursor = staticCursorVA_;
-    p.lastCursorValid = staticCursorValid_;
-    // The comment / name maps can hold thousands of entries on a heavily-annotated
-    // binary; deep-copying them every frame was the real cost. Only mirror them when
-    // an edit actually changed them (set by the comment/rename popups + clears).
-    if (projectDirty_) {
-        p.comments = comments_;
-        p.names    = names_;
-        p.algorithmLabels = algoLabels_;
-        changed = true;
-        projectDirty_ = false;
-    }
-    if (listingLayoutDirty_) {
-        p.listingLayoutSaved = true;
-        p.peHeaderVisible = listingLayout_.peHeaderVisible;
-        p.peHeaderFolded  = listingLayout_.peHeaderFolded;
-        p.listingSections.clear();
-        p.listingSections.reserve(listingLayout_.sections.size());
-        for (const ListingSectionState& s : listingLayout_.sections)
-            p.listingSections.push_back({ s.rva, s.name, s.visible, s.folded });
-        changed = true;
+    listingLayoutDirty_ = false;
+    listingLayoutOwnerGeneration_ = ctx.staticViewLayoutGeneration();
+    projectCheckpointError_ = nullptr;
+    return true;
+}
+
+bool BinaryViewTab::reloadListingLayout(AppContext& ctx) {
+    if (!documentMatches(ctx) || !projectLoaded_ ||
+        listingLayoutOwnerImage_ != ctx.staticImageGeneration()) return false;
+    try {
+        auto prepared = MakeDefaultListingLayout(ctx.staticBinary());
+        const auto& project = std::as_const(ctx).staticProject();
+        if (project.listingLayoutSaved) {
+            prepared.peHeaderVisible = project.peHeaderVisible;
+            prepared.peHeaderFolded = project.peHeaderFolded;
+            prepared.sections.clear();
+            prepared.sections.reserve(project.listingSections.size());
+            for (const auto& row : project.listingSections)
+                prepared.sections.push_back({row.rva, row.name, row.visible, row.folded});
+            ReconcileListingLayout(ctx.staticBinary(), prepared);
+        }
+        const auto result = ctx.checkpointStaticView(ctx.staticDocumentEditTicket(),
+            ImageVA{staticCursorVA_}, staticCursorValid_, &prepared);
+        if (!result.accepted) { projectCheckpointError_ = result.error; return false; }
+        listingLayout_ = std::move(prepared);
+        listingLayoutOwnerGeneration_ = ctx.staticViewLayoutGeneration();
         listingLayoutDirty_ = false;
+        projectCheckpointError_ = nullptr;
+        listingTopology_.advanceLayout();
+        lastAsmScrollValid_ = false;
+        return true;
+    } catch (const std::bad_alloc&) {
+        projectCheckpointError_ = "The saved listing layout could not be reloaded: insufficient memory. The draft was kept.";
+        return false;
     }
-    // (ctx.staticProject().patches is written directly by the patch popup.)
-    if (changed) ctx.markProjectDirty();
+}
+
+bool BinaryViewTab::syncAnalystMetadata(AppContext& ctx) {
+    if (!documentMatches(ctx) || !projectLoaded_) return false;
+    const auto generation = ctx.staticAnalystMetadataGeneration();
+    if (analystMetadataGeneration_ == generation) return true;
+    try {
+        auto labels = std::as_const(ctx).staticProject().algorithmLabels;
+        auto notes = std::as_const(ctx).staticProject().notes;
+        const bool notesChanged = notes != notes_;
+        algoLabels_.swap(labels); notes_.swap(notes);
+        if (notesSession_) {
+            notesSession_ = {};
+            notesEditError_ = "Another document edit ended this notes editing session; the current saved-project text is shown.";
+            ui::Toast(ui::ToastKind::Warn, notesEditError_);
+        }
+        if (notesChanged) notesReloadEditor_ = true;
+        analystMetadataGeneration_ = generation;
+        return true;
+    } catch (const std::bad_alloc&) {
+        ui::Toast(ui::ToastKind::Warn, "The document metadata is retained; its view could not be refreshed yet.");
+        return false;
+    }
+}
+
+bool BinaryViewTab::acceptNotesCandidate(AppContext& ctx, std::string_view text, const DocumentEditTicket& observed) {
+    notesEditError_.clear();
+    try {
+        if (!documentMatches(ctx) || !projectLoaded_ || analystMetadataGeneration_ != ctx.staticAnalystMetadataGeneration()) {
+            notesEditError_ = "The notes view changed; reload the current document before editing."; return false;
+        }
+        if (!notesSession_) { notesSession_ = ctx.beginStaticNotesSession(); notesEditTicket_ = observed; }
+        const auto result = ctx.editStaticAnalystMetadata(notesEditTicket_, SetDocumentNotes{std::string(text), notesSession_}, "edit project notes");
+        if (!result.accepted()) { notesEditError_ = result.error; notesSession_ = {}; notesReloadEditor_ = true; return false; }
+        if (result.applied()) ctx.notifyDocumentProjectEdited();
+        notesEditTicket_ = ctx.staticDocumentEditTicket();
+        analystMetadataGeneration_ = ctx.staticAnalystMetadataGeneration();
+        // Publication is irrevocable to the widget. Only nonallocating owner
+        // notifications/scalars follow the accepted document transaction.
+        return true;
+    } catch (const std::bad_alloc&) {
+        notesEditError_ = "Insufficient memory to prepare notes; the complete previous text was kept.";
+        return false;
+    }
+}
+
+bool BinaryViewTab::applyAlgorithmLabel(AppContext& ctx, ImageVA address, const std::string* label) {
+    DocumentEditResult result;
+    try {
+        if (!documentMatches(ctx) || !projectLoaded_ || !syncAnalystMetadata(ctx)) return false;
+        const auto current = MakeDocumentResultIdentity(ctx.staticDocumentId(), ctx.staticImageGeneration(), true,
+            ctx.staticBinary().contentHash(), ctx.staticBinary().imageRevision());
+        if (label && (!SameDocumentResultImage(algoOwner_, current) || algoDecoder_ != ctx.staticDecoderConfig())) {
+            ui::Toast(ui::ToastKind::Warn, "The algorithm finding belongs to an older image or decoder; analyze again before confirming it."); return false;
+        }
+        const DocumentAnalystMetadataCommand command = label ? DocumentAnalystMetadataCommand{SetDocumentAlgorithmLabel{address, *label}}
+            : DocumentAnalystMetadataCommand{ClearDocumentAlgorithmLabel{address}};
+        result = ctx.editStaticAnalystMetadata(ctx.staticDocumentEditTicket(), command, label ? "confirm algorithm label" : "clear algorithm label");
+    } catch (const std::bad_alloc&) {
+        ui::Toast(ui::ToastKind::Warn, "Insufficient memory to prepare the algorithm label; the previous value was kept.");
+        return false;
+    }
+    if (!result.accepted()) { ui::Toast(ui::ToastKind::Warn, result.error); return false; }
+    if (result.applied()) {
+        ctx.notifyDocumentProjectEdited();
+        // An optional mirror refresh cannot turn an accepted document edit
+        // into a refusal. A missed generation retries on the following frame.
+        try { syncAnalystMetadata(ctx); } catch (const std::bad_alloc&) {}
+    }
+    return true;
+}
+
+bool BinaryViewTab::syncProjectAnnotations(AppContext& ctx, const DocumentEditResult* result) {
+    if (!documentMatches(ctx) || !projectLoaded_) return false;
+    const auto& project = std::as_const(ctx).staticProject();
+    const auto generation = ctx.staticAnnotationGeneration();
+    if (annotationGeneration_ == generation) return true;
+    try {
+        const bool nextGeneration = result && annotationGeneration_ + 1 == generation;
+        size_t bookmarkFinalSize = 0, bookmarkInsertions = 0;
+        const bool bookmarkDeltaValid = !nextGeneration || !(result->domains & DocumentBookmarks) ||
+            ValidateDocumentBookmarkChanges(bookmarks_, result->bookmarkChanges, bookmarkFinalSize, bookmarkInsertions);
+        if (nextGeneration && bookmarkDeltaValid) {
+            std::unordered_map<uint64_t, std::string> comments, names;
+            std::vector<Bookmark> bookmarks;
+            // Stage only changed text nodes. Reserve destination buckets before
+            // publishing any channel; unchanged strings keep their storage.
+            const auto prepareText = [&](const auto& source, auto& target, auto& prepared) {
+                prepared.reserve(result->addresses.size());
+                size_t insertions = 0;
+                for (const ImageVA address : result->addresses) {
+                    if (const auto value = source.find(address.value()); value != source.end()) {
+                        prepared.emplace(value->first, value->second);
+                        insertions += !target.contains(address.value());
+                    }
+                }
+                if (insertions) target.reserve(target.size() + insertions);
+            };
+            if (result->domains & DocumentComments) prepareText(project.comments, comments_, comments);
+            if (result->domains & DocumentNames) prepareText(project.names, names_, names);
+            if (result->domains & DocumentBookmarks) {
+                bookmarks.reserve(result->bookmarkChanges.size());
+                for (const auto& change : result->bookmarkChanges)
+                    bookmarks.push_back(change.after ? Bookmark{change.after->address, change.after->label} : Bookmark{});
+                if (bookmarkInsertions) bookmarks_.reserve(bookmarks_.size() + bookmarkInsertions);
+            }
+            const auto applyText = [&](auto& target, auto& prepared) {
+                for (const ImageVA address : result->addresses) {
+                    const auto replacement = prepared.find(address.value());
+                    if (replacement == prepared.end()) target.erase(address.value());
+                    else if (const auto found = target.find(address.value()); found != target.end())
+                        found->second.swap(replacement->second);
+                    else target.insert(prepared.extract(replacement));
+                }
+            };
+            if (result->domains & DocumentComments) { applyText(comments_, comments); annLru_.clear(); }
+            if (result->domains & DocumentNames) {
+                applyText(names_, names);
+                invalidateNameDependentCaches();
+                for (const ImageVA address : result->addresses) invalidateListingPageRows(address.value());
+            }
+            if (result->domains & DocumentBookmarks)
+                ApplyPreparedDocumentBookmarkChanges(bookmarks_, result->bookmarkChanges, bookmarks);
+            annotationGeneration_ = generation;
+            bookmarksDirty_ = false;
+            return true;
+        }
+        // A result can narrow copying only when the view has observed every
+        // prior edit. External or coalesced generations refresh all channels.
+        const uint32_t domains = DocumentComments | DocumentNames | DocumentBookmarks;
+        std::optional<decltype(comments_)> comments;
+        std::optional<decltype(names_)> names;
+        std::optional<std::vector<Bookmark>> bookmarks;
+        if (domains & DocumentComments) comments = project.comments;
+        if (domains & DocumentNames) names = project.names;
+        if (domains & DocumentBookmarks) {
+            bookmarks.emplace();
+            bookmarks->reserve(project.bookmarks.size());
+            for (const auto& item : project.bookmarks) bookmarks->push_back({item.address, item.label});
+        }
+        const bool namesChanged = names && names_ != *names;
+        if (namesChanged) {
+            for (const auto& [address, name] : *names)
+                if (!names_.contains(address) || names_.at(address) != name) invalidateListingPageRows(address);
+            for (const auto& [address, name] : names_)
+                if (!names->contains(address)) invalidateListingPageRows(address);
+        }
+        const bool commentsChanged = comments && comments_ != *comments;
+        if (comments) comments_.swap(*comments);
+        if (names) names_.swap(*names);
+        if (bookmarks) bookmarks_.swap(*bookmarks);
+        annotationGeneration_ = generation;
+        bookmarksDirty_ = false;
+        if (namesChanged) invalidateNameDependentCaches();
+        if (commentsChanged) annLru_.clear();
+        return true;
+    } catch (const std::bad_alloc&) {
+        ui::Toast(ui::ToastKind::Warn, "The document edit is retained; its annotation view could not be refreshed yet.");
+        return false;
+    }
+}
+
+bool BinaryViewTab::applyProjectEdit(AppContext& ctx, DocumentEditCommand command,
+    const char* label, const DocumentEditTicket* ticket) {
+    if (!documentMatches(ctx) || !projectLoaded_) return false;
+    const auto result = ctx.editStaticAnnotations(ticket ? *ticket : ctx.staticDocumentEditTicket(), command, label);
+    if (!result.accepted()) { ui::Toast(ui::ToastKind::Warn, result.error); return false; }
+    if (result.applied()) {
+        ctx.notifyDocumentProjectEdited();
+        syncProjectAnnotations(ctx, &result);
+    }
+    return true;
+}
+
+void BinaryViewTab::syncProjectOverrides(AppContext& ctx) {
+    if (!documentMatches(ctx) || !projectLoaded_ || overrideGeneration_ == ctx.staticOverrideGeneration()) return;
+    overrideGeneration_ = ctx.staticOverrideGeneration();
+    functionsDirty_ = true;
+    invalidateNameDependentCaches();
+}
+
+bool BinaryViewTab::applyProjectOverride(AppContext& ctx, const DocumentOverrideCommand& command,
+    const char* label, const DocumentEditTicket* ticket, std::string* error) {
+    if (!documentMatches(ctx) || !projectLoaded_) {
+        if (error) *error = "The override editor no longer owns this document.";
+        return false;
+    }
+    const auto result = ctx.editStaticOverrides(ticket ? *ticket : ctx.staticDocumentEditTicket(), command, label);
+    if (!result.accepted()) {
+        if (error) *error = result.error;
+        else ui::Toast(ui::ToastKind::Warn, result.error);
+        return false;
+    }
+    if (result.applied()) {
+        ctx.notifyDocumentProjectEdited();
+        syncProjectOverrides(ctx);
+        if (result.historyBarrier) ui::Toast(ui::ToastKind::Warn,
+            "Override applied; undo history was cleared because the edit exceeds its 8 MiB budget.");
+    }
+    if (error) error->clear();
+    return true;
+}
+
+bool BinaryViewTab::undoProjectEdit(AppContext& ctx, bool redo) {
+    if (!documentMatches(ctx) || !projectLoaded_ || !ctx.staticBinary().loaded()) return false;
+    const auto* edit = ctx.nextStaticProjectEdit(redo);
+    if (!edit) { ui::Toast(ui::ToastKind::Info, redo ? "Nothing to redo." : "Nothing to undo."); return false; }
+    if (edit->kind == ProjectEditKind::Patches && (!livePatchOriginals_.empty() || livePatchWorkflow_)) {
+        ui::Toast(ui::ToastKind::Warn, "Revert the retained LIVE patches in Patches before undoing FILE patch history.");
+        return false;
+    }
+    const auto experiment = authorizationExperiment_.snapshot();
+    if ((edit->kind == ProjectEditKind::Patches || edit->kind == ProjectEditKind::Overrides) &&
+        (experiment.state == AuthorizationExperimentState::BreakRequested ||
+         experiment.state == AuthorizationExperimentState::Forced)) {
+        ui::Toast(ui::ToastKind::Warn, "Finish or restore the Authorization experiment before changing this history entry.");
+        return false;
+    }
+    if (edit->breakpointTransaction) return replayFileBreakpointEdit(ctx, redo);
+    const bool ownedTransaction = edit->metadataTransaction || edit->patchTransaction || edit->overrideTransaction || edit->semanticTransferTransaction || edit->analystMetadataTransaction || edit->typesTransaction || edit->gameMakerTransaction;
+    const auto result = ctx.replayStaticProjectEdit(ctx.staticDocumentEditTicket(), redo);
+    if (!result.applied()) { if (!result.error.empty()) ui::Toast(ui::ToastKind::Warn, result.error); return false; }
+    if (ownedTransaction) ctx.notifyDocumentProjectEdited();
+    if (result.domains & DocumentValueAnnotations) {
+        retireStaticDecompilation();
+        staticDecompile_.invalidateMetadataStamp();
+    }
+    if (result.domains & DocumentPatches) {
+        normalizePatchDestination(ctx.staticProject());
+        patchCompareValid_ = false;
+        if (result.patchTransition && result.patchTransition->changedByteCount)
+            invalidatePatchSetImage(ctx, result.patchTransition.get());
+    }
+    syncProjectAnnotations(ctx, &result);
+    syncProjectOverrides(ctx);
+    syncAnalystMetadata(ctx);
+    syncWatchExpressions(ctx);
+    hexEditNibble_ = -1;
+    return true;
 }
 
 std::string BinaryViewTab::annName(AppContext& /*ctx*/, uint64_t addr) {
@@ -12468,7 +13044,8 @@ std::string BinaryViewTab::annName(AppContext& /*ctx*/, uint64_t addr) {
     return (it != names_.end()) ? it->second : std::string();
 }
 
-void BinaryViewTab::setStaticCursor(uint64_t va, bool valid) {
+void BinaryViewTab::setStaticCursor(ImageVA address, bool valid) {
+    const uint64_t va = address.value();
     cursorVA_ = va;
     cursorValid_ = valid;
     cursorLive_ = false;
@@ -12483,38 +13060,45 @@ void BinaryViewTab::setStaticCursor(uint64_t va, bool valid) {
         case 5: view = DocumentView::CallGraph; break;
         case 7: view = DocumentView::Overview; break;
         }
-        navigation_->replaceCurrent({va, valid, view, DocumentAddressSpace::File});
-        if (mainView_ >= 0 && mainView_ <= 5 && viewPins_[mainView_].valid)
+        navigation_->replaceCurrent(valid ? DocumentLocation{ImageVA{va}, view} : DocumentLocation{});
+        if (mainView_ >= 0 && mainView_ <= 5 && viewPins_[mainView_].valid())
             viewPins_[mainView_] = navigation_->current();
     }
 }
 
-void BinaryViewTab::setLiveCursor(uint64_t va, bool valid) {
+DebugTargetIdentity BinaryViewTab::frameLiveTarget() const {
+    return frameSnap_ && frameSnap_->attached() && frameSnap_->state != DbgState::Terminated
+        ? DebugTargetIdentity{frameSnap_->pid, frameSnap_->sessionGeneration}
+        : DebugTargetIdentity{};
+}
+
+void BinaryViewTab::setLiveCursor(RuntimeVA address, DebugTargetIdentity owner, bool valid) {
+    if (valid && !DebugTargetIdentityMatches(owner, frameLiveTarget())) return;
+    const uint64_t va = address.value();
     cursorVA_ = va;
     cursorValid_ = valid;
     cursorLive_ = true;
     retainedLiveCursorVA_ = va;
     retainedLiveCursorValid_ = valid;
+    retainedLiveCursorOwner_ = valid ? owner : DebugTargetIdentity{};
     if (navigation_ && !restoringNavigation_) {
-        const DebugTargetIdentity target = frameSnap_
-            ? DebugTargetIdentity{frameSnap_->pid, frameSnap_->sessionGeneration}
-            : DebugTargetIdentity{};
-        navigation_->replaceCurrent({va, valid, DocumentView::LiveAssembly,
-                                     DocumentAddressSpace::Live, target});
-        if (mainView_ == 4 && viewPins_[4].valid) viewPins_[4] = navigation_->current();
+        navigation_->replaceCurrent(valid ? DocumentLocation{address, owner} : DocumentLocation{});
+        if (mainView_ == 4 && viewPins_[4].valid()) viewPins_[4] = navigation_->current();
     }
 }
 
-void BinaryViewTab::navigateTo(uint64_t va) {
-    if (mainView_ == 7) mainView_ = 0; // an address request leaves the non-address Overview
-    const bool live = (mainView_ == 4);   // live view cursors are runtime VAs
-    if (decompBoundedRangeValid_ && decompBoundedRangeVA_ != va)
-        decompBoundedRangeValid_ = false;
+void BinaryViewTab::navigateTo(ImageVA address) {
+    // Address provenance is supplied by the caller, independent of presentation.
+    if (mainView_ == 4 || mainView_ == 7) mainView_ = 0;
     // Preserve the selected source before installing the destination. Cursor
     // selection already replaced the current anchor without adding a jump.
     const DocumentLocation source = navigation_ ? navigation_->current() : DocumentLocation{};
-    if (live) setLiveCursor(va);
-    else      setStaticCursor(va);
+    setStaticCursor(address);
+    finishCursorNavigation(source);
+}
+
+void BinaryViewTab::finishCursorNavigation(const DocumentLocation& source) {
+    staticDecompile_.boundedAuthorized(cursorVA_, false);
     if (navigation_) {
         const DocumentLocation destination = navigation_->current();
         navigation_->replaceCurrent(source);
@@ -12530,13 +13114,13 @@ void BinaryViewTab::navigateTo(uint64_t va) {
     liveWindowScrollSettleFrames_ = 0;
     liveWindowScrollSampleValid_ = false;
     followLiveRip_ = false;
-    navFlashVA_ = va; navFlashValid_ = true; navFlashLive_ = live;
+    navFlashVA_ = cursorVA_; navFlashValid_ = cursorValid_; navFlashLive_ = cursorLive_;
     navFlashT0_ = ImGui::GetTime();
 }
 bool BinaryViewTab::canNavigateBack() const {
     return navigation_ && !navigation_->backStack().empty();
 }
-void BinaryViewTab::navigateToStaticView(uint64_t va, DocumentView view) {
+void BinaryViewTab::navigateToStaticView(ImageVA va, DocumentView view) {
     switch (view) {
     case DocumentView::Pseudocode: mainView_ = 1; break;
     case DocumentView::Hex: mainView_ = 2; break;
@@ -12551,8 +13135,9 @@ bool BinaryViewTab::canNavigateForward() const {
 }
 
 void BinaryViewTab::restoreNavigationLocation(const DocumentLocation& location) {
-    if (!location.valid) return;
-    const bool live = location.addressSpace == DocumentAddressSpace::Live;
+    if (!location.valid()) return;
+    const bool live = location.addressSpace() == DocumentAddressSpace::Live;
+    if (live && !DebugTargetIdentityMatches(location.target(), frameLiveTarget())) return;
     switch (location.view) {
     case DocumentView::Assembly: mainView_ = 0; break;
     case DocumentView::Pseudocode: mainView_ = 1; break;
@@ -12565,20 +13150,20 @@ void BinaryViewTab::restoreNavigationLocation(const DocumentLocation& location) 
     restoringNavigation_ = true;
     if (live) {
         mainView_ = 4;
-        setLiveCursor(location.va);
-    } else if (location.addressSpace == DocumentAddressSpace::FileOffset) {
+        setLiveCursor(RuntimeVA{location.va()}, location.target());
+    } else if (location.addressSpace() == DocumentAddressSpace::FileOffset) {
         mainView_ = 2;
         // An offset is not a VA. Hex resolves mapped cursor metadata when it
         // next renders; preserve the separate last FILE instruction meanwhile.
         cursorVA_ = 0; cursorValid_ = false; cursorLive_ = false;
-        hexCursorOff_ = location.va; hexPendScroll_ = location.va;
-        hexSelA_ = hexSelB_ = location.va;
+        hexCursorOff_ = location.va(); hexPendScroll_ = location.va();
+        hexSelA_ = hexSelB_ = location.va();
         hexEditNibble_ = -1; hexLastScrollValid_ = false;
     } else {
-        setStaticCursor(location.va);
+        setStaticCursor(ds::ImageVA{location.va()});
         hexLastScrollValid_ = false;
     }
-    if (mainView_ >= 0 && mainView_ <= 5 && viewPins_[mainView_].valid)
+    if (mainView_ >= 0 && mainView_ <= 5 && viewPins_[mainView_].valid())
         viewPins_[mainView_] = location;
     restoringNavigation_ = false;
     lastAsmScrollValid_ = false;
@@ -12586,42 +13171,46 @@ void BinaryViewTab::restoreNavigationLocation(const DocumentLocation& location) 
     liveBrowseValid_ = false;
     lastScrolledRip_ = 0; lastScrolledRipValid_ = false; followLiveRip_ = false;
     liveWindowScrollSettleFrames_ = 0;
-    decompBoundedRangeValid_ = false;
-    navFlashVA_ = location.va;
-    navFlashValid_ = location.addressSpace != DocumentAddressSpace::FileOffset;
+    staticDecompile_.retireBounded();
+    navFlashVA_ = location.va();
+    navFlashValid_ = location.addressSpace() != DocumentAddressSpace::FileOffset;
     navFlashLive_ = live;
     navFlashT0_ = ImGui::GetTime();
 }
 
 void BinaryViewTab::navBack() {
+    if (navigation_) navigation_->retireLiveLocations(frameLiveTarget());
     if (navigation_ && navigation_->goBack()) restoreNavigationLocation(navigation_->current());
 }
 void BinaryViewTab::navForward() {
+    if (navigation_) navigation_->retireLiveLocations(frameLiveTarget());
     if (navigation_ && navigation_->goForward()) restoreNavigationLocation(navigation_->current());
 }
 
-void BinaryViewTab::selectFileOffset(AppContext& ctx, uint64_t offset) {
+void BinaryViewTab::selectFileOffset(AppContext& ctx, FileOffset address) {
+    const uint64_t offset = address.value();
     if (offset >= ctx.staticBinary().bytes().size()) return;
     hexCursorOff_ = offset;
     uint64_t va = 0;
     if (ctx.staticBinary().offsetToVA(offset, va)) {
-        setStaticCursor(va);
+        setStaticCursor(ds::ImageVA{va});
         hexLastScroll_ = va; hexLastScrollValid_ = true;
     } else {
         cursorVA_ = 0; cursorValid_ = false; cursorLive_ = false;
         hexLastScrollValid_ = false;
     }
     if (navigation_) navigation_->replaceCurrent(
-        {offset, true, DocumentView::Hex, DocumentAddressSpace::FileOffset});
-    if (mainView_ == 2 && navigation_ && viewPins_[2].valid)
+        DocumentLocation{FileOffset{offset}});
+    if (mainView_ == 2 && navigation_ && viewPins_[2].valid())
         viewPins_[2] = navigation_->current();
 }
 
-void BinaryViewTab::navigateToFileOffset(AppContext& ctx, uint64_t offset) {
+void BinaryViewTab::navigateToFileOffset(AppContext& ctx, FileOffset address) {
+    const uint64_t offset = address.value();
     if (offset >= ctx.staticBinary().bytes().size()) return;
     const DocumentLocation source = navigation_ ? navigation_->current() : DocumentLocation{};
     mainView_ = 2;
-    selectFileOffset(ctx, offset);
+    selectFileOffset(ctx, ds::FileOffset{offset});
     hexSelA_ = hexSelB_ = offset;
     if (navigation_) {
         const DocumentLocation destination = navigation_->current();
@@ -12633,17 +13222,17 @@ void BinaryViewTab::navigateToFileOffset(AppContext& ctx, uint64_t offset) {
 
 void BinaryViewTab::updateNavigationRepresentation() {
     if (!navigation_) return;
-    if (mainView_ == 2 && navigation_->current().addressSpace == DocumentAddressSpace::FileOffset)
+    if (mainView_ == 2 && navigation_->current().addressSpace() == DocumentAddressSpace::FileOffset)
         return;
-    if (cursorLive_) setLiveCursor(cursorVA_, cursorValid_);
-    else if (cursorValid_) setStaticCursor(cursorVA_);
-    else if (staticCursorValid_ && mainView_ != 4) setStaticCursor(staticCursorVA_);
+    if (cursorLive_) setLiveCursor(RuntimeVA{cursorVA_}, retainedLiveCursorOwner_, cursorValid_);
+    else if (cursorValid_) setStaticCursor(ds::ImageVA{cursorVA_});
+    else if (staticCursorValid_ && mainView_ != 4) setStaticCursor(ds::ImageVA{staticCursorVA_});
 }
-void BinaryViewTab::gotoStatic(AppContext& ctx, uint64_t fileVA) {
+void BinaryViewTab::gotoStatic(AppContext& ctx, ImageVA fileVA) {
     if (mainView_ == 4) {
         uint64_t runtimeVA = 0;
-        if (staticBreakpointRuntimeVA(ctx, fileVA, runtimeVA)) {
-            liveNavigate(runtimeVA);
+        if (staticBreakpointRuntimeVA(ctx, fileVA.value(), runtimeVA)) {
+            liveNavigate(ds::RuntimeVA{runtimeVA}, frameLiveTarget());
             return;
         }
         // The attachment may be unrelated (or this RVA may not be mapped). Keep
@@ -12661,7 +13250,7 @@ void BinaryViewTab::gotoExportTarget(AppContext& ctx, const BinaryFile::Export& 
     // Retain the raw ELF symbol value in the model/display, but consume the
     // Thumb-state bit as decoder state for navigation.
     const uint64_t target = ex.isCode && ctx.staticArch() == Arch::THUMB ? (ex.va & ~uint64_t{1}) : ex.va;
-    navigateTo(target);
+    navigateTo(ds::ImageVA{target});
 }
 void BinaryViewTab::gotoResourceData(const BinaryFile::Resource& r) {
     if (!r.mapped) return; // VA 0 is valid for a deliberately zero-based image
@@ -12669,14 +13258,15 @@ void BinaryViewTab::gotoResourceData(const BinaryFile::Resource& r) {
     // resource's mapped VA (which the Hex view translates to a file offset).
     mainView_ = 2;
     hexLastScrollValid_ = false;
-    navigateTo(r.va);
+    navigateTo(ds::ImageVA{r.va});
 }
-void BinaryViewTab::liveNavigate(uint64_t va) {
-    // Callers in lower inspectors can request a runtime address while a static
-    // viewport is selected. Make the address space explicit before navigateTo
-    // records the history entry.
+bool BinaryViewTab::liveNavigate(RuntimeVA va, DebugTargetIdentity owner) {
+    if (!DebugTargetIdentityMatches(owner, frameLiveTarget())) return false;
+    const DocumentLocation source = navigation_ ? navigation_->current() : DocumentLocation{};
     mainView_ = 4;
-    navigateTo(va);
+    setLiveCursor(va, owner);
+    finishCursorNavigation(source);
+    return true;
 }
 
 void BinaryViewTab::restoreStaticCursor(AppContext& ctx) {
@@ -12705,11 +13295,11 @@ void BinaryViewTab::restoreStaticCursor(AppContext& ctx) {
         (void)acceptMapped(project.lastCursor);
     if (navigation_) {
         const auto& current = navigation_->current();
-        if (!candidateValid && current.valid && current.addressSpace == DocumentAddressSpace::File)
-            (void)acceptMapped(current.va);
+        if (!candidateValid && current.valid() && current.addressSpace() == DocumentAddressSpace::File)
+            (void)acceptMapped(current.va());
         for (auto it = navigation_->backStack().rbegin();
              it != navigation_->backStack().rend() && !candidateValid; ++it)
-            if (it->addressSpace == DocumentAddressSpace::File) (void)acceptMapped(it->va);
+            if (it->addressSpace() == DocumentAddressSpace::File) (void)acceptMapped(it->va());
     }
     if (!candidateValid && ctx.staticBinary().hasEntryPoint())
         (void)acceptMapped(ctx.staticBinary().entryPointVA());
@@ -12725,12 +13315,12 @@ void BinaryViewTab::restoreStaticCursor(AppContext& ctx) {
     if (candidateValid) {
         // Merely changing representations is not a new investigation jump. Do
         // not mutate back/forward history; just restore its FILE-space anchor.
-        setStaticCursor(candidate);
+        setStaticCursor(ds::ImageVA{candidate});
         asmWindowBrowseValid_ = false;
         asmWindowPanScrollValid_ = false;
         lastAsmScrollValid_ = false;
     } else {
-        setStaticCursor(0, false);
+        setStaticCursor(ds::ImageVA{0}, false);
         asmWindowBrowseValid_ = false;
         asmWindowPanScrollValid_ = false;
         lastAsmScrollValid_ = false;
@@ -12745,35 +13335,39 @@ void BinaryViewTab::restoreStaticCursor(AppContext& ctx) {
         navFlashValid_ = false;
         navFlashLive_ = false;
     }
-    decompBoundedRangeValid_ = false;
+    staticDecompile_.retireBounded();
 }
 
 void BinaryViewTab::restoreLiveCursor(const DbgSnapshot& snap) {
-    if (cursorLive_) return;
+    const DebugTargetIdentity owner{snap.pid, snap.sessionGeneration};
+    const bool currentOwner = DebugTargetIdentityMatches(owner, frameLiveTarget());
+    if (cursorLive_ && currentOwner &&
+        DebugTargetIdentityMatches(retainedLiveCursorOwner_, owner)) return;
 
     // Live history is exact-session-owned: retireChangedLiveSession removes it
     // on detach and same-PID reattach. Reuse the most recent manual live focus;
     // otherwise seed the current debugger RIP without treating a FILE VA as a
     // runtime address.
-    bool restored = retainedLiveCursorValid_;
-    if (restored) setLiveCursor(retainedLiveCursorVA_);
-    if (!restored && navigation_) {
+    bool restored = currentOwner && retainedLiveCursorValid_ &&
+        DebugTargetIdentityMatches(retainedLiveCursorOwner_, owner);
+    if (restored) setLiveCursor(RuntimeVA{retainedLiveCursorVA_}, retainedLiveCursorOwner_);
+    if (!restored && currentOwner && navigation_) {
         for (auto it = navigation_->backStack().rbegin();
              it != navigation_->backStack().rend(); ++it) {
-            if (it->addressSpace != DocumentAddressSpace::Live ||
-                !DebugTargetIdentityMatches(it->target, {snap.pid, snap.sessionGeneration})) continue;
-            setLiveCursor(it->va);
+            if (it->addressSpace() != DocumentAddressSpace::Live ||
+                !DebugTargetIdentityMatches(it->target(), {snap.pid, snap.sessionGeneration})) continue;
+            setLiveCursor(RuntimeVA{it->va()}, it->target());
             restored = true;
             break;
         }
     }
-    if (!restored && snap.attached() && snap.regs.rip) {
-        setLiveCursor(snap.regs.rip);
+    if (!restored && currentOwner && snapshotInstructionPointerAvailable(snap)) {
+        setLiveCursor(RuntimeVA{snap.regs.rip}, owner);
         followLiveRip_ = true;
         restored = true;
     }
     if (!restored) {
-        setLiveCursor(0, false);
+        setLiveCursor(ds::RuntimeVA{0}, frameLiveTarget(), false);
     }
     liveBrowseValid_ = false;
     liveBrowseRefillDirection_ = 0;
@@ -12798,87 +13392,32 @@ void BinaryViewTab::toggleBreakpoint(AppContext& ctx, uint64_t va) {
     // through the verified module translation below.
     if (mainView_ == 4) {
         if (!frameSnap_ || !frameSnap_->attached()) return;
-        const DebugTargetIdentity frameTarget{
-            frameSnap_->pid, frameSnap_->sessionGeneration
-        };
-        if (ctx.debug.hasBreakpoint(va)) {
-            ctx.debug.removeBreakpointForSession(frameTarget, va);
-        } else {
-            ctx.debug.addBreakpointForSession(frameTarget, va);
-        }
+        if(const auto* captured=breakpointInfo(*frameSnap_,va))
+            submitSoftwareBreakpointEdit(ctx,*frameSnap_,DebugSoftwareBreakpointRemove{captured->id});
+        else createSoftwareBreakpoint(ctx,*frameSnap_,RuntimeVA{va});
         return;
     }
 
     if (!hasBreakpoint(breakpoints_, va) && !acceptListingInstructionBoundary(ctx, va)) return;
-
-    uint64_t runtimeVA = 0;
-    const bool canArm = staticBreakpointRuntimeVA(ctx, va, runtimeVA);
-    const DebugTargetIdentity frameTarget = frameSnap_
-        ? DebugTargetIdentity{ frameSnap_->pid, frameSnap_->sessionGeneration }
-        : DebugTargetIdentity{};
-    if (hasBreakpoint(breakpoints_, va)) {
-        breakpoints_.erase(va);
-        resetStaticBreakpointArming(va);
-        if (canArm) ctx.debug.removeBreakpointForSession(frameTarget, runtimeVA);
-    } else {
-        breakpoints_.insert(va);
-        resetStaticBreakpointArming(va);
-        armPendingStaticBreakpoints(ctx);
-        std::string detail;
-        const char* status = staticBreakpointStatus(ctx, va, detail);
-        ui::Toast(ui::ToastKind::Info, std::string("Breakpoint ") + status +
-            (detail.empty() ? "" : ": " + detail));
-    }
-    projectDirty_ = true;
+    if (hasBreakpoint(breakpoints_, va))
+        applyFileBreakpointEdit(ctx, RemoveDocumentBreakpoint{ImageVA{va}}, "remove breakpoint intent");
+    else addFileBreakpointIntents(ctx, std::span<const uint64_t>(&va, 1));
 }
 
 bool BinaryViewTab::setBreakpointEnabled(AppContext& ctx, uint64_t projectKey, bool file,
                                           uint64_t runtimeVA, bool enabled) {
-    if (file && !breakpoints_.count(projectKey)) return false;
+    if (file) return applyFileBreakpointEdit(ctx, SetDocumentBreakpointEnabled{ImageVA{projectKey}, enabled},
+        enabled ? "enable breakpoint intent" : "disable breakpoint intent");
     const bool attached = frameSnap_ && frameSnap_->attached();
-    const DebugTargetIdentity owner = attached
-        ? DebugTargetIdentity{frameSnap_->pid, frameSnap_->sessionGeneration} : DebugTargetIdentity{};
-    if (attached) {
-        const auto current = ctx.debug.snapshot();
-        if (!current.attached() || current.pid != owner.pid ||
-            current.sessionGeneration != owner.sessionGeneration ||
-            debugModuleSignature(current) != debugModuleSignature(*frameSnap_)) {
-            ui::Toast(ui::ToastKind::Warn, "Breakpoint unchanged: the debugger session or loaded modules changed.");
-            return false;
-        }
-    }
-    const bool mapped = !file || (attached && staticBreakpointRuntimeVA(ctx, projectKey, runtimeVA));
-    bool queuedOrInstalled = mapped && attached &&
-        (breakpointInfo(*frameSnap_, runtimeVA) || ctx.debug.hasBreakpoint(runtimeVA));
-    if (file && mapped && attached) {
-        const auto pending = staticBreakpointArming_.find(projectKey);
-        queuedOrInstalled |= pending != staticBreakpointArming_.end() && pending->second.queued &&
-            pending->second.pid == owner.pid && pending->second.sessionGeneration == owner.sessionGeneration &&
-            pending->second.runtimeVA == runtimeVA;
-    }
-    if ((!file || queuedOrInstalled) &&
-        (!attached || !ctx.debug.setBreakpointEnabledForSession(owner, runtimeVA, enabled))) {
+    const auto* captured=attached?breakpointInfo(*frameSnap_,runtimeVA):nullptr;
+    if (!captured || !submitSoftwareBreakpointEdit(ctx,*frameSnap_,DebugSoftwareBreakpointEnabled{captured->id,enabled})) {
         ui::Toast(ui::ToastKind::Warn, "Breakpoint unchanged: the debugger rejected the enable/disable request.");
         return false;
-    }
-    if (file) {
-        if (enabled) disabledBreakpoints_.erase(projectKey);
-        else disabledBreakpoints_.insert(projectKey);
-        staticBreakpointExplicitAdds_.erase(projectKey);
-        markStaticBreakpointBoundariesChanged();
-        if (enabled && !queuedOrInstalled) {
-            const bool restoreSavedBoundary = staticBreakpointSavedRestore_.count(projectKey) != 0;
-            resetStaticBreakpointArming(projectKey);
-            if (restoreSavedBoundary) staticBreakpointSavedRestore_.insert(projectKey);
-            armPendingStaticBreakpoints(ctx);
-        }
-        projectDirty_ = true;
     }
     return true;
 }
 
 void BinaryViewTab::resetStaticBreakpointArming(uint64_t fileVA) {
-    if (!breakpoints_.count(fileVA)) disabledBreakpoints_.erase(fileVA);
     staticBreakpointArming_.erase(fileVA);
     staticBreakpointValidationErrors_.erase(fileVA);
     staticBreakpointSavedRestore_.erase(fileVA);
@@ -12904,11 +13443,20 @@ void BinaryViewTab::restoreSavedBreakpointBoundaries(AppContext& ctx) {
 const char* BinaryViewTab::staticBreakpointStatus(AppContext& ctx, uint64_t fileVA,
                                                  std::string& detail) const {
     detail.clear();
+    if (const auto found = nativeBreakpointIntentIndex_.find(fileVA); found != nativeBreakpointIntentIndex_.end()) {
+        const auto& pending = nativeBreakpointIntents_[found->second];
+        if (pending.active && pending.error) { detail = pending.error; return "failed: native intent"; }
+        if (pending.active && pending.admitted) {
+            detail = "The native request was admitted; its complete saved settings have not yet been observed in a later snapshot.";
+            return "queued";
+        }
+    }
     const bool enabled = !disabledBreakpoints_.count(fileVA);
     if (!enabled) {
         uint64_t runtimeVA = 0;
         if (frameSnap_ && frameSnap_->attached() && staticBreakpointRuntimeVA(ctx, fileVA, runtimeVA)) {
             if (const auto* info = breakpointInfo(*frameSnap_, runtimeVA)) {
+                if(info->mappingRetired) { detail="The captured module unloaded. Remove this retired row before creating a breakpoint in its replacement.";return "retired"; }
                 if (!info->error.empty()) { detail = info->error; return "failed"; }
                 if (info->enabled) {
                     detail = "FILE intent is disabled, but this LIVE snapshot is still enabled. The live pause has not been confirmed; retry Pause if it remains enabled.";
@@ -12929,7 +13477,7 @@ const char* BinaryViewTab::staticBreakpointStatus(AppContext& ctx, uint64_t file
         detail = error->second;
     if (!frameSnap_ || !frameSnap_->attached()) {
         if (!detail.empty() && !detail.starts_with("Awaiting ") &&
-            !listRows_.empty() && !listingTopologyPending_)
+            !listingTopology_.rows().empty() && !listingTopology_.topologyPending())
             return "saved; invalid instruction";
         if (const auto condition = condBuf_.find(fileVA); condition != condBuf_.end()) {
             std::string error;
@@ -12951,6 +13499,7 @@ const char* BinaryViewTab::staticBreakpointStatus(AppContext& ctx, uint64_t file
         attempt->second.runtimeVA == runtimeVA)
         return "queued"; // this frame's snapshot predates the accepted request
     if (const SwBreakpointInfo* info = breakpointInfo(*frameSnap_, runtimeVA)) {
+        if(info->mappingRetired) { detail="The captured module unloaded. Its retained row cannot arm or edit the replacement image.";return "retired"; }
         if (!info->error.empty()) {
             detail = info->error;
             return "failed";
@@ -12984,13 +13533,15 @@ const char* BinaryViewTab::staticBreakpointStatus(AppContext& ctx, uint64_t file
         if (attempt->second.queued) return "queued";
     }
     if (!detail.empty() && !detail.starts_with("Awaiting ") &&
-        !listRows_.empty() && !listingTopologyPending_)
+        !listingTopology_.rows().empty() && !listingTopology_.topologyPending())
         return "failed: invalid instruction";
     return "awaiting validation";
 }
 
 void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
     if (!ctx.staticBinary().loaded()) return;
+    if (projectLoaded_ && !syncFileBreakpointIntent(ctx)) return;
+    serviceFileBreakpointReconciliation(ctx);
     const bool attached = frameSnap_ && frameSnap_->attached();
     const DebugTargetIdentity frameTarget = attached
         ? DebugTargetIdentity{ frameSnap_->pid, frameSnap_->sessionGeneration }
@@ -13003,15 +13554,24 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
         };
         mix(ctx.staticBinary().imageRevision());
         mix(isa);
-        mix(listingBoundaryAuthority_.revision());
-        mix(listingTopologyGeneration_);
-        mix(listingTopologyPending_);
-        mix(listRows_.size());
+        mix(listingInstructions_.authorityRevision());
+        mix(listingTopology_.generation());
+        mix(listingTopology_.topologyPending());
+        mix(listingTopology_.rows().size());
         mix(breakpoints_.size());
         mix(disabledBreakpoints_.size());
         mix(frameTarget.pid);
         mix(frameTarget.sessionGeneration);
         mix(attached ? debugModuleSignature(*frameSnap_) : 0);
+        // Matching-file validation can grant FILE -> LIVE authority after this
+        // sweep already finished, without changing the image or debug modules.
+        // Retry on that exact validated mapping transition; an untrusted or
+        // stale document stamp must not authorize an add by itself.
+        uint64_t runtimeBase = 0, runtimeSize = 0;
+        const bool runtimeImage = attached &&
+            ctx.debuggerRuntimeImage(*frameSnap_, runtimeBase, runtimeSize);
+        mix(runtimeImage);
+        if (runtimeImage) { mix(runtimeBase); mix(runtimeSize); }
         // Presence/installation changes acknowledge asynchronous commands. Hit
         // counts and conditions intentionally do not restart validation sweeps.
         if (attached) {
@@ -13062,6 +13622,10 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
         ++staticBreakpointFrameChecks_;
         const uint64_t fileVA = staticBreakpointSweep_[staticBreakpointSweepPosition_++];
         if (!breakpoints_.count(fileVA) || disabledBreakpoints_.count(fileVA)) continue;
+        if (const auto owned = nativeBreakpointIntentIndex_.find(fileVA); owned != nativeBreakpointIntentIndex_.end()) {
+            const auto& intent = nativeBreakpointIntents_[owned->second];
+            if (intent.active && !intent.allowArming) continue;
+        }
         std::string validationError;
         if (staticBreakpointSavedRestore_.count(fileVA)) {
             if (!canRestoreSaved) {
@@ -13070,7 +13634,7 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
             } else if (restoreListingInstructionBoundary(ctx, fileVA, validationError)) {
                 staticBreakpointSavedRestore_.erase(fileVA);
             } else {
-                staticBreakpointRetryPending_ |= listRows_.empty() || listingTopologyPending_;
+                staticBreakpointRetryPending_ |= listingTopology_.rows().empty() || listingTopology_.topologyPending();
             }
         }
         if (validationError.empty() &&
@@ -13097,16 +13661,44 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
         auto& attempt = staticBreakpointArming_[fileVA];
         if (attempt.pid != frameTarget.pid ||
             attempt.sessionGeneration != frameTarget.sessionGeneration ||
+            attempt.controlEpoch != frameSnap_->controlEpoch ||
             attempt.runtimeVA != runtimeVA || attempt.moduleBase != moduleBase ||
             attempt.moduleLoadGeneration != moduleGeneration) {
             attempt = {};
             attempt.pid = frameTarget.pid;
             attempt.sessionGeneration = frameTarget.sessionGeneration;
+            attempt.controlEpoch=frameSnap_->controlEpoch;
             attempt.runtimeVA = runtimeVA;
             attempt.moduleBase = moduleBase;
             attempt.moduleLoadGeneration = moduleGeneration;
         }
         const bool explicitAdd = staticBreakpointExplicitAdds_.count(fileVA) != 0;
+        if(attempt.command) {
+            const auto receipt=ctx.debug.observe(attempt.command);
+            if(!receipt.terminal()&&receipt.phase!=DebugCommandPhase::Expired) {
+                attempt.queued=true;staticBreakpointRetryPending_=true;continue;
+            }
+            attempt.queued=false;
+            if(receipt.phase==DebugCommandPhase::Expired) {
+                attempt.error="Native breakpoint completion expired; retry against the current installed row.";continue;
+            }
+            if(receipt.outcome!=DebugCommandOutcome::Succeeded||!receipt.softwareBreakpointResult||
+                receipt.softwareBreakpointResult->rowCount!=1||
+                !(receipt.softwareBreakpointResult->rows[0].breakpoint==attempt.breakpoint)) {
+                attempt.error=receipt.error==DebugCommandError::None?"The native breakpoint request retired.":DebugCommandErrorText(receipt.error);
+                continue;
+            }
+            // The immutable receipt proves this request's result. A later row
+            // at the same address is not its acknowledgement.
+            if(attempt.terminalObservedFrame<0)attempt.terminalObservedFrame=frame;
+            if(attempt.terminalObservedFrame==frame) { staticBreakpointRetryPending_=true;ctx.wantContinuousRedraw=true;continue; }
+            const auto* current=breakpointInfo(*frameSnap_,runtimeVA);
+            if(!current||!(current->id==attempt.breakpoint)) {
+                attempt.error="The installed breakpoint changed after this completion; retry against the current row.";continue;
+            }
+            attempt.error=current->error;
+            continue;
+        }
         // An explicit new intent supersedes an older snapshot. Ordinary sweeps
         // acknowledge existing successes/failures without issuing duplicate adds.
         if (!explicitAdd && attempt.queuedFrame != frame) {
@@ -13124,23 +13716,18 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
         const auto condition = condBuf_.find(fileVA);
         const std::string text = condition != condBuf_.end() ? condition->second : std::string();
         if (!ValidateBreakpointCondition(text, &attempt.error)) continue;
-        if (!explicitAdd && ctx.debug.hasBreakpoint(runtimeVA)) {
-            attempt.queued = true; // installation completed after our frame snapshot
-            attempt.queuedFrame = frame;
-            staticBreakpointRetryPending_ = true;
-            continue;
-        }
-        if (!ctx.debug.addBreakpointForSession(frameTarget, runtimeVA, text)) {
+        const auto every=everyNBuf_.find(fileVA);
+        const auto admitted=createSoftwareBreakpoint(ctx,*frameSnap_,RuntimeVA{runtimeVA},text,
+            every==everyNBuf_.end()?0:every->second,!disabledBreakpoints_.contains(fileVA));
+        if (!admitted) {
             attempt.error = "The debugger rejected the breakpoint request; the target session may have changed.";
             continue;
         }
         attempt.queued = true;
+        attempt.command=admitted.id;attempt.breakpoint={admitted.id,1,RuntimeVA{runtimeVA}};
         attempt.queuedFrame = frame;
         staticBreakpointExplicitAdds_.erase(fileVA);
         staticBreakpointRetryPending_ = true;
-        if (const auto every = everyNBuf_.find(fileVA);
-            every != everyNBuf_.end() && every->second > 1)
-            ctx.debug.setBreakpointEveryNForSession(frameTarget, runtimeVA, every->second);
     }
     // Adopting saved starts itself changes authority; absorb that local revision
     // so a large restore advances through its worklist instead of restarting.
@@ -13206,6 +13793,7 @@ void BinaryViewTab::renderLiveAssembly(AppContext& ctx) {
     }
 
     const uint64_t rip     = snap.regs.rip;
+    const bool ripValid = snapshotInstructionPointerAvailable(snap);
     // The app toolbar owns checked Native/GML execution. Back/forward and the
     // provenance-aware address input already live in the shared command band.
     if (!listingHeaderRendered_) renderListingToolbar(ctx, true);
@@ -13215,14 +13803,14 @@ void BinaryViewTab::renderLiveAssembly(AppContext& ctx) {
     ImGui::Separator();
 
     // ---- Resolve the focus address, then lay out: main view | register box ----
-    if (followLiveRip_ && rip) {
-        setLiveCursor(rip);
+    if (followLiveRip_ && ripValid) {
+        setLiveCursor(ds::RuntimeVA{rip}, frameLiveTarget());
         liveBrowseValid_ = false;
     }
     // Follow mode is session-owned: while registers are unavailable (typically
     // a running target), never fall back to a cursor retained from another
     // process or from the static image.
-    const bool baseValid = followLiveRip_ ? rip != 0 : (cursorValid_ || rip != 0);
+    const bool baseValid = followLiveRip_ ? ripValid : (cursorValid_ || ripValid);
     const uint64_t base = followLiveRip_ ? rip : (cursorValid_ ? cursorVA_ : rip);
     if (!baseValid) {
         ImGui::TextDisabled("Waiting for the first debug event. Press Pause if the process is running.");
@@ -13253,14 +13841,28 @@ void BinaryViewTab::renderLiveAssembly(AppContext& ctx) {
 }
 
 void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, uint64_t base) {
+    // A frame snapshot can predate an edit in another pane. Validate cache
+    // hits without blocking the UI on the debugger's event-owner lock.
+    const uint64_t viewBase = liveBrowseValid_ ? liveBrowseVA_ : base;
+    const auto frameScope = liveListingScope(ctx, snap, RuntimeVA{viewBase}, 1);
+    const auto frameOwnership = frameScope.valid()
+        ? ctx.debug.inspectLiveListingObservation(frameScope.read) : LiveCodeObservationState::Retired;
+    if (frameOwnership == LiveCodeObservationState::Busy) {
+        ctx.wantContinuousRedraw = true;
+        ImGui::TextDisabled("Checking LIVE listing ownership...");
+        return;
+    }
+    if (frameOwnership != LiveCodeObservationState::Current) {
+        ImGui::TextColored(theme::col::warn(), "Live observation changed. Refreshing...");
+        return;
+    }
     const DebugTargetIdentity frameTarget{ snap.pid, snap.sessionGeneration };
     const uint64_t rip = snap.regs.rip;
-    const uint64_t viewBase = liveBrowseValid_ ? liveBrowseVA_ : base;
     uint64_t exactRuntimeBase = 0, exactRuntimeSize = 0;
     const bool exactRuntimeImage =
         ctx.debuggerRuntimeImage(snap, exactRuntimeBase, exactRuntimeSize);
     const int8_t refillDirection =
-        liveBrowseValid_ && !liveInsns_.empty() ? liveBrowseRefillDirection_ : 0;
+        liveBrowseValid_ && !liveListing_.rows().empty() ? liveBrowseRefillDirection_ : 0;
     if (!refillDirection) {
         liveBrowseRefillDirection_ = 0;
         const ImGuiIO& io = ImGui::GetIO();
@@ -13273,189 +13875,27 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
                 ImGui::IsKeyPressed(ImGuiKey_DownArrow))))
             liveWindowPanScrollValid_ = false;
     }
-    // Back up the window so the focus (RIP when following, or the navigated cursor)
-    // isn't pinned to the very top - you can see the code above it too. Anchor to
-    // the nearest analyzed function start (translated to the runtime base for ASLR)
-    // so the leading context decodes from a real instruction boundary.
-    uint64_t lanchor = 0;
-    uint64_t viewFileVA = 0;
-    if (exactLiveToStaticVA(ctx, viewBase, viewFileVA)) {
-        if (const Func* nf = funcContaining(viewFileVA)) {
-            uint64_t fl = 0;
-            if (staticBreakpointRuntimeVA(ctx, nf->address, fl) &&
-                fl <= viewBase && viewBase - fl <= 128)
-                lanchor = fl;
-        }
-    }
-    IDisassembler* dis = liveDecoder(ctx, snap.is32);   // match the debuggee's bitness (x86 for WOW64)
-    const bool requireEarlierStart = refillDirection == kRefillEarlier;
-    const bool retainCommittedWindow = !refillDirection && !liveInsns_.empty() &&
-        (liveBrowseValid_ || (lastScrolledRipValid_ && liveCacheFocusVA_ == viewBase));
-    uint64_t start = 0;
-    if (retainCommittedWindow) {
-        // A committed window owns its alignment. Re-aligning the refill focus
-        // on the next idle frame can prefer the very function boundary that
-        // the upward refill just crossed, undoing all backward progress. Keep
-        // this start through byte/register/function refreshes as well; only
-        // navigation or another edge request chooses a new window.
-        start = liveCacheStart_;
-    } else if (refillDirection == kRefillLater) {
-        // Start at an existing decoded boundary and retain half the old rows.
-        // This leaves enough overlap to preserve the visible viewport even
-        // when instructions are much wider than the initial 128-byte context.
-        start = liveInsns_[liveInsns_.size() / 2].address;
-    } else {
-        start = alignWindowStart(ctx.debug, *dis, snap.pid,
-                                 snap.sessionGeneration, viewBase,
-                                 requireEarlierStart ? 256 : 128,
-                                 lanchor, requireEarlierStart);
-    }
+    bool windowContentChanged=false;
+    if(!prepareLiveListing(ctx,snap,viewBase,windowContentChanged))return;
+    updateLiveExportStarts(ctx,snap);
+    renderLiveListingRows(ctx,snap,viewBase,windowContentChanged);
+}
 
-    // The live decode is cached. Re-reading process memory and re-disassembling 256
-    // instructions (plus rebuilding the address index and function-divider set) on
-    // every frame churned the heap, and the working set climbed steadily while
-    // attached. Rebuild only when the window start, RIP (catches stepping and
-    // self-modifying code), a live write/patch/re-analyze (liveGen_), the function
-    // set, or the target process changes.
-    const auto windowSignature = [&](uint64_t address) {
-        return address ^ (rip * 0x9E3779B97F4A7C15ull)
-                     ^ ((uint64_t)liveGen_ << 1) ^ (functionsGen_ * 0xD6E8FEB86659FD93ull)
-                     ^ ((uint64_t)symPid_ << 33) ^ ((uint64_t)ctx.staticEngine() << 56);   // engine switch -> re-decode
+void BinaryViewTab::renderLiveListingRows(AppContext& ctx,const DbgSnapshot& snap,uint64_t viewBase,bool windowContentChanged) {
+    struct RenderScope {bool& value;RenderScope(bool& v):value(v){value=true;}~RenderScope(){value=false;}} renderScope(renderingLiveListing_);
+    const DebugTargetIdentity frameTarget{snap.pid,snap.sessionGeneration};
+    const uint64_t rip=snap.regs.rip,start=liveListing_.start();
+    uint64_t exactRuntimeBase=0,exactRuntimeSize=0;
+    const bool exactRuntimeImage=ctx.debuggerRuntimeImage(snap,exactRuntimeBase,exactRuntimeSize);
+
+    const auto displayedOwner=liveListing_.current();
+    auto validateDisplayed=[&](uint64_t address) {
+        Instruction ignored;std::string error;
+        return liveInstructionForCopy(ctx,snap,address,ignored,error);
     };
-    uint64_t liveSig = windowSignature(start);
-    bool windowContentChanged = false;
-    if (liveSig != liveCacheSig_ || liveCacheStart_ != start || liveInsns_.empty() ||
-        refillDirection) {
-        if (liveBuf_.size() < 4096) liveBuf_.resize(4096);   // reused scratch; never realloc'd per frame
-        // Read page-sized pieces so an unreadable following page cannot hide
-        // the readable prefix. Windows may return zero for a request spanning
-        // PAGE_NOACCESS even when its first instructions are fully readable.
-        size_t got = 0;
-        while (got < 4096) {
-            uint64_t at = 0;
-            if (!CheckedAddressAdd(start, static_cast<uint64_t>(got), at)) break;
-            const size_t piece = std::min<size_t>(4096 - got, 4096 - (at & 4095));
-            const size_t read = ctx.debug.readMemoryMaskedForSession(
-                snap.pid, snap.sessionGeneration, at, liveBuf_.data() + got, piece);
-            got += read;
-            if (read != piece) break;
-        }
-        if (got && !ctx.debug.memorySessionMatches(frameTarget)) got = 0;
-        if (!got && !refillDirection) {
-            liveBrowseRefillDirection_ = 0;
-            ImGui::TextColored(theme::col::bad(), "Could not read process memory at 0x%llX.", (unsigned long long)start);
-            return;   // leave the previous cache intact rather than poisoning it with an empty decode
-        }
-        std::vector<uint64_t> boundaries = retainCommittedWindow || refillDirection
-            ? liveDecodeBoundaries_ : std::vector<uint64_t>{viewBase};
-        if (requireEarlierStart) boundaries.push_back(liveInsns_.front().address);
-        std::sort(boundaries.begin(), boundaries.end());
-        boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
-        std::vector<Instruction> candidate;
-        const size_t decodeLimit = requireEarlierStart ? 512 : 256;
-        size_t segmentOffset = 0;
-        auto decodeThrough = [&](size_t endOffset) {
-            if (endOffset <= segmentOffset || candidate.size() >= decodeLimit) return;
-            // Never let an ambiguous preceding byte stream consume a committed
-            // instruction. A segment's truncated prefix uses normal db recovery.
-            // Retain these boundaries through refreshes as well: a step or byte
-            // edit must not silently merge the selected NOP into preceding data.
-            auto segment = dis->disassemble(liveBuf_.data() + segmentOffset,
-                endOffset - segmentOffset, start + segmentOffset,
-                decodeLimit - candidate.size());
-            candidate.insert(candidate.end(), std::make_move_iterator(segment.begin()),
-                             std::make_move_iterator(segment.end()));
-            segmentOffset = endOffset;
-        };
-        for (uint64_t boundary : boundaries)
-            if (boundary > start && boundary - start < got)
-                decodeThrough(static_cast<size_t>(boundary - start));
-        decodeThrough(got);
-        if (requireEarlierStart && !candidate.empty()) {
-            // A byte lookback can contain 256 one-byte instructions. Keep at
-            // most half a window before the old boundary so the instruction
-            // anchoring the visible viewport is always retained after refill.
-            // Without this overlap, a fast upward gesture can replace every
-            // visible row and make an otherwise valid refill look like a jump.
-            const auto boundary = std::find_if(candidate.begin(), candidate.end(),
-                [&](const Instruction& in) { return in.address == liveInsns_.front().address; });
-            if (boundary != candidate.end()) {
-                const size_t preceding = static_cast<size_t>(boundary - candidate.begin());
-                if (preceding > 128)
-                    candidate.erase(candidate.begin(), candidate.begin() + (preceding - 128));
-            }
-            if (candidate.size() > 256) candidate.resize(256);
-            start = candidate.front().address;
-            liveSig = windowSignature(start);
-        }
-        if (!refillDirection ||
-            windowRefillAdvanced(refillDirection, liveInsns_, candidate)) {
-            liveInsns_ = std::move(candidate);
-            const uint64_t decodedEnd = windowEndExclusive(liveInsns_);
-            boundaries.erase(std::remove_if(boundaries.begin(), boundaries.end(),
-                [&](uint64_t boundary) { return boundary <= start || boundary >= decodedEnd; }),
-                boundaries.end());
-            liveDecodeBoundaries_ = std::move(boundaries);
-            windowContentChanged = true;
-
-            liveIdxOf_.clear();
-            liveIdxOf_.reserve(liveInsns_.size() * 2);
-            for (int i = 0; i < (int)liveInsns_.size(); ++i) liveIdxOf_[liveInsns_[i].address] = i;
-
-            // Function starts: in-window call targets + analyzed functions + the containing
-            // module's exports -> a "sub_X" divider is printed before each one.
-            liveFuncSet_.clear();
-            for (const auto& in : liveInsns_) if (in.isCall && HasBranchTarget(in)) liveFuncSet_.insert(in.branchTarget);
-            if (exactRuntimeImage) {
-                const uint64_t fileBase = ctx.staticBinary().imageBase();
-                for (const auto& f : functions_) {
-                    if (f.address < fileBase) continue;
-                    const uint64_t rva = f.address - fileBase;
-                    size_t available = 0;
-                    uint64_t runtimeVA = 0;
-                    if (rva < exactRuntimeSize &&
-                        ctx.staticBinary().ptrFromVA(f.address, available) && available &&
-                        CheckedAddressAdd(exactRuntimeBase, rva, runtimeVA))
-                        liveFuncSet_.insert(runtimeVA);
-                }
-            }
-            if (symAttached_) {
-                if (liveModulesPid_ != symPid_ || liveModules_.empty()) {
-                    ProcessManager pm; liveModules_ = pm.modules(symPid_); liveModulesPid_ = symPid_;
-                }
-                for (const auto& m : liveModules_)
-                    if (start >= m.base && start < m.base + m.size) {
-                        auto it = modExports_.find(m.base);
-                        if (it == modExports_.end()) {
-                            std::vector<std::pair<uint64_t, std::string>> ex;
-                            parseExports(ctx.debug, m.base, ex);
-                            std::sort(ex.begin(), ex.end());
-                            it = modExports_.emplace(m.base, std::move(ex)).first;
-                        }
-                        for (const auto& e : it->second) liveFuncSet_.insert(e.first);
-                        break;
-                }
-            }
-            liveCacheStart_ = start; liveCacheSig_ = liveSig;
-            liveCacheFocusVA_ = viewBase;
-        } else {
-            // Keep the last useful extent at a real mapping boundary. A later
-            // wheel/Page action remains armed because edge requests are no
-            // longer de-duplicated by their focus address.
-            start = liveCacheStart_;
-            liveWindowPanScrollValid_ = false;
-        }
-        liveBrowseRefillDirection_ = 0;
-    }
-    if (liveInsns_.empty()) {
-        ImGui::TextDisabled("No instructions decoded at 0x%llX.", (unsigned long long)start);
-        return;
-    }
-
-    // Alias the cached members so the render loop below reads unchanged.
-    auto& insns   = liveInsns_;
-    auto& idxOf   = liveIdxOf_;
-    auto& funcSet = liveFuncSet_;
+    const auto& insns=liveListing_.rows();
+    const auto& idxOf=liveListing_.index();
+    const auto& funcSet=liveFuncSet_;
 
     std::vector<float> rowY(insns.size(), -1.0f);
     float laneX0 = 0.0f, addrX = 0.0f;
@@ -13515,11 +13955,11 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
             const auto& in = insns[i];
             // Divider row before a function's first instruction (same renderer as
             // the static listing, so names/colors can't drift between the views).
-            if (i > 0 && funcSet.count(in.address)) renderAsmFuncHeader(ctx, in.address);
+            if (i > 0 && (funcSet.count(in.address) || liveExportStarts_.count(in.address))) renderAsmFuncHeader(ctx, in.address);
             ImGui::TableNextRow();
             ImGui::PushID((void*)(uintptr_t)in.address);
 
-            bool rowAtRip = rip == in.address;
+            bool rowAtRip = snap.registersValid && rip == in.address;
             bool rowSel   = cursorValid_ && in.address == cursorVA_ && !rowAtRip;
             bool rowJump  = !rowAtRip && !rowSel && hlJumpValid_ && in.address == hlJumpVA_;
             bool rowMulti = selVAs_.size() > 1 && !rowAtRip && !rowSel && selVAs_.count(in.address);
@@ -13548,9 +13988,10 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
             ImGui::PushStyleColor(ImGuiCol_Text, gutterText);
             if (ImGui::Selectable(bp ? "*" : " ", false, ImGuiSelectableFlags_None, ImVec2(0, 0))) {
                 if (bp) {
-                    ctx.debug.removeBreakpointForSession(frameTarget, in.address);
+                    if(const auto* captured=breakpointInfo(snap,in.address))
+                        submitSoftwareBreakpointEdit(ctx,snap,DebugSoftwareBreakpointRemove{captured->id});
                 } else {
-                    ctx.debug.addBreakpointForSession(frameTarget, in.address);
+                    createSoftwareBreakpoint(ctx,snap,RuntimeVA{in.address});
                 }
             }
             ImGui::PopStyleColor();
@@ -13584,7 +14025,7 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
                 addrLbl, false, ImGuiSelectableFlags_SelectOnClick);
             assemblyRowSelection(ctx, in, true, &insns, addressActivated, "live_ictx");
             ImGui::PopStyleColor();
-            if (liveWindowPanScrollValid_ && in.address == liveWindowPanScrollVA_) {
+            if (!liveListing_.busy() && liveWindowPanScrollValid_ && in.address == liveWindowPanScrollVA_) {
                 // Carry a rendered instruction's position across replacement
                 // of the bounded buffer, including intervening function rows.
                 const float wantedY = ImGui::GetWindowPos().y + liveWindowPanScrollOffsetY_;
@@ -13612,19 +14053,20 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
                 ctx.wantContinuousRedraw = true;
                 focusScrollHit = true;
             }
-            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && HasBranchTarget(in))
-                liveNavigate(in.branchTarget);
+            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && HasBranchTarget(in) && validateDisplayed(in.address))
+                liveNavigate(ds::RuntimeVA{in.branchTarget}, frameLiveTarget());
             if (ImGui::BeginPopupContextItem("live_ictx")) {
                 const bool inSel = selVAs_.size() > 1 && selVAs_.count(in.address);
                 if (inSel) { liveSelectionMenu(ctx, snap); ImGui::Separator(); }
                 renderContextActionMenu(ctx,
                     contextActionTarget(ctx, in.address, true), false, true);
-                if (HasBranchTarget(in) && ImGui::MenuItem("Follow target")) liveNavigate(in.branchTarget);
+                if (HasBranchTarget(in) && ImGui::MenuItem("Follow target") && validateDisplayed(in.address)) liveNavigate(ds::RuntimeVA{in.branchTarget}, frameLiveTarget());
                 ImGui::Separator();
                 bool swbp = hasBreakpoint(snap, in.address);
                 if (ImGui::MenuItem("Software breakpoint", nullptr, swbp)) {
-                    if (swbp) ctx.debug.removeBreakpointForSession(frameTarget, in.address);
-                    else      ctx.debug.addBreakpointForSession(frameTarget, in.address);
+                    if(const auto* captured=breakpointInfo(snap,in.address))
+                        submitSoftwareBreakpointEdit(ctx,snap,DebugSoftwareBreakpointRemove{captured->id});
+                    else createSoftwareBreakpoint(ctx,snap,RuntimeVA{in.address});
                 }
                 if (ImGui::MenuItem("Set breakpoint condition...")) {
                     annPopupVA_ = in.address;
@@ -13635,18 +14077,21 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
                     condPopupLive_ = true;
                     condPopupPid_ = snap.pid;
                     condPopupSessionGeneration_ = snap.sessionGeneration;
+                    condPopupControlEpoch_=snap.controlEpoch;condPopupState_=snap.state;
+                    condPopupHeldStop_=snap.heldStopIdentity();condPopupNativeId_=info?info->id:DebugSoftwareBreakpointId{};
+                    condPopupModule_.reset();
+                    for(const auto& module:snap.modules)if(module.size&&in.address>=module.base&&in.address-module.base<module.size)
+                        condPopupModule_=DebugBreakpointModule{RuntimeVA{module.base},module.size,module.loadGeneration};
                     closeCondPopup_ = false;
                     openCondPopup_ = true;
                 }
                 {   // Hardware breakpoint (DR0-DR3): execute, or data write / read-write.
-                    HwKind curKind = HwKind::Execute; bool hasHw = false;
-                    for (const auto& h : snap.hwBreakpoints) if (h.address == in.address) { curKind = h.kind; hasHw = true; break; }
+                    const HwBreakpointInfo* capturedHw=nullptr;
+                    for(const auto& h:snap.hwBreakpoints)if(h.address==in.address){capturedHw=&h;break;}
+                    const bool hasHw=capturedHw!=nullptr;const HwKind curKind=hasHw?capturedHw->kind:HwKind::Execute;
                     if (ImGui::BeginMenu("Hardware breakpoint (DR)")) {
                         if (ImGui::MenuItem("Execute", nullptr, hasHw && curKind == HwKind::Execute)) {
-                            ctx.debug.removeHardwareBreakpointForSession(frameTarget, in.address);
-                            if (!(hasHw && curKind == HwKind::Execute))
-                                ctx.debug.addHardwareBreakpointForSession(
-                                    frameTarget, in.address, HwKind::Execute, 1);
+                            submitHardwareBreakpointEdit(ctx,snap,capturedHw,RuntimeVA{in.address},HwKind::Execute,1,hasHw&&curKind==HwKind::Execute);
                         }
                         ImGui::Separator();
                         ImGui::TextDisabled("data length"); ImGui::SameLine();
@@ -13655,17 +14100,14 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
                         ImGui::RadioButton("4", &hwSizeSel_, 4); ImGui::SameLine();
                         ImGui::RadioButton("8", &hwSizeSel_, 8);
                         if (ImGui::MenuItem("Break on write", nullptr, hasHw && curKind == HwKind::Write)) {
-                            ctx.debug.removeHardwareBreakpointForSession(frameTarget, in.address);
-                            ctx.debug.addHardwareBreakpointForSession(
-                                frameTarget, in.address, HwKind::Write, (uint8_t)hwSizeSel_);
+                            submitHardwareBreakpointEdit(ctx,snap,capturedHw,RuntimeVA{in.address},HwKind::Write,static_cast<uint8_t>(hwSizeSel_),false);
                         }
                         if (ImGui::MenuItem("Break on read/write", nullptr, hasHw && curKind == HwKind::ReadWrite)) {
-                            ctx.debug.removeHardwareBreakpointForSession(frameTarget, in.address);
-                            ctx.debug.addHardwareBreakpointForSession(
-                                frameTarget, in.address, HwKind::ReadWrite, (uint8_t)hwSizeSel_);
+                            submitHardwareBreakpointEdit(ctx,snap,capturedHw,RuntimeVA{in.address},HwKind::ReadWrite,static_cast<uint8_t>(hwSizeSel_),false);
                         }
                         if (hasHw && ImGui::MenuItem("Remove"))
-                            ctx.debug.removeHardwareBreakpointForSession(frameTarget, in.address);
+                            submitHardwareBreakpointEdit(ctx,snap,capturedHw,RuntimeVA{in.address},curKind,1,true);
+                        if(hardwareBreakpointNotice_[0])ImGui::TextWrapped("%s",hardwareBreakpointNotice_.data());
                         ImGui::EndMenu();
                     }
                 }
@@ -13673,25 +14115,29 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
                 if (ImGui::MenuItem("Patch (asm / bytes)...")) {
                     beginLiveInstructionPatch(ctx, snap, in.address);
                 }
-                if (ImGui::MenuItem("NOP instruction")) {
+                if (ImGui::MenuItem("NOP instruction") && validateDisplayed(in.address)) {
                     // Route through applyPatchBytes so the patch is recorded (revertable
                     // via Save Binary As / Patches tab), the in-memory image is updated,
                     // and BOTH the pseudocode and decompiler caches are invalidated -
                     // matching the static listing's NOP behavior.
                     uint32_t len = in.length ? in.length : 1;
-                    applyPatchBytes(ctx, in.address, std::vector<uint8_t>(len, 0x90), len, false);
+                    applyPatchBytes(ctx, LivePatchTarget{RuntimeVA{in.address}, {snap.pid, snap.sessionGeneration}},
+                                    std::vector<uint8_t>(len, 0x90), len, false);
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Copy address")) {
                     char cb[32]; std::snprintf(cb, sizeof(cb), "0x%llX", (unsigned long long)in.address);
                     ImGui::SetClipboardText(cb);
                 }
-                if (!inSel) emitInstrCopyMenu(in, snap.is32 ? Arch::X86 : Arch::X64);
+                if (!inSel) {
+                    const bool currentRow=validateDisplayed(in.address);
+                    ImGui::BeginDisabled(!currentRow);emitInstrCopyMenu(in,snap.is32?Arch::X86:Arch::X64);ImGui::EndDisabled();
+                }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Find references to this address")) startXrefSearch(ctx, in.address, true);
                 uint64_t operandRef = 0;
                 if (TryGetInstrDataRef(in, operandRef))
-                    if (ImGui::MenuItem("Find references to operand target")) startXrefSearch(ctx, operandRef, true);
+                    if (ImGui::MenuItem("Find references to operand target") && validateDisplayed(in.address)) startXrefSearch(ctx, operandRef, true);
                 ImGui::Separator();
                 renderContextActionMenu(ctx,
                     contextActionTarget(ctx, in.address, true), true, false);
@@ -13735,7 +14181,7 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
                 ImGui::TextColored(theme::col::commentText(), "; 0x%llX", (unsigned long long)in.branchTarget);
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) liveNavigate(in.branchTarget);
+                    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && validateDisplayed(in.address)) liveNavigate(ds::RuntimeVA{in.branchTarget}, frameLiveTarget());
                 }
                 if (showNames_) {
                     std::string nm = symbolFor(ctx, in.branchTarget, true);
@@ -13743,13 +14189,13 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
                         appendLiveComment(); ImGui::TextColored(theme::col::linkText(), "%s", nm.c_str());
                         if (ImGui::IsItemHovered()) {   // the name is a link too, like the static listing's
                             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) liveNavigate(in.branchTarget);
+                            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && validateDisplayed(in.address)) liveNavigate(ds::RuntimeVA{in.branchTarget}, frameLiveTarget());
                         }
                     }
                 }
             }
             if (showRegHints_ && rowAtRip) {
-                std::string hint = regHints(in, snap.regs, &ctx.debug);
+                std::string hint = registerHints(ctx, snap, in);
                 if (!hint.empty()) {
                     appendLiveComment();
                     ImGui::TextColored(theme::col::accent(), "; %s", hint.c_str());
@@ -13759,7 +14205,7 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
             // captured flags suggest a true/false condition (x86/x64; -1 = not
             // conditional). Only the evidence inspector revalidates the actual
             // paused context and bytes before predicting current execution.
-            if (rowAtRip && snap.state == DbgState::Paused && in.isBranch && !in.isCall && !in.isRet) {
+            if (rowAtRip && snap.registersValid && snap.state == DbgState::Paused && in.isBranch && !in.isCall && !in.isRet) {
                 int t = evalCondBranch(in.mnemonic, snap.regs.rflags, snap.regs, snap.is32);
                 if (t == 1) {
                     appendLiveComment(); ImGui::TextColored(theme::col::good(), "; Captured flags: condition true");
@@ -13776,43 +14222,15 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", value.tooltip.c_str());
                 }
             }
-            // x64dbg-style inline string/data comment for a referenced address.
-            // Memoized per stop (liveStopKey): the live listing renders ~256 rows with
-            // no clipper, so resolving this every frame meant 1-2 debuggee readMemory()s
-            // per data-referencing row, every frame, while paused.
+            // Bounded, exact-stop display observations; unknown reads are not
+            // negative string-cache entries and grant no action authority.
             if (showStringComments_) {
                 uint64_t ref = 0;
-                bool hasRef = TryGetInstrDataRef(in, ref);
-                if (!hasRef) hasRef = TryGetInstrImmRef(in, ref); // also catch mov/push offset, including VA 0
-                if (hasRef) {
-                    uint64_t sk = liveStopKey(snap);
-                    if (sk != strCmtCacheKey_) { strCmtCache_.clear(); strCmtCacheKey_ = sk; }
-                    auto it = strCmtCache_.find(ref);
-                    if (it == strCmtCache_.end()) {
-                        std::string cmt;
-                        uint8_t tmp[80]; size_t g = ctx.debug.readMemory(ref, tmp, sizeof(tmp));
-                        std::string s = resolveString(tmp, g);
-                        if (!s.empty()) {
-                            char b[80]; std::snprintf(b, sizeof(b), "  ; \"%.50s\"", s.c_str());
-                            cmt = b;
-                        } else if (g >= (size_t)(snap.is32 ? 4 : 8)) {
-                            // The slot may hold a char* (e.g. mov reg,[rip+x]); follow one
-                            // level and show the pointed-to string if there is one. Honour the
-                            // target pointer width so a 32-bit (WOW64) target doesn't drag
-                            // adjacent bytes into the high dword and follow a bogus address.
-                            uint64_t p = 0; std::memcpy(&p, tmp, snap.is32 ? 4 : 8);
-                            if (p >= 0x10000) {
-                                uint8_t tmp2[80]; size_t g2 = ctx.debug.readMemory(p, tmp2, sizeof(tmp2));
-                                std::string s2 = resolveString(tmp2, g2);
-                                if (!s2.empty()) { char b[80]; std::snprintf(b, sizeof(b), "  ; -> \"%.50s\"", s2.c_str()); cmt = b; }
-                            }
-                        }
-                        it = strCmtCache_.emplace(ref, std::move(cmt)).first;
-                    }
-                    if (!it->second.empty()) {
-                        appendLiveComment();
-                        ImGui::TextColored(theme::col::stringText(), "%s", it->second.c_str());
-                    }
+                const bool hasRef = TryGetInstrDataRef(in, ref) || TryGetInstrImmRef(in, ref);
+                if (hasRef) if (const auto text = inspectLiveText(ctx, snap,
+                    LiveInspectionTextKind::InlineString, RuntimeVA{ref}); text && !text->empty()) {
+                    appendLiveComment();
+                    ImGui::TextColored(theme::col::stringText(), "%.*s", static_cast<int>(text->size()), text->data());
                 }
             }
             // Decoder-supplied annotation (same channel as the static listing).
@@ -13885,8 +14303,9 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
             liveBrowseValid_ = true;
             followLiveRip_ = false;
         }
-        if (!panScrollHit) liveWindowPanScrollValid_ = false;
+        if (!panScrollHit && !liveListing_.busy()) liveWindowPanScrollValid_ = false;
         if (refillUp || refillDown) {
+            if(!liveListing_.busy())liveListingEdgeRequest_=true;
             const uint64_t edge = refillUp ? insns.front().address : insns.back().address;
             const size_t edgeIndex = refillUp ? 0 : insns.size() - 1;
             liveWindowPanScrollVA_ = edge;
@@ -13946,24 +14365,30 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
         paintListingArrows(arrs, laneX0, addrX, clipMin, clipMax, listingDrawList);
     }
 
+    if (*liveTextInspection_.diagnostic()) ImGui::TextDisabled("%s", liveTextInspection_.diagnostic());
+
     // Follow jumps from the keyboard: Enter follows the selected instruction's
     // branch/call target; Backspace walks the navigation history back.
     if (!ImGui::GetIO().WantTextInput) {
         if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) {
             auto it = idxOf.find(cursorVA_);
-            if (it != idxOf.end() && HasBranchTarget(insns[it->second])) liveNavigate(insns[it->second].branchTarget);
+            if (it != idxOf.end() && HasBranchTarget(insns[it->second])) liveNavigate(ds::RuntimeVA{insns[it->second].branchTarget}, frameLiveTarget());
+            else ui::Toast(ui::ToastKind::Info, "No resolved branch/call target at this instruction.");
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Backspace)) navBack();
     }
 }
 
-// Per-stop memo key shared by the live-view caches: a hash of the whole register
-// snapshot + the live-edit generation + run state. A step, a re-stop (even at the
-// same RIP, e.g. a breakpoint in a loop), or any register/memory edit changes it.
+// Per-stop memo key shared by the live-view caches. The debugger-owned stop
+// generation is monotonic across distinct pauses, including loop iterations that
+// produce identical register values. The register snapshot and live-edit generation
+// additionally retire cached observations after a checked register/memory edit.
 uint64_t BinaryViewTab::liveStopKey(const DbgSnapshot& snap) const {
     const Registers& rr = snap.regs;
     uint64_t key = 1469598103934665603ull;
     auto mix = [&key](uint64_t x) { key = (key ^ x) * 1099511628211ull; };
+    mix(snap.pid); mix(snap.sessionGeneration); mix(snap.stopGeneration);
+    mix(snap.observationRevision); mix(snap.tid); mix(snap.activeTid); mix(snap.is32); mix(debugModuleSignature(snap));
     mix(rr.rip); mix(rr.rsp); mix(rr.rbp); mix(rr.rflags);
     mix(rr.rax); mix(rr.rbx); mix(rr.rcx); mix(rr.rdx); mix(rr.rsi); mix(rr.rdi);
     mix(rr.r8);  mix(rr.r9);  mix(rr.r10); mix(rr.r11);
@@ -13972,72 +14397,245 @@ uint64_t BinaryViewTab::liveStopKey(const DbgSnapshot& snap) const {
     return key;
 }
 
-std::string BinaryViewTab::describePointer(AppContext& ctx, const DbgSnapshot& snap, uint64_t v) {
-    if (v < 0x1000) return std::string();                 // null / small immediates aren't pointers
+LiveTextInspectionOwner BinaryViewTab::liveInspectionOwner(const AppContext& ctx, const DbgSnapshot& snap) const {
+    LiveTextInspectionOwner owner;
+    owner.pause = snap.pauseIdentity(); owner.registers = snap.regs; owner.is32 = snap.is32;
+    for (const auto& thread : snap.threads) if (thread.tid == owner.pause.tid) {
+        owner.threadIncarnation = thread.incarnation; break;
+    }
+    owner.liveRevision = liveGen_; owner.document = ctx.staticDocumentId();
+    owner.memoryObservationRevision = snap.memoryObservationRevision;
+    owner.memoryMutationPending = snap.memoryMutationPending;
+    owner.imageGeneration = ctx.staticImageGeneration(); owner.imageRevision = ctx.staticBinary().imageRevision();
+    owner.projectRevision = ctx.staticDocumentEditTicket().revision; owner.decoder = ctx.staticDecoderConfig();
+    owner.namesRevision = namesGen_; owner.functionNamesRevision = staticFunctionNamesGeneration_;
+    owner.functionsRevision = functionsGen_; owner.symbolOptionsRevision = ctx.symbolOptionsRevision;
+    owner.symbolRevision = liveInspectionSymbolRevision_; owner.symbolGeneration = liveInspectionSymbolGeneration_;
+    uint64_t mappedBase = 0;
+    owner.imageMapped = ctx.debuggerRuntimeImage(snap, mappedBase, owner.mappedImageSize);
+    owner.mappedImageBase = RuntimeVA{mappedBase};
+    return owner;
+}
 
-    // Memoize per stop. This runs for every register and stack slot, every frame, while
-    // paused - and the symbol path (symbolFor) can hit DbgHelp/PDB loads. While the
-    // debuggee is paused the inputs are frozen, so cache by a hash of the whole register
-    // snapshot + the live-edit generation: a step, a re-stop (even at the same RIP, e.g. a
-    // breakpoint in a loop), or any register/memory edit changes the key and clears it,
-    // but repeated render frames at the same stop are O(1) lookups. Negatives are cached
-    // too (most values aren't pointers), so non-pointer rows cost one map probe per frame.
-    uint64_t key = liveStopKey(snap);
-    if (key != ptrDescCacheKey_) { ptrDescCache_.clear(); ptrDescCacheKey_ = key; }
-    if (auto it = ptrDescCache_.find(v); it != ptrDescCache_.end()) return it->second;
+static bool currentLiveInspectionPause(AppContext& ctx, const LiveTextInspectionOwner& owner) {
+    PausedRegisterSnapshot observed;
+    return ctx.debug.readPausedRegistersForPause(owner.pause, observed) &&
+        observed.pause == owner.pause && observed.is32 == owner.is32 && observed.regs == owner.registers &&
+        observed.thread.valid() && observed.thread.incarnation == owner.threadIncarnation &&
+        observed.memoryObservationRevision == owner.memoryObservationRevision && !observed.memoryMutationPending;
+}
 
-    std::string result;
-    const int memW = snap.is32 ? 4 : 8;                   // honour target pointer width
-    uint8_t buf[80];
-    size_t g = ctx.debug.readMemory(v, buf, sizeof(buf));
-    // 1) Does it point straight at a readable string?
-    if (g) {
-        std::string s = resolveString(buf, g);
-        if (!s.empty()) { if (s.size() > 40) s.resize(40); result = "\"" + s + "\""; }
+std::optional<LiveTextInspectionScope> BinaryViewTab::liveInspectionScope(AppContext& ctx, const DbgSnapshot& snap) {
+    // A try-lock stamp carries identity only; busy is explicit and never copies diagnostics.
+    if (liveTextInspection_.beginFrame(static_cast<uint64_t>(ImGui::GetFrameCount()))) {
+        const auto stamp = symbols_.identityStamp();
+        liveInspectionSymbolRevision_ = stamp.revision; liveInspectionSymbolGeneration_ = stamp.generation;
     }
-    // 2) Does it point at a known function/import/export? symbolFor's live path
-    //    matches against the RUNTIME module list, so it needs the runtime address:
-    //    under ASLR the file-VA translation lands outside every live module (and
-    //    shifts other-module pointers by the main module's unrelated delta).
-    //    User renames are keyed by file VA, so check those via the translation first.
-    if (result.empty()) {
-        std::string sym;
-        uint64_t fileVA = 0;
-        if (exactLiveToStaticVA(ctx, v, fileVA)) {
-            if (auto nit = names_.find(fileVA);
-                nit != names_.end() && !nit->second.empty())
-                sym = nit->second;
-        }
-        if (sym.empty())
-            sym = symbolFor(ctx, v, true);
-        if (!sym.empty()) result = sym;
+    const auto owner = liveInspectionOwner(ctx, snap);
+    // Refuse a busy/pending native view before allocating a changed module owner.
+    const auto memory = ctx.debug.memoryObservationForPause(owner.pause);
+    if (!memory.valid || memory.pending || memory.revision != owner.memoryObservationRevision) {
+        liveTextInspection_.validateMemory(liveTextInspection_.scope(), {memory.revision, memory.pending, false});
+        return {};
     }
-    // 3) One pointer-hop (a char**): follow and show the pointed-to string if any.
-    if (result.empty() && (size_t)g >= (size_t)memW) {
-        uint64_t p = 0; std::memcpy(&p, buf, memW);
-        if (p >= 0x1000) {
-            uint8_t buf2[80];
-            size_t g2 = ctx.debug.readMemory(p, buf2, sizeof(buf2));
-            if (g2) {
-                std::string s2 = resolveString(buf2, g2);
-                if (!s2.empty()) { if (s2.size() > 40) s2.resize(40); result = "-> \"" + s2 + "\""; }
-            }
-        }
-    }
-    ptrDescCache_[v] = result;
+    const LiveTextInspection::ModuleView modules{&snap.modules, snap.modules.size(),
+        [](const void* source, size_t i) noexcept {
+            const auto& module = (*static_cast<const std::vector<DbgModule>*>(source))[i];
+            return LiveInspectionModule{RuntimeVA{module.base}, module.size, module.loadGeneration};
+        }};
+    if (!liveTextInspection_.observeModules(owner, modules)) return {};
+    const auto scope = liveTextInspection_.scope();
+    if (!liveTextInspection_.validateMemory(scope, {memory.revision, memory.pending, memory.valid})) return {};
+    if (!liveTextInspection_.validate(scope, [&] { return currentLiveInspectionPause(ctx, owner); })) return {};
+    return scope;
+}
+
+std::string BinaryViewTab::registerHints(AppContext& ctx, const DbgSnapshot& snap, const Instruction& instruction) {
+    if (!showRegHints_ || !snap.registersValid || instruction.address != snap.regs.rip) return {};
+    const auto numeric = [&] { return regHints(instruction, snap.regs,
+        [](RuntimeVA) { return std::optional<std::string_view>{}; }); };
+    if (!documentMatches(ctx)) { liveTextInspection_.reset(); return numeric(); }
+    const auto scope = liveInspectionScope(ctx, snap);
+    if (!scope) return numeric();
+    auto result = regHints(instruction, snap.regs, [&](RuntimeVA address) {
+        return inspectLiveText(ctx, snap, LiveInspectionTextKind::RegisterString, address);
+    });
+    // A later operand may retire the owner after an earlier string was copied.
+    // Never publish a mixed-owner line; retained numeric values remain usable.
+    const auto confirmed = liveInspectionScope(ctx, snap);
+    if (!confirmed || confirmed->generation != scope->generation || confirmed->owner != scope->owner)
+        return numeric();
     return result;
 }
 
+std::optional<std::string> BinaryViewTab::registerStringHint(std::span<const uint8_t> bytes) {
+    // Only the actual returned prefix is evidence. A complete zero-filled read
+    // is known-empty; an unread/partial non-string cannot be cached as empty.
+    if (bytes.size() > 64) return {};
+    const auto text = resolveString(bytes.data(), bytes.size());
+    if (!text.empty()) return " \"" + text.substr(0, 24) + "\"";
+    if (bytes.size() != 64) return {};
+    return std::string{};
+}
+
+std::optional<std::string_view> BinaryViewTab::inspectLiveText(AppContext& ctx, const DbgSnapshot& snap,
+    LiveInspectionTextKind kind, RuntimeVA address) {
+    const auto observedScope = liveInspectionScope(ctx, snap);
+    if (!observedScope) return {};
+    const auto scope = *observedScope;
+    auto lookupSymbol = [&](const DbgModule& module) -> LiveTextInspection::Enrichment {
+        LiveTextInspection::Enrichment result;
+        if (symbolContextValid_ && symbolContextLive_ && symbolContextPid_ == scope.owner.pause.target.pid &&
+            symbolContextSessionGeneration_ == scope.owner.pause.target.sessionGeneration &&
+            scope.owner.symbolGeneration != 0 && symbolContextModulesExact_ &&
+            symbolContextGeneration_ == scope.owner.symbolGeneration &&
+            exactLiveInspectionModules(symbolContextModuleOwners_, snap)) {
+            SymbolRecord symbol;
+            const auto state = symbols_.lookupAddress(address.value(), symbol);
+            result.pending = state == SymbolLookupState::Pending;
+            if (result.pending) ctx.wantContinuousRedraw = true;
+            if (state == SymbolLookupState::Found && symbol.displacement < 0x4000) {
+                std::string shortName = module.name.substr(0, 80);
+                if (const auto dot = shortName.find_last_of('.'); dot != std::string::npos) shortName.resize(dot);
+                char formatted[256];
+                if (!symbol.displacement) std::snprintf(formatted, sizeof(formatted), "%.80s.%.160s", shortName.c_str(), symbol.name.c_str());
+                else std::snprintf(formatted, sizeof(formatted), "%.80s.%.140s+0x%llX", shortName.c_str(), symbol.name.c_str(), static_cast<unsigned long long>(symbol.displacement));
+                result.text = formatted;
+            }
+        }
+        return result;
+    };
+    if (liveTextInspection_.enrichmentPending(scope, kind, address)) {
+        const auto result = liveTextInspection_.enrich(scope, kind, address, [&] {
+            LiveTextInspection::Enrichment enriched;
+            if (!currentLiveInspectionPause(ctx, scope.owner)) { liveTextInspection_.reset(); return enriched; }
+            for (const auto& module : snap.modules)
+                if (module.size && address.value() >= module.base && address.value()-module.base < module.size) {
+                    enriched = lookupSymbol(module); break;
+                }
+            if (!currentLiveInspectionPause(ctx, scope.owner) || liveInspectionOwner(ctx, snap) != scope.owner)
+                liveTextInspection_.reset();
+            return enriched;
+        });
+        if (liveTextInspection_.enrichmentPending(scope, kind, address)) ctx.wantContinuousRedraw = true;
+        return result;
+    }
+    bool symbolPending = false;
+    const auto captured = liveTextInspection_.capture(scope, kind, address, [&]() -> std::optional<std::string> {
+        if (!currentLiveInspectionPause(ctx, scope.owner)) { liveTextInspection_.reset(); return {}; }
+        if (kind == LiveInspectionTextKind::RegisterString) {
+            uint8_t bytes[64];
+            const auto count = ctx.debug.readMemory(scope.owner.pause.target, address, bytes);
+            auto result = registerStringHint(std::span<const uint8_t>(bytes, count));
+            if (!currentLiveInspectionPause(ctx, scope.owner) || liveInspectionOwner(ctx, snap) != scope.owner) {
+                liveTextInspection_.reset(); return {};
+            }
+            return result;
+        }
+        auto read = [&](RuntimeVA at, uint8_t (&bytes)[80]) {
+            return ctx.debug.readMemoryMasked(scope.owner.pause.target, at, bytes);
+        };
+        auto quoted = [&](const std::string& text, bool indirect) {
+            char formatted[80];
+            if (kind == LiveInspectionTextKind::InlineString)
+                std::snprintf(formatted, sizeof(formatted), indirect ? "  ; -> \"%.50s\"" : "  ; \"%.50s\"", text.c_str());
+            else std::snprintf(formatted, sizeof(formatted), indirect ? "-> \"%.40s\"" : "\"%.40s\"", text.c_str());
+            return std::string(formatted);
+        };
+        uint8_t bytes[80];
+        const size_t count = read(address, bytes);
+        bool complete = count == sizeof(bytes);
+        std::string result;
+        if (const auto text = resolveString(bytes, count); !text.empty()) result = quoted(text, false);
+        if (result.empty() && kind == LiveInspectionTextKind::Pointer) {
+            // Preserve FILE-owned analyst/catalog names only through the exact
+            // captured runtime mapping. This path never enumerates modules or
+            // parses remote export tables during rendering.
+            const auto mapped = scope.owner.imageMapped ? RebaseAddress(address, scope.owner.mappedImageBase,
+                ImageVA{ctx.staticBinary().imageBase()}, scope.owner.mappedImageSize) : std::nullopt;
+            size_t available = 0;
+            if (mapped && ctx.staticBinary().ptrFromVA(mapped->value(), available) && available) {
+                const uint64_t fileVA = mapped->value();
+                if (const auto name = names_.find(fileVA); name != names_.end()) result = name->second.substr(0, 4096);
+                if (result.empty()) if (const auto name = importMap_.find(fileVA); name != importMap_.end()) result = name->second.substr(0, 4096);
+                if (result.empty()) if (const auto name = staticFunctionNames_.find(fileVA); name != staticFunctionNames_.end()) result = name->second.substr(0, 4096);
+            }
+            const DbgModule* module = nullptr;
+            for (const auto& candidate : snap.modules)
+                if (candidate.size && address.value() >= candidate.base && address.value() - candidate.base < candidate.size) { module = &candidate; break; }
+            if (result.empty() && module) {
+                std::string shortName = module->name.substr(0, 80);
+                if (const auto dot = shortName.find_last_of('.'); dot != std::string::npos) shortName.resize(dot);
+                char formatted[256];
+                auto symbol = lookupSymbol(*module);
+                symbolPending = symbol.pending;
+                if (symbol.text) result = std::move(*symbol.text);
+                if (result.empty() && mapped && available) {
+                    if (const Func* function = funcContaining(mapped->value()); function &&
+                        (mapped->value() == function->address ||
+                         (mapped->value() > function->address && mapped->value() - function->address < function->size))) {
+                        std::string_view name = function->name;
+                        if (const auto named = names_.find(function->address); named != names_.end()) name = named->second;
+                        else if (const auto named = staticFunctionNames_.find(function->address); named != staticFunctionNames_.end()) name = named->second;
+                        const uint64_t offset = mapped->value() - function->address;
+                        if (!offset) std::snprintf(formatted,sizeof(formatted),"%.*s",static_cast<int>((std::min)(name.size(),size_t{200})),name.data());
+                        else std::snprintf(formatted,sizeof(formatted),"%.*s+0x%llX",static_cast<int>((std::min)(name.size(),size_t{200})),name.data(),static_cast<unsigned long long>(offset));
+                        result = formatted;
+                    }
+                }
+                if (result.empty()) {
+                    // The service revision retires this useful module fallback
+                    // when a pending richer symbol completes.
+                    std::snprintf(formatted, sizeof(formatted), "%.80s+0x%llX", shortName.c_str(), static_cast<unsigned long long>(address.value() - module->base));
+                    result = formatted;
+                }
+            }
+        }
+        if (result.empty() && count >= (scope.owner.is32 ? 4u : 8u)) {
+            uint64_t pointer = 0; std::memcpy(&pointer, bytes, scope.owner.is32 ? 4 : 8);
+            uint8_t pointed[80]; const size_t pointedCount = read(RuntimeVA{pointer}, pointed);
+            complete &= pointedCount == sizeof(pointed);
+            if (const auto text = resolveString(pointed, pointedCount); !text.empty()) result = quoted(text, true);
+        }
+        if (!currentLiveInspectionPause(ctx, scope.owner) || liveInspectionOwner(ctx, snap) != scope.owner) {
+            liveTextInspection_.reset(); return {};
+        }
+        if (result.empty() && !complete) return {}; // unread/partial is not a known empty hint
+        return result;
+    });
+    if (captured && symbolPending) liveTextInspection_.deferEnrichment(scope, kind, address);
+    return captured;
+}
+
+std::string BinaryViewTab::describePointer(AppContext& ctx, const DbgSnapshot& snap, RuntimeVA value) {
+    const auto text = inspectLiveText(ctx, snap, LiveInspectionTextKind::Pointer, value);
+    return text ? std::string(*text) : std::string{};
+}
+
+static RegisterObservation registerObservation(const DbgSnapshot& snap) {
+    const uint32_t selected = snap.activeTid ? snap.activeTid : snap.tid;
+    uint64_t incarnation = 0;
+    for (const auto& thread : snap.threads) if (thread.tid == selected) {
+        incarnation = thread.incarnation; break;
+    }
+    return {{{{snap.pid, snap.sessionGeneration}, snap.controlEpoch, snap.stopGeneration,
+        selected, snap.regs.rip},
+        snap.state == DbgState::Paused, snap.cleanupOnly, false, snap.registersValid, false},
+        snap.regs, snap.is32, incarnation};
+}
+
 void BinaryViewTab::renderRegisterBox(AppContext& ctx, const DbgSnapshot& snap) {
+    registerInspection_.observe(registerObservation(snap));
     const Registers& r = snap.regs;
     const bool is32 = snap.is32;   // 32-bit (WOW64) target: e* names, 4-byte stack
-    const bool paused = snap.state == DbgState::Paused;
-    auto chg = [&](uint64_t Registers::* f) { return haveTwoStops_ && (r.*f != regsAtPrevStop_.*f); };
+    const bool paused = snap.state == DbgState::Paused && snap.registersValid && !snap.cleanupOnly;
+    auto chg = [&](uint64_t Registers::* f) { return registerInspection_.changed(f); };
     const ImVec4 valCol = ImGui::GetStyleColorVec4(ImGuiCol_Text);
     const uint32_t displayedTid = snap.activeTid ? snap.activeTid : snap.tid;
 
     ImGui::TextColored(theme::col::accent(), "Registers");
     ImGui::SameLine(); ImGui::TextDisabled("%s / TID %u", is32 ? "x86" : "x64", displayedTid);
+    if (!snap.registersValid) ImGui::TextDisabled("Current registers unavailable / retained values. Reselect the paused thread to retry.");
     if (ImGui::Button("Open register editor", ImVec2(0, 28.0f * theme::UiScale()))) {
         focusRegistersTab_ = true;
         lowerAdvancedMode_ = false;
@@ -14058,43 +14656,15 @@ void BinaryViewTab::renderRegisterBox(AppContext& ctx, const DbgSnapshot& snap) 
     // Keep this mapping identical to the editable lower-tab table. It lets the
     // compact register box reveal and focus the full editor without duplicating
     // the parsing and target-write transaction.
-    auto editorRow = [](uint64_t Registers::* f) {
-        if (f == &Registers::rip) return 0;
-        if (f == &Registers::rsp) return 1;
-        if (f == &Registers::rbp) return 2;
-        if (f == &Registers::rflags) return 3;
-        if (f == &Registers::rax) return 4;
-        if (f == &Registers::rbx) return 5;
-        if (f == &Registers::rcx) return 6;
-        if (f == &Registers::rdx) return 7;
-        if (f == &Registers::rsi) return 8;
-        if (f == &Registers::rdi) return 9;
-        if (f == &Registers::r8)  return 10;
-        if (f == &Registers::r9)  return 11;
-        if (f == &Registers::r10) return 12;
-        if (f == &Registers::r11) return 13;
-        if (f == &Registers::r12) return 14;
-        if (f == &Registers::r13) return 15;
-        if (f == &Registers::r14) return 16;
-        if (f == &Registers::r15) return 17;
-        return -1;
-    };
-    auto openEditor = [&](uint64_t Registers::* field, uint64_t value) {
+    auto editorRow = RegisterInspectionController::rowForField;
+    auto openEditor = [&](uint64_t Registers::* field) {
         const int editRow = editorRow(field);
         if (!paused || editRow < 0) return;
-        regEditIdx_ = editRow;
+        if (!registerInspection_.begin(editRow, registerObservation(snap))) return;
         regEditFocus_ = true;
-        regEditOwner_ = {snap.pid, snap.sessionGeneration};
-        regEditTid_ = displayedTid;
-        regEditRip_ = snap.regs.rip;
-        regEditIs32_ = is32;
-        regEditStatus_.clear();
-        regEditStatusError_ = false;
         focusRegistersTab_ = true;
         lowerAdvancedMode_ = false;
         lowerDockCollapsed_ = false;
-        std::snprintf(regEditBuf_.data(), regEditBuf_.size(), "%llX",
-                      static_cast<unsigned long long>(value));
     };
     auto row = [&](const char* n, uint64_t Registers::* f) {
         uint64_t v = r.*f;
@@ -14106,24 +14676,24 @@ void BinaryViewTab::renderRegisterBox(AppContext& ctx, const DbgSnapshot& snap) 
         else      ImGui::TextColored(chg(f) ? theme::col::warn() : valCol, "%016llX", (unsigned long long)v);
         if (ImGui::IsItemHovered()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (paused && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openEditor(f, v);
-            else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && f != &Registers::rflags) liveNavigate(v);
+            if (paused && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openEditor(f);
+            else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && f != &Registers::rflags) liveNavigate(ds::RuntimeVA{v}, frameLiveTarget());
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ImGui::OpenPopup("rmenu");
             ImGui::SetTooltip(paused ? "Click to follow; double-click or right-click to edit."
                                     : "Last captured value. Pause the target to edit.");
         }
         if (ImGui::BeginPopup("rmenu")) {
-            if (ImGui::MenuItem("Follow in disassembly")) liveNavigate(v);
+            if (ImGui::MenuItem("Follow in disassembly")) liveNavigate(ds::RuntimeVA{v}, frameLiveTarget());
             if (ImGui::MenuItem("Copy value"))    copyVal(v, false);
             if (ImGui::MenuItem("Copy 0x value")) copyVal(v, true);
             if (ImGui::MenuItem("Edit value / text pointer...", nullptr,
                                 false, paused)) {
-                openEditor(f, v);
+                openEditor(f);
             }
             ImGui::EndPopup();
         }
         if (paused && f != &Registers::rflags) {   // annotate real pointers only
-            std::string desc = describePointer(ctx, snap, v);
+            std::string desc = describePointer(ctx, snap, RuntimeVA{v});
             if (!desc.empty()) {
                 ImGui::Indent(39.0f * theme::UiScale());
                 ImGui::TextColored(theme::col::secondaryText(), "%.48s", desc.c_str());
@@ -14177,42 +14747,148 @@ void BinaryViewTab::renderRegisterBox(AppContext& ctx, const DbgSnapshot& snap) 
     ImGui::Separator();
     ImGui::TextColored(theme::col::muted(), is32 ? "Stack (ESP)" : "Stack (RSP)");
     if (!paused) {
+        stackMenu_.reset();
         ImGui::TextDisabled("Pause to inspect stack memory.");
         return;
     }
+    const auto stackScope = stackObservationScope(ctx, snap);
+    if (!stackScope) {
+        stackMenu_.reset();
+        ImGui::TextDisabled("Current stack ownership is unavailable.");
+        return;
+    }
     ui::PushMono();
-    const int slot = is32 ? 4 : 8;
     for (int i = 0; i < 12; ++i) {
-        uint64_t addr = r.rsp + (uint64_t)i * slot, val = 0;
-        size_t g = ctx.debug.readMemory(addr, &val, slot);
+        const auto value = stackValueForRow(ctx, *stackScope, static_cast<size_t>(i));
         ImGui::PushID(i);
-        if (g == (size_t)slot) {
+        if (value.known() && value.address) {
+            const uint64_t addr = value.address->value(), val = value.value;
             if (is32) ImGui::Text("%04llX %08llX", (unsigned long long)(addr & 0xFFFF), (unsigned long long)(val & 0xFFFFFFFFull));
             else      ImGui::Text("%04llX %016llX", (unsigned long long)(addr & 0xFFFF), (unsigned long long)val);
             if (ImGui::IsItemHovered()) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))  liveNavigate(val);
-                if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) ImGui::OpenPopup("smenu");
-            }
-            if (ImGui::BeginPopup("smenu")) {
-                if (ImGui::MenuItem("Follow value"))   liveNavigate(val);
-                if (ImGui::MenuItem("Copy value"))     copyVal(val, true);
-                if (ImGui::MenuItem("Copy address"))   copyVal(addr, true);
-                ImGui::EndPopup();
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) (void)followStackRow(ctx, *stackScope, static_cast<size_t>(i));
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                    stackMenu_ = NativeStackAction{*stackScope, *value.address, val, value.width, static_cast<size_t>(i)};
+                    ImGui::OpenPopup("smenu");
+                }
             }
             if (paused) {   // annotate what the stack slot points at (string / symbol)
-                std::string desc = describePointer(ctx, snap, val);
+                std::string desc = describePointer(ctx, snap, RuntimeVA{val});
                 if (!desc.empty()) { ImGui::SameLine(0, 8); ImGui::TextColored(theme::col::muted(), "%.40s", desc.c_str()); }
             }
+        } else if (value.address) {
+            ImGui::TextDisabled("%04llX  ????", (unsigned long long)(value.address->value() & 0xFFFF));
         } else {
-            ImGui::TextDisabled("%04llX  ????", (unsigned long long)(addr & 0xFFFF));
+            ImGui::TextDisabled("out of range  ????");
+        }
+        if (ImGui::BeginPopup("smenu")) {
+            if (stackMenu_ && stackMenu_->row == static_cast<size_t>(i)) {
+                const auto& opening = *stackMenu_;
+                const bool same = stackObservations_.owns(opening.scope) && value.known() &&
+                    value.address == opening.address && value.value == opening.original && value.width == opening.width;
+                if (ImGui::MenuItem("Follow value", nullptr, false, same) && validateStackAction(ctx, opening))
+                    liveNavigate(RuntimeVA{opening.original}, opening.scope.owner.thread.target);
+                if (ImGui::MenuItem("Copy value")) copyVal(opening.original, true);
+                if (ImGui::MenuItem("Copy address")) copyVal(opening.address.value(), true);
+                if (!same) ImGui::TextDisabled("Stack slot changed; reopen menu to follow.");
+            } else ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
         }
         ImGui::PopID();
     }
     ui::PopMono();
+    if (*stackObservations_.diagnostic()) ImGui::TextDisabled("%s", stackObservations_.diagnostic());
+}
+
+LivePseudocodeScope BinaryViewTab::livePseudocodeScope(AppContext& ctx,const DbgSnapshot& snap,
+    RuntimeVA function,uint32_t bytes,bool known,bool clipped) const {
+    LivePseudocodeScope scope;
+    if(!documentMatches(ctx)||snap.memoryMutationPending||snap.modules.size()>4096)return scope;
+    scope.read.stop=snap.heldStopIdentity();scope.read.memoryRevision=snap.memoryObservationRevision;
+    scope.read.address=function;scope.read.bytes=bytes;scope.read.is32=snap.is32;
+    for(const auto& module:snap.modules){
+        LiveCodeModule witness{RuntimeVA{module.base},module.size,module.loadGeneration};
+        if(!LiveCodeModuleRelevant(scope.read,witness))continue;
+        if(scope.read.moduleCount==scope.read.modules.size())return {};
+        scope.read.modules[scope.read.moduleCount++]=witness;
+    }
+    scope.document=ctx.staticDocumentId();scope.imageGeneration=ctx.staticImageGeneration();
+    scope.imageRevision=ctx.staticBinary().imageRevision();scope.fileDecoder=ctx.staticDecoderConfig();
+    scope.decoder.engine=ctx.staticEngine();scope.decoder.arch=snap.is32?Arch::X86:Arch::X64;
+    scope.decoder.byteOrder=ByteOrder::Little;
+    scope.liveRevision=liveGen_;scope.functionsRevision=functionsGen_;scope.namesRevision=namesGen_;
+    scope.projectRevision=ctx.projectRevision;
+    const auto symbols=symbols_.identityStamp();scope.symbolRevision=symbols.revision;scope.symbolGeneration=symbols.generation;
+    uint64_t mapped=0;scope.mappedImage=ctx.debuggerRuntimeImage(snap,mapped,scope.mappedSize);
+    scope.mappedBase=RuntimeVA{mapped};scope.extentKnown=known;scope.extentClipped=clipped;
+    return scope;
+}
+
+void BinaryViewTab::pumpLivePseudocode(AppContext& ctx,const DbgSnapshot& snap) {
+    const auto expected=livePseudocode_.scope();
+    if(!expected.valid())return;
+    const auto current=livePseudocodeScope(ctx,snap,expected.read.address,expected.read.bytes,
+        expected.extentKnown,expected.extentClipped);
+    if(current!=expected){retireLivePseudocode();return;}
+    const auto ownership=ctx.debug.inspectLiveCodeObservation(current.read);
+    if(ownership==LiveCodeObservationState::Busy){ctx.wantContinuousRedraw=true;return;}
+    if(ownership!=LiveCodeObservationState::Current){retireLivePseudocode();return;}
+    if(livePseudocode_.token()) try {
+        LiveScanResult result;
+        if(ctx.livescan.tryTakeDecompile(livePseudocode_.token(),result)) {
+            const auto after=ctx.debug.inspectLiveCodeObservation(current.read);
+            if(after==LiveCodeObservationState::Current)
+                (void)livePseudocode_.accept(result,current,ctx.livescan.epoch(),ImGui::GetTime());
+            else if(after==LiveCodeObservationState::Busy)livePseudocode_.defer();
+            else retireLivePseudocode();
+        }
+    } catch(...) {livePseudocode_.fail();}
+    livePseudocode_.checkTerminal(ctx.livescan.epoch());
+}
+
+void BinaryViewTab::retireLivePseudocode() {
+    livePseudocode_.retire();
+    livePresentationObservation_.reset();
+    pseudoText_.clear(); pseudoFormatDiagnostic_.clear();
+    pseudoOrigins_.clear(); pseudoLines_.clear(); pseudoLineOffsets_.clear();
+    pseudoSyntax_ = {};
+}
+
+void BinaryViewTab::refreshLivePseudocodePresentation() {
+    if (!livePresentationObservation_) return;
+    auto display = formatDecompPresentation(livePresentationObservation_->result, pseudoBeautify_, CodeFormatLanguage::PseudoC, &pseudoFormatDiagnostic_);
+    pseudoText_ = std::move(display.text);
+    pseudoOrigins_ = std::move(display.lineOrigins);
+    pseudoLines_.clear();
+    pseudoLineOffsets_.clear();
+    pseudoSyntax_ = ScanCodeSyntax(pseudoText_, CodeLanguage::PseudoC);
+    for (size_t begin = 0; begin < pseudoText_.size();) {
+        const size_t end = pseudoText_.find('\n', begin);
+        pseudoLineOffsets_.push_back(begin);
+        pseudoLines_.push_back(pseudoText_.substr(begin, end == std::string::npos ? end : end - begin));
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
 }
 
 void BinaryViewTab::renderLivePseudocode(AppContext& ctx, const DbgSnapshot& snap, uint64_t start) {
+    // Retained text and Copy must share current debugger ownership even when
+    // the supplied frame snapshot still matches the cached observation. A busy
+    // event owner suppresses actions without blocking or retiring its result.
+    const auto frameScope = livePseudocodeScope(ctx, snap, RuntimeVA{start}, 1, false, false);
+    const auto frameOwnership = frameScope.valid()
+        ? ctx.debug.inspectLiveCodeObservation(frameScope.read) : LiveCodeObservationState::Retired;
+    if (frameOwnership == LiveCodeObservationState::Busy) {
+        ctx.wantContinuousRedraw = true;
+        ImGui::TextDisabled("Checking live pseudocode ownership...");
+        return;
+    }
+    if (frameOwnership != LiveCodeObservationState::Current) {
+        retireLivePseudocode();
+        ImGui::TextColored(theme::col::warn(), "Live observation changed. Refreshing...");
+        return;
+    }
     // Scope to the function enclosing `start`. Analyzed function bounds are file-base
     // VAs, so translate them to the runtime base (ASLR) to pick the right function and
     // decompile exactly it - not an open-ended window that runs into the next function.
@@ -14231,6 +14907,13 @@ void BinaryViewTab::renderLivePseudocode(AppContext& ctx, const DbgSnapshot& sna
         fnSize      = best->size;
     }
 
+    // Symbol enrichment can consult module ownership. Refuse that work before
+    // any lookup when the debugger owner is busy; preserve the pending capture.
+    const uint32_t probeWindow=fnSize?(std::min)(fnSize,16384u):4096u;
+    const auto probeScope=livePseudocodeScope(ctx,snap,RuntimeVA{fnStartLive},probeWindow,fnSize!=0,fnSize>probeWindow);
+    if(probeScope.valid()&&ctx.debug.inspectLiveCodeObservation(probeScope.read)==LiveCodeObservationState::Busy) {
+        ctx.wantContinuousRedraw=true;ImGui::TextDisabled("Checking live pseudocode ownership...");return;
+    }
     ImGui::TextColored(theme::col::accent(), "Pseudocode");
     ImGui::SameLine();
     {
@@ -14238,85 +14921,107 @@ void BinaryViewTab::renderLivePseudocode(AppContext& ctx, const DbgSnapshot& sna
         if (nm.empty()) { char b[28]; std::snprintf(b, sizeof(b), "sub_%llX", (unsigned long long)fnStartLive); nm = b; }
         ImGui::TextDisabled("%s", nm.c_str());
     }
+    renderBeautifyControl(true);
     ImGui::SameLine();
-    if (ImGui::SmallButton("Refresh")) { pseudoVA_ = 0; pseudoText_.clear(); }
+    const uint32_t window=fnSize?(std::min)(fnSize,16384u):4096u;
+    const auto scope=livePseudocodeScope(ctx,snap,RuntimeVA{fnStartLive},window,fnSize!=0,fnSize>window);
+    livePseudocode_.observe(scope,ctx.livescan.epoch());
+    if (ImGui::SmallButton("Refresh")) livePseudocode_.refresh();
     ImGui::SameLine();
-    if (ImGui::SmallButton("Copy") && !pseudoText_.empty()) ImGui::SetClipboardText(pseudoText_.c_str());
-    ImGui::Separator();
-
-    if (pseudoVA_ != fnStartLive || pseudoText_.empty()) {
-        size_t win = fnSize ? (size_t)std::min<uint32_t>(fnSize, 16384u) : 4096u;
-        std::vector<uint8_t> buf(win);
-        size_t got = ctx.debug.readMemoryMaskedForSession(
-            snap.pid, snap.sessionGeneration, fnStartLive, buf.data(), buf.size());
-        if (!got) {
-            ImGui::TextColored(theme::col::bad(), "Could not read memory at 0x%llX.", (unsigned long long)fnStartLive);
-            return;
-        }
-        buf.resize(got);
-        // Same structured pipeline as the static decompiler view: CFG -> dominator
-        // structuring -> readable pseudo-C with named call targets. Decode with the
-        // debuggee-bitness decoder so a 32-bit (WOW64) target isn't read as x64.
-        auto jt = [this, &ctx](const Instruction& in) { return resolveJumpTable(ctx, in); };
-        ControlFlowGraph g = BuildCFG(
-            buf.data(), got, fnStartLive, *liveDecoder(ctx, snap.is32), 2000, jt,
-            [this, &ctx](uint64_t target) {
-                uint64_t fileTarget = 0;
-                return exactLiveToStaticVA(ctx, target, fileTarget) &&
-                       isNoreturnTarget(ctx, fileTarget);
-            });
-        DecompileOptions opt;
-        opt.target = { snap.is32 ? Arch::X86 : Arch::X64,
-                       snap.is32 ? DecompileABI::X86Cdecl : DecompileABI::Win64 };
-        opt.nameFor    = [this, &ctx](uint64_t a) -> std::string { return symbolFor(ctx, a, true); };
-        opt.dataRefFor = [this, &ctx](uint64_t a) -> std::string { return dataRefToken(ctx, a, /*live=*/true); };
-        uint64_t signatureFileVA = 0;
-        if (exactLiveToStaticVA(ctx, fnStartLive, signatureFileVA))
-            opt.signature = guessSignature(ctx, signatureFileVA, fnSize);
-        DecompResult liveResult = DecompileWithMap(g, opt);
-        const bool clipped = (fnSize && static_cast<size_t>(fnSize) > win) || got < win;
-        if (clipped)
-            AddDecompileDiagnostic(liveResult, DecompileDiagnosticKind::ClippedInput,
-                                   "live function input was clipped or partially read");
-        PrependDecompileWarning(liveResult);
-        pseudoText_    = std::move(liveResult.text);
-        pseudoOrigins_ = std::move(liveResult.lineOrigins);
-        pseudoLines_.clear();
-        for (size_t begin = 0; begin < pseudoText_.size();) {
-            const size_t end = pseudoText_.find('\n', begin);
-            pseudoLines_.push_back(pseudoText_.substr(begin,
-                end == std::string::npos ? end : end - begin));
-            if (end == std::string::npos) break;
-            begin = end + 1;
-        }
-        pseudoVA_     = fnStartLive;
+    const auto ownership=scope.valid()?ctx.debug.inspectLiveCodeObservation(scope.read):LiveCodeObservationState::Retired;
+    const bool available=ownership==LiveCodeObservationState::Current;
+    const auto prior=livePseudocode_.current();
+    if (ImGui::SmallButton("Copy") && available && prior && !prior->result.text.empty() &&
+        ctx.debug.liveCodeObservationCurrent(prior->scope.read)) {
+        if (livePresentationObservation_ != prior) { livePresentationObservation_ = prior; refreshLivePseudocodePresentation(); }
+        ImGui::SetClipboardText(pseudoText_.c_str());
     }
+    ImGui::Separator();
+    if(ownership==LiveCodeObservationState::Busy) {
+        ctx.wantContinuousRedraw=true;ImGui::TextDisabled("Checking live pseudocode ownership...");return;
+    }
+    if(!available) {
+        retireLivePseudocode();
+        ImGui::TextDisabled("Pause the debuggee to capture identity-checked live pseudocode.");return;
+    }
+    const double now=ImGui::GetTime();
+    if(livePseudocode_.needsRequest(now)) try {
+        Debugger* debugger=&ctx.debug;
+        (void)livePseudocode_.request([&] {
+            auto metadata=std::make_shared<LiveDecompileMetadata>();
+            LivePseudocodeNameBuilder builder;
+            auto add=[&](uint64_t fileVA,const std::string& name) {
+                uint64_t runtime=0;
+                // Count all source rows, including unmapped/empty records.
+                if(staticBreakpointRuntimeVA(ctx,fileVA,runtime))builder.add(runtime,name);
+                else builder.add(0,{});
+            };
+            for(const auto& [va,name]:importMap_)add(va,name);
+            for(const auto& function:functions_)add(function.address,functionDisplayName(function.address,function.name));
+            for(const auto& [va,name]:staticFunctionNames_)add(va,name);
+            for(const auto& [va,name]:names_)add(va,name);
+            metadata->names=builder.finish();
+            uint64_t fileVA=0;
+            if(exactLiveToStaticVA(ctx,fnStartLive,fileVA))metadata->prototype=guessPrototype(ctx,fileVA,fnSize);
+            return metadata;
+        },[debugger,target=scope.read.stop.session.target](uint64_t address,void* output,size_t size) {
+            if(!output&&size)return size_t{0};
+            return debugger->readMemoryMasked(target,RuntimeVA{address},
+                std::span<uint8_t>{reinterpret_cast<uint8_t*>(output),size});
+        },[debugger](const LiveCodeReadOwner& owner){return debugger->inspectLiveCodeObservation(owner);},
+        [&](auto request){return ctx.livescan.requestOwnedDecompile(std::move(request));},now);
+    } catch(...) {livePseudocode_.fail();}
+    const auto observation=livePseudocode_.current();
+    if(livePseudocode_.state()==LivePseudocodeState::Pending){
+        ImGui::TextDisabled("%s",livePseudocode_.diagnostic());return;
+    }
+    if(*livePseudocode_.diagnostic())ImGui::TextColored(theme::col::warn(),"%s",livePseudocode_.diagnostic());
+    if(!observation)return;
+    if (livePresentationObservation_ != observation) {
+        livePresentationObservation_ = observation;
+        refreshLivePseudocodePresentation();
+    }
+    const auto& pseudoLines=pseudoLines_;
+    const auto& pseudoOrigins=pseudoOrigins_;
+    const auto observedTarget=observation->scope.read.stop.session.target;
 
     ui::PushMono();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
     ImGui::BeginChild("pseudo", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
     ImGui::PopStyleColor();
     ImGuiListClipper clip;
-    clip.Begin(static_cast<int>(pseudoLines_.size()), ImGui::GetTextLineHeightWithSpacing());
+    clip.Begin(static_cast<int>(pseudoLines.size()), ImGui::GetTextLineHeightWithSpacing());
     while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
-        const SourceOrigin origin = static_cast<size_t>(i) < pseudoOrigins_.size()
-            ? pseudoOrigins_[i] : SourceOrigin{};
+        const SourceOrigin origin = static_cast<size_t>(i) < pseudoOrigins.size()
+            ? pseudoOrigins[i] : SourceOrigin{};
         ImGui::PushID(i);
-        if (ImGui::Selectable(pseudoLines_[i].empty() ? " " : pseudoLines_[i].c_str(),
-                              origin.valid && cursorLive_ && cursorValid_ && cursorVA_ == origin.va) && origin.valid) {
-            setLiveCursor(origin.va);
+        const ImVec2 sourcePos = ImGui::GetCursorScreenPos();
+        const bool selected = ImGui::Selectable(
+            "##live_source_line",
+            origin.valid && cursorLive_ && cursorValid_ && cursorVA_ == origin.va,
+            ImGuiSelectableFlags_None, ImVec2(0, ImGui::GetTextLineHeight()));
+        if (selected && origin.valid && ctx.debug.liveCodeObservationCurrent(observation->scope.read)) {
+            setLiveCursor(RuntimeVA{origin.va}, observedTarget);
             followLiveRip_ = false;
         }
         if (ImGui::BeginPopupContextItem("live_pseudo_actions")) {
-            if (ImGui::MenuItem("Copy line")) ImGui::SetClipboardText(pseudoLines_[i].c_str());
-            if (ImGui::MenuItem("Show in Live Assembly", nullptr, false, origin.valid)) {
+            const bool sourceCurrent=ctx.debug.liveCodeObservationCurrent(observation->scope.read);
+            if (ImGui::MenuItem("Copy line", nullptr, false, sourceCurrent)) ImGui::SetClipboardText(pseudoLines[i].c_str());
+            if (ImGui::MenuItem("Show in Live Assembly", nullptr, false, origin.valid&&sourceCurrent)) {
                 liveMode_ = 0;
-                liveNavigate(origin.va);
+                liveNavigate(RuntimeVA{origin.va}, observedTarget);
             }
-            renderContextActionMenu(ctx, contextActionTarget(ctx, origin.va, true, origin.valid,
+            renderContextActionMenu(ctx, contextActionTarget(ctx, origin.va, true, origin.valid&&sourceCurrent,
                 origin.granularity == SourceOriginGranularity::Instruction));
             ImGui::EndPopup();
         }
+        // Source text is data, not an ImGui label. In particular, "##" and
+        // "###" may legitimately occur inside strings/comments and must remain
+        // visible instead of being interpreted as an ID suffix.
+        ImGui::SetCursorScreenPos(sourcePos);
+        const std::string& sourceLine = pseudoLines[i];
+        ImGui::Dummy(ImVec2(ImGui::CalcTextSize(sourceLine.c_str()).x, ImGui::GetTextLineHeight()));
+        ui::DrawCodeText(ImGui::GetWindowDrawList(), sourcePos, pseudoText_, pseudoLineOffsets_[i], sourceLine.size(), pseudoSyntax_.spans);
         ImGui::PopID();
     }
     ImGui::EndChild();
@@ -14376,15 +15081,14 @@ void BinaryViewTab::renderLiveSearchPopup(AppContext& ctx) {
             const DbgSnapshot current = ctx.debug.snapshot();
             if (current.attached() && DebugTargetIdentityMatches(
                     {current.pid, current.sessionGeneration}, liveFindOwner_))
-                liveNavigate(a);
+                liveNavigate(RuntimeVA{a}, liveFindOwner_);
             else
                 liveFindStatus_ = "Result discarded: the debugger session changed.";
         }
         if (ImGui::IsItemHovered()) {
             unsigned char prev[48] = {0};
-            size_t g = ctx.debug.readMemoryMaskedForSession(
-                liveFindOwner_.pid, liveFindOwner_.sessionGeneration,
-                a, prev, sizeof(prev) - 1);
+            size_t g = ctx.debug.readMemoryMasked(liveFindOwner_, RuntimeVA{a},
+                std::span<uint8_t>{prev, sizeof(prev) - 1});
             char txt[64]; size_t o = 0;
             for (size_t i = 0; i < g && o < sizeof(txt) - 1; ++i)
                 txt[o++] = (prev[i] >= 32 && prev[i] < 127) ? (char)prev[i] : '.';
@@ -14392,7 +15096,7 @@ void BinaryViewTab::renderLiveSearchPopup(AppContext& ctx) {
             ImGui::SetTooltip("%s", txt);
         }
         if (ImGui::BeginPopupContextItem("hitmenu")) {
-            if (ImGui::MenuItem("Follow")) liveNavigate(a);
+            if (ImGui::MenuItem("Follow")) liveNavigate(RuntimeVA{a}, liveFindOwner_);
             if (ImGui::MenuItem("Copy address")) {
                 char cb[24]; std::snprintf(cb, sizeof(cb), "0x%llX", (unsigned long long)a);
                 ImGui::SetClipboardText(cb);
@@ -14439,8 +15143,8 @@ std::string BinaryViewTab::buildSignature(AppContext& ctx, uint64_t lo, uint64_t
         const uint8_t* bytes = mem;
         size_t got = 0;
         if (live) {
-            got = ctx.debug.readMemoryMaskedForSession(sourceTarget.pid,
-                sourceTarget.sessionGeneration, a, mem, sizeof(mem));
+            got = ctx.debug.readMemoryMasked(sourceTarget, RuntimeVA{a},
+                std::span<uint8_t>{mem, sizeof(mem)});
         } else {
             bytes = ctx.staticBinary().ptrFromVA(a, got);
             got = std::min(got, kInstructionPatternByteLimit - byteCount);
@@ -14467,12 +15171,143 @@ std::string BinaryViewTab::buildSignature(AppContext& ctx, uint64_t lo, uint64_t
 // the patch so "File > Save Binary As..." can splice it on disk, and write it
 // into the debuggee only for a direct Live-Assembly action or a proven matching
 // static module. Shared by the Patch popup and one-click NOP actions.
-bool BinaryViewTab::applyPatchBytes(AppContext& ctx, uint64_t va,
+bool BinaryViewTab::applySelectionNops(AppContext& ctx, const DbgSnapshot& snap,
+    const std::vector<uint64_t>& addresses, bool live) {
+    auto refuse = [&](const std::string& reason) {
+        patchStatus_ = "NOP selection refused: " + reason;
+        ui::Toast(ui::ToastKind::Warn, patchStatus_);
+        return false;
+    };
+    if (addresses.empty()) return false;
+    if (livePatchWorkflow_) return refuse("another FILE/LIVE patch is pending verification or recovery.");
+    if (ctx.staticProject().patchRecoveryPending)
+        return refuse("recover the retained saved records in Patches first.");
+    if (addresses.size() > kMaxPatchSetRecords)
+        return refuse("the selection exceeds the patch record limit.");
+    const DebugTargetIdentity owner{snap.pid, snap.sessionGeneration};
+    if (live && (!snap.attached() || snap.state != DbgState::Paused ||
+                 !ctx.debug.memorySessionMatches(owner)))
+        return refuse("pause the exact selected target before changing LIVE code.");
+
+    struct LiveWrite {
+        uint64_t fileVA = 0, runtimeVA = 0;
+        std::vector<uint8_t> observed, bytes, verify;
+        bool retainOriginal = false;
+    };
+    std::vector<LiveWrite> writes;
+    BatchDocumentPatches fileBatch;
+    LivePatchOriginalMap preparedOriginals;
+    std::unordered_map<uint64_t, uint64_t> preparedOwners;
+    normalizePatchDestination(ctx.staticProject());
+    const uint64_t setId = patchDestinationSetId_;
+    const bool enabled = projectPatchSetEnabled(ctx.staticProject(), setId);
+    size_t retainedBytes = livePatchOriginalBytes_;
+    try {
+        preparedOriginals = livePatchOriginals_;
+        preparedOwners = livePatchSetOwners_;
+        DecoderConfig machine = ctx.staticDecoderConfig();
+        if (live) { machine = {}; machine.arch = snap.is32 ? Arch::X86 : Arch::X64; }
+        uint64_t runtimeBase = 0, runtimeSize = 0;
+        if (live && !ctx.debuggerRuntimeImage(snap, runtimeBase, runtimeSize))
+            return refuse("the selected target has no exact mapping to the FILE image.");
+        uint64_t priorEnd = 0;
+        bool hasPrior = false;
+        for (uint64_t address : addresses) {
+            Instruction instruction;
+            std::string error;
+            if (!(live ? liveInstructionForCopy(ctx, snap, address, instruction, error)
+                       : listingActionInstruction(ctx, address, instruction, error)))
+                return refuse(error);
+            uint64_t end = 0;
+            if (!instruction.length || !CheckedAddressAdd(address, instruction.length, end) ||
+                (hasPrior && address < priorEnd))
+                return refuse("selected instructions overlap or exceed their address space.");
+            hasPrior = true; priorEnd = end;
+            uint64_t fileVA = address;
+            if (live && (address < runtimeBase || address - runtimeBase >= runtimeSize ||
+                instruction.length > runtimeSize - (address - runtimeBase) ||
+                !CheckedAddressAdd(ctx.staticBinary().imageBase(), address - runtimeBase, fileVA)))
+                return refuse("a selected instruction has no complete exact FILE mapping.");
+            PjPatch patch;
+            patch.address = fileVA; patch.patchSetId = setId;
+            if (!ArchitectureNopFill(machine, instruction.length, patch.bytes))
+                return refuse("no exact architecture NOP replacement exists for a selected instruction.");
+            size_t available = 0;
+            const uint8_t* raw = ctx.staticBinary().ptrFromVA(fileVA, available);
+            if (!raw || available < patch.bytes.size())
+                return refuse("a selected instruction is not completely file-backed.");
+            const auto& currentPatches = ctx.staticProject().patches;
+            auto previous = std::find_if(currentPatches.begin(), currentPatches.end(), [&](const PjPatch& item) {
+                return item.address == fileVA && item.patchSetId == setId;
+            });
+            if (previous != currentPatches.end() &&
+                !PatchRecordCanBeReplacedInPlace(*previous, patch.bytes.size()))
+                return refuse("revert an existing same-address patch before changing its length.");
+
+            uint64_t runtimeVA = address;
+            const bool mirror = enabled && snap.state == DbgState::Paused && owner.valid() &&
+                (live || staticBreakpointRuntimeVA(ctx, fileVA, runtimeVA));
+            if (mirror) {
+                LiveWrite write;
+                write.fileVA = fileVA; write.runtimeVA = runtimeVA;
+                write.bytes = patch.bytes; write.observed.resize(patch.bytes.size());
+                write.verify.resize(patch.bytes.size());
+                if (ctx.debug.readMemoryMasked(owner, RuntimeVA{runtimeVA},
+                    std::span<uint8_t>{write.observed.data(), write.observed.size()}) != write.observed.size())
+                    return refuse("an exact-session LIVE rollback read was incomplete; no patches were recorded.");
+                if (live) {
+                    std::vector<uint8_t> decoded;
+                    if (!ParseCompletePatchHex(instruction.bytes.c_str(), decoded) || decoded != write.observed)
+                        return refuse("a LIVE instruction changed during selection validation.");
+                }
+                if (const auto found = preparedOwners.find(fileVA);
+                    found != preparedOwners.end() && found->second != setId)
+                    return refuse("another patch set owns the retained LIVE original at this address.");
+                auto plan = PlanLivePatchOriginal(preparedOriginals, retainedBytes,
+                    owner, fileVA, runtimeVA, write.observed, capturedPatchModule(snap,runtimeVA,write.bytes.size()));
+                if (!plan.success) return refuse(LivePatchOriginalErrorText(plan.error));
+                retainedBytes = plan.retainedBytesAfter;
+                preparedOriginals[fileVA] = std::move(plan.original);
+                preparedOwners[fileVA] = setId;
+                writes.push_back(std::move(write));
+            }
+            fileBatch.writes.push_back({ImageVA{fileVA}, setId, std::move(patch.bytes)});
+        }
+    } catch (const std::bad_alloc&) {
+        return refuse("not enough memory to prepare the complete selection.");
+    } catch (const std::length_error&) {
+        return refuse("the selection exceeded a bounded container limit.");
+    }
+
+    auto file = ctx.prepareStaticPatchEdit(fileBatch,"NOP selection");
+    if (!writes.empty()) {
+        std::vector<DebugMemoryWriteSpan> spans;
+        spans.reserve(writes.size());
+        for (auto& write : writes) spans.push_back({RuntimeVA{write.runtimeVA},std::move(write.bytes),true,
+            std::move(write.observed),capturedPatchModule(snap,write.runtimeVA,write.verify.size())});
+        std::vector<uint64_t> boundaries = live ? std::vector<uint64_t>{} : addresses;
+        return queueLivePatch(ctx,snap,std::move(file),std::move(spans),std::move(preparedOriginals),
+            std::move(preparedOwners),std::move(boundaries),"NOP selection");
+    }
+    std::vector<uint64_t> boundaries = live ? std::vector<uint64_t>{} : addresses;
+    return commitPatchTransaction(ctx,std::move(file),"NOP selection recorded",
+        DocumentLiveImageCommit::InvalidateMappedIdentity,false,true,std::move(boundaries));
+}
+
+bool BinaryViewTab::retryPendingPatchRollback(AppContext& ctx) {
+    if (!livePatchWorkflow_) return true;
+    // Core retains original-process bytes/protections and owns every retry.
+    // Cancellation wakes that same command; no UI snapshot can authorize new writes.
+    livePatchWorkflow_->workflow->retire();
+    pumpLivePatch(ctx);
+    return !livePatchWorkflow_;
+}
+
+bool BinaryViewTab::applyPatchBytes(AppContext& ctx, PatchTarget target,
                                     std::vector<uint8_t> bytes, uint32_t origLen, bool padNop,
-                                    const PreparedPatchLiveWrite* preparedLive,
-                                    PatchApplyOutcome* outcome,
-                                    bool addressIsExplicitlyStatic) {
+                                    PatchApplyOutcome* outcome, bool retainBoundary) {
     if (outcome) *outcome = {};
+    if (livePatchWorkflow_) { patchStatus_ = "A FILE/LIVE patch is still pending verification or recovery."; return false; }
     if (ctx.staticProject().patchRecoveryPending) {
         patchStatus_ = "Patch refused: recover the retained saved records in Patches first.";
         ui::Toast(ui::ToastKind::Error, patchStatus_);
@@ -14483,15 +15318,15 @@ bool BinaryViewTab::applyPatchBytes(AppContext& ctx, uint64_t va,
     // mapping. Identity-aware memory APIs reject a detach/reattach race after
     // this snapshot without ever selecting the replacement process handle.
     const DbgSnapshot patchSnap = frameSnap_ ? *frameSnap_ : ctx.debug.snapshot();
-    const bool attached = patchSnap.attached();
     const bool livePaused = patchSnap.state == DbgState::Paused;
     const DebugTargetIdentity liveOwner{ patchSnap.pid, patchSnap.sessionGeneration };
-    // Most UI actions inherit their address space from the upper view. Callers
-    // such as Authorization Trail carry an explicitly static analysis VA even
-    // while Live Assembly happens to be visible, so they must bypass that
-    // ambient inference and use the checked static->runtime translation below.
-    const bool liveRequest = !addressIsExplicitlyStatic && attached &&
-                             mainView_ == 4;
+    const bool liveRequest = target.live();
+    const uint64_t va = target.address();
+    if (liveRequest && (!patchSnap.attached() || !target.acceptsSession(liveOwner))) {
+        patchStatus_ = "Live patch refused: the originating debugger session is no longer current.";
+        ui::Toast(ui::ToastKind::Warn, patchStatus_);
+        return false;
+    }
     DecoderConfig patchMachine = ctx.staticDecoderConfig();
     if (liveRequest) {
         patchMachine = {};
@@ -14518,13 +15353,16 @@ bool BinaryViewTab::applyPatchBytes(AppContext& ctx, uint64_t va,
     uint64_t fileVA = va;
     if (liveRequest) {
         uint64_t runtimeBase = 0, runtimeSize = 0;
-        if (!ctx.debuggerRuntimeImage(patchSnap, runtimeBase, runtimeSize) || va < runtimeBase ||
-            va - runtimeBase >= runtimeSize ||
-            !CheckedAddressAdd(ctx.staticBinary().imageBase(), va - runtimeBase, fileVA)) {
+        const auto mapped = ctx.debuggerRuntimeImage(patchSnap, runtimeBase, runtimeSize)
+            ? RebaseAddress(RuntimeVA{va}, RuntimeVA{runtimeBase},
+                            ImageVA{ctx.staticBinary().imageBase()}, runtimeSize)
+            : std::optional<ImageVA>{};
+        if (!mapped) {
             patchStatus_ = "Live patch refused: this address has no exact mapping to the active FILE image.";
             ui::Toast(ui::ToastKind::Warn, patchStatus_);
             return false;
         }
+        fileVA = mapped->value();
     }
     uint64_t liveVA = va;
     // A live-view action already carries a debugger VA.  A static action may
@@ -14546,19 +15384,6 @@ bool BinaryViewTab::applyPatchBytes(AppContext& ctx, uint64_t va,
     const bool recordEnabled = projectPatchSetEnabled(ctx.staticProject(),
                                                        recordSetId);
     const bool writeLive = liveMappedRequest && recordEnabled;
-    if (preparedLive) {
-        const bool preparedMatches = preparedLive->fileVA == fileVA &&
-            (preparedLive->liveRequested && recordEnabled) == writeLive &&
-            (!writeLive ||
-             (DebugTargetIdentityMatches(preparedLive->owner, liveOwner) &&
-              preparedLive->runtimeVA == liveVA &&
-              preparedLive->observed.size() == bytes.size()));
-        if (!preparedMatches) {
-            patchStatus_ = "Patch transaction refused: the prepared live target no longer matches this write.";
-            ui::Toast(ui::ToastKind::Error, patchStatus_);
-            return false;
-        }
-    }
     if (outcome) outcome->liveRequested = writeLive;
     // Replacing a record with a different length would either leave the old tail
     // patched but untracked or create an orig/bytes length mismatch. Refuse that
@@ -14581,158 +15406,58 @@ bool BinaryViewTab::applyPatchBytes(AppContext& ctx, uint64_t va,
     }
 
     LivePatchOriginalPlan livePlan;
-    bool hadMatchingLiveOriginal = false;
+    std::vector<uint8_t> liveBefore;
+    LivePatchOriginalMap preparedOriginals;
+    std::unordered_map<uint64_t, uint64_t> preparedOwners;
     if (writeLive) {
-        if (const auto old = livePatchOriginals_.find(fileVA);
-            old != livePatchOriginals_.end()) {
-            hadMatchingLiveOriginal =
-                DebugTargetIdentityMatches(old->second.owner, liveOwner) &&
-                old->second.runtimeVA == liveVA && old->second.bytes.size() == bytes.size();
-        }
-        std::vector<uint8_t> observed;
-        if (preparedLive) {
-            observed = preparedLive->observed;
-        } else {
-            observed.resize(bytes.size());
-        }
-        const size_t read = preparedLive ? observed.size() :
-            ctx.debug.readMemoryMaskedForSession(
-                liveOwner.pid, liveOwner.sessionGeneration, liveVA,
-                observed.data(), observed.size());
+        std::vector<uint8_t> observed(bytes.size());
+        const size_t read =
+            ctx.debug.readMemoryMasked(liveOwner, RuntimeVA{liveVA},
+                std::span<uint8_t>{observed.data(), observed.size()});
         if (read == observed.size()) {
+            liveBefore = observed;
             livePlan = PlanLivePatchOriginal(
                 livePatchOriginals_, livePatchOriginalBytes_, liveOwner,
-                fileVA, liveVA, std::move(observed));
+                fileVA, liveVA, std::move(observed), capturedPatchModule(patchSnap,liveVA,bytes.size()));
         } else {
             livePlan.error = LivePatchOriginalError::ReadFailed;
         }
-    }
-
-    // Persisted `orig` belongs to the FILE image: it is used for project reopen,
-    // static revert, and Save Binary As validation. Never capture relocated or
-    // self-modified live bytes into this field. Reuse a prior patch's pristine
-    // original at the same address, and substitute every overlapping patch below
-    // so newly extended/overlapping records also remain pristine by induction.
-    std::vector<uint8_t> orig;
-    if (auto prev = std::find_if(V.begin(), V.end(),
-                                 [&](const PjPatch& x){
-                                     return x.address == fileVA &&
-                                            x.patchSetId == recordSetId;
-                                 }); prev != V.end())
-        orig = prev->orig;
-    if (orig.size() < bytes.size()) {
-        std::vector<uint8_t> cur;
-        size_t oavail = 0;
-        const uint8_t* op = ctx.staticBinary().ptrFromVA(fileVA, oavail);
-        if (op) {
-            const size_t n = std::min(oavail, bytes.size());
-            cur.assign(op, op + n);
+        if (livePlan.success) {
+            preparedOriginals = livePatchOriginals_;
+            preparedOwners = livePatchSetOwners_;
+            preparedOriginals[fileVA] = livePlan.original;
+            preparedOwners[fileVA] = recordSetId;
         }
-        // `cur` was read from the patched FILE image: substitute the saved orig
-        // of every overlapping recorded patch so the capture is pristine (an
-        // overlapping patch must never record another patch's bytes as "original").
-        SubstitutePristine(fileVA, cur, V);
-        for (size_t i = orig.size(); i < cur.size(); ++i) orig.push_back(cur[i]);   // append only the new tail
     }
 
-    PjPatch prepared;
-    prepared.address = fileVA;
-    prepared.bytes = bytes;
-    prepared.orig = std::move(orig);
-    prepared.patchSetId = recordSetId;
-
-    // Build the complete prospective record table before touching image bytes.
-    // The patch-set transaction below reconstructs pristine bytes and composes
-    // every enabled record in global order, so overlaps and disabled experiments
-    // cannot leave a direct-write result that disagrees with persistence.
-    const size_t previousIndex = previous == V.end()
-                               ? std::numeric_limits<size_t>::max()
-                               : static_cast<size_t>(previous - V.begin());
-    std::vector<PjPatch> desiredPatches;
-    std::vector<PjPatchSet> desiredSets;
-    try {
-        desiredPatches = V;
-        desiredSets = ctx.staticProject().patchSets;
-        if (previousIndex == std::numeric_limits<size_t>::max()) {
-            desiredPatches.push_back(std::move(prepared));
-        } else {
-            desiredPatches[previousIndex] = std::move(prepared);
-        }
-    } catch (const std::bad_alloc&) {
-        patchStatus_ = "Patch refused: there was not enough memory to record the edit.";
-        ui::Toast(ui::ToastKind::Error, patchStatus_);
-        return false;
-    } catch (const std::length_error&) {
-        patchStatus_ = "Patch refused: the patch table reached its bounded container limit.";
-        ui::Toast(ui::ToastKind::Error, patchStatus_);
-        return false;
-    }
-
-    if (!transitionPatchSetState(ctx, std::move(desiredPatches),
-                                 std::move(desiredSets), "Patch recorded",
-                                 writeLive
-                                     ? DocumentLiveImageCommit::PreserveVerifiedIdentity
-                                     : DocumentLiveImageCommit::InvalidateMappedIdentity,
-                                 false, false)) {
-        if (!patchSetDiagnostic_.empty())
-            ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
-        return false;
-    }
-    if (outcome) outcome->staticCommitted = true;
-
-    // Also write straight into the debuggee when attached. (No toast here: the
-    // hex editor and batch NOP route every byte/instruction through this
-    // function - one-shot call sites raise their own toast.)
+    // Prepare FILE publication before the first native effect. The owner keeps
+    // provisional LIVE bytes until this exact prepared ticket wins its decision.
+    auto file = ctx.prepareStaticPatchEdit(UpsertDocumentPatch{ImageVA{fileVA},recordSetId,bytes}, "Patch");
     if (writeLive) {
-        if (!livePlan.success) {
-            // The static commit deliberately deferred mapped-image invalidation
-            // while this exact-session mirror was pending. A skipped write is
-            // not a mirror, so revoke the complete module stamp before any
-            // later FILE->LIVE action can reuse it.
-            if (ctx.staticBinary().isMappedImage())
-                ctx.invalidateStaticDebugImageIdentity();
-            patchStatus_ = std::string("Recorded; live write skipped because rollback capture failed: ") +
-                           LivePatchOriginalErrorText(livePlan.error) + ".";
-        } else {
-            const size_t w = ctx.debug.writeMemoryForSession(
-                liveOwner.pid, liveOwner.sessionGeneration, liveVA,
-                bytes.data(), bytes.size());
-            size_t staticAvailable = 0;
-            const uint8_t* staticBytes =
-                ctx.staticBinary().ptrFromVA(fileVA, staticAvailable);
-            const bool exactLiveMirror = w == bytes.size() && staticBytes &&
-                staticAvailable >= bytes.size() &&
-                std::equal(bytes.begin(), bytes.end(), staticBytes);
-            if (!exactLiveMirror && ctx.staticBinary().isMappedImage())
-                ctx.invalidateStaticDebugImageIdentity();
-            if (outcome) {
-                outcome->liveBytesWritten = w;
-                outcome->liveComplete = exactLiveMirror;
-            }
-            // A partial write must remain reversible. For a zero-byte repatch,
-            // retain the prior record because its older live mutation still
-            // exists even though this replacement did not reach the process.
-            if (w != 0 || hadMatchingLiveOriginal) {
-                livePatchOriginalBytes_ = livePlan.retainedBytesAfter;
-                livePatchOriginals_[fileVA] = std::move(livePlan.original);
-                livePatchSetOwners_[fileVA] = recordSetId;
-            }
-            patchStatus_ = exactLiveMirror
-                ? "Live-patched + recorded for Save Binary As."
-                : w == bytes.size()
-                    ? "Recorded; the live write did not match the composed static patch selection."
-                    : "Recorded; exact-session live write failed or was partial.";
+        if (!livePlan.success || !livePlan.original.module) {
+            patchStatus_ = "Patch refused: complete rollback bytes and their exact module incarnation are required.";
+            return false;
         }
-    } else {
-        patchStatus_ = recordEnabled
-            ? "Recorded. Use File > Save Binary As... to write the active experiment."
-            : "Recorded in a disabled experiment; the static and live images were not changed.";
-        if (outcome) outcome->liveComplete = true;
+        std::vector<DebugMemoryWriteSpan> writes;
+        writes.push_back({RuntimeVA{liveVA},std::move(bytes),true,std::move(liveBefore),livePlan.original.module});
+        std::vector<uint64_t> boundaries;
+        if (retainBoundary) boundaries.push_back(fileVA);
+        const bool queued = queueLivePatch(ctx,patchSnap,std::move(file),std::move(writes),
+            std::move(preparedOriginals),std::move(preparedOwners),std::move(boundaries),"Patch",outcome != nullptr);
+        if (queued && outcome) {
+            outcome->pending = true; outcome->liveRequested = true;
+            outcome->command = livePatchWorkflow_->workflow->command();
+        }
+        return queued;
     }
-    // transitionPatchSetState already invalidated every FILE-derived view when
-    // the effective bytes changed. A successful exact-session write still needs
-    // a live decode generation edge even when the FILE bytes were unchanged.
-    if (writeLive) ++liveGen_;
+    std::string acceptedStatus = recordEnabled ? "Recorded. Use File > Save Binary As... to write the active experiment."
+        : "Recorded in a disabled experiment; the static and live images were not changed.";
+    std::vector<uint64_t> boundaries;
+    if (retainBoundary) boundaries.push_back(fileVA);
+    if (!commitPatchTransaction(ctx,std::move(file),"Patch recorded",
+            DocumentLiveImageCommit::InvalidateMappedIdentity,false,false,std::move(boundaries))) return false;
+    if (outcome) { outcome->staticCommitted = true; outcome->liveComplete = true; }
+    patchStatus_.swap(acceptedStatus);
     return true;
 }
 
@@ -14779,8 +15504,8 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
         const size_t previewSize = std::min<size_t>(patchLen_, 256);
         patchPreviewOriginal_.resize(previewSize);
         if (live) {
-            patchPreviewOriginal_.resize(ctx.debug.readMemoryMaskedForSession(
-                snap.pid, snap.sessionGeneration, patchVA_, patchPreviewOriginal_.data(), previewSize));
+            patchPreviewOriginal_.resize(ctx.debug.readMemoryMasked(DebugTargetIdentity{snap.pid, snap.sessionGeneration}, RuntimeVA{patchVA_},
+                std::span<uint8_t>{patchPreviewOriginal_.data(), previewSize}));
         } else {
             size_t available = 0;
             const uint8_t* original = ctx.staticBinary().ptrFromVA(patchVA_, available);
@@ -14792,14 +15517,15 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
         if (live) {
             std::vector<uint8_t> current(patchLen_);
             if (patchLiveOriginal_.size() != patchLen_ ||
-                ctx.debug.readMemoryMaskedForSession(snap.pid, snap.sessionGeneration,
-                    patchVA_, current.data(), current.size()) != current.size() || current != patchLiveOriginal_) {
+                ctx.debug.readMemoryMasked(DebugTargetIdentity{snap.pid, snap.sessionGeneration}, RuntimeVA{patchVA_},
+                    std::span<uint8_t>{current.data(), current.size()}) != current.size() || current != patchLiveOriginal_) {
                 patchStatus_ = "The live patch selection changed or is unreadable. Select its current rows and reopen Patch.";
                 ui::Toast(ui::ToastKind::Warn, patchStatus_);
                 return false;
             }
-            return applyPatchBytes(ctx, patchVA_, std::move(replacement), patchLen_, pad,
-                                   nullptr, &patchPopupOutcome_);
+            return applyPatchBytes(ctx, LivePatchTarget{RuntimeVA{patchVA_},
+                                       {patchPopupPid_, patchPopupSessionGeneration_}},
+                                   std::move(replacement), patchLen_, pad, &patchPopupOutcome_);
         }
         if (patchInstructionRecords_.empty()) {
             patchStatus_ = "Select the current instruction rows and reopen Patch.";
@@ -14977,17 +15703,19 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
     const bool liveWriteBlocked = live && snap.state != DbgState::Paused;
     if (liveWriteBlocked)
         ImGui::TextColored(theme::col::warn(), "Pause the target before applying a live patch.");
-    ImGui::BeginDisabled(!replacementValid || !popupFileKnown || liveWriteBlocked || patchPopupOutcome_.staticCommitted);
+    ImGui::BeginDisabled(!replacementValid || !popupFileKnown || liveWriteBlocked || patchPopupOutcome_.staticCommitted || livePatchWorkflow_);
     if (ImGui::Button("Apply") &&
         applyPopup(effectiveBytes, false)) {
-        ui::Toast(patchPopupOutcome_.liveRequested && !patchPopupOutcome_.liveComplete
-            ? ui::ToastKind::Warn : ui::ToastKind::Success, patchStatus_);
+        try {
+            ui::Toast(patchPopupOutcome_.pending ? ui::ToastKind::Info : patchPopupOutcome_.liveRequested && !patchPopupOutcome_.liveComplete
+                ? ui::ToastKind::Warn : ui::ToastKind::Success, patchStatus_);
+        } catch (const std::bad_alloc&) { }
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
     std::vector<uint8_t> nopOut;
     const bool canNopOut = patchLen_ && ArchitectureNopFill(patchMachine, patchLen_, nopOut);
-    ImGui::BeginDisabled(!canNopOut || !popupFileKnown || liveWriteBlocked || patchPopupOutcome_.staticCommitted);
+    ImGui::BeginDisabled(!canNopOut || !popupFileKnown || liveWriteBlocked || patchPopupOutcome_.staticCommitted || livePatchWorkflow_);
     if (ImGui::Button("NOP out"))
         applyPopup(std::move(nopOut), false);
     ImGui::EndDisabled();
@@ -15009,15 +15737,18 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
         ImGui::PopStyleColor();
         if (patchPopupOutcome_.liveRequested)
             ImGui::TextDisabled("LIVE write: %zu byte(s), %s", patchPopupOutcome_.liveBytesWritten,
-                patchPopupOutcome_.liveComplete ? "complete" : "incomplete or skipped");
+                patchPopupOutcome_.pending ? "pending native completion" : patchPopupOutcome_.liveComplete ? "complete" : "incomplete or skipped");
         if (patchPopupOutcome_.staticCommitted)
             ImGui::TextDisabled("Close and reopen Patch from the current bytes to start another edit.");
     }
     ImGui::EndPopup();
 }
 
-void BinaryViewTab::renderCommentPopup(AppContext& /*ctx*/) {
-    if (openCommentPopup_) { ImGui::OpenPopup("Set Comment"); openCommentPopup_ = false; }
+void BinaryViewTab::renderCommentPopup(AppContext& ctx) {
+    if (openCommentPopup_) {
+        annPopupTicket_ = ctx.staticDocumentEditTicket();
+        ImGui::OpenPopup("Set Comment"); openCommentPopup_ = false;
+    }
     ImVec2 c = ImGui::GetMainViewport()->GetCenter();
     ImGui::SetNextWindowPos(c, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(480, 0), ImGuiCond_Appearing);
@@ -15028,13 +15759,14 @@ void BinaryViewTab::renderCommentPopup(AppContext& /*ctx*/) {
     bool enter = ImGui::InputText("##cmt", commentBuf_, sizeof(commentBuf_), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::Separator();
     if (ImGui::Button("Save", ImVec2(110, 0)) || enter) {
-        if (commentBuf_[0]) comments_[annPopupVA_] = commentBuf_;
-        else                comments_.erase(annPopupVA_);
-        projectDirty_ = true;
-        ImGui::CloseCurrentPopup();
+        if (applyProjectEdit(ctx, SetDocumentComment{ImageVA{annPopupVA_}, commentBuf_},
+                             "comment", &annPopupTicket_)) ImGui::CloseCurrentPopup();
     }
     ImGui::SameLine();
-    if (ImGui::Button("Remove", ImVec2(110, 0))) { comments_.erase(annPopupVA_); projectDirty_ = true; ImGui::CloseCurrentPopup(); }
+    if (ImGui::Button("Remove", ImVec2(110, 0))) {
+        if (applyProjectEdit(ctx, SetDocumentComment{ImageVA{annPopupVA_}, {}},
+                             "comment removal", &annPopupTicket_)) ImGui::CloseCurrentPopup();
+    }
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(110, 0))) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
@@ -15043,6 +15775,7 @@ void BinaryViewTab::renderCommentPopup(AppContext& /*ctx*/) {
 void BinaryViewTab::openAnalystOverrideEditor(AppContext& ctx, uint64_t va,
                                                uint32_t defaultSize) {
     analystOverrideVA_ = va;
+    analystOverrideTicket_ = ctx.staticDocumentEditTicket();
     analystFunctionAction_ = 0;
     analystExtentEnabled_ = false;
     analystExtentBuf_[0] = 0;
@@ -15160,10 +15893,31 @@ void BinaryViewTab::renderAnalystOverridePopup(AppContext& ctx) {
     };
     if (ImGui::Button("Apply", ImVec2(120, 0))) {
         uint64_t functionSize = 0, dataSize = 0;
+        FunctionPrototype parsedPrototype;
+        const bool hasPrototype = analystPrototypeBuf_[0] != 0;
+        const bool validPrototype = !hasPrototype ||
+            ParseFunctionPrototype(analystPrototypeBuf_, parsedPrototype);
+        auto normalizedConvention = [](std::string_view value) {
+            std::string normalized;
+            for (unsigned char c : value) {
+                if (c == '_') continue;
+                if (std::isalnum(c))
+                    normalized.push_back(static_cast<char>(std::tolower(c)));
+            }
+            return normalized;
+        };
+        const bool conventionConflict = hasPrototype && validPrototype &&
+            analystConventionBuf_[0] && !parsedPrototype.callingConvention.empty() &&
+            normalizedConvention(analystConventionBuf_) !=
+                normalizedConvention(parsedPrototype.callingConvention);
         if (analystFunctionAction_ == 1 && analystExtentEnabled_ &&
             (!parseSize(analystExtentBuf_, functionSize) || functionSize > UINT32_MAX ||
              !mapped(functionSize))) {
             analystOverrideError_ = "Function extent must be a non-zero mapped range no larger than 0xFFFFFFFF bytes.";
+        } else if (analystFunctionAction_ == 1 && !validPrototype) {
+            analystOverrideError_ = "Prototype must be one ordinary C-like function declaration (for example, int check_key(const char *key)).";
+        } else if (analystFunctionAction_ == 1 && conventionConflict) {
+            analystOverrideError_ = "The prototype and Calling convention field specify different conventions.";
         } else if (analystDataEnabled_ &&
                    (!parseSize(analystDataSizeBuf_, dataSize) || dataSize > (1ull << 30) ||
                     !mapped(dataSize))) {
@@ -15174,10 +15928,8 @@ void BinaryViewTab::renderAnalystOverridePopup(AppContext& ctx) {
                    analystDataKind_ < 0 || analystDataKind_ > 4) {
             analystOverrideError_ = "An override selector contains an unsupported value.";
         } else {
-            auto& fns = ctx.staticProject().functionOverrides;
-            fns.erase(std::remove_if(fns.begin(), fns.end(), [&](const auto& item) {
-                return item.address == analystOverrideVA_;
-            }), fns.end());
+            BatchDocumentOverrides batch;
+            SetDocumentFunctionOverride functionEdit{ImageVA{analystOverrideVA_}, {}};
             if (analystFunctionAction_) {
                 PjFunctionOverride fn;
                 fn.address = analystOverrideVA_;
@@ -15195,31 +15947,72 @@ void BinaryViewTab::renderAnalystOverridePopup(AppContext& ctx) {
                               : analystMode_ == 2 ? PjFunctionMode::Thumb
                                                  : PjFunctionMode::Unspecified;
                 }
-                fns.push_back(std::move(fn));
+                functionEdit.value = std::move(fn);
             }
-
-            auto& spans = ctx.staticProject().dataOverrides;
-            spans.erase(std::remove_if(spans.begin(), spans.end(), [&](const auto& item) {
-                if (!item.size || item.address > UINT64_MAX - item.size) return true;
-                const uint64_t itemEnd = item.address + item.size;
-                const uint64_t editEnd = analystDataEnabled_
-                                       ? analystOverrideVA_ + dataSize : analystOverrideVA_ + 1;
-                return analystOverrideVA_ < itemEnd && item.address < editEnd;
-            }), spans.end());
+            batch.operations.push_back(std::move(functionEdit));
             if (analystDataEnabled_) {
-                spans.push_back({ analystOverrideVA_, dataSize,
-                                  static_cast<PjDataKind>(analystDataKind_),
-                                  analystDataTypeBuf_ });
+                batch.operations.push_back(SetDocumentDataOverride{ImageVA{analystOverrideVA_}, dataSize,
+                    static_cast<PjDataKind>(analystDataKind_), analystDataTypeBuf_});
+            } else if (std::any_of(ctx.staticProject().dataOverrides.begin(), ctx.staticProject().dataOverrides.end(),
+                [&](const PjDataOverride& row) { return row.address == analystOverrideVA_; })) {
+                // The editor displays only an exact-start span. Preserve an
+                // unshown containing span when editing a function inside it;
+                // the explicit context-menu Clear still removes by containment.
+                batch.operations.push_back(ClearDocumentDataOverride{ImageVA{analystOverrideVA_}});
             }
-            ctx.markProjectDirty();
-            functionsDirty_ = true;
-            analystOverrideError_.clear();
-            ImGui::CloseCurrentPopup();
+            if (applyProjectOverride(ctx, std::move(batch), "analyst override",
+                &analystOverrideTicket_, &analystOverrideError_)) ImGui::CloseCurrentPopup();
         }
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
+}
+
+void BinaryViewTab::refreshTypeAnnotations(AppContext& ctx, bool force) {
+    // Closing an inactive document may commit its type draft through the active
+    // AppContext facade. Retire that child's cache without borrowing its neighbor.
+    if (!documentMatches(ctx)) {
+        decompTypesSnapshot_.reset();
+        typeGlobalNames_.clear();
+        decompTypesRevision_ = decompTypesImage_ = ~0ull;
+        invalidateNameDependentCaches();
+        return;
+    }
+    const uint64_t revision = ctx.staticProjectRevision();
+    const uint64_t image = ctx.staticImageGeneration();
+    if (!force && decompTypesSnapshot_ && decompTypesRevision_ == revision &&
+        decompTypesImage_ == image) return;
+    const auto& registry = ctx.staticProject().typeRegistry;
+    const uint64_t digest = TypeRegistryDigest(registry);
+    const bool changed = !decompTypesSnapshot_ || decompTypesImage_ != image ||
+                         decompTypesDigest_ != digest;
+    decompTypesRevision_ = revision;
+    decompTypesImage_ = image;
+    if (!changed) return;
+    decompTypesDigest_ = digest;
+    decompTypesSnapshot_ = std::make_shared<const TypeRegistry>(registry);
+    typeGlobalNames_.clear();
+    for (const auto& application : registry.applications)
+        typeGlobalNames_.emplace(application.address, application.name);
+    invalidateNameDependentCaches();
+}
+
+void BinaryViewTab::retireLibraryCodeNames(AppContext& ctx) {
+    bool changed = false;
+    for (auto& function : functions_) {
+        if (!function.libraryMatched) continue;
+        char name[32];
+        std::snprintf(name, sizeof(name), "sub_%llX", static_cast<unsigned long long>(function.address));
+        function.name = name;
+        function.libraryMatched = function.guessed = false;
+        guessReason_.erase(function.address);
+        changed = true;
+    }
+    if (!changed) return;
+    ctx.staticAnalysisCache().functions.reset();
+    ++functionsGen_;
+    invalidateNameDependentCaches();
 }
 
 void BinaryViewTab::invalidateNameDependentCaches() {
@@ -15230,20 +16023,19 @@ void BinaryViewTab::invalidateNameDependentCaches() {
     symCacheFile_.clear(); symCacheLive_.clear();
     symbolIndexSig_ = ~0ull;
     retireStaticDecompilation();
-    decompNamesSnapshot_.reset();
-    decompNoreturnSnapshot_.reset();
-    decompNamesFunctionsGen_ = ~0ull;
-    decompNamesNamesGen_ = ~0u;
-    pseudoVA_ = 0;
-    pseudoText_.clear();
+    staticDecompile_.retireNames();
+    retireLivePseudocode();
     annLru_.clear();
-    annSig_ = ~0ull;
+    annSig_ = {};
     callStack_.clear();
     callStackCacheValid_ = false;
 }
 
 void BinaryViewTab::renderRenamePopup(AppContext& ctx) {
-    if (openRenamePopup_) { ImGui::OpenPopup("Rename Symbol"); openRenamePopup_ = false; }
+    if (openRenamePopup_) {
+        annPopupTicket_ = ctx.staticDocumentEditTicket();
+        ImGui::OpenPopup("Rename Symbol"); openRenamePopup_ = false;
+    }
     ImVec2 c = ImGui::GetMainViewport()->GetCenter();
     ImGui::SetNextWindowPos(c, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(420, 0), ImGuiCond_Appearing);
@@ -15256,27 +16048,14 @@ void BinaryViewTab::renderRenamePopup(AppContext& ctx) {
     ImGui::SetNextItemWidth(400);
     bool enter = ImGui::InputText("##rn", renameBuf_, sizeof(renameBuf_), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::Separator();
-    auto commit = [&]() {
-        const auto old = names_.find(annPopupVA_);
-        const std::string before = old == names_.end() ? std::string() : old->second;
-        const std::string after = renameBuf_[0] ? std::string(renameBuf_) : std::string();
-        if (after.empty()) names_.erase(annPopupVA_);
-        else               names_[annPopupVA_] = after;
-        if (before == after) { ImGui::CloseCurrentPopup(); return; }
-        projectDirty_ = true;
-        invalidateNameDependentCaches();
-        invalidateListingPageRows(annPopupVA_);
-        ImGui::CloseCurrentPopup();
-    };
-    if (ImGui::Button("Save", ImVec2(110, 0)) || enter) commit();
+    if (ImGui::Button("Save", ImVec2(110, 0)) || enter) {
+        if (applyProjectEdit(ctx, SetDocumentName{ImageVA{annPopupVA_}, renameBuf_},
+                             "symbol rename", &annPopupTicket_)) ImGui::CloseCurrentPopup();
+    }
     ImGui::SameLine();
     if (ImGui::Button("Clear", ImVec2(110, 0))) {
-        if (names_.erase(annPopupVA_)) {
-            projectDirty_ = true;
-            invalidateNameDependentCaches();
-            invalidateListingPageRows(annPopupVA_);
-        }
-        ImGui::CloseCurrentPopup();
+        if (applyProjectEdit(ctx, SetDocumentName{ImageVA{annPopupVA_}, {}},
+                             "symbol name removal", &annPopupTicket_)) ImGui::CloseCurrentPopup();
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(110, 0))) ImGui::CloseCurrentPopup();
@@ -15296,9 +16075,21 @@ void BinaryViewTab::renderCondPopup(AppContext& ctx) {
         return;
     }
     const DbgSnapshot& conditionSnap = *frameSnap_;
-    const bool conditionOwnerCurrent = !condPopupLive_ ||
+    bool conditionOwnerCurrent = !condPopupLive_ ||
         (conditionSnap.attached() && conditionSnap.pid == condPopupPid_ &&
-         conditionSnap.sessionGeneration == condPopupSessionGeneration_);
+         conditionSnap.sessionGeneration == condPopupSessionGeneration_ &&
+         conditionSnap.controlEpoch==condPopupControlEpoch_&&conditionSnap.state==condPopupState_&&
+         (condPopupState_!=DbgState::Paused||conditionSnap.heldStopIdentity()==condPopupHeldStop_));
+    if(condPopupLive_) {
+        const auto* row=breakpointInfo(conditionSnap,annPopupVA_);
+        conditionOwnerCurrent&=(row?row->id:DebugSoftwareBreakpointId{})==condPopupNativeId_;
+        std::optional<DebugBreakpointModule> currentModule;
+        size_t matches=0;
+        for(const auto& module:conditionSnap.modules)if(module.size&&annPopupVA_>=module.base&&annPopupVA_-module.base<module.size) {
+            currentModule=DebugBreakpointModule{RuntimeVA{module.base},module.size,module.loadGeneration};++matches;
+        }
+        conditionOwnerCurrent&=matches<=1&&currentModule==condPopupModule_;
+    }
     if (closeCondPopup_ || condPopupLive_ != (mainView_ == 4) ||
         !conditionOwnerCurrent) {
         closeCondPopup_ = false;
@@ -15334,29 +16125,9 @@ void BinaryViewTab::renderCondPopup(AppContext& ctx) {
                 condPopupError_ = "Select the current instruction before creating its conditional breakpoint.";
                 return;
             }
-            uint64_t runtimeVA = 0;
-            const bool canArm = staticBreakpointRuntimeVA(ctx, annPopupVA_, runtimeVA);
-            const auto pending = staticBreakpointArming_.find(annPopupVA_);
-            const bool queued = canArm && pending != staticBreakpointArming_.end() &&
-                pending->second.queued && pending->second.pid == conditionSnap.pid &&
-                pending->second.sessionGeneration == conditionSnap.sessionGeneration &&
-                pending->second.runtimeVA == runtimeVA && !breakpointInfo(conditionSnap, runtimeVA);
-            if (canArm && (queued || ctx.debug.hasBreakpoint(runtimeVA)) &&
-                !ctx.debug.setBreakpointConditionForSession(
-                    { conditionSnap.pid, conditionSnap.sessionGeneration }, runtimeVA, condPopupBuf_)) {
-                condPopupError_ = "The debugger could not update this condition; the target session may have changed.";
-                return;
-            }
-            if (condPopupBuf_[0]) condBuf_[annPopupVA_] = condPopupBuf_;
-            else                  condBuf_.erase(annPopupVA_);
-            breakpoints_.insert(annPopupVA_);
-            condEditDraft_.erase(annPopupVA_);
-            condEditError_.erase(annPopupVA_);
-            if (!queued) staticBreakpointArming_.erase(annPopupVA_);
-            markStaticBreakpointBoundariesChanged();
-            armPendingStaticBreakpoints(ctx);
-            projectDirty_ = true;
-            condPopupError_.clear();
+            if (!setFileBreakpointCondition(ctx, annPopupVA_, condPopupBuf_, true,
+                    &condPopupEditTicket_, &condPopupError_)) return;
+            condEditDraft_.erase(annPopupVA_); condEditError_.erase(annPopupVA_);
             ImGui::CloseCurrentPopup();
             return;
         }
@@ -15364,14 +16135,10 @@ void BinaryViewTab::renderCondPopup(AppContext& ctx) {
         uint64_t runtimeVA = annPopupVA_;
         const bool canArm = frameSnap_ && frameSnap_->attached();
         if (canArm) {
-            const DebugTargetIdentity conditionTarget{
-                conditionSnap.pid, conditionSnap.sessionGeneration
-            };
-            const bool accepted = !ctx.debug.hasBreakpoint(runtimeVA)
-                ? ctx.debug.addBreakpointForSession(
-                    conditionTarget, runtimeVA, condPopupBuf_)
-                : ctx.debug.setBreakpointConditionForSession(
-                    conditionTarget, runtimeVA, condPopupBuf_);
+            const auto admission = condPopupNativeId_.valid()
+                ? submitSoftwareBreakpointEdit(ctx,conditionSnap,DebugSoftwareBreakpointCondition{condPopupNativeId_,condPopupBuf_})
+                : createSoftwareBreakpoint(ctx,conditionSnap,RuntimeVA{runtimeVA},condPopupBuf_);
+            const bool accepted=bool(admission);
             if (!accepted) {
                 condPopupError_ = "The debugger rejected this condition. Check its syntax and register names.";
                 return;
@@ -15383,34 +16150,19 @@ void BinaryViewTab::renderCondPopup(AppContext& ctx) {
     if (ImGui::Button("Save", ImVec2(110, 0)) || enter) commit();
     ImGui::SameLine();
     if (ImGui::Button("Clear", ImVec2(110, 0))) {
-        uint64_t runtimeVA = annPopupVA_;
-        const bool canArm = condPopupLive_
-                          ? (frameSnap_ && frameSnap_->attached())
-                          : staticBreakpointRuntimeVA(ctx, annPopupVA_, runtimeVA);
-        const DebugTargetIdentity conditionTarget{
-            conditionSnap.pid, conditionSnap.sessionGeneration
-        };
-        if (canArm && !ctx.debug.setBreakpointConditionForSession(
-                conditionTarget, runtimeVA, "")) {
-            condPopupError_ = "The debugger could not clear this condition.";
-        } else {
-            if (!condPopupLive_) {
-                condBuf_.erase(annPopupVA_);
-                condEditDraft_.erase(annPopupVA_);
-                condEditError_.erase(annPopupVA_);
-                // Do not clear queued identity or saved-boundary restoration;
-                // the existing condition command updates an in-flight add.
-                if (const auto pending = staticBreakpointArming_.find(annPopupVA_);
-                    pending != staticBreakpointArming_.end() && !pending->second.queued)
-                    staticBreakpointArming_.erase(pending);
-                markStaticBreakpointBoundariesChanged();
-                armPendingStaticBreakpoints(ctx);
-                projectDirty_ = true;
+        if (!condPopupLive_) {
+            const DocumentBreakpointCommand command = breakpoints_.contains(annPopupVA_)
+                ? DocumentBreakpointCommand{SetDocumentBreakpointCondition{ImageVA{annPopupVA_}, {}, false}}
+                : DocumentBreakpointCommand{RemoveDocumentBreakpoint{ImageVA{annPopupVA_}}};
+            if (applyFileBreakpointEdit(ctx, command, "clear breakpoint condition", &condPopupEditTicket_, &condPopupError_)) {
+                condEditDraft_.erase(annPopupVA_); condEditError_.erase(annPopupVA_); ImGui::CloseCurrentPopup();
             }
-            condPopupError_.clear();
-            ImGui::CloseCurrentPopup();
-        }
+        } else if (conditionSnap.attached() && condPopupNativeId_.valid() && !submitSoftwareBreakpointEdit(
+                ctx,conditionSnap,DebugSoftwareBreakpointCondition{condPopupNativeId_,""}))
+            condPopupError_ = "The debugger could not clear this condition.";
+        else { condPopupError_.clear(); ImGui::CloseCurrentPopup(); }
     }
+
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(110, 0))) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
@@ -15421,7 +16173,7 @@ uint64_t BinaryViewTab::liveMainBase(AppContext& ctx) {
     if (liveMainBase_ && liveMainBasePid_ == symPid_) return liveMainBase_;
     if (liveModulesPid_ != symPid_ || liveModules_.empty()) {   // mirror symbolFor's cache invalidation
         ProcessManager pm; liveModules_ = pm.modules(symPid_); liveModulesPid_ = symPid_;
-        modExports_.clear(); symCacheFile_.clear(); symCacheLive_.clear(); symbols_.reset();
+        liveExports_.retire(); symCacheFile_.clear(); symCacheLive_.clear(); symbols_.reset();
         symbolContextValid_ = false;
     }
     const std::string want = modShortName(ctx.staticBinary().path());
@@ -15444,16 +16196,12 @@ uint64_t BinaryViewTab::liveMainBase(AppContext& ctx) {
 // debugger only ever drives x86/x64 targets, so this is X86 (WOW64) or X64; for
 // any other case it falls back to the static engine.
 IDisassembler* BinaryViewTab::liveDecoder(AppContext& ctx, bool is32) {
-    Arch want = is32 ? Arch::X86 : Arch::X64;
-    // Key on BOTH bitness and engine: a Disassembler-menu engine switch must not
-    // keep decoding live memory with the previously built backend.
-    if (!liveDisasm_ || liveDisasmArch_ != (int)want || liveDisasmEngine_ != (int)ctx.staticEngine()) {
-        DecoderConfig liveConfig = ctx.staticDecoderConfig();
-        liveConfig.arch = want;
-        liveConfig.byteOrder = ByteOrder::Little;
+    DecoderConfig liveConfig = ctx.staticDecoderConfig();
+    liveConfig.arch = is32 ? Arch::X86 : Arch::X64;
+    liveConfig.byteOrder = ByteOrder::Little;
+    if (!liveDisasm_ || liveDisasmConfig_ != liveConfig) {
         liveDisasm_ = MakeDisassembler(liveConfig);
-        liveDisasmArch_   = (int)want;
-        liveDisasmEngine_ = (int)ctx.staticEngine();
+        liveDisasmConfig_ = liveConfig;
     }
     return liveDisasm_ ? liveDisasm_.get() : ctx.staticDisassembler();
 }
@@ -15502,7 +16250,7 @@ void BinaryViewTab::beginTraceSeedPlan(AppContext& ctx) {
                   "Trace refused: the active static image is not the exact matching x86/x64 module and target bitness.");
         return;
     }
-    if (listRows_.empty() || listingCodePages_ == 0) {
+    if (listingTopology_.rows().empty() || listingTopology_.codePages() == 0) {
         if (ctx.staticAnalysis().bulkPending())
             ui::Toast(ui::ToastKind::Info, "Trace coverage is waiting for the code-page map.");
         else
@@ -15510,8 +16258,10 @@ void BinaryViewTab::beginTraceSeedPlan(AppContext& ctx) {
         return;
     }
 
+    const auto module=std::find_if(snap.modules.begin(),snap.modules.end(),[&](const auto& m){return m.base==runtimeBase && m.size==runtimeSize && m.loadGeneration;});
+    if(module==snap.modules.end()){ui::Toast(ui::ToastKind::Warn,"Trace requires the captured runtime module incarnation.");return;}
     const DebugTargetIdentity target{ snap.pid, snap.sessionGeneration };
-    if (!ctx.debug.stopTraceCoverageForSession(target)) {
+    if (!traceCommandReceipt_.accept(ctx.debug.submitObserverStop(DebugObserverOperation::TraceStop,target,snap.controlEpoch))) {
         ui::Toast(ui::ToastKind::Warn,
                   "Trace planning was discarded because the debugger session changed.");
         return;
@@ -15519,6 +16269,7 @@ void BinaryViewTab::beginTraceSeedPlan(AppContext& ctx) {
     traceSeedPlanning_ = true;
     traceSeedValidating_ = false;
     traceSeedTarget_ = target;
+    tracePlanControlEpoch_=snap.controlEpoch;
     traceSeedRow_ = 0;
     traceSeedInsn_ = 0;
     traceSeedCandidatePos_ = 0;
@@ -15528,11 +16279,11 @@ void BinaryViewTab::beginTraceSeedPlan(AppContext& ctx) {
     traceSeedStreamExact_ = false;
     tracePlanImageRevision_ = ctx.staticBinary().imageRevision();
     tracePlanListingSig_ = listingSig(ctx);
-    tracePlanTopology_ = listingTopologyGeneration_;
+    tracePlanTopology_ = listingTopology_.generation();
     tracePlanDecoder_ = AnalysisIsaSignature(ctx.staticDecoderConfig());
     tracePlanModuleBase_ = runtimeBase;
     tracePlanModuleSize_ = runtimeSize;
-    tracePlanModuleGeneration_ = ctx.staticRuntimeMetadata().liveImage.moduleLoadGeneration;
+    tracePlanModuleGeneration_ = module->loadGeneration;
     traceSeedFile_.clear();
     traceSeedSpans_.clear();
     traceSeedDedup_.clear();
@@ -15541,7 +16292,7 @@ void BinaryViewTab::beginTraceSeedPlan(AppContext& ctx) {
 
     ctx.traceSeedPlanning = true;
     ctx.traceSeedCurrent = 0;
-    ctx.traceSeedTotal = listRows_.size();
+    ctx.traceSeedTotal = listingTopology_.rows().size();
     ctx.traceSeedFound = traceSeedFile_.size();
     ctx.wantContinuousRedraw = true;
 }
@@ -15562,7 +16313,7 @@ void BinaryViewTab::cancelTraceSeedPlan(AppContext& ctx, bool stopDebuggerTrace)
     ctx.traceSeedPlanning = false;
     ctx.traceSeedCurrent = ctx.traceSeedTotal = ctx.traceSeedFound = 0;
     if (stopDebuggerTrace && target.valid())
-        ctx.debug.stopTraceCoverageForSession(target);
+        traceCommandReceipt_.accept(ctx.debug.submitObserverStop(DebugObserverOperation::TraceStop,target,tracePlanControlEpoch_));
 }
 
 void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
@@ -15573,14 +16324,14 @@ void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
     const DebugTargetIdentity currentTarget{ snap.pid, snap.sessionGeneration };
     uint64_t runtimeBase = 0, runtimeSize = 0;
     if (!snap.attached() || snap.state != DbgState::Paused ||
-        !DebugTargetIdentityMatches(currentTarget, traceSeedTarget_) ||
+        !DebugTargetIdentityMatches(currentTarget, traceSeedTarget_) || snap.controlEpoch!=tracePlanControlEpoch_ ||
         !ctx.staticBinary().loaded() || ctx.staticBinary().imageRevision() != tracePlanImageRevision_ ||
         listingSig(ctx) != tracePlanListingSig_ ||
-        listingTopologyGeneration_ != tracePlanTopology_ ||
+        listingTopology_.generation() != tracePlanTopology_ ||
         AnalysisIsaSignature(ctx.staticDecoderConfig()) != tracePlanDecoder_ ||
         !ctx.debuggerRuntimeImage(snap, runtimeBase, runtimeSize) ||
         runtimeBase != tracePlanModuleBase_ || runtimeSize != tracePlanModuleSize_ ||
-        ctx.staticRuntimeMetadata().liveImage.moduleLoadGeneration != tracePlanModuleGeneration_) {
+        std::none_of(snap.modules.begin(),snap.modules.end(),[&](const auto& m){return m.base==tracePlanModuleBase_ && m.size==tracePlanModuleSize_ && m.loadGeneration==tracePlanModuleGeneration_;})) {
         cancelTraceSeedPlan(ctx, true);
         ui::Toast(ui::ToastKind::Warn,
                   "Trace site discovery stopped because the target or listing changed.");
@@ -15595,8 +16346,8 @@ void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
         if (traceSeedCandidates_.size() >= kTraceCandidateCap ||
             traceSeedDedup_.count(va)) return;
         size_t owner = 0;
-        if (!listingRowsIndex_.itemForAddress(va, owner) ||
-            owner >= listRows_.size() || listRows_[owner].type != ListingRowType::CodePage)
+        if (!listingTopology_.index().itemForAddress(va, owner) ||
+            owner >= listingTopology_.rows().size() || listingTopology_.rows()[owner].type != ListingRowType::CodePage)
             return;
         if (traceCandidateDedup_.insert(va).second)
             traceSeedCandidates_.push_back({ owner, va });
@@ -15622,10 +16373,10 @@ void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
         size_t visited = 0;
         size_t descriptors = 0;
         size_t pages = 0;
-        while (traceSeedRow_ < listRows_.size() && visited < kTraceRowsPerFrame &&
+        while (traceSeedRow_ < listingTopology_.rows().size() && visited < kTraceRowsPerFrame &&
                descriptors < kTraceRowsPerFrame && pages < kTraceValidationPagesPerFrame &&
                traceSeedFile_.size() < kTraceSiteCap) {
-            const ListRow& descriptor = listRows_[traceSeedRow_];
+            const ListRow& descriptor = listingTopology_.rows()[traceSeedRow_];
             ++descriptors; // data/empty/provisional rows also consume the frame budget
             if (descriptor.type != ListingRowType::CodePage) {
                 ++traceSeedRow_;
@@ -15635,7 +16386,7 @@ void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
                 continue;
             }
             ++pages;
-            CodePageCache* page = ensureListingCodePage(ctx, traceSeedRow_);
+            const CodePageCache* page = ensureListingCodePage(ctx, traceSeedRow_);
             // Prefix resolution is lazy and may deliberately yield this frame.
             // Do not skip the page: retry once its proven checkpoint is available.
             if (!page) break;
@@ -15661,7 +16412,7 @@ void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
                 // Listing recovery may keep an apparently exact prefix after a
                 // db fallback. Only an independent loader/analyst/function root
                 // can restore trace authority once decoding has failed.
-                if (codePageRootCheckpoints_.count(traceSeedRow_))
+                if (listingTopology_.roots().count(traceSeedRow_))
                     traceSeedStreamExact_ = true;
                 else if (traceSeedSpans_.empty() ||
                          traceSeedSpans_.back().end != page->insns.front().address)
@@ -15703,9 +16454,9 @@ void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
         }
 
         ctx.traceSeedCurrent = traceSeedRow_;
-        ctx.traceSeedTotal = listRows_.size();
+        ctx.traceSeedTotal = listingTopology_.rows().size();
         ctx.traceSeedFound = traceSeedFile_.size();
-        if (traceSeedRow_ < listRows_.size() && traceSeedFile_.size() < kTraceSiteCap)
+        if (traceSeedRow_ < listingTopology_.rows().size() && traceSeedFile_.size() < kTraceSiteCap)
             return;
 
         // Group candidates by owning descriptor. Validation then touches each lazy
@@ -15731,7 +16482,7 @@ void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
                    traceSeedCandidates_[groupEnd].first == owner)
                 ++groupEnd;
 
-            CodePageCache* page = ensureListingCodePage(ctx, owner);
+            const CodePageCache* page = ensureListingCodePage(ctx, owner);
             if (!page) break; // checkpoint resolver yielded; retry this exact group
             if (page->boundaryExact) {
                 for (size_t i = traceSeedCandidatePos_; i < groupEnd &&
@@ -15804,8 +16555,8 @@ void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
         ui::Toast(ui::ToastKind::Warn, "No valid basic-block entries were found for tracing.");
         return;
     }
-    if (!ctx.debug.startTraceCoverageForSession(
-            { snap.pid, snap.sessionGeneration }, runtimeSites, kTraceSiteCap)) {
+    if (!traceCommandReceipt_.accept(ctx.debug.submitTraceCoverage(
+            {traceSeedTarget_,tracePlanControlEpoch_},DebugBreakpointModule{RuntimeVA{tracePlanModuleBase_},tracePlanModuleSize_,tracePlanModuleGeneration_},runtimeSites,kTraceSiteCap))) {
         cancelTraceSeedPlan(ctx, false);
         ui::Toast(ui::ToastKind::Warn,
                   "Trace start was discarded because the debugger session changed.");
@@ -15815,7 +16566,7 @@ void BinaryViewTab::advanceTraceSeedPlan(AppContext& ctx) {
     traceBlockStartsLive_ = runtimeSites;
     traceBlockSpansFile_ = std::move(traceSeedSpans_);
     traceBlockSpansLive_ = std::move(runtimeSpans);
-    traceBlockGeneration_ = ctx.debug.traceCoverageSnapshot().generation;
+    traceBlockGeneration_ = 0; // assigned only after the native receipt succeeds
     traceBlockImageRevision_ = tracePlanImageRevision_;
     traceBlockDecoder_ = tracePlanDecoder_;
     traceBlockTarget_ = traceSeedTarget_;
@@ -15854,7 +16605,19 @@ void BinaryViewTab::refreshTraceDisplay(AppContext& ctx) {
     const bool exactRuntimeImage = frameSnap_ &&
         ctx.debuggerRuntimeImage(*frameSnap_, runtimeBase, runtimeSize);
     const uint64_t decoder = AnalysisIsaSignature(ctx.staticDecoderConfig());
-    const uint64_t moduleGeneration = ctx.staticRuntimeMetadata().liveImage.moduleLoadGeneration;
+    uint64_t moduleGeneration=0;
+    if(frameSnap_)for(const auto& module:frameSnap_->modules)
+        if(module.base==runtimeBase && module.size==runtimeSize){moduleGeneration=module.loadGeneration;break;}
+    if(traceCommandReceipt_.pending(ctx.debug) && !traceBlockGeneration_)return;
+    if(traceCommandReceipt_.id && !traceBlockGeneration_) {
+        const auto receipt=ctx.debug.observe(traceCommandReceipt_.id);
+        if(receipt.terminal() && receipt.outcome==DebugCommandOutcome::Succeeded &&
+           std::holds_alternative<DebugObserverDescription>(receipt.request) &&
+           std::get<DebugObserverDescription>(receipt.request).operation==DebugObserverOperation::TraceStart && receipt.observerResult) {
+            traceBlockGeneration_=receipt.observerResult->generation;
+            if(trace->generation!=traceBlockGeneration_){local=ctx.debug.traceCoverageSnapshot();trace=&local;}
+        }
+    }
     const bool planCurrent = traceBlockGeneration_ == trace->generation && exactRuntimeImage &&
         frameSnap_ && DebugTargetIdentityMatches(traceBlockTarget_,
             {frameSnap_->pid, frameSnap_->sessionGeneration}) &&
@@ -15922,12 +16685,204 @@ bool BinaryViewTab::traceGraphBlockExecuted(uint64_t start, uint64_t end) const 
            traceInstructionHitsFile_.find(start) != traceInstructionHitsFile_.end();
 }
 
+static DecompileRepresentationLevel selectedDecompileRepresentation(int selection) {
+    switch (selection) {
+        case 0: return DecompileRepresentationLevel::Low;
+        case 1: return DecompileRepresentationLevel::Mid;
+        default: return DecompileRepresentationLevel::High;
+    }
+}
+
+static bool renderDecompileRepresentationPicker(const char* id, int& selection) {
+    ui::SameLineIfFits(150.0f * theme::UiScale());
+    ImGui::SetNextItemWidth(138.0f * theme::UiScale());
+    const char* levels[] = { "Low: registers", "Mid: typed", "High: readable" };
+    const bool changed = ImGui::Combo(id, &selection, levels, 3);
+    ui::ItemTooltip("Low preserves architectural registers. Mid exposes typed data-flow without presentation rewrites. High adds conservative naming, folding, and condition glosses.");
+    return changed;
+}
+
+static bool staticExecutableAddress(const BinaryFile& binary, uint64_t address) {
+    for (const Section& section : binary.sections()) {
+        uint64_t start = 0;
+        const uint64_t extent = section.virtualSize ? section.virtualSize : section.rawSize;
+        if (!section.executable || !extent ||
+            !CheckedAddressAdd(binary.imageBase(), section.virtualAddress, start))
+            continue;
+        if (address >= start && address - start < extent) return true;
+    }
+    return false;
+}
+
+void BinaryViewTab::clearStaticFunctionSymbols() {
+    const bool changed = staticFunctionCatalog_ || !staticFunctionNames_.empty() ||
+                         !pdbOnlyFunctionSymbols_.empty() ||
+                         staticFunctionCatalogGeneration_ != 0;
+    staticFunctionCatalog_.reset();
+    staticFunctionNames_.clear();
+    pdbOnlyFunctionSymbols_.clear();
+    staticFunctionSuppressed_.clear();
+    staticFunctionCatalogGeneration_ = 0;
+    staticFunctionRowsFunctionsGen_ = ~0ull;
+    if (!changed) return;
+    ++staticFunctionNamesGeneration_;
+    if (!staticFunctionNamesGeneration_) ++staticFunctionNamesGeneration_;
+    fnVisSig_ = funcTabVisSig_ = ~0ull;
+    symbolIndexSig_ = ~0ull;
+    gameCtxSig_ = ~0ull;
+    invalidateNameDependentCaches();
+}
+
+std::string BinaryViewTab::functionDisplayName(uint64_t address,
+                                               std::string_view fallback) const {
+    return std::string(functionDisplayNameView(address, fallback));
+}
+
+std::string_view BinaryViewTab::functionDisplayNameView(
+        uint64_t address, std::string_view fallback) const {
+    if (const auto user = names_.find(address);
+        user != names_.end() && !user->second.empty())
+        return user->second;
+    if (const auto symbol = staticFunctionNames_.find(address);
+        symbol != staticFunctionNames_.end() && !symbol->second.empty())
+        return symbol->second;
+    return fallback;
+}
+
+void BinaryViewTab::rebuildPdbOnlyFunctionRows(const ProjectState* project) {
+    if (project) {
+        std::unordered_set<uint64_t> suppressed;
+        suppressed.reserve(project->functionOverrides.size());
+        for (const PjFunctionOverride& decision : project->functionOverrides)
+            if (decision.action == PjFunctionAction::Undefine)
+                suppressed.insert(decision.address);
+        if (suppressed != staticFunctionSuppressed_) {
+            staticFunctionSuppressed_ = std::move(suppressed);
+            staticFunctionRowsFunctionsGen_ = ~0ull;
+        }
+    }
+    if (staticFunctionRowsFunctionsGen_ == functionsGen_) return;
+    pdbOnlyFunctionSymbols_.clear();
+    if (staticFunctionCatalog_) {
+        std::unordered_set<uint64_t> analyzed;
+        analyzed.reserve(functions_.size());
+        for (const Func& function : functions_) analyzed.insert(function.address);
+
+        std::unordered_set<uint64_t> admitted;
+        admitted.reserve(staticFunctionNames_.size());
+        const auto& records = staticFunctionCatalog_->functions;
+        const size_t limit = (std::min)(records.size(),
+            static_cast<size_t>((std::numeric_limits<int>::max)()));
+        pdbOnlyFunctionSymbols_.reserve((std::min)(limit, staticFunctionNames_.size()));
+        for (size_t i = 0; i < limit; ++i) {
+            const SymbolFunctionRecord& record = records[i];
+            const auto selected = staticFunctionNames_.find(record.address);
+            if (selected == staticFunctionNames_.end() || selected->second != record.name ||
+                analyzed.contains(record.address) || staticFunctionSuppressed_.contains(record.address) ||
+                !admitted.insert(record.address).second)
+                continue;
+            pdbOnlyFunctionSymbols_.push_back(i);
+        }
+    }
+    staticFunctionRowsFunctionsGen_ = functionsGen_;
+    functionSearchAliasesFunctionsGen_ = ~0ull;
+    functionSearchAliasesNamesGen_ = ~0u;
+    fnVisSig_ = funcTabVisSig_ = ~0ull;
+}
+
+bool BinaryViewTab::decodeFunctionListRow(int encoded,
+                                          FunctionListItem& item) const {
+    item = {};
+    if (encoded >= 0) {
+        const size_t index = static_cast<size_t>(encoded);
+        if (index >= functions_.size()) return false;
+        const Func& function = functions_[index];
+        item.address = function.address;
+        item.size = function.size;
+        item.rawName = function.name;
+        item.analyzed = &function;
+        return true;
+    }
+    const int64_t decoded = -1ll - static_cast<int64_t>(encoded);
+    if (decoded < 0 || !staticFunctionCatalog_ ||
+        static_cast<size_t>(decoded) >= pdbOnlyFunctionSymbols_.size())
+        return false;
+    const size_t catalogIndex = pdbOnlyFunctionSymbols_[static_cast<size_t>(decoded)];
+    if (catalogIndex >= staticFunctionCatalog_->functions.size()) return false;
+    const SymbolFunctionRecord& symbol = staticFunctionCatalog_->functions[catalogIndex];
+    item.address = symbol.address;
+    item.size = static_cast<uint32_t>((std::min)(symbol.size,
+        static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())));
+    item.rawName = symbol.name;
+    item.pdb = &symbol;
+    return true;
+}
+
+size_t BinaryViewTab::functionInventorySize() const {
+    return functions_.size() + pdbOnlyFunctionSymbols_.size();
+}
+
+void BinaryViewTab::refreshStaticFunctionSymbols(AppContext& ctx) {
+    if (!ctx.staticBinary().loaded() || !symbolContextValid_ || symbolContextLive_)
+        return;
+
+    const SymbolCatalogState request = symbols_.requestStaticFunctionCatalog();
+    if (request == SymbolCatalogState::Pending) ctx.wantContinuousRedraw = true;
+
+    std::shared_ptr<const SymbolFunctionCatalog> catalog;
+    const SymbolCatalogState state = symbols_.staticFunctionCatalog(catalog);
+    if (state == SymbolCatalogState::Pending) {
+        ctx.wantContinuousRedraw = true;
+        return;
+    }
+    if (state != SymbolCatalogState::Ready || !catalog ||
+        catalog->generation == staticFunctionCatalogGeneration_) {
+        rebuildPdbOnlyFunctionRows(&ctx.staticProject());
+        return;
+    }
+
+    std::unordered_map<uint64_t, size_t> selected;
+    selected.reserve(catalog->functions.size());
+    for (size_t i = 0; i < catalog->functions.size(); ++i) {
+        const SymbolFunctionRecord& record = catalog->functions[i];
+        if (record.name.empty() ||
+            !staticExecutableAddress(ctx.staticBinary(), record.address))
+            continue;
+        const auto [where, inserted] = selected.emplace(record.address, i);
+        if (!inserted) {
+            const SymbolFunctionRecord& prior = catalog->functions[where->second];
+            if (prior.publicSymbol && !record.publicSymbol) where->second = i;
+        }
+    }
+
+    std::unordered_map<uint64_t, std::string> names;
+    names.reserve(selected.size());
+    for (const auto& [address, index] : selected)
+        names.emplace(address, catalog->functions[index].name);
+
+    const bool namesChanged = names != staticFunctionNames_;
+    staticFunctionCatalog_ = std::move(catalog);
+    staticFunctionNames_ = std::move(names);
+    staticFunctionCatalogGeneration_ = staticFunctionCatalog_->generation;
+    staticFunctionRowsFunctionsGen_ = ~0ull;
+    rebuildPdbOnlyFunctionRows(&ctx.staticProject());
+
+    if (namesChanged) {
+        ++staticFunctionNamesGeneration_;
+        if (!staticFunctionNamesGeneration_) ++staticFunctionNamesGeneration_;
+        symbolIndexSig_ = ~0ull;
+        gameCtxSig_ = ~0ull;
+        invalidateNameDependentCaches();
+    }
+}
+
 void BinaryViewTab::ensureSymbolSession(AppContext& ctx, bool live) {
     if (symbolOptionsSeen_ != ctx.symbolOptionsRevision) {
         symbols_.configure(ctx.symbolOptions);
         symbolOptionsSeen_ = ctx.symbolOptionsRevision;
         symbolContextValid_ = false;
         symCacheFile_.clear(); symCacheLive_.clear();
+        clearStaticFunctionSymbols();
     }
 
     if (live) {
@@ -15960,13 +16915,30 @@ void BinaryViewTab::ensureSymbolSession(AppContext& ctx, bool live) {
         if (symbolContextValid_ && symbolContextLive_ &&
             symbolContextPid_ == frameIdentity.pid &&
             symbolContextSessionGeneration_ == frameIdentity.sessionGeneration &&
-            symbolContextModuleSig_ == moduleSig)
+            symbolContextModuleSig_ == moduleSig &&
+            exactLiveInspectionModules(symbolContextModuleOwners_, *frameSnap_))
             return;
 
         std::vector<SymbolModuleSpec> modules;
-        modules.reserve(liveModules_.size());
-        for (const auto& module : liveModules_)
-            modules.push_back({module.base, module.size, module.path});
+        std::vector<LiveInspectionModule> moduleOwners;
+        bool exact = frameSnap_->modules.size() <= 4096;
+        if (!exact) { symbolContextValid_ = false; symbolContextModulesExact_ = false; return; }
+        try {
+            modules.reserve(frameSnap_->modules.size()); moduleOwners.reserve(frameSnap_->modules.size());
+            size_t pathBytes = 0;
+            for (const auto& module : frameSnap_->modules) {
+                moduleOwners.push_back({RuntimeVA{module.base},module.size,module.loadGeneration});
+                // Mirror the existing worker admission bounds. If any module
+                // cannot enter its map, rich inspection lookup stays disabled;
+                // the exact snapshot still supplies module-offset labels.
+                if (!module.loadGeneration) exact = false;
+                if (!module.base || !module.size || module.size > UINT64_MAX-module.base ||
+                    module.path.size() > 32767 || module.path.find('\0') != std::string::npos ||
+                    module.path.size() > 16u*1024u*1024u-pathBytes) { exact = false; continue; }
+                pathBytes += module.path.size();
+                modules.push_back({module.base,module.size,module.path});
+            }
+        } catch (const std::bad_alloc&) { symbolContextValid_ = false; symbolContextModulesExact_ = false; return; }
         void* processHandle = ctx.debug.duplicateProcessHandleForSession(frameIdentity);
         if (!processHandle) {
             // Never leave the previous debuggee's cache addressable after a
@@ -15988,6 +16960,12 @@ void BinaryViewTab::ensureSymbolSession(AppContext& ctx, bool live) {
         symbolContextPid_ = frameIdentity.pid;
         symbolContextSessionGeneration_ = frameIdentity.sessionGeneration;
         symbolContextModuleSig_ = moduleSig;
+        symbolContextModuleOwners_ = std::move(moduleOwners);
+        const auto stamp = symbols_.identityStamp();
+        symbolContextValid_ = stamp.known();
+        symbolContextModulesExact_ = exact && stamp.known();
+        symbolContextGeneration_ = stamp.generation;
+        if (!stamp.known()) liveTextInspection_.reset();
         symbolContextPath_.clear();
         symbolContextImageBase_ = 0;
         symCacheFile_.clear(); symCacheLive_.clear();
@@ -16000,6 +16978,8 @@ void BinaryViewTab::ensureSymbolSession(AppContext& ctx, bool live) {
         if (symbolContextValid_ && !symbolContextLive_ &&
             symbolContextPath_ == path && symbolContextImageBase_ == imageBase)
             return;
+        if (symbolContextPath_ != path || symbolContextImageBase_ != imageBase)
+            clearStaticFunctionSymbols();
         symbols_.useBinary(path, imageBase);
         symbolContextValid_ = true;
         symbolContextLive_ = false;
@@ -16014,16 +16994,21 @@ void BinaryViewTab::ensureSymbolSession(AppContext& ctx, bool live) {
 
     if (symbolContextValid_) symbols_.reset();
     symbolContextValid_ = false;
+    clearStaticFunctionSymbols();
 }
 
 std::string BinaryViewTab::symbolFor(AppContext& ctx, uint64_t addr, bool live) {
     auto& symbolCache = live ? symCacheLive_ : symCacheFile_;
-    // Static raw/ELF mappings may legitimately contain a symbol at VA 0. Keep
-    // live null-address semantics separate: the debugger never resolves 0.
-    if (!addr) {
+    // Zero is an address. FILE requires a mapping; LIVE requires the exact
+    // captured module below, which also distinguishes unreadable names.
+    if (!addr && !live) {
         size_t avail = 0;
-        if (live || !ctx.staticBinary().loaded() || !ctx.staticBinary().ptrFromVA(0, avail))
-            return std::string();
+        if (!ctx.staticBinary().loaded() || !ctx.staticBinary().ptrFromVA(0, avail)) return {};
+    }
+    if (live) {
+        if (!frameSnap_) return {};
+        maintainLiveExports(ctx, *frameSnap_);
+        if (!liveExportScope_.valid()) return {};
     }
 
     // Project annotations use file VAs. If this is a relocated live-main-module
@@ -16044,22 +17029,27 @@ std::string BinaryViewTab::symbolFor(AppContext& ctx, uint64_t addr, bool live) 
     if (canonicalOwned) {
         if (auto it = names_.find(canonical); it != names_.end() && !it->second.empty())
             return it->second;
+        if (auto it = typeGlobalNames_.find(canonical); it != typeGlobalNames_.end())
+            return it->second;
         // An IAT slot resolves to its imported API name.
         if (auto it = importMap_.find(canonical); it != importMap_.end())
+            return it->second;
+        // The worker-published static catalog is authoritative at exact
+        // function/public-symbol starts and is already safe to read here.
+        if (auto it = staticFunctionNames_.find(canonical);
+            it != staticFunctionNames_.end() && !it->second.empty())
             return it->second;
     }
 
     std::string result;
 
     if (live && symAttached_) {
-        if (liveModulesPid_ != symPid_ || liveModules_.empty()) {
-            ProcessManager pm; liveModules_ = pm.modules(symPid_); liveModulesPid_ = symPid_;
-            modExports_.clear(); symCacheFile_.clear(); symCacheLive_.clear(); symbols_.reset();
-            symbolContextValid_ = false;
-        }
-        const ModuleInfo* mod = nullptr;
-        for (const auto& m : liveModules_)
-            if (addr >= m.base && addr < m.base + m.size) { mod = &m; break; }
+        const DbgModule* mod = nullptr;
+        for (const auto& m : frameSnap_->modules)
+            if (m.size && addr >= m.base && addr - m.base < m.size) { mod = &m; break; }
+        if (mod && !ctx.debug.moduleReadOwnerMatches(
+                {{frameSnap_->pid, frameSnap_->sessionGeneration}, RuntimeVA{mod->base}, mod->size, mod->loadGeneration},
+                liveExportScope_.memoryRevision)) return {};
         if (mod) {
             std::string mn = modShortName(mod->name);
             // 1) Rich PDB names are requested from the sole DbgHelp worker. A
@@ -16080,28 +17070,21 @@ std::string BinaryViewTab::symbolFor(AppContext& ctx, uint64_t addr, bool live) 
                 auto cached = symbolCache.find(addr);
                 if (cached != symbolCache.end()) return cached->second;
             }
-            // 2) Our own export-table parser (covers cases DbgHelp didn't load).
+            // 2) Immutable worker export observations; no native I/O in this
+            // fallback. PDB continues to win when its asynchronous reply arrives.
             if (result.empty()) {
-                auto it = modExports_.find(mod->base);
-                if (it == modExports_.end()) {
-                    std::vector<std::pair<uint64_t, std::string>> ex;
-                    parseExports(ctx.debug, mod->base, ex);
-                    std::sort(ex.begin(), ex.end());
-                    it = modExports_.emplace(mod->base, std::move(ex)).first;
-                }
-                const auto& ex = it->second;
-                if (!ex.empty()) {
-                    size_t lo = 0, hi = ex.size();
-                    while (lo < hi) { size_t mid = (lo + hi) / 2; if (ex[mid].first <= addr) lo = mid + 1; else hi = mid; }
-                    if (lo > 0) {
-                        const auto& e = ex[lo - 1];
-                        uint64_t off = addr - e.first;
-                        if (off < 0x4000) {
-                            char buf[256];
-                            const std::string display = DemangleForLabel(e.second);
-                            if (off == 0) std::snprintf(buf, sizeof(buf), "%s.%s", mn.c_str(), display.c_str());
-                            else          std::snprintf(buf, sizeof(buf), "%s.%s+0x%llX", mn.c_str(), display.c_str(), (unsigned long long)off);
-                            result = buf;
+                const auto observed = requestLiveExports(ctx, *frameSnap_, *mod);
+                if (observed.catalog) {
+                    const auto& exports = observed.catalog->entries;
+                    auto it = std::upper_bound(exports.begin(), exports.end(), RuntimeVA{addr},
+                        [](RuntimeVA address, const auto& row) { return address < row.address; });
+                    if (it != exports.begin()) {
+                        const auto& entry = *--it;
+                        const uint64_t offset = addr - entry.address.value();
+                        if (offset < 0x4000) {
+                            result = entry.name;
+                            if (offset) { char suffix[32]; std::snprintf(suffix, sizeof(suffix), "+0x%llX",
+                                static_cast<unsigned long long>(offset)); result += suffix; }
                         }
                     }
                 }
@@ -16109,15 +17092,21 @@ std::string BinaryViewTab::symbolFor(AppContext& ctx, uint64_t addr, bool live) 
             // 3) Analyzed main-module name (including a heuristic guess), after
             // richer PDB/export names but before the generic module+offset fallback.
             if (result.empty() && canonicalMapped && !functions_.empty()) {
-                const Func* best = funcContaining(canonical);
+                const Func* best=nullptr;
+                if(renderingLiveListing_) {
+                    if(const auto index=liveListingDividers_.owner(RuntimeVA{addr});index && *index<functions_.size())
+                        best=&functions_[*index];
+                } else best=funcContaining(canonical);
                 if (best && canonical >= best->address
                     && (canonical == best->address
                         || (best->size && canonical - best->address < best->size))) {
                     const uint64_t off = canonical - best->address;
-                    if (!off) result = best->name;
+                    const std::string baseName = functionDisplayName(best->address,
+                                                                     best->name);
+                    if (!off) result = baseName;
                     else {
                         char buf[256];
-                        std::snprintf(buf, sizeof(buf), "%s+0x%llX", best->name.c_str(),
+                        std::snprintf(buf, sizeof(buf), "%s+0x%llX", baseName.c_str(),
                                       (unsigned long long)off);
                         result = buf;
                     }
@@ -16154,8 +17143,10 @@ std::string BinaryViewTab::symbolFor(AppContext& ctx, uint64_t addr, bool live) 
             if (best && addr >= best->address &&
                 (addr == best->address || (best->size && addr - best->address < best->size))) {
                 uint64_t off = addr - best->address;
-                if (off == 0) result = best->name;
-                else { char buf[256]; std::snprintf(buf, sizeof(buf), "%s+0x%llX", best->name.c_str(), (unsigned long long)off); result = buf; }
+                const std::string baseName = functionDisplayName(best->address,
+                                                                 best->name);
+                if (off == 0) result = baseName;
+                else { char buf[256]; std::snprintf(buf, sizeof(buf), "%s+0x%llX", baseName.c_str(), (unsigned long long)off); result = buf; }
             }
         }
     }
@@ -16193,8 +17184,8 @@ void BinaryViewTab::computeCallStack(AppContext& ctx, const DbgSnapshot& snap) {
         if (!decoder || returnAddress < 15 || prefixReads >= kPrefixReadBudget) return result;
         ++prefixReads;
         uint8_t prefix[15]{};
-        if (ctx.debug.readMemoryMaskedForSession(snap.pid, snap.sessionGeneration,
-                returnAddress - sizeof(prefix), prefix, sizeof(prefix)) == sizeof(prefix))
+        if (ctx.debug.readMemoryMasked(DebugTargetIdentity{snap.pid, snap.sessionGeneration}, RuntimeVA{returnAddress - sizeof(prefix)},
+            std::span<uint8_t>{prefix, sizeof(prefix)}) == sizeof(prefix))
             result = FindBacktraceCallCandidate(*decoder, prefix, sizeof(prefix), returnAddress);
         return result;
     };
@@ -16223,8 +17214,8 @@ void BinaryViewTab::computeCallStack(AppContext& ctx, const DbgSnapshot& snap) {
         const size_t slot = snap.is32 ? 4 : 8;
         constexpr size_t kStackSlots = 256, kCandidateFrames = 32;
         std::vector<uint8_t> stack(kStackSlots * slot);
-        const size_t got = ctx.debug.readMemoryForSession(snap.pid, snap.sessionGeneration,
-            snap.regs.rsp, stack.data(), stack.size());
+        const size_t got = ctx.debug.readMemory(DebugTargetIdentity{snap.pid, snap.sessionGeneration}, RuntimeVA{snap.regs.rsp},
+            std::span<uint8_t>{stack.data(), stack.size()});
         if (!got) callStackStatus_ = "Stack memory is unreadable; no candidate search was completed.";
         else if (got < stack.size()) callStackStatus_ = "Partial stack read: " +
             std::to_string(got / slot) + " of " + std::to_string(kStackSlots) + " slots available.";
@@ -16277,9 +17268,8 @@ bool BinaryViewTab::navigateCallFrame(AppContext& ctx, size_t index, bool callCa
         if (!frame.callCandidate.unique() || frame.pc < 15) return false;
         uint8_t prefix[15]{};
         IDisassembler* decoder = liveDecoder(ctx, callStackStop_.is32);
-        if (!decoder || ctx.debug.readMemoryMaskedForSession(callStackStop_.target.pid,
-                callStackStop_.target.sessionGeneration, frame.pc - sizeof(prefix),
-                prefix, sizeof(prefix)) != sizeof(prefix)) return false;
+        if (!decoder || ctx.debug.readMemoryMasked(callStackStop_.target, RuntimeVA{frame.pc - sizeof(prefix)},
+            std::span<uint8_t>{prefix, sizeof(prefix)}) != sizeof(prefix)) return false;
         const auto observed = FindBacktraceCallCandidate(*decoder, prefix, sizeof(prefix), frame.pc);
         if (!observed.unique() || observed.address != frame.callCandidate.address ||
             !BacktraceStopMatches(callStackStop_, ctx.debug.snapshot())) {
@@ -16289,7 +17279,10 @@ bool BinaryViewTab::navigateCallFrame(AppContext& ctx, size_t index, bool callCa
         destination = observed.address;
     }
     callStackSelected_ = index;
-    liveNavigate(destination);
+    if (!liveNavigate(RuntimeVA{destination}, callStackStop_.target)) {
+        callStackStatus_ = "Navigation retired: refresh the current paused thread.";
+        return false;
+    }
     followLiveRip_ = false;
     callStackStatus_.clear();
     return true;
@@ -16322,6 +17315,367 @@ void BinaryViewTab::renderCallStack(AppContext& ctx) {
     if (!snap.attached()) { ui::EmptyState(nullptr, "No backtrace", "Attach and pause a process to see which calls led here. FILE references show possible callers."); return; }
     if (!BacktracePaused(snap)) { ui::EmptyState(nullptr, "Backtrace is unavailable", "Pause the process to inspect the active thread's callers."); return; }
 
+    if (ImGui::CollapsingHeader("Observed calls / returns", ImGuiTreeNodeFlags_DefaultOpen)) {
+        // Keep this choice local to the view without extending durable project
+        // state: these observations belong exclusively to the debug session.
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        const ImGuiID modeId = ImGui::GetID("observed_chain_mode");
+        int mode = storage->GetInt(modeId, 2);
+        if (ImGui::RadioButton("Tree", mode == 2)) mode = 2;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Calls", mode == 0)) mode = 0;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Returns", mode == 1)) mode = 1;
+        storage->SetInt(modeId, mode);
+        ui::SameLineIfFits(260 * theme::UiScale());
+        ImGui::TextDisabled("%zu calls / %zu returns | stepping and Record", snap.calls.size(), snap.returns.size());
+        ui::ItemTooltip("Observed CALL entries and near-RET transitions. Tree children follow call order.\n"
+            "A matched return has the same thread, return slot and continuation as its call.\n"
+            "Parent ? means the caller was not observed; depth counts only observed nesting.\n"
+            "Continue and calls skipped by Step Over leave gaps. Interrupted calls have no proved return.\n"
+            "History is bounded and clears when target ownership changes. Browsing never executes the target.");
+        const auto targetMatches = [&](const DbgSnapshot& current) {
+            return current.state == DbgState::Paused && current.pid == snap.pid &&
+                current.sessionGeneration == snap.sessionGeneration && current.is32 == snap.is32 &&
+                current.modules.size() == snap.modules.size() &&
+                std::equal(current.modules.begin(), current.modules.end(), snap.modules.begin(),
+                    [](const DbgModule& a, const DbgModule& b) {
+                        return a.base == b.base && a.size == b.size && a.loadGeneration == b.loadGeneration;
+                    });
+        };
+        const auto describeCall = [](uint64_t sequence, uint64_t parent, unsigned depth) {
+            if (parent) ImGui::TextDisabled("#%llu < #%llu / d%u",
+                static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(parent), depth);
+            else ImGui::TextDisabled("#%llu / parent ? / d%u",
+                static_cast<unsigned long long>(sequence), depth);
+        };
+        if (mode == 2) {
+            std::vector<BacktraceStop::Module> modules;
+            for (const auto& module : snap.modules)
+                modules.push_back({module.base, module.size, module.loadGeneration});
+            if (!DebugTargetIdentityMatches(callTreeTarget_, {snap.pid, snap.sessionGeneration}) ||
+                callTreeModules_ != modules) {
+                callTreeExpansion_ = {};
+                callTreeCurrentCall_ = {};
+                callTreeFollowStop_ = {};
+                callTreeTarget_ = {snap.pid, snap.sessionGeneration};
+                callTreeModules_ = std::move(modules);
+            }
+            const auto sameInvocation = [](const CallObservation& a, const CallObservation& b) {
+                return a.sequence == b.sequence && a.tid == b.tid && a.source == b.source &&
+                    a.callee == b.callee && a.parentSequence == b.parentSequence &&
+                    a.depth == b.depth && a.continuation == b.continuation &&
+                    a.returnSlot == b.returnSlot && a.returnWidth == b.returnWidth &&
+                    a.parentCallSource == b.parentCallSource && a.parentCallee == b.parentCallee;
+            };
+            // Reuse only 128 ImGui IDs and expansion records. Names may arrive
+            // asynchronously, so neither names nor vector positions own state.
+            const size_t count = std::min(snap.calls.size(), ReturnHistory::capacity);
+            std::array<bool, ReturnHistory::capacity> occupied{};
+            for (size_t i = 0; i < count; ++i) {
+                const auto& call = snap.calls[i];
+                const size_t slot = call.sequence % ReturnHistory::capacity;
+                occupied[slot] = true;
+                auto& expansion = callTreeExpansion_[slot];
+                if (!sameInvocation(expansion.call, call)) expansion = {call, true};
+            }
+            for (size_t i = 0; i < occupied.size(); ++i)
+                if (!occupied[i]) callTreeExpansion_[i] = {};
+            const bool followEnabled = ImGui::Checkbox("Follow current call", &callTreeFollow_) && callTreeFollow_;
+            ui::ItemTooltip("Expand and reveal the active call for the selected thread at each debugger stop.\n"
+                "After a matched RET, follow its recorded caller. Manual collapse lasts until the next step.\n"
+                "Turn off to browse without automatic expansion or scrolling; the current-call highlight stays accurate.");
+            size_t currentIndex = count;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& call = snap.calls[i];
+                if (call.tid == snap.activeTid && call.state == CallObservation::State::Active &&
+                    (currentIndex == count || call.sequence > snap.calls[currentIndex].sequence)) currentIndex = i;
+            }
+            // A stack already above the newest frame cannot still belong to it.
+            // Do not fall back to an older call when continuity is unproved.
+            if (currentIndex != count && snap.regs.rsp > snap.calls[currentIndex].returnSlot) currentIndex = count;
+            const CallObservation currentCall = currentIndex == count ? CallObservation{} : snap.calls[currentIndex];
+            const bool revealCurrent = callTreeFollow_ && currentIndex != count &&
+                (followEnabled || !sameInvocation(callTreeCurrentCall_, currentCall) ||
+                 !BacktraceStopMatches(callTreeFollowStop_, snap));
+            callTreeCurrentCall_ = currentCall;
+            callTreeFollowStop_ = CaptureBacktraceStop(snap);
+            if (currentIndex == count) {
+                ui::SameLineIfFits(ImGui::CalcTextSize("Current call not recorded").x);
+                ImGui::TextDisabled("Current call not recorded");
+            }
+            if (!count) ImGui::TextDisabled("Step into a CALL or Record to build the call / return tree.");
+            else {
+                std::vector<std::vector<size_t>> children(count);
+                std::vector<size_t> parents(count, count);
+                std::vector<size_t> roots;
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& call = snap.calls[i];
+                    size_t parent = count;
+                    for (size_t j = 0; j < count; ++j)
+                        if (call.parentSequence && snap.calls[j].sequence == call.parentSequence &&
+                            snap.calls[j].sequence < call.sequence && snap.calls[j].tid == call.tid) {
+                            parent = j; break;
+                        }
+                    if (parent == count) roots.push_back(i);
+                    else { children[parent].push_back(i); parents[i] = parent; }
+                }
+                if (revealCurrent)
+                    for (size_t i = currentIndex; i != count; i = parents[i])
+                        callTreeExpansion_[snap.calls[i].sequence % ReturnHistory::capacity].open = true;
+                if (ImGui::SmallButton("Expand all"))
+                    for (auto& expansion : callTreeExpansion_) expansion.open = true;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Collapse all"))
+                    for (auto& expansion : callTreeExpansion_) expansion.open = false;
+                struct TreeRow { size_t index; unsigned depth; bool detail, root; };
+                std::vector<TreeRow> rows;
+                rows.reserve(count * 2);
+                unsigned maxDepth = 0;
+                const auto append = [&](auto&& self, size_t index, unsigned depth, bool root) -> void {
+                    rows.push_back({index, depth, false, root});
+                    maxDepth = std::max(maxDepth, depth + 1);
+                    if (!callTreeExpansion_[snap.calls[index].sequence % ReturnHistory::capacity].open) return;
+                    for (size_t child : children[index]) self(self, child, depth + 1, false);
+                    rows.push_back({index, depth + 1, true, false});
+                };
+                for (size_t root : roots) append(append, root, 0, true);
+                const float indent = ImGui::GetStyle().IndentSpacing;
+                const float nameWidth = 380 * theme::UiScale() + maxDepth * indent;
+                if (ui::BeginDataTable("observed_call_tree", 4,
+                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable,
+                        ImVec2(0, 180 * theme::UiScale()), nameWidth + 500 * theme::UiScale())) {
+                    ImGui::TableSetupColumn("Function / call chain", ImGuiTableColumnFlags_WidthFixed, nameWidth);
+                    ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 120 * theme::UiScale());
+                    ImGui::TableSetupColumn("CALL / RET", ImGuiTableColumnFlags_WidthFixed, 150 * theme::UiScale());
+                    ImGui::TableSetupColumn("Destination", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableHeadersRow();
+                    const auto addressLink = [&](const CallObservation& entry, uint64_t address) {
+                        char label[32];
+                        std::snprintf(label, sizeof(label), "0x%llX", static_cast<unsigned long long>(address));
+                        if (ImGui::Selectable(label)) {
+                            const auto current = ctx.debug.snapshot();
+                            const bool retained = std::any_of(current.calls.begin(), current.calls.end(),
+                                [&](const CallObservation& c) { return sameInvocation(c, entry) &&
+                                    c.state == entry.state && c.retSource == entry.retSource &&
+                                    c.destination == entry.destination && c.returnSequence == entry.returnSequence; });
+                            if (targetMatches(current) && retained) {
+                                liveNavigate(RuntimeVA{address}, {current.pid, current.sessionGeneration});
+                                followLiveRip_ = false;
+                                callStackStatus_.clear();
+                            } else callStackStatus_ = "Call navigation retired: debugger context changed.";
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            const auto name = symbolFor(ctx, address, true);
+                            ImGui::SetTooltip("%s\nClick to inspect current LIVE memory.",
+                                name.empty() ? "Unknown function" : name.c_str());
+                        }
+                    };
+                    ImGuiListClipper clipper;
+                    clipper.Begin(static_cast<int>(rows.size()));
+                    if (revealCurrent)
+                        for (size_t r = 0; r < rows.size(); ++r)
+                            if (!rows[r].detail && rows[r].index == currentIndex) {
+                                clipper.IncludeItemByIndex(static_cast<int>(r)); break;
+                            }
+                    while (clipper.Step()) for (int r = clipper.DisplayStart; r < clipper.DisplayEnd; ++r) {
+                        const auto& row = rows[r];
+                        const auto& entry = snap.calls[row.index];
+                        auto& expansion = callTreeExpansion_[entry.sequence % ReturnHistory::capacity];
+                        const bool returned = entry.state == CallObservation::State::Returned;
+                        const bool current = !row.detail && row.index == currentIndex;
+                        ImGui::PushID("call_tree");
+                        ImGui::PushID(static_cast<int>(entry.sequence % ReturnHistory::capacity));
+                        ImGui::PushID(row.detail ? "return" : "call");
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        const float padding = row.depth * indent;
+                        if (padding > 0) ImGui::Indent(padding);
+                        std::string name = symbolFor(ctx, row.detail && returned ? entry.destination : entry.callee, true);
+                        if (name.empty()) name = "Unknown function";
+                        if (!row.detail) {
+                            std::string label = name + "  #" + std::to_string(entry.sequence);
+                            if (row.root) label += entry.parentSequence ?
+                                " [parent #" + std::to_string(entry.parentSequence) + " not retained]" : " [parent unknown]";
+                            if (current) {
+                                auto accent = theme::col::accent();
+                                ImGui::PushStyleColor(ImGuiCol_Text, accent);
+                                accent.w = 0.18f;
+                                ImGui::PushStyleColor(ImGuiCol_Header, accent);
+                            }
+                            ImGui::SetNextItemOpen(expansion.open, ImGuiCond_Always);
+                            expansion.open = ImGui::TreeNodeEx("node",
+                                ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_OpenOnArrow |
+                                ImGuiTreeNodeFlags_OpenOnDoubleClick | ImGuiTreeNodeFlags_NoAutoOpenOnLog |
+                                (current ? ImGuiTreeNodeFlags_Selected : 0),
+                                "%s", label.c_str());
+                            if (current) ImGui::PopStyleColor(2);
+                            if (current && revealCurrent) {
+                                ImGui::SetScrollHereY(0.5f);
+                                // Keep surrounding callers visible when the current name
+                                // already fits. Deep nesting still follows in both axes.
+                                const auto visible = ImGui::GetCurrentWindow()->ClipRect;
+                                const float left = ImGui::GetItemRectMin().x;
+                                const float prefixWidth = std::min(160 * theme::UiScale(), visible.GetWidth());
+                                if (left < visible.Min.x || left + prefixWidth > visible.Max.x)
+                                    ImGui::SetScrollHereX(0.0f);
+                            }
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+                                "%s\nCall #%llu / TID %u / observed depth %u\nExpand to see nested calls and the observed return.",
+                                label.c_str(), static_cast<unsigned long long>(entry.sequence), entry.tid, entry.depth);
+                        } else {
+                            ImGui::TextDisabled("%s", returned ? ("Return to " + name).c_str() :
+                                entry.state == CallObservation::State::Active ? "Awaiting return" : "Return not observed (gap)");
+                        }
+                        if (padding > 0) ImGui::Unindent(padding);
+                        ImGui::TableSetColumnIndex(1);
+                        if (current) ImGui::PushStyleColor(ImGuiCol_Text, theme::col::accent());
+                        ImGui::Text("%u / %s", entry.tid, row.detail ? (returned ? "RET" : "Unknown") :
+                            current ? "Current" : returned ? "Returned" :
+                            entry.state == CallObservation::State::Active ? "Open" : "Interrupted");
+                        if (current) ImGui::PopStyleColor();
+                        for (int column = 2; column <= 3; ++column) {
+                            ImGui::TableSetColumnIndex(column);
+                            ImGui::PushID(column);
+                            if (row.detail && !returned) ImGui::TextDisabled("--");
+                            else addressLink(entry, row.detail ? (column == 2 ? entry.retSource : entry.destination) :
+                                (column == 2 ? entry.source : entry.callee));
+                            ImGui::PopID();
+                        }
+                        ImGui::PopID(); ImGui::PopID(); ImGui::PopID();
+                    }
+                    ui::EndDataTable();
+                }
+            }
+        }
+        if (mode == 0 && snap.calls.empty())
+            ImGui::TextDisabled("Step into a CALL or Record to follow its observed return chain.");
+        else if (mode == 0 && ui::BeginDataTable("observed_calls", 6,
+                ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable,
+                ImVec2(0, 144 * theme::UiScale()), 900 * theme::UiScale())) {
+            ImGui::TableSetupColumn("Call / parent", ImGuiTableColumnFlags_WidthFixed, 160 * theme::UiScale());
+            ImGui::TableSetupColumn("Thread / state", ImGuiTableColumnFlags_WidthFixed, 110 * theme::UiScale());
+            ImGui::TableSetupColumn("CALL from");
+            ImGui::TableSetupColumn("Entered");
+            ImGui::TableSetupColumn("RET from");
+            ImGui::TableSetupColumn("Returned to");
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableHeadersRow();
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(snap.calls.size()));
+            while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const auto& entry = snap.calls[snap.calls.size() - 1 - row];
+                ImGui::PushID(row);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                describeCall(entry.sequence, entry.parentSequence, static_cast<unsigned>(entry.depth));
+                ui::ItemTooltip("< identifies the observed parent call; d is observed nesting depth.\nA missing parent is unknown, not proof that this was the first call.");
+                ImGui::TableSetColumnIndex(1);
+                const bool returned = entry.state == CallObservation::State::Returned;
+                ImGui::Text("%u / %s", entry.tid, returned ? "Returned" :
+                    entry.state == CallObservation::State::Active ? "Open" : "Interrupted");
+                for (int column = 2; column <= 5; ++column) {
+                    ImGui::TableSetColumnIndex(column);
+                    if (column >= 4 && !returned) { ImGui::TextDisabled("--"); continue; }
+                    ImGui::PushID(column);
+                    const uint64_t address = column == 2 ? entry.source : column == 3 ? entry.callee :
+                        column == 4 ? entry.retSource : entry.destination;
+                    char label[32];
+                    std::snprintf(label, sizeof(label), "0x%llX", static_cast<unsigned long long>(address));
+                    if (ImGui::Selectable(label)) {
+                        const auto current = ctx.debug.snapshot();
+                        const bool retained = std::any_of(current.calls.begin(), current.calls.end(),
+                            [&](const CallObservation& c) { return c.sequence == entry.sequence &&
+                                c.parentSequence == entry.parentSequence && c.depth == entry.depth &&
+                                c.tid == entry.tid && c.source == entry.source && c.callee == entry.callee &&
+                                c.continuation == entry.continuation && c.returnSlot == entry.returnSlot &&
+                                c.parentCallSource == entry.parentCallSource && c.parentCallee == entry.parentCallee &&
+                                c.returnWidth == entry.returnWidth && c.state == entry.state &&
+                                c.returnSequence == entry.returnSequence && c.retSource == entry.retSource &&
+                                c.destination == entry.destination; });
+                        if (targetMatches(current) && retained) {
+                            liveNavigate(RuntimeVA{address}, {current.pid, current.sessionGeneration});
+                            followLiveRip_ = false;
+                            callStackStatus_.clear();
+                        } else callStackStatus_ = "Call navigation retired: debugger context changed.";
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        const std::string name = symbolFor(ctx, address, true);
+                        ImGui::SetTooltip("%s\nObserved CALL #%llu / TID %u\nContinuation: 0x%llX / return slot: 0x%llX",
+                            name.empty() ? "Unknown symbol" : name.c_str(),
+                            static_cast<unsigned long long>(entry.sequence), entry.tid,
+                            static_cast<unsigned long long>(entry.continuation),
+                            static_cast<unsigned long long>(entry.returnSlot));
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+            }
+            ui::EndDataTable();
+        }
+        if (mode == 1 && snap.returns.empty())
+            ImGui::TextDisabled("Step through a RET, use Step Out, or Record to retain return context.");
+        else if (mode == 1 && ui::BeginDataTable("observed_returns", 4,
+                ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable,
+                ImVec2(0, 144 * theme::UiScale()), 700 * theme::UiScale())) {
+            ImGui::TableSetupColumn("Thread", ImGuiTableColumnFlags_WidthFixed, 70 * theme::UiScale());
+            ImGui::TableSetupColumn("CALL from");
+            ImGui::TableSetupColumn("RET from");
+            ImGui::TableSetupColumn("Returned to");
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableHeadersRow();
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(snap.returns.size()));
+            while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const auto& entry = snap.returns[snap.returns.size() - 1 - row];
+                ImGui::PushID(row);
+                ImGui::TableNextRow(ImGuiTableRowFlags_None,
+                    2 * ImGui::GetTextLineHeightWithSpacing() + 2 * ImGui::GetStyle().CellPadding.y);
+                ImGui::TableSetColumnIndex(0);
+                ImGui::Text("%u", entry.tid);
+                for (int column = 1; column <= 3; ++column) {
+                    ImGui::TableSetColumnIndex(column);
+                    if (column == 1 && !entry.callSequence) { ImGui::TextDisabled("Unmatched"); continue; }
+                    ImGui::PushID(column);
+                    const uint64_t address = column == 1 ? entry.callSource : column == 2 ? entry.source : entry.destination;
+                    char label[32];
+                    std::snprintf(label, sizeof(label), "0x%llX", static_cast<unsigned long long>(address));
+                    if (ImGui::Selectable(label)) {
+                        const auto current = ctx.debug.snapshot();
+                        const bool retained = std::any_of(current.returns.begin(), current.returns.end(),
+                            [&](const ReturnObservation& r) { return r.sequence == entry.sequence &&
+                                r.tid == entry.tid && r.source == entry.source && r.destination == entry.destination &&
+                                r.stackBefore == entry.stackBefore && r.stackAfter == entry.stackAfter &&
+                                r.callSequence == entry.callSequence && r.parentCallSequence == entry.parentCallSequence &&
+                                r.callDepth == entry.callDepth && r.callSource == entry.callSource &&
+                                r.parentCallSource == entry.parentCallSource && r.parentCallee == entry.parentCallee &&
+                                r.callee == entry.callee && r.continuation == entry.continuation; });
+                        if (targetMatches(current) && retained) {
+                            liveNavigate(RuntimeVA{address}, {current.pid, current.sessionGeneration});
+                            followLiveRip_ = false;
+                            callStackStatus_.clear();
+                        } else callStackStatus_ = "Return navigation retired: debugger context changed.";
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        const std::string name = symbolFor(ctx, address, true);
+                        ImGui::SetTooltip("%s\nObserved RET #%llu / TID %u\nStack: 0x%llX -> 0x%llX\n%s",
+                            name.empty() ? "Unknown symbol" : name.c_str(),
+                            static_cast<unsigned long long>(entry.sequence), entry.tid,
+                            static_cast<unsigned long long>(entry.stackBefore),
+                            static_cast<unsigned long long>(entry.stackAfter),
+                            entry.callSequence ? "Matched to an observed CALL entry." : "No matching CALL was observed; caller remains unknown.");
+                    }
+                    if (column == 1)
+                        describeCall(entry.callSequence, entry.parentCallSequence, static_cast<unsigned>(entry.callDepth));
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+            }
+            ui::EndDataTable();
+        }
+    }
+
     ui::Badge("LIVE", theme::col::accent());
     ImGui::SameLine();
     ImGui::TextDisabled("Backtrace / TID %u / %s", snap.activeTid,
@@ -16333,8 +17687,7 @@ void BinaryViewTab::renderCallStack(AppContext& ctx) {
     };
     nextButton("Refresh");
     if (ImGui::SmallButton("Refresh")) {
-        callStackStatus_ = ctx.debug.refreshCallStackForSession(
-            {snap.pid, snap.sessionGeneration}, snap.activeTid)
+        callStackStatus_ = ctx.debug.refreshCallStack(snap.heldStopIdentity())
             ? "Refreshing this paused thread..." : "Refresh unavailable: the thread changed or another command is pending.";
         ctx.wantContinuousRedraw = true;
     }
@@ -16425,89 +17778,6 @@ void BinaryViewTab::renderCallStack(AppContext& ctx) {
     ui::PopMono();
 }
 
-// Annotated live stack dump: qwords from RSP with [rsp+0xNN] offsets, each value
-// resolved to a symbol (return addresses, function/global pointers) or the string
-// it points to, and a "follow" jump. Frame boundaries from the call-stack walk and
-// the RBP slot are highlighted. Pause-only (reads the debuggee's memory).
-void BinaryViewTab::renderStackTab(AppContext& ctx) {
-    const DbgSnapshot& snap = *frameSnap_;
-    if (!snap.attached())               { ImGui::TextDisabled("Attach a process to inspect the stack."); return; }
-    if (snap.state != DbgState::Paused) { ImGui::TextDisabled("Pause the process to inspect the stack."); return; }
-
-    const Registers& r = snap.regs;
-    const bool is32 = snap.is32;        // 32-bit (WOW64): 4-byte slots, esp+ offsets
-    const int  slot = is32 ? 4 : 8;
-    computeCallStack(ctx, snap);   // cached per stop; gives frame SPs to flag below
-
-    ImGui::TextDisabled("TID %u   %s 0x%llX   %s 0x%llX", snap.tid,
-                        is32 ? "ESP" : "RSP", (unsigned long long)r.rsp,
-                        is32 ? "EBP" : "RBP", (unsigned long long)r.rbp);
-    ImGui::SameLine(); ImGui::SetNextItemWidth(140);
-    ImGui::SliderInt("rows", &stackRows_, 8, 128);
-    ImGui::Separator();
-
-    ui::PushMono();
-    if (ui::BeginDataTable("stacktbl", 4,
-            ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable)) {
-        ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 140 * theme::UiScale());
-        ImGui::TableSetupColumn("Offset",  ImGuiTableColumnFlags_WidthFixed, 96 * theme::UiScale());
-        ImGui::TableSetupColumn("Value",   ImGuiTableColumnFlags_WidthFixed, 156 * theme::UiScale());
-        ImGui::TableSetupColumn("Resolves to");
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableHeadersRow();
-
-        for (int i = 0; i < stackRows_; ++i) {
-            uint64_t addr = r.rsp + (uint64_t)i * slot;
-            uint64_t val = 0;
-            size_t got = ctx.debug.readMemory(addr, &val, slot);
-            ImGui::TableNextRow();
-            ImGui::PushID(i);
-
-            bool isRbp   = (r.rbp && addr == r.rbp);
-            bool isFrame = false;
-            for (const auto& f : callStack_) if (f.frameSp && f.frameSp == addr) { isFrame = true; break; }
-            if (isRbp || isFrame) {
-                ImVec4 highlight = isRbp ? theme::col::warn() : theme::col::accent();
-                highlight.w = 0.12f;
-                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(highlight));
-            }
-
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextColored(theme::col::muted(), "0x%llX", (unsigned long long)addr);
-            ImGui::TableSetColumnIndex(1);
-            ImGui::TextDisabled("%s+0x%X%s", is32 ? "esp" : "rsp", (unsigned)(i * slot), isRbp ? (is32 ? " ebp" : " rbp") : "");
-
-            ImGui::TableSetColumnIndex(2);
-            if (got != (size_t)slot) { ImGui::TextDisabled(is32 ? "????????" : "????????????????"); ImGui::PopID(); continue; }
-            if (is32) ImGui::Text("0x%08llX", (unsigned long long)(val & 0xFFFFFFFFull));
-            else      ImGui::Text("0x%016llX", (unsigned long long)val);
-
-            ImGui::TableSetColumnIndex(3);
-            // Prefer a resolved symbol (return addresses + named pointers); fall back
-            // to the string the value points to. A bare "module+0xNN" is just noise.
-            std::string note;
-            std::string sym = symbolFor(ctx, val, true);
-            bool bareModOff = (sym.find('.') == std::string::npos) && (sym.find("+0x") != std::string::npos);
-            if (!sym.empty() && !bareModOff) note = sym;
-            if (note.empty()) {
-                uint8_t tmp[64]; size_t g = ctx.debug.readMemory(val, tmp, sizeof(tmp));
-                std::string s = resolveString(tmp, g);
-                if (!s.empty()) note = "\"" + (s.size() > 48 ? s.substr(0, 48) + "..." : s) + "\"";
-            }
-            if (val >= 0x10000) {
-                if (ImGui::SmallButton("follow")) liveNavigate(val);
-                if (!note.empty()) { ImGui::SameLine(); ImGui::TextColored(theme::col::accent(), "%s", note.c_str()); }
-            } else if (!note.empty()) {
-                ImGui::TextColored(theme::col::accent(), "%s", note.c_str());
-            }
-            ImGui::PopID();
-        }
-        ui::EndDataTable();
-    }
-    ui::PopMono();
-    ImGui::TextDisabled("Yellow = RBP slot; blue = a call frame. 'follow' jumps the live view to that value.");
-}
-
 void BinaryViewTab::buildSymbolIndex(AppContext& ctx) {
     DbgSnapshot standaloneSnap;
     const DbgSnapshot* currentSnap = ctx.frameDebugSnapshot ? ctx.frameDebugSnapshot : frameSnap_;
@@ -16515,6 +17785,7 @@ void BinaryViewTab::buildSymbolIndex(AppContext& ctx) {
         standaloneSnap = ctx.debug.snapshot();
         currentSnap = &standaloneSnap;
     }
+    maintainLiveExports(ctx, *currentSnap);
     symAttached_ = currentSnap->attached();
     symPid_ = currentSnap->pid;
     const uint64_t liveModuleSig = symAttached_ && currentSnap
@@ -16522,18 +17793,25 @@ void BinaryViewTab::buildSymbolIndex(AppContext& ctx) {
     uint64_t sig = (symAttached_ ? ((uint64_t)symPid_ | 0x100000000ull) : 0ull)
                  ^ (functionsGen_ * 0xD6E8FEB86659FD93ull)
                  ^ ((uint64_t)namesGen_ << 32)
+                 ^ (staticFunctionNamesGeneration_ * 0x94D049BB133111EBull)
                  ^ liveModuleSig
                  ^ (ctx.staticBinary().loaded() ? 0x9E3779B97F4A7C15ull : 0ull);
-    if (sig == symbolIndexSig_) return; // an empty index is a valid cached result too
+    if (sig == symbolIndexSig_) { appendLiveExportSymbols(ctx, *currentSnap); return; }
     symbolIndexSig_ = sig;
     symbolIndex_.clear();
-    gotoFilterLast_.clear(); gotoMatches_.clear();
+    liveExportGoModule_ = liveExportGoRow_ = liveExportGoBytes_ = 0;
+    liveExportGoFrame_ = -1;
+    liveExportGoBlocked_ = false; liveExportGoStatus_ = LiveExportStatus::Missing;
+    gotoFilterLast_ = "\x01"; gotoMatches_.clear(); gotoSelected_ = 0;
 
     // Build each entry's lowercased name once here (not per keystroke in the picker).
     auto lower = [](const std::string& s) {
         std::string r = s;
         for (char& c : r) c = (char)std::tolower((unsigned char)c);
         return r;
+    };
+    auto aliasFor = [&](const std::string& name) {
+        return lower(FunctionNameSearchAlias(name));
     };
 
     // Project/analyzed symbols are file-space and remain available while attached.
@@ -16545,39 +17823,33 @@ void BinaryViewTab::buildSymbolIndex(AppContext& ctx) {
         fileNamed.reserve(names_.size() + functions_.size());
         for (const auto& [va, name] : names_) {
             if (name.empty()) continue;
-            symbolIndex_.push_back({ va, name, lower(name), false });
+            symbolIndex_.push_back({ va, name, lower(name), aliasFor(name), false });
             fileNamed.insert(va);
         }
         for (const auto& f : functions_) {
-            if (f.name.empty() || fileNamed.count(f.address)) continue;
-            symbolIndex_.push_back({ f.address, f.name, lower(f.name), false });
+            if (fileNamed.count(f.address)) continue;
+            const std::string name = functionDisplayName(f.address, f.name);
+            if (name.empty()) continue;
+            symbolIndex_.push_back({ f.address, name, lower(name), aliasFor(name), false });
             fileNamed.insert(f.address);
+        }
+        for (size_t catalogIndex : pdbOnlyFunctionSymbols_) {
+            if (!staticFunctionCatalog_ ||
+                catalogIndex >= staticFunctionCatalog_->functions.size())
+                continue;
+            const SymbolFunctionRecord& symbol =
+                staticFunctionCatalog_->functions[catalogIndex];
+            if (symbol.name.empty() || fileNamed.count(symbol.address)) continue;
+            const std::string name = functionDisplayName(symbol.address, symbol.name);
+            symbolIndex_.push_back({ symbol.address, name, lower(name), aliasFor(name), false });
+            fileNamed.insert(symbol.address);
         }
     }
 
-    if (symAttached_) {
-        if (liveModulesPid_ != symPid_ || liveModules_.empty() ||
-            symbolLiveModulesSig_ != liveModuleSig) {
-            ProcessManager pm; liveModules_ = pm.modules(symPid_); liveModulesPid_ = symPid_;
-            modExports_.clear(); // an unloaded base may be reused by a different DLL
-            symbolLiveModulesSig_ = liveModuleSig;
-        }
-        for (const auto& m : liveModules_) {
-            auto it = modExports_.find(m.base);
-            if (it == modExports_.end()) {
-                std::vector<std::pair<uint64_t, std::string>> ex;
-                parseExports(ctx.debug, m.base, ex);
-                std::sort(ex.begin(), ex.end());
-                it = modExports_.emplace(m.base, std::move(ex)).first;
-            }
-            std::string mn = modShortName(m.name);
-            for (const auto& e : it->second) {
-                std::string nm = mn + "." + DemangleForLabel(e.second);
-                symbolIndex_.push_back({ e.first, nm, lower(nm), true });
-            }
-            if (symbolIndex_.size() > 120000) break;
-        }
-    }
+    liveExportFileRows_ = symbolIndex_.size();
+    liveExportGoBytes_ = symbolIndex_.capacity() * sizeof(SymEntry);
+    if (symAttached_) appendLiveExportSymbols(ctx, *currentSnap);
+
 }
 
 bool BinaryViewTab::resolveGotoAddress(AppContext& ctx, uint64_t address,
@@ -16594,7 +17866,10 @@ bool BinaryViewTab::resolveGotoAddress(AppContext& ctx, uint64_t address,
             gotoStatus_ = "This LIVE address exceeds the 32-bit target's address range.";
             return false;
         }
-        liveNavigate(address);
+        if (!liveNavigate(RuntimeVA{address}, frameLiveTarget())) {
+            gotoStatus_ = "LIVE navigation requires the current debugger session.";
+            return false;
+        }
     } else {
         if (ctx.staticArch() == Arch::THUMB) address &= ~uint64_t{1};
         size_t available = 0;
@@ -16603,7 +17878,7 @@ bool BinaryViewTab::resolveGotoAddress(AppContext& ctx, uint64_t address,
             return false;
         }
         if (mainView_ == 4 || mainView_ == 7) mainView_ = 0;
-        navigateTo(address);
+        navigateTo(ds::ImageVA{address});
     }
     gotoStatus_.clear();
     return true;
@@ -16692,6 +17967,33 @@ static bool resolveLiveModuleGoto(const DbgSnapshot* snap, std::string_view text
     return true;
 }
 
+// One ordering for the picker and typed submission. Do not truncate substring
+// hits before considering later exact/prefix hits in the complete index.
+static int gotoSymbolMatchRank(const BinaryViewTab::SymEntry& symbol, std::string_view query) {
+    if (query.empty()) return 2;
+    const std::string_view name = symbol.lower, alias = symbol.alias;
+    const size_t dot = name.find('.');
+    const std::string_view unqualified = dot == std::string_view::npos ? name : name.substr(dot + 1);
+    if (name == query || alias == query || unqualified == query) return 0;
+    if (name.starts_with(query) || alias.starts_with(query) || unqualified.starts_with(query)) return 1;
+    if (name.find(query) != std::string_view::npos || alias.find(query) != std::string_view::npos) return 2;
+    return 3;
+}
+
+void BinaryViewTab::filterGotoSymbols() {
+    gotoFilterLast_ = gotoNameBuf_;
+    gotoMatches_.clear();
+    gotoSelected_ = 0;
+    std::string q = gotoNameBuf_;
+    const size_t first = q.find_first_not_of(" \t\r\n");
+    q = first == std::string::npos ? std::string{} : q.substr(first, q.find_last_not_of(" \t\r\n") - first + 1);
+    for (char& c : q) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (int rank = 0; rank < 3 && gotoMatches_.size() < 500; ++rank)
+        for (size_t i = 0; i < symbolIndex_.size() && gotoMatches_.size() < 500; ++i)
+            if (gotoSymbolMatchRank(symbolIndex_[i], q) == rank)
+                gotoMatches_.push_back(static_cast<int>(i));
+}
+
 bool BinaryViewTab::submitGoto(AppContext& ctx, const char* query, bool popup) {
     pendingGoto_ = {};
     gotoStatus_.clear();
@@ -16724,16 +18026,14 @@ bool BinaryViewTab::submitGoto(AppContext& ctx, const char* query, bool popup) {
     buildSymbolIndex(ctx);
     std::string q = text;
     for (char& c : q) c = (char)std::tolower((unsigned char)c);
-    const SymEntry* partial = nullptr;
+    const SymEntry* best = nullptr;
+    int bestRank = 3;
     for (const auto& s : symbolIndex_) {
-        const std::string& n = s.lower;
-        if (n == q) return resolveGotoAddress(ctx, s.addr, s.live, popup);
-        size_t dot = n.find('.');
-        if (dot != std::string::npos && n.compare(dot + 1, std::string::npos, q) == 0)
-            return resolveGotoAddress(ctx, s.addr, s.live, popup);
-        if (!partial && n.find(q) != std::string::npos) partial = &s;
+        const int rank = gotoSymbolMatchRank(s, q);
+        if (rank < bestRank) { best = &s; bestRank = rank; }
+        if (rank == 0) break;
     }
-    if (partial) return resolveGotoAddress(ctx, partial->addr, partial->live, popup);
+    if (best) return navigateExportSymbol(ctx, *best, popup);
     const bool live = mainView_ == 4;
     ensureSymbolSession(ctx, live);
     uint64_t va = 0;
@@ -16804,43 +18104,62 @@ void BinaryViewTab::renderGotoPopup(AppContext& ctx) {
         return;
     }
 
+    buildSymbolIndex(ctx);
     ImGui::TextDisabled("%zu symbol(s). Bare addresses use %s. FILE:/LIVE: overrides; module.exe+offset uses LIVE.",
                         symbolIndex_.size(), mainView_ == 4 ? "LIVE" : "FILE");
     ImGui::SameLine();
-    if (ImGui::SmallButton("Rebuild")) { symbolIndexSig_ = ~0ull; buildSymbolIndex(ctx); gotoFilterLast_ = "\x01"; }
+    if (ImGui::SmallButton("Rebuild")) {
+        liveExports_.retire(); liveExports_.bind(liveExportScope_);
+        symbolIndexSig_ = ~0ull; buildSymbolIndex(ctx); gotoFilterLast_ = "\x01";
+    }
+    if (symAttached_) ImGui::TextDisabled("%s", LiveExportStatusText(
+        liveExportGoStatus_ == LiveExportStatus::Missing ? liveExportStatus_ : liveExportGoStatus_));
 
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
     ImGui::SetNextItemWidth(-1);
-    bool enter = ImGui::InputTextWithHint("##gname", "filter symbols...", gotoNameBuf_, sizeof(gotoNameBuf_),
-                                          ImGuiInputTextFlags_EnterReturnsTrue);
+    int selectionStep = 0;
+    const bool enter = ImGui::InputTextWithHint("##gname", "filter symbols...", gotoNameBuf_, sizeof(gotoNameBuf_),
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory,
+        [](ImGuiInputTextCallbackData* data) {
+            if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory)
+                *static_cast<int*>(data->UserData) = data->EventKey == ImGuiKey_UpArrow ? -1 : 1;
+            return 0;
+        }, &selectionStep);
     if (ImGui::IsItemEdited()) { pendingGoto_ = {}; gotoStatus_.clear(); }
 
-    if (gotoFilterLast_ != gotoNameBuf_) {                 // re-filter only when text changed
-        gotoFilterLast_ = gotoNameBuf_;
-        gotoMatches_.clear();
-        std::string q = gotoNameBuf_;
-        for (char& c : q) c = (char)std::tolower((unsigned char)c);
-        for (int i = 0; i < (int)symbolIndex_.size() && (int)gotoMatches_.size() < 500; ++i) {
-            if (q.empty()) { gotoMatches_.push_back(i); continue; }
-            if (symbolIndex_[i].lower.find(q) != std::string::npos) gotoMatches_.push_back(i);  // pre-lowercased
-        }
-    }
+    if (gotoFilterLast_ != gotoNameBuf_) filterGotoSymbols();
+    if (selectionStep && !gotoMatches_.empty())
+        gotoSelected_ = std::clamp(gotoSelected_ + selectionStep, 0, static_cast<int>(gotoMatches_.size()) - 1);
 
     auto goSymbol = [&](const SymEntry& s) {
         pendingGoto_ = {};
-        if (resolveGotoAddress(ctx, s.addr, s.live, true)) ImGui::CloseCurrentPopup();
+        if (navigateExportSymbol(ctx, s, true)) ImGui::CloseCurrentPopup();
     };
-    if (enter && submitGoto(ctx, gotoNameBuf_, true)) ImGui::CloseCurrentPopup();
+    // Numeric/module expressions retain their strict parser; a symbol query
+    // follows the highlighted row, exactly as the result list promises.
+    const auto parsed = ParseInvestigationAddress(gotoNameBuf_);
+    if (enter) {
+        if (parsed.status == InvestigationAddressParseStatus::NotAddress &&
+            std::strchr(gotoNameBuf_, '+') == nullptr && !gotoMatches_.empty())
+            goSymbol(symbolIndex_[gotoMatches_[gotoSelected_]]);
+        else if (submitGoto(ctx, gotoNameBuf_, true)) ImGui::CloseCurrentPopup();
+    }
     if (pendingGoto_.popup) pollPendingGoto(ctx);
     if (!gotoStatus_.empty()) ImGui::TextWrapped("%s", gotoStatus_.c_str());
 
     ImGui::BeginChild("glist", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()), ImGuiChildFlags_Borders);
     ui::PushMono();
-    for (int idx : gotoMatches_) {
+    ImGuiListClipper symbolClipper;
+    symbolClipper.Begin(static_cast<int>(gotoMatches_.size()));
+    if (selectionStep && !gotoMatches_.empty()) symbolClipper.IncludeItemByIndex(gotoSelected_);
+    while (symbolClipper.Step()) for (int row = symbolClipper.DisplayStart; row < symbolClipper.DisplayEnd; ++row) {
+        const int idx = gotoMatches_[row];
         const auto& s = symbolIndex_[idx];
         ImGui::PushID(idx);
         char lbl[320]; std::snprintf(lbl, sizeof(lbl), "0x%llX  %s", (unsigned long long)s.addr, s.name.c_str());
-        if (ImGui::Selectable(lbl)) goSymbol(s);
+        const bool selected = static_cast<int>(row) == gotoSelected_;
+        if (ImGui::Selectable(lbl, selected)) { gotoSelected_ = static_cast<int>(row); goSymbol(s); }
+        if (selectionStep && selected) ImGui::SetScrollHereY();
         ImGui::PopID();
     }
     if (gotoMatches_.empty())
@@ -16848,22 +18167,84 @@ void BinaryViewTab::renderGotoPopup(AppContext& ctx) {
     ui::PopMono();
     ImGui::EndChild();
 
-    ImGui::TextDisabled("Enter = first match / address.   Esc / Close to dismiss.");
+    ImGui::TextDisabled("Up/Down = select. Enter = selected symbol / address.");
     ImGui::SameLine(ImGui::GetWindowWidth() - 90);
     if (ImGui::Button("Close")) { pendingGoto_ = {}; ImGui::CloseCurrentPopup(); }
     ImGui::EndPopup();
 }
 
-void BinaryViewTab::startTextSearch(AppContext& ctx) {
+bool BinaryViewTab::currentTextSearch(AppContext& ctx) const {
+    if (!textSearchRequest_ || !textSearchDisassembler_ || !documentMatches(ctx) ||
+        textSearchDocument_.document != ctx.staticDocumentId() ||
+        textSearchDocument_.imageGeneration != ctx.staticImageGeneration() ||
+        textSearchDocument_.imageRevision != ctx.staticBinary().imageRevision() ||
+        textSearchImageSerial_ != investigationImageSerial_) return false;
+    auto decoder = ctx.staticDecoderConfig();
+    if (textHitsLive_) {
+        if (!frameSnap_ || !frameSnap_->attached() ||
+            !DebugTargetIdentityMatches(textSearchTarget_, {frameSnap_->pid, frameSnap_->sessionGeneration}) ||
+            !ctx.debug.memorySessionMatches(textSearchTarget_)) return false;
+        decoder.arch = frameSnap_->is32 ? Arch::X86 : Arch::X64;
+        decoder.byteOrder = ByteOrder::Little;
+    } else if (!ctx.staticBinary().loaded()) return false;
+    return decoder == textSearchDecoder_;
+}
+
+void BinaryViewTab::retireTextSearch(const char* reason) noexcept {
+    textSearchActive_ = false; textHits_.clear(); textSearchSpans_.clear();
+    textSearchLiveBuffer_.clear(); textSearchDisassembler_.reset();
+    textSearchTarget_ = {}; textSearchDocument_ = {};
+    textSearchImageRevision_ = textSearchImageSerial_ = 0;
+    bumpInvestigationSerial(investigationTextResultsSerial_);
+    textSearchMapWarning_.clear(); textSearchScopeLimited_ = false;
+    textSearchFailure_ = nullptr;
+    try { textStatus_ = reason; } catch (...) { textStatus_.clear(); textSearchFailure_ = reason; }
+}
+
+bool BinaryViewTab::navigateTextSearchHit(AppContext& ctx, uint64_t address, uint64_t request) {
+    if (request != textSearchRequest_ || !currentTextSearch(ctx) ||
+        std::find(textHits_.begin(), textHits_.end(), address) == textHits_.end()) return false;
+    if (textHitsLive_) return liveNavigate(RuntimeVA{address}, textSearchTarget_);
+    gotoStatic(ctx, ImageVA{address}); return true;
+}
+
+bool BinaryViewTab::adoptTextSearchRegions(AppContext& ctx, const DbgRegionResult& regions, uint64_t request) {
+    if (request != textSearchRequest_ || !textHitsLive_ ||
+        !DebugTargetIdentityMatches(regions.target, textSearchTarget_) || !currentTextSearch(ctx)) return false;
+    constexpr uint64_t kBytesCap = 64ull * 1024 * 1024;
+    if (!regions.complete) textSearchMapWarning_ = regions.error.empty()
+        ? "Memory-region enumeration is incomplete." : regions.error;
+    for (const auto& rg : regions.regions) {
+        if (!rg.exec || rg.state != 0x1000 /* MEM_COMMIT */ || !rg.size) continue;
+        if ((rg.protect & 0x101) || textSearchTotal_ >= kBytesCap) { textSearchScopeLimited_ = true; continue; }
+        uint64_t span = std::min<uint64_t>(rg.size, kBytesCap - textSearchTotal_);
+        if (span < rg.size) textSearchScopeLimited_ = true;
+        uint64_t last = 0;
+        if (span && !CheckedAddressAdd(rg.base, span - 1, last)) {
+            span = (std::numeric_limits<uint64_t>::max)() - rg.base + 1;
+            textSearchScopeLimited_ = true;
+        }
+        if (!span) continue;
+        textSearchSpans_.push_back({rg.base, span});
+        textSearchTotal_ += span;
+    }
+    return request == textSearchRequest_ && currentTextSearch(ctx);
+}
+
+void BinaryViewTab::startTextSearch(AppContext& ctx) try {
     textHits_.clear(); textStatus_.clear(); openTextPopup_ = true;
     bumpInvestigationSerial(investigationTextResultsSerial_);
     textSearchSpans_.clear(); textSearchLiveBuffer_.clear();
     textSearchSpan_ = 0; textSearchOffset_ = 0; textSearchDone_ = 0;
     textSearchTotal_ = 0; textSearchUnreadable_ = 0; textSearchActive_ = false;
     textSearchImageRevision_ = textSearchImageSerial_ = 0;
-    textSearchSessionGeneration_ = 0; textSearchPid_ = 0;
+    textSearchTarget_.sessionGeneration = 0; textSearchTarget_.pid = 0;
+    textSearchDisassembler_.reset(); textSearchMapWarning_.clear();
+    textSearchPartialReads_ = 0; textSearchScopeLimited_ = false; textSearchFailure_ = nullptr;
+    if (!++textSearchRequest_) ++textSearchRequest_;
     if (!textSearch_[0]) { textStatus_ = "Enter text to search."; return; }
     if (!frameSnap_) { textStatus_ = "Debugger state is not available."; return; }
+    if (!documentMatches(ctx)) { textStatus_ = "The document changed; start a new search."; return; }
 
     const DbgSnapshot& snap = *frameSnap_;
     // Search the address space selected by the initiating view. An unrelated
@@ -16878,25 +18259,29 @@ void BinaryViewTab::startTextSearch(AppContext& ctx) {
     textSearchImageRevision_ = ctx.staticBinary().imageRevision();
     textSearchImageSerial_ = investigationImageSerial_;
     textSearchIsaSig_ = AnalysisIsaSignature(ctx.staticDecoderConfig());
-    textSearchPid_ = textHitsLive_ ? snap.pid : 0;
-    textSearchSessionGeneration_ = textHitsLive_ ? snap.sessionGeneration : 0;
+    textSearchTarget_.pid = textHitsLive_ ? snap.pid : 0;
+    textSearchTarget_.sessionGeneration = textHitsLive_ ? snap.sessionGeneration : 0;
+    textSearchDocument_ = ctx.staticDocumentEditTicket();
+    textSearchDecoder_ = ctx.staticDecoderConfig();
+    if (textHitsLive_) {
+        textSearchDecoder_.arch = snap.is32 ? Arch::X86 : Arch::X64;
+        textSearchDecoder_.byteOrder = ByteOrder::Little;
+    }
+    textSearchDisassembler_ = MakeDisassembler(textSearchDecoder_);
+    if (!textSearchDisassembler_ || !textSearchDisassembler_->ready()) {
+        retireTextSearch("The selected decoder is unavailable; choose a supported decoder and start a new search.");
+        return;
+    }
+    if (!currentTextSearch(ctx)) { retireTextSearch("The search owner changed; start a new search."); return; }
 
     // Record only bounded address spans here. Decoding and process reads are
     // sliced by pumpTextSearch so a multi-million-instruction image never
     // blocks the render thread behind one monolithic text search.
     if (textHitsLive_) {
-        constexpr uint64_t kBytesCap = 64ull * 1024 * 1024;
-        for (const auto& rg : ctx.debug.regions()) {
-            if (!rg.exec || rg.state != 0x1000 /* MEM_COMMIT */ || !rg.size ||
-                textSearchTotal_ >= kBytesCap)
-                continue;
-            uint64_t span = std::min<uint64_t>(rg.size, kBytesCap - textSearchTotal_);
-            uint64_t last = 0;
-            if (span && !CheckedAddressAdd(rg.base, span - 1, last))
-                span = (std::numeric_limits<uint64_t>::max)() - rg.base + 1;
-            if (!span) continue;
-            textSearchSpans_.push_back({ rg.base, span });
-            textSearchTotal_ += span;
+        const uint64_t request = textSearchRequest_;
+        const auto regions = ctx.debug.queryRegions(textSearchTarget_);
+        if (!adoptTextSearchRegions(ctx, regions, request)) {
+            retireTextSearch("Search cancelled because the debug session changed during region enumeration."); return;
         }
     } else if (ctx.staticBinary().loaded()) {
         for (const auto& s : ctx.staticBinary().sections()) {
@@ -16918,48 +18303,97 @@ void BinaryViewTab::startTextSearch(AppContext& ctx) {
         return;
     }
 
-    IDisassembler* dis = textHitsLive_ ? liveDecoder(ctx, snap.is32)
-                                       : ctx.staticDisassembler();
-    if (!dis) { textStatus_ = "No disassembler available."; return; }
-    if (textSearchSpans_.empty()) { textStatus_ = "No file-backed executable bytes to search."; return; }
+    if (!currentTextSearch(ctx)) { retireTextSearch("The search owner changed; start a new search."); return; }
+    if (textSearchSpans_.empty()) { textStatus_ = textHitsLive_ ? "No readable executable memory to search." : "No file-backed executable bytes to search."; return; }
     textSearchActive_ = true;
     textStatus_ = "Searching...";
     ctx.wantContinuousRedraw = true;
+} catch (const std::bad_alloc&) {
+    retireTextSearch("Search stopped because memory allocation failed; start a new search to retry.");
 }
 
-void BinaryViewTab::pumpTextSearch(AppContext& ctx) {
-    if (!textSearchActive_ || !frameSnap_) return;
+bool BinaryViewTab::consumeTextSearchChunk(AppContext& ctx, std::span<const uint8_t> bytes,
+                                            size_t requestedBytes, size_t logicalBytes,
+                                            size_t& instructions) {
     constexpr size_t kHitCap = 4000;
+    constexpr size_t kInstructionBudget = 8192;
+    if (!currentTextSearch(ctx)) {
+        retireTextSearch("Search owner changed before consuming returned bytes."); return false;
+    }
+    if (textSearchSpan_ >= textSearchSpans_.size()) return false;
+    const auto span = textSearchSpans_[textSearchSpan_];
+    if (textSearchOffset_ > span.size || logicalBytes > requestedBytes || bytes.size() > requestedBytes ||
+        requestedBytes > span.size - textSearchOffset_) {
+        retireTextSearch("The search byte range is invalid; start a new search."); return false;
+    }
+    uint64_t at = 0;
+    if (!CheckedAddressAdd(span.base, textSearchOffset_, at)) {
+        retireTextSearch("The search address is invalid; start a new search."); return false;
+    }
+    const uint64_t remaining64 = span.size - textSearchOffset_;
+    if (textHitsLive_) {
+        if (bytes.empty()) {
+            textSearchOffset_ += logicalBytes; textSearchDone_ += logicalBytes;
+            textSearchUnreadable_ += logicalBytes; return true;
+        }
+        if (bytes.size() < requestedBytes) ++textSearchPartialReads_;
+    }
+    logicalBytes = std::min(logicalBytes, bytes.size());
+    IDisassembler* dis = textSearchDisassembler_.get();
+    size_t local = 0;
+    while (local < logicalBytes && instructions < kInstructionBudget) {
+        uint64_t va = 0;
+        if (!CheckedAddressAdd(at, static_cast<uint64_t>(local), va)) {
+            local = logicalBytes;
+            break;
+        }
+        const uint64_t spanRemaining = remaining64 - static_cast<uint64_t>(local);
+        const size_t available = static_cast<size_t>(std::min<uint64_t>(
+            spanRemaining, static_cast<uint64_t>(bytes.size() - local)));
+        Instruction in;
+        if (!available || !dis->decodeOne(bytes.data() + local, available, va, in) ||
+            !in.length || in.length > available) {
+            local += std::min<size_t>(
+                logicalBytes - local, std::max<uint32_t>(1, dis->invalidDecodeWidth()));
+            ++instructions;
+            continue;
+        }
+
+        const std::string line = InstructionText(in);
+        const bool match = textSearchCi_
+            ? containsAsciiInsensitive(line, textSearchNeedle_.c_str())
+            : line.find(textSearchNeedle_) != std::string::npos;
+        if (match) {
+            textHits_.push_back(va);
+            bumpInvestigationSerial(investigationTextResultsSerial_);
+            if (textHits_.size() >= kHitCap) {
+                if (!currentTextSearch(ctx)) { retireTextSearch("Search owner changed while decoding memory."); return false; }
+                textSearchOffset_ += local + in.length;
+                textSearchDone_ += local + in.length;
+                textSearchActive_ = false;
+                textStatus_ = "4,000+ matches (result cap reached).";
+                return false;
+            }
+        }
+        local += in.length;
+        ++instructions;
+    }
+    textSearchOffset_ += local;
+    textSearchDone_ += local;
+    if (!currentTextSearch(ctx)) { retireTextSearch("Search owner changed while decoding memory."); return false; }
+    return true;
+}
+
+void BinaryViewTab::pumpTextSearch(AppContext& ctx) try {
+    if (!textSearchActive_ || !frameSnap_) return;
     constexpr size_t kInstructionBudget = 8192;
     constexpr size_t kLiveChunkBytes = 256u * 1024;
     constexpr size_t kDecodeLookahead = 16;
+    constexpr size_t kReadAttemptBudget = 4;
 
-    const DbgSnapshot& snap = *frameSnap_;
-    if (textHitsLive_) {
-        if (!snap.attached() || snap.pid != textSearchPid_ ||
-            snap.sessionGeneration != textSearchSessionGeneration_) {
-            textSearchActive_ = false;
-            textStatus_ = "Search cancelled because the debug session changed.";
-            return;
-        }
-    } else if (!ctx.staticBinary().loaded() ||
-               ctx.staticBinary().imageRevision() != textSearchImageRevision_ ||
-               investigationImageSerial_ != textSearchImageSerial_ ||
-               AnalysisIsaSignature(ctx.staticDecoderConfig()) != textSearchIsaSig_) {
-        textSearchActive_ = false;
-        textStatus_ = "Search cancelled because the image or decoder changed.";
-        return;
-    }
-
-    IDisassembler* dis = textHitsLive_ ? liveDecoder(ctx, snap.is32) : ctx.staticDisassembler();
-    if (!dis) {
-        textSearchActive_ = false;
-        textStatus_ = "Search cancelled because no decoder is available.";
-        return;
-    }
-
-    size_t instructions = 0;
-    while (instructions < kInstructionBudget && textSearchSpan_ < textSearchSpans_.size()) {
+    if (!currentTextSearch(ctx)) { retireTextSearch("Search cancelled because the document, decoder or debug session changed."); return; }
+    size_t instructions = 0, readAttempts = 0;
+    while (instructions < kInstructionBudget && readAttempts < kReadAttemptBudget && textSearchSpan_ < textSearchSpans_.size()) {
         const TextSearchSpan& span = textSearchSpans_[textSearchSpan_];
         if (textSearchOffset_ >= span.size) {
             ++textSearchSpan_; textSearchOffset_ = 0;
@@ -16974,24 +18408,19 @@ void BinaryViewTab::pumpTextSearch(AppContext& ctx) {
         const uint64_t remaining64 = span.size - textSearchOffset_;
         const uint8_t* data = nullptr;
         size_t decodeBytes = 0;
-        size_t logicalBytes = 0;
+        size_t logicalBytes = 0, requestBytes = 0;
 
         if (textHitsLive_) {
             logicalBytes = static_cast<size_t>(std::min<uint64_t>(remaining64, kLiveChunkBytes));
-            const size_t request = static_cast<size_t>(std::min<uint64_t>(
+            requestBytes = static_cast<size_t>(std::min<uint64_t>(
                 remaining64, static_cast<uint64_t>(logicalBytes) + kDecodeLookahead));
-            textSearchLiveBuffer_.resize(request);
-            const size_t got = ctx.debug.readMemoryMasked(
-                at, textSearchLiveBuffer_.data(), textSearchLiveBuffer_.size());
-            if (!got) {
-                textSearchOffset_ += logicalBytes;
-                textSearchDone_ += logicalBytes;
-                textSearchUnreadable_ += logicalBytes;
-                continue;
-            }
+            textSearchLiveBuffer_.resize(requestBytes);
+            ++readAttempts;
+            if (!currentTextSearch(ctx)) { retireTextSearch("Search owner changed before reading memory."); return; }
+            const size_t got = ctx.debug.readMemoryMasked(textSearchTarget_, RuntimeVA{at}, textSearchLiveBuffer_);
+            if (!currentTextSearch(ctx)) { retireTextSearch("Search owner changed while reading memory."); return; }
             data = textSearchLiveBuffer_.data();
             decodeBytes = got;
-            logicalBytes = std::min(logicalBytes, got);
         } else {
             size_t avail = 0;
             data = ctx.staticBinary().ptrFromVA(at, avail);
@@ -17001,48 +18430,10 @@ void BinaryViewTab::pumpTextSearch(AppContext& ctx) {
                 continue;
             }
             decodeBytes = static_cast<size_t>(std::min<uint64_t>(remaining64, avail));
-            logicalBytes = decodeBytes;
+            logicalBytes = requestBytes = decodeBytes;
         }
 
-        size_t local = 0;
-        while (local < logicalBytes && instructions < kInstructionBudget) {
-            uint64_t va = 0;
-            if (!CheckedAddressAdd(at, static_cast<uint64_t>(local), va)) {
-                local = logicalBytes;
-                break;
-            }
-            const uint64_t spanRemaining = remaining64 - static_cast<uint64_t>(local);
-            const size_t available = static_cast<size_t>(std::min<uint64_t>(
-                spanRemaining, static_cast<uint64_t>(decodeBytes - local)));
-            Instruction in;
-            if (!available || !dis->decodeOne(data + local, available, va, in) ||
-                !in.length || in.length > available) {
-                local += std::min<size_t>(
-                    logicalBytes - local, std::max<uint32_t>(1, dis->invalidDecodeWidth()));
-                ++instructions;
-                continue;
-            }
-
-            const std::string line = InstructionText(in);
-            const bool match = textSearchCi_
-                ? containsAsciiInsensitive(line, textSearchNeedle_.c_str())
-                : line.find(textSearchNeedle_) != std::string::npos;
-            if (match) {
-                textHits_.push_back(va);
-                bumpInvestigationSerial(investigationTextResultsSerial_);
-                if (textHits_.size() >= kHitCap) {
-                    textSearchOffset_ += local + in.length;
-                    textSearchDone_ += local + in.length;
-                    textSearchActive_ = false;
-                    textStatus_ = "4,000+ matches (result cap reached).";
-                    return;
-                }
-            }
-            local += in.length;
-            ++instructions;
-        }
-        textSearchOffset_ += local;
-        textSearchDone_ += local;
+        if (!consumeTextSearchChunk(ctx, {data, decodeBytes}, requestBytes, logicalBytes, instructions)) return;
     }
 
     if (textSearchSpan_ >= textSearchSpans_.size()) {
@@ -17064,6 +18455,8 @@ void BinaryViewTab::pumpTextSearch(AppContext& ctx) {
                   doneMiB, totalMiB, textHits_.size());
     textStatus_ = status;
     ctx.wantContinuousRedraw = true;
+} catch (const std::bad_alloc&) {
+    retireTextSearch("Search stopped because memory allocation failed; start a new search to retry.");
 }
 
 void BinaryViewTab::renderTextSearchPopup(AppContext& ctx) {
@@ -17088,9 +18481,15 @@ void BinaryViewTab::renderTextSearchPopup(AppContext& ctx) {
         }
     }
     pumpTextSearch(ctx);
+    if (textSearchDisassembler_ && !currentTextSearch(ctx))
+        retireTextSearch("Previous search results retired because the document, decoder or target changed.");
     if (!textStatus_.empty()) ImGui::TextDisabled("%s", textStatus_.c_str());
+    if (textSearchFailure_) ImGui::TextDisabled("%s", textSearchFailure_);
+    if (!textSearchMapWarning_.empty()) ImGui::TextWrapped("Incomplete search scope: %s", textSearchMapWarning_.c_str());
+    if (textSearchScopeLimited_) ImGui::TextWrapped("Executable scope was clipped to 64 MiB or protected ranges were skipped.");
+    if (textSearchPartialReads_) ImGui::TextDisabled("%llu partial memory read(s); only returned bytes were decoded.",
+        static_cast<unsigned long long>(textSearchPartialReads_));
 
-    const DbgSnapshot& snap = *frameSnap_;
     ImGui::BeginChild("tlist", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()), ImGuiChildFlags_Borders);
     ui::PushMono();
     // A completed live search can contain 4,000 hits. Clip before reading or
@@ -17098,26 +18497,39 @@ void BinaryViewTab::renderTextSearchPopup(AppContext& ctx) {
     // calls instead of thousands of calls every frame.
     ImGuiListClipper textClipper;
     textClipper.Begin((int)std::min<size_t>(textHits_.size(), INT_MAX));
-    while (textClipper.Step()) for (int hitIndex = textClipper.DisplayStart;
+    while (textClipper.Step() && currentTextSearch(ctx)) for (int hitIndex = textClipper.DisplayStart;
                                    hitIndex < textClipper.DisplayEnd; ++hitIndex) {
         const uint64_t a = textHits_[(size_t)hitIndex];
         ImGui::PushID((void*)(uintptr_t)a);
         uint8_t mem[16]; size_t got = 0;
-        if (textHitsLive_ && snap.attached()) got = ctx.debug.readMemoryMasked(a, mem, sizeof(mem));   // mask 0xCC so the label isn't int3
+        if (textHitsLive_) got = ctx.debug.readMemoryMasked(textSearchTarget_, RuntimeVA{a}, mem);
         else if (ctx.staticBinary().loaded()) {
             size_t av = 0; const uint8_t* p = ctx.staticBinary().ptrFromVA(a, av);
             if (p) { got = std::min(av, sizeof(mem)); std::memcpy(mem, p, got); }
         }
+        if (!currentTextSearch(ctx)) {
+            ImGui::PopID(); retireTextSearch("Search owner changed while reading a result label."); break;
+        }
         std::string txt; Instruction one;
-        IDisassembler* pdis = textHitsLive_ && snap.attached() ? liveDecoder(ctx, snap.is32) : ctx.staticDisassembler();   // debuggee bitness for the label
-        if (got && pdis && pdis->decodeOne(mem, got, a, one)) txt = InstructionText(one);
+        if (got && textSearchDisassembler_->decodeOne(mem, got, a, one) && one.length && one.length <= got) txt = InstructionText(one);
+        else txt = "unavailable";
+        if (!currentTextSearch(ctx)) {
+            ImGui::PopID(); retireTextSearch("Search owner changed while decoding a result label."); break;
+        }
         char lbl[220]; std::snprintf(lbl, sizeof(lbl), "0x%llX  %s", (unsigned long long)a, txt.c_str());
         // Hits are runtime VAs when the search ran against the debuggee -> show them in
         // the live view; otherwise they're file VAs for the static view. Both record history.
-        if (ImGui::Selectable(lbl)) { if (textHitsLive_) { mainView_ = 4; liveNavigate(a); } else gotoStatic(ctx, a); }
-        if (ImGui::BeginPopupContextItem("tm")) {
-            if (ImGui::MenuItem("Go to")) { if (textHitsLive_) { mainView_ = 4; liveNavigate(a); } else gotoStatic(ctx, a); }
-            if (ImGui::MenuItem("Copy address")) { char c[24]; std::snprintf(c, sizeof(c), "0x%llX", (unsigned long long)a); ImGui::SetClipboardText(c); }
+        if (ImGui::Selectable(lbl)) (void)navigateTextSearchHit(ctx, a, textSearchRequest_);
+        if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+            textSearchMenu_ = TextSearchMenu{textSearchRequest_, a}; ImGui::OpenPopup("tm");
+        }
+        if (ImGui::BeginPopup("tm")) {
+            if (textSearchMenu_) {
+                const auto opening = *textSearchMenu_;
+                if (ImGui::MenuItem("Go to", nullptr, false, opening.request == textSearchRequest_))
+                    (void)navigateTextSearchHit(ctx, opening.address, opening.request);
+                if (ImGui::MenuItem("Copy address")) { char c[24]; std::snprintf(c, sizeof(c), "0x%llX", (unsigned long long)opening.address); ImGui::SetClipboardText(c); }
+            } else ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
         }
         ImGui::PopID();
@@ -17173,7 +18585,7 @@ void BinaryViewTab::startXrefSearch(AppContext& ctx, uint64_t target,
         // UI). Collect the exec ranges here; LiveScanService decodes them with a
         // debuggee-bitness decoder (the file engine mis-decodes a 32-bit WOW64 target).
         std::vector<LiveRange> ranges;
-        const auto regionMap = ctx.debug.queryRegionsForSession(snap.pid, snap.sessionGeneration);
+        const auto regionMap = ctx.debug.queryRegions(DebugTargetIdentity{snap.pid, snap.sessionGeneration});
         std::string scopeWarning = regionMap.complete ? std::string{} :
             (regionMap.error.empty() ? "Region enumeration did not finish." : regionMap.error);
         for (const auto& rg : regionMap.regions) {
@@ -17193,7 +18605,9 @@ void BinaryViewTab::startXrefSearch(AppContext& ctx, uint64_t target,
         decoder.byteOrder = ByteOrder::Little; // Win32/WOW64/x64 live targets
         MemReader reader = [dbg = &ctx.debug, pid = snap.pid,
                             generation = snap.sessionGeneration](uint64_t va, void* out, size_t n) {
-            return dbg->readMemoryMaskedForSession(pid, generation, va, out, n);
+            if (!out && n) return size_t{0};
+            return dbg->readMemoryMasked(DebugTargetIdentity{pid, generation}, RuntimeVA{va},
+                std::span<uint8_t>{reinterpret_cast<uint8_t*>(out), n});
         };
         xrefScanning_ = true;
         xrefStatus_   = "scanning...";
@@ -17212,9 +18626,7 @@ void BinaryViewTab::startXrefSearch(AppContext& ctx, uint64_t target,
     if (!cache.matches(ctx.staticBinary(), xrefFileEpoch_) || !cache.xrefs ||
         xrefIndexSig_ != xrefSig(ctx) ||
         (cache.codeData && cache.xrefs->classificationScopeDigest != cache.codeData->scopeDigest)) {
-        ctx.staticAnalysis().requestBulk(&ctx.staticBinary(), ctx.staticDecoderConfig(), K_Xref,
-            guessNames_, xrefFileEpoch_, 0, 0, 0, false, {}, {}, 0,
-            projectOverridesSnapshot(ctx.staticProject()), projectPatchDigest(ctx.staticProject()));
+        ctx.staticAnalysis().requestAnalysis({.source = {.binary = &ctx.staticBinary(), .decoder = ctx.staticDecoderConfig(), .epoch = xrefFileEpoch_, .guessNames = guessNames_, .authority = projectOverridesSnapshot(ctx.staticProject()), .orderedPatchDigest = projectPatchDigest(ctx.staticProject())}, .passes = K_Xref});
         xrefStatus_ = "Building static reference index...";
     }
     updateStaticXrefSearch(ctx);
@@ -17279,7 +18691,9 @@ void BinaryViewTab::analyzeAllModules(AppContext& ctx) {
     const uint64_t activeBase = ctx.modules.active() ? ctx.modules.active()->base : 0;
     MemReader reader = [dbg = &ctx.debug, pid = snap.pid,
                         generation = snap.sessionGeneration](uint64_t va, void* out, size_t n) {
-        return dbg->readMemoryMaskedForSession(pid, generation, va, out, n);
+        if (!out && n) return size_t{0};
+        return dbg->readMemoryMasked(DebugTargetIdentity{pid, generation}, RuntimeVA{va},
+            std::span<uint8_t>{reinterpret_cast<uint8_t*>(out), n});
     };
     uint64_t e = ctx.livescan.epoch();
 
@@ -17331,8 +18745,8 @@ bool BinaryViewTab::followXrefSource(AppContext& ctx, size_t hitIndex) {
     const uint64_t address = sources[hitIndex];
     xrefSelectedSource_ = address;
     xrefSelectedValid_ = true;
-    if (xrefHitsLive_) liveNavigate(address);
-    else navigateToStaticView(address, DocumentView::Assembly);
+    if (xrefHitsLive_) return liveNavigate(RuntimeVA{address}, xrefLiveOwner_);
+    else navigateToStaticView(ds::ImageVA{address}, DocumentView::Assembly);
     return true;
 }
 
@@ -17432,8 +18846,8 @@ void BinaryViewTab::renderPinnedXrefs(AppContext& ctx) {
         if (xrefHitsLive_ && snap.attached()) {
             // Mask debugger INT3 bytes, but only within the session that owns
             // these runtime results.
-            got = ctx.debug.readMemoryMaskedForSession(
-                snap.pid, snap.sessionGeneration, a, mem, sizeof(mem));
+            got = ctx.debug.readMemoryMasked(DebugTargetIdentity{snap.pid, snap.sessionGeneration}, RuntimeVA{a},
+                std::span<uint8_t>{mem, sizeof(mem)});
         } else if (!xrefHitsLive_ && ctx.staticBinary().loaded()) {
             size_t av = 0; const uint8_t* p = ctx.staticBinary().ptrFromVA(a, av);
             if (p) { got = std::min(av, sizeof(mem)); std::memcpy(mem, p, got); }
@@ -17494,26 +18908,30 @@ uint64_t BinaryViewTab::xrefSig(AppContext& ctx) const {
 }
 
 bool BinaryViewTab::adoptStaticXrefResult(AppContext& ctx, const AnalysisResult& result) {
-    if (!result.xref || !ctx.staticBinary().loaded() ||
+    if (!result.has<XrefAnalysisOutput>() || !result.as<XrefAnalysisOutput>().xref || !ctx.staticBinary().loaded() ||
         result.epoch != ctx.staticAnalysis().epoch() ||
-        result.xrefImageRevision != ctx.staticBinary().imageRevision() ||
-        result.xrefDecoderSignature != AnalysisIsaSignature(ctx.staticDecoderConfig())) return false;
+        result.as<XrefAnalysisOutput>().xrefImageRevision != ctx.staticBinary().imageRevision() ||
+        result.as<XrefAnalysisOutput>().xrefDecoderSignature != AnalysisIsaSignature(ctx.staticDecoderConfig())) return false;
     const auto overrides = ctx.staticProject().analysisOverrides();
-    if (result.xrefOverrideDigest != DigestAnalysisOverrides(&overrides)) return false;
+    if (result.as<XrefAnalysisOutput>().xrefOverrideDigest != DigestAnalysisOverrides(&overrides)) return false;
     auto& cache = ctx.staticAnalysisCache();
     const bool cacheCurrent = cache.matches(ctx.staticBinary(), ctx.staticAnalysis().epoch());
-    if (result.codeData && (result.codeData->imageRevision != result.xrefImageRevision ||
-        result.codeData->scopeDigest != result.xref->classificationScopeDigest)) return false;
+    if (result.classification() && (result.classification()->imageRevision != result.as<XrefAnalysisOutput>().xrefImageRevision ||
+        result.classification()->scopeDigest != result.as<XrefAnalysisOutput>().xref->classificationScopeDigest)) return false;
     if (cacheCurrent && cache.codeData && cache.codeData->scopeDigest &&
-        cache.codeData->scopeDigest != result.xref->classificationScopeDigest) return false;
+        cache.codeData->scopeDigest != result.as<XrefAnalysisOutput>().xref->classificationScopeDigest) return false;
     if (!cacheCurrent) {
         cache.clear();
         cache.imageRevision = ctx.staticBinary().imageRevision();
         cache.analysisEpoch = ctx.staticAnalysis().epoch();
     }
-    if (result.codeData) cache.codeData = result.codeData;
-    cache.xrefs = result.xref;
-    xrefIndex_ = *result.xref;
+    if (result.classification()) {
+        cache.codeData = result.classification();
+        cache.codeDataProvenance = {result.as<XrefAnalysisOutput>().xrefDecoderSignature, result.as<XrefAnalysisOutput>().xrefOverrideDigest, true};
+    }
+    cache.xrefs = result.as<XrefAnalysisOutput>().xref;
+    cache.xrefProvenance = {result.as<XrefAnalysisOutput>().xrefDecoderSignature, result.as<XrefAnalysisOutput>().xrefOverrideDigest, true};
+    xrefIndex_ = *result.as<XrefAnalysisOutput>().xref;
     xrefIndexSig_ = xrefSig(ctx);
     xrefRequestedSig_ = xrefIndexSig_;
     bumpInvestigationSerial(investigationXrefSerial_);
@@ -17529,10 +18947,7 @@ bool BinaryViewTab::ensureXrefReady(AppContext& ctx) {
     uint64_t sig = xrefSig(ctx);
     if (sig == xrefIndexSig_) return true; // zero references is a valid result
     if (xrefRequestedSig_ != sig && ctx.staticBinary().loaded() && ctx.staticDisassembler()) {
-        ctx.staticAnalysis().requestBulk(&ctx.staticBinary(), ctx.staticDecoderConfig(), K_Xref,
-                                 guessNames_, ctx.staticAnalysis().epoch(), 0, 0, 0, false,
-                                 {}, {}, 0, projectOverridesSnapshot(ctx.staticProject()),
-                                 projectPatchDigest(ctx.staticProject()));
+        ctx.staticAnalysis().requestAnalysis({.source = {.binary = &ctx.staticBinary(), .decoder = ctx.staticDecoderConfig(), .epoch = ctx.staticAnalysis().epoch(), .guessNames = guessNames_, .authority = projectOverridesSnapshot(ctx.staticProject()), .orderedPatchDigest = projectPatchDigest(ctx.staticProject())}, .passes = K_Xref});
         xrefRequestedSig_ = sig;
     }
     return false;
@@ -17621,7 +19036,7 @@ void BinaryViewTab::renderXrefsTab(AppContext& ctx) {
             std::snprintf(lbl, sizeof(lbl), "0x%llX  %-26.26s  in %s", (unsigned long long)a, line.c_str(), sym.c_str());
         else
             std::snprintf(lbl, sizeof(lbl), "0x%llX  %s", (unsigned long long)a, line.c_str());
-        if (ImGui::Selectable(lbl)) gotoStatic(ctx, a);
+        if (ImGui::Selectable(lbl)) gotoStatic(ctx, ds::ImageVA{a});
         if (ImGui::BeginPopupContextItem("xtm")) {
             if (ImGui::MenuItem("Copy address")) { char c[24]; std::snprintf(c, sizeof(c), "0x%llX", (unsigned long long)a); ImGui::SetClipboardText(c); }
             ImGui::EndPopup();
@@ -17690,171 +19105,205 @@ void BinaryViewTab::renderXrefsTab(AppContext& ctx) {
     ImGui::EndChild();
 }
 
-// Structured pseudo-C for one function, mirroring the static Pseudocode view's
-// pipeline (CFG -> dominator structuring -> named call targets). Used by the
-// analysis export; the on-screen view keeps its own cached path.
-std::string BinaryViewTab::decompileFunctionText(AppContext& ctx, uint64_t fnStart, uint32_t fnSize) {
-    if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) return std::string();
-    const Func* function = funcContaining(fnStart);
-    std::vector<CFGCodeChunk> chunks = functionCFGChunks(
-        ctx.staticBinary(), fnStart, fnSize, function ? function->chunks
-                                                     : std::vector<FunctionChunk>{});
-    auto jt = [this, &ctx](const Instruction& in) { return resolveJumpTable(ctx, in); };
-    ControlFlowGraph g = BuildCFG(chunks, *ctx.staticDisassembler(), 2000, jt,
-                                  [&](uint64_t target) { return isNoreturnTarget(ctx, target); },
-                                  [&ctx](const Instruction& in, uint64_t& target) {
-                                      return ctx.staticBinary().resolveInstructionTarget(in, target);
-                                  });
-    DecompileOptions opt;
-    opt.nameFor    = [this, &ctx](uint64_t a) -> std::string { return symbolFor(ctx, a); };
-    opt.dataRefFor = [this, &ctx](uint64_t a) -> std::string { return dataRefToken(ctx, a, /*live=*/false); };
-    opt.target     = DecompileTargetForBinary(
-        ctx.staticBinary(), ctx.staticArch(),
-        projectFunctionCallingConvention(ctx.staticProject(), fnStart));
-    opt.signature  = guessSignature(ctx, fnStart, fnSize);
-    DecompResult result = DecompileWithMap(g, opt);
-    if (function && function->ownershipTruncated) {
-        result.complete = false;
-        if (!result.incompleteReason.empty()) result.incompleteReason += "; ";
-        result.incompleteReason += "function ownership discovery was truncated";
-    }
-    if (!result.complete)
-        result.text.insert(0, "// WARNING: incomplete decompilation: " +
-                              result.incompleteReason + "\n");
-    return result.text;
+StaticDecompileOwner BinaryViewTab::staticDecompileOwner(const AppContext& ctx) const {
+    return {ctx.staticDocumentId(),ctx.staticImageGeneration(),ctx.staticBinary().imageRevision(),
+            ctx.staticAnalysis().epoch(),ctx.staticDecoderConfig(),&ctx.staticBinary()};
 }
 
 void BinaryViewTab::requestFunctionDecompile(AppContext& ctx, uint64_t fnStart,
                                              uint32_t fnSize, size_t availableBytes,
                                              bool boundedRange) {
-    // Reuse one immutable snapshot across navigation. Rebuilding all function names
-    // for every clicked function made decompile requests O(all functions) on the UI
-    // thread; these generations change exactly when the snapshot can become stale.
-    if (!decompNamesSnapshot_ || !decompNoreturnSnapshot_ ||
-        decompNamesFunctionsGen_ != functionsGen_
-        || decompNamesNamesGen_ != namesGen_) {
-        auto names = std::make_shared<DecompileNameMap>();
-        names->reserve(importMap_.size() + functions_.size() + names_.size());
-        for (const auto& [va, name] : importMap_)
-            if (!name.empty()) (*names)[va] = name;
-        for (const Func& f : functions_)
-            if (!f.name.empty()) (*names)[f.address] = f.name;
-        // Analyst names are authoritative, including an address that discovery did
-        // not find and explicit overrides of an import/function.
-        for (const auto& [va, name] : names_)
-            if (!name.empty()) (*names)[va] = name;
-        auto noreturnTargets = std::make_shared<std::vector<uint64_t>>();
-        noreturnTargets->reserve(functions_.size());
-        for (const Func& function : functions_)
-            if (function.noreturnValid && function.noreturn)
-                noreturnTargets->push_back(function.address);
-        std::sort(noreturnTargets->begin(), noreturnTargets->end());
-        noreturnTargets->erase(std::unique(noreturnTargets->begin(), noreturnTargets->end()),
-                               noreturnTargets->end());
-        decompNamesSnapshot_ = std::move(names);
-        decompNoreturnSnapshot_ = std::move(noreturnTargets);
-        decompNamesFunctionsGen_ = functionsGen_;
-        decompNamesNamesGen_ = namesGen_;
+    try {
+        refreshTypeAnnotations(ctx);
+        staticDecompile_.synchronize(staticDecompileOwner(ctx));
+        if (!staticDecompile_.captureNames(functionsGen_,namesGen_,[&](auto& builder) {
+            for(const auto& [va,name]:importMap_)builder.add(va,name);
+            for(const auto& function:functions_) {
+                builder.add(function.address,function.name);
+                if(function.noreturnValid&&function.noreturn)builder.noreturn(function.address);
+            }
+            for(const auto& [va,name]:typeGlobalNames_)builder.add(va,name);
+            for(const auto& [va,name]:staticFunctionNames_)builder.add(va,name);
+            for(const auto& [va,name]:names_)builder.add(va,name);
+        })) {retireStaticDecompileDisplay();return;}
+        const size_t span=static_cast<size_t>((std::min)(uint64_t(fnSize ? (std::min)({availableBytes,size_t(fnSize),size_t{16384}})
+            : (std::min)(availableBytes,size_t{4096})),UINT64_MAX-fnStart));
+        if(!span){staticDecompile_.fail(StaticDecompileState::Unowned);retireStaticDecompileDisplay();return;}
+        StaticDecompileScope scope;
+        scope.owner=staticDecompileOwner(ctx);scope.generation=staticDecompile_.generation();
+        scope.function=fnStart;scope.end=fnStart+span;scope.bounded=boundedRange;
+        scope.boundedGeneration=boundedRange?staticDecompile_.boundedGeneration():0;
+        scope.representation=selectedDecompileRepresentation(decompRepresentation_);
+        if(!boundedRange)for(const auto& function:functions_)if(function.address==fnStart){
+            scope.chunks=function.chunks;scope.ownershipTruncated=function.ownershipTruncated;break;
+        }
+        if(scope.chunks.empty())scope.chunks.push_back({fnStart,static_cast<uint32_t>(span)});
+        if(staticDecompile_.matchesSelection(scope)||staticDecompile_.terminalFor(scope)) {
+            decompPending_=staticDecompile_.pending();publishStaticDecompileDisplay();return;
+        }
+        const auto prototype=guessPrototype(ctx,fnStart,fnSize);
+        DecompileAnalysisRequest request{
+            .source={.binary=&ctx.staticBinary(),.decoder=ctx.staticDecoderConfig(),
+                .epoch=ctx.staticAnalysis().epoch(),.guessNames=guessNames_,
+                .authority=projectOverridesSnapshot(ctx.staticProject()),
+                .orderedPatchDigest=projectPatchDigest(ctx.staticProject()),
+                .noreturnTargets=staticDecompile_.noreturnTargets()},
+            .inputs={.names=staticDecompile_.names(),.prototype=prototype,
+                .bindings=staticDecompile_.metadata().bindings,
+                .typeRegistry=decompTypesSnapshot_}};
+        retireStaticDecompileDisplay();decompVA_=fnStart;
+        (void)staticDecompile_.request(std::move(scope),std::move(request),[&](auto value){ctx.staticAnalysis().requestDecompile(std::move(value));});
+        decompPending_=staticDecompile_.pending();publishStaticDecompileDisplay();
+    } catch(...) {
+        staticDecompile_.fail();retireStaticDecompileDisplay();decompVA_=fnStart;
+        decompPublicationStatus_=staticDecompile_.diagnostic();
     }
-
-    // regionHi is the exclusive end. Respect the discovered extent exactly (the
-    // worker must not add another look-ahead), cap huge/unknown regions, and avoid
-    // both fnSize+16 and address-space overflow.
-    size_t span = fnSize ? std::min<size_t>(availableBytes, std::min<size_t>(fnSize, 16384))
-                         : std::min<size_t>(availableBytes, 4096);
-    span = (size_t)std::min<uint64_t>((uint64_t)span,
-                                      std::numeric_limits<uint64_t>::max() - fnStart);
-    if (!span) {
-        DecompResult unavailable = incompleteDecompileResult(
-            "function extent is empty or crosses the address-space limit",
-            DecompileDiagnosticKind::MissingChunk);
-        applyDecompLang(unavailable);
-        decompPending_ = false;
-        return;
-    }
-    const uint64_t end = fnStart + (uint64_t)span;
-    std::shared_ptr<const std::vector<FunctionChunk>> chunks;
-    bool ownershipTruncated = false;
-    for (const Func& function : functions_) {
-        if (function.address != fnStart) continue;
-        auto owned = std::make_shared<std::vector<FunctionChunk>>(function.chunks);
-        if (owned->empty()) owned->push_back({fnStart, static_cast<uint32_t>(span)});
-        chunks = std::move(owned);
-        ownershipTruncated = function.ownershipTruncated;
-        break;
-    }
-    if (!chunks)
-        chunks = std::make_shared<const std::vector<FunctionChunk>>(
-            std::vector<FunctionChunk>{{fnStart, static_cast<uint32_t>(span)}});
-    ctx.staticAnalysis().requestBulk(&ctx.staticBinary(), ctx.staticDecoderConfig(), K_Decompile,
-                             guessNames_, ctx.staticAnalysis().epoch(), 0, fnStart, end, true,
-                             decompNamesSnapshot_, guessSignature(ctx, fnStart, fnSize),
-                             decompScopeContext(boundedRange),
-                             projectOverridesSnapshot(ctx.staticProject()),
-                             projectPatchDigest(ctx.staticProject()),
-                             std::move(chunks), ownershipTruncated,
-                             decompNoreturnSnapshot_);
 }
 
-// File > Export Analysis: gather annotations + decompiled named functions and write
-// a Markdown / HTML report via the App's save dialog.
-void BinaryViewTab::exportAnalysis(AppContext& ctx) {
-    if (!ctx.staticBinary().loaded()) { exportStatus_ = "Load a binary first."; openExportPopup_ = true; return; }
+void BinaryViewTab::publishStaticDecompileDisplay() {
+    const auto current=staticDecompile_.current();
+    if(!current||staticDecompile_.state()!=StaticDecompileState::Ready)return;
+    if(current==decompProjected_&&pseudoLang_==decompProjectedLanguage_)return;
+    try {
+        applyDecompLang(current->result);
+        decompProjected_=current;decompProjectedLanguage_=pseudoLang_;
+        decompVA_=current->scope.function;decompValid_=true;decompPending_=false;decompPublicationStatus_="";
+    } catch(...) {
+        // The accepted canonical result stays owned for a later display retry.
+        // No stale text/token/hover authority survives a failed projection.
+        retireStaticDecompileDisplay();
+        decompProjected_=current;decompProjectedLanguage_=pseudoLang_;
+        decompPublicationStatus_="Display preparation failed; the accepted result is retained for retry.";
+    }
+}
 
-    ReportInput in;
+// File > Export Analysis: snapshot annotations and named-function ownership on
+// the UI thread, then let the per-document export worker perform every decode,
+// render, write, flush, and atomic destination replacement step.
+void BinaryViewTab::exportAnalysis(AppContext& ctx) {
+    codeExportStatus_.clear();
+    reportOmittedFunctions_ = 0;
+    if (!ctx.staticBinary().loaded()) {
+        codeExportFormat_ = CodeExportFormat::MarkdownReport;
+        codeExportStatus_ = "Load a binary first.";
+        openCodeExportPopup_ = true;
+        return;
+    }
+    if (ctx.staticCodeExport().pending()) {
+        codeExportStarted_ = true;
+        openCodeExportPopup_ = true;
+        return;
+    }
+    codeExportFormat_ = CodeExportFormat::MarkdownReport;
+
+    ReportInput report;
     {   // title = binary file name
         const std::string& path = ctx.staticBinary().path();
         size_t s = path.find_last_of("/\\");
-        in.title = (s == std::string::npos) ? path : path.substr(s + 1);
+        report.title = (s == std::string::npos) ? path : path.substr(s + 1);
     }
-    { char h[20]; std::snprintf(h, sizeof(h), "%016llX", (unsigned long long)ctx.staticBinary().contentHash()); in.hashHex = h; }
-    in.arch          = ctx.staticProject().arch;
-    in.engine        = ctx.staticProject().engine;
-    in.functionCount = (int)functions_.size();
-    in.stringCount   = (int)strings_.size();
+    std::string base = report.title;
+    if (size_t dot = base.find_last_of('.'); dot != std::string::npos)
+        base.resize(dot);
+    std::string path;
+    std::string dialogError;
+    bool html = false;
+    if (!ctx.selectAnalysisExportPath(base, path, html, dialogError)) {
+        if (!dialogError.empty()) {
+            codeExportStatus_ = std::move(dialogError);
+            openCodeExportPopup_ = true;
+        }
+        return;
+    }
 
-    for (const auto& kv : names_)    in.renames.push_back({ kv.first, kv.second });
-    for (const auto& kv : comments_) in.comments.push_back({ kv.first, kv.second });
-    std::sort(in.renames.begin(),  in.renames.end());
-    std::sort(in.comments.begin(), in.comments.end());
-    for (const auto& b : bookmarks_) in.bookmarks.push_back({ b.address, b.label });
-    std::sort(in.bookmarks.begin(), in.bookmarks.end());
-    in.notes = notes_;
+    CodeExportRequest request;
+    request.binary = &ctx.staticBinary();
+    const DecoderConfig decoder = ctx.staticDecoderConfig();
+    request.engine = decoder.engine;
+    request.arch = decoder.arch;
+    request.byteOrder = decoder.byteOrder;
+    request.decoderFeatures = decoder.features;
+    request.outputPath = std::move(path);
+    request.sourceName = report.title;
+    request.format = html ? CodeExportFormat::HtmlReport
+                          : CodeExportFormat::MarkdownReport;
+    request.scope = CodeExportScope::WholeProgram;
+    request.expectedImageRevision = ctx.staticBinary().imageRevision();
+    codeExportFormat_ = request.format;
 
-    // Decompile the analyst's named functions (cap keeps a large rename set fast).
+    { char h[20]; std::snprintf(h, sizeof(h), "%016llX",
+          static_cast<unsigned long long>(ctx.staticBinary().contentHash()));
+      report.hashHex = h; }
+    report.arch          = ctx.staticProject().arch;
+    report.engine        = ctx.staticProject().engine;
+    report.functionCount = static_cast<int>((std::min<size_t>)(
+        functions_.size(), static_cast<size_t>(INT_MAX)));
+    report.stringCount   = static_cast<int>((std::min<size_t>)(
+        strings_.size(), static_cast<size_t>(INT_MAX)));
+
+    for (const auto& kv : names_)    report.renames.push_back({ kv.first, kv.second });
+    for (const auto& kv : comments_) report.comments.push_back({ kv.first, kv.second });
+    std::sort(report.renames.begin(),  report.renames.end());
+    std::sort(report.comments.begin(), report.comments.end());
+    for (const auto& b : bookmarks_) report.bookmarks.push_back({ b.address, b.label });
+    std::sort(report.bookmarks.begin(), report.bookmarks.end());
+    report.notes = notes_;
+
+    // Bound report cost while retaining exact non-contiguous ownership. Unlike
+    // the old synchronous path, no decoder work occurs in this loop.
     const size_t kFnCap = 300;
-    size_t skipped = 0;
-    for (const auto& f : functions_) {
-        auto nm = names_.find(f.address);
-        if (nm == names_.end()) continue;                       // only user-named functions
-        if (in.functions.size() >= kFnCap) { ++skipped; continue; }
-        ReportFunction rf;
-        rf.address    = f.address;
-        rf.name       = nm->second;
-        rf.signature  = guessSignature(ctx, f.address, f.size);
-        rf.pseudocode = decompileFunctionText(ctx, f.address, f.size);
-        in.functions.push_back(std::move(rf));
+    for (const Func& f : functions_) {
+        const auto named = names_.find(f.address);
+        if (named == names_.end() || named->second.empty()) continue;
+        if (request.functions.size() >= kFnCap) {
+            ++reportOmittedFunctions_;
+            continue;
+        }
+        CodeExportFunction function;
+        function.address = f.address;
+        function.size = f.size;
+        function.name = named->second;
+        function.prototype = f.parsedPrototype;
+        if (!function.prototype) function.signature = f.prototype;
+        function.callingConvention = f.callingConvention;
+        function.chunks = f.chunks;
+        function.ownershipTruncated = f.ownershipTruncated;
+        function.seedKind = f.seedKind;
+        function.boundaryConfidence = f.boundaryConfidence;
+        function.noreturnValid = f.noreturnValid;
+        function.noreturn = f.noreturn;
+        request.functions.push_back(std::move(function));
     }
+    for (const auto& [va, name] : importMap_)
+        if (!name.empty()) request.names[va] = name;
+    for (const Func& f : functions_)
+        if (!f.name.empty()) request.names[f.address] = f.name;
+    for (const auto& [va, name] : names_)
+        if (!name.empty()) request.names[va] = name;
+    request.comments = comments_;
+    request.report = std::move(report);
 
-    std::string md   = RenderReportMarkdown(in);
-    std::string html = RenderReportHtml(in);
-
-    std::string base = in.title;
-    if (size_t dot = base.find_last_of('.'); dot != std::string::npos) base = base.substr(0, dot);
-
-    std::string msg;
-    bool ok = ctx.exportAnalysisFile(base, md, html, msg);
-    if (msg.empty()) return;   // dialog cancelled -> no popup
-    if (ok && skipped) msg += "  (" + std::to_string(skipped) + " named function(s) beyond the cap were omitted)";
-    exportStatus_ = msg;
-    openExportPopup_ = true;
+    if (!ctx.staticCodeExport().request(std::move(request))) {
+        codeExportStatus_ = "Could not queue the analysis report.";
+        openCodeExportPopup_ = true;
+        return;
+    }
+    codeExportStarted_ = true;
+    openCodeExportPopup_ = true;
 }
 
-// Prepare the Save ASM / Save C modal. A function-list context menu supplies an
+// Prepare the Save ASM / Pseudocode modal. A function-list context menu supplies an
 // exact target; the File menu captures the function under the current cursor while
 // still defaulting to whole-program scope.
 void BinaryViewTab::openCodeExport(AppContext& ctx, CodeExportFormat format,
                                    bool explicitFunction, uint64_t functionVA) {
+    if (ctx.staticCodeExport().pending()) {
+        // Reopen the actual active job without relabelling it as the newly
+        // requested format; one per-document worker owns code and reports.
+        codeExportStarted_ = true;
+        openCodeExportPopup_ = true;
+        return;
+    }
     codeExportFormat_ = format;
     codeExportStatus_.clear();
 
@@ -17869,17 +19318,16 @@ void BinaryViewTab::openCodeExport(AppContext& ctx, CodeExportFormat format,
         if (cursorLive_)
             targetExact = exactLiveToStaticVA(ctx, cursorVA_, target);
         fn = targetExact ? funcContaining(target) : nullptr;
-        // funcContaining intentionally means greatest start <= address. For export,
-        // reject a cursor that is demonstrably beyond the discovered extent.
-        if (fn && fn->size && (target < fn->address || target - fn->address >= fn->size)) fn = nullptr;
+        // funcContaining validates the exact owned chunk collection, including
+        // distant cold chunks. Do not re-reject a valid cold-chunk cursor against
+        // the legacy contiguous address/size envelope.
     }
 
     codeExportHasFunction_ = fn != nullptr;
     codeExportFunctionVA_ = fn ? fn->address : 0;
     codeExportScope_ = explicitFunction && fn
                      ? CodeExportScope::Function : CodeExportScope::WholeProgram;
-    if (ctx.staticCodeExport().pending()) codeExportStarted_ = true; // reopen the active job's progress
-    else                          codeExportStarted_ = false;
+    codeExportStarted_ = false;
     openCodeExportPopup_ = true;
 }
 
@@ -17901,12 +19349,13 @@ void BinaryViewTab::startCodeExport(AppContext& ctx) {
         codeExportStatus_ = "No analyzed function is selected.";
         return;
     }
-    if (codeExportFormat_ == CodeExportFormat::C && !ArchIsX86_32Or64(ctx.staticArch())) {
-        codeExportStatus_ = "C export currently requires an x86 or x64 target; use Save ASM for this architecture.";
+    if (codeExportFormat_ == CodeExportFormat::Pseudocode &&
+        !ArchSupportsDecompiler(ctx.staticArch())) {
+        codeExportStatus_ = "Pseudocode export is unavailable for this target; use Save ASM instead.";
         return;
     }
-    if (codeExportFormat_ == CodeExportFormat::C && functions_.empty()) {
-        codeExportStatus_ = "Function discovery is still running; wait for the Functions list before exporting C.";
+    if (codeExportFormat_ == CodeExportFormat::Pseudocode && functions_.empty()) {
+        codeExportStatus_ = "Function discovery is still running; wait for the Functions list before exporting pseudocode.";
         return;
     }
 
@@ -17929,13 +19378,15 @@ void BinaryViewTab::startCodeExport(AppContext& ctx) {
 
     req.functions.reserve(functions_.size());
     for (const Func& f : functions_) {
-        auto named = names_.find(f.address);
-        const std::string& display = named != names_.end() && !named->second.empty()
-                                   ? named->second : f.name;
+        const std::string display = functionDisplayName(f.address, f.name);
         CodeExportFunction function;
         function.address = f.address;
         function.size = f.size;
         function.name = display;
+        // Snapshot already-parsed analyst/symbol metadata only. Inference and
+        // every decoder read remain worker-owned for whole-program exports.
+        function.prototype = f.parsedPrototype;
+        if (!function.prototype) function.signature = f.prototype;
         function.chunks = f.chunks;
         function.ownershipTruncated = f.ownershipTruncated;
         function.seedKind = f.seedKind;
@@ -17945,10 +19396,14 @@ void BinaryViewTab::startCodeExport(AppContext& ctx) {
         function.noreturn = f.noreturn;
         req.functions.push_back(std::move(function));
     }
-    // Base imports, discovered/guessed functions, then analyst names as the
-    // authoritative final layer (matching CodeExportRequest's snapshot contract).
+    // Base imports, discovered/guessed functions, exact PDB records, then
+    // analyst names as the authoritative final layer.
     for (const auto& [va, name] : importMap_) if (!name.empty()) req.names[va] = name;
     for (const CodeExportFunction& f : req.functions) if (!f.name.empty()) req.names[f.address] = f.name;
+    req.typeRegistry = ctx.staticProject().typeRegistry;
+    for (const auto& application : req.typeRegistry.applications)
+        req.names[application.address] = application.name;
+    for (const auto& [va, name] : staticFunctionNames_) if (!name.empty()) req.names[va] = name;
     for (const auto& [va, name] : names_)     if (!name.empty()) req.names[va] = name;
     req.comments = comments_;
 
@@ -17964,10 +19419,16 @@ void BinaryViewTab::startCodeExport(AppContext& ctx) {
         }
         stem += "_" + exportFilePart(fnName);
     }
-    if (codeExportFormat_ == CodeExportFormat::C && codeExportCStyle_ == CodeExportCStyle::Readable)
+    if (codeExportFormat_ == CodeExportFormat::Pseudocode &&
+        codeExportCStyle_ == CodeExportCStyle::Readable)
         stem += "_readable";
+    else if (codeExportFormat_ == CodeExportFormat::Pseudocode &&
+             codeExportCStyle_ == CodeExportCStyle::Python)
+        stem += "_python";
     stem = exportFilePart(stem);
-    const std::string defaultName = stem + (codeExportFormat_ == CodeExportFormat::Assembly ? ".asm" : ".c");
+    const std::string defaultName = stem +
+        (codeExportFormat_ == CodeExportFormat::Assembly ? ".asm" :
+         codeExportCStyle_ == CodeExportCStyle::Python ? ".py" : ".c");
 
     std::string path, err;
     if (!ctx.selectCodeExportPath(defaultName, codeExportFormat_, path, err)) {
@@ -17984,6 +19445,10 @@ void BinaryViewTab::startCodeExport(AppContext& ctx) {
 }
 
 void BinaryViewTab::renderCodeExportPopup(AppContext& ctx) {
+    const auto isReportFormat = [](CodeExportFormat format) {
+        return format == CodeExportFormat::MarkdownReport ||
+               format == CodeExportFormat::HtmlReport;
+    };
     CodeExportResult completed;
     if (ctx.staticCodeExport().tryTakeResult(completed)) {
         codeExportStarted_ = false;
@@ -17993,22 +19458,33 @@ void BinaryViewTab::renderCodeExportPopup(AppContext& ctx) {
                 codeExportStatus_ = "Exported " + std::to_string(completed.bytesWritten) + " bytes to " + completed.path;
             else if (completed.cancelled)
                 codeExportStatus_ = "Export cancelled; the destination was left unchanged.";
+            else if (completed.imageInvalidated)
+                codeExportStatus_ = "Export stopped because the binary image changed; the destination was left unchanged.";
             else
                 codeExportStatus_ = "Code export failed.";
         }
+        if (completed.success && isReportFormat(codeExportFormat_) &&
+            reportOmittedFunctions_) {
+            codeExportStatus_ += " (" + std::to_string(reportOmittedFunctions_) +
+                " additional named function(s) were omitted by the 300-function report bound.)";
+        }
         openCodeExportPopup_ = true;
     }
+    const bool reportExport = isReportFormat(codeExportFormat_);
+    const char* popupTitle = reportExport
+        ? "Export Analysis###code_export_modal"
+        : "Save ASM / Pseudocode###code_export_modal";
     if (openCodeExportPopup_) {
-        ImGui::OpenPopup("Save ASM / Save C");
+        ImGui::OpenPopup(popupTitle);
         openCodeExportPopup_ = false;
     }
     ImGui::SetNextWindowSize(ImVec2(570.0f * theme::UiScale(), 0), ImGuiCond_Appearing);
-    if (!ImGui::BeginPopupModal("Save ASM / Save C", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    if (!ImGui::BeginPopupModal(popupTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
 
     if (ctx.staticCodeExport().pending()) {
         CodeExportProgress p = ctx.staticCodeExport().progress();
         ImGui::TextColored(theme::col::accent(), "%s", CodeExportPhaseName(p.phase));
-        if (p.phase == CodeExportPhase::Decompiling)
+        if (p.phase == CodeExportPhase::Decompiling && p.total)
             ImGui::TextDisabled("Function 0x%llX", (unsigned long long)p.functionVA);
         const float frac = p.total ? std::min(1.0f, (float)p.current / (float)p.total) : -1.0f;
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram, theme::col::accent());
@@ -18027,9 +19503,13 @@ void BinaryViewTab::renderCodeExportPopup(AppContext& ctx) {
         if (p.bytesWritten)
             ImGui::TextDisabled("%llu bytes staged", (unsigned long long)p.bytesWritten);
         ImGui::Separator();
-        if (ImGui::Button("Cancel export", ImVec2(140.0f * theme::UiScale(), 0))) {
-            ctx.staticCodeExport().cancel();
-            codeExportStatus_ = "Cancelling...";
+        if (p.phase == CodeExportPhase::Finalizing) {
+            ImGui::TextDisabled("Atomic file installation is in progress and cannot be cancelled.");
+        } else {
+            if (ImGui::Button("Cancel export", ImVec2(140.0f * theme::UiScale(), 0))) {
+                ctx.staticCodeExport().cancel();
+                codeExportStatus_ = "Cancelling...";
+            }
         }
         ImGui::EndPopup();
         return;
@@ -18047,16 +19527,32 @@ void BinaryViewTab::renderCodeExportPopup(AppContext& ctx) {
     if (!codeExportStatus_.empty()) {
         ImGui::TextWrapped("%s", codeExportStatus_.c_str());
         ImGui::Separator();
-        if (ImGui::Button("Export another...", ImVec2(150.0f * theme::UiScale(), 0)))
-            codeExportStatus_.clear();
+        if (ImGui::Button("Export another...", ImVec2(150.0f * theme::UiScale(), 0))) {
+            if (reportExport) {
+                ctx.requestedExportAnalysis = true;
+                ImGui::CloseCurrentPopup();
+            } else {
+                codeExportStatus_.clear();
+            }
+        }
         ImGui::SameLine();
         if (ImGui::Button("Close", ImVec2(110.0f * theme::UiScale(), 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
         return;
     }
 
+    if (reportExport) {
+        ImGui::TextDisabled("Choose Export Analysis again to select a report destination.");
+        ImGui::Separator();
+        if (ImGui::Button("Close", ImVec2(110.0f * theme::UiScale(), 0)))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
     ImGui::TextColored(theme::col::accent(), "%s",
-                       codeExportFormat_ == CodeExportFormat::Assembly ? "Assembly export" : "C export");
+                       codeExportFormat_ == CodeExportFormat::Assembly
+                           ? "Assembly export" : "Pseudocode export");
     ImGui::TextWrapped("Generation, decompilation, and file writing run on a dedicated worker. The destination is replaced only after a complete export.");
     ImGui::SeparatorText("Scope");
     if (ImGui::RadioButton("Whole program", codeExportScope_ == CodeExportScope::WholeProgram))
@@ -18069,18 +19565,22 @@ void BinaryViewTab::renderCodeExportPopup(AppContext& ctx) {
     if (codeExportHasFunction_) {
         std::string n;
         for (const Func& f : functions_) if (f.address == codeExportFunctionVA_) {
-            auto it = names_.find(f.address); n = it != names_.end() ? it->second : f.name; break;
+            n = functionDisplayName(f.address, f.name); break;
         }
         ImGui::TextDisabled("Current: 0x%llX  %s", (unsigned long long)codeExportFunctionVA_, n.c_str());
     } else {
         ImGui::TextDisabled("No analyzed function under the cursor; choose one from a Functions list for per-function export.");
     }
 
-    if (codeExportFormat_ == CodeExportFormat::C) {
-        ImGui::SeparatorText("C output");
-        if (ImGui::RadioButton("Readable pseudocode", codeExportCStyle_ == CodeExportCStyle::Readable))
+    if (codeExportFormat_ == CodeExportFormat::Pseudocode) {
+        ImGui::SeparatorText("Pseudocode output");
+        if (ImGui::RadioButton("Readable C-like", codeExportCStyle_ == CodeExportCStyle::Readable))
             codeExportCStyle_ = CodeExportCStyle::Readable;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Preserves the decompiler's most readable display form; not promised to compile.");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Python-style", codeExportCStyle_ == CodeExportCStyle::Python))
+            codeExportCStyle_ = CodeExportCStyle::Python;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Source-oriented Python pseudocode with explicit approximation semantics.");
         ImGui::SameLine();
         if (ImGui::RadioButton("Self-contained compilable C", codeExportCStyle_ == CodeExportCStyle::Compilable))
             codeExportCStyle_ = CodeExportCStyle::Compilable;
@@ -18088,10 +19588,10 @@ void BinaryViewTab::renderCodeExportPopup(AppContext& ctx) {
     }
 
     ImGui::Separator();
-    const bool unsupportedC = codeExportFormat_ == CodeExportFormat::C &&
+    const bool unsupportedC = codeExportFormat_ == CodeExportFormat::Pseudocode &&
                               codeExportCStyle_ == CodeExportCStyle::Compilable &&
                               !ArchIsX86_32Or64(ctx.staticArch());
-    const bool noCFunctions = codeExportFormat_ == CodeExportFormat::C && functions_.empty();
+    const bool noCFunctions = codeExportFormat_ == CodeExportFormat::Pseudocode && functions_.empty();
     const bool noTarget = codeExportScope_ == CodeExportScope::Function && !codeExportHasFunction_;
     ImGui::BeginDisabled(unsupportedC || noCFunctions || noTarget);
     if (ImGui::Button("Choose path and export...", ImVec2(210.0f * theme::UiScale(), 0)))
@@ -18100,20 +19600,173 @@ void BinaryViewTab::renderCodeExportPopup(AppContext& ctx) {
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(110.0f * theme::UiScale(), 0))) ImGui::CloseCurrentPopup();
     if (unsupportedC) ImGui::TextColored(theme::col::warn(), "Compilable C is x86/x64-only; readable pseudocode and assembly export remain available.");
-    if (noCFunctions) ImGui::TextColored(theme::col::warn(), "Waiting for background function discovery before C export.");
+    if (noCFunctions) ImGui::TextColored(theme::col::warn(), "Waiting for background function discovery before pseudocode export.");
     ImGui::EndPopup();
 }
 
-void BinaryViewTab::renderPseudocode(AppContext& ctx) {
-    if (!ArchSupportsDecompiler(ctx.staticArch())) {
-        ImGui::TextColored(theme::col::warn(), "Pseudocode is unavailable for %s.", ArchName(ctx.staticArch()));
-        ImGui::TextWrapped("The current decompiler models x86/x64 registers, stack frames, and ABIs. Assembly, Hex, CFG, Call Graph, strings, imports, xrefs, and patch bytes remain available.");
+bool BinaryViewTab::prepareStaticDecompileView(AppContext& ctx) {
+    staticDecompile_.synchronize(staticDecompileOwner(ctx));
+    if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) { ImGui::TextDisabled("No binary loaded."); return false; }
+    const bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
+    const uint64_t fileCursorVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
+    if (!fileCursorValid) { ImGui::TextDisabled("Place the cursor inside mapped code."); return false; }
+    if (functionsDirty_ || staticDecompile_.waitingForOwnership()) {
+        ImGui::TextDisabled("Function ownership is invalidated; waiting for fresh analysis before decompiling.");
+        return false;
+    }
+
+    // Decompile the function enclosing the cursor (so we structure a whole fn,
+    // not just the window under the cursor). Cached until the function changes.
+    uint64_t fnStart = fileCursorVA;
+    uint32_t fnSize  = 0;
+    const Func* best = staticDecompile_.hasOwnership() ? funcContaining(fileCursorVA) : nullptr;
+    if (best) { fnStart = best->address; fnSize = best->size; }
+
+    if(staticDecompile_.state()==StaticDecompileState::Failed||staticDecompile_.state()==StaticDecompileState::Overloaded) {
+        ImGui::TextWrapped("%s",staticDecompile_.diagnostic());return false;
+    }
+    refreshDecompileBindings(ctx, fnStart);
+    if(staticDecompile_.state()==StaticDecompileState::Failed||staticDecompile_.state()==StaticDecompileState::Overloaded) {
+        ImGui::TextWrapped("%s",staticDecompile_.diagnostic());return false;
+    }
+
+    const bool bounded=staticDecompile_.boundedAuthorized(fileCursorVA,best!=nullptr);
+    if (!best && !bounded) {
+        retireStaticDecompileDisplay();
+        ImGui::TextColored(theme::col::warn(), "No analyzed function owns 0x%llX.",
+                           static_cast<unsigned long long>(fileCursorVA));
+        ImGui::TextWrapped("A whole function provides the control-flow context needed for honest pseudocode. Analyze or define the function first, or explicitly request a capped 4 KiB range from this address.");
+        if (!ImGui::Button("Decompile bounded range anyway")) return false;
+        staticDecompile_.authorizeBounded(fileCursorVA);
+    }
+
+    size_t avail = 0;
+    const uint8_t* p = ctx.staticBinary().ptrFromVA(fnStart, avail);
+    std::string scopeName;
+    if (best) {
+        scopeName = functionDisplayName(best->address, best->name);
+        if (scopeName.empty()) scopeName = symbolFor(ctx, best->address);
+    } else {
+        char boundedName[48];
+        std::snprintf(boundedName, sizeof(boundedName), "bounded_0x%llX",
+                      static_cast<unsigned long long>(fnStart));
+        scopeName = boundedName;
+    }
+    const uint32_t boundedSize = best ? fnSize : static_cast<uint32_t>(
+        std::min<size_t>(avail, 4096));
+    renderStaticDecompileScope(scopeName.c_str(), fnStart, boundedSize,
+                               best ? &best->chunks : nullptr,
+                               best && best->ownershipTruncated,
+                               best ? best->seedKind : FunctionSeedKind::Analyst,
+                               best ? best->boundaryConfidence
+                                    : FunctionBoundaryConfidence::Heuristic,
+                               !best);
+    if (best) renderFunctionNameEvidence(ctx, fnStart);
+
+    staticDecompile_.boundedAuthorized(fileCursorVA,best!=nullptr);
+    if(!p) {
+        retireStaticDecompileDisplay();staticDecompile_.fail(StaticDecompileState::Unowned);
+        ImGui::TextDisabled("Cursor address is not mapped to file data.");return false;
+    }
+    requestFunctionDecompile(ctx,fnStart,fnSize,avail,!best);
+    if(!decompPending_&&!decompValid_) {
+        ImGui::TextWrapped("%s",*decompPublicationStatus_?decompPublicationStatus_:staticDecompile_.diagnostic());
+        if(staticDecompile_.state()==StaticDecompileState::Ready&&ImGui::Button("Retry display")) {
+            decompProjected_.reset();publishStaticDecompileDisplay();
+        }
+        return false;
+    }
+    return true;
+}
+
+void BinaryViewTab::renderFunctionNameEvidence(AppContext& ctx, uint64_t functionVA) {
+    if (!pseudoEvidence_ || functionsDirty_ || staticDecompile_.waitingForOwnership() ||
+        !staticDecompile_.hasOwnership()) return;
+    const Func* function = funcContaining(functionVA);
+    if (!function || function->address != functionVA) return;
+    if (!ImGui::CollapsingHeader("Behavior evidence")) return;
+    const auto found = nameEvidence_.find(functionVA);
+    if (found == nameEvidence_.end()) {
+        ImGui::TextWrapped("No naming observations are available for this function. Guess collects evidence for anonymous functions during analysis; existing symbols and analyst names retain their authority.");
         return;
     }
-    if (functionsDirty_ && !decompOwnershipPending_) {
+    const NameEvidenceReport& report = found->second;
+    const bool inferred = function->guessed && annName(ctx, functionVA).empty();
+    if (inferred) {
+        ImGui::TextColored(theme::col::warn(), "Inferred role: %s (%s confidence)",
+                           function->name.c_str(), NameConfidenceLabel(report.confidence));
+        const auto reason = guessReason_.find(functionVA);
+        if (reason != guessReason_.end()) ImGui::TextWrapped("%s", reason->second.c_str());
+    } else {
+        ImGui::TextDisabled("Observed behavior; the current name is not a naming inference.");
+    }
+    ImGui::TextWrapped("FILE analysis: %u decoded instructions; %s. These observations describe possible behavior, not an observed execution.",
+                       report.sampledInstructionCount,
+                       report.bodySampled ? "partial body; additional behavior is unknown"
+                                          : "bounded entry-reachable body");
+    if (report.evidenceTruncated)
+        ImGui::TextColored(theme::col::warn(), "Evidence list capped; some observations or text were omitted.");
+    if (report.observations.empty()) {
+        ImGui::TextDisabled("No supported behavior observation was recovered in this scope.");
+        return;
+    }
+    const float height = std::min(6.0f, static_cast<float>(report.observations.size() + 1)) *
+                         ImGui::GetTextLineHeightWithSpacing() + 10.0f * theme::UiScale();
+    if (ui::BeginDataTable("##name_evidence", 3,
+            ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
+            ImVec2(0, height))) {
+        ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthFixed, 112.0f * theme::UiScale());
+        ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 110.0f * theme::UiScale());
+        ImGui::TableSetupColumn("Observation");
+        ImGui::TableHeadersRow();
+        for (size_t i = 0; i < report.observations.size(); ++i) {
+            const auto& observation = report.observations[i];
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            if (observation.instructionVAValid) {
+                char address[32];
+                std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(observation.instructionVA));
+                if (ImGui::Selectable(address))
+                    navigateToStaticView(ImageVA{observation.instructionVA}, DocumentView::Assembly);
+                ui::ItemTooltip("Open the supporting instruction in FILE Assembly.");
+            } else ImGui::TextDisabled("metadata");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(NameEvidenceKindLabel(observation.kind));
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(observation.text.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(480.0f * theme::UiScale());
+                ImGui::TextUnformatted(observation.text.c_str());
+                ImGui::Text("Observation confidence: %s", NameConfidenceLabel(observation.confidence));
+                if (observation.relatedVAValid)
+                    ImGui::Text("Related FILE address: 0x%llX", static_cast<unsigned long long>(observation.relatedVA));
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            ImGui::PopID();
+        }
+        ui::EndDataTable();
+    }
+}
+
+void BinaryViewTab::renderPseudocode(AppContext& ctx) {
+    renderBehaviorSearchContext(ctx);
+    const bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
+    const uint64_t fileCursorVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
+    observeDecompSourceSelection(fileCursorVA, fileCursorValid);
+    if (decompPseudoLastFrame_ < ImGui::GetFrameCount() - 1)
+        requestDecompSourceScroll(fileCursorVA, fileCursorValid);
+    decompPseudoLastFrame_ = ImGui::GetFrameCount();
+    if (!ArchSupportsDecompiler(ctx.staticArch())) {
+        ImGui::TextColored(theme::col::warn(), "Pseudocode is unavailable for %s.", ArchName(ctx.staticArch()));
+        ImGui::TextWrapped("Use the target's native instruction and explanation views; Assembly, Hex, CFG, Call Graph, strings, imports, xrefs, and patch bytes remain available.");
+        return;
+    }
+    if (functionsDirty_ && !staticDecompile_.waitingForOwnership()) {
         retireStaticDecompilation();
-        decompOwnershipPending_ = true;
-        decompOwnershipValid_ = false;
+        staticDecompile_.ownershipPending();
     }
     panelPopToggle(&pseudoPoppedOut_, "pseudo"); ImGui::SameLine();
     ImGui::TextDisabled("Pseudocode");
@@ -18122,111 +19775,36 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
         ImGui::SetNextItemWidth(110.0f * theme::UiScale());
         const char* kLangs[] = { "Pseudo-C", "Python" };
         if (ImGui::Combo("##pseudolang", &pseudoLang_, kLangs, 2)) {
-            const bool bounded = !decompOwnershipValid_ || funcContaining(decompVA_) == nullptr;
-            const DecompResult* hit = decompValid_
-                ? decompLruGet(decompVA_, decompScopeContext(bounded)) : nullptr;
-            if (hit) applyDecompLang(*hit);
-            else { decompValid_ = false; decompPending_ = false; } // force a refresh, including VA 0
+            publishStaticDecompileDisplay();
         }
     }
+    if (renderDecompileRepresentationPicker("##pseudolevel", decompRepresentation_))
+        retireStaticDecompilation();
+    renderDecompileGuidedControls(ctx);
+    renderBeautifyControl();
+    renderPseudocodeEvidenceControl();
     if (pseudoLang_ == 1) renderPythonApproximationBadge();
     ImGui::SameLine();
     if (ImGui::SmallButton("Refresh")) {
-        decompValid_ = false; decompPending_ = false; decompLru_.clear();
+        // Retire the visible/LRU state and advance the request generation so a
+        // completion from work started before this click cannot be adopted.
+        // The next request additionally bypasses AnalysisService's process-wide
+        // derived-result cache and replaces that entry with a genuine recompute.
+        retireStaticDecompilation();
+        staticDecompile_.refresh();
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Copy") && !decompText_.empty()) ImGui::SetClipboardText(decompText_.c_str());
+    ui::SameLineIfFits(150.0f * theme::UiScale());
+    ImGui::BeginDisabled(!fileCursorValid || !decompValid_);
+    if (ImGui::SmallButton("Jump to selected code"))
+        requestDecompSourceScroll(fileCursorVA, fileCursorValid);
+    ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("(?)");
     ui::ItemTooltip("Structured if/else and while recovery; goto fallback for irreducible flow. Click a line to show its source instruction in the listing.");
     ImGui::Separator();
-    if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) { ImGui::TextDisabled("No binary loaded."); return; }
-    const bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
-    const uint64_t fileCursorVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
-    if (!fileCursorValid) { ImGui::TextDisabled("Place the cursor inside mapped code."); return; }
-    if (functionsDirty_ || decompOwnershipPending_) {
-        ImGui::TextDisabled("Function ownership is invalidated; waiting for fresh analysis before decompiling.");
-        return;
-    }
-
-    // Decompile the function enclosing the cursor (so we structure a whole fn,
-    // not just the window under the cursor). Cached until the function changes.
-    uint64_t fnStart = fileCursorVA;
-    uint32_t fnSize  = 0;
-    const Func* best = decompOwnershipValid_ ? funcContaining(fileCursorVA) : nullptr;
-    if (best) { fnStart = best->address; fnSize = best->size; }
-
-    if (decompBoundedRangeValid_ && decompBoundedRangeVA_ != fileCursorVA)
-        decompBoundedRangeValid_ = false;
-    if (best && decompBoundedRangeValid_) {
-        // Ownership changed while this exact address still displayed an explicitly
-        // bounded approximation. Never relabel that output as the discovered function.
-        decompBoundedRangeValid_ = false;
-        decompValid_ = false;
-        decompPending_ = false;
-        setDecompContent(std::string(), {});
-    }
-    if (!best && !decompBoundedRangeValid_) {
-        if (decompValid_ || decompPending_ || !decompText_.empty() || !decompDiagnostics_.empty()) {
-            decompValid_ = false;
-            decompPending_ = false;
-            setDecompContent(std::string(), {});
-        }
-        ImGui::TextColored(theme::col::warn(),
-                           "No analyzed function owns 0x%llX.",
-                           static_cast<unsigned long long>(fileCursorVA));
-        ImGui::TextWrapped("A whole function provides the control-flow context needed for honest pseudocode. Analyze or define the function first, or explicitly request a capped 4 KiB range from this address.");
-        if (!ImGui::Button("Decompile bounded range anyway")) return;
-        decompBoundedRangeVA_ = fileCursorVA;
-        decompBoundedRangeValid_ = true;
-        decompValid_ = false;
-        decompPending_ = false;
-    }
-
-    size_t avail = 0;
-    const uint8_t* p = ctx.staticBinary().ptrFromVA(fnStart, avail);
-    std::string scopeName;
-    if (best) {
-        scopeName = annName(ctx, best->address);
-        if (scopeName.empty()) scopeName = best->name;
-        if (scopeName.empty()) scopeName = symbolFor(ctx, best->address);
-    } else {
-        char boundedName[48];
-        std::snprintf(boundedName, sizeof(boundedName), "bounded_0x%llX",
-                      static_cast<unsigned long long>(fnStart));
-        scopeName = boundedName;
-    }
-    const uint32_t boundedSize = best ? fnSize : static_cast<uint32_t>(
-        std::min<size_t>(avail, 4096));
-    renderStaticDecompileScope(scopeName.c_str(), fnStart, boundedSize,
-                               best ? &best->chunks : nullptr,
-                               best && best->ownershipTruncated,
-                               best ? best->seedKind : FunctionSeedKind::Analyst,
-                               best ? best->boundaryConfidence
-                                    : FunctionBoundaryConfidence::Heuristic,
-                               !best);
-
-    if (!decompValid_ || fnStart != decompVA_) {
-        decompVA_ = fnStart;
-        decompValid_ = true;
-        if (!p) {
-            DecompResult unavailable = incompleteDecompileResult(
-                "cursor address is not mapped to file data",
-                DecompileDiagnosticKind::MissingChunk);
-            applyDecompLang(unavailable); // Python mode receives a '# ...' comment
-            decompPending_ = false;
-        } else if (const DecompResult* hit = decompLruGet(
-                       fnStart, decompScopeContext(!best))) {
-            applyDecompLang(*hit);   // already decompiled recently — instant
-            decompPending_ = false;
-        } else {
-            // Decompile off the render thread (K_Decompile); the result lands in the
-            // bulk-drain loop. Show a placeholder until then so the UI never freezes.
-            setDecompContent(std::string(), {});
-            decompPending_ = true;
-            requestFunctionDecompile(ctx, fnStart, fnSize, avail, !best);
-        }
-    }
+    if (!prepareStaticDecompileView(ctx)) return;
 
     if (decompPending_ && decompText_.empty()) {
         ImGui::TextDisabled("Decompiling\xE2\x80\xA6 (running on the analysis worker)");
@@ -18238,68 +19816,19 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
                                                            : decompIncompleteReason_.c_str());
     }
     renderDecompileDiagnostics(decompDiagnostics_);
+    renderBehaviorSummary(ctx);
 
-    // Per-line list (clipper) with click-to-navigate: lines carrying a source VA
-    // (DecompResult::lineVA) jump the cursor/listing there; synthetic lines (header,
-    // braces, decls) don't react. The old InputTextMultiline free selection is
-    // replaced by the Copy button + per-line context menu.
     ui::PushMono();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
-    ImGui::BeginChild("decomp", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("decomp", ImVec2(0, 0), ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_HorizontalScrollbar);
     ImGui::PopStyleColor();
-    ImGuiListClipper clip;
-    clip.Begin((int)decompLines_.size(), ImGui::GetTextLineHeightWithSpacing());
-    while (clip.Step()) {
-        for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
-            const SourceOrigin origin = (size_t)i < decompLineOrigins_.size()
-                                      ? decompLineOrigins_[i] : SourceOrigin{};
-            const uint64_t va = origin.va;
-            ImGui::PushID(i);
-            const bool current = origin.valid && fileCursorValid && va == fileCursorVA;
-            const std::string& ln = decompLines_[i];
-            // Whole-line syntax tint (cheap, theme-routed): comments muted,
-            // the function header in call color, goto labels in amber.
-            size_t fc = ln.find_first_not_of(' ');
-            ImVec4 lcol = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-            if (fc != std::string::npos) {
-                if (ln.compare(fc, 2, "//") == 0 || ln[fc] == '#')          lcol = theme::col::muted();
-                else if (i == 0 || ln.compare(fc, 4, "def ") == 0)          lcol = theme::col::call();
-                else if (ln.compare(fc, 4, "loc_") == 0)                    lcol = theme::col::warn();
-            }
-            if (current) {   // soft accent glow behind the statement synced to the listing
-                ImVec2 cp = ImGui::GetCursorScreenPos();
-                ImVec4 gc = theme::col::accent();
-                drawGlowRect(ImGui::GetWindowDrawList(), cp.x, cp.x + ImGui::GetContentRegionAvail().x,
-                             cp.y, cp.y + ImGui::GetTextLineHeight(),
-                             ImGui::GetColorU32(ImVec4(gc.x, gc.y, gc.z, 1.0f)), 0.35f + 0.25f * slowPulse());
-            }
-            ImGui::PushStyleColor(ImGuiCol_Text, lcol);
-            if (ImGui::Selectable(ln.empty() ? " " : ln.c_str(), current,
-                                  ImGuiSelectableFlags_AllowDoubleClick)) {
-                if (origin.valid) gotoStatic(ctx, va); // VA zero is a valid source address
-            }
-            ImGui::PopStyleColor();
-            if (origin.valid && ImGui::IsItemHovered())
-                ImGui::SetTooltip("0x%llX  (%s origin; click to show in listing)",
-                                  (unsigned long long)va,
-                                  origin.granularity == SourceOriginGranularity::Instruction
-                                      ? "instruction" : "basic-block");
-            if (ImGui::BeginPopupContextItem("##declinectx")) {
-                if (ImGui::MenuItem("Copy line")) ImGui::SetClipboardText(decompLines_[i].c_str());
-                if (origin.valid && ImGui::MenuItem("Show in listing")) gotoStatic(ctx, va);
-                renderContextActionMenu(ctx, contextActionTarget(ctx, va, false, origin.valid,
-                    origin.granularity == SourceOriginGranularity::Instruction));
-                ImGui::EndPopup();
-            }
-            ImGui::PopID();
-        }
-    }
-    clip.End();
+    renderDecompileSource(ctx, false);
     ImGui::EndChild();
     ui::PopMono();
 }
 
-// Decompiler view (main view 6): the SAME structured-decompile output as the
+// Pseudocode split view (main view 1): the SAME structured-decompile output as the
 // Pseudocode view, shown side-by-side with a compact synced disassembly pane for
 // the same function. Both panes share decompVA_/decompLines_/decompLineVA_ and the
 // LRU+worker request flow (identical to renderPseudocode) — they render the function
@@ -18307,15 +19836,21 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
 // pseudo line (carrying a source VA) cross-highlights the matching asm row and vice
 // versa via decompHoverVA_; clicking either navigates the main listing.
 void BinaryViewTab::renderDecompiler(AppContext& ctx) {
+    renderBehaviorSearchContext(ctx);
+    const bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
+    const uint64_t fileCursorVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
+    observeDecompSourceSelection(fileCursorVA, fileCursorValid);
+    if (decompSplitLastFrame_ < ImGui::GetFrameCount() - 1)
+        requestDecompSourceScroll(fileCursorVA, fileCursorValid);
+    decompSplitLastFrame_ = ImGui::GetFrameCount();
     if (!ArchSupportsDecompiler(ctx.staticArch())) {
         ImGui::TextColored(theme::col::warn(), "Decompiler is unavailable for %s.", ArchName(ctx.staticArch()));
-        ImGui::TextWrapped("This view is intentionally gated because its lifter and ABI recovery are x86/x64-only. Use Assembly and CFG for this architecture.");
+        ImGui::TextWrapped("Use the target's native instruction and explanation views for this architecture.");
         return;
     }
-    if (functionsDirty_ && !decompOwnershipPending_) {
+    if (functionsDirty_ && !staticDecompile_.waitingForOwnership()) {
         retireStaticDecompilation();
-        decompOwnershipPending_ = true;
-        decompOwnershipValid_ = false;
+        staticDecompile_.ownershipPending();
     }
     panelPopToggle(&pseudoPoppedOut_, "pseudo"); ImGui::SameLine();
     ImGui::TextDisabled("Pseudocode");
@@ -18324,107 +19859,29 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
         ImGui::SetNextItemWidth(110.0f * theme::UiScale());
         const char* kLangs[] = { "Pseudo-C", "Python" };
         if (ImGui::Combo("##declang", &pseudoLang_, kLangs, 2)) {
-            const bool bounded = !decompOwnershipValid_ || funcContaining(decompVA_) == nullptr;
-            const DecompResult* hit = decompValid_
-                ? decompLruGet(decompVA_, decompScopeContext(bounded)) : nullptr;
-            if (hit) applyDecompLang(*hit);
-            else { decompValid_ = false; decompPending_ = false; }
+            publishStaticDecompileDisplay();
         }
     }
+    if (renderDecompileRepresentationPicker("##declevel", decompRepresentation_))
+        retireStaticDecompilation();
+    renderDecompileGuidedControls(ctx);
+    renderBeautifyControl();
+    renderPseudocodeEvidenceControl();
     if (pseudoLang_ == 1) renderPythonApproximationBadge();
     ImGui::SameLine();
     if (ImGui::SmallButton("Refresh")) {
-        decompValid_ = false; decompPending_ = false; decompLru_.clear();
+        retireStaticDecompilation();
+        staticDecompile_.refresh();
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Copy") && !decompText_.empty()) ImGui::SetClipboardText(decompText_.c_str());
+    ui::SameLineIfFits(150.0f * theme::UiScale());
+    ImGui::BeginDisabled(!fileCursorValid || !decompValid_);
+    if (ImGui::SmallButton("Jump to selected code"))
+        requestDecompSourceScroll(fileCursorVA, fileCursorValid);
+    ImGui::EndDisabled();
     ImGui::Separator();
-    if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) { ImGui::TextDisabled("No binary loaded."); return; }
-    const bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
-    const uint64_t fileCursorVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
-    if (!fileCursorValid) { ImGui::TextDisabled("Place the cursor inside mapped code."); return; }
-    if (functionsDirty_ || decompOwnershipPending_) {
-        ImGui::TextDisabled("Function ownership is invalidated; waiting for fresh analysis before decompiling.");
-        return;
-    }
-
-    // Decompile the function enclosing the cursor — IDENTICAL request flow to the
-    // Pseudocode view (decompVA_ keyed; off-thread K_Decompile; LRU-cached). Kept in
-    // sync here so switching between the two views never re-decompiles.
-    uint64_t fnStart = fileCursorVA;
-    uint32_t fnSize  = 0;
-    const Func* best = decompOwnershipValid_ ? funcContaining(fileCursorVA) : nullptr;
-    if (best) { fnStart = best->address; fnSize = best->size; }
-
-    if (decompBoundedRangeValid_ && decompBoundedRangeVA_ != fileCursorVA)
-        decompBoundedRangeValid_ = false;
-    if (best && decompBoundedRangeValid_) {
-        // See renderPseudocode: the same VA changing from explicit range to owned
-        // function is a different decompilation scope, even though its start matches.
-        decompBoundedRangeValid_ = false;
-        decompValid_ = false;
-        decompPending_ = false;
-        setDecompContent(std::string(), {});
-    }
-    if (!best && !decompBoundedRangeValid_) {
-        if (decompValid_ || decompPending_ || !decompText_.empty() || !decompDiagnostics_.empty()) {
-            decompValid_ = false;
-            decompPending_ = false;
-            setDecompContent(std::string(), {});
-        }
-        ImGui::TextColored(theme::col::warn(),
-                           "No analyzed function owns 0x%llX.",
-                           static_cast<unsigned long long>(fileCursorVA));
-        ImGui::TextWrapped("A whole function provides the control-flow context needed for honest pseudocode. Analyze or define the function first, or explicitly request a capped 4 KiB range from this address.");
-        if (!ImGui::Button("Decompile bounded range anyway")) return;
-        decompBoundedRangeVA_ = fileCursorVA;
-        decompBoundedRangeValid_ = true;
-        decompValid_ = false;
-        decompPending_ = false;
-    }
-
-    size_t avail = 0;
-    const uint8_t* p = ctx.staticBinary().ptrFromVA(fnStart, avail);
-    std::string scopeName;
-    if (best) {
-        scopeName = annName(ctx, best->address);
-        if (scopeName.empty()) scopeName = best->name;
-        if (scopeName.empty()) scopeName = symbolFor(ctx, best->address);
-    } else {
-        char boundedName[48];
-        std::snprintf(boundedName, sizeof(boundedName), "bounded_0x%llX",
-                      static_cast<unsigned long long>(fnStart));
-        scopeName = boundedName;
-    }
-    const uint32_t boundedSize = best ? fnSize : static_cast<uint32_t>(
-        std::min<size_t>(avail, 4096));
-    renderStaticDecompileScope(scopeName.c_str(), fnStart, boundedSize,
-                               best ? &best->chunks : nullptr,
-                               best && best->ownershipTruncated,
-                               best ? best->seedKind : FunctionSeedKind::Analyst,
-                               best ? best->boundaryConfidence
-                                    : FunctionBoundaryConfidence::Heuristic,
-                               !best);
-
-    if (!decompValid_ || fnStart != decompVA_) {
-        decompVA_ = fnStart;
-        decompValid_ = true;
-        if (!p) {
-            DecompResult unavailable = incompleteDecompileResult(
-                "cursor address is not mapped to file data",
-                DecompileDiagnosticKind::MissingChunk);
-            applyDecompLang(unavailable);
-            decompPending_ = false;
-        } else if (const DecompResult* hit = decompLruGet(
-                       fnStart, decompScopeContext(!best))) {
-            applyDecompLang(*hit);
-            decompPending_ = false;
-        } else {
-            setDecompContent(std::string(), {});
-            decompPending_ = true;
-            requestFunctionDecompile(ctx, fnStart, fnSize, avail, !best);
-        }
-    }
+    if (!prepareStaticDecompileView(ctx)) return;
 
     if (decompPending_ && decompText_.empty()) {
         ImGui::TextDisabled("Decompiling\xE2\x80\xA6 (running on the analysis worker)");
@@ -18436,10 +19893,9 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
                                                            : decompIncompleteReason_.c_str());
     }
     renderDecompileDiagnostics(decompDiagnostics_);
+    renderBehaviorSummary(ctx);
 
     const float kS = theme::UiScale();
-    uint64_t hoverThisFrame = 0;
-    bool hoverThisFrameValid = false;
     const float splitWidth = 6.0f * kS;
     const float availableWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     const float minPane = std::min(200.0f * kS, std::max(1.0f, (availableWidth - splitWidth) * 0.35f));
@@ -18456,63 +19912,7 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     ImGui::BeginChild("##decleft", ImVec2(visibleSplitWidth, 0), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_HorizontalScrollbar);
     ImGui::PopStyleColor();
-    {
-        ImGuiListClipper clip;
-        clip.Begin((int)decompLines_.size(), ImGui::GetTextLineHeightWithSpacing());
-        while (clip.Step()) {
-            for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
-                const SourceOrigin origin = (size_t)i < decompLineOrigins_.size()
-                                          ? decompLineOrigins_[i] : SourceOrigin{};
-                const uint64_t va = origin.va;
-                ImGui::PushID(i);
-                const std::string& ln = decompLines_[i];
-                const bool current = origin.valid && fileCursorValid && va == fileCursorVA;
-                const bool synced  = origin.valid && decompHoverValid_ && va == decompHoverVA_;
-                // Whole-line syntax tint (wf-pline): comments muted, header in call, labels amber.
-                size_t fc = ln.find_first_not_of(' ');
-                ImVec4 lcol = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-                if (fc != std::string::npos) {
-                    if (ln.compare(fc, 2, "//") == 0 || ln[fc] == '#')   lcol = theme::col::muted();
-                    else if (i == 0 || ln.compare(fc, 4, "def ") == 0)   lcol = theme::col::call();
-                    else if (ln.compare(fc, 4, "loc_") == 0)             lcol = theme::col::warn();
-                }
-                // wf-ln line-number gutter (muted), then the source line.
-                ImGui::TextColored(theme::col::muted(), "%4d", i + 1);
-                ImGui::SameLine(0, 10.0f * kS);
-                if (current || synced) {
-                    ImVec2 cp = ImGui::GetCursorScreenPos();
-                    ImVec4 gc = current ? theme::col::accent() : theme::col::jump();
-                    drawGlowRect(ImGui::GetWindowDrawList(), cp.x, cp.x + ImGui::GetContentRegionAvail().x,
-                                 cp.y, cp.y + ImGui::GetTextLineHeight(),
-                                 ImGui::GetColorU32(ImVec4(gc.x, gc.y, gc.z, 1.0f)),
-                                 current ? 0.35f + 0.25f * slowPulse() : 0.30f);
-                }
-                ImGui::PushStyleColor(ImGuiCol_Text, lcol);
-                if (ImGui::Selectable(ln.empty() ? " " : ln.c_str(), current,
-                                      ImGuiSelectableFlags_AllowDoubleClick)) {
-                    if (origin.valid) gotoStatic(ctx, va);
-                }
-                ImGui::PopStyleColor();
-                if (origin.valid && ImGui::IsItemHovered()) {
-                    hoverThisFrame = va;
-                    hoverThisFrameValid = true;
-                    ImGui::SetTooltip("0x%llX  (%s origin; click to show in listing)",
-                                      (unsigned long long)va,
-                                      origin.granularity == SourceOriginGranularity::Instruction
-                                          ? "instruction" : "basic-block");
-                }
-                if (ImGui::BeginPopupContextItem("##decline")) {
-                    if (ImGui::MenuItem("Copy line")) ImGui::SetClipboardText(decompLines_[i].c_str());
-                    if (origin.valid && ImGui::MenuItem("Show in listing")) gotoStatic(ctx, va);
-                    renderContextActionMenu(ctx, contextActionTarget(ctx, va, false, origin.valid,
-                        origin.granularity == SourceOriginGranularity::Instruction));
-                    ImGui::EndPopup();
-                }
-                ImGui::PopID();
-            }
-        }
-        clip.End();
-    }
+    renderDecompileSource(ctx, true);
     ImGui::EndChild();
     ui::PopMono();
 
@@ -18526,66 +19926,8 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     ImGui::BeginChild("##decright", ImVec2(0, 0), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_HorizontalScrollbar);
     ImGui::PopStyleColor();
-    {
-        uint64_t lo = decompVA_;
-        uint32_t sz = fnSize ? fnSize : 0;
-        size_t avail = 0;
-        const uint8_t* base = ctx.staticBinary().ptrFromVA(lo, avail);
-        if (!base) {
-            ImGui::TextDisabled("Function bytes are not mapped.");
-        } else {
-            size_t win = sz ? std::min<size_t>(avail, std::min<uint32_t>(sz + 16u, 16384u))
-                            : std::min<size_t>(avail, 4096);
-            ImGui::TextColored(theme::col::muted(), "0x%llX \xE2\x80\x93 0x%llX",
-                               (unsigned long long)lo, (unsigned long long)(lo + win));
-            ImGui::Separator();
-            ui::PushMono();
-            ImGui::BeginChild("##decasm", ImVec2(0, 0), ImGuiChildFlags_None,
-                              ImGuiWindowFlags_HorizontalScrollbar);
-            uint64_t va = lo;
-            size_t off = 0;
-            int guard = 0;
-            while (off < win && guard++ < 20000) {
-                Instruction in;
-                if (!ctx.staticDisassembler()->decodeOne(base + off, win - off, va, in) || in.length == 0) {
-                    ImGui::TextColored(theme::col::muted(), "%llX  db ??", (unsigned long long)va);
-                    ++off; ++va; continue;
-                }
-                ImGui::PushID((int)off);
-                const bool current = fileCursorValid && va == fileCursorVA;
-                const bool synced  = decompHoverValid_ && va == decompHoverVA_;
-                if (current || synced) {
-                    ImVec2 cp = ImGui::GetCursorScreenPos();
-                    ImVec4 gc = current ? theme::col::accent() : theme::col::jump();
-                    drawGlowRect(ImGui::GetWindowDrawList(), cp.x, cp.x + ImGui::GetContentRegionAvail().x,
-                                 cp.y, cp.y + ImGui::GetTextLineHeight(),
-                                 ImGui::GetColorU32(ImVec4(gc.x, gc.y, gc.z, 1.0f)),
-                                 current ? 0.35f + 0.25f * slowPulse() : 0.30f);
-                }
-                const std::string instruction = InstructionText(in);
-                char label[320];
-                std::snprintf(label, sizeof(label), "%llX  %s##r%zu",
-                              (unsigned long long)va, instruction.c_str(), off);
-                if (ImGui::Selectable(label, current)) gotoStatic(ctx, va);
-                if (ImGui::IsItemHovered()) { hoverThisFrame = va; hoverThisFrameValid = true; }
-                if (ImGui::BeginPopupContextItem("##decasm_actions")) {
-                    emitInstrCopyMenu(in, ctx.staticArch(), false);
-                    ImGui::Separator();
-                    renderContextActionMenu(ctx, contextActionTarget(ctx, va, false));
-                    ImGui::EndPopup();
-                }
-                ImGui::PopID();
-                off += in.length;
-                va  += in.length;
-            }
-            ImGui::EndChild();
-            ui::PopMono();
-        }
-    }
+    renderDecompileAssembly(ctx);
     ImGui::EndChild();
-
-    decompHoverVA_ = hoverThisFrame;   // cross-highlight on the next frame
-    decompHoverValid_ = hoverThisFrameValid;
 }
 
 // Show a pseudo-C decompile result in the selected output language. The worker
@@ -18593,16 +19935,58 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
 // (DecompileToPython preserves the per-line VA map), so switching languages is
 // instant and never re-decompiles.
 void BinaryViewTab::applyDecompLang(const DecompResult& c) {
-    if (pseudoLang_ == 1) {
-        DecompResult py = DecompileToPython(c);
-        setDecompContent(std::move(py.text), std::move(py.lineVA),
-                         std::move(py.lineOrigins), py.complete,
-                         std::move(py.incompleteReason),
-                         std::move(py.diagnostics));
-    } else {
-        setDecompContent(c.text, c.lineVA, c.lineOrigins,
-                         c.complete, c.incompleteReason, c.diagnostics);
+    auto display = pseudoLang_ == 1 ? DecompileToPython(c, {pseudoEvidence_}) : c;
+    display = formatDecompPresentation(std::move(display), pseudoBeautify_,
+        pseudoLang_ == 1 ? CodeFormatLanguage::Python : CodeFormatLanguage::PseudoC, &decompFormatDiagnostic_);
+    setDecompContent(std::move(display));
+}
+
+void BinaryViewTab::refreshDecompPresentation() {
+    decompProjectedLanguage_ = -1;
+    publishStaticDecompileDisplay();
+}
+void BinaryViewTab::renderBeautifyControl(bool live) {
+    ui::SameLineIfFits(95.0f * theme::UiScale());
+    if (ImGui::Checkbox("Beautify##native_pseudocode", &pseudoBeautify_)) {
+        refreshDecompPresentation();
+        refreshLivePseudocodePresentation();
     }
+    ui::ItemTooltip("Format spacing, indentation and long expressions while preserving exact source and value links.");
+    const auto& diagnostic = live ? pseudoFormatDiagnostic_ : decompFormatDiagnostic_;
+    if (pseudoBeautify_ && !diagnostic.empty()) { ImGui::SameLine(); ImGui::TextDisabled("(?)"); ui::ItemTooltip(diagnostic.c_str()); }
+}
+void BinaryViewTab::renderPseudocodeEvidenceControl() {
+    ui::SameLineIfFits(100.0f * theme::UiScale());
+    if (ImGui::Checkbox("Evidence", &pseudoEvidence_)) refreshDecompPresentation();
+    ui::ItemTooltip("Show the static observations behind inferred names and modeled Python operations. Guesses remain reviewable hypotheses.");
+}
+
+void BinaryViewTab::requestDecompSourceScroll(uint64_t va, bool valid) {
+    decompScrollVA_ = va;
+    decompScrollValid_ = valid;
+    if (++decompScrollGeneration_ == 0) {
+        decompScrollGeneration_ = 1;
+        decompPseudoScrollConsumed_ = decompSplitScrollConsumed_ = decompAsmScrollConsumed_ = 0;
+    }
+}
+
+void BinaryViewTab::observeDecompSourceSelection(uint64_t va, bool valid) {
+    if (valid != decompScrollValid_ || (valid && va != decompScrollVA_))
+        requestDecompSourceScroll(va, valid);
+}
+
+int BinaryViewTab::decompSourceScrollLine() const {
+    if (!decompScrollValid_) return -1;
+    int nearest = -1;
+    uint64_t distance = UINT64_MAX;
+    for (size_t i = 0; i < decompLineOrigins_.size() && i < decompLines_.size(); ++i) {
+        const auto& origin = decompLineOrigins_[i];
+        if (!origin.valid) continue;
+        const uint64_t delta = origin.va >= decompScrollVA_ ? origin.va - decompScrollVA_ : decompScrollVA_ - origin.va;
+        if (delta == 0 && origin.granularity == SourceOriginGranularity::Instruction) return static_cast<int>(i);
+        if (nearest < 0 || delta < distance) { nearest = static_cast<int>(i); distance = delta; }
+    }
+    return nearest;
 }
 
 // Set the Pseudocode view's content: the raw text plus its per-line source-VA
@@ -18611,83 +19995,190 @@ void BinaryViewTab::applyDecompLang(const DecompResult& c) {
 void BinaryViewTab::setDecompContent(std::string text, std::vector<uint64_t> lineVA,
                                      std::vector<SourceOrigin> origins,
                                      bool complete, std::string incompleteReason,
-                                     std::vector<DecompileDiagnostic> diagnostics) {
-    decompText_ = std::move(text);
-    decompLineVA_ = std::move(lineVA);
-    decompLineOrigins_ = std::move(origins);
-    decompComplete_ = complete;
-    decompIncompleteReason_ = std::move(incompleteReason);
-    decompDiagnostics_ = std::move(diagnostics);
-    decompLines_.clear();
-    for (size_t s = 0, i = 0; i <= decompText_.size(); ++i)
-        if (i == decompText_.size() || decompText_[i] == '\n') {
-            if (i == decompText_.size() && s == i) break;   // drop the trailing empty segment
-            decompLines_.push_back(decompText_.substr(s, i - s));
+                                     std::vector<DecompileDiagnostic> diagnostics,
+                                     std::vector<BehaviorFact> behaviors) {
+    DecompResult result;
+    result.text = std::move(text);
+    result.lineVA = std::move(lineVA);
+    result.lineOrigins = std::move(origins);
+    result.complete = complete;
+    result.incompleteReason = std::move(incompleteReason);
+    result.diagnostics = std::move(diagnostics);
+    result.behaviors = std::move(behaviors);
+    setDecompContent(std::move(result));
+}
+
+void BinaryViewTab::setDecompContent(DecompResult result) {
+    // Prepare every allocating display/index field before publishing any
+    // text or source authority. Optional projection failure retains the old view.
+    struct Prepared {
+        DecompResult decompDisplay_{};
+        std::string decompText_{};
+        std::vector<uint64_t> decompLineVA_{};
+        std::vector<SourceOrigin> decompLineOrigins_{};
+        bool decompComplete_{};
+        std::string decompIncompleteReason_{};
+        std::vector<DecompileDiagnostic> decompDiagnostics_{};
+        std::vector<BehaviorFact> decompBehaviors_;
+        std::unordered_map<uint64_t,size_t> decompBehaviorByVA_;
+        std::unordered_map<uint64_t, std::vector<uint32_t>> decompAddressValues_{};
+        std::vector<std::string> decompAssemblyExplanations_{};
+        std::vector<std::string> decompLines_{};
+        std::vector<size_t> decompLineTextOffsets_{};
+        std::vector<size_t> decompLineTokenBegin_{};
+        CodeSyntaxResult syntax;
+    } prepared;
+    prepared.decompDisplay_ = std::move(result);
+    prepared.decompText_ = prepared.decompDisplay_.text;
+    prepared.syntax = ScanCodeSyntax(prepared.decompText_,
+        pseudoLang_ == 1 ? CodeLanguage::Python : CodeLanguage::PseudoC);
+    prepared.decompLineVA_ = prepared.decompDisplay_.lineVA;
+    prepared.decompLineOrigins_ = prepared.decompDisplay_.lineOrigins;
+    prepared.decompComplete_ = prepared.decompDisplay_.complete;
+    prepared.decompIncompleteReason_ = prepared.decompDisplay_.incompleteReason;
+    prepared.decompDiagnostics_ = prepared.decompDisplay_.diagnostics;
+    prepared.decompBehaviors_ = prepared.decompDisplay_.behaviors;
+    for (size_t i=0;i<prepared.decompBehaviors_.size();++i) {
+        const auto& fact=prepared.decompBehaviors_[i];
+        if(!fact.instructionValid) continue;
+        auto [it,inserted]=prepared.decompBehaviorByVA_.emplace(fact.instructionVA,i);
+        if(!inserted && prepared.decompBehaviors_[it->second].operation==BehaviorFieldOperation::Read) it->second=i;
+    }
+    prepared.decompAddressValues_.clear();
+    for (const auto& value : prepared.decompDisplay_.values) {
+        for (const auto& origin : value.definitions)
+            if (origin.valid) prepared.decompAddressValues_[origin.va].push_back(value.id);
+        for (const auto& origin : value.uses)
+            if (origin.valid) prepared.decompAddressValues_[origin.va].push_back(value.id);
+    }
+    for (auto& [address, values] : prepared.decompAddressValues_) {
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+    }
+    // Explanations share the result identity and are built once, independently
+    // of Guided visibility. Rendering only looks up clipped visible rows.
+    prepared.decompAssemblyExplanations_.clear();
+    prepared.decompAssemblyExplanations_.reserve(prepared.decompDisplay_.instructions.size());
+    std::unordered_map<uint64_t, const BranchConditionExplanation*> branches;
+    for (const auto& branch : prepared.decompDisplay_.branchExplanations) branches[branch.branchVA] = &branch;
+    for (const auto& instruction : prepared.decompDisplay_.instructions) {
+        std::string explanation;
+        std::string valueNames;
+        if (const auto branch = branches.find(instruction.address); branch != branches.end())
+            explanation = branch->second->summary;
+        else if (prepared.decompDisplay_.normalizedIR)
+            explanation = ExplainInstruction(instruction, prepared.decompDisplay_.normalizedIR->architecture);
+        if (const auto found = prepared.decompAddressValues_.find(instruction.address); found != prepared.decompAddressValues_.end()) {
+            size_t shown = 0;
+            for (const uint32_t id : found->second) {
+                if (!id || id > prepared.decompDisplay_.values.size()) continue;
+                const auto& value = prepared.decompDisplay_.values[id - 1];
+                if (value.id != id || (!value.analystNamed && !value.knownNamed)) continue;
+                if (!valueNames.empty()) valueNames += "; ";
+                valueNames += std::string(value.analystNamed ? "Your label: " : "Known name: ") +
+                    value.storage.name + " carries " + value.displayName + " here";
+                if (++shown == 4) break;
+            }
+        }
+        if (!valueNames.empty()) explanation = valueNames + (explanation.empty() ? "" : "; " + explanation);
+        prepared.decompAssemblyExplanations_.push_back(std::move(explanation));
+    }
+    prepared.decompLines_.clear();
+    prepared.decompLineTextOffsets_.clear();
+    for (size_t s = 0, i = 0; i <= prepared.decompText_.size(); ++i)
+        if (i == prepared.decompText_.size() || prepared.decompText_[i] == '\n') {
+            if (i == prepared.decompText_.size() && s == i) break;   // drop the trailing empty segment
+            prepared.decompLineTextOffsets_.push_back(s);
+            prepared.decompLines_.push_back(prepared.decompText_.substr(s, i - s));
             s = i + 1;
         }
-    decompLineVA_.resize(decompLines_.size(), 0);   // defensive: keep the vectors parallel
-    if (decompLineOrigins_.size() != decompLines_.size()) {
-        decompLineOrigins_.assign(decompLines_.size(), {});
-        for (size_t i = 0; i < decompLines_.size(); ++i) {
+    prepared.decompLineVA_.resize(prepared.decompLines_.size(), 0);   // defensive: keep the vectors parallel
+    if (prepared.decompLineOrigins_.size() != prepared.decompLines_.size()) {
+        prepared.decompLineOrigins_.assign(prepared.decompLines_.size(), {});
+        for (size_t i = 0; i < prepared.decompLines_.size(); ++i) {
             // Compatibility-only fallback. Production results always provide
             // SourceOrigin, which is the only representation able to map VA 0.
-            if (decompLineVA_[i])
-                decompLineOrigins_[i] = {decompLineVA_[i], true,
+            if (prepared.decompLineVA_[i])
+                prepared.decompLineOrigins_[i] = {prepared.decompLineVA_[i], true,
                                          SourceOriginGranularity::Instruction};
         }
     }
+    prepared.decompLineTokenBegin_.assign(prepared.decompLines_.size() + 1, prepared.decompDisplay_.tokenRanges.size());
+    size_t token = 0;
+    for (size_t line = 0; line < prepared.decompLines_.size(); ++line) {
+        while (token < prepared.decompDisplay_.tokenRanges.size() && prepared.decompDisplay_.tokenRanges[token].line < line)
+            ++token;
+        prepared.decompLineTokenBegin_[line] = token;
+    }
+    // All fallible work is complete; swaps and scalar retirement cannot fail.
+    std::swap(decompDisplay_, prepared.decompDisplay_);
+    std::swap(decompText_, prepared.decompText_);
+    std::swap(decompLineVA_, prepared.decompLineVA_);
+    std::swap(decompLineOrigins_, prepared.decompLineOrigins_);
+    decompComplete_ = prepared.decompComplete_;
+    std::swap(decompIncompleteReason_, prepared.decompIncompleteReason_);
+    std::swap(decompDiagnostics_, prepared.decompDiagnostics_);
+    std::swap(decompBehaviors_,prepared.decompBehaviors_);
+    std::swap(decompBehaviorByVA_,prepared.decompBehaviorByVA_);
+    std::swap(decompAddressValues_, prepared.decompAddressValues_);
+    std::swap(decompAssemblyExplanations_, prepared.decompAssemblyExplanations_);
+    std::swap(decompLines_, prepared.decompLines_);
+    std::swap(decompLineTextOffsets_, prepared.decompLineTextOffsets_);
+    std::swap(decompLineTokenBegin_, prepared.decompLineTokenBegin_);
+    std::swap(decompSyntax_,prepared.syntax);
+    if (!++decompDisplaySerial_) ++decompDisplaySerial_;
+    decompSelectedValue_ = 0;
+    decompSelectedLine_ = -1;
+    decompHighlightOrigins_.clear();
+    decompHoverOrigins_.clear();
+    decompScrollLine_ = -1;
+    decompScrollAssembly_ = false;
+    decompValueNameStatus_.clear();
+    if (!decompLines_.empty())
+        requestDecompSourceScroll(cursorLive_ ? staticCursorVA_ : cursorVA_,
+            cursorLive_ ? staticCursorValid_ : cursorValid_);
 }
 
 // Retire only static pseudocode state. Ownership/name invalidations use this instead
 // of clearing unrelated view caches, and the generation rejects any late worker
 // result even when its VA and bounded-vs-owned scope happen to match again.
-void BinaryViewTab::retireStaticDecompilation() {
-    decompContextGeneration_ = (decompContextGeneration_ + 1) & (UINT64_MAX >> 1);
-    if (!decompContextGeneration_) decompContextGeneration_ = 1;
-    decompVA_ = 0;
-    decompValid_ = false;
-    decompPending_ = false;
-    decompLru_.clear();
-    setDecompContent(std::string(), {});
+void BinaryViewTab::retireStaticDecompilation() noexcept {
+    staticDecompile_.retire();
+    retireStaticDecompileDisplay();
+    requestDecompSourceScroll(0, false);
+}
+void BinaryViewTab::retireStaticDecompileDisplay() noexcept {
+    decompVA_=0;decompValid_=false;decompPending_=false;
+    decompProjected_.reset();decompProjectedLanguage_=-1;decompPublicationStatus_="";
+    // Clear in place: constructing an empty DecompResult builds an unordered
+    // map, and setDecompContent also allocates empty line/token indices. This
+    // path is used after accepted document publication and cannot allocate.
+    if (!++decompDisplaySerial_) ++decompDisplaySerial_;
+    decompDisplay_.text.clear(); decompDisplay_.lineVA.clear(); decompDisplay_.lineOrigins.clear();
+    decompDisplay_.complete = true; decompDisplay_.incompleteWarningPresent = false; decompDisplay_.incompleteReason.clear(); decompDisplay_.diagnostics.clear();
+    decompDisplay_.lineOriginSets.clear(); decompDisplay_.tokenRanges.clear(); decompDisplay_.calleeLinks.clear();
+    decompDisplay_.normalizedIR.reset(); decompDisplay_.presentation.reset(); decompDisplay_.generalPresentation.reset(); decompDisplay_.presentationBindings.reset();
+    decompDisplay_.language = DecompileLanguage::C; decompDisplay_.presentationFallbackReason.clear();
+    decompDisplay_.outputTokensOwned = false;
+    decompDisplay_.branchExplanations.clear(); decompDisplay_.values.clear(); decompDisplay_.instructions.clear();
+    decompDisplay_.registerNames.clear(); decompDisplay_.unannotated.reset();
+    decompDisplay_.behaviors.clear(); decompDisplay_.explicitTypeNames.clear();
+    decompBehaviors_.clear(); decompBehaviorByVA_.clear();
+    decompText_.clear(); decompLineVA_.clear(); decompLineOrigins_.clear();
+    decompComplete_ = true; decompIncompleteReason_.clear(); decompDiagnostics_.clear();
+    decompSelectedValue_ = 0; decompSelectedLine_ = -1;
+    decompHighlightOrigins_.clear(); decompHoverOrigins_.clear(); decompAddressValues_.clear();
+    decompAssemblyExplanations_.clear(); decompValueNameStatus_.clear();
+    decompLines_.clear(); decompLineTextOffsets_.clear(); decompLineTokenBegin_.clear();
+    decompScrollLine_ = -1; decompScrollAssembly_ = false;
 }
 
 // A cancelled/failed/unloaded ownership pass is terminal, not perpetually pending.
 // Keep the old function table available to other views, but make static pseudocode
 // treat it as unowned so only the explicit bounded-range workflow can proceed.
 void BinaryViewTab::retireUnavailableDecompOwnership() {
-    decompOwnershipPending_ = false;
-    decompOwnershipValid_ = false;
-    retireStaticDecompilation();
-}
-
-// AnalysisService treats decompContext as an opaque caller generation. Add one
-// scope bit so an explicit bounded range and a subsequently discovered function
-// at the same VA can never share a result.
-uint64_t BinaryViewTab::decompScopeContext(bool boundedRange) const {
-    return (decompContextGeneration_ << 1) | (boundedRange ? 1ull : 0ull);
-}
-
-// Small LRU over recently decompiled scopes (front = most recent). Returns the
-// cached result for the exact VA/context pair, moving it to the front, or nullptr.
-const DecompResult* BinaryViewTab::decompLruGet(uint64_t va, uint64_t context) {
-    for (auto it = decompLru_.begin(); it != decompLru_.end(); ++it)
-        if (it->va == va && it->context == context) {
-            decompLru_.splice(decompLru_.begin(), decompLru_, it);   // move to front
-            return &decompLru_.front().result;
-        }
-    return nullptr;
-}
-
-// Insert/refresh the result for one exact scope, evicting the oldest beyond the cap.
-void BinaryViewTab::decompLruPut(uint64_t va, uint64_t context, const DecompResult& r) {
-    for (auto it = decompLru_.begin(); it != decompLru_.end(); ++it)
-        if (it->va == va && it->context == context) {
-            it->result = r;
-            decompLru_.splice(decompLru_.begin(), decompLru_, it);
-            return;
-        }
-    decompLru_.push_front({va, context, r});
-    while (decompLru_.size() > kDecompLruCap) decompLru_.pop_back();
+    staticDecompile_.ownershipAvailable(false);
+    retireStaticDecompileDisplay();
 }
 
 // Route one edited byte (at file offset `off`) into the regular patch pipeline:
@@ -18697,7 +20188,7 @@ void BinaryViewTab::hexCommitByte(AppContext& ctx, uint64_t off, uint8_t value) 
     uint64_t va = 0;
     if (!ctx.staticBinary().offsetToVA(off, va)) return;   // unmapped file bytes are read-only (v1)
     if (off < ctx.staticBinary().bytes().size() && ctx.staticBinary().bytes()[(size_t)off] == value) return; // no-op edit
-    applyPatchBytes(ctx, va, { value }, 1, /*padNop=*/false);
+    applyPatchBytes(ctx, ImageVA{va}, { value }, 1, /*padNop=*/false);
 }
 
 void BinaryViewTab::renderHex(AppContext& ctx) {
@@ -18709,10 +20200,10 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
     const uint64_t total = bytes.size();
     if (!total) { ui::EmptyState(DS_ICON_CODE, "Empty image", "This image has no file bytes to display."); return; }
     if (hexCursorOff_ >= total) hexCursorOff_ = total - 1;
-    if (navigation_ && navigation_->current().valid &&
-        navigation_->current().addressSpace == DocumentAddressSpace::FileOffset &&
+    if (navigation_ && navigation_->current().valid() &&
+        navigation_->current().addressSpace() == DocumentAddressSpace::FileOffset &&
         !cursorValid_)
-        selectFileOffset(ctx, hexCursorOff_);
+        selectFileOffset(ctx, ds::FileOffset{hexCursorOff_});
 
     // The toolbar and keyboard use exactly the same bounded copy. Keep a
     // selection tied to actual bytes, including after an image gets smaller.
@@ -18757,7 +20248,7 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
             const auto parsed = ParseInvestigationAddress(hexGotoOff_);
             if (parsed.status == InvestigationAddressParseStatus::Valid &&
                 parsed.identity == InvestigationIdentity::File && parsed.value < total) {
-                navigateToFileOffset(ctx, parsed.value);
+                navigateToFileOffset(ctx, ds::FileOffset{parsed.value});
                 hexGotoOff_[0] = 0;
             } else {
                 ui::Toast(ui::ToastKind::Warn,
@@ -18858,7 +20349,9 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
     }
 
     // ---- keyboard: cursor movement + nibble/ascii editing -------------------
-    if (focused) {
+    // Alt+arrows belong to document navigation below, including held repeats.
+    // Keep them out of the byte cursor so one Back/Forward action stays put.
+    if (focused && !ImGui::GetIO().KeyAlt) {
         const uint64_t prevOff = hexCursorOff_;
         const int pageRows = std::max(1, (int)(ImGui::GetWindowHeight() / lineH) - 1);
         auto move = [&](int64_t d) {
@@ -18921,9 +20414,9 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
     }
 
     if (focused && navigation_ &&
-        (navigation_->current().addressSpace != DocumentAddressSpace::FileOffset ||
-         navigation_->current().va != hexCursorOff_))
-        selectFileOffset(ctx, hexCursorOff_);
+        (navigation_->current().addressSpace() != DocumentAddressSpace::FileOffset ||
+         navigation_->current().va() != hexCursorOff_))
+        selectFileOffset(ctx, ds::FileOffset{hexCursorOff_});
 
     // Pending scroll (goto / keyboard move / external nav): center-ish the row.
     if (hexPendScroll_ != ~0ull) {
@@ -18982,14 +20475,14 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
                 hexCursorOff_ = (uint64_t)off;
                 if (ImGui::GetIO().KeyShift && hexSelA_ != ~0ull) hexSelB_ = (uint64_t)off;
                 else { hexSelA_ = hexSelB_ = (uint64_t)off; hexDragging_ = true; }
-                selectFileOffset(ctx, static_cast<uint64_t>(off));
+                selectFileOffset(ctx, ds::FileOffset{static_cast<uint64_t>(off)});
             }
             if (hexDragging_ && hovered && ImGui::IsMouseDown(0)) {
                 bool ascii = false;
                 hexSelB_ = (uint64_t)byteFromMouse(ascii);
                 if (hexCursorOff_ != hexSelB_) {
                     hexCursorOff_ = hexSelB_;
-                    selectFileOffset(ctx, hexCursorOff_);
+                    selectFileOffset(ctx, ds::FileOffset{hexCursorOff_});
                 }
             }
             if (hovered && ImGui::IsMouseReleased(0)) hexDragging_ = false;
@@ -19095,10 +20588,7 @@ bool BinaryViewTab::ensureCallGraphReady(AppContext& ctx) {
                  ^ (functionsGen_ * 0xD6E8FEB86659FD93ull);
     if (sig == callGraphSig_) return true;
     if (callGraphRequestedSig_ != sig && ctx.staticBinary().loaded() && ctx.staticDisassembler()) {
-        ctx.staticAnalysis().requestBulk(&ctx.staticBinary(), ctx.staticDecoderConfig(), K_CallGraph,
-                                 guessNames_, ctx.staticAnalysis().epoch(), 0, 0, 0, false,
-                                 {}, {}, 0, projectOverridesSnapshot(ctx.staticProject()),
-                                 projectPatchDigest(ctx.staticProject()));
+        ctx.staticAnalysis().requestAnalysis({.source = {.binary = &ctx.staticBinary(), .decoder = ctx.staticDecoderConfig(), .epoch = ctx.staticAnalysis().epoch(), .guessNames = guessNames_, .authority = projectOverridesSnapshot(ctx.staticProject()), .orderedPatchDigest = projectPatchDigest(ctx.staticProject())}, .passes = K_CallGraph});
         callGraphRequestedSig_ = sig;
     }
     return false;
@@ -19133,7 +20623,7 @@ void BinaryViewTab::renderCallGraph(AppContext& ctx) {
         static_cast<unsigned long long>(fn), callerCount, calleeCount);
     ui::PanelHeader(nameOf(fn).c_str(), callGraphDetail);
     ui::ItemTooltip("Click a caller or callee to explore its connections. Alt+Left returns to the previous function.");
-    if (ImGui::SmallButton("Open function in Assembly")) { mainView_ = 0; navigateTo(fn); }
+    if (ImGui::SmallButton("Open function in Assembly")) { mainView_ = 0; navigateTo(ds::ImageVA{fn}); }
     if (ui::BeginDataTable("cg", 3, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV |
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
         if (!callGraphViewRootValid_ || callGraphViewRoot_ != fn) ImGui::SetScrollY(0.0f);
@@ -19152,7 +20642,7 @@ void BinaryViewTab::renderCallGraph(AppContext& ctx) {
             ImGui::PushID(row);
             auto node = [&](uint64_t address) {
                 const std::string name = nameOf(address);
-                if (ImGui::Selectable(name.c_str())) gotoStatic(ctx, address);
+                if (ImGui::Selectable(name.c_str())) gotoStatic(ctx, ds::ImageVA{address});
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\nFILE 0x%llX", name.c_str(), (unsigned long long)address);
             };
             ImGui::TableSetColumnIndex(0);
@@ -19177,6 +20667,41 @@ void BinaryViewTab::renderCallGraph(AppContext& ctx) {
 // Best-effort calling-convention signature guess (x86-family only). Scans the
 // prologue for argument registers read before being written, and whether a
 // value is moved into rax/eax (return). Heuristic - clearly labelled as such.
+std::shared_ptr<const FunctionPrototype> BinaryViewTab::guessPrototype(
+    AppContext& ctx, uint64_t fnStart, uint32_t fnSize) {
+    // The analyst's registry signature is rendered with its stable type IDs by
+    // the decompiler. A cached or inferred prototype must not override it.
+    if (FindFunctionType(ctx.staticProject().typeRegistry, fnStart)) return {};
+    for (const Func& function : functions_)
+        if (function.address == fnStart && function.parsedPrototype)
+            return function.parsedPrototype;
+
+    // Symbols are resolved on SymbolService's worker. A complete prototype may
+    // supply parameter names; query-point locals never imply a whole-function
+    // register lifetime. Explicit project declarations remain authoritative.
+    for (const auto& decision : ctx.staticProject().functionOverrides) {
+        if (decision.address != fnStart || decision.action != PjFunctionAction::Define ||
+            decision.prototype.empty()) continue;
+        FunctionPrototype parsed;
+        if (ParseFunctionPrototype(decision.prototype, parsed))
+            return std::make_shared<const FunctionPrototype>(std::move(parsed));
+    }
+    if (symbolContextValid_ && !symbolContextLive_) {
+        SymbolRecord record;
+        const auto state = symbols_.lookupAddress(fnStart, record, true);
+        if (state == SymbolLookupState::Pending) ctx.wantContinuousRedraw = true;
+        FunctionPrototype parsed;
+        if (state == SymbolLookupState::Found && !record.prototype.empty() &&
+            ParseFunctionPrototype(record.prototype, parsed))
+            return std::make_shared<const FunctionPrototype>(std::move(parsed));
+    }
+
+    const std::string signature = guessSignature(ctx, fnStart, fnSize);
+    FunctionPrototype parsed;
+    if (!ParseFunctionPrototype(signature, parsed)) return {};
+    return std::make_shared<const FunctionPrototype>(std::move(parsed));
+}
+
 std::string BinaryViewTab::guessSignature(AppContext& ctx, uint64_t fnStart, uint32_t fnSize) {
     const PjFunctionOverride* analyst = nullptr;
     for (const PjFunctionOverride& decision : ctx.staticProject().functionOverrides) {
@@ -19295,47 +20820,12 @@ MemoryValueHint BinaryViewTab::memoryValueHint(AppContext& ctx, const Instructio
             memoryValueCache_.clear();
         MemoryValueSample current;
         current.sampledAt = now;
-        current.count = ctx.debug.readMemoryMaskedForSession(owner.pid,
-            owner.sessionGeneration, reference.address, current.bytes, width);
+        current.count = ctx.debug.readMemoryMasked(owner, RuntimeVA{reference.address},
+            std::span<uint8_t>{current.bytes, width});
         sample = memoryValueCache_.insert_or_assign(key, current).first;
     }
     return FormatMemoryValueHint(reference, sample->second.bytes, sample->second.count,
                                  ByteOrder::Little, true);
-}
-
-std::string BinaryViewTab::dataRefToken(AppContext& ctx, uint64_t va, bool live) {
-    // IAT slot / imported API. importMap_ is keyed by file VA, so translate when live.
-    uint64_t fileVA = va;
-    const bool fileVAExact = !live || exactLiveToStaticVA(ctx, va, fileVA);
-    if (fileVAExact) {
-        if (auto it = importMap_.find(fileVA); it != importMap_.end()) return it->second;
-        // A user rename or known symbol/global for this exact address.
-        if (auto it = names_.find(fileVA); it != names_.end() && !it->second.empty()) return it->second;
-    }
-    // A printable C string at the address -> a quoted, escaped, truncated literal.
-    std::string s;
-    if (live) {
-        uint8_t buf[128];
-        size_t got = ctx.debug.readMemory(va, buf, sizeof(buf));
-        if (got >= 4) s = resolveString(buf, got);
-    } else {
-        size_t av = 0; const uint8_t* p = ctx.staticBinary().ptrFromVA(va, av);
-        if (p) s = resolveString(p, std::min(av, (size_t)128));
-    }
-    if (s.size() >= 3) {
-        std::string q = "\"";
-        for (char c : s) {
-            if (q.size() > 48) { q += "..."; break; }
-            if (c == '"' || c == '\\') q += '\\';
-            if (c == '\n') { q += "\\n"; continue; }
-            if (c == '\t') { q += "\\t"; continue; }
-            if (c == '\r') { q += "\\r"; continue; }
-            q += c;
-        }
-        q += "\"";
-        return q;
-    }
-    return "";
 }
 
 bool BinaryViewTab::isNoreturnTarget(AppContext& ctx, uint64_t fileVA) const {
@@ -19401,7 +20891,7 @@ void BinaryViewTab::renderGraph(AppContext& ctx) {
                 staticCursorVA_ = va;
                 staticCursorValid_ = true;
             } else {
-                setStaticCursor(va);
+                setStaticCursor(ds::ImageVA{va});
             }
         }
         if (!p) { ImGui::TextDisabled("Cursor address is not mapped to code."); return; }
@@ -19650,7 +21140,7 @@ void BinaryViewTab::renderGraph(AppContext& ctx) {
         // its exact decoded address through the live-translation shortcut.
         if (assembly) mainView_ = 0;
         else if (mainView_ == 4) mainView_ = 3;
-        navigateTo(address);
+        navigateTo(ds::ImageVA{address});
         fileCursorVA = address; fileCursorValid = true;
     };
     if (canvasHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -19884,8 +21374,7 @@ void BinaryViewTab::startLivePatternSearch(AppContext& ctx, std::string_view que
         return;
     }
 
-    DbgRegionResult mapped = ctx.debug.queryRegionsForSession(
-        owner.pid, owner.sessionGeneration);
+    DbgRegionResult mapped = ctx.debug.queryRegions(DebugTargetIdentity{owner.pid, owner.sessionGeneration});
     std::vector<LiveRange> ranges;
     ranges.reserve(mapped.regions.size());
     uint64_t scopeBytes = 0;
@@ -19931,8 +21420,9 @@ void BinaryViewTab::startLivePatternSearch(AppContext& ctx, std::string_view que
     MemReader reader = [debugger = &ctx.debug, pid = owner.pid,
                         generation = owner.sessionGeneration](
                            uint64_t address, void* output, size_t size) {
-        return debugger->readMemoryMaskedForSession(
-            pid, generation, address, output, size);
+        if (!output && size) return size_t{0};
+        return debugger->readMemoryMasked(DebugTargetIdentity{pid, generation}, RuntimeVA{address},
+            std::span<uint8_t>{reinterpret_cast<uint8_t*>(output), size});
     };
     const size_t readableRangeCount = ranges.size();
     const uint64_t scanEpoch = ctx.livescan.epoch();
@@ -20011,20 +21501,67 @@ void BinaryViewTab::runByteSearch(AppContext& ctx) {
     while (from + pat.size() <= d.size()) {
         const size_t at = FindFirstMasked(d.data(), d.size(), pat, from);
         if (at == SIZE_MAX) break;
-        uint64_t va = 0;
-        if (ctx.staticBinary().offsetToVA(at, va)) {
-            if (searchHits_.size() == 1024) {
-                capped = true;
-                break;
-            }
-            searchHits_.push_back(va);
+        if (searchHits_.size() == 1024) {
+            capped = true;
+            break;
         }
+        ByteSearchHit hit;
+        hit.fileOffset = at;
+        hit.hasFileOffset = true;
+        hit.hasVA = ctx.staticBinary().offsetToVA(at, hit.address);
+        searchHits_.push_back(hit);
         from = at + 1; // preserve overlapping-match behavior
     }
     char status[96];
     std::snprintf(status, sizeof(status), "%zu match(es)%s",
                   searchHits_.size(), capped ? "; showing first 1024" : "");
     byteSearchStatus_ = status;
+}
+
+void BinaryViewTab::navigateByteSearchHit(AppContext& ctx, const ByteSearchHit& hit) {
+    if (byteSearchSessionGeneration_ != 0) {
+        const DbgSnapshot current = ctx.debug.snapshot();
+        if (!hit.hasVA || !current.attached() || current.pid != byteSearchPid_ ||
+            current.sessionGeneration != byteSearchSessionGeneration_) {
+            ui::Toast(ui::ToastKind::Warn, "Byte-search navigation discarded: the debugger session changed.");
+            return;
+        }
+        liveNavigate(RuntimeVA{hit.address}, {byteSearchPid_, byteSearchSessionGeneration_});
+        return;
+    }
+    if (!documentMatches(ctx) || !observedImageGenerationValid_ ||
+        observedImageGeneration_ != ctx.staticImageGeneration() ||
+        !ctx.staticBinary().loaded() || !byteSearchImageSerial_ ||
+        byteSearchImageSerial_ != investigationImageSerial_ ||
+        byteSearchImageRevision_ != ctx.staticBinary().imageRevision()) {
+        ui::Toast(ui::ToastKind::Warn, "Byte-search navigation discarded: the source image changed.");
+        return;
+    }
+    if (hit.hasVA) gotoStatic(ctx, ImageVA{hit.address});
+    else if (hit.hasFileOffset && hit.fileOffset < ctx.staticBinary().bytes().size())
+        navigateToFileOffset(ctx, FileOffset{hit.fileOffset});
+}
+
+void BinaryViewTab::renderByteSearchHit(AppContext& ctx, const ByteSearchHit& hit,
+                                      bool spanAllColumns) {
+    char label[32];
+    std::snprintf(label, sizeof(label), hit.hasVA ? "0x%llX" : "File +0x%llX",
+        (unsigned long long)(hit.hasVA ? hit.address : hit.fileOffset));
+    if (ImGui::Selectable(label, false,
+            spanAllColumns ? ImGuiSelectableFlags_SpanAllColumns : 0))
+        navigateByteSearchHit(ctx, hit);
+    if (ImGui::BeginPopupContextItem("byte_search_hit_actions")) {
+        if (ImGui::MenuItem(hit.hasVA ? "Go to address" : "Open file offset in Hex"))
+            navigateByteSearchHit(ctx, hit);
+        ImGui::Separator();
+        if (hit.hasVA && ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(label);
+        if (hit.hasFileOffset && ImGui::MenuItem("Copy file offset")) {
+            char offset[24];
+            std::snprintf(offset, sizeof(offset), "0x%llX", (unsigned long long)hit.fileOffset);
+            ImGui::SetClipboardText(offset);
+        }
+        ImGui::EndPopup();
+    }
 }
 
 void BinaryViewTab::renderSidePanel(AppContext& ctx) {
@@ -20073,10 +21610,15 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                   "Bookmarks (%zu)###side_bookmarks", bookmarks_.size());
         if (ImGui::BeginChild("navigator_functions", ImVec2(0, functionsHeight),
                               ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse)) {
-            char count[48]; std::snprintf(count, sizeof(count), "%zu", functions_.size());
+            char count[48]; std::snprintf(count, sizeof(count), "%zu", functionInventorySize());
+            const bool functionCatalogPartial =
+                staticFunctionCatalog_ && staticFunctionCatalog_->truncated;
             const ImVec2 functionHeading = ImGui::GetCursorScreenPos();
             const ImVec4 functionInk = theme::col::linkText();
-            ui::PaneHeading("Functions", nullptr, static_cast<int>(functions_.size()), &functionInk);
+            ui::PaneHeading(functionCatalogPartial ? "Functions+" : "Functions", nullptr,
+                            static_cast<int>(functionInventorySize()), &functionInk);
+            if (functionCatalogPartial)
+                ui::ItemTooltip("At least this many functions are known. The bounded PDB symbol catalog hit its safety limit, so additional symbols may be omitted.");
             const ImVec2 afterFunctionHeading = ImGui::GetCursorScreenPos();
             const bool focusFilter = overviewSideRequest_ == 1;
             if (focusFilter) overviewSideRequest_ = 0;
@@ -20093,7 +21635,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             ImGui::SameLine();
             if (ImGui::Checkbox("Guess", &guessNames_)) analyzeFunctions(ctx);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Heuristically name unknown functions\n(read_file, net_send, j_CreateFileW, start, ...)");
+                ImGui::SetTooltip("Heuristically name unknown functions\n(read_file, net_send, j_CreateFileW, start, ...)\nFull-body library signature matching remains automatic.");
             if (ImGui::BeginMenu("Columns")) {
                 if (ImGuiTable* table = ImGui::TableFindByID(functionTableId); table && table->ColumnsCount == 3) {
                     if (ImGui::MenuItem("Address", nullptr, table->Columns[1].IsUserEnabled))
@@ -20115,10 +21657,10 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             ui::ItemTooltip("Case-insensitive name or hex address. All terms must match; use -term to exclude and quotes for phrases. Example: read -thunk");
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 999.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * sideScale, 2.0f * sideScale));
-            const char* categories[] = {"ALL", "USR", "SYM", "?", "SUB"};
+            const char* categories[] = {"ALL", "USR", "SYM", "?", "SUB", "LIB"};
             const char* categoryHints[] = {"All functions", "User-named functions", "Known or discovered symbols",
-                "Heuristically guessed names", "Generated address names"};
-            for (int category = 0; category < 5; ++category) {
+                "Heuristically guessed names", "Generated address names", "Library signature matches"};
+            for (int category = 0; category < 6; ++category) {
                 ImGui::PushID(category);
                 if (category) ui::SameLineIfFits(ImGui::CalcTextSize(categories[category]).x + 12.0f * sideScale);
                 ImGui::PushStyleColor(ImGuiCol_Button, fnCategory_ == category
@@ -20132,19 +21674,22 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             }
             ImGui::PopStyleVar(2);
             refreshFunctionFilter(false);
-            if (fnFilter_[0]) ImGui::TextDisabled("%zu / %zu functions", fnVisible_.size(), functions_.size());
+            if (fnFilter_[0]) ImGui::TextDisabled("%zu / %zu%s functions", fnVisible_.size(),
+                functionInventorySize(), functionCatalogPartial ? "+" : "");
 
-            if (functions_.empty()) {
+            if (functionInventorySize() == 0) {
                 ImGui::TextDisabled("Code sections:");
                 for (const auto& s : ctx.staticBinary().sections()) {
                     if (!s.executable) continue;
                     char lbl[96]; std::snprintf(lbl, sizeof(lbl), "%-8s  0x%llX",
                         s.name.c_str(), (unsigned long long)(ctx.staticBinary().imageBase() + s.virtualAddress));
-                    if (ImGui::Selectable(lbl)) gotoStatic(ctx, ctx.staticBinary().imageBase() + s.virtualAddress);
+                    if (ImGui::Selectable(lbl)) gotoStatic(ctx, ds::ImageVA{ctx.staticBinary().imageBase() + s.virtualAddress});
                 }
             } else {
                 ui::PushMono();   // monospace so the 0x... address column lines up
-                if (fnVisible_.empty()) ImGui::TextDisabled("No functions match. Clear or broaden the filter.");
+                if (fnVisible_.empty()) ImGui::TextDisabled(functionCatalogPartial
+                    ? "No loaded functions match. PDB results are partial; clear or broaden the filter."
+                    : "No functions match. Clear or broaden the filter.");
                 // The navigator describes FILE functions even while the cursor is
                 // LIVE. Resolve its exact owner once, including distant chunks;
                 // an unrelated runtime address must not highlight a FILE row.
@@ -20169,41 +21714,48 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     fnClip.Begin((int)fnVisible_.size());
                     while (fnClip.Step())
                         for (int row = fnClip.DisplayStart; row < fnClip.DisplayEnd; ++row) {
-                            const Func& f = functions_[fnVisible_[row]];
-                            std::string dn = annName(ctx, f.address);
-                            const std::string& nm = dn.empty() ? f.name : dn;
-                            const bool guessShown = f.guessed && dn.empty();
+                            const int encoded = fnVisible_[row];
+                            FunctionListItem item;
+                            if (!decodeFunctionListRow(encoded, item)) continue;
+                            const std::string dn = annName(ctx, item.address);
+                            const bool pdbNamed = staticFunctionNames_.contains(item.address);
+                            const std::string nm = functionDisplayName(item.address, item.rawName);
+                            const bool guessShown = item.analyzed && item.analyzed->guessed &&
+                                                    dn.empty() && !pdbNamed;
                             const bool userNamed = !dn.empty();
                             const bool knownSymbol = !guessShown && !userNamed &&
-                                f.name.rfind("sub_", 0) != 0;
+                                (pdbNamed || item.rawName.rfind("sub_", 0) != 0);
+                            const bool selectedRow = item.analyzed
+                                ? selectedFunction == item.analyzed
+                                : selectedFileExact && selectedFileVA == item.address;
                             const ImVec4 originColor = userNamed ? theme::col::accent()
                                 : guessShown ? theme::col::warn()
                                 : knownSymbol ? theme::col::good()
                                               : theme::col::muted();
-                            ImGui::PushID(fnVisible_[row]);
+                            ImGui::PushID(encoded);
                             ImGui::TableNextRow(0, 22.0f * sideScale);
                             ImGui::TableSetColumnIndex(0);
                             char address[32];
                             std::snprintf(address, sizeof(address), "%08llX",
-                                          (unsigned long long)f.address);
+                                          (unsigned long long)item.address);
                             const ImVec2 namePos = ImGui::GetCursorScreenPos();
                             ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
                             ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0));
                             ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0, 0, 0, 0));
-                            if (ImGui::Selectable("##fnrow", selectedFunction == &f,
+                            if (ImGui::Selectable("##fnrow", selectedRow,
                                                   ImGuiSelectableFlags_SpanAllColumns,
                                                   ImVec2(0, 19.0f * sideScale)))
-                                gotoStatic(ctx, f.address);
+                                gotoStatic(ctx, ds::ImageVA{item.address});
                             ImGui::PopStyleColor(3);
-                            if (selectedFunction == &f || ImGui::IsItemHovered() || ImGui::IsItemFocused()) {
+                            if (selectedRow || ImGui::IsItemHovered() || ImGui::IsItemFocused()) {
                                 const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
                                 ImGui::TablePushBackgroundChannel();
                                 ImDrawList* draw = ImGui::GetWindowDrawList();
                                 const ImVec2 a(lo.x + sideScale, lo.y + sideScale), b(hi.x - sideScale, hi.y - sideScale);
-                                draw->AddRectFilled(a, b, ImGui::GetColorU32(selectedFunction == &f ? ImGuiCol_Header : ImGuiCol_HeaderHovered), 4.0f * sideScale);
+                                draw->AddRectFilled(a, b, ImGui::GetColorU32(selectedRow ? ImGuiCol_Header : ImGuiCol_HeaderHovered), 4.0f * sideScale);
                                 ImVec4 outline = theme::col::accent(); outline.w = ImGui::IsItemFocused() ? 0.90f : 0.30f;
                                 draw->AddRect(a, b, ImGui::GetColorU32(outline), 4.0f * sideScale, 0, sideScale);
-                                if (selectedFunction == &f) draw->AddRectFilled(
+                                if (selectedRow) draw->AddRectFilled(
                                     ImVec2(a.x, a.y + 4.0f * sideScale), ImVec2(a.x + 2.0f * sideScale, b.y - 4.0f * sideScale),
                                     ImGui::GetColorU32(theme::col::accent()), sideScale);
                                 ImGui::TablePopBackgroundChannel();
@@ -20213,29 +21765,37 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                                 ImGui::TextUnformatted(nm.c_str());
                                 ImGui::TextDisabled("%s", address);
                                 if (guessShown) {
-                                    auto rit = guessReason_.find(f.address);
+                                    auto rit = guessReason_.find(item.address);
                                     ImGui::TextColored(theme::col::warn(), "Guessed name: %s",
                                         rit != guessReason_.end() ? rit->second.c_str() : "heuristic");
                                 }
+                                if (item.pdb)
+                                    ImGui::TextColored(theme::col::good(), "Exact PDB function symbol");
                                 ImGui::EndTooltip();
                             }
                             if (ImGui::BeginPopupContextItem("fnctx")) {
-                                if (ImGui::MenuItem("Go to")) gotoStatic(ctx, f.address);
-                                renderFunctionDestinations(ctx, f.address);
+                                if (ImGui::MenuItem("Go to")) gotoStatic(ctx, ds::ImageVA{item.address});
+                                renderFunctionDestinations(ctx, item.address,
+                                                           item.analyzed != nullptr);
                                 if (ImGui::MenuItem("Rename...")) {
-                                    annPopupVA_ = f.address;
+                                    annPopupVA_ = item.address;
                                     std::snprintf(renameBuf_, sizeof(renameBuf_), "%s", nm.c_str());
                                     openRenamePopup_ = true;
                                 }
                                 if (ImGui::MenuItem("Copy address"))
                                     ImGui::SetClipboardText(address);
                                 if (ImGui::MenuItem("Copy name")) ImGui::SetClipboardText(nm.c_str());
+                                if (item.pdb && ImGui::MenuItem("Define function from PDB symbol..."))
+                                    openAnalystOverrideEditor(ctx, item.address,
+                                        item.size ? item.size : 1);
                                 ImGui::Separator();
+                                ImGui::BeginDisabled(!item.analyzed);
                                 if (ImGui::MenuItem("Save function as ASM..."))
-                                    openCodeExport(ctx, CodeExportFormat::Assembly, true, f.address);
-                                ImGui::BeginDisabled(!ArchIsX86_32Or64(ctx.staticArch()));
-                                if (ImGui::MenuItem("Save function as C..."))
-                                    openCodeExport(ctx, CodeExportFormat::C, true, f.address);
+                                    openCodeExport(ctx, CodeExportFormat::Assembly, true, item.address);
+                                ImGui::BeginDisabled(!ArchSupportsDecompiler(ctx.staticArch()));
+                                if (ImGui::MenuItem("Save function as pseudocode..."))
+                                    openCodeExport(ctx, CodeExportFormat::Pseudocode, true, item.address);
+                                ImGui::EndDisabled();
                                 ImGui::EndDisabled();
                                 ImGui::EndPopup();
                             }
@@ -20270,11 +21830,12 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                             if (ImGui::IsItemHovered()) {
                                 if (userNamed) ImGui::SetTooltip("User-defined name");
                                 else if (guessShown) {
-                                    auto rit = guessReason_.find(f.address);
+                                    auto rit = guessReason_.find(item.address);
                                     ImGui::SetTooltip("Heuristic name - %s",
                                         rit != guessReason_.end()
                                             ? rit->second.c_str() : "evidence-based guess");
-                                } else if (knownSymbol) ImGui::SetTooltip("Known or discovered symbol");
+                                } else if (pdbNamed) ImGui::SetTooltip("Exact PDB function symbol");
+                                else if (knownSymbol) ImGui::SetTooltip("Known or discovered symbol");
                                 else ImGui::SetTooltip("Generated address name");
                             }
                             }
@@ -20292,7 +21853,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             char count[48]; std::snprintf(count, sizeof(count), "%zu%s", strings_.size(), stringsTruncated_ ? "+" : "");
             const ImVec4 stringInk = theme::col::stringText();
             const ImVec2 stringHeading = ImGui::GetCursorScreenPos();
-            ui::PaneHeading("Strings", stringsTruncated_ ? "partial" : nullptr,
+            ui::PaneHeading("Strings", (stringsTruncated_ || (stringsLive_ && stringsCoverageIncomplete_)) ? "partial" : nullptr,
                 static_cast<int>(strings_.size()), &stringInk);
             const ImVec2 afterStringHeading = ImGui::GetCursorScreenPos();
             const DbgSnapshot& ssnap = *frameSnap_;
@@ -20332,13 +21893,19 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 // an actionable empty state when no process/file is available.
                 scanStrings(ctx);
             }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scan the attached process's memory instead of the file on disk.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scan loaded module images in the attached process. Search bytes also searches readable heap and stack regions.");
             ImGui::SameLine();
             ImGui::TextDisabled(stringsLive_ ? "LIVE" : "FILE");
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("ASCII/UTF-8 and UTF-16LE. %s",
                     stringsTruncated_ ? "A scan safety limit was reached; results may be incomplete."
                                       : "Addresses belong to the displayed FILE or LIVE source.");
+            if (stringsLive_) {
+                ImGui::TextWrapped("Module strings are a snapshot. Scan again after execution to refresh them.");
+                if (!stringsLiveStatus_.empty()) ImGui::TextWrapped("%s", stringsLiveStatus_.c_str());
+            } else {
+                ImGui::TextWrapped("Collected strings from mapped file bytes. Search bytes includes file-only data and overlays.");
+            }
             if (ImGui::MenuItem("Navigator tools and analysis queue")) openNavigatorTools = true;
             ImGui::EndPopup();
             }
@@ -20349,6 +21916,15 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             ui::SearchBox("##strf", "Filter strings", strFilter_, sizeof(strFilter_), 0.0f);
             ImGui::PopStyleVar();
             ui::ItemTooltip("Case-insensitive text search. Press Escape to clear the filter.");
+            if (!stringsLive_ && strFilter_[0]) {
+                if (ImGui::Button("Find code that changes this", ImVec2(-1, 0))) {
+                    std::snprintf(behaviorGuideQuery_, sizeof(behaviorGuideQuery_), "%s", strFilter_);
+                    behaviorGuideOpen_ = true; behaviorSearchFilter_ = 0;
+                    behaviorSearchChangedAt_ = -1.0;
+                    requestBehaviorSearch(ctx, true);
+                }
+                ui::ItemTooltip("Search matching text, rank stored-value changes before checks, and open the best Python result. Spaces and identifier separators are ignored.");
+            }
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 999.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * sideScale, 2.0f * sideScale));
             const char* encodings[] = {"ALL", "ASCII", "UTF-16"};
@@ -20364,6 +21940,21 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 ImGui::PopID();
             }
             ImGui::PopStyleVar(2);
+
+            if (strFilter_[0]) {
+                if (ImGui::SmallButton("Search bytes...")) ImGui::OpenPopup("string_byte_search");
+                ui::ItemTooltip("Search this text directly in FILE bytes or readable LIVE memory, including text missing from the collected list.");
+                if (ImGui::BeginPopup("string_byte_search")) {
+                    ImGui::TextDisabled(stringsLive_ ? "Readable process memory" : "Whole file, including overlays");
+                    ImGui::TextDisabled("Exact text; case-sensitive.");
+                    const bool available = stringsLive_ ? ssnap.attached() : ctx.staticBinary().loaded();
+                    if (ImGui::MenuItem("Search UTF-8 bytes", nullptr, false, available))
+                        searchStringBytes(ctx, false);
+                    if (ImGui::MenuItem("Search UTF-16 bytes", nullptr, false, available))
+                        searchStringBytes(ctx, true);
+                    ImGui::EndPopup();
+                }
+            }
 
             // Refresh only when the query or published strings change. Counts and
             // empty/scan feedback belong above the fill-height scrolling table,
@@ -20393,6 +21984,8 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     fraction = (float)(time - std::floor(time));
                 }
                 ImGui::ProgressBar(fraction, ImVec2(-FLT_MIN, 4.0f * sideScale), "");
+            } else if (stringsLive_ && stringsCoverageIncomplete_ && !stringsLiveStatus_.empty()) {
+                ImGui::TextColored(theme::col::warn(), "%s", stringsLiveStatus_.c_str());
             } else if (stringsScanned_ && strings_.empty()) {
                 ImGui::TextDisabled(stringsLive_ ? "No strings found in process memory." : "No strings found in this file.");
             } else if (!stringsScanned_) {
@@ -20402,7 +21995,9 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             } else if (strVisible_.empty()) {
                 ImGui::TextDisabled("No matches. Clear or change the filter.");
             }
-            if (stringsTruncated_)
+            if (stringsLive_ && stringsCoverageIncomplete_)
+                ImGui::TextColored(theme::col::warn(), "Partial results: some memory was not scanned.");
+            else if (stringsTruncated_)
                 ImGui::TextColored(theme::col::warn(), "Partial results: scan limit reached.");
             ImGui::PopTextWrapPos();
 
@@ -20443,8 +22038,8 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     const float stringRight = stringPos.x + ImGui::GetContentRegionAvail().x;
                     const bool selectedString = cursorValid_ && cursorLive_ == stringsLive_ && cursorVA_ == s.address;
                     if (ImGui::Selectable("##string_row", selectedString, ImGuiSelectableFlags_SpanAllColumns)) {
-                        if (stringsLive_) { mainView_ = 4; liveNavigate(s.address); }
-                        else gotoStatic(ctx, s.address);
+                        if (stringsLive_) liveNavigate(RuntimeVA{s.address}, stringsLiveOwner_);
+                        else gotoStatic(ctx, ds::ImageVA{s.address});
                     }
                     if (ImGui::IsItemHovered()) {
                         ImGui::BeginTooltip();
@@ -20460,13 +22055,23 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     }
                     if (ImGui::BeginPopupContextItem("sm")) {
                         if (ImGui::MenuItem("Go to")) {
-                            if (stringsLive_) { mainView_ = 4; liveNavigate(s.address); }
-                            else gotoStatic(ctx, s.address);
+                            if (stringsLive_) liveNavigate(RuntimeVA{s.address}, stringsLiveOwner_);
+                            else gotoStatic(ctx, ds::ImageVA{s.address});
                         }
                         if (ImGui::MenuItem("Find references (where used)"))
                             startXrefSearch(ctx, s.address, stringsLive_);
+                        if (ImGui::MenuItem("Trace behavior from this string"))
+                            requestStringActionTrace(ctx, s.address, s.text, stringsLive_);
                         if (ImGui::MenuItem("Trace related value changes"))
                             requestStringActionTrace(ctx, s.address, s.text, stringsLive_);
+                        if (ImGui::MenuItem("Discover behavior")) {
+                            if (!stringsLive_) ctx.discoverBehavior(0, false, s.text);
+                            else {
+                                uint64_t mapped = 0;
+                                if (exactLiveToStaticVA(ctx, s.address, mapped)) ctx.discoverBehavior(0, false, s.text);
+                                else ui::Toast(ui::ToastKind::Warn, "Open the matching analyzed module before investigating this live string.");
+                            }
+                        }
                         if (!stringsLive_ && crackmeTriageValid_) {
                             std::vector<size_t> authorizationAnchors;
                             const uint64_t stringBytes =
@@ -20576,9 +22181,9 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                         if (const std::vector<uint64_t>* refs = xrefIndex_.sources(s.address);
                             refs && !refs->empty()) {
                             if (const Func* fn = funcContaining(refs->front())) {
-                                std::string dn = annName(ctx, fn->address);
-                                const std::string& nm = dn.empty() ? fn->name : dn;
-                                if (ImGui::Selectable(nm.c_str())) gotoStatic(ctx, fn->address);
+                                const std::string nm = functionDisplayName(fn->address,
+                                                                           fn->name);
+                                if (ImGui::Selectable(nm.c_str())) gotoStatic(ctx, ds::ImageVA{fn->address});
                                 if (ImGui::IsItemHovered() && refs->size() > 1)
                                     ImGui::SetTooltip("%zu referencing site(s); click for the function", refs->size());
                             } else {
@@ -20634,8 +22239,9 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 (cursorLive_ || !asmFullProgram_ ||
                  listingInstructionBoundaryExact(cursorVA_));
             ImGui::BeginDisabled(!ctx.staticBinary().loaded() || !cursorValid_ || !bookmarkHereExact);
-            if (ImGui::SmallButton("+ here"))
-                bookmarks_.push_back({ bookmarkHereVA, "bookmark" });
+            if (ImGui::SmallButton("+ here")) {
+                applyProjectEdit(ctx, AddDocumentBookmarks{{{bookmarkHereVA, "bookmark"}}}, "bookmark");
+            }
             ImGui::EndDisabled();
             if (!bookmarkHereExact && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 if (!bookmarkAddressExact)
@@ -20645,6 +22251,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             }
             ImGui::SameLine(); ImGui::TextDisabled("(persists with the project)");
             int removeAt = -1;
+            std::optional<SetDocumentBookmarkLabel> bookmarkLabelEdit;
             if (!bookmarks_.empty() && ui::BeginDataTable(
                     "bookmark_inspector", 2,
                     ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
@@ -20664,15 +22271,17 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                                   (unsigned long long)b.address);
                     if (ImGui::Selectable(address, false,
                                           ImGuiSelectableFlags_SpanAllColumns))
-                        gotoStatic(ctx, b.address);
+                        gotoStatic(ctx, ds::ImageVA{b.address});
                     if (ImGui::BeginPopupContextItem("bmctx")) {
-                        if (ImGui::MenuItem("Go to")) gotoStatic(ctx, b.address);
+                        if (ImGui::MenuItem("Go to")) gotoStatic(ctx, ds::ImageVA{b.address});
                         ImGui::SetNextItemWidth(180);
                         char nameTmp[64];
                         std::snprintf(nameTmp, sizeof(nameTmp), "%s", b.label.c_str());
                         if (ImGui::InputText("label", nameTmp, sizeof(nameTmp),
-                                             ImGuiInputTextFlags_EnterReturnsTrue))
-                            b.label = nameTmp;
+                                             ImGuiInputTextFlags_EnterReturnsTrue) && b.label != nameTmp) {
+                            // Defer replacement until row rendering releases its bookmark reference.
+                            bookmarkLabelEdit = SetDocumentBookmarkLabel{static_cast<size_t>(i), nameTmp};
+                        }
                         if (ImGui::MenuItem("Remove")) removeAt = i;
                         ImGui::EndPopup();
                     }
@@ -20682,7 +22291,10 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 }
                 ui::EndDataTable();
             }
-            if (removeAt >= 0) bookmarks_.erase(bookmarks_.begin() + removeAt);
+            if (bookmarkLabelEdit) applyProjectEdit(ctx, std::move(*bookmarkLabelEdit), "bookmark label");
+            if (removeAt >= 0) {
+                applyProjectEdit(ctx, RemoveDocumentBookmark{static_cast<size_t>(removeAt)}, "bookmark removal");
+            }
             if (bookmarks_.empty())
                 ui::EmptyState(DS_ICON_BOOKMARKS, "No bookmarks yet",
                     "Choose an instruction and use + here to keep a place in this investigation.");
@@ -20718,7 +22330,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             } else if (ui::BeginDataTable("byte_search_hits", 1,
                        ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
                        ImGuiTableFlags_BordersInnerH)) {
-                ImGui::TableSetupColumn("Address");
+                ImGui::TableSetupColumn("Address / file offset");
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableHeadersRow();
                 ImGuiListClipper hitClip;
@@ -20726,20 +22338,10 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     searchHits_.size(), (size_t)(std::numeric_limits<int>::max)()));
                 while (hitClip.Step())
                     for (int i = hitClip.DisplayStart; i < hitClip.DisplayEnd; ++i) {
-                        const uint64_t address = searchHits_[(size_t)i];
                         ImGui::TableNextRow();
                         ImGui::PushID(i);
-                        char label[32];
-                        std::snprintf(label, sizeof(label), "0x%llX",
-                                      (unsigned long long)address);
-                        if (ImGui::Selectable(label)) {
-                            if (byteSearchSessionGeneration_ != 0) {
-                                mainView_ = 4;
-                                liveNavigate(address);
-                            } else {
-                                gotoStatic(ctx, address);
-                            }
-                        }
+                        ImGui::TableSetColumnIndex(0);
+                        renderByteSearchHit(ctx, searchHits_[static_cast<size_t>(i)]);
                         ImGui::PopID();
                     }
                 ui::EndDataTable();
@@ -20832,6 +22434,7 @@ void BinaryViewTab::renderSectionsTab(AppContext& ctx) {
         ImGui::EndTabItem();
         return;
     }
+    if (projectCheckpointError_) ImGui::TextWrapped("%s", projectCheckpointError_);
     if (listingLayout_.sections.size() != ctx.staticBinary().sections().size()) {
         ReconcileListingLayout(ctx.staticBinary(), listingLayout_);
         listingLayoutChanged(ctx);
@@ -20840,6 +22443,7 @@ void BinaryViewTab::renderSectionsTab(AppContext& ctx) {
     bool changed = false;
     if (ImGui::SmallButton("...##section_tools")) ImGui::OpenPopup("section_tools");
     if (ImGui::BeginPopup("section_tools")) {
+        if (ImGui::MenuItem("Reload saved layout")) reloadListingLayout(ctx);
         if (ImGui::MenuItem("Code defaults")) {
             listingLayout_ = MakeDefaultListingLayout(ctx.staticBinary());
             changed = true;
@@ -20849,7 +22453,7 @@ void BinaryViewTab::renderSectionsTab(AppContext& ctx) {
             if (ImGui::MenuItem("Fold PE header", nullptr, &listingLayout_.peHeaderFolded)) changed = true;
             if (ImGui::MenuItem("Go to PE header")) {
                 listingLayout_.peHeaderVisible = true; listingLayout_.peHeaderFolded = false;
-                changed = true; mainView_ = 0; navigateTo(ctx.staticBinary().imageBase());
+                changed = true; mainView_ = 0; navigateTo(ds::ImageVA{ctx.staticBinary().imageBase()});
             }
         }
         ImGui::EndPopup();
@@ -20870,7 +22474,7 @@ void BinaryViewTab::renderSectionsTab(AppContext& ctx) {
                               ImGuiSelectableFlags_None, ImVec2(0, 23.0f * scale))) {
             state.visible = true; state.folded = false; changed = true; mainView_ = 0;
             if (section.virtualAddress <= UINT64_MAX - ctx.staticBinary().imageBase())
-                navigateTo(ctx.staticBinary().imageBase() + section.virtualAddress);
+                navigateTo(ds::ImageVA{ctx.staticBinary().imageBase() + section.virtualAddress});
         }
         ImGui::PopStyleColor();
         if (ImGui::IsItemHovered())
@@ -20911,17 +22515,16 @@ void BinaryViewTab::renderSectionsTab(AppContext& ctx) {
 }
 
 // ---- Advanced analysis features ---------------------------------------------
-// Run synchronously on demand (matching the decompiler's lazy-synchronous model);
-// the AnalysisService worker path is a documented follow-up. With the stub engine
-// (engines feature off) synthesis/path exploration report "engine unavailable";
-// the hot-patch assembly tier works now.
+// AnalysisService owns synthesis/path execution and immutable request images.
+// Optional-engine availability remains separate from retained result evidence.
 
 static Arch archOf(AppContext& ctx) { return ctx.staticArch(); }
 
 void BinaryViewTab::runSynthesis(AppContext& ctx, uint64_t lo, uint64_t end) {
-    if (!ctx.staticBinary().loaded() || end <= lo) return;
+    if (!documentMatches(ctx) || !ctx.staticBinary().loaded() || end <= lo) return;
     lowerAdvancedMode_ = true;
     lowerDockCollapsed_ = false;
+    synthHave_ = synthPending_ = false; synthFocus_ = true; synthSource_ = {}; synthStatus_.clear();
     if (!ArchIsX86_32Or64(ctx.staticArch())) {
         synthHave_ = false; synthPending_ = false; synthFocus_ = true;
         ui::Toast(ui::ToastKind::Warn,
@@ -20929,29 +22532,84 @@ void BinaryViewTab::runSynthesis(AppContext& ctx, uint64_t lo, uint64_t end) {
                   "; the symbolic register model is x86/x64-only.");
         return;
     }
-    // Off the render thread via the AnalysisService worker (K_Synthesis); the result is
-    // adopted in the bulk-drain loop. Current epoch so a load/patch supersedes it.
-    synthHave_ = false; synthPending_ = true; synthFocus_ = true;
-    ctx.staticAnalysis().requestBulk(&ctx.staticBinary(), ctx.staticDecoderConfig(), K_Synthesis, guessNames_,
-                             ctx.staticAnalysis().epoch(), 0, lo, end, true);
+    if (!SymEngineAvailable()) { synthStatus_ = "Synthesis generation is not included in this build."; return; }
+    synthSource_ = ctx.beginStaticSynthesisRequest(ImageVA{lo}, ImageVA{end});
+    if (!synthSource_) { synthStatus_ = "Select a fully mapped FILE region before running synthesis."; return; }
+    try {
+        synthPending_ = true;
+        ctx.staticAnalysis().requestAnalysis({.source = {.binary = &ctx.staticBinary(), .decoder = synthSource_.decoder(),
+            .epoch = synthSource_.epoch(), .guessNames = guessNames_}, .passes = K_Synthesis,
+            .region = {lo, end, true}, .target = SynthesisAnalysisInputs{synthSource_.requestId()}});
+    } catch (const std::bad_alloc&) {
+        synthPending_ = false; synthSource_ = {};
+        try { synthStatus_ = "Insufficient memory to request synthesis."; } catch (...) {}
+    }
+}
+
+bool BinaryViewTab::adoptSynthesisResult(AppContext& ctx, AnalysisResult& result) {
+    if (!synthPending_ || !documentMatches(ctx) || !ctx.validStaticSynthesisWitness(synthSource_) ||
+        result.requestId != synthSource_.requestId() || result.epoch != synthSource_.epoch() ||
+        result.imageRevision != synthSource_.imageRevision() || result.decoderSignature != AnalysisIsaSignature(synthSource_.decoder()) ||
+        result.moduleBase || !result.regionValid || result.regionLo != synthSource_.begin() || result.regionHi != synthSource_.end()) return false;
+    if (result.has<AnalysisFailure>()) {
+        synthStatus_ = result.as<AnalysisFailure>().failure;
+        synthPending_ = synthHave_ = false;
+        return true;
+    }
+    if (!result.has<SynthesisAnalysisOutput>()) return false;
+    const auto& candidate = result.as<SynthesisAnalysisOutput>().synth;
+    if (candidate.regionStart != synthSource_.begin() || candidate.regionSize != synthSource_.end() - synthSource_.begin()) return false;
+    synth_ = std::move(result.as<SynthesisAnalysisOutput>().synth);
+    synthHave_ = true; synthPending_ = false; synthFocus_ = true; synthStatus_.clear();
+    return true;
+}
+
+bool BinaryViewTab::saveSynthesisResult(AppContext& ctx) {
+    try {
+        if (!documentMatches(ctx) || !synthHave_ || !ctx.validStaticSynthesisWitness(synthSource_)) {
+            synthStatus_ = "This synthesis belongs to an older FILE image, decoder or request. Run synthesis again.";
+            return false;
+        }
+        if (!synth_.inEnvelope || !synth_.rejectedReason.empty()) {
+            synthStatus_ = "This result has no accepted synthesis evidence to save.";
+            return false;
+        }
+        // The fresh project ticket only permits appending to current metadata;
+        // the independent producer witness must still match at final commit.
+        const auto ticket = ctx.staticDocumentEditTicket();
+        std::string acceptedStatus = "Saved synthesis evidence to the project.";
+        const auto& r = synth_;
+        const auto result = ctx.editStaticAnalystMetadata(ticket, AppendDocumentSynthesis{synthSource_,
+            {r.regionStart, r.regionSize, r.cleanedPseudoC, r.samplesPassed, r.samplesTotal, r.z3Equivalent, r.reasoning}}, "save synthesis");
+        if (!result.accepted()) { synthStatus_ = result.error; return false; }
+        if (result.applied()) ctx.notifyDocumentProjectEdited();
+        synthStatus_.swap(acceptedStatus); // no fallible work after publication
+        return true;
+    } catch (const std::bad_alloc&) {
+        try { synthStatus_ = "Insufficient memory to prepare synthesis acceptance; saved results were kept."; } catch (...) {}
+        return false;
+    }
 }
 
 void BinaryViewTab::renderSynthesisTab(AppContext& ctx) {
     ImGuiTabItemFlags f = synthFocus_ ? ImGuiTabItemFlags_SetSelected : 0;
     synthFocus_ = false;
     if (!ImGui::BeginTabItem("Synthesis", nullptr, f)) return;
-    if (!SymEngineAvailable()) {
+    if (!SymEngineAvailable() && !synthHave_) {
         ImGui::TextColored(theme::col::warn(), "Not included in this build.");
         ImGui::TextDisabled("Rebuild with the optional symbolic-engine feature to enable synthesis.");
         ImGui::EndTabItem();
         return;
     }
-    if (!ArchIsX86_32Or64(ctx.staticArch())) {
+    if (!ArchIsX86_32Or64(ctx.staticArch()) && !synthHave_) {
         ImGui::TextDisabled("Synthesis is unavailable for %s.", ArchName(ctx.staticArch()));
         ImGui::TextDisabled("The symbolic executor currently models x86/x64 registers and calling state only.");
         ImGui::EndTabItem();
         return;
     }
+    const bool sourceCurrent = documentMatches(ctx) && ctx.validStaticSynthesisWitness(synthSource_);
+    if (synthPending_ && !sourceCurrent) { synthPending_ = false; synthHave_ = false; }
+    if (!synthStatus_.empty()) ImGui::TextWrapped("%s", synthStatus_.c_str());
     if (synthPending_) {
         ImGui::TextDisabled("Synthesizing region\xE2\x80\xA6 (running on the analysis worker)");
         ImGui::EndTabItem();
@@ -20965,6 +22623,7 @@ void BinaryViewTab::renderSynthesisTab(AppContext& ctx) {
         return;
     }
     const SynthResult& r = synth_;
+    if (!sourceCurrent) ImGui::TextColored(theme::col::warn(), "Earlier FILE result: image, decoder or request changed. Run synthesis again before saving.");
     ImGui::Text("Region 0x%llX  (%u bytes)", (unsigned long long)r.regionStart, r.regionSize);
     if (!r.inEnvelope) {
         ImGui::TextColored(theme::col::bad(), "Out of envelope: %s", r.rejectedReason.c_str());
@@ -20978,12 +22637,9 @@ void BinaryViewTab::renderSynthesisTab(AppContext& ctx) {
         ui::PushMono();
         ImGui::TextUnformatted(r.cleanedPseudoC.c_str());
         ui::PopMono();
-        if (ImGui::SmallButton("Save to project")) {
-            ctx.staticProject().syntheses.push_back(PjSynthesis{
-                r.regionStart, r.regionSize, r.cleanedPseudoC,
-                r.samplesPassed, r.samplesTotal, r.z3Equivalent, r.reasoning });
-            projectDirty_ = true;
-        }
+        ImGui::BeginDisabled(!sourceCurrent);
+        if (ImGui::SmallButton("Save to project")) saveSynthesisResult(ctx);
+        ImGui::EndDisabled();
     }
     if (!r.reasoning.empty()) ImGui::TextDisabled("%s", r.reasoning.c_str());
     ImGui::EndTabItem();
@@ -20998,6 +22654,7 @@ void BinaryViewTab::openHotPatch(AppContext& ctx, uint64_t siteVA, uint32_t orig
 }
 
 void BinaryViewTab::applyHotPatch(AppContext& ctx) {
+    if (livePatchWorkflow_) { hotStatus_ = "A FILE/LIVE patch is still pending verification or recovery."; return; }
     if (ctx.staticProject().patchRecoveryPending) {
         hotStatus_ = "Recover the retained saved records in Patches first.";
         return;
@@ -21057,8 +22714,6 @@ void BinaryViewTab::applyHotPatch(AppContext& ctx) {
     // Preflight every FILE and LIVE write before committing the first. Runtime
     // rollback bytes come from one exact debugger identity and are intentionally
     // independent of the FILE-image rollback bytes below.
-    std::vector<std::vector<uint8_t>> rollbackBytes;
-    rollbackBytes.reserve(pr.writes.size());
     std::vector<PreparedPatchLiveWrite> preparedLive(pr.writes.size());
     const DbgSnapshot transactionSnap = frameSnap_ ? *frameSnap_ : ctx.debug.snapshot();
     const DebugTargetIdentity transactionOwner{
@@ -21095,15 +22750,12 @@ void BinaryViewTab::applyHotPatch(AppContext& ctx) {
             hotStatus_ = "place: transaction refused because planned same-address writes have different lengths";
             return;
         }
-        size_t ignored = 0;
-        const uint8_t* current = ctx.staticBinary().ptrFromVA(w.va, ignored);
-        rollbackBytes.emplace_back(current, current + w.bytes.size());
-
         PreparedPatchLiveWrite& live = preparedLive[i];
         live.owner = transactionOwner;
         live.fileVA = w.va;
         uint64_t runtimeVA = 0;
-        if (transactionSnap.attached() && transactionOwner.valid() &&
+        if (projectPatchSetEnabled(ctx.staticProject(), destinationSetId) &&
+            transactionSnap.attached() && transactionOwner.valid() &&
             staticBreakpointRuntimeVA(ctx, w.va, runtimeVA)) {
             live.liveRequested = true;
             ++liveMappedSpans;
@@ -21111,9 +22763,8 @@ void BinaryViewTab::applyHotPatch(AppContext& ctx) {
             live.observed.resize(w.bytes.size());
             // Rollback uses the writer's logical-byte contract, including
             // bytes hidden under user and internal software breakpoints.
-            if (ctx.debug.readMemoryMaskedForSession(
-                    transactionOwner.pid, transactionOwner.sessionGeneration,
-                    runtimeVA, live.observed.data(), live.observed.size()) !=
+            if (ctx.debug.readMemoryMasked(transactionOwner, RuntimeVA{runtimeVA},
+                std::span<uint8_t>{live.observed.data(), live.observed.size()}) !=
                 live.observed.size()) {
                 hotStatus_ = "place: transaction refused because exact live rollback capture was incomplete";
                 return;
@@ -21129,96 +22780,59 @@ void BinaryViewTab::applyHotPatch(AppContext& ctx) {
         hotStatus_ = "place: live detour refused because every cave/site span must map in one debugger session";
         return;
     }
-    std::vector<PjPatch> patchesBefore = ctx.staticProject().patches;
-    LivePatchOriginalMap liveOriginalsBefore = livePatchOriginals_;
-    const auto liveSetOwnersBefore = livePatchSetOwners_;
-    const size_t liveOriginalBytesBefore = livePatchOriginalBytes_;
-    for (size_t i = 0; i < pr.writes.size(); ++i) {
-        const auto& w = pr.writes[i];
-        PatchApplyOutcome applied;
-        const bool accepted = applyPatchBytes(
-            ctx, w.va, w.bytes, (uint32_t)w.origLen, false,
-            &preparedLive[i], &applied);
-        const bool liveComplete = !preparedLive[i].liveRequested || applied.liveComplete;
-        if (!accepted || !applied.staticCommitted || !liveComplete) {
-            // Include the current span when its static commit happened or its
-            // live write may have been partial. Every runtime restore uses the
-            // pre-transaction bytes captured above, never FILE rollback bytes.
-            const size_t touched = applied.staticCommitted || applied.liveBytesWritten
-                                 ? i + 1 : i;
-            bool staticRollbackComplete = true;
-            bool liveRollbackComplete = true;
-            for (size_t j = touched; j-- > 0;) {
-                const size_t restored = ctx.writeStaticImage(
-                    pr.writes[j].va, rollbackBytes[j].data(), rollbackBytes[j].size());
-                if (restored != rollbackBytes[j].size())
-                    staticRollbackComplete = false;
-                else
-                    invalidatePatchedListingSpan(
-                        ctx, pr.writes[j].va, rollbackBytes[j].size());
-                const PreparedPatchLiveWrite& live = preparedLive[j];
-                if (live.liveRequested &&
-                    ctx.debug.writeMemoryForSession(
-                        transactionOwner.pid, transactionOwner.sessionGeneration,
-                        live.runtimeVA, live.observed.data(), live.observed.size()) !=
-                    live.observed.size())
-                    liveRollbackComplete = false;
+    BatchDocumentPatches fileBatch;
+    fileBatch.appendAffectedInOrder = true;
+    fileBatch.source = PjHotPatch{hotSiteVA_, PatchLangName(lang), std::string(hotEditor_)};
+    for (uint64_t address : persistedWriteOrder) {
+        const auto write = std::find_if(pr.writes.rbegin(), pr.writes.rend(),
+            [=](const auto& value) { return value.va == address; });
+        fileBatch.writes.push_back({ImageVA{address}, destinationSetId, write->bytes});
+    }
+    auto preparedFile = ctx.prepareStaticPatchEdit(fileBatch, "hot-patch transaction");
+    if (!preparedFile.ready()) {
+        hotStatus_ = "place: " + preparedFile.preview().error;
+        return;
+    }
+    if (liveMappedSpans) {
+        auto originals = livePatchOriginals_;
+        auto owners = livePatchSetOwners_;
+        size_t retainedBytes = livePatchOriginalBytes_;
+        std::vector<DebugMemoryWriteSpan> writes;
+        writes.reserve(liveMappedSpans);
+        for (size_t i = 0; i < preparedLive.size(); ++i) if (preparedLive[i].liveRequested) {
+            const auto& live = preparedLive[i];
+            if (const auto old = owners.find(live.fileVA); old != owners.end() && old->second != destinationSetId) {
+                hotStatus_ = "place: another patch set owns the retained LIVE original"; return;
             }
-            ctx.staticProject().patches = std::move(patchesBefore);
-            livePatchOriginals_ = std::move(liveOriginalsBefore);
-            livePatchSetOwners_ = liveSetOwnersBefore;
-            livePatchOriginalBytes_ = liveOriginalBytesBefore;
-            ctx.markProjectDirty();
-            if ((!staticRollbackComplete || !liveRollbackComplete) &&
-                ctx.staticBinary().isMappedImage())
-                ctx.invalidateStaticDebugImageIdentity();
-            hotStatus_ = staticRollbackComplete && liveRollbackComplete
-                ? "place: transaction failed; static and exact-session live state were restored"
-                : "place: transaction failed and at least one exact rollback write was incomplete";
-            return;
+            const auto module = capturedPatchModule(transactionSnap,live.runtimeVA,live.observed.size());
+            auto original = PlanLivePatchOriginal(originals,retainedBytes,transactionOwner,
+                live.fileVA,live.runtimeVA,live.observed,module);
+            if (!original.success || !module) { hotStatus_ = "place: exact original bytes and module incarnation are required"; return; }
+            retainedBytes = original.retainedBytesAfter;
+            originals[live.fileVA] = std::move(original.original); owners[live.fileVA] = destinationSetId;
+            // pr.writes is already CAVE then SITE; FILE records keep their own
+            // canonical order and native rollback reverses actual write order.
+            writes.push_back({RuntimeVA{live.runtimeVA},pr.writes[i].bytes,true,live.observed,module});
         }
+        (void)queueLivePatch(ctx,transactionSnap,std::move(preparedFile),std::move(writes),
+            std::move(originals),std::move(owners),{},"Hot-patch",false,false,true);
+        hotStatus_ = patchStatus_;
+        return;
     }
-    // Runtime-safe application order is not the persisted semantic order.
-    // Rebuild only the affected records so Save Binary As/export retain the
-    // planner's stable SITE-then-CAVE ordering; static bytes are already final.
-    {
-        const std::vector<PjPatch>& appliedPatches = ctx.staticProject().patches;
-        std::unordered_set<uint64_t> affected(persistedWriteOrder.begin(),
-                                              persistedWriteOrder.end());
-        std::vector<PjPatch> persisted = patchesBefore;
-        persisted.erase(std::remove_if(persisted.begin(), persisted.end(),
-            [&](const PjPatch& patch) {
-                return patch.patchSetId == destinationSetId &&
-                       affected.count(patch.address) != 0;
-            }),
-            persisted.end());
-        for (size_t i = 0; i < persistedWriteOrder.size(); ++i) {
-            const uint64_t address = persistedWriteOrder[i];
-            if (std::find(persistedWriteOrder.begin() + i + 1,
-                          persistedWriteOrder.end(), address) != persistedWriteOrder.end())
-                continue; // one record per start VA: the final same-VA write wins
-            const auto record = std::find_if(appliedPatches.begin(), appliedPatches.end(),
-                [&](const PjPatch& patch) {
-                    return patch.address == address &&
-                           patch.patchSetId == destinationSetId;
-                });
-            if (record != appliedPatches.end()) persisted.push_back(*record);
-        }
-        ctx.staticProject().patches = std::move(persisted);
-        ctx.markProjectDirty();
-    }
-    ctx.staticProject().hotPatches.push_back(PjHotPatch{ hotSiteVA_, PatchLangName(lang), std::string(hotEditor_) });
-    projectDirty_ = true;
+    std::string acceptedStatus;
     if (pr.status == PlaceStatus::InSpan) {
-        hotStatus_ = "patched in-span (" + std::to_string(cr.bytes.size()) + " bytes)";
+        acceptedStatus = "patched in-span (" + std::to_string(cr.bytes.size()) + " bytes)";
     } else {
         char b[64];
         if (pr.caveVAValid)
             std::snprintf(b, sizeof(b), "patched via detour @ 0x%llX", (unsigned long long)pr.caveVA);
         else
             std::snprintf(b, sizeof(b), "patched via detour");
-        hotStatus_ = b;
+        acceptedStatus = b;
     }
+    if (!commitPatchTransaction(ctx,std::move(preparedFile),"Hot-patch recorded",
+            DocumentLiveImageCommit::InvalidateMappedIdentity,false,false)) { hotStatus_ = patchStatus_; return; }
+    hotStatus_.swap(acceptedStatus);
 }
 
 static bool IsLegacyPythonHotPatch(const PjHotPatch& patch) {
@@ -21305,12 +22919,7 @@ void BinaryViewTab::runPathExplore(AppContext& ctx, uint64_t rootVA) {
     for (const Func& function : functions_)
         if (function.noreturnValid && function.noreturn)
             noreturnTargets->push_back(function.address);
-    ctx.staticAnalysis().requestBulk(&ctx.staticBinary(), ctx.staticDecoderConfig(), K_PathExplore, guessNames_,
-                             ctx.staticAnalysis().epoch(), 0, rootVA,
-                             rootVA == UINT64_MAX ? rootVA : rootVA + 1, true,
-                             {}, {}, 0, projectOverridesSnapshot(ctx.staticProject()),
-                             projectPatchDigest(ctx.staticProject()), {}, false,
-                             std::move(noreturnTargets));
+    ctx.staticAnalysis().requestAnalysis({.source = {.binary = &ctx.staticBinary(), .decoder = ctx.staticDecoderConfig(), .epoch = ctx.staticAnalysis().epoch(), .guessNames = guessNames_, .authority = projectOverridesSnapshot(ctx.staticProject()), .orderedPatchDigest = projectPatchDigest(ctx.staticProject()), .noreturnTargets = std::move(noreturnTargets)}, .passes = K_PathExplore, .region = {rootVA, rootVA == UINT64_MAX ? rootVA : rootVA + 1, true}});
 }
 
 void BinaryViewTab::renderPathExplorerTab(AppContext& ctx) {
@@ -21344,7 +22953,7 @@ void BinaryViewTab::renderPathExplorerTab(AppContext& ctx) {
         const bool open = ImGui::TreeNodeEx((void*)(intptr_t)idx, ImGuiTreeNodeFlags_DefaultOpen,
                                             "0x%llX  [%s]", (unsigned long long)n.blockVA, PathTagName(n.tag));
         ImGui::PopStyleColor();
-        if (ImGui::IsItemClicked()) ctx.gotoAddress(n.blockVA);
+        if (ImGui::IsItemClicked()) ctx.gotoAddress(ds::ImageVA{n.blockVA});
         if (open) { for (int c : n.children) drawNode(c); ImGui::TreePop(); }
     };
     if (!pathTree_.nodes.empty()) drawNode(0);
@@ -22265,7 +23874,7 @@ void BinaryViewTab::renderAddressInspectorTab(AppContext& ctx) {
 }
 
 void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
-    ProjectState& project = ctx.staticProject();
+    const ProjectState& project = ctx.staticProject();
     const float patchScale = theme::UiScale();
     // This manager can be resized independently of the records drawer. Wrap
     // related controls before their labels or actions leave its right edge.
@@ -22306,37 +23915,9 @@ void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
         const auto stat = setStats.find(setId);
         return stat == setStats.end() ? uint64_t{0} : stat->second.second;
     };
-    auto setMetadataFailure = [&](const char* action,
-                                  const PjPatchSetPlan& plan) {
-        patchSetDiagnostic_ = std::string(action) + " refused: " +
-            PjPatchSetPlanErrorText(plan.error);
-        if (plan.conflictAddress) {
-            char address[48];
-            std::snprintf(address, sizeof(address),
-                          " (first overlap 0x%llX)",
-                          static_cast<unsigned long long>(
-                              plan.conflictAddress));
-            patchSetDiagnostic_ += address;
-        }
-        patchSetDiagnostic_ += ".";
-        patchStatus_ = patchSetDiagnostic_;
-        ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
-    };
-    auto commitSetMetadata = [&](std::vector<PjPatchSet> sets,
+    auto commitSetMetadata = [&](const DocumentPatchCommand& command,
                                  const char* action) {
-        const PjPatchSetPlan plan = BuildPatchSetPlan(project.patches, sets);
-        if (!plan.success) {
-            setMetadataFailure(action, plan);
-            return false;
-        }
-        project.patchSets.swap(sets);
-        normalizePatchDestination(project);
-        patchCompareValid_ = false;
-        patchSetDiagnostic_.clear();
-        ctx.markProjectDirty();
-        patchStatus_ = std::string(action) + ".";
-        ui::Toast(ui::ToastKind::Success, patchStatus_);
-        return true;
+        return transitionPatchSetState(ctx, command, action);
     };
 
     ImGui::SeparatorText("Patch experiments");
@@ -22366,16 +23947,14 @@ void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
             ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
         } else {
             uint64_t id = 0;
-            std::vector<PjPatchSet> desired = project.patchSets;
-            if (!NextPatchSetId(desired, id)) {
+            if (!NextPatchSetId(project.patchSets, id)) {
                 patchSetDiagnostic_ =
                     "Create set refused: no stable patch-set id remains available.";
                 patchStatus_ = patchSetDiagnostic_;
                 ui::Toast(ui::ToastKind::Error, patchSetDiagnostic_);
             } else {
                 try {
-                    desired.push_back({ id, name, true });
-                    if (commitSetMetadata(std::move(desired),
+                    if (commitSetMetadata(CreateDocumentPatchSet{name, true},
                                           "Patch set created")) {
                         patchDestinationSetId_ = id;
                         patchManageSetId_ = id;
@@ -22474,17 +24053,8 @@ void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
     }
 
     if (toggleRequested) {
-        std::vector<PjPatchSet> desired = project.patchSets;
-        const auto selected = std::find_if(
-            desired.begin(), desired.end(),
-            [&](const PjPatchSet& set) { return set.id == toggleSetId; });
-        if (selected != desired.end()) {
-            selected->enabled = toggleSetValue;
-            std::vector<PjPatch> patches = project.patches;
-            transitionPatchSetState(
-                ctx, std::move(patches), std::move(desired),
-                toggleSetValue ? "Patch set enabled" : "Patch set disabled");
-        }
+        transitionPatchSetState(ctx, EnableDocumentPatchSet{toggleSetId, toggleSetValue},
+            toggleSetValue ? "Patch set enabled" : "Patch set disabled");
     }
 
     const auto managed = std::find_if(
@@ -22504,16 +24074,7 @@ void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
                          sizeof(patchRenameSetName_));
         sameLineIfFits(buttonWidth("Rename"));
         if (ImGui::Button("Rename")) {
-            std::vector<PjPatchSet> desired = project.patchSets;
-            const auto item = std::find_if(
-                desired.begin(), desired.end(),
-                [&](const PjPatchSet& set) {
-                    return set.id == managedId;
-                });
-            if (item != desired.end()) {
-                item->name = patchRenameSetName_;
-                commitSetMetadata(std::move(desired), "Patch set renamed");
-            }
+            commitSetMetadata(RenameDocumentPatchSet{managedId, patchRenameSetName_}, "Patch set renamed");
         }
 
         const size_t memberCount = managedMemberCount;
@@ -22529,13 +24090,7 @@ void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
         sameLineIfFits(buttonWidth("Delete empty set"));
         ImGui::BeginDisabled(memberCount != 0);
         if (ImGui::Button("Delete empty set")) {
-            std::vector<PjPatchSet> desired = project.patchSets;
-            desired.erase(std::remove_if(
-                desired.begin(), desired.end(),
-                [&](const PjPatchSet& set) {
-                    return set.id == managedId;
-                }), desired.end());
-            if (commitSetMetadata(std::move(desired),
+            if (commitSetMetadata(DeleteEmptyDocumentPatchSet{managedId},
                                   "Empty patch set deleted")) {
                 patchManageSetId_ = 0;
                 patchRenameSetName_[0] = '\0';
@@ -22566,18 +24121,8 @@ void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
             }
             sameLineIfFits(buttonWidth("Reassign & delete"));
             if (ImGui::Button("Reassign & delete")) {
-                std::vector<PjPatch> patches = project.patches;
-                for (PjPatch& patch : patches)
-                    if (patch.patchSetId == managedId)
-                        patch.patchSetId = patchReassignSetId_;
-                std::vector<PjPatchSet> sets = project.patchSets;
-                sets.erase(std::remove_if(
-                    sets.begin(), sets.end(),
-                    [&](const PjPatchSet& set) {
-                        return set.id == managedId;
-                    }), sets.end());
                 if (transitionPatchSetState(
-                        ctx, std::move(patches), std::move(sets),
+                        ctx, ReassignDocumentPatchSet{managedId, patchReassignSetId_},
                         "Patches reassigned and set deleted")) {
                     for (auto& [address, setId] : livePatchSetOwners_)
                         if (setId == managedId)
@@ -22628,15 +24173,7 @@ void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
             });
         ImGui::BeginDisabled(retainedLiveMember);
         if (ImGui::Button("Revert set")) {
-            std::vector<PjPatch> patches = project.patches;
-            patches.erase(std::remove_if(
-                patches.begin(), patches.end(),
-                [&](const PjPatch& patch) {
-                    return patch.patchSetId == patchRevertSetId_;
-                }), patches.end());
-            std::vector<PjPatchSet> sets = project.patchSets;
-            if (transitionPatchSetState(ctx, std::move(patches),
-                                        std::move(sets),
+            if (transitionPatchSetState(ctx, RemoveDocumentPatchSetMembers{patchRevertSetId_},
                                         "Patch set reverted"))
                 ImGui::CloseCurrentPopup();
         }
@@ -22803,7 +24340,7 @@ void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
                                       static_cast<unsigned long long>(
                                           span.address));
                         if (ImGui::Selectable(address))
-                            gotoStatic(ctx, span.address);
+                            gotoStatic(ctx, ds::ImageVA{span.address});
                     } else {
                         ImGui::TextDisabled("unmapped");
                     }
@@ -22825,15 +24362,12 @@ void BinaryViewTab::addBreakpointAtCursor(AppContext& ctx) {
     if (!cursorValid_) return;
     if (cursorLive_) {
         if (!frameSnap_ || !frameSnap_->attached() || hasBreakpoint(*frameSnap_, cursorVA_)) return;
-        if (!ctx.debug.addBreakpointForSession({frameSnap_->pid, frameSnap_->sessionGeneration}, cursorVA_))
+        if (!createSoftwareBreakpoint(ctx,*frameSnap_,RuntimeVA{cursorVA_}))
             ui::Toast(ui::ToastKind::Warn, "Breakpoint request refused: the current debugger session could not accept this address.");
     } else if (ctx.staticArch() == Arch::GML) {
         if (!hasGmlBreakpoint(ctx, cursorVA_)) toggleGmlBreakpoint(ctx, cursorVA_);
     } else if (!breakpoints_.count(cursorVA_) && acceptListingInstructionBoundary(ctx, cursorVA_)) {
-        breakpoints_.insert(cursorVA_);
-        resetStaticBreakpointArming(cursorVA_);
-        armPendingStaticBreakpoints(ctx);
-        projectDirty_ = true;
+        addFileBreakpointIntents(ctx, std::span<const uint64_t>(&cursorVA_, 1));
     }
 }
 
@@ -22852,6 +24386,10 @@ size_t BinaryViewTab::breakpointDisplayCount(AppContext& ctx) const {
 }
 
 void BinaryViewTab::renderBreakpoints(AppContext& ctx) {
+    if (!syncFileBreakpointIntent(ctx)) { ImGui::TextDisabled("FILE breakpoint intent is waiting for a complete refresh."); return; }
+    serviceFileBreakpointReconciliation(ctx);
+    if (nativeBreakpointIntentNotice_) ImGui::TextWrapped("%s", nativeBreakpointIntentNotice_);
+    if(softwareBreakpointNotice_[0])ImGui::TextWrapped("%s",softwareBreakpointNotice_.data());
     const DbgSnapshot& snap = *frameSnap_;
     const DebugTargetIdentity owner{snap.pid, snap.sessionGeneration};
     const float scale = theme::UiScale();
@@ -22906,15 +24444,15 @@ void BinaryViewTab::renderBreakpoints(AppContext& ctx) {
     // the actual debugger confirms this pause, thread and owned breakpoint.
     uint64_t stoppedAddress = 0;
     bool haveStoppedAddress = false;
-    if (snap.state == DbgState::Paused && !snap.cleanupOnly) {
+    if (snap.state == DbgState::Paused && !snap.cleanupOnly && snap.registersValid) {
         const SwBreakpointInfo* captured = breakpointInfo(snap, snap.regs.rip);
         if (captured && captured->enabled && captured->stops && captured->error.empty()) {
             PausedRegisterSnapshot paused;
-            if (ctx.debug.readPausedRegistersForSession(owner, snap.activeTid ? snap.activeTid : snap.tid, paused) &&
+            if (ctx.debug.readPausedRegistersForPause(snap.pauseIdentity(), paused) &&
                 paused.regs.rip == snap.regs.rip && paused.is32 == snap.is32) {
                 const DbgSnapshot current = ctx.debug.snapshot();
                 const SwBreakpointInfo* bp = breakpointInfo(current, paused.regs.rip);
-                if (current.state == DbgState::Paused && !current.cleanupOnly &&
+                if (current.pauseIdentity() == paused.pause &&
                     DebugTargetIdentityMatches({current.pid, current.sessionGeneration}, owner) &&
                     (current.activeTid ? current.activeTid : current.tid) == paused.tid &&
                     current.regs.rip == paused.regs.rip && current.is32 == paused.is32 && bp && bp->error.empty() &&
@@ -22982,7 +24520,7 @@ void BinaryViewTab::renderBreakpoints(AppContext& ctx) {
     while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
         const Row& row = rows[i];
         const bool enabled = row.live ? row.live->enabled : !disabledBreakpoints_.count(row.projectKey);
-        const bool stopped = enabled && row.live && haveStoppedAddress && stoppedAddress == row.address;
+        const bool stopped = enabled && row.live && !row.live->mappingRetired && haveStoppedAddress && stoppedAddress == row.address;
         const bool selected = cursorValid_ && (cursorLive_
             ? row.live && cursorVA_ == row.address
             : row.file && cursorVA_ == row.projectKey);
@@ -22992,12 +24530,13 @@ void BinaryViewTab::renderBreakpoints(AppContext& ctx) {
         ImGui::TableNextRow(0, 28.0f * scale);
         std::string detail;
         const char* status = row.file ? staticBreakpointStatus(ctx, row.projectKey, detail)
-            : !row.live->error.empty() ? "failed" : !row.live->enabled ? "disabled"
+            : row.live->mappingRetired ? "retired" : !row.live->error.empty() ? "failed" : !row.live->enabled ? "disabled"
             : row.live->armed ? "armed" : "temporarily disarmed";
         if (row.live && !row.live->error.empty()) detail = row.live->error;
         const bool failed = std::strstr(status, "failed") || std::strstr(status, "invalid");
         const bool armed = enabled && row.live && row.live->armed && row.live->error.empty();
         const char* pill = stopped ? "Stopped" : failed ? "Failed"
+            : std::strcmp(status,"retired")==0?"Retired"
             : std::strcmp(status, "disabled") == 0 ? "Disabled"
             : std::strcmp(status, "pause queued") == 0 ? "Pause queued"
             : std::strcmp(status, "live enabled; FILE disabled") == 0 ? "LIVE enabled"
@@ -23039,8 +24578,8 @@ void BinaryViewTab::renderBreakpoints(AppContext& ctx) {
         ImGui::TableSetColumnIndex(0);
         char address[32]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(row.address));
         if (ImGui::Selectable(address)) {
-            if (row.live) { mainView_ = 4; navigateTo(row.address); }
-            else gotoStatic(ctx, row.address);
+            if (row.live) liveNavigate(RuntimeVA{row.address}, {snap.pid, snap.sessionGeneration});
+            else gotoStatic(ctx, ds::ImageVA{row.address});
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip(row.live ? "LIVE address, PID %u / session %llu" : "Saved FILE virtual address",
             snap.pid, static_cast<unsigned long long>(snap.sessionGeneration));
@@ -23071,17 +24610,27 @@ void BinaryViewTab::renderBreakpoints(AppContext& ctx) {
         if (ImGui::SmallButton("...##bp_actions")) {
             breakpointActionsPopupId_ = ImGui::GetID("breakpoint_actions");
             breakpointActionsContext_ = actionContext;
+            breakpointActionsEditTicket_ = breakpointEditTicket_;
+            breakpointActionsNativeId_=row.live?row.live->id:DebugSoftwareBreakpointId{};
+            breakpointActionsSession_={{snap.pid,snap.sessionGeneration},snap.controlEpoch};
+            breakpointActionsState_=snap.state;breakpointActionsHeldStop_=snap.heldStopIdentity();
             ImGui::OpenPopup("breakpoint_actions");
         }
         if (ImGui::BeginPopup("breakpoint_actions")) {
             ImGui::TextDisabled("%s %s", row.live ? "LIVE" : "FILE", address);
+            const bool exactNativeDraft=(row.live?row.live->id:DebugSoftwareBreakpointId{})==breakpointActionsNativeId_&&
+                DebugSessionAuthority{{snap.pid,snap.sessionGeneration},snap.controlEpoch}==breakpointActionsSession_&&
+                snap.state==breakpointActionsState_&&
+                (snap.state!=DbgState::Paused||snap.heldStopIdentity()==breakpointActionsHeldStop_);
+            if(!exactNativeDraft)ImGui::TextWrapped("This breakpoint owner changed. Reopen its actions to capture the current row.");
+            ImGui::BeginDisabled(!exactNativeDraft);
             if (ImGui::MenuItem(enabled ? "Pause breakpoint" : "Enable breakpoint"))
                 setBreakpointEnabled(ctx, row.projectKey, row.file, row.address, !enabled);
             ImGui::Separator();
             auto& drafts = row.file ? condEditDraft_ : liveCondEditDraft_;
             auto& errors = row.file ? condEditError_ : liveCondEditError_;
             auto queuedOrInstalled = [&](uint64_t runtime) {
-                if (row.live || ctx.debug.hasBreakpoint(runtime)) return true;
+                if (row.live || ctx.debug.hasBreakpoint({snap.pid, snap.sessionGeneration}, RuntimeVA{runtime})) return true;
                 const auto pending = staticBreakpointArming_.find(row.projectKey);
                 return pending != staticBreakpointArming_.end() && pending->second.queued &&
                     pending->second.pid == owner.pid && pending->second.sessionGeneration == owner.sessionGeneration &&
@@ -23094,57 +24643,52 @@ void BinaryViewTab::renderBreakpoints(AppContext& ctx) {
             if (ImGui::IsItemEdited()) drafts[row.projectKey] = text;
             if (ImGui::Button("Apply condition") || enter) {
                 std::string error;
-                uint64_t runtime = row.address;
-                const bool mapped = row.live || (row.file && staticBreakpointRuntimeVA(ctx, row.projectKey, runtime));
-                if (!ValidateBreakpointCondition(text, &error)) errors[row.projectKey] = error;
-                else if (mapped && queuedOrInstalled(runtime) &&
-                         !ctx.debug.setBreakpointConditionForSession(owner, runtime, text))
-                    errors[row.projectKey] = "The exact debugger session rejected this condition.";
-                else {
-                    if (row.file) {
-                        if (text[0]) condBuf_[row.projectKey] = text; else condBuf_.erase(row.projectKey);
-                        if (const auto attempt = staticBreakpointArming_.find(row.projectKey);
-                            attempt != staticBreakpointArming_.end() && !attempt->second.queued)
-                            staticBreakpointArming_.erase(attempt);
-                        markStaticBreakpointBoundariesChanged(); armPendingStaticBreakpoints(ctx); projectDirty_ = true;
-                    }
+                bool accepted = false;
+                if (row.file) accepted = setFileBreakpointCondition(ctx, row.projectKey, text, false,
+                    &breakpointActionsEditTicket_, &error);
+                else if (!ValidateBreakpointCondition(text, &error)) {}
+                else if (row.live && !submitSoftwareBreakpointEdit(ctx,snap,DebugSoftwareBreakpointCondition{row.live->id,text}))
+                    error = "The exact debugger session rejected this condition.";
+                else accepted = true;
+                if (accepted) {
                     drafts.erase(row.projectKey); errors.erase(row.projectKey);
-                }
+                    if (row.file) breakpointActionsEditTicket_ = breakpointEditTicket_;
+                } else errors[row.projectKey] = std::move(error);
             }
+
             const auto every = everyNBuf_.find(row.projectKey);
             const uint32_t appliedEvery = row.file && every != everyNBuf_.end() ? every->second : row.live ? row.live->everyN : 0;
             char nth[12]; std::snprintf(nth, sizeof(nth), "%u", std::max(1u, appliedEvery));
             ImGui::SetNextItemWidth(90.0f * scale);
             if (ImGui::InputText("##everyn", nth, sizeof(nth), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsDecimal)) {
-                const uint32_t value = static_cast<uint32_t>(std::min<unsigned long long>(std::strtoull(nth, nullptr, 10), UINT32_MAX));
-                uint64_t runtime = row.address;
-                const bool mapped = row.live || (row.file && staticBreakpointRuntimeVA(ctx, row.projectKey, runtime));
-                if (mapped && queuedOrInstalled(runtime) &&
-                    !ctx.debug.setBreakpointEveryNForSession(owner, runtime, value > 1 ? value : 0))
-                    errors[row.projectKey] = "The exact debugger session rejected the every-N change.";
-                else {
-                    if (row.file) {
-                        if (value > 1) everyNBuf_[row.projectKey] = value; else everyNBuf_.erase(row.projectKey);
-                        markStaticBreakpointBoundariesChanged(); armPendingStaticBreakpoints(ctx); projectDirty_ = true;
-                    }
-                    errors.erase(row.projectKey);
-                }
+                const unsigned long long parsed = std::strtoull(nth, nullptr, 10);
+                std::string error; bool accepted = false;
+                if (parsed > (row.file ? kDocumentBreakpointEveryN : UINT32_MAX))
+                    error = row.file ? "Every N hits must be at most 2,147,483,647 to survive project save/reload."
+                                     : "Every N hits exceeds the native 32-bit range.";
+                else if (row.file) accepted = applyFileBreakpointEdit(ctx,
+                    SetDocumentBreakpointEveryN{ImageVA{row.projectKey}, static_cast<uint32_t>(parsed)}, "set breakpoint hit interval",
+                    &breakpointActionsEditTicket_, &error);
+                else if (row.live && !submitSoftwareBreakpointEdit(ctx,snap,DebugSoftwareBreakpointEveryN{row.live->id,parsed > 1 ? static_cast<uint32_t>(parsed) : 0}))
+                    error = "The exact debugger session rejected the every-N change.";
+                else accepted = true;
+                if (accepted) { errors.erase(row.projectKey); if (row.file) breakpointActionsEditTicket_ = breakpointEditTicket_; }
+                else errors[row.projectKey] = std::move(error);
             }
+
             ImGui::SameLine(); ImGui::TextDisabled("Every N hits (Enter applies)");
             if (const auto error = errors.find(row.projectKey); error != errors.end())
                 ImGui::TextColored(theme::col::bad(), "Not applied: %s", error->second.c_str());
             ImGui::Separator();
             if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(address);
             if (ImGui::MenuItem("Remove breakpoint")) {
-                uint64_t runtime = row.address;
-                if (row.live || (row.file && staticBreakpointRuntimeVA(ctx, row.projectKey, runtime)))
-                    ctx.debug.removeBreakpointForSession(owner, runtime);
-                if (row.file) {
-                    breakpoints_.erase(row.projectKey); resetStaticBreakpointArming(row.projectKey);
-                    condBuf_.erase(row.projectKey); everyNBuf_.erase(row.projectKey); projectDirty_ = true;
-                }
-                drafts.erase(row.projectKey); errors.erase(row.projectKey);
+                const bool accepted = row.file
+                    ? applyFileBreakpointEdit(ctx, RemoveDocumentBreakpoint{ImageVA{row.projectKey}}, "remove breakpoint intent", &breakpointActionsEditTicket_)
+                    : row.live&&bool(submitSoftwareBreakpointEdit(ctx,snap,DebugSoftwareBreakpointRemove{row.live->id}));
+                if (accepted) { drafts.erase(row.projectKey); errors.erase(row.projectKey); }
             }
+
+            ImGui::EndDisabled();
             ImGui::EndPopup();
         }
         ImGui::PopID(); ImGui::PopID(); ImGui::PopID();
@@ -23195,7 +24739,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
         if (std::strcmp(label, "Threads") == 0)
             return ui::BeginCountTabItem(label, frameSnap_->threads.size(), flags);
         if (std::strcmp(label, "Functions") == 0)
-            return ui::BeginCountTabItem(label, functions_.size(), flags);
+            return ui::BeginCountTabItem(label, functionInventorySize(), flags);
         if (std::strcmp(label, "Watch") == 0)
             return ui::BeginCountTabItem(label, watches_.size(), flags);
         if (std::strcmp(label, "Results###lower_results") == 0)
@@ -23238,6 +24782,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             const bool breakpointToolsOpen = ImGui::BeginPopup("breakpoint_tools");
             if (breakpointToolsOpen) {
             ImGui::SeparatorText("Hardware (DR0-DR3)");
+            if(hardwareBreakpointNotice_[0])ImGui::TextWrapped("%s",hardwareBreakpointNotice_.data());
             if (snap.hwBreakpoints.empty()) ImGui::TextDisabled("None. Right-click an address in the assembly view (max 4).");
             for (size_t i = 0; i < snap.hwBreakpoints.size(); ++i) {
                 const HwBreakpointInfo& hb = snap.hwBreakpoints[i];
@@ -23246,8 +24791,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                 ImGui::Text("DR%zu  0x%llX  %s/%u", i, (unsigned long long)hb.address, kn, hb.size);
                 ImGui::SameLine();
                 if (ImGui::SmallButton("remove"))
-                    ctx.debug.removeHardwareBreakpointForSession(
-                        { snap.pid, snap.sessionGeneration }, hb.address);
+                    submitHardwareBreakpointEdit(ctx,snap,&hb,RuntimeVA{hb.address},hb.kind,hb.size,true);
                 ImGui::PopID();
             }
             ImGui::SeparatorText("First-chance exceptions");
@@ -23293,45 +24837,33 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             focusRegistersTab_ = false;
             const DbgSnapshot& snap = *frameSnap_;
             if (!snap.attached()) {
-                regEditIdx_ = -1;
+                registerInspection_.reset();
                 regEditFocus_ = false;
-                regEditOwner_ = {};
                 ImGui::TextDisabled("Attach a process to view registers and stack.");
             } else {
                 const Registers& r = snap.regs;
-                const bool paused = snap.state == DbgState::Paused;
+                const bool paused = snap.state == DbgState::Paused && !snap.cleanupOnly && snap.registersValid;
+                if (!snap.registersValid) ImGui::TextDisabled("Current registers unavailable / retained values. Reselect the paused thread to retry.");
                 const bool is32 = snap.is32;          // 32-bit (WOW64): e* names, 4-byte stack slots
                 const int  slot = is32 ? 4 : 8;
                 const uint32_t displayedTid = snap.activeTid ? snap.activeTid : snap.tid;
-                const bool editorOwnerMatches = paused &&
-                    DebugTargetIdentityMatches({snap.pid, snap.sessionGeneration}, regEditOwner_) &&
-                    regEditTid_ == displayedTid && regEditRip_ == r.rip && regEditIs32_ == is32;
-                if (regEditIdx_ >= 0 && !editorOwnerMatches) {
-                    regEditIdx_ = -1;
-                    regEditFocus_ = false;
-                    regEditOwner_ = {};
-                    regEditStatus_ = "Edit cancelled: the target, thread, or paused instruction changed.";
-                    regEditStatusError_ = true;
-                }
-                if (!paused) stackEditAddr_ = 0;
+                registerInspection_.observe(registerObservation(snap));
+                if (registerInspection_.row() < 0) regEditFocus_ = false;
+                if (!paused) stackEdit_.reset();
                 ImGui::TextColored(paused ? theme::col::good() : theme::col::muted(),
-                    paused ? "Paused / register editing available" : "Last captured registers / read-only while running");
+                    paused ? "Paused / register editing available" : snap.state == DbgState::Running
+                        ? "Last captured registers / read-only while running"
+                        : "Retained registers / current native context unavailable");
                 ImGui::SameLine();
                 ImGui::TextDisabled("%s / TID %u", is32 ? "x86" : "x64", displayedTid);
-                if (!regEditStatus_.empty()) {
+                if (registerCommandStatus_[0]) ImGui::TextWrapped("%s",registerCommandStatus_.data());
+                if (!registerInspection_.status().empty()) {
                     ImGui::PushStyleColor(ImGuiCol_Text,
-                        regEditStatusError_ ? theme::col::warn() : theme::col::good());
-                    ImGui::TextWrapped("%s", regEditStatus_.c_str());
+                        registerInspection_.statusError() ? theme::col::warn() : theme::col::good());
+                    ImGui::TextWrapped("%s", registerInspection_.status().c_str());
                     ImGui::PopStyleColor();
                 }
-                struct RegRow { const char* disp; const char* low; uint64_t Registers::* f; };
-                const RegRow kRows[] = {
-                    {"RIP","rip",&Registers::rip}, {"RSP","rsp",&Registers::rsp}, {"RBP","rbp",&Registers::rbp}, {"RFL","rflags",&Registers::rflags},
-                    {"RAX","rax",&Registers::rax}, {"RBX","rbx",&Registers::rbx}, {"RCX","rcx",&Registers::rcx}, {"RDX","rdx",&Registers::rdx},
-                    {"RSI","rsi",&Registers::rsi}, {"RDI","rdi",&Registers::rdi},
-                    {"R8 ","r8",&Registers::r8}, {"R9 ","r9",&Registers::r9}, {"R10","r10",&Registers::r10}, {"R11","r11",&Registers::r11},
-                    {"R12","r12",&Registers::r12}, {"R13","r13",&Registers::r13}, {"R14","r14",&Registers::r14}, {"R15","r15",&Registers::r15},
-                };
+                const auto kRows = RegisterInspectionController::descriptors();
                 if (regsSplitW_ <= 0.0f) regsSplitW_ = 360.0f * theme::UiScale();
                 const float drawerWidth = ImGui::GetContentRegionAvail().x;
                 const float maxRegisterWidth = (std::max)(180.0f * theme::UiScale(),
@@ -23344,7 +24876,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                                       "Quote hex-looking text; use L\"wide text\" for UTF-16LE. Enter saves; Escape cancels.\n"
                                       "The edit belongs to this exact process, session, thread, and paused instruction.");
                 ui::PushMono();
-                const int nRows = is32 ? 10 : (int)(sizeof(kRows) / sizeof(kRows[0]));   // hide r8-r15 for 32-bit
+                const int nRows = is32 ? 10 : static_cast<int>(kRows.size());   // hide r8-r15 for 32-bit
                 for (int i = 0; i < nRows; ++i) {
                     if (i == 4) ImGui::Separator();
                     ImGui::PushID(i);
@@ -23352,7 +24884,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                     if (is32) v &= 0xFFFFFFFFull;
                     char dn[8]; std::snprintf(dn, sizeof(dn), "%s", kRows[i].disp);
                     if (is32 && dn[0] == 'R') dn[0] = 'E';                               // RIP->EIP, RAX->EAX, ...
-                    if (regEditIdx_ == i) {
+                    if (registerInspection_.row() == i) {
                         ImGui::TextColored(theme::col::accent(), "Editing %s", dn);
                         ImGui::SetNextItemWidth(-FLT_MIN);
                         if (regEditFocus_) {
@@ -23362,7 +24894,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                         }
                         const bool cancelKey = ImGui::GetActiveID() == ImGui::GetID("##re") &&
                                                ImGui::IsKeyPressed(ImGuiKey_Escape);
-                        bool commit = ImGui::InputText("##re", regEditBuf_.data(), regEditBuf_.size(),
+                        bool commit = ImGui::InputText("##re", registerInspection_.input(), registerInspection_.inputCapacity(),
                                           ImGuiInputTextFlags_EnterReturnsTrue |
                                           ImGuiInputTextFlags_AutoSelectAll);
                         ui::PopMono();
@@ -23374,71 +24906,23 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                             : "Hex value / control register");
                         ui::PushMono();
                         if (cancel) {
-                            regEditIdx_ = -1;
+                            bool dispatched = false;
+                            if (registerCommand_ && !registerCommand_->experiment) {
+                                const auto cancellation = ctx.debug.cancel(registerCommand_->id);
+                                dispatched = cancellation != DebugCommandCancelResult::Cancelled;
+                                if (!dispatched) registerCommand_.reset();
+                            }
+                            registerInspection_.cancel(dispatched);
                             regEditFocus_ = false;
-                            regEditOwner_ = {};
-                            regEditStatus_ = std::string(dn) + " edit cancelled. The register was not changed.";
-                            regEditStatusError_ = false;
                         } else if (commit) {
-                            bool applied = false;
-                            regEditStatus_.clear();
-                            regEditStatusError_ = true;
-                            const RegisterEditValue edit = ParseRegisterEdit(regEditBuf_.data());
-                            if (!edit.valid()) {
-                                regEditStatus_ = "Register edit: " + edit.error;
-                            } else if (edit.kind == RegisterEditKind::HexValue) {
-                                const uint64_t numericValue = RegisterEditValueForTarget(edit, is32);
-                                if (!RegisterValueFitsTarget(numericValue, is32)) {
-                                    regEditStatus_ = "Register value does not fit in a 32-bit target.";
-                                } else if (ctx.debug.setRegisterForSession(
-                                               regEditOwner_.pid, regEditOwner_.sessionGeneration,
-                                               kRows[i].low, numericValue, regEditTid_, &regEditRip_)) {
-                                    ++liveGen_;
-                                    applied = true;
-                                    char message[128];
-                                    std::snprintf(message, sizeof(message), "%s saved as 0x%llX / TID %u.",
-                                        dn, static_cast<unsigned long long>(numericValue), regEditTid_);
-                                    regEditStatus_ = message;
-                                } else {
-                                    regEditStatus_ = "Register write refused: the captured target, thread, or pause changed, or Windows refused the write.";
-                                }
-                            } else if (!RegisterCanHoldTextPointer(kRows[i].low, is32)) {
-                                regEditStatus_ = std::string(dn) + " is control state; text pointers are limited to data registers.";
-                            } else {
-                                uint64_t textAddress = 0;
-                                std::string textError;
-                                if (ctx.debug.setRegisterToBufferForSession(
-                                        regEditOwner_.pid, regEditOwner_.sessionGeneration, regEditTid_,
-                                        kRows[i].low, edit.bytes, textAddress, &textError, &regEditRip_)) {
-                                    ++liveGen_;
-                                    applied = true;
-                                    char message[192];
-                                    std::snprintf(message, sizeof(message),
-                                        "%s now points to %s text at 0x%llX (%zu bytes).", dn,
-                                        edit.kind == RegisterEditKind::Utf16Text ? "UTF-16LE" : "UTF-8/byte",
-                                        static_cast<unsigned long long>(textAddress), edit.bytes.size());
-                                    regEditStatus_ = message;
-                                } else {
-                                    regEditStatus_ = "Register text edit failed: " + textError;
-                                }
-                            }
-                            regEditStatusError_ = !applied;
-                            ui::Toast(applied ? ui::ToastKind::Success : ui::ToastKind::Error, regEditStatus_);
-                            if (applied) {
-                                regEditIdx_ = -1;
-                                regEditFocus_ = false;
-                                regEditOwner_ = {};
-                            } else {
-                                // Keep the attempted value visible after a typo or refused write.
-                                regEditFocus_ = true;
-                            }
+                            (void)submitRegisterEdit(ctx, snap);
+                            regEditFocus_ = registerInspection_.row() >= 0;
+
                         }
                     } else {
                         char lbl[40];
                         std::snprintf(lbl, sizeof(lbl), is32 ? "%-4s 0x%08llX" : "%-4s 0x%016llX", dn, (unsigned long long)v);
-                        const bool changed = haveTwoStops_ && v != (is32
-                            ? regsAtPrevStop_.*(kRows[i].f) & UINT64_C(0xffffffff)
-                            : regsAtPrevStop_.*(kRows[i].f));
+                        const bool changed = registerInspection_.changed(kRows[i].f);
                         ImGui::PushStyleColor(ImGuiCol_Text, changed ? theme::col::warn()
                             : ImGui::GetStyleColorVec4(ImGuiCol_Text));
                         const float editWidth = 48.0f * theme::UiScale();
@@ -23453,18 +24937,10 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                         ImGui::EndDisabled();
                         ui::PushMono();
                         if (paused && (editClicked || doubleClicked)) {
-                            regEditIdx_ = i;
-                            regEditFocus_ = true;
-                            regEditOwner_ = {snap.pid, snap.sessionGeneration};
-                            regEditTid_ = displayedTid;
-                            regEditRip_ = r.rip;
-                            regEditIs32_ = is32;
-                            regEditStatus_.clear();
-                            regEditStatusError_ = false;
-                            std::snprintf(regEditBuf_.data(), regEditBuf_.size(), "%llX", (unsigned long long)v);
+                            if (registerInspection_.begin(i, registerObservation(snap))) regEditFocus_ = true;
                         }
                         if (paused && std::strcmp(kRows[i].low, "rflags") != 0) {
-                            const std::string desc = describePointer(ctx, snap, v);
+                            const std::string desc = describePointer(ctx, snap, RuntimeVA{v});
                             if (!desc.empty()) ImGui::TextColored(theme::col::muted(), "     %.40s", desc.c_str());
                         }
                     }
@@ -23490,55 +24966,8 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                 ImGui::BeginChild("stack", ImVec2(0, 0), ImGuiChildFlags_Borders);
                 ImGui::TextDisabled(is32 ? "Stack (ESP):" : "Stack (RSP):");
                 if (!paused) ImGui::TextDisabled("Pause to inspect stack memory.");
-                ui::PushMono();
-                for (int i = 0; paused && i < 24; ++i) {
-                    uint64_t addr = r.rsp + (uint64_t)i * slot;
-                    uint64_t val = 0;
-                    size_t got = ctx.debug.readMemory(addr, &val, slot);
-                    ImGui::PushID(i);
-                    if (stackEditAddr_ == addr && addr != 0) {
-                        ImGui::Text("0x%llX:", (unsigned long long)addr); ImGui::SameLine();
-                        ImGui::SetNextItemWidth(150);
-                        if (stackEditFocus_) { ImGui::SetKeyboardFocusHere(); stackEditFocus_ = false; }
-                        bool commit = ImGui::InputText("##se", stackEditBuf_, sizeof(stackEditBuf_),
-                                          ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsHexadecimal);
-                        if (commit) {
-                            unsigned long long nv = 0;
-                            if (std::sscanf(stackEditBuf_, "%llx", &nv) == 1) {
-                                const DebugTargetIdentity stackOwner{
-                                    snap.pid, snap.sessionGeneration
-                                };
-                                const uint64_t w = (uint64_t)nv;
-                                if (stackOwner.valid() &&
-                                    ctx.debug.writeMemoryForSession(
-                                        stackOwner.pid, stackOwner.sessionGeneration,
-                                        addr, &w, slot) == (size_t)slot) {
-                                    ++liveGen_;
-                                } else {
-                                    ui::Toast(ui::ToastKind::Warn,
-                                              "Stack write refused because the debugger target changed or the slot was not writable.");
-                                }
-                            }
-                            stackEditAddr_ = 0;
-                        } else if (ImGui::IsItemDeactivated()) stackEditAddr_ = 0;
-                    } else if (got == (size_t)slot) {
-                        char lbl[64]; std::snprintf(lbl, sizeof(lbl), is32 ? "0x%llX:  0x%08llX" : "0x%llX:  0x%016llX",
-                                                    (unsigned long long)addr, (unsigned long long)val);
-                        ImGui::Selectable(lbl, false);
-                        if (paused && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                            stackEditAddr_ = addr; stackEditFocus_ = true;
-                            std::snprintf(stackEditBuf_, sizeof(stackEditBuf_), "%llX", (unsigned long long)val);
-                        }
-                        if (paused) {   // what does this stack slot point at?
-                            std::string desc = describePointer(ctx, snap, val);
-                            if (!desc.empty()) { ImGui::SameLine(0, 8); ImGui::TextColored(theme::col::muted(), "%.40s", desc.c_str()); }
-                        }
-                    } else {
-                        ImGui::TextDisabled("0x%llX:  ????", (unsigned long long)addr);
-                    }
-                    ImGui::PopID();
-                }
-                ui::PopMono();
+                if (!stackWriteStatus_.empty()) ImGui::TextWrapped("%s",stackWriteStatus_.c_str());
+                if (paused) renderInlineStack(ctx, snap);
                 ImGui::EndChild();
             }
             ImGui::EndTabItem();
@@ -23546,6 +24975,9 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
         if (lowerPrimary && beginDrawerTab("Watch")) {
             const DbgSnapshot& snap = *frameSnap_;
             ui::PanelHeader("Watch expressions", "Values refresh at a debugger stop");
+            if (!syncWatchExpressions(ctx)) {
+                ImGui::TextDisabled("Saved expressions are waiting for their compiled view to refresh.");
+            } else {
             const float addWidth = ImGui::CalcTextSize("Add").x + ImGui::GetStyle().FramePadding.x * 2.0f;
             ImGui::SetNextItemWidth(std::max(80.0f * lowerScale,
                 ImGui::GetContentRegionAvail().x - addWidth - ImGui::GetStyle().ItemSpacing.x));
@@ -23553,71 +24985,11 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                                                 watchEntry_, sizeof(watchEntry_), ImGuiInputTextFlags_EnterReturnsTrue);
             ui::SameLineIfFits(addWidth);
             if ((ImGui::Button("Add") || add) && watchEntry_[0]) {
-                watches_.push_back(watchEntry_); watchEntry_[0] = 0;
-                recompileWatches();
+                if (appendWatchExpression(ctx, watchEntry_)) watchEntry_[0] = 0;
             }
 
-            const bool paused = snap.attached() && snap.state == DbgState::Paused;
-            if (!paused) ImGui::TextDisabled("Values evaluate while the debuggee is paused.");
-
-            // Resolve registers off the current snapshot + memory off the debuggee,
-            // reusing the conditional-breakpoint expression evaluator (Cond.h).
-            // Accept the 32-bit aliases (eax/eip/...) like evalConditionFor does, so
-            // watches written against a WOW64 target resolve (32-bit values sit in
-            // the low halves of the snapshot registers).
-            Registers regs = snap.regs;
-            CondContext cc;
-            cc.reg = [&regs](const std::string& n, uint64_t& o) -> bool {
-                if      (n=="rax"||n=="eax") o=regs.rax; else if (n=="rbx"||n=="ebx") o=regs.rbx;
-                else if (n=="rcx"||n=="ecx") o=regs.rcx; else if (n=="rdx"||n=="edx") o=regs.rdx;
-                else if (n=="rsi"||n=="esi") o=regs.rsi; else if (n=="rdi"||n=="edi") o=regs.rdi;
-                else if (n=="rbp"||n=="ebp") o=regs.rbp; else if (n=="rsp"||n=="esp") o=regs.rsp;
-                else if (n=="rip"||n=="eip") o=regs.rip;
-                else if (n=="rflags"||n=="eflags") o=regs.rflags;
-                else if (n=="r8")  o=regs.r8;  else if (n=="r9")  o=regs.r9;  else if (n=="r10") o=regs.r10;
-                else if (n=="r11") o=regs.r11; else if (n=="r12") o=regs.r12; else if (n=="r13") o=regs.r13;
-                else if (n=="r14") o=regs.r14; else if (n=="r15") o=regs.r15;
-                else return false;
-                return true;
-            };
-            const int memW = snap.is32 ? 4 : 8;   // pointer-width read (don't pull adjacent bytes on a 32-bit target)
-            cc.mem = [&ctx, memW](uint64_t a) -> uint64_t { uint64_t v = 0; ctx.debug.readMemory(a, &v, memW); return v; };
-
-            int removeAt = -1;
-            ui::PushMono();
-            if (ui::BeginDataTable("watches", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX)) {
-                ImGui::TableSetupColumn("Expression", ImGuiTableColumnFlags_WidthFixed, 200 * lowerScale);
-                ImGui::TableSetupColumn("Hex",        ImGuiTableColumnFlags_WidthFixed, 170 * lowerScale);
-                ImGui::TableSetupColumn("Signed",     ImGuiTableColumnFlags_WidthFixed, 150 * lowerScale);
-                ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 70 * lowerScale);
-                ImGui::TableSetupScrollFreeze(0, 1);
-                ImGui::TableHeadersRow();
-                for (int i = 0; i < (int)watches_.size(); ++i) {
-                    ImGui::TableNextRow(); ImGui::PushID(i);
-                    const bool parsed = i < (int)watchOk_.size() && watchOk_[i];
-                    ImGui::TableSetColumnIndex(0);
-                    if (parsed) ImGui::TextUnformatted(watches_[i].c_str());
-                    else {
-                        ImGui::TextColored(theme::col::bad(), "%s", watches_[i].c_str());
-                        if (ImGui::IsItemHovered())
-                            ImGui::SetTooltip("Parse error: expected a register, number, or [base +/- disp].");
-                    }
-                    // Compiled once on add/load; per-frame eval never re-parses the string.
-                    uint64_t v = 0;
-                    bool ok = paused && parsed && EvalCompiled(watchProgs_[i], cc, v);
-                    ImGui::TableSetColumnIndex(1);
-                    if (ok) ImGui::Text("0x%016llX", (unsigned long long)v); else ImGui::TextDisabled(paused ? "?" : "-");
-                    ImGui::TableSetColumnIndex(2);
-                    if (ok) ImGui::Text("%lld", (long long)(int64_t)v); else ImGui::TextDisabled("-");
-                    ImGui::TableSetColumnIndex(3);
-                    if (ImGui::SmallButton("remove")) removeAt = i;
-                    ImGui::PopID();
-                }
-                ui::EndDataTable();
+            renderNativeWatchRows(ctx, snap, lowerScale);
             }
-            ui::PopMono();
-            if (removeAt >= 0) { watches_.erase(watches_.begin() + removeAt); recompileWatches(); }
-            if (watches_.empty()) ImGui::TextDisabled("Add expressions (registers, [mem], constants) to watch them each stop.");
             ImGui::EndTabItem();
         }
         if (lowerPrimary && beginDrawerTab(
@@ -23629,6 +25001,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                 char threadSummary[96];
                 std::snprintf(threadSummary, sizeof(threadSummary), "%zu threads / active TID %u", snap.threads.size(), snap.activeTid);
                 ui::PanelHeader("Threads", threadSummary);
+                if (threadCommandStatus_[0]) ImGui::TextWrapped("%s",threadCommandStatus_.data());
                 if (ui::BeginDataTable("threads", 3,
                         ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX)) {
                     ImGui::TableSetupColumn("TID", ImGuiTableColumnFlags_WidthFixed, 90 * lowerScale);
@@ -23636,40 +25009,42 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                     ImGui::TableSetupColumn("State / actions", ImGuiTableColumnFlags_WidthFixed, 250 * lowerScale);
                     ImGui::TableSetupScrollFreeze(0, 1);
                     ImGui::TableHeadersRow();
-                    for (auto& t : snap.threads) {
+                    const bool canSelectThread = snap.heldStopIdentity().valid();
+                    ImGuiListClipper threadClipper;
+                    threadClipper.Begin(static_cast<int>(snap.threads.size()));
+                    while (threadClipper.Step()) for (int row = threadClipper.DisplayStart; row < threadClipper.DisplayEnd; ++row) {
+                        const auto& t = snap.threads[static_cast<size_t>(row)];
                         ImGui::TableNextRow();
                         ImGui::PushID((int)t.tid);
                         bool active = t.tid == snap.activeTid;
                         ImGui::TableSetColumnIndex(0);
+                        ImGui::BeginDisabled(threadCommand_ || !canSelectThread);
                         if (ImGui::Selectable(active ? "*" : " ", active, ImGuiSelectableFlags_SpanAllColumns))
-                            ctx.debug.setActiveThreadForSession(
-                                { snap.pid, snap.sessionGeneration }, t.tid);
+                            submitThreadCommand(ctx,snap,t,DebugThreadOperation::Select);
+                        ImGui::EndDisabled();
                         ImGui::SameLine(); ImGui::Text("%u", t.tid);
                         ImGui::TableSetColumnIndex(1);
-                        ImGui::Text("0x%llX", (unsigned long long)t.rip);
+                        if (t.ripValid) ImGui::Text("0x%llX", (unsigned long long)t.rip);
+                        else ImGui::TextDisabled("Unavailable");
                         ImGui::TableSetColumnIndex(2);
                         if (t.suspended || active)
                             ui::Badge(t.suspended ? "Frozen" : "Active", t.suspended ? theme::col::warn() : theme::col::accent());
                         else ImGui::TextDisabled("-");
                         ImGui::SameLine();
-                        // t.rip is a runtime VA: follow it in the live view (records history).
-                        if (ImGui::SmallButton("follow")) {
-                            if (ctx.debug.setActiveThreadForSession(
-                                    { snap.pid, snap.sessionGeneration }, t.tid)) {
-                                mainView_ = 4;
-                                liveNavigate(t.rip);
-                            }
-                        }
+                        ImGui::BeginDisabled(threadCommand_ || !canSelectThread);
+                        if (ImGui::SmallButton("follow"))
+                            submitThreadCommand(ctx,snap,t,DebugThreadOperation::Select,true);
+                        ImGui::EndDisabled();
                         ImGui::SameLine();
+                        const bool mutableThread = (snap.state == DbgState::Running || snap.state == DbgState::Paused) &&
+                            !snap.cleanupOnly && t.identity({snap.pid,snap.sessionGeneration}).valid();
+                        ImGui::BeginDisabled(threadCommand_ || !mutableThread);
                         if (t.suspended) {
-                            if (ImGui::SmallButton("thaw"))
-                                ctx.debug.resumeThreadForSession(
-                                    { snap.pid, snap.sessionGeneration }, t.tid);
+                            if (ImGui::SmallButton("thaw")) submitThreadCommand(ctx,snap,t,DebugThreadOperation::Thaw);
                         } else {
-                            if (ImGui::SmallButton("freeze"))
-                                ctx.debug.suspendThreadForSession(
-                                    { snap.pid, snap.sessionGeneration }, t.tid);
+                            if (ImGui::SmallButton("freeze")) submitThreadCommand(ctx,snap,t,DebugThreadOperation::Freeze);
                         }
+                        ImGui::EndDisabled();
                         ImGui::PopID();
                     }
                     ui::EndDataTable();
@@ -23768,6 +25143,8 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
         if (lowerPrimary && beginDrawerTab(
                 "Functions", nullptr, ImGuiTabItemFlags_Leading)) {
             const DbgSnapshot& snap = *frameSnap_;
+            const bool functionCatalogPartial =
+                staticFunctionCatalog_ && staticFunctionCatalog_->truncated;
             ImGui::BeginDisabled(!ctx.staticBinary().loaded() || !ctx.staticDisassembler());
             if (ImGui::SmallButton("Analyze binary")) analyzeFunctions(ctx);
             ImGui::EndDisabled();
@@ -23776,20 +25153,28 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             const bool openFilteredFunction = ImGui::InputTextWithHint("##ffilter", "Name / address / -exclude", funcTabFilter_, sizeof(funcTabFilter_), ImGuiInputTextFlags_EnterReturnsTrue);
             ui::ItemTooltip("Case-insensitive name or hex address. All terms must match; -term excludes; quotes match phrases. Enter opens the first match in Assembly.");
             refreshFunctionFilter(true);
-            if (openFilteredFunction && !funcTabVisible_.empty())
-                navigateToStaticView(functions_[funcTabVisible_.front()].address, DocumentView::Assembly);
+            if (openFilteredFunction && !funcTabVisible_.empty()) {
+                FunctionListItem first;
+                if (decodeFunctionListRow(funcTabVisible_.front(), first))
+                    navigateToStaticView(ds::ImageVA{first.address}, DocumentView::Assembly);
+            }
             ImGui::SameLine();
-            ImGui::TextDisabled("%zu / %zu functions%s%s", funcTabVisible_.size(), functions_.size(),
+            ImGui::TextDisabled("%zu / %zu%s functions%s%s", funcTabVisible_.size(), functionInventorySize(),
+                                functionCatalogPartial ? "+" : "",
                                 fnSummary_.empty() ? "" : "  -  ", fnSummary_.c_str());
+            if (functionCatalogPartial)
+                ui::ItemTooltip("The bounded PDB symbol catalog hit its safety limit. Counts and search results are partial.");
 
             const bool haveModules = snap.attached();
             float listH = haveModules ? ImGui::GetContentRegionAvail().y * 0.58f : 0.0f;
             ImGui::BeginChild("fnlist2", ImVec2(0, listH), ImGuiChildFlags_Borders);
             ui::PushMono();
-            if (functions_.empty())
+            if (functionInventorySize() == 0)
                 ImGui::TextDisabled("Press \"Analyze binary\" to discover functions (entry, exports, call targets, prologues).");
             else if (funcTabVisible_.empty())
-                ImGui::TextDisabled("No functions match. Clear or broaden the filter.");
+                ImGui::TextDisabled(functionCatalogPartial
+                    ? "No loaded functions match. PDB results are partial; clear or broaden the filter."
+                    : "No functions match. Clear or broaden the filter.");
             if (ui::BeginDataTable("fns", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
                 ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 150 * theme::UiScale());
                 ImGui::TableSetupColumn("Size",    ImGuiTableColumnFlags_WidthFixed, 64 * theme::UiScale());
@@ -23800,52 +25185,68 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                 clip.Begin((int)funcTabVisible_.size());
                 while (clip.Step())
                     for (int vi = clip.DisplayStart; vi < clip.DisplayEnd; ++vi) {
-                        auto& f = functions_[(size_t)funcTabVisible_[(size_t)vi]];
-                        std::string dn = annName(ctx, f.address);
-                        const std::string& nm = dn.empty() ? f.name : dn;
-                        ImGui::TableNextRow(); ImGui::PushID((void*)(uintptr_t)f.address);   // full-width id
+                        FunctionListItem item;
+                        if (!decodeFunctionListRow(funcTabVisible_[(size_t)vi], item))
+                            continue;
+                        const std::string dn = annName(ctx, item.address);
+                        const bool pdbNamed = staticFunctionNames_.contains(item.address);
+                        const std::string nm = functionDisplayName(item.address, item.rawName);
+                        const bool guessShown = item.analyzed && item.analyzed->guessed &&
+                                                dn.empty() && !pdbNamed;
+                        ImGui::TableNextRow(); ImGui::PushID((void*)(uintptr_t)item.address);   // full-width id
                         ImGui::TableSetColumnIndex(0);
-                        char al[24]; std::snprintf(al, sizeof(al), "0x%llX", (unsigned long long)f.address);
-                        if (ImGui::Selectable(al, false, ImGuiSelectableFlags_SpanAllColumns)) gotoStatic(ctx, f.address);
+                        char al[24]; std::snprintf(al, sizeof(al), "0x%llX", (unsigned long long)item.address);
+                        if (ImGui::Selectable(al, false, ImGuiSelectableFlags_SpanAllColumns)) gotoStatic(ctx, ds::ImageVA{item.address});
                         if (ImGui::BeginPopupContextItem("fnm")) {
-                            if (ImGui::MenuItem("Go to"))         gotoStatic(ctx, f.address);
-                            renderFunctionDestinations(ctx, f.address);
+                            if (ImGui::MenuItem("Go to"))         gotoStatic(ctx, ds::ImageVA{item.address});
+                            renderFunctionDestinations(ctx, item.address,
+                                                       item.analyzed != nullptr);
                             if (ImGui::MenuItem("Rename...")) {
-                                annPopupVA_ = f.address;
+                                annPopupVA_ = item.address;
                                 std::snprintf(renameBuf_, sizeof(renameBuf_), "%s", nm.c_str());
                                 openRenamePopup_ = true;
                             }
                             if (ImGui::MenuItem("Copy address"))  ImGui::SetClipboardText(al);
                             if (ImGui::MenuItem("Copy name"))     ImGui::SetClipboardText(nm.c_str());
                             if (ImGui::MenuItem("Edit analyst override..."))
-                                openAnalystOverrideEditor(ctx, f.address, f.size ? f.size : 1);
+                                openAnalystOverrideEditor(ctx, item.address,
+                                    item.size ? item.size : 1);
+                            ImGui::BeginDisabled(!item.analyzed);
                             if (ImGui::MenuItem("Undefine function")) {
-                                setFunctionOverride(ctx.staticProject(), f.address,
-                                                    PjFunctionAction::Undefine);
-                                ctx.markProjectDirty();
-                                functionsDirty_ = true;
+                                applyProjectOverride(ctx, UndefineDocumentFunction{ImageVA{item.address}}, "function undefinition");
                             }
+                            ImGui::EndDisabled();
                             ImGui::Separator();
+                            ImGui::BeginDisabled(!item.analyzed);
                             if (ImGui::MenuItem("Save function as ASM..."))
-                                openCodeExport(ctx, CodeExportFormat::Assembly, true, f.address);
-                            ImGui::BeginDisabled(!ArchIsX86_32Or64(ctx.staticArch()));
-                            if (ImGui::MenuItem("Save function as C..."))
-                                openCodeExport(ctx, CodeExportFormat::C, true, f.address);
+                                openCodeExport(ctx, CodeExportFormat::Assembly, true, item.address);
+                            ImGui::BeginDisabled(!ArchSupportsDecompiler(ctx.staticArch()));
+                            if (ImGui::MenuItem("Save function as pseudocode..."))
+                                openCodeExport(ctx, CodeExportFormat::Pseudocode, true, item.address);
+                            ImGui::EndDisabled();
                             ImGui::EndDisabled();
                             ImGui::EndPopup();
                         }
-                        ImGui::TableSetColumnIndex(1); ImGui::TextDisabled("%u", f.size);
+                        ImGui::TableSetColumnIndex(1); ImGui::TextDisabled("%u", item.size);
                         ImGui::TableSetColumnIndex(2);
                         if (!dn.empty())            ImGui::TextColored(theme::col::accent(), "%s", nm.c_str()); // user rename
-                        else if (f.guessed) {                                                                   // heuristic guess
-                            ImGui::TextColored(theme::col::warn(), "%s", f.name.c_str());
+                        else if (guessShown) {                                                                  // heuristic guess
+                            ImGui::TextColored(theme::col::warn(), "%s", nm.c_str());
                             if (ImGui::IsItemHovered()) {
-                                auto rit = guessReason_.find(f.address);
+                                auto rit = guessReason_.find(item.address);
                                 ImGui::SetTooltip("guessed name - %s",
                                     rit != guessReason_.end() ? rit->second.c_str() : "heuristic");
                             }
                         }
-                        else                        ImGui::TextUnformatted(f.name.c_str());                     // plain sub_
+                        else {
+                            if (pdbNamed) ImGui::PushStyleColor(ImGuiCol_Text, theme::col::good());
+                            ImGui::TextUnformatted(nm.c_str());
+                            if (pdbNamed) {
+                                ImGui::PopStyleColor();
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("Exact PDB function symbol");
+                            }
+                        }
                         ImGui::PopID();
                     }
                 ui::EndDataTable();
@@ -23871,7 +25272,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                     ImGui::SetTooltip("Read every module's image from the process and analyze it in the background\n(results cached per module; switching is then instant)");
                 ImGui::SameLine();
-                ImGui::TextDisabled("%d module(s)  -  double-click to load into the disassembler", (int)liveModules_.size());
+                ImGui::TextDisabled("%d module(s)  -  double-click to load into the disassembler", (int)snap.modules.size());
                 ImGui::BeginChild("modlist", ImVec2(0, 0), ImGuiChildFlags_Borders);
                 ui::PushMono();
                 if (ui::BeginDataTable("mods", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
@@ -23882,7 +25283,10 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                     ImGui::TableHeadersRow();
                     LoadedModule* activeMod = ctx.modules.active();
                     uint64_t activeBase = activeMod ? activeMod->base : 0;
-                    for (auto& m : liveModules_) {
+                    ImGuiListClipper moduleClipper;
+                    moduleClipper.Begin(static_cast<int>(snap.modules.size()));
+                    while (moduleClipper.Step()) for (int row = moduleClipper.DisplayStart; row < moduleClipper.DisplayEnd; ++row) {
+                        const auto& m = snap.modules[static_cast<size_t>(row)];
                         ImGui::TableNextRow(); ImGui::PushID((void*)(uintptr_t)m.base);   // full-width id (no 32-bit truncation)
                         const bool isActive = (m.base == activeBase);
                         if (isActive)   // tint the row of the module currently loaded in the disassembler
@@ -23893,12 +25297,15 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                         // Single click -> view it live; double click -> load it into the
                         // disassembler (read its mapped image + full static analysis).
                         if (ImGui::Selectable(bl, isActive, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
-                            if (ImGui::IsMouseDoubleClicked(0)) { ctx.loadLiveModule(m.base, m.size, m.name, m.path); mainView_ = 0; }
-                            else { mainView_ = 4; liveNavigate(m.base); }
+                            if (ImGui::IsMouseDoubleClicked(0)) { ctx.loadLiveModule({snap.pid, snap.sessionGeneration}, m); mainView_ = 0; }
+                            else liveNavigate(RuntimeVA{m.base}, frameLiveTarget());
                         }
-                        if (ImGui::BeginPopupContextItem("modm")) {
-                            if (ImGui::MenuItem("Open in disassembler")) { ctx.loadLiveModule(m.base, m.size, m.name, m.path); mainView_ = 0; }
-                            if (ImGui::MenuItem("Go to base (live)")) { mainView_ = 4; liveNavigate(m.base); }
+                        char modulePopup[96];
+                        std::snprintf(modulePopup, sizeof(modulePopup), "modm_%llu_%llu", (unsigned long long)snap.sessionGeneration,
+                            (unsigned long long)m.loadGeneration);
+                        if (ImGui::BeginPopupContextItem(modulePopup)) {
+                            if (ImGui::MenuItem("Open in disassembler")) { ctx.loadLiveModule({snap.pid, snap.sessionGeneration}, m); mainView_ = 0; }
+                            if (ImGui::MenuItem("Go to base (live)")) liveNavigate(RuntimeVA{m.base}, frameLiveTarget());
                             if (ImGui::MenuItem("Copy base")) ImGui::SetClipboardText(bl);
                             if (ImGui::MenuItem("Copy name")) ImGui::SetClipboardText(m.name.c_str());
                             if (ImGui::MenuItem("Copy path")) ImGui::SetClipboardText(m.path.c_str());
@@ -23935,40 +25342,43 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
         }
         if (lowerPrimary && beginDrawerTab("Notes")) {
             ui::PanelHeader("Project notes", "Saved with this binary");
-            const auto edit = ui::InputProjectNotes("##notes", notes_, ImVec2(-1, -1), notesReloadEditor_);
-            notesReloadEditor_ = false;
-            notesDirty_ |= edit.changed;
+            const bool current = syncAnalystMetadata(ctx);
+            ImGui::BeginDisabled(!current);
+            struct NotesContext { BinaryViewTab* tab; AppContext* ctx; DocumentEditTicket observed; };
+            NotesContext owner{this, &ctx, ctx.staticDocumentEditTicket()};
+            const bool reload = notesReloadEditor_; notesReloadEditor_ = false;
+            const auto edit = ui::InputProjectNotes("##notes", notes_, ImVec2(-1, -1), reload,
+                {&owner, [](void* value, std::string_view candidate) {
+                    auto& owner = *static_cast<NotesContext*>(value);
+                    return owner.tab->acceptNotesCandidate(*owner.ctx, candidate, owner.observed);
+                }});
+            if (!ImGui::IsItemActive()) notesSession_ = {};
+            ImGui::EndDisabled();
             if (edit.rejected)
-                ui::Toast(ui::ToastKind::Warn, "This edit is too large to save; the complete previous text was kept.");
+                ui::Toast(ui::ToastKind::Warn, notesEditError_.empty()
+                    ? "This edit is too large to save; the complete previous text was kept." : notesEditError_);
             ImGui::EndTabItem();
         }
         if (lowerPrimary && beginDrawerTab(resultsTabLabel)) {
-            ui::PanelHeader("Byte search results", byteSearchSessionGeneration_ ? "LIVE addresses" : "FILE addresses");
+            ui::PanelHeader("Byte search results", byteSearchSessionGeneration_ ? "LIVE addresses" : "FILE addresses and file offsets");
             if (searchHits_.empty()) {
                 ImGui::TextDisabled("Run a byte search (side panel) to collect hits here.");
             } else {
                 ImGui::BeginChild("resultsHits", ImVec2(0, 0), ImGuiChildFlags_Borders);
                 if (ui::BeginDataTable("results_addresses", 2, ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
-                ImGui::TableSetupColumn("Address");
+                ImGui::TableSetupColumn("Address / file offset");
                 ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthFixed, 72 * lowerScale);
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableHeadersRow();
                 ImGuiListClipper resultsClip;
                 resultsClip.Begin(static_cast<int>(std::min<size_t>(searchHits_.size(), INT_MAX)));
                 while (resultsClip.Step()) for (int index = resultsClip.DisplayStart; index < resultsClip.DisplayEnd; ++index) {
-                    const auto a = searchHits_[static_cast<size_t>(index)];
                     ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
-                    char lbl[32]; std::snprintf(lbl, sizeof(lbl), "0x%llX", (unsigned long long)a);
-                    if (ImGui::Selectable(lbl, false, ImGuiSelectableFlags_SpanAllColumns)) {
-                        if (byteSearchSessionGeneration_ != 0) {
-                            mainView_ = 4;
-                            liveNavigate(a);
-                        } else {
-                            gotoStatic(ctx, a);
-                        }
-                    }
+                    ImGui::PushID(index);
+                    renderByteSearchHit(ctx, searchHits_[static_cast<size_t>(index)], true);
                     ImGui::TableSetColumnIndex(1);
                     ImGui::TextDisabled(byteSearchSessionGeneration_ ? "LIVE" : "FILE");
+                    ImGui::PopID();
                 }
                 ui::EndDataTable();
                 }
@@ -24006,6 +25416,13 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("%s", projectPatchWarning_.c_str());
             }
+                    if (livePatchWorkflow_ && livePatchWorkflow_->workflow->receipt().phase == DebugCommandPhase::Recovering) {
+                if (ImGui::SmallButton("Retry LIVE rollback")) retryPendingPatchRollback(ctx);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Ask the debugger to retry its retained original-process repair. Completion is reported only after verification.");
+            }
+            if (filePatchRefresh_ || (livePatchWorkflow_ && livePatchWorkflow_->refreshPending))
+                ImGui::TextDisabled("Patch committed; display refresh will retry when memory is available.");
             if (!patchStatus_.empty() || ctx.staticProject().patchRecoveryPending) {
                 const std::string& status = patchStatus_.empty() ? projectPatchWarning_ : patchStatus_;
                 const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -24066,7 +25483,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                     ImGui::TableSetColumnIndex(1);
                     ui::PushMono();
                     char al[24]; std::snprintf(al, sizeof(al), "0x%llX", (unsigned long long)V[i].address);
-                    if (ImGui::Selectable(al)) gotoStatic(ctx, V[i].address);
+                    if (ImGui::Selectable(al)) gotoStatic(ctx, ds::ImageVA{V[i].address});
                     ui::PopMono();
                     const bool enabled = projectPatchSetEnabled(ctx.staticProject(), V[i].patchSetId);
                     ImGui::TableSetColumnIndex(2);
@@ -24183,7 +25600,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                     char al[24]; std::snprintf(al, sizeof(al), "0x%llX", (unsigned long long)im.iatVA);
                     const char* address = im.addressKnown ? al : "- (unresolved)";
                     if (ImGui::Selectable(address, false, ImGuiSelectableFlags_SpanAllColumns) && im.addressKnown)
-                        gotoStatic(ctx, im.iatVA);
+                        gotoStatic(ctx, ds::ImageVA{im.iatVA});
                     if (ImGui::BeginPopupContextItem("imctx")) {
                         if (ImGui::MenuItem("Find call sites (xref to IAT)", nullptr, false, im.addressKnown))
                             startXrefSearch(ctx, im.iatVA, false);
@@ -24250,7 +25667,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                             algoSel_ = i;
                         if (confirmed) ImGui::PopStyleColor();
                         if (m.addressValid && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
-                            gotoStatic(ctx, m.address);
+                            gotoStatic(ctx, ds::ImageVA{m.address});
                         ImGui::TableSetColumnIndex(1); ImGui::TextDisabled("%s", m.category.c_str());
                         ImGui::TableSetColumnIndex(2); ImGui::TextDisabled("%.2f", m.confidence);
                         ImGui::PopID();
@@ -24271,17 +25688,17 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                     ImGui::SameLine(); ImGui::TextDisabled("(%s, conf %.2f)", m.category.c_str(), m.confidence);
                     if (!confirmed) {
                         ImGui::BeginDisabled(!m.addressValid);
-                        if (ImGui::SmallButton("Confirm label")) { algoLabels_[m.address] = m.name; projectDirty_ = true; }
+                        if (ImGui::SmallButton("Confirm label")) applyAlgorithmLabel(ctx, ImageVA{m.address}, &m.name);
                         ImGui::EndDisabled();
                     }
-                    else            { if (ImGui::SmallButton("Clear label"))   { algoLabels_.erase(m.address); projectDirty_ = true; } }
+                    else            { if (ImGui::SmallButton("Clear label")) applyAlgorithmLabel(ctx, ImageVA{m.address}, nullptr); }
                     ImGui::SameLine(); if (ImGui::SmallButton("Copy name")) ImGui::SetClipboardText(m.name.c_str());
 
                     if (!m.section.empty()) ImGui::Text("Section: %s", m.section.c_str());
                     if (m.addressValid) {
                         char ab[24]; std::snprintf(ab, sizeof(ab), "0x%llX", (unsigned long long)m.address);
                         ImGui::Text("Address: %s", ab);
-                        ImGui::SameLine(); if (ImGui::SmallButton("Go to data")) gotoStatic(ctx, m.address);
+                        ImGui::SameLine(); if (ImGui::SmallButton("Go to data")) gotoStatic(ctx, ds::ImageVA{m.address});
                     } else {
                         ImGui::TextDisabled("Address unavailable");
                     }
@@ -24298,8 +25715,9 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                     if (m.referencedBy.empty()) ImGui::TextDisabled("(no resolved references in this image)");
                     for (const auto& x : m.referencedBy) {
                         char rl[80];
-                        std::string displayName = x.funcAddressValid ? annName(ctx, x.funcAddress) : std::string();
-                        if (displayName.empty()) displayName = x.funcName;
+                        std::string displayName = x.funcAddressValid
+                            ? functionDisplayName(x.funcAddress, x.funcName)
+                            : std::string();
                         if (x.funcAddressValid)
                             std::snprintf(rl, sizeof(rl), "0x%llX  %s", (unsigned long long)x.funcAddress, displayName.c_str());
                         else if (x.refInsnValid)
@@ -24308,7 +25726,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                             std::snprintf(rl, sizeof(rl), "reference address unavailable");
                         ImGui::PushID((void*)(uintptr_t)x.refInsn);
                         if (ImGui::Selectable(rl) && (x.funcAddressValid || x.refInsnValid))
-                            gotoStatic(ctx, x.funcAddressValid ? x.funcAddress : x.refInsn);
+                            gotoStatic(ctx, ds::ImageVA{x.funcAddressValid ? x.funcAddress : x.refInsn});
                         ImGui::PopID();
                     }
                     ui::PopMono();
@@ -24345,12 +25763,16 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             ImGui::BulletText("Trace         Plant one-shot block sites; executed rows/CFG blocks stay green until Clear Trace");
             ImGui::SeparatorText("Navigation (any view)");
             ImGui::BulletText("Alt+Left / Alt+Right    Back / Forward  (also mouse back/fwd buttons, and the < > toolbar)");
-            ImGui::BulletText("Double-click address    Follow the branch / call target");
+            ImGui::BulletText("Double-click FILE address    Follow code target or static operand in Hex");
             ImGui::BulletText("Click  ; 0xADDR         Follow the target");
             ImGui::BulletText("Ctrl+G                  Goto symbol picker        Ctrl+Shift+F   Search disassembly text");
+            ImGui::BulletText("Ctrl+Z / Ctrl+Y         Undo / redo an analyst edit (text editors keep their own undo)");
+            ImGui::BulletText("N / ; / X              Rename / comment / references in code views and Hex's byte column");
+            ImGui::BulletText("C / D / F / U          Open code / data / define-function / undefine-function draft in FILE code views");
+            ImGui::BulletText("B                      Breakpoint at a real Assembly, Pseudocode, Graph or Call Graph source");
             ImGui::SeparatorText("Actions on the cursor instruction (Assembly view)");
             ImGui::BulletText("J / K  Next / previous instruction  (Shift = x16)   Prev/Next buttons in the header");
-            ImGui::BulletText("Enter  Follow target        ;  Add / edit comment        P  Patch this instruction");
+            ImGui::BulletText("Enter  Follow code / static data target (Hex)    ;  Add / edit comment    P  Patch instruction");
             ImGui::BulletText("N      Rename symbol        B  Toggle breakpoint        X  Find references (xrefs)");
             ImGui::BulletText("Right-click  Follow, copy address/bytes/instruction/C-array, breakpoints, rename,");
             ImGui::BulletText("             comment, patch, revert patch, add bookmark, define function, jump table");
@@ -24605,11 +26027,16 @@ void BinaryViewTab::renderEvidenceInspector(AppContext& ctx, bool collapsed, boo
 
 void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) {
     const DbgSnapshot& snap = *frameSnap_;
+    registerInspection_.observe(registerObservation(snap));
+    pumpLivePatch(ctx);
+    pumpStackWrite(snap);
+    if (registerCommandStatus_[0]) ImGui::TextWrapped("%s",registerCommandStatus_.data());
+    const auto registerView = registerInspection_.inspection();
     const bool live = cursorLive_;
     const float scale = theme::UiScale();
     const uint32_t displayedTid = snap.activeTid ? snap.activeTid : snap.tid;
-    const bool haveRegisters = snap.attached() && displayedTid != 0;
-    const bool paused = haveRegisters && snap.state == DbgState::Paused;
+    const bool haveRegisters = snap.attached() && registerView.values;
+    const bool paused = haveRegisters && registerView.current;
     const bool is32 = snap.is32;
     auto revealEditor = [&] {
         focusRegistersTab_ = true;
@@ -24626,12 +26053,12 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
         ui::PopMono();
     } else {
         ImGui::TextColored(theme::col::faintText(), "%s", snap.attached()
-            ? "Waiting for a thread snapshot" : "FILE / no process attached");
+            ? "Registers unavailable / no owned capture" : "FILE / no process attached");
     }
 
     bool firstFlag = true;
     auto flag = [&](const char* name, int bit) {
-        const bool on = haveRegisters && ((snap.regs.rflags >> bit) & 1ull);
+        const bool on = haveRegisters && ((registerView.values->rflags >> bit) & 1ull);
         if (!firstFlag) ui::SameLineIfFits(ImGui::CalcTextSize(name).x + 10.0f * scale);
         firstFlag = false;
         renderReadoutBadge(name, on ? theme::col::warn() : theme::col::faintText());
@@ -24644,51 +26071,22 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
 
     // Mirror the existing drawer mapping. The editor still performs its own
     // paused-target validation before any write; these rows only reveal it.
-    auto editorRow = [](uint64_t Registers::* field) {
-        if (field == &Registers::rip) return 0;
-        if (field == &Registers::rsp) return 1;
-        if (field == &Registers::rbp) return 2;
-        if (field == &Registers::rflags) return 3;
-        if (field == &Registers::rax) return 4;
-        if (field == &Registers::rbx) return 5;
-        if (field == &Registers::rcx) return 6;
-        if (field == &Registers::rdx) return 7;
-        if (field == &Registers::rsi) return 8;
-        if (field == &Registers::rdi) return 9;
-        if (field == &Registers::r8) return 10;
-        if (field == &Registers::r9) return 11;
-        if (field == &Registers::r10) return 12;
-        if (field == &Registers::r11) return 13;
-        if (field == &Registers::r12) return 14;
-        if (field == &Registers::r13) return 15;
-        if (field == &Registers::r14) return 16;
-        if (field == &Registers::r15) return 17;
-        return -1;
-    };
-    auto openEditor = [&](uint64_t Registers::* field, uint64_t value) {
+    auto editorRow = RegisterInspectionController::rowForField;
+    auto openEditor = [&](uint64_t Registers::* field) {
         if (!paused || editorRow(field) < 0) return;
-        regEditIdx_ = editorRow(field);
+        if (!registerInspection_.begin(editorRow(field), registerObservation(snap))) return;
         regEditFocus_ = true;
-        regEditOwner_ = {snap.pid, snap.sessionGeneration};
-        regEditTid_ = displayedTid;
-        regEditRip_ = snap.regs.rip;
-        regEditIs32_ = is32;
-        regEditStatus_.clear();
-        regEditStatusError_ = false;
-        std::snprintf(regEditBuf_.data(), regEditBuf_.size(), "%llX",
-            static_cast<unsigned long long>(value));
         revealEditor();
     };
-    const bool currentPointerCache = paused && liveSessionPidSeen_ == snap.pid &&
-        liveSessionGenerationSeen_ == snap.sessionGeneration && ptrDescCacheKey_ == liveStopKey(snap);
+    const auto pointerScope = paused ? liveInspectionScope(ctx, snap) : std::nullopt;
     auto group = [&](const char* name) {
         ImGui::Spacing();
         ImGui::TextColored(theme::col::faintText(), "%s", name);
     };
     auto registerRow = [&](const char* name, uint64_t Registers::* field) {
-        const uint64_t value = is32 ? snap.regs.*field & UINT64_C(0xffffffff) : snap.regs.*field;
-        const uint64_t previous = is32 ? regsAtPrevStop_.*field & UINT64_C(0xffffffff) : regsAtPrevStop_.*field;
-        const bool changed = paused && haveTwoStops_ && value != previous;
+        const uint64_t value = !haveRegisters ? 0 : is32
+            ? registerView.values->*field & UINT64_C(0xffffffff) : registerView.values->*field;
+        const bool changed = paused && registerInspection_.changed(field);
         ImGui::PushID(name);
         ui::PushMono();
         const ImVec2 rowPos = ImGui::GetCursorScreenPos();
@@ -24700,13 +26098,13 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
                 is32 ? "0x%08llX" : "0x%016llX", static_cast<unsigned long long>(value));
             if (ImGui::IsItemHovered()) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                if (paused && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openEditor(field, value);
-                else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && field != &Registers::rflags) liveNavigate(value);
+                if (paused && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openEditor(field);
+                else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && field != &Registers::rflags) liveNavigate(ds::RuntimeVA{value}, registerView.capturedAt.target);
                 ui::ItemTooltip(paused ? "Click to follow; double-click or right-click to edit or copy."
                     : "Last captured value. Right-click to copy or follow; pause to edit.");
             }
             if (ImGui::BeginPopupContextItem("register_actions")) {
-                if (ImGui::MenuItem("Follow in disassembly")) liveNavigate(value);
+                if (ImGui::MenuItem("Follow in disassembly")) liveNavigate(ds::RuntimeVA{value}, registerView.capturedAt.target);
                 char copied[24];
                 if (ImGui::MenuItem("Copy value")) {
                     std::snprintf(copied, sizeof(copied), is32 ? "%08llX" : "%016llX",
@@ -24717,19 +26115,21 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
                     std::snprintf(copied, sizeof(copied), "0x%llX", static_cast<unsigned long long>(value));
                     ImGui::SetClipboardText(copied);
                 }
-                if (ImGui::MenuItem("Edit value / text pointer...", nullptr, false, paused)) openEditor(field, value);
+                if (ImGui::MenuItem("Edit value / text pointer...", nullptr, false, paused)) openEditor(field);
                 ImGui::EndPopup();
             }
         } else ImGui::TextColored(theme::col::faintText(), "--");
         ui::PopMono();
         // Reuse already resolved hints from this exact stop. Rendering the new
         // default rail does not introduce memory reads or symbol loads.
-        if (currentPointerCache && field != &Registers::rflags) {
-            const auto hint = ptrDescCache_.find(value);
-            if (hint != ptrDescCache_.end() && !hint->second.empty()) {
+        if (pointerScope && field != &Registers::rflags) {
+            const auto memory = ctx.debug.memoryObservationForPause(pointerScope->owner.pause);
+            const auto hint = liveTextInspection_.validateMemory(*pointerScope, {memory.revision, memory.pending, memory.valid})
+                ? liveTextInspection_.find(*pointerScope, LiveInspectionTextKind::Pointer, RuntimeVA{value}) : std::nullopt;
+            if (hint && !hint->empty()) {
                 ImGui::Indent(34.0f * scale);
-                ImGui::TextColored(theme::col::faintText(), "%.48s", hint->second.c_str());
-                ui::ItemTooltip(hint->second.c_str());
+                ImGui::TextColored(theme::col::faintText(), "%.*s", static_cast<int>((std::min)(hint->size(), size_t{48})), hint->data());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%.*s", static_cast<int>(hint->size()), hint->data());
                 ImGui::Unindent(34.0f * scale);
             }
         }
@@ -24774,29 +26174,24 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
         PausedRegisterSnapshot verifiedPause;
         if (live && mainView_ == 4 && liveMode_ == 0 && snap.attached() && liveSessionPidSeen_ == snap.pid &&
             liveSessionGenerationSeen_ == snap.sessionGeneration) {
-            const auto found = liveIdxOf_.find(cursorVA_);
-            if (found != liveIdxOf_.end() && found->second >= 0 &&
-                static_cast<size_t>(found->second) < liveInsns_.size()) {
-                in = liveInsns_[found->second];
+            const auto found = liveListing_.index().find(cursorVA_);
+            if (found != liveListing_.index().end() && found->second >= 0 &&
+                static_cast<size_t>(found->second) < liveListing_.rows().size()) {
+                in = liveListing_.rows()[found->second];
                 decoded = true;
             }
             // A failed live-window refresh deliberately retains its previous
             // cache. Never combine those bytes with a new pause's flags as proof.
             // Controls and register edits earlier in this frame can change the
             // borrowed snapshot. Revalidate the actual paused context as well.
-            if (decoded && snap.state == DbgState::Paused && cursorVA_ == snap.regs.rip &&
-                ctx.debug.readPausedRegistersForSession(
-                    {snap.pid, snap.sessionGeneration},
-                    snap.activeTid ? snap.activeTid : snap.tid, verifiedPause) &&
+            if (decoded && paused && cursorVA_ == snap.regs.rip &&
+                ctx.debug.readPausedRegistersForPause(snap.pauseIdentity(), verifiedPause) &&
                 verifiedPause.regs.rip == cursorVA_) {
-                uint8_t bytes[15]{};
-                const size_t got = ctx.debug.readMemoryMaskedForSession(
-                    snap.pid, snap.sessionGeneration, cursorVA_, bytes, sizeof(bytes));
-                Instruction current;
-                IDisassembler* decoder = liveDecoder(ctx, snap.is32);
-                currentBytesVerified = got && decoder && decoder->decodeOne(bytes, got, cursorVA_, current) &&
-                    current.length == in.length && current.bytes == in.bytes;
-                if (!currentBytesVerified) liveCacheSig_ = ~uint64_t{0};
+                Instruction canonical;std::string liveError;
+                PausedRegisterSnapshot after;
+                currentBytesVerified=liveInstructionForCopy(ctx,snap,cursorVA_,canonical,liveError) &&
+                    ctx.debug.readPausedRegistersForPause(snap.pauseIdentity(),after);
+                if (!currentBytesVerified) liveListing_.refresh();
             }
         } else if (!live && mainView_ != 2) {
             decoded = decodeListingActionInstruction(ctx, cursorVA_, in, error);
@@ -24861,8 +26256,11 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
                 ImGui::TextColored(theme::col::jump(), "0x%llX", static_cast<unsigned long long>(destination));
                 ui::PopMono();
                 if (ImGui::Button("Follow destination")) {
-                    if (live) liveNavigate(destination);
-                    else navigateTo(destination);
+                    if (live) { Instruction canonical;std::string liveError;
+                        if(liveInstructionForCopy(ctx,snap,cursorVA_,canonical,liveError))
+                            liveNavigate(ds::RuntimeVA{destination},frameLiveTarget());
+                    }
+                    else navigateTo(ds::ImageVA{destination});
                     if (popup) ImGui::CloseCurrentPopup();
                 }
             }
@@ -24872,6 +26270,9 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
     }
     ImGui::Spacing();
     // Keep evidence retirement active even while the presentation is collapsed.
+    if (ctx.decompilerGuided && (mainView_ == 6 || pseudoPoppedOut_))
+        renderDecompileGuidance(ctx);
+
     // A context-menu trace request must also reveal both levels of the inspector.
     if ((valueOrigin_.pending || valueOrigin_.result) && !valueOriginCurrent(ctx)) {
         if (valueOrigin_.cancellation) valueOrigin_.cancellation->store(true, std::memory_order_release);
@@ -24880,6 +26281,7 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
     }
     if (valueOrigin_.reveal) ImGui::SetNextItemOpen(true);
     if (ImGui::CollapsingHeader("Details##evidence_details")) {
+        renderBehaviorSummary(ctx, true);
         renderValueOriginInspector(ctx);
         ImGui::Spacing();
         ui::PaneHeading("Activation trail", "FILE analysis");
@@ -24908,10 +26310,16 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
 }
 
 void BinaryViewTab::render(AppContext& ctx) {
+    // A popup can close while handling Enter earlier in this render. Retain its
+    // ownership so the same key cannot also navigate the underlying listing.
+    const bool popupOwnedKeyboard = ImGui::IsPopupOpen(nullptr,
+        ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
     // Retained children are never allowed to observe another document through
     // AppContext's active compatibility accessors. Check before touching ImGui,
     // requests, debugger-local caches, or any static-document service.
     if (!synchronizeDocumentImage(ctx)) return;
+    traceCommandReceipt_.render(ctx.debug,"Trace");
+    refreshTypeAnnotations(ctx);
     navigatorOptionalMask_ = ctx.navigatorOptionalMask;
     analysisQueueCollapsed_ = ctx.analysisQueueCollapsed;
 
@@ -24932,19 +26340,18 @@ void BinaryViewTab::render(AppContext& ctx) {
         fallbackFrameSnap_ = ctx.debug.snapshot();
         frameSnap_ = &fallbackFrameSnap_;
     }
+    pumpThreadCommand(ctx);
+    pumpRegisterCommand(ctx);
+    pumpSoftwareBreakpointCommands(ctx);
+    pumpHardwareBreakpointCommands(ctx);
     struct ResetBorrowedSnapshot {
         const DbgSnapshot*& snapshot;
         ~ResetBorrowedSnapshot() { snapshot = nullptr; }
     } resetBorrowedSnapshot{ frameSnap_ };
     const DbgSnapshot& snap = *frameSnap_;
-    if (regEditIdx_ >= 0 && (snap.state != DbgState::Paused ||
-        !DebugTargetIdentityMatches(regEditOwner_, {snap.pid, snap.sessionGeneration}) ||
-        regEditTid_ != (snap.activeTid ? snap.activeTid : snap.tid) ||
-        regEditRip_ != snap.regs.rip || regEditIs32_ != snap.is32)) {
-        regEditIdx_ = -1; regEditFocus_ = false; regEditOwner_ = {};
-        regEditStatus_ = "Register edit cancelled: the paused context changed.";
-        regEditStatusError_ = true;
-    }
+    pumpFilePatchRefresh(ctx);
+    registerInspection_.observe(registerObservation(snap));
+    if (registerInspection_.row() < 0) regEditFocus_ = false;
     const uint64_t navigationModuleSignature = snap.attached() ? debugModuleSignature(snap) : 0;
     if (navigation_ && navigationLiveModuleSignature_ &&
         navigationLiveModuleSignature_ != navigationModuleSignature) {
@@ -24952,7 +26359,7 @@ void BinaryViewTab::render(AppContext& ctx) {
         // Retire its LIVE history conservatively; FILE history stays usable.
         navigation_->retireLiveLocations();
         for (auto& pin : viewPins_)
-            if (pin.addressSpace == DocumentAddressSpace::Live) pin = {};
+            if (pin.addressSpace() == DocumentAddressSpace::Live) pin = {};
         retainedLiveCursorValid_ = false;
         if (cursorLive_) { cursorVA_ = 0; cursorValid_ = false; cursorLive_ = false; }
     }
@@ -24962,7 +26369,7 @@ void BinaryViewTab::render(AppContext& ctx) {
     symAttached_ = snap.attached();        // cached for symbolFor() this frame
     symPid_      = snap.pid;
     frameStaticRip_ = 0;
-    frameStaticRipValid_ = snap.attached() && snap.regs.rip &&
+    frameStaticRipValid_ = snap.registersValid &&
         exactLiveToStaticVA(ctx, snap.regs.rip, frameStaticRip_);
     if(ctx.staticArch()==Arch::GML){
         frameStaticRipValid_=false;
@@ -25011,32 +26418,16 @@ void BinaryViewTab::render(AppContext& ctx) {
         bumpInvestigationSerial(investigationByteResultsSerial_);
     }
 
-    const bool textResultsOwned = textHitsLive_
-        ? textSearchSessionGeneration_ != 0 : textSearchImageSerial_ != 0;
-    const bool textResultsStale = textResultsOwned && (textHitsLive_
-        ? !snap.attached() || textSearchPid_ != snap.pid ||
-          textSearchSessionGeneration_ != snap.sessionGeneration
-        : !ctx.staticBinary().loaded() || textSearchImageSerial_ != investigationImageSerial_ ||
-          textSearchImageRevision_ != ctx.staticBinary().imageRevision() ||
-          textSearchIsaSig_ != AnalysisIsaSignature(ctx.staticDecoderConfig()));
+    const bool textResultsOwned = bool(textSearchDisassembler_);
+    const bool textResultsStale = textResultsOwned && !currentTextSearch(ctx);
     if (textResultsStale) {
-        textHits_.clear(); textSearchActive_ = false;
-        textSearchSpans_.clear(); textSearchLiveBuffer_.clear();
-        textSearchImageRevision_ = textSearchImageSerial_ = 0;
-        textSearchSessionGeneration_ = 0; textSearchPid_ = 0;
-        textStatus_ = "Previous search results retired because the target changed.";
-        bumpInvestigationSerial(investigationTextResultsSerial_);
+        retireTextSearch("Previous search results retired because the document, decoder or target changed.");
     }
 
     // Track register deltas between consecutive stops so the register box can tint
     // changed values. Done here (not inside the live view) so it stays current no
     // matter which view/tab is active when the user steps.
-    if (snap.state == DbgState::Paused && snap.regs.rip != 0 && snap.regs.rip != lastStopRip_) {
-        regsAtPrevStop_ = regsAtLastStop_;
-        regsAtLastStop_ = snap.regs;
-        haveTwoStops_   = (lastStopRip_ != 0);
-        lastStopRip_    = snap.regs.rip;
-    }
+    registerInspection_.observe(registerObservation(snap));
 
     // Detach edge: retire the same exact-session state as an attached-to-attached
     // replacement. AppContext has already retired the app-global module registry
@@ -25048,7 +26439,7 @@ void BinaryViewTab::render(AppContext& ctx) {
         // when nothing is loaded) instead of a dead "attach a process" pane.
         if (mainView_ == 4) {
             mainView_ = 0;
-            if (navigation_ && navigation_->current().valid) {
+            if (navigation_ && navigation_->current().valid()) {
                 restoreNavigationLocation(navigation_->current());
                 lastAsmScrollValid_ = false;
             } else {
@@ -25056,10 +26447,10 @@ void BinaryViewTab::render(AppContext& ctx) {
                 size_t available = 0;
                 if (project.lastCursorValid && ctx.staticBinary().ptrFromVA(
                         project.lastCursor, available) && available) {
-                    setStaticCursor(project.lastCursor);
+                    setStaticCursor(ds::ImageVA{project.lastCursor});
                     lastAsmScrollValid_ = false;
                 } else {
-                    setStaticCursor(0, false);
+                    setStaticCursor(ds::ImageVA{0}, false);
                 }
             }
         }
@@ -25079,8 +26470,8 @@ void BinaryViewTab::render(AppContext& ctx) {
         liveWindowScrollSampleValid_ = false;
         followLiveRip_ = true;
         lastScrolledRip_ = 0; lastScrolledRipValid_ = false;
-        if (mainView_ == 4 && snap.regs.rip) {
-            liveNavigate(snap.regs.rip);
+        if (mainView_ == 4 && snapshotInstructionPointerAvailable(snap)) {
+            liveNavigate(ds::RuntimeVA{snap.regs.rip}, frameLiveTarget());
             followLiveRip_ = true;
         }
         ProcessManager pm;
@@ -25107,7 +26498,7 @@ void BinaryViewTab::render(AppContext& ctx) {
             liveModules_ = pm.modules(snap.pid);
             liveModulesPid_ = snap.pid;
             symbolLiveModulesSig_ = moduleSig;
-            modExports_.clear(); symCacheFile_.clear(); symCacheLive_.clear(); symbols_.reset();
+            liveExports_.retire(); symCacheFile_.clear(); symCacheLive_.clear(); symbols_.reset();
             symbolContextValid_ = false;
             symbolIndexSig_ = ~0ull;
 
@@ -25141,29 +26532,27 @@ void BinaryViewTab::render(AppContext& ctx) {
     // for a name this frame. In particular, closing the binary retires the old
     // PDB/file session instead of leaving it parked until the next load.
     ensureSymbolSession(ctx, mainView_ == 4);
-
-    if (ctx.requestedTriageFileOffsetValid) {
-        const uint64_t fileOffset = ctx.requestedTriageFileOffset;
-        ctx.requestedTriageFileOffsetValid = false;
-        if (ctx.staticBinary().loaded() && fileOffset < ctx.staticBinary().bytes().size()) {
-            navigateToFileOffset(ctx, fileOffset);
-            hexSelA_ = hexSelB_ = ~uint64_t{0};
-        } else {
-            ui::Toast(ui::ToastKind::Warn,
-                      "The indexed file-only evidence offset is no longer available.");
-        }
+    // Static PDB enumeration is explicit, bounded, and worker-owned. Its
+    // immutable catalog feeds navigator/search presentation without turning a
+    // symbol record into fabricated CFG or decompiler ownership.
+    refreshStaticFunctionSymbols(ctx);
+    if (ctx.libraryCodeRefreshRequested) {
+        ctx.libraryCodeRefreshRequested = false;
+        if (ctx.staticBinary().loaded()) analyzeFunctions(ctx);
     }
 
     if (ctx.requestedLiveAssembly) {
-        mainView_ = 4;
-        focusRegistersTab_ = true;
-        lowerAdvancedMode_ = false;
-        lowerDockCollapsed_ = false;
-        followLiveRip_ = true;
-        liveBrowseValid_ = false;
-        lastScrolledRip_ = 0; lastScrolledRipValid_ = false;
-        if (snap.regs.rip) setLiveCursor(snap.regs.rip);
+        const auto target = ctx.requestedLiveAssemblyTarget;
         ctx.requestedLiveAssembly = false;
+        ctx.requestedLiveAssemblyTarget = {};
+        if ((snap.state == DbgState::Running || snap.state == DbgState::Paused) &&
+            DebugTargetIdentityMatches(target, {snap.pid, snap.sessionGeneration})) {
+            mainView_ = 4;
+            focusRegistersTab_ = true;
+            lowerAdvancedMode_ = false;
+            lowerDockCollapsed_ = false;
+            resumeLiveFollow(snap);
+        }
     }
 
     if (ctx.requestedExportAnalysis) {
@@ -25201,7 +26590,7 @@ void BinaryViewTab::render(AppContext& ctx) {
             if (traceSeedPlanning_)
                 cancelTraceSeedPlan(ctx, true);
             else
-                ctx.debug.stopTraceCoverageForSession(requestedTarget);
+                traceCommandReceipt_.accept(ctx.debug.submitObserverStop(DebugObserverOperation::TraceStop,requestedTarget,snap.controlEpoch));
         } else {
             // Retire stale local planning state without touching a replacement
             // debugger session.
@@ -25228,22 +26617,30 @@ void BinaryViewTab::render(AppContext& ctx) {
                 else
                     cancelTraceSeedPlan(ctx, false);
             } else if (trace.active || snap.traceOwnedSites != 0) {
-                ctx.debug.stopTraceCoverageForSession(requestedTarget);
+                traceCommandReceipt_.accept(ctx.debug.submitObserverStop(DebugObserverOperation::TraceStop,requestedTarget,snap.controlEpoch));
             } else {
                 beginTraceSeedPlan(ctx);
             }
         }
     }
 
+    syncProjectAnnotations(ctx);
+    syncProjectOverrides(ctx);
+
     // Semantic Binary Diff can explicitly transfer annotations into the active
     // ProjectState while this tab is not being rendered. Pull only the affected
     // annotation channels before the ordinary end-of-frame mirror-back; otherwise
     // stale tab-local maps would undo the user's accepted transfer on tab switch.
+    syncAnalystMetadata(ctx);
     if (ctx.projectAnnotationsExternallyChanged && ctx.staticBinary().loaded()) {
         ctx.projectAnnotationsExternallyChanged = false;
+        // External metadata transfers can include prototypes and other channels
+        // outside this local edit log. Treat the accepted transfer as a barrier.
+        ctx.clearStaticProjectHistory();
         comments_ = ctx.staticProject().comments;
         names_ = ctx.staticProject().names;
-        if (!notesDirty_ && notes_ != ctx.staticProject().notes) {
+        if (notes_ != ctx.staticProject().notes) {
+            notesSession_ = {};
             notes_ = ctx.staticProject().notes;
             notesReloadEditor_ = true;
         }
@@ -25251,7 +26648,7 @@ void BinaryViewTab::render(AppContext& ctx) {
         for (const PjBookmark& bookmark : ctx.staticProject().bookmarks)
             bookmarks_.push_back({bookmark.address, bookmark.label});
         invalidateNameDependentCaches();
-        projectDirty_ = false;
+        bookmarksDirty_ = false;
     }
 
     // Decoder/architecture choices are analysis inputs.  Invalidate every
@@ -25259,6 +26656,8 @@ void BinaryViewTab::render(AppContext& ctx) {
     // path below issue one epoch-coherent full rebuild.  Non-x86 backends route
     // to Capstone regardless of the requested engine, so a cosmetic engine-menu
     // toggle there deliberately does not throw away valid ARM analysis.
+    refreshBehaviorMetadata(ctx);
+    advanceBehaviorSearch(ctx);
     const AuthorizationExperimentSnapshot authorizationMutationExperiment =
         authorizationExperiment_.snapshot();
     const bool authorizationMutationLocked =
@@ -25310,9 +26709,8 @@ void BinaryViewTab::render(AppContext& ctx) {
         !authorizationMutationLocked) {
         if (patchRefresh_.pending()) (void)patchRefresh_.take();
         functionsDirty_ = false;
-        if (!decompOwnershipPending_) retireStaticDecompilation();
-        decompOwnershipPending_ = true;
-        decompOwnershipValid_ = false;
+        if (!staticDecompile_.waitingForOwnership()) retireStaticDecompilation();
+        staticDecompile_.ownershipPending();
         crackmeTriage_ = {};
         crackmeTriageValid_ = false;
         crackmeTriagePending_ = true;
@@ -25329,14 +26727,16 @@ void BinaryViewTab::render(AppContext& ctx) {
         if (!crackmeTriageGen_) ++crackmeTriageGen_;
         ctx.staticAnalysisCache().clear();
         uint64_t e = ctx.staticAnalysis().bumpEpoch();
+        staticDecompile_.synchronize(staticDecompileOwner(ctx));
+        staticDecompile_.ownershipPending();
         if (!stringsLive_) { stringsScanning_ = true; stringsScanLive_ = false; }
-        ctx.staticAnalysis().requestBulkWithListing(&ctx.staticBinary(), ctx.staticDecoderConfig(),
-                                            K_Funcs | K_Strings | K_Listing | K_Xref | K_Intent |
-                                            K_CrackmeTriage,
-                                            guessNames_, e, listingLayoutSnapshot(),
-                                            listingLayoutRevision_, {}, 0, {},
-                                            projectOverridesSnapshot(ctx.staticProject()),
-                                            projectPatchDigest(ctx.staticProject()));
+        ctx.staticAnalysis().requestImageAnalysis({
+            .source = {.binary = &ctx.staticBinary(), .decoder = ctx.staticDecoderConfig(),
+                       .epoch = e, .guessNames = guessNames_,
+                       .authority = projectOverridesSnapshot(ctx.staticProject()),
+                       .orderedPatchDigest = projectPatchDigest(ctx.staticProject())},
+            .passes = K_Funcs | K_Strings | K_Listing | K_Xref | K_Intent | K_CrackmeTriage,
+            .listing = {.layout = listingLayoutSnapshot(), .revision = listingTopology_.layoutRevision()}});
     }
 
     // Swap in any finished background analysis atomically (between ImGui calls, so no
@@ -25345,39 +26745,19 @@ void BinaryViewTab::render(AppContext& ctx) {
     // stale epoch and are dropped; results tagged with a module base belong to the
     // multi-module browser (handled there) and are skipped here.
     {
-        auto currentPrefixRequest = [&](const AnalysisResult& result,
-                                        size_t& startOwner,
-                                        size_t& targetOwner,
-                                        uint32_t& codeRegion) {
-            if (!(result.kinds & K_ListingPrefix) || !result.regionValid ||
-                result.listingRevision != listingLayoutRevision_ ||
-                result.listingTopologyGeneration != listingTopologyGeneration_ ||
-                result.regionHi != result.listingPrefixTarget)
-                return false;
-            if (!listingRowsIndex_.itemForAddress(result.listingPrefixTarget,
-                                                   targetOwner) ||
-                targetOwner >= listRows_.size() ||
-                listRows_[targetOwner].type != ListingRowType::CodePage ||
-                listRows_[targetOwner].addr != result.listingPrefixTarget)
-                return false;
-            if (!listingRowsIndex_.itemForAddress(result.regionLo, startOwner) ||
-                startOwner >= listRows_.size() ||
-                listRows_[startOwner].type != ListingRowType::CodePage ||
-                startOwner > targetOwner ||
-                listRows_[startOwner].codeRegion != listRows_[targetOwner].codeRegion)
-                return false;
-            const auto pending = codePagePrefixPending_.find(targetOwner);
-            if (pending == codePagePrefixPending_.end() ||
-                pending->second != result.regionLo)
-                return false;
-            codeRegion = listRows_[targetOwner].codeRegion;
-            return true;
-        };
-        auto retirePrefixRequest = [&](const AnalysisResult& result) {
-            size_t startOwner = 0, targetOwner = 0;
-            uint32_t codeRegion = 0;
-            if (currentPrefixRequest(result, startOwner, targetOwner, codeRegion))
-                codePagePrefixPending_.erase(targetOwner);
+        auto completePrefix = [&](const AnalysisResult& result, const ListingPrefixAnalysisOutput* prefix) {
+            const auto ticket = listingTopology_.requestTicket(result.requestId);
+            if (!ticket || !(ticket->owner == listingTopologyOwner(ctx)) || !result.regionValid ||
+                result.epoch != ticket->owner.epoch || result.imageRevision != ticket->owner.imageRevision ||
+                result.decoderSignature != AnalysisIsaSignature(ticket->owner.scope.decoder) ||
+                result.listingRevision != ticket->layout || result.listingTopologyGeneration != ticket->generation ||
+                result.regionLo != ticket->begin || result.regionHi != ticket->target) return;
+            if (prefix && prefix->listingPrefixValid && prefix->listingPrefixTarget == ticket->target &&
+                prefix->listingPrefixCheckpoints.size() <= kListingPrefixExactByteCap / kListingCodePageBytes + 2) {
+                ListingPrefixResult observation{true, ticket->target - ticket->begin, prefix->listingPrefixCheckpoints};
+                listingTopology_.completePrefix(*ticket, &observation);
+            } else listingTopology_.completePrefix(*ticket, nullptr);
+            finishListingTopologyWork(ctx);
         };
 
         AnalysisResult ar;
@@ -25385,24 +26765,44 @@ void BinaryViewTab::render(AppContext& ctx) {
             if (ar.epoch != ctx.staticAnalysis().epoch()) continue;   // superseded: drop
             if (!ar.moduleBase) adoptValueOriginResult(ctx, ar);
             if (!ar.moduleBase) adoptStringActionTraceResult(ctx, ar);
-            if (ar.failureValid) {
+            if (!ar.moduleBase) adoptBehaviorTraceResult(ctx, ar);
+            if (!ar.moduleBase) adoptBehaviorSearchResult(ctx, ar);
+            if (!ar.moduleBase && ar.has<GameKnowledgeAnalysisOutput>() && gameKnowledgePending_ &&
+                ar.epoch == gameKnowledgeEpoch_ && gameKnowledgeImage_ == investigationImageSerial_ &&
+                gameKnowledgeDecoder_ == ctx.staticDecoderConfig()) {
+                const auto& report = ar.as<GameKnowledgeAnalysisOutput>().gameKnowledge;
+                if (report && report->sourceRevision == ctx.staticBinary().imageRevision()) {
+                    gameKnowledgePending_ = false;
+                    gameKnowledge_ = report;
+                    gameKnowledgeStatus_ = report->status;
+                }
+            }
+            if (ar.has<AnalysisFailure>()) {
+                if ((ar.kinds & K_GameKnowledge) && ar.epoch == gameKnowledgeEpoch_) {
+                    gameKnowledgePending_ = false;
+                    gameKnowledgeStatus_ = ar.as<AnalysisFailure>().failure;
+                }
+                if (!ar.moduleBase && (ar.kinds & K_Decompile)) {
+                    (void)staticDecompile_.accept(ar,staticDecompileOwner(ctx));
+                    decompPending_=staticDecompile_.pending();
+                }
                 // A failed exact-prefix job is terminal for this attempt, not
                 // permanently pending. Retire only the owner from the same
                 // immutable layout revision; a newer request must stay pending.
-                if (ar.kinds & K_ListingPrefix) retirePrefixRequest(ar);
+                if (ar.kinds & K_ListingPrefix) completePrefix(ar, nullptr);
                 if ((ar.kinds & K_Listing) &&
-                    ar.listingRevision == listingLayoutRevision_) {
+                    ar.listingRevision == listingTopology_.layoutRevision()) {
                     // Preserve the last immutable topology and stop automatic
                     // per-frame retries after a deterministic worker failure.
                     // The visible Rebuild listing action, a layout change, or a
                     // fresh semantic analysis can explicitly queue one attempt.
-                    listBuilt_ = true;
-                    listSig_ = listingSig(ctx);
+                    listingTopology_.acknowledgeBuild(listingSig(ctx));
                 }
                 if (ar.kinds & K_CrackmeTriage) crackmeTriagePending_ = false;
+                if (ar.kinds & K_Synthesis) adoptSynthesisResult(ctx, ar);
                 if (ar.kinds & K_Funcs) retireUnavailableDecompOwnership();
                 ui::Toast(ui::ToastKind::Error,
-                          std::string("Background analysis failed: ") + ar.failure);
+                          std::string("Background analysis failed: ") + ar.as<AnalysisFailure>().failure);
                 continue;
             }
             // Defensive only: module jobs belong exclusively to AppContext's
@@ -25416,8 +26816,8 @@ void BinaryViewTab::render(AppContext& ctx) {
                 documentCache.analysisEpoch = ctx.staticAnalysis().epoch();
             }
             const bool listingSnapshotCurrent = !(ar.kinds & K_Listing)
-                                             || ar.listingRevision == listingLayoutRevision_;
-            if (ar.stringsValid) {
+                                             || ar.listingRevision == listingTopology_.layoutRevision();
+            if (ar.has<StringsAnalysisOutput>()) {
                 // A file-analysis result must never overwrite the live-memory list
                 // after the user toggled modes while that worker job was in flight.
                 if (!stringsLive_) {
@@ -25425,15 +26825,15 @@ void BinaryViewTab::render(AppContext& ctx) {
                     // visible listing, its current backing, and the document cache
                     // remain untouched.
                     auto nextCachedStrings =
-                        std::make_shared<const std::vector<StrResult>>(ar.strings);
+                        std::make_shared<const std::vector<StrResult>>(ar.as<StringsAnalysisOutput>().strings);
                     std::vector<Strng> nextStrings;
-                    nextStrings.reserve(ar.strings.size());
-                    for (const auto& s : ar.strings)
+                    nextStrings.reserve(ar.as<StringsAnalysisOutput>().strings.size());
+                    for (const auto& s : ar.as<StringsAnalysisOutput>().strings)
                         nextStrings.push_back({ s.address, s.text, s.wide,
                                                 s.textTruncated });
 
                     const bool hasListingStrings = std::any_of(
-                        listRows_.begin(), listRows_.end(),
+                        listingTopology_.rows().begin(), listingTopology_.rows().end(),
                         [](const ListRow& row) { return row.strData; });
                     if ((ar.kinds & K_Listing) && hasListingStrings) {
                         // Do this only once: if another incremental string result is
@@ -25448,13 +26848,13 @@ void BinaryViewTab::render(AppContext& ctx) {
                         // on the way. Preserve the historical safe behavior for that
                         // uncommon path, but avoid touching decoded pages for the
                         // normal combined K_Strings|K_Listing pipeline.
-                        listRows_.erase(std::remove_if(
-                            listRows_.begin(), listRows_.end(),
-                            [](const ListRow& row) { return row.strData; }),
-                            listRows_.end());
+                        if (!listingTopology_.removeStringRows(listingTopologyOwner(ctx), listingAuthoritativeRoots(ctx))) {
+                            ui::Toast(ui::ToastKind::Warn, listingTopology_.diagnostic());
+                            continue; // old rows still own the old string backing
+                        }
                         std::vector<Strng>().swap(retainedListingStrings_);
                         listingUsesRetainedStrings_ = false;
-                        resetListingVirtualIndex(ctx, false);
+                        finishListingTopologyWork(ctx);
                     } else {
                         std::vector<Strng>().swap(retainedListingStrings_);
                         listingUsesRetainedStrings_ = false;
@@ -25464,208 +26864,91 @@ void BinaryViewTab::render(AppContext& ctx) {
                     ++stringsGen_;
                     stringsScanned_ = true;
                     stringsScanning_ = false;
-                    stringsTruncated_ = ar.stringsTruncated;
+                    stringsTruncated_ = ar.as<StringsAnalysisOutput>().stringsTruncated;
                     if ((ar.kinds & K_Listing) && listingSnapshotCurrent) {
-                        listBuilt_ = true;
-                        listSig_ = listingSig(ctx); // retain old rows/pages until atomic adoption
+                        listingTopology_.acknowledgeBuild(listingSig(ctx)); // retain old rows/pages until atomic adoption
                     }
                 }
                 else {
                     // Retain FILE results even while the side panel is showing
                     // live memory. Overview must never borrow runtime addresses.
                     documentCache.strings =
-                        std::make_shared<const std::vector<StrResult>>(std::move(ar.strings));
+                        std::make_shared<const std::vector<StrResult>>(std::move(ar.as<StringsAnalysisOutput>().strings));
                 }
-                documentCache.stringsTruncated = ar.stringsTruncated;
+                documentCache.stringsTruncated = ar.as<StringsAnalysisOutput>().stringsTruncated;
             }
-            if (ar.funcsValid) {
-                decompOwnershipPending_ = false;
-                decompOwnershipValid_ = true;
-                codeDataMap_ = ar.codeData;
+            if (ar.has<FunctionsAnalysisOutput>()) {
+                staticDecompile_.synchronize(staticDecompileOwner(ctx));
+                staticDecompile_.ownershipAvailable(true);
+                codeDataMap_ = ar.classification();
                 documentCache.functions =
-                    std::make_shared<const std::vector<FuncResult>>(ar.functions);
-                documentCache.codeData = ar.codeData;
+                    std::make_shared<const std::vector<FuncResult>>(ar.as<FunctionsAnalysisOutput>().functions);
+                documentCache.functionProvenance = {ar.decoderSignature, ar.overrideDigest, true};
+                documentCache.codeData = ar.classification();
+                documentCache.codeDataProvenance = {ar.decoderSignature, ar.overrideDigest, true};
                 functions_.clear();
-                functions_.reserve(ar.functions.size());
+                functions_.reserve(ar.as<FunctionsAnalysisOutput>().functions.size());
                 guessReason_.clear();
-                for (auto& f : ar.functions) {
+                nameEvidence_.clear();
+                for (auto& f : ar.as<FunctionsAnalysisOutput>().functions) {
                     functions_.push_back({ f.address, f.name, f.size, f.guessed, f.isExport,
                                            f.analystDefined, f.noreturnValid, f.noreturn,
                                            f.analystMode, f.callingConvention, f.prototype,
                                            f.chunks, f.ownershipTruncated, f.seedKind,
                                            f.boundaryConfidence });
+                    functions_.back().libraryMatched = f.libraryMatched;
+                    if (!f.prototype.empty()) {
+                        FunctionPrototype parsed;
+                        if (ParseFunctionPrototype(f.prototype, parsed))
+                            functions_.back().parsedPrototype =
+                                std::make_shared<const FunctionPrototype>(std::move(parsed));
+                    }
                     if (f.guessed && !f.reason.empty()) guessReason_[f.address] = f.reason;
+                    if (f.nameEvidence.sampledInstructionCount ||
+                        !f.nameEvidence.observations.empty())
+                        nameEvidence_[f.address] = std::move(f.nameEvidence);
                 }
-                fnSummary_      = ar.summary;
+                fnSummary_      = ar.as<FunctionsAnalysisOutput>().summary;
                 funcIndexDirty_ = true;     // function set changed: rebuild the sorted lookup
                 ++functionsGen_;
-                // Roots changed before the matching worker listing is available.
-                // Retire in-flight exact-prefix work immediately and permit only
-                // provisional page painting against the retained old topology.
-                ++listingTopologyGeneration_;
-                if (!listingTopologyGeneration_) ++listingTopologyGeneration_;
-                // Every already-running listing job captured the previous
-                // functions/code-data topology, even when its visibility
-                // snapshot is otherwise current. Give that topology change a
-                // fresh layout identity so neither a listing-only result nor
-                // the listing facet of this combined result can make stale
-                // code/data islands exact again. A new listing-only job is
-                // queued from the newly installed model on the next frame.
-                ++listingLayoutRevision_;
-                if (!listingLayoutRevision_) ++listingLayoutRevision_;
-                codePagePrefixPending_.clear();
-                listingTopologyPending_ = true;
-                invalidateNameDependentCaches(); // refilter/reindex guessed/discovered names + pseudocode
-                ++liveGen_;                 // invalidate the live decode's divider set
-                std::vector<size_t> materialized;
-                materialized.reserve(codePageCache_.size());
-                for (const auto& page : codePageCache_)
-                    materialized.push_back(page.first);
-                for (size_t owner : materialized)
-                    invalidateMaterializedListingPage(ctx, owner);
-                codePageCacheKey_ = listingCodePageKey(ctx);
-                listBuilt_ = false;
+                listingTopology_.functionsChanged(listingTopologyOwner(ctx));
+                invalidateNameDependentCaches();
+                ++liveGen_;
+                finishListingTopologyWork(ctx);
             }
-            if (ar.listingPrefixDone) {
-                size_t startOwner = 0, targetOwner = 0;
-                uint32_t codeRegion = 0;
-                const bool prefixRequestCurrent = currentPrefixRequest(
-                    ar, startOwner, targetOwner, codeRegion);
-                if (prefixRequestCurrent)
-                    codePagePrefixPending_.erase(targetOwner);
-                if (prefixRequestCurrent && ar.listingPrefixValid &&
-                    !ar.listingPrefixCheckpoints.empty()) {
-                    std::vector<std::pair<size_t, uint32_t>> checkpoints;
-                    checkpoints.reserve(ar.listingPrefixCheckpoints.size());
-                    for (const auto& checkpoint : ar.listingPrefixCheckpoints) {
-                        size_t owner = 0;
-                        if (!listingRowsIndex_.itemForAddress(checkpoint.address, owner) ||
-                            owner < startOwner || owner > targetOwner ||
-                            owner >= listRows_.size() ||
-                            listRows_[owner].type != ListingRowType::CodePage ||
-                            listRows_[owner].addr != checkpoint.address ||
-                            listRows_[owner].codeRegion != codeRegion)
-                            continue;
-                        checkpoints.push_back({ owner, checkpoint.prefixSkip });
-                    }
-                    std::sort(checkpoints.begin(), checkpoints.end());
-                    checkpoints.erase(std::unique(checkpoints.begin(), checkpoints.end(),
-                        [](const auto& a, const auto& b) { return a.first == b.first; }),
-                        checkpoints.end());
-                    if (!checkpoints.empty()) {
-                        markStaticBreakpointBoundariesChanged();
-                        const size_t first = checkpoints.front().first;
-                        const size_t last = checkpoints.back().first;
-                        // Atomically replace the bounded worker range. Pages beyond
-                        // it keep their independent local estimates; when an exact
-                        // predecessor later reaches them they reconcile in turn.
-                        for (auto it = codePagePrefixSkip_.lower_bound(first);
-                             it != codePagePrefixSkip_.end();) {
-                            if (it->first > last || it->first >= listRows_.size() ||
-                                listRows_[it->first].type != ListingRowType::CodePage ||
-                                listRows_[it->first].codeRegion != codeRegion)
-                                break;
-                            if (codePageRootCheckpoints_.count(it->first)) {
-                                ++it;
-                            } else {
-                                codePagePrefixEstimated_.erase(it->first);
-                                it = codePagePrefixSkip_.erase(it);
-                            }
-                        }
-                        std::vector<size_t> stale;
-                        for (const auto& cached : codePageCache_) {
-                            if (cached.first >= first && cached.first <= last &&
-                                cached.first < listRows_.size() &&
-                                listRows_[cached.first].type == ListingRowType::CodePage &&
-                                listRows_[cached.first].codeRegion == codeRegion)
-                                stale.push_back(cached.first);
-                        }
-                        for (size_t owner : stale) {
-                            codePageCache_.erase(owner);
-                            const uint64_t estimate = estimatedCodePageRows(listRows_[owner], ctx.staticArch());
-                            if (listingRowsIndex_.rows(owner) != estimate)
-                                listingWeightsChanged_ = true;
-                            listingRowsIndex_.updateRows(owner, estimate);
-                        }
-                        for (const auto& checkpoint : checkpoints) {
-                            if (codePageRootCheckpoints_.count(checkpoint.first)) continue;
-                            codePagePrefixSkip_[checkpoint.first] = checkpoint.second;
-                            codePagePrefixEstimated_.erase(checkpoint.first);
-                        }
-                    }
+            if (ar.has<ListingPrefixAnalysisOutput>())
+                completePrefix(ar, &ar.as<ListingPrefixAnalysisOutput>());
+            if (ar.has<ListingAnalysisOutput>() && ar.listingRevision == listingTopology_.layoutRevision() &&
+                ar.imageRevision == ctx.staticBinary().imageRevision() &&
+                ar.decoderSignature == AnalysisIsaSignature(ctx.staticDecoderConfig()) &&
+                (!ar.as<ListingAnalysisOutput>().initial || listingTopology_.rows().empty())) {
+                auto requested = listingSig(ctx);
+                requested.layout = ar.listingRevision;
+                if (listingTopology_.publish(requested, listingSig(ctx),
+                        ar.as<ListingAnalysisOutput>().listRows, listingAuthoritativeRoots(ctx), stringsLive_)) {
+                    std::vector<Strng>().swap(retainedListingStrings_);
+                    listingUsesRetainedStrings_ = false;
+                    finishListingTopologyWork(ctx);
+                } else {
+                    listingTopology_.acknowledgeBuild(listingSig(ctx));
+                    ui::Toast(ui::ToastKind::Warn, listingTopology_.diagnostic());
                 }
             }
-            if (ar.listingValid && ar.listingRevision == listingLayoutRevision_) {
-                // Adopt the worker's prebuilt full-program listing (no UI-thread sweep).
-                // It carries the data-section string rows too, so stamping listSig_ keeps
-                // the guard from re-sweeping (which would otherwise rebuild on the UI).
-                std::vector<uint64_t> authoritativeRoots;
-                authoritativeRoots.reserve(functions_.size() * 2 + 1);
-                auto addRoot = [&](uint64_t address) {
-                    if (ctx.staticArch() == Arch::THUMB) address &= ~uint64_t{1};
-                    authoritativeRoots.push_back(address);
-                };
-                if (ctx.staticBinary().hasEntryPoint())
-                    addRoot(ctx.staticBinary().entryPointVA());
-                for (const Func& function : functions_) {
-                    if (!function.analystDefined &&
-                        function.boundaryConfidence == FunctionBoundaryConfidence::Heuristic)
-                        continue;
-                    addRoot(function.address);
-                    for (const FunctionChunk& chunk : function.chunks)
-                        if (chunk.size) addRoot(chunk.address);
-                }
-                const std::vector<ListRowR> normalizedRows =
-                    NormalizeListingCodePagesAtRoots(ar.listRows, authoritativeRoots);
-                // Stage the complete topology before touching the visible one.
-                // Allocation failure or a malformed worker result therefore leaves
-                // every old row and its retained string backing valid.
-                std::vector<ListRow> nextRows;
-                nextRows.reserve(normalizedRows.size());
-                uint64_t nextCodeBytes = 0;
-                uint64_t nextCodePages = 0;
-                for (const auto& r : normalizedRows) {
-                    // Runtime strings do not index the file listing. If the user
-                    // switched to Live while this result was running, retain only
-                    // its instruction/divider rows.
-                    if (!stringsLive_ || !r.strData) {
-                        nextRows.push_back({ r.addr, r.divider, r.strData, r.strIdx, r.type,
-                                             r.sectionIndex, r.dataSize, r.folded, r.aux,
-                                             r.dataKind, r.dataWidth, r.codeRegion });
-                        if (r.type == ListingRowType::CodePage) {
-                            ++nextCodePages;
-                            nextCodeBytes = r.aux > UINT64_MAX - nextCodeBytes
-                                          ? UINT64_MAX : nextCodeBytes + r.aux;
-                        }
-                    }
-                }
-                listRows_.swap(nextRows);
-                listingCodeBytes_ = nextCodeBytes;
-                listingCodePages_ = nextCodePages;
-                listBuilt_     = true;
-                listSig_       = listingSig(ctx);
-                // The new string rows were built from this job's current file
-                // strings. Their indices are now bound to strings_; the retired
-                // backing can be released only after the topology swap succeeds.
-                std::vector<Strng>().swap(retainedListingStrings_);
-                listingUsesRetainedStrings_ = false;
-                // This is a same-image layout refresh (visibility/fold/string rows),
-                // so retain accumulated branch/xref loc_ targets. The loc identity
-                // key clears them for a genuinely different image/decoder, while
-                // resetListingVirtualIndex prunes targets whose code pages are hidden.
-                resetListingVirtualIndex(ctx, false);
-                listingTopologyPending_ = false;
-            }
-            if (ar.xref) {
+            if (ar.has<XrefAnalysisOutput>()) {
                 if (!adoptStaticXrefResult(ctx, ar)) xrefRequestedSig_ = ~0ull;
             }
-            if (ar.algosValid) {
+            if (ar.has<IntentAnalysisOutput>()) {
                 // Adopt the background algorithm-recognition results (Algorithms sub-tab).
-                algos_        = std::move(ar.algos);
+                if (ar.imageRevision != ctx.staticBinary().imageRevision() ||
+                    ar.decoderSignature != AnalysisIsaSignature(ctx.staticDecoderConfig())) continue;
+                algoOwner_ = MakeDocumentResultIdentity(ctx.staticDocumentId(), ctx.staticImageGeneration(), true,
+                    ctx.staticBinary().contentHash(), ar.imageRevision);
+                algoDecoder_ = ctx.staticDecoderConfig();
+                algos_        = std::move(ar.as<IntentAnalysisOutput>().algos);
                 algosScanned_ = true;
             }
-            if (ar.crackmeTriageValid) {
-                crackmeTriage_ = std::move(ar.crackmeTriage);
+            if (ar.has<TriageAnalysisOutput>()) {
+                crackmeTriage_ = std::move(ar.as<TriageAnalysisOutput>().crackmeTriage);
                 crackmeTriageValid_ = true;
                 crackmeTriagePending_ = false;
                 crackmeTriageEndpointSel_ = crackmeTriage_.endpoints.empty() ? -1 : 0;
@@ -25700,48 +26983,37 @@ void BinaryViewTab::render(AppContext& ctx) {
                 if (!crackmeTriageGen_) ++crackmeTriageGen_;
                 ctx.staticAnalysisCache().crackmeTriage =
                     std::make_shared<const CrackmeTriageReport>(crackmeTriage_);
+                ctx.staticAnalysisCache().triageProvenance =
+                    {ar.decoderSignature, ar.overrideDigest, true};
             }
-            if (ar.callGraphValid) {
+            if (ar.has<CallGraphAnalysisOutput>()) {
                 // Fold the worker's call edges into the callers_/callees_ adjacency maps
                 // and stamp the signature so renderCallGraph won't re-sweep on the UI.
                 callees_.clear(); callers_.clear();
-                for (const auto& e : ar.callEdges) {
+                for (const auto& e : ar.as<CallGraphAnalysisOutput>().callEdges) {
                     callees_[e.from].push_back(e.to);
                     callers_[e.to].push_back(e.from);
                 }
                 callGraphSig_ = (ctx.staticBinary().loaded() ? ctx.staticBinary().contentHash() : 0)
                               ^ (functionsGen_ * 0xD6E8FEB86659FD93ull);
             }
-            if (ar.synthValid) {            // clean-room synthesis result
-                synth_ = std::move(ar.synth);
-                synthHave_ = true; synthPending_ = false; synthFocus_ = true;
+            if (ar.has<SynthesisAnalysisOutput>()) {            // clean-room synthesis result
+                adoptSynthesisResult(ctx, ar);
             }
-            if (ar.pathValid) {             // static path-exploration result
-                pathTree_ = std::move(ar.pathTree);
+            if (ar.has<PathAnalysisOutput>()) {             // static path-exploration result
+                pathTree_ = std::move(ar.as<PathAnalysisOutput>().pathTree);
                 pathHave_ = !pathTree_.nodes.empty();
                 pathPending_ = false; pathFocus_ = true;
                 if (!pathHave_) pathStatus_ = "No reachable paths (region did not decode to a CFG).";
             }
-            if (ar.decompValid) {           // K_Decompile (static Pseudocode) result
-                const bool boundedNow = !decompOwnershipValid_ ||
-                                        funcContaining(ar.decompVA) == nullptr;
-                const uint64_t expectedContext = decompScopeContext(boundedNow);
-                if (ar.decompContext != expectedContext) continue; // rename/ownership update superseded its scope
-                DecompResult dr;
-                dr.text = std::move(ar.decompText);
-                dr.lineVA = std::move(ar.decompLineVA);
-                dr.lineOrigins = std::move(ar.decompLineOrigins);
-                dr.complete = ar.decompComplete;
-                dr.incompleteReason = std::move(ar.decompIncompleteReason);
-                dr.diagnostics = std::move(ar.decompDiagnostics);
-                decompLruPut(ar.decompVA, ar.decompContext, dr); // cache exact scope for nav back/forward (pseudo-C)
-                if (decompValid_ && ar.decompVA == decompVA_) { // still the function on screen (VA 0 valid)
-                    applyDecompLang(dr);                    // render in the selected language
-                    decompPending_ = false;
-                }
+            if (ar.has<DecompileAnalysisOutput>()) {
+                (void)staticDecompile_.accept(ar,staticDecompileOwner(ctx));
+                decompPending_=staticDecompile_.pending();publishStaticDecompileDisplay();
             }
         }
     }
+
+    pumpLivePseudocode(ctx,snap);
 
     // Pattern results are token-selected before the shared queue is drained. This
     // keeps an active sibling document from stealing a completion owned by an
@@ -25798,8 +27070,11 @@ void BinaryViewTab::render(AppContext& ctx) {
                 liveFindHits_ = result.complete
                     ? std::move(result.hits) : std::vector<uint64_t>{};
             } else {
-                searchHits_ = result.complete
-                    ? std::move(result.hits) : std::vector<uint64_t>{};
+                searchHits_.clear();
+                if (result.complete) {
+                    searchHits_.reserve(result.hits.size());
+                    for (uint64_t address : result.hits) searchHits_.emplace_back(address);
+                }
                 bumpInvestigationSerial(investigationByteResultsSerial_);
             }
         };
@@ -25819,19 +27094,22 @@ void BinaryViewTab::render(AppContext& ctx) {
         while (ctx.livescan.tryTakeNonPattern(lr)) {
             if (lr.epoch != ctx.livescan.epoch()) continue;   // superseded by detach/reload
             if (lr.kind == LiveKind::Strings) {
-                if (lr.token != stringsToken_ || !stringsLive_) continue; // stale request/mode
+                if (lr.token != stringsToken_ || !stringsLive_ ||
+                    !DebugTargetIdentityMatches(stringsLiveOwner_, {snap.pid, snap.sessionGeneration}))
+                    continue; // stale request/mode/target
                 strings_.clear();
                 strings_.reserve(lr.strings.size());
                 for (auto& s : lr.strings)
                     strings_.push_back({ s.address, s.text, s.wide, s.textTruncated });
                 ++stringsGen_;
                 stringsTruncated_ = lr.truncated;
+                stringsCoverageIncomplete_ = !lr.coverageComplete();
+                stringsLiveStatus_ = FormatLiveStringsStatus(lr);
                 stringsScanned_ = true; stringsScanning_ = false;
                 // scanStrings already removed file-string rows. The generation
                 // changed again on adoption, so restamp rather than rebuilding the
                 // static listing from runtime addresses on the render thread.
-                listBuilt_ = true;
-                listSig_ = listingSig(ctx);
+                listingTopology_.acknowledgeBuild(listingSig(ctx));
             } else if (lr.kind == LiveKind::Xref) {
                 if (lr.token != xrefToken_) continue;
                 xrefStatus_ = FormatLiveXrefStatus(lr);
@@ -25870,13 +27148,9 @@ void BinaryViewTab::render(AppContext& ctx) {
             pathPending_ = false; pathHave_ = false;
             pathStatus_ = "Path exploration did not complete (canceled or unavailable).";
         }
-        if (decompPending_) {
-            DecompResult stopped = incompleteDecompileResult(
-                "decompilation did not complete; click Refresh to retry");
-            applyDecompLang(stopped);
-            decompPending_ = false;
-            decompValid_ = true; // keep the message stable until an explicit retry/navigation
-        }
+        staticDecompile_.idle(false);
+        decompPending_=staticDecompile_.pending();
+        publishStaticDecompileDisplay();
     }
     if (byteSearchLiveToken_ &&
         byteSearchLiveEpoch_ != ctx.livescan.epoch()) {
@@ -25909,7 +27183,7 @@ void BinaryViewTab::render(AppContext& ctx) {
     // cancelPending() may be invoked from another progress surface. Once the
     // service reaches idle without publishing K_Funcs, finish the wait as an
     // unavailable ownership outcome rather than displaying "waiting" forever.
-    if (decompOwnershipPending_ && !functionsDirty_ &&
+    if (staticDecompile_.waitingForOwnership() && !functionsDirty_ &&
         !ctx.staticAnalysis().bulkPending())
         retireUnavailableDecompOwnership();
 
@@ -25921,29 +27195,45 @@ void BinaryViewTab::render(AppContext& ctx) {
     refreshTraceDisplay(ctx);
 
     // A cross-tab "view this address" request (Tech caps, Sig results, ...).
-    // Gated on the flag, not the address, so a legitimate request to VA 0 isn't dropped.
-    if (ctx.hasGotoRequest) {
-        uint64_t g  = ctx.requestedGotoVA;
-        bool     gl = ctx.requestedGotoLive;
-        const DebugTargetIdentity gotoTarget = ctx.requestedGotoTarget;
-        ctx.hasGotoRequest = false;
-        ctx.requestedGotoVA = 0;
-        ctx.requestedGotoLive = false;
-        ctx.requestedGotoTarget = {};
-        if (gl) {                                // runtime VA (e.g. a live Sig hit): show it in the
-            const DebugTargetIdentity current{ snap.pid, snap.sessionGeneration };
-            if (snap.attached() && gotoTarget.valid() &&
-                DebugTargetIdentityMatches(current, gotoTarget)) {
-                mainView_ = 4;                   // live view; never translate a runtime VA into the
-                liveNavigate(g);                 // file-VA static listing (mainView_=4 first so the
+    // Typed validity is independent of the numeric value; zero is a valid location.
+    if (ctx.requestedGoto.valid()) {
+        uint64_t g = ctx.requestedGoto.va();
+        const DocumentAddressSpace space = ctx.requestedGoto.addressSpace();
+        const DebugTargetIdentity gotoTarget = ctx.requestedGoto.target();
+        const auto fileOffsetOwner = ctx.requestedFileOffsetOwner;
+        const bool followRip = ctx.requestedFollowRip;
+        const bool followStopCurrent = snap.state == DbgState::Paused && !snap.cleanupOnly && snap.registersValid &&
+            snap.activeTid == ctx.requestedFollowRipTid && snap.stopGeneration == ctx.requestedFollowRipStop &&
+            snap.regs.rip == g;
+        ctx.requestedGoto = {};
+        ctx.requestedFileOffsetOwner = {};
+        ctx.requestedFollowRip = false;
+        if (space == DocumentAddressSpace::FileOffset) {
+            if (SameDocumentResultImage(fileOffsetOwner, currentSignatureDocument(ctx)) &&
+                ctx.staticBinary().loaded() && g < ctx.staticBinary().bytes().size()) {
+                navigateToFileOffset(ctx, FileOffset{g});
+                hexSelA_ = hexSelB_ = ~uint64_t{0};
             } else {
                 ui::Toast(ui::ToastKind::Warn,
-                          "Live navigation was discarded because the debugger session changed.");
+                          "The requested FILE offset is no longer available.");
             }
-        } else {                                 // NavEntry records as live, keeping back/forward right)
+        } else if (space == DocumentAddressSpace::Live) {
+            const DebugTargetIdentity current{ snap.pid, snap.sessionGeneration };
+            if (snap.attached() && gotoTarget.valid() &&
+                DebugTargetIdentityMatches(current, gotoTarget) && (!followRip || followStopCurrent)) {
+                liveNavigate(RuntimeVA{g}, gotoTarget);
+                if (followRip) {
+                    liveMode_ = 0;
+                    resumeLiveFollow(snap);
+                }
+            } else {
+                ui::Toast(ui::ToastKind::Warn,
+                          "Live navigation was discarded because the debugger session or selected stop changed.");
+            }
+        } else {
             if (mainView_ == 4) mainView_ = 0;   // leave the live view to show the static address
             if (ctx.staticArch() == Arch::THUMB) g &= ~uint64_t{1};
-            navigateTo(g);
+            navigateTo(ds::ImageVA{g});
         }
     }
 
@@ -26020,7 +27310,7 @@ void BinaryViewTab::render(AppContext& ctx) {
             openTextPopup_ = true;
         if (ctx.staticAnalysis().bulkPending()) {
             ui::SameLineIfFits(300.0f * k);
-            if (drawAnalysisProgress(ctx, true) && decompOwnershipPending_)
+            if (drawAnalysisProgress(ctx, true) && staticDecompile_.waitingForOwnership())
                 retireUnavailableDecompOwnership();
         } else if (patchRefreshWaiting && functionsDirty_) {
             ui::SameLineIfFits(ImGui::CalcTextSize("Patch applied - coalescing analysis...").x);
@@ -26068,6 +27358,12 @@ void BinaryViewTab::render(AppContext& ctx) {
                     tip += line;
                 }
                 ImGui::SetTooltip("%s", tip.c_str());
+            }
+            if (ri.wrapperRuntime.find("Electron") != std::string::npos ||
+                ri.wrapperRuntime.find("Node") != std::string::npos) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Open app sources"))
+                    ctx.requestSourcePath(ctx.staticBinary().path());
             }
             if (ji.jarSize > 0) {
                 ImGui::SameLine();
@@ -26189,7 +27485,8 @@ void BinaryViewTab::render(AppContext& ctx) {
     ImVec2 hdr = ImGui::GetCursorScreenPos();
     const float representationWidth = ImGui::GetContentRegionAvail().x;
     const float railActionsWidth = ImGui::CalcTextSize("Workspace").x +
-        ImGui::CalcTextSize("Go").x + ImGui::GetStyle().FramePadding.x * 4.0f + 24.0f * kS;
+        ImGui::CalcTextSize("Go").x + ImGui::CalcTextSize("Find behavior").x +
+        ImGui::GetStyle().FramePadding.x * 6.0f + 30.0f * kS;
     ImGuiWindow* representationWindow = ImGui::GetCurrentWindow();
     const float representationWorkMax = representationWindow->WorkRect.Max.x;
     representationWindow->WorkRect.Max.x -= railActionsWidth;
@@ -26218,6 +27515,14 @@ void BinaryViewTab::render(AppContext& ctx) {
     const ImVec2 afterRepresentationRail = ImGui::GetCursorScreenPos();
     ImGui::SetCursorScreenPos(ImVec2(hdr.x + representationWidth - railActionsWidth + 8.0f * kS,
         hdr.y + std::max(0.0f, (31.0f * kS - ImGui::GetFrameHeight()) * 0.5f)));
+    ImGui::BeginDisabled(!loadedB);
+    if (ImGui::SmallButton("Find behavior")) {
+        behaviorGuideOpen_ = true;
+        behaviorGuideFocus_ = true;
+    }
+    ImGui::EndDisabled();
+    ui::ItemTooltip("Find named fields, open Python and follow code explanations (Ctrl+Shift+B).");
+    ImGui::SameLine(0, 6.0f * kS);
     if (ImGui::SmallButton("Go###binary_navigation")) ImGui::OpenPopup("binary_navigation_tools");
     ui::ItemTooltip("Go to address, back/forward history, symbols and text search.");
     ImGui::SameLine(0, 6.0f * kS);
@@ -26225,7 +27530,10 @@ void BinaryViewTab::render(AppContext& ctx) {
     ImGui::SetCursorScreenPos(ImVec2(afterRepresentationRail.x,
         std::max(afterRepresentationRail.y, hdr.y + 31.0f * kS)));
     const bool representationChanged = csel != cactive && cen[csel];
-    if (representationChanged) selectRepresentation(ctx, kCodeId[csel]);
+    if (representationChanged) {
+        behaviorGuideOpen_ = false;
+        selectRepresentation(ctx, kCodeId[csel]);
+    }
     if (mainView_ == 4) restoreLiveCursor(snap);
     else                restoreStaticCursor(ctx);
     if (representationChanged) updateNavigationRepresentation();
@@ -26311,7 +27619,7 @@ void BinaryViewTab::render(AppContext& ctx) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                                 ImVec2(0.0f, 0.0f));
             ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                mainView_ == 7 ? theme::col::panel() : theme::col::code());
+                mainView_ == 7 || behaviorGuideOpen_ ? theme::col::panel() : theme::col::code());
             ImGui::BeginChild("##active_analysis_view", ImVec2(0, bodyH), ImGuiChildFlags_None);
             ImGui::PopStyleColor();
             ImGui::PopStyleVar();
@@ -26323,26 +27631,37 @@ void BinaryViewTab::render(AppContext& ctx) {
             ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,
                                 ImVec2(std::min(viewCells.x, 4.0f * kS),
                                        std::min(viewCells.y, 1.0f * kS)));
-            if (mainView_ != 7) {
+            if (mainView_ != 7 && !behaviorGuideOpen_) {
                 const DocumentLocation selected = navigation_ ? navigation_->current() : DocumentLocation{};
-                const bool locationLive = selected.valid
-                    ? selected.addressSpace == DocumentAddressSpace::Live : cursorLive_;
-                const bool locationOffset = selected.valid &&
-                    selected.addressSpace == DocumentAddressSpace::FileOffset;
-                const bool locationValid = selected.valid || cursorValid_;
-                const uint64_t selectedAddress = selected.valid ? selected.va : cursorVA_;
+                const bool locationLive = selected.valid()
+                    ? selected.addressSpace() == DocumentAddressSpace::Live : cursorLive_;
+                const bool locationOffset = selected.valid() &&
+                    selected.addressSpace() == DocumentAddressSpace::FileOffset;
+                const bool locationValid = selected.valid() || cursorValid_;
+                const uint64_t selectedAddress = selected.valid() ? selected.va() : cursorVA_;
                 uint64_t selectedFileVA = selectedAddress;
                 const bool fileExact = locationValid && !locationOffset &&
                     (!locationLive || exactLiveToStaticVA(ctx, selectedAddress, selectedFileVA));
-                const Func* selectedFunction = fileExact ? funcContaining(selectedFileVA) : nullptr;
-                if (selectedFunction && !selectedFunction->contains(selectedFileVA)) selectedFunction = nullptr;
+                const bool boundedLive=locationLive && mainView_==4 && liveMode_==0;
+                const Func* selectedFunction=nullptr;
+                if(boundedLive) {
+                    const auto& source=liveListing_.scope().source;
+                    if(source.functionsRevision==functionsGen_ && source.functionStorage==reinterpret_cast<uintptr_t>(functions_.data()) &&
+                       source.document==ctx.staticDocumentId() && source.imageGeneration==ctx.staticImageGeneration() &&
+                       source.imageRevision==ctx.staticBinary().imageRevision() && liveListingDividers_.matches(source))
+                        if(const auto index=liveListingDividers_.owner(RuntimeVA{selectedAddress});index && *index<functions_.size())
+                            selectedFunction=&functions_[*index];
+                } else if(fileExact)selectedFunction=funcContaining(selectedFileVA);
+                if(selectedFunction && !boundedLive && !selectedFunction->contains(selectedFileVA))selectedFunction=nullptr;
                 std::string title = kCodeViews[cactive];
                 std::string detail;
                 bool guessed = false;
                 if (selectedFunction) {
-                    title = annName(ctx, selectedFunction->address);
-                    guessed = title.empty() && selectedFunction->guessed;
-                    if (title.empty()) title = selectedFunction->name;
+                    title = functionDisplayName(selectedFunction->address,
+                                                selectedFunction->name);
+                    guessed = selectedFunction->guessed &&
+                        !names_.contains(selectedFunction->address) &&
+                        !staticFunctionNames_.contains(selectedFunction->address);
                     char metadata[128];
                     if (selectedFunction->chunks.size() > 1)
                         std::snprintf(metadata, sizeof(metadata), "%zu owned chunks / %s boundary",
@@ -26352,11 +27671,17 @@ void BinaryViewTab::render(AppContext& ctx) {
                             selectedFunction->size, FunctionBoundaryConfidenceName(selectedFunction->boundaryConfidence));
                     else std::snprintf(metadata, sizeof(metadata), "%s boundary / extent unknown",
                             FunctionBoundaryConfidenceName(selectedFunction->boundaryConfidence));
-                    detail = (guessed ? "guessed name / " : "") + std::string(metadata);
+                    detail = (guessed ? (selectedFunction->libraryMatched ? "library signature / " : "guessed name / ") : "") + std::string(metadata);
                     if (selectedFunction->ownershipTruncated) detail += " / ownership partial";
                 } else if (locationOffset) detail = "Raw file bytes";
                 else if (locationLive) detail = "Debugger instruction address";
                 else detail = "Select code to inspect its function";
+                if (const auto* behavior = activeBehaviorCandidate(ctx)) {
+                    title = std::string(BehaviorSearchCandidateName(*behavior)) + ": " + behavior->matchedText;
+                    detail = behavior->evidenceKind == BehaviorSearchEvidenceKind::NamedRegistryWrite
+                        ? "Setting name traced to write API" : "Decoded operation / text-associated path";
+                    guessed = false;
+                }
                 char location[64];
                 if (locationValid) std::snprintf(location, sizeof(location), "%s 0x%llX",
                     locationLive ? "LIVE" : locationOffset ? "FILE offset" : "FILE",
@@ -26379,7 +27704,8 @@ void BinaryViewTab::render(AppContext& ctx) {
                     ImGui::SetCursorScreenPos(afterContext);
                 }
             }
-            switch (mainView_) {
+            if (behaviorGuideOpen_) renderBehaviorGuide(ctx);
+            else switch (mainView_) {
                 case 0: renderAssembly(ctx); break;
                 case 1:
                     if (pseudoPoppedOut_) {
@@ -26480,33 +27806,91 @@ void BinaryViewTab::render(AppContext& ctx) {
 
     // Ctrl+G = symbol picker, Ctrl+Shift+F = disassembly text search (when not typing).
     ImGuiIO& kio = ImGui::GetIO();
-    if (!kio.WantTextInput && kio.KeyCtrl) {
+    const bool shortcutInputFree = !kio.WantTextInput && !ImGui::IsAnyItemActive() &&
+        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    if (shortcutInputFree && kio.KeyCtrl && !kio.KeyAlt) {
         if (ImGui::IsKeyPressed(ImGuiKey_G)) openGotoPopup_ = true;
         if (kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F)) openTextPopup_ = true;
+        if (kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_B) && loadedB) {
+            behaviorGuideOpen_ = true; behaviorGuideFocus_ = true;
+        }
+        if (!kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false)) undoProjectEdit(ctx, false);
+        if (ImGui::IsKeyPressed(ImGuiKey_Y, false) ||
+            (kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false))) undoProjectEdit(ctx, true);
     }
+    if (behaviorGuideOpen_ && ImGui::IsKeyPressed(ImGuiKey_Escape) &&
+        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) behaviorGuideOpen_ = false;
     // History navigation: mouse back/forward buttons + Alt+Left/Right (any view).
-    if (!kio.WantTextInput) {
-        if (ImGui::IsMouseClicked(3) || (kio.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow)))  navBack();
-        if (ImGui::IsMouseClicked(4) || (kio.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_RightArrow))) navForward();
+    if (shortcutInputFree) {
+        if (ImGui::IsMouseClicked(3) || (kio.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)))  navBack();
+        if (ImGui::IsMouseClicked(4) || (kio.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_RightArrow, false))) navForward();
     }
     // Source annotations share one owner/address-space dispatcher across views.
-    if (!kio.WantTextInput && !kio.KeyCtrl && !kio.KeyAlt && cursorValid_ &&
-        ctx.staticBinary().loaded() && (mainView_ == 0 || mainView_ == 1 ||
-        mainView_ == 3 || mainView_ == 4 || mainView_ == 5)) {
-        if (ImGui::IsKeyPressed(ImGuiKey_Semicolon))
+    bool shortcutSourceValid = cursorValid_;
+    if (mainView_ == 1 && decompSelectedLine_ >= 0) {
+        const size_t line = static_cast<size_t>(decompSelectedLine_);
+        shortcutSourceValid = shortcutSourceValid && line < decompLineOrigins_.size() &&
+            decompLineOrigins_[line].valid && decompLineOrigins_[line].va == cursorVA_;
+    }
+    if (shortcutInputFree && !behaviorGuideOpen_ && !kio.KeyCtrl && !kio.KeyAlt && shortcutSourceValid &&
+        ctx.staticBinary().loaded() && mainView_ >= 0 && mainView_ <= 5) {
+        if ((mainView_ != 2 || !hexAsciiCol_) && ImGui::IsKeyPressed(ImGuiKey_Semicolon))
             dispatchContextAction(ctx, ContextAction::Comment, cursorActionTarget(ctx));
-        if (ImGui::IsKeyPressed(ImGuiKey_N))
+        if ((mainView_ != 2 || !hexAsciiCol_) && ImGui::IsKeyPressed(ImGuiKey_N))
             dispatchContextAction(ctx, ContextAction::Rename, cursorActionTarget(ctx));
+        if ((mainView_ != 2 || !hexAsciiCol_) && ImGui::IsKeyPressed(ImGuiKey_X, false))
+            startXrefSearch(ctx, cursorVA_, cursorLive_);
+        if (ImGui::IsKeyPressed(ImGuiKey_B, false) && mainView_ != 2) {
+            bool sourceInstruction = mainView_ == 0 || mainView_ == 4;
+            if (!sourceInstruction && !cursorLive_) {
+                // Derived views may grant authority only to their real source
+                // instruction. Synthetic lines and arbitrary byte offsets do not.
+                const Instruction* shown = nullptr;
+                if (mainView_ == 3)
+                    for (const auto& block : cfgCache_.blocks)
+                        for (const auto& in : block.insns)
+                            if (in.address == cursorVA_) shown = &in;
+                const bool mappedSource = mainView_ == 1 && decompValid_ && !decompPending_ &&
+                    decompSelectedLine_ >= 0 &&
+                    decompLineOrigins_[decompSelectedLine_].granularity != SourceOriginGranularity::Synthetic;
+                const bool functionEntry = mainView_ == 5 && funcContaining(cursorVA_) &&
+                    funcContaining(cursorVA_)->address == cursorVA_;
+                Instruction decoded;
+                std::string error;
+                if ((shown || mappedSource || functionEntry) &&
+                    decodeListingActionInstruction(ctx, cursorVA_, decoded, error)) {
+                    size_t available = 0;
+                    const uint8_t* bytes = ctx.staticBinary().ptrFromVA(cursorVA_, available);
+                    auto record = ListingInstructionSnapshot::Capture(listingInstructionScope(ctx),
+                        shown ? *shown : decoded, bytes, available);
+                    sourceInstruction = record.matches(listingInstructionScope(ctx), decoded, bytes, available);
+                    if (sourceInstruction) (void)listingInstructions_.retainCursor(record);
+                }
+            }
+            if (sourceInstruction) toggleBreakpoint(ctx, cursorVA_);
+            else ui::Toast(ui::ToastKind::Warn, "Select a real source instruction before toggling a breakpoint.");
+        }
+        if (!cursorLive_ && mainView_ != 2 && (ImGui::IsKeyPressed(ImGuiKey_C, false) ||
+            ImGui::IsKeyPressed(ImGuiKey_D, false) || ImGui::IsKeyPressed(ImGuiKey_F, false) ||
+            ImGui::IsKeyPressed(ImGuiKey_U, false))) {
+            openAnalystOverrideEditor(ctx, cursorVA_, 1);
+            if (ImGui::IsKeyPressed(ImGuiKey_C, false) || ImGui::IsKeyPressed(ImGuiKey_D, false)) {
+                analystDataEnabled_ = true;
+                analystDataKind_ = static_cast<int>(ImGui::IsKeyPressed(ImGuiKey_C, false)
+                    ? PjDataKind::Code : PjDataKind::Data);
+            } else {
+                analystFunctionAction_ = ImGui::IsKeyPressed(ImGuiKey_F, false) ? 1 : 2;
+                if (analystFunctionAction_ == 2) analystDataEnabled_ = false;
+            }
+        }
     }
     // Per-instruction shortcuts on the assembly views (operate on the cursor row).
-    if (!kio.WantTextInput && !kio.KeyCtrl && !kio.KeyAlt && cursorValid_ && ctx.staticBinary().loaded() &&
+    if (shortcutInputFree && !behaviorGuideOpen_ && !kio.KeyCtrl && !kio.KeyAlt && cursorValid_ && ctx.staticBinary().loaded() &&
         (mainView_ == 0 || mainView_ == 4)) {
-        if (ImGui::IsKeyPressed(ImGuiKey_B)) toggleBreakpoint(ctx, cursorVA_);   // B = breakpoint
-        if (ImGui::IsKeyPressed(ImGuiKey_X)) startXrefSearch(ctx, cursorVA_, cursorLive_); // X = xrefs
         // Static-view cursor stepping + patch. J/K (vim-style) are used instead of
         // the arrow keys because ImGui keyboard-nav owns the arrows when focus is in
         // the listing; letter keys deliver reliably (like ;,N,B,X above). Shift = x16.
-        if (mainView_ == 0 && !listRows_.empty()) {
+        if (mainView_ == 0 && !listingTopology_.rows().empty()) {
             int mult = kio.KeyShift ? 16 : 1;
             if (ImGui::IsKeyPressed(ImGuiKey_J)) stepAsmCursor(ctx, mult);       // J = next instruction
             if (ImGui::IsKeyPressed(ImGuiKey_K)) stepAsmCursor(ctx, -mult);      // K = previous instruction
@@ -26517,19 +27901,11 @@ void BinaryViewTab::render(AppContext& ctx) {
         }
         // Enter = follow the target of the cursor instruction (static view; the
         // live view has its own Enter handler against debuggee memory).
-        if (mainView_ == 0 && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
-            if (asmFullProgram_ && !listingInstructionBoundaryExact(cursorVA_)) {
-                ui::Toast(ui::ToastKind::Warn,
-                          "Follow refused: this row has only provisional page alignment.");
-            } else {
-                size_t avail = 0; const uint8_t* p = ctx.staticBinary().ptrFromVA(cursorVA_, avail);
-                Instruction in;
-                uint64_t target = 0;
-                if (p && ctx.staticDisassembler() &&
-                    ctx.staticDisassembler()->decodeOne(p, avail, cursorVA_, in) &&
-                    ctx.staticBinary().resolveInstructionTarget(in, target))
-                    navigateTo(target);
-            }
+        if (mainView_ == 0 && !popupOwnedKeyboard &&
+            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
+            staticInstructionFollowFrame_ != ImGui::GetFrameCount() &&
+            (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
+            followStaticInstruction(ctx, cursorVA_);
         }
     }
 
@@ -26537,6 +27913,7 @@ void BinaryViewTab::render(AppContext& ctx) {
     renderXrefPopup(ctx);
     renderGotoPopup(ctx);
     renderStringActionTrace(ctx);
+    renderBehaviorDiscovery(ctx);
     renderTextSearchPopup(ctx);
     renderPatchPopup(ctx);       // usable from the static Assembly view too now
     renderAnalystOverridePopup(ctx);
@@ -26544,13 +27921,6 @@ void BinaryViewTab::render(AppContext& ctx) {
     renderRenamePopup(ctx);
     renderCondPopup(ctx);
 
-    if (openExportPopup_) { ImGui::OpenPopup("Export Analysis"); openExportPopup_ = false; }
-    if (ImGui::BeginPopupModal("Export Analysis", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextWrapped("%s", exportStatus_.c_str());
-        ImGui::Separator();
-        if (ImGui::Button("OK", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
     renderCodeExportPopup(ctx);
 
     if (ctx.navigatorOptionalMask != navigatorOptionalMask_ ||
@@ -26572,9 +27942,8 @@ void BinaryViewTab::render(AppContext& ctx) {
     updateNavigationRepresentation();
     saveProjectState(ctx);
 
-    // Mirror the cursor (+ enclosing function name) for the status bar. Match the
-    // decompiler's enclosing-function rule: greatest function start <= cursor,
-    // within 0x4000; prefer a user rename, else the symbol resolver.
+    // Match the location bar's exact function ownership, including distant
+    // hot/cold chunks on either side of the logical entry.
     ctx.cursorVA   = cursorVA_;
     ctx.cursorLive = cursorLive_;
     ctx.cursorTarget = cursorLive_
@@ -26606,10 +27975,8 @@ void BinaryViewTab::render(AppContext& ctx) {
             exactLiveToStaticVA(ctx, cursorVA_, functionFileVA);
         if (functionFileExact) {
             const Func* best = funcContaining(functionFileVA);
-            if (best && functionFileVA >= best->address &&
-                functionFileVA - best->address < 0x4000) {
-                std::string dn = annName(ctx, best->address);
-                ctx.cursorFuncName = dn.empty() ? best->name : dn;
+            if (best) {
+                ctx.cursorFuncName = functionDisplayName(best->address, best->name);
             } else {
                 ctx.cursorFuncName = symbolFor(ctx, functionFileVA);
             }

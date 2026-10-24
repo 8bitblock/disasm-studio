@@ -1,7 +1,9 @@
 // Include after static_listing_actions_test.cpp in the production-object harness.
 #include "ui_capture.h"
 // Synthetic snapshots only: no process is launched, attached, or written.
-static void checkAxiomThemeRetainedDraft(const std::string& path) {
+static void checkAxiomThemeRetainedDraft(const std::string& path) { return ds::WorkbenchUiFixtureAccess::checkAxiomThemeRetainedDraft(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkAxiomThemeRetainedDraft(const std::string& path) {
     ImGuiIO& io = ImGui::GetIO();
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
@@ -9,6 +11,7 @@ static void checkAxiomThemeRetainedDraft(const std::string& path) {
     Fixture draft(path);
     DbgSnapshot paused;
     paused.state = DbgState::Paused;
+    paused.registersValid = true; paused.controlEpoch = 3; paused.stopGeneration = 7;
     paused.pid = 0xFFFFFFF0; paused.sessionGeneration = 113;
     paused.activeTid = paused.tid = 42;
     paused.regs.rip = kTarget + 10;
@@ -30,10 +33,10 @@ static void checkAxiomThemeRetainedDraft(const std::string& path) {
 
     // Real navigation commands leave both history directions populated, with
     // FILE address zero and multiple representations retained in the back stack.
-    draft.tab->navigateToStaticView(0, DocumentView::Assembly);
-    draft.tab->navigateToStaticView(kTarget + 2, DocumentView::Hex);
-    draft.tab->navigateToStaticView(kTarget + 4, DocumentView::Assembly);
-    draft.tab->navigateToStaticView(kTarget + 6, DocumentView::Graph);
+    draft.tab->navigateToStaticView(ds::ImageVA{0}, DocumentView::Assembly);
+    draft.tab->navigateToStaticView(ds::ImageVA{kTarget + 2}, DocumentView::Hex);
+    draft.tab->navigateToStaticView(ds::ImageVA{kTarget + 4}, DocumentView::Assembly);
+    draft.tab->navigateToStaticView(ds::ImageVA{kTarget + 6}, DocumentView::Graph);
     draft.tab->navBack();
     settle();
     CHECK(draft.tab->canNavigateBack() && draft.tab->canNavigateForward());
@@ -48,10 +51,10 @@ static void checkAxiomThemeRetainedDraft(const std::string& path) {
         ImGui::FocusWindow(registers);
         ImGui::ActivateItemByID(ImHashStr("Edit", 0, row));
         settle();
-        CHECK(draft.tab->regEditIdx_ == 4);
+        CHECK(draft.tab->registerInspection_.row() == 4);
         const ImGuiID input = ImHashStr("##re", 0, row);
         CHECK(ImGui::GetActiveID() == input);
-        CHECK(std::string(draft.tab->regEditBuf_.data()) == "1234");
+        CHECK(std::string(draft.tab->registerInspection_.input()) == "1234");
         // Type into the real retained ImGui InputText. Enter/Save is never sent.
         io.AddKeyEvent(ImGuiMod_Ctrl, true);
         io.AddKeyEvent(ImGuiKey_A, true); paint();
@@ -59,29 +62,29 @@ static void checkAxiomThemeRetainedDraft(const std::string& path) {
         io.AddKeyEvent(ImGuiMod_Ctrl, false); paint();
         const std::string unsaved = "FEDCBA9876543210";
         io.AddInputCharactersUTF8(unsaved.c_str()); settle();
-        CHECK(std::string(draft.tab->regEditBuf_.data()) == unsaved);
+        CHECK(std::string(draft.tab->registerInspection_.input()) == unsaved);
         const auto back = draft.ctx.staticNavigation().backStack();
         const auto forward = draft.ctx.staticNavigation().forwardStack();
         const DocumentLocation selection = draft.ctx.staticNavigation().current();
-        CHECK(selection.valid && selection.va == kTarget + 4 &&
-              selection.view == DocumentView::Assembly && selection.addressSpace == DocumentAddressSpace::File);
+        CHECK(selection.valid() && selection.va() == kTarget + 4 &&
+              selection.view == DocumentView::Assembly && selection.addressSpace() == DocumentAddressSpace::File);
         for (const auto palette : {theme::ThemeId::Axiom, theme::ThemeId::Midnight,
                                    theme::ThemeId::Light, theme::ThemeId::Axiom}) {
             theme::ApplyTheme(palette);
             settle();
             CHECK(theme::CurrentTheme() == palette);
-            CHECK(draft.tab->regEditIdx_ == 4);
-            CHECK(std::string(draft.tab->regEditBuf_.data()) == unsaved);
-            CHECK(DebugTargetIdentityMatches(draft.tab->regEditOwner_, {paused.pid, paused.sessionGeneration}));
-            CHECK(draft.tab->regEditTid_ == paused.activeTid);
-            CHECK(draft.tab->regEditRip_ == paused.regs.rip);
-            CHECK(draft.tab->regEditIs32_ == paused.is32);
-            CHECK(draft.tab->regEditStatus_.empty());
+            CHECK(draft.tab->registerInspection_.row() == 4);
+            CHECK(std::string(draft.tab->registerInspection_.input()) == unsaved);
+            CHECK(DebugTargetIdentityMatches(draft.tab->registerInspection_.pause().target, {paused.pid, paused.sessionGeneration}));
+            CHECK(draft.tab->registerInspection_.pause().tid == paused.activeTid);
+            CHECK(draft.tab->registerInspection_.pause().rip == paused.regs.rip);
+            CHECK(draft.tab->registerInspection_.is32() == paused.is32);
+            CHECK(draft.tab->registerInspection_.status().empty());
             CHECK(draft.ctx.staticNavigation().backStack() == back);
             CHECK(draft.ctx.staticNavigation().forwardStack() == forward);
             CHECK(draft.ctx.staticNavigation().current() == selection);
             CHECK(draft.tab->mainView_ == 0 && draft.tab->cursorValid_ &&
-                  !draft.tab->cursorLive_ && draft.tab->cursorVA_ == selection.va);
+                  !draft.tab->cursorLive_ && draft.tab->cursorVA_ == selection.va());
             CHECK(paused.regs.rax == 0x1234);
             CHECK(!draft.ctx.debug.snapshot().attached() && !draft.ctx.debug.lifecycleSnapshot().busy);
         }
@@ -94,7 +97,9 @@ static void checkAxiomThemeRetainedDraft(const std::string& path) {
     draft.tab->frameSnap_ = &draft.detached;
 }
 
-static void checkAxiomReferenceBreakpoints(const std::string& path) {
+static void checkAxiomReferenceBreakpoints(const std::string& path) { return ds::WorkbenchUiFixtureAccess::checkAxiomReferenceBreakpoints(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkAxiomReferenceBreakpoints(const std::string& path) {
     ImGuiIO& io = ImGui::GetIO();
     auto colorPresent = [&](ImU32 color, float belowY) {
         const ImDrawData* data = ImGui::GetDrawData();
@@ -109,12 +114,13 @@ static void checkAxiomReferenceBreakpoints(const std::string& path) {
         Fixture f(path);
         if (liveSchema) {
             f.detached.state = DbgState::Paused; f.detached.pid = 0xFFFFFFF0;
+            f.detached.registersValid = true;
             f.detached.sessionGeneration = 180; f.detached.activeTid = f.detached.tid = 42;
             SwBreakpointInfo live; live.address = kTarget + 32;
             f.detached.breakpoints = {live};
         }
-        f.tab->breakpoints_.insert(0); // valid FILE VA zero, selected independently of stop state
-        f.tab->setStaticCursor(0);
+        CHECK(seedFileBreakpoint(f, 0)); // valid FILE VA zero, selected independently of stop state
+        f.tab->setStaticCursor(ds::ImageVA{0});
         const char* title = liveSchema ? (startMidnight ? "Reference legacy live QA" : "Reference fresh live QA")
                                       : (startMidnight ? "Reference legacy breakpoint QA" : "Reference fresh breakpoint QA");
         const int stateColumn = liveSchema ? 6 : 5, symbolColumn = liveSchema ? 7 : 6;
@@ -163,7 +169,7 @@ static void checkAxiomReferenceBreakpoints(const std::string& path) {
             CHECK(colorPresent(ImGui::GetColorU32(theme::col::breakpointFill()), table->InnerRect.Min.y));
             f.tab->cursorValid_ = false; settle();
             CHECK(!colorPresent(ImGui::GetColorU32(theme::col::breakpointFill()), table->InnerRect.Min.y));
-            f.tab->setStaticCursor(0);
+            f.tab->setStaticCursor(ds::ImageVA{0});
             table->Columns[0].WidthRequest = 191.0f;
             table->Columns[symbolColumn].StretchWeight = 2.75f;
             table->Columns[1].IsUserEnabledNextFrame = false;
@@ -191,15 +197,17 @@ static void checkAxiomReferenceBreakpoints(const std::string& path) {
         }
         // The header action adds at the selected address, and cannot turn an
         // existing breakpoint off when activated again.
-        f.tab->setStaticCursor(kTarget);
+        f.tab->setStaticCursor(ds::ImageVA{kTarget});
         releaseActivate(ImGui::FindWindowByName(title), "+ Add breakpoint"); settle();
         CHECK(f.tab->breakpoints_.count(kTarget) == 1);
         releaseActivate(ImGui::FindWindowByName(title), "+ Add breakpoint"); settle();
         CHECK(f.tab->breakpoints_.count(kTarget) == 1);
     }
 
-    Fixture f(path);
+    ProjectState invalidSaved; invalidSaved.breakpoints = {0}; invalidSaved.bpConditions[0] = "rax ==";
+    Fixture f(path, true, &invalidSaved);
     f.detached.state = DbgState::Paused; f.detached.pid = 0xFFFFFFF0;
+    f.detached.registersValid = true;
     f.detached.sessionGeneration = 181; f.detached.activeTid = f.detached.tid = 42;
     DbgModule module; module.base = 0x100000; module.size = 128 * 4096;
     module.name = "authored-breakpoint-fixture"; module.path = f.path; module.loadGeneration = 4;
@@ -210,10 +218,9 @@ static void checkAxiomReferenceBreakpoints(const std::string& path) {
     identity.modulePath = module.path; identity.moduleLoadGeneration = module.loadGeneration;
     f.ctx.setStaticDebugImageIdentity(identity);
     f.tab->frameSnap_ = &f.detached;
-    f.tab->breakpoints_.insert(0); f.tab->setStaticCursor(0);
+    f.tab->setStaticCursor(ds::ImageVA{0});
     uint64_t runtime = 0;
     CHECK(f.tab->staticBreakpointRuntimeVA(f.ctx, 0, runtime) && runtime == module.base);
-    f.tab->condBuf_[0] = "rax ==";
     auto& failure = f.tab->staticBreakpointArming_[0];
     failure.pid = f.detached.pid; failure.sessionGeneration = f.detached.sessionGeneration;
     failure.runtimeVA = runtime; failure.moduleBase = module.base; failure.moduleLoadGeneration = module.loadGeneration;
@@ -275,19 +282,23 @@ static void checkAxiomReferenceBreakpoints(const std::string& path) {
 // Exercise the actual breakpoint controls with saved FILE intent. Native LIVE
 // execution is covered by the debugger fixture; authored UI snapshots below
 // must never grant a detached debugger permission to change that saved intent.
-static void checkAxiomBreakpointEnableUi(const std::string& path) {
+static void checkAxiomBreakpointEnableUi(const std::string& path) { return ds::WorkbenchUiFixtureAccess::checkAxiomBreakpointEnableUi(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkAxiomBreakpointEnableUi(const std::string& path) {
     ImGuiIO& io = ImGui::GetIO();
     const auto priorTheme = theme::CurrentTheme();
     ImGui::ClosePopupsOverWindow(nullptr, false); ImGui::ClearActiveID();
     io.ClearInputKeys(); io.ClearInputMouse();
     theme::ApplyTheme(theme::ThemeId::Axiom);
     Fixture f(path);
-    f.tab->breakpoints_.insert(0);
-    f.tab->condBuf_[0] = "rax == 0x10";
-    f.tab->everyNBuf_[0] = 7;
+    // Revision-aware persistence deliberately ignores anonymous/hash-zero
+    // fixture projects; give this save-behavior case its real isolated owner.
+
+    CHECK(f.ctx.staticProject().hash == f.ctx.staticBinary().contentHash());
+    CHECK(f.ctx.staticProject().binaryPath == path);
+    CHECK(seedFileBreakpoint(f, 0, "rax == 0x10", 7));
     f.tab->condEditDraft_[0] = "rax >=";
-    f.tab->setStaticCursor(0);
-    f.tab->projectDirty_ = false;
+    f.tab->setStaticCursor(ds::ImageVA{0});
     const char* title = "Breakpoint enable controls QA";
     std::string visibleText;
     auto paint = [&] {
@@ -341,10 +352,13 @@ static void checkAxiomBreakpointEnableUi(const std::string& path) {
     };
 
     settle();
+    const uint64_t beforeDisable = f.ctx.projectRevision;
     clickCell(true); // enabled ring -> paused, with the FILE marker retained
-    CHECK(f.tab->disabledBreakpoints_.count(0) == 1 && f.tab->projectDirty_);
+    CHECK(f.tab->disabledBreakpoints_.count(0) == 1 && f.ctx.projectRevision > beforeDisable);
     retainedMetadata();
+    const uint64_t beforeDisableMirror = f.ctx.projectRevision;
     f.tab->saveProjectState(f.ctx);
+    CHECK(f.ctx.projectRevision == beforeDisableMirror);
     CHECK(f.ctx.staticProject().bpDisabled.count(0) == 1);
     CHECK(f.ctx.staticProject().breakpoints == std::vector<uint64_t>{0});
     CHECK(f.ctx.staticProject().bpConditions.at(0) == "rax == 0x10");
@@ -409,7 +423,7 @@ static void checkAxiomBreakpointEnableUi(const std::string& path) {
             io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
             CHECK(restored.tab->disabledBreakpoints_.empty() && restored.tab->breakpoints_.count(0) == 1);
             CHECK(restored.tab->staticBreakpointSavedRestore_.empty());
-            CHECK(restored.tab->listingBoundaryAuthority_.analystAccepted(0));
+            CHECK(restored.tab->listingInstructions_.analystAccepted(ImageVA{0}));
             CHECK(restored.tab->staticBreakpointValidationErrors_.empty());
             CHECK(restored.tab->condBuf_.at(0) == "rax == 0x10" && restored.tab->everyNBuf_.at(0) == 7);
             std::string detail;
@@ -422,6 +436,7 @@ static void checkAxiomBreakpointEnableUi(const std::string& path) {
     // row. The real debugger is detached: neither control may convert a rejected
     // exact-session action into a saved disabled marker or erase its metadata.
     f.detached.state = DbgState::Paused; f.detached.pid = 0xFFFFFFE0;
+    f.detached.registersValid = true;
     f.detached.sessionGeneration = 194; f.detached.activeTid = f.detached.tid = 42;
     DbgModule module; module.base = 0x200000; module.size = 128 * 4096;
     module.name = "authored-enable-refusal"; module.path = f.path; module.loadGeneration = 3;
@@ -435,13 +450,19 @@ static void checkAxiomBreakpointEnableUi(const std::string& path) {
     installed.address = module.base; installed.condition = "rax == 0x10";
     installed.everyN = 7; installed.hits = 12; installed.stops = 2; installed.armed = true; installed.enabled = true;
     f.detached.breakpoints = {installed};
-    f.tab->projectDirty_ = false; settle();
+    settle();
+    const uint64_t beforeRefusedMirror = f.ctx.projectRevision;
     uint64_t runtime = 0;
     CHECK(f.tab->staticBreakpointRuntimeVA(f.ctx, 0, runtime) && runtime == module.base);
     clickCell(true);
-    CHECK(!f.tab->disabledBreakpoints_.count(0) && !f.tab->projectDirty_); retainedMetadata();
+    CHECK(!f.tab->disabledBreakpoints_.count(0) && f.ctx.projectRevision == beforeRefusedMirror); retainedMetadata();
     chooseAction("Pause breakpoint");
-    CHECK(!f.tab->disabledBreakpoints_.count(0) && !f.tab->projectDirty_); retainedMetadata();
+    CHECK(!f.tab->disabledBreakpoints_.count(0) && f.ctx.projectRevision == beforeRefusedMirror); retainedMetadata();
+    f.tab->saveProjectState(f.ctx);
+    CHECK(f.ctx.projectRevision == beforeRefusedMirror);
+    CHECK(f.ctx.staticProject().bpDisabled.empty());
+    CHECK(f.ctx.staticProject().bpConditions.at(0) == "rax == 0x10");
+    CHECK(f.ctx.staticProject().bpEveryN.at(0) == 7);
     CHECK(f.detached.breakpoints.size() == 1 && f.detached.breakpoints[0].enabled &&
           f.detached.breakpoints[0].condition == "rax == 0x10" && f.detached.breakpoints[0].everyN == 7 &&
           f.detached.breakpoints[0].hits == 12 && f.detached.breakpoints[0].stops == 2);
@@ -451,7 +472,9 @@ static void checkAxiomBreakpointEnableUi(const std::string& path) {
     theme::ApplyTheme(priorTheme);
 }
 
-static void checkAxiomBinaryView(const std::string& path) {
+static void checkAxiomBinaryView(const std::string& path) { return ds::WorkbenchUiFixtureAccess::checkAxiomBinaryView(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkAxiomBinaryView(const std::string& path) {
     ImGuiIO& io = ImGui::GetIO();
     const auto originalTheme = theme::CurrentTheme();
     const float originalScale = theme::UiScale();
@@ -466,6 +489,7 @@ static void checkAxiomBinaryView(const std::string& path) {
     Fixture f(path);
     DbgSnapshot live;
     live.state = DbgState::Paused;
+    live.registersValid = true;
     live.pid = 777; live.sessionGeneration = 9; live.activeTid = live.tid = 11;
     // No RIP means the live view renders its real toolbar and waiting state,
     // without attempting to resolve or read any process address.
@@ -520,13 +544,13 @@ static void checkAxiomBinaryView(const std::string& path) {
     CHECK(!f.tab->asmFullProgram_);
     CHECK(!f.tab->asmWindowBrowseValid_ && !f.tab->asmWindowPanScrollValid_ &&
           !f.tab->asmWindowScrollSampleValid_);
-    const uint64_t revision = f.tab->listingLayoutRevision_;
+    const uint64_t revision = f.tab->listingTopology_.layoutRevision();
     openToolbarMenu("More##listing_more");
     CHECK(text.find("Previous instruction") != std::string::npos);
     CHECK(text.find("Rename symbol") != std::string::npos);
     releaseActivate(menuWindow(), "Rebuild listing");
     settleToolbar();
-    CHECK(f.tab->listingLayoutRevision_ != revision && !f.tab->listBuilt_);
+    CHECK(f.tab->listingTopology_.layoutRevision() != revision && f.tab->listingTopology_.needsBuild(f.tab->listingSig(f.ctx)));
 
     liveToolbar = true;
     settleToolbar();
@@ -557,41 +581,52 @@ static void checkAxiomBinaryView(const std::string& path) {
     CHECK(text.find("Continue") == std::string::npos && text.find("Step into") == std::string::npos);
     CHECK(text.find("LIVE address") == std::string::npos);
 
-    // A retained live frame may offer a flag hint, but cannot claim a freshly
-    // verified outcome. Both flag values use the actual live row renderer.
+    // Explicit historical rendering retains the authored rows and labels the
+    // captured flags. It grants no native action or current-branch authority.
     const uint8_t branchBytes[] = {0x75, 0x02, 0x90, 0x90, 0xC3};
     live.regs.rip = kTarget;
-    f.tab->liveInsns_ = f.ctx.staticDisassembler()->disassemble(branchBytes, sizeof(branchBytes), kTarget, 16);
-    f.tab->liveIdxOf_.clear();
-    for (size_t i = 0; i < f.tab->liveInsns_.size(); ++i)
-        f.tab->liveIdxOf_[f.tab->liveInsns_[i].address] = static_cast<int>(i);
-    f.tab->liveBrowseValid_ = false;
-    f.tab->liveCacheStart_ = kTarget;
-    f.tab->liveCacheSig_ = kTarget ^ (live.regs.rip * 0x9E3779B97F4A7C15ull) ^
-        (uint64_t(f.tab->liveGen_) << 1) ^ (f.tab->functionsGen_ * 0xD6E8FEB86659FD93ull) ^
-        (uint64_t(f.tab->symPid_) << 33) ^ (uint64_t(f.ctx.staticEngine()) << 56);
-    f.tab->setLiveCursor(kTarget);
+    LiveListingFixtureAccess::historical(*f.tab,f.ctx.staticDisassembler()->disassemble(branchBytes,sizeof(branchBytes),kTarget,16));
+    f.tab->liveBrowseValid_=false;
+    f.tab->setLiveCursor(ds::RuntimeVA{kTarget}, f.tab->frameLiveTarget());
     for (const bool zero : {false, true}) {
         live.regs.rflags = zero ? 0x40 : 0;
         frame([&] {
             f.tab->frameSnap_ = &live;
             ImGui::LogToBuffer();
-            f.tab->renderLiveListing(f.ctx, live, kTarget);
+            LiveListingFixtureAccess::renderHistorical(*f.tab,f.ctx,live,kTarget);
             text = GImGui->LogBuffer.c_str(); ImGui::LogFinish();
-        }, "Axiom captured flags QA", ImVec2(1440, 600));
-        CHECK(text.find(zero ? "Captured flags: condition false" : "Captured flags: condition true") != std::string::npos);
+        }, "Axiom synthetic live cache QA", ImVec2(1440, 600));
+        CHECK(text.find(zero ? "Captured flags: condition false" :
+                              "Captured flags: condition true") != std::string::npos);
         CHECK(text.find("Jump will") == std::string::npos);
+        Instruction rejected;
+        std::string rejection;
+        CHECK(!f.tab->liveInstructionForCopy(f.ctx, live, kTarget, rejected, rejection));
     }
-    f.tab->setStaticCursor(kTarget);
+    f.tab->setStaticCursor(ds::ImageVA{kTarget});
 
     {
         Fixture pseudo(path);
         pseudo.tab->functions_ = {{kTarget, "authored_long_line", 32}};
         ++pseudo.tab->functionsGen_; pseudo.tab->funcIndexDirty_ = true;
-        pseudo.tab->decompOwnershipValid_ = true;
-        pseudo.tab->decompVA_ = kTarget; pseudo.tab->decompValid_ = true;
-        pseudo.tab->decompPending_ = false;
-        pseudo.tab->setDecompContent("result = " + std::string(240, 'x') + ";", {kTarget});
+        pseudo.tab->refreshTypeAnnotations(pseudo.ctx);
+        StaticDecompileUiFixtureAccess::ownership(*pseudo.tab,pseudo.ctx,true);
+        // Paired assembly now uses the retained analysis result, so this layout
+        // fixture supplies its decoded FILE instructions alongside the long line.
+        DecompResult authored;
+        authored.text = "result = " + std::string(240, 'x') + ";";
+        authored.lineVA = {kTarget};
+        size_t available = 0;
+        const uint8_t* bytes = pseudo.ctx.staticBinary().ptrFromVA(kTarget, available);
+        CHECK(bytes && available >= 32);
+        if (bytes) authored.instructions = pseudo.ctx.staticDisassembler()->disassemble(
+            bytes, std::min<size_t>(32, available), kTarget, 32);
+        CHECK(!authored.instructions.empty() && authored.instructions.front().address == kTarget);
+        pseudo.tab->refreshDecompileBindings(pseudo.ctx,kTarget);
+        StaticDecompileUiFixtureAccess::seed(*pseudo.tab,pseudo.ctx,kTarget,
+            StaticDecompileUiFixtureAccess::context(*pseudo.tab,false),authored);
+        CHECK(pseudo.tab->staticDecompile_.current() != nullptr);
+        pseudo.tab->publishStaticDecompileDisplay();
         ImVec2 pseudoSize(1200, 600);
         auto paintPseudo = [&] {
             frame([&] { pseudo.tab->renderDecompiler(pseudo.ctx); }, "Axiom pseudocode access QA", pseudoSize);
@@ -650,7 +685,7 @@ static void checkAxiomBinaryView(const std::string& path) {
     f.tab->evidenceInspectorCollapsed_ = true;
     f.tab->lowerDockCollapsed_ = false;
     f.tab->navigatorOptionalMask_ = 3;
-    f.tab->viewPins_[0] = {0, true, DocumentView::Assembly, DocumentAddressSpace::File};
+    f.tab->viewPins_[0] = {ImageVA{0}, DocumentView::Assembly};
     for (const auto palette : {theme::ThemeId::Midnight, theme::ThemeId::Axiom}) {
         theme::ApplyTheme(palette);
         paintColumns();
@@ -659,7 +694,7 @@ static void checkAxiomBinaryView(const std::string& path) {
         CHECK(f.tab->bottomDockH_ == 177 && f.tab->evidenceInspectorW_ == 281);
         CHECK(f.tab->evidenceInspectorCollapsed_ && !f.tab->lowerDockCollapsed_);
         CHECK(f.tab->navigatorOptionalMask_ == 3);
-        CHECK(f.tab->viewPins_[0].valid && f.tab->viewPins_[0].va == 0);
+        CHECK(f.tab->viewPins_[0].valid() && f.tab->viewPins_[0].va() == 0);
     }
 
     // Compact layouts retain independent panes and both permanent navigator
@@ -802,6 +837,7 @@ static void checkAxiomBinaryView(const std::string& path) {
     checkAxiomThemeRetainedDraft(path);
     checkAxiomReferenceBreakpoints(path);
     checkAxiomBreakpointEnableUi(path);
+    checkFollowInstructionPointerWorkflow(path);
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     io.ClearInputKeys(); io.ClearInputMouse();
@@ -810,9 +846,119 @@ static void checkAxiomBinaryView(const std::string& path) {
     theme::ApplyTheme(originalTheme);
 }
 
+// Run after the default-font fixtures: rebuild the production atlas exactly as
+// the host does when zoom or monitor DPI changes, without navigating again.
+float ds::DebuggerViewUiFixtureAccess::listingViewportHeight(const ListingTopologyController& value) {
+    return value.viewportRowHeight_;
+}
+uint64_t ds::DebuggerViewUiFixtureAccess::listingViewportAnchor(const ListingTopologyController& value) {
+    return value.listingViewportAnchorVA_;
+}
+static void checkListingScaleViewport(const std::string& path) { ds::WorkbenchUiFixtureAccess::checkListingScaleViewport(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkListingScaleViewport(const std::string& path) {
+    ImGuiIO& io = ImGui::GetIO();
+    const float oldScale = theme::UiScale();
+    const float oldFontScale = io.FontGlobalScale;
+    const auto oldTheme = theme::CurrentTheme();
+    ImGui::ClosePopupsOverWindow(nullptr, false);
+    ImGui::ClearActiveID();
+    ImGui::FocusWindow(nullptr);
+    io.ClearInputKeys(); io.ClearInputMouse();
+    auto applyScale = [&](float scale) {
+        io.FontGlobalScale = 1.0f;
+        ui::LoadFonts(scale);
+        unsigned char* pixels = nullptr; int width = 0, height = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+        CHECK(pixels && width > 0 && height > 0);
+        theme::SetUiScale(scale);
+        theme::ApplyTheme(theme::ThemeId::Midnight);
+    };
+    applyScale(1.0f);
+    Fixture f(path);
+    ImGuiID tableId = 0;
+    auto paint = [&] {
+        frame([&] {
+            tableId = ImGui::GetID("asm_full");
+            f.tab->renderAssemblyFull(f.ctx);
+        }, "FILE listing scale viewport QA", ImVec2(1200, 700));
+        CHECK(GImGui->ErrorCountCurrentFrame == 0);
+    };
+    auto settle = [&] { paint(); paint(); paint(); };
+    auto table = [&] { return ImGui::TableFindByID(tableId); };
+    auto visible = [&](uint64_t address) {
+        const ImGuiTable* t = table();
+        if (!t || !t->InnerWindow) return false;
+        const float top = t->InnerWindow->InnerClipRect.Min.y +
+                          t->InstanceDataFirst.LastTopHeadersRowHeight;
+        for (const auto& row : f.tab->asmFlow_)
+            if (row.addr == address && row.y >= top &&
+                row.y < t->InnerWindow->InnerClipRect.Max.y) return true;
+        return false;
+    };
+    auto firstVisible = [&] {
+        for (const auto& row : f.tab->asmFlow_)
+            if (visible(row.addr)) return row.addr;
+        CHECK(false && "FILE listing has no visible instruction");
+        return UINT64_MAX;
+    };
+    settle();
+    const auto history = f.tab->navigation_->backStack();
+    for (float scale : {1.5f, 0.75f, 1.35f, 1.0f}) {
+        const uint64_t anchor = firstVisible();
+        const float previousHeight = DebuggerViewUiFixtureAccess::listingViewportHeight(f.tab->listingTopology_);
+        applyScale(scale);
+        settle();
+        CHECK(DebuggerViewUiFixtureAccess::listingViewportHeight(f.tab->listingTopology_) != previousHeight);
+        CHECK(visible(anchor));
+        CHECK(f.tab->cursorVA_ == kTarget);
+        CHECK(f.tab->navigation_->backStack() == history);
+        CHECK(f.tab->asmFlow_.size() < 128);
+        CHECK(f.tab->listingTopology_.pages().size() <= ListingTopologyLimits{}.pages);
+        const uint64_t settledAnchor = firstVisible();
+        settle();
+        CHECK(firstVisible() == settledAnchor); // no deferred snap-back
+    }
+    // A normal wheel pan after zoom still changes the viewport without moving
+    // the selection. The next scale change preserves that panned address.
+    ImGuiTable* t = table();
+    CHECK(t && t->InnerWindow);
+    if (t && t->InnerWindow) {
+        const uint64_t beforePan = firstVisible();
+        io.AddMousePosEvent(t->InnerWindow->InnerClipRect.Min.x + 220,
+                            t->InnerWindow->InnerClipRect.Min.y + 180);
+        paint();
+        io.AddMouseWheelEvent(0.0f, -12.0f);
+        settle();
+        const uint64_t panned = firstVisible();
+        CHECK(panned > beforePan);
+        CHECK(f.tab->cursorVA_ == kTarget);
+        applyScale(1.5f);
+        settle();
+        CHECK(visible(panned));
+    }
+    // Explicit navigation on the same frame wins over scale recovery and does
+    // not snap back to the prior viewport on a subsequent frame.
+    const uint64_t destination = kTarget + 0x6000;
+    applyScale(0.75f);
+    f.tab->navigateTo(ImageVA{destination});
+    settle();
+    CHECK(f.tab->cursorVA_ == destination);
+    CHECK(visible(destination));
+    settle();
+    CHECK(visible(destination));
+    applyScale(oldScale);
+    io.FontGlobalScale = oldFontScale;
+    theme::ApplyTheme(oldTheme);
+    io.ClearInputKeys(); io.ClearInputMouse();
+    ImGui::ClearActiveID();
+}
+
 // Optional visual QA: real production frames, authored file bytes and retained
 // synthetic debugger observations. These images never imply a real attachment.
-static void captureAxiomBinaryView(const std::string&, const std::string& captureDirectory) {
+static void captureAxiomBinaryView(const std::string& fixtureArgument0, const std::string& captureDirectory) { return ds::WorkbenchUiFixtureAccess::captureAxiomBinaryView(fixtureArgument0, captureDirectory); }
+
+void ds::WorkbenchUiFixtureAccess::captureAxiomBinaryView(const std::string& fixtureArgument0, const std::string& captureDirectory) {
     const std::filesystem::path directory(captureDirectory);
     std::filesystem::create_directories(directory);
     const auto previousTheme = theme::CurrentTheme();
@@ -905,7 +1051,7 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
         capture("binary-shell-midnight-900");
         theme::ApplyTheme(theme::ThemeId::Axiom);
         ctx.staticAnalysis().cancelAndWaitIdle();
-        ctx.staticProject().hash = 0;
+
     }
 
     Fixture f(samplePath.string());
@@ -919,24 +1065,26 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
     f.tab->stringsScanned_ = true; f.tab->stringsScanning_ = f.tab->stringsLive_ = false;
     f.tab->comments_[kTarget + 8] = "Analyst note: check the input before choosing a path";
     f.tab->comments_[kTarget + 10] = "Authored QA bytes; LIVE observations are synthetic";
-    f.tab->breakpoints_.insert(kTarget + 10);
-    f.tab->decompOwnershipValid_ = true;
-    f.tab->functionsDirty_ = f.tab->decompOwnershipPending_ = false;
+    CHECK(seedFileBreakpoint(f, kTarget + 10));
+    StaticDecompileUiFixtureAccess::ownership(*f.tab,f.ctx,true);
+    f.tab->functionsDirty_ = false;
     f.tab->showHints_ = f.tab->showFnNotes_ = false;
-    f.tab->setStaticCursor(kTarget + 10);
+    f.tab->setStaticCursor(ds::ImageVA{kTarget + 10});
     f.tab->buildCallGraph(f.ctx);
     const auto graph = BuildCFG(function, sizeof(function), kTarget, *f.ctx.staticDisassembler());
     const DecompResult decomp = DecompileWithMap(graph);
-    f.tab->decompLruPut(kTarget, f.tab->decompScopeContext(false), decomp);
+    StaticDecompileUiFixtureAccess::seed(*f.tab,f.ctx,kTarget, StaticDecompileUiFixtureAccess::context(*f.tab,false), decomp);
     f.tab->decompVA_ = kTarget; f.tab->decompValid_ = true; f.tab->decompPending_ = false;
     f.tab->applyDecompLang(decomp);
     f.layout();
     ImVec2 size(1920, 1200);
+    bool historicalLive=false;
     std::function<void()> beforePaint;
     auto paint = [&] {
         frame([&] {
             if (beforePaint) beforePaint();
-            f.tab->render(f.ctx);
+            if(historicalLive)LiveListingFixtureAccess::renderHistorical(*f.tab,f.ctx,*f.ctx.frameDebugSnapshot,kTarget);
+            else f.tab->render(f.ctx);
         }, "Binary View production visual QA", size);
         f.tab->frameSnap_ = f.ctx.frameDebugSnapshot ? f.ctx.frameDebugSnapshot : &f.detached;
         CHECK(GImGui->ErrorCountCurrentFrame == 0);
@@ -954,7 +1102,7 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
     f.ctx.navigatorOptionalMask = 1u << 2; // real, explicitly enabled Sections
     f.tab->lowerAdvancedMode_ = false; f.tab->lowerDockCollapsed_ = false;
     f.tab->bottomDockH_ = 210.0f;
-    f.tab->setStaticCursor(kTarget + 10);
+    f.tab->setStaticCursor(ds::ImageVA{kTarget + 10});
     settle(); capture("binary-reference-saved-file");
     size = ImVec2(1440, 900);
     settle(); capture("binary-reference-saved-file-1440");
@@ -963,6 +1111,40 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
         capture(palette == theme::ThemeId::Midnight ? "binary-reference-saved-file-midnight-1440"
                                                    : "binary-reference-saved-file-light-1440");
     }
+    // Review the unchanged compact composition using the same applied font and
+    // metric scaling as the host, including both supported zoom endpoints.
+    const float captureScale = theme::UiScale();
+    const int captureZoom = theme::UiZoomPercent();
+    struct CaptureScaleCase { int zoom; float dpi; float width; };
+    for (const auto scaling : {CaptureScaleCase{100, 1.0f, 900},
+                               CaptureScaleCase{150, 1.0f, 1440},
+                               CaptureScaleCase{75, 2.0f, 1440},
+                               CaptureScaleCase{90, 1.5f, 1440}}) {
+        const uint64_t anchor = DebuggerViewUiFixtureAccess::listingViewportAnchor(f.tab->listingTopology_);
+        const float scale = scaling.dpi * scaling.zoom / 100.0f;
+        theme::SetUiZoomPercent(scaling.zoom);
+        theme::SetUiScale(scale);
+        ui::LoadFonts(scale);
+        unsigned char* pixels = nullptr; int width = 0, height = 0;
+        ImGui::GetIO().Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+        CHECK(pixels && width > 0 && height > 0);
+        size = ImVec2(scaling.width, 900);
+        for (const auto palette : {theme::ThemeId::Midnight, theme::ThemeId::Light}) {
+            theme::ApplyTheme(palette); settle();
+            CHECK(std::any_of(f.tab->asmFlow_.begin(), f.tab->asmFlow_.end(),
+                [&](const auto& row) { return row.addr == anchor; }));
+            char name[128];
+            std::snprintf(name, sizeof(name), "binary-review-%s-%.0f-zoom%d-dpi%.0f",
+                palette == theme::ThemeId::Midnight ? "midnight" : "light",
+                scaling.width, scaling.zoom, scaling.dpi * 100);
+            capture(name);
+        }
+    }
+    theme::SetUiZoomPercent(captureZoom);
+    theme::SetUiScale(captureScale);
+    ui::LoadFonts(captureScale);
+    unsigned char* restoredPixels = nullptr; int restoredWidth = 0, restoredHeight = 0;
+    ImGui::GetIO().Fonts->GetTexDataAsRGBA32(&restoredPixels, &restoredWidth, &restoredHeight);
     theme::ApplyTheme(theme::ThemeId::Axiom);
     size = ImVec2(1920, 1200);
     f.ctx.navigatorOptionalMask = 0;
@@ -971,11 +1153,11 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
                            std::pair{5, "binary-call-graph"}}) {
         f.tab->frameSnap_ = &f.detached;
         f.tab->selectRepresentation(f.ctx, view.first);
-        if (view.first == 5) f.tab->setStaticCursor(kTarget - 128);
+        if (view.first == 5) f.tab->setStaticCursor(ds::ImageVA{kTarget - 128});
         settle(); capture(view.second);
     }
     f.tab->selectRepresentation(f.ctx, 0);
-    f.tab->setStaticCursor(kTarget + 10);
+    f.tab->setStaticCursor(ds::ImageVA{kTarget + 10});
     settle();
     for (const auto menu : {std::pair{"Display##listing_display", "binary-display-menu"},
                            std::pair{"More##listing_more", "binary-more-menu"}}) {
@@ -1017,6 +1199,7 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
     DbgSnapshot paused;
     paused.pid = 0xFFFFFFF0; paused.sessionGeneration = 71;
     paused.state = DbgState::Paused; paused.activeTid = paused.tid = 42;
+    paused.registersValid = true;
     paused.regs.rip = kTarget + 10; paused.regs.rax = 1; paused.regs.rcx = 0x10;
     paused.regs.rsp = 0x12FF80; paused.regs.rbp = 0x12FFA0; paused.regs.rflags = 0x246;
     paused.breakpoints = {{kTarget + 10, {}, 1, 1}, {kTarget + 26, {}, 1, 1}};
@@ -1029,23 +1212,17 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
         f.tab->selectRepresentation(f.ctx, 4);
         settle(); // retire the previous session before publishing the owned cache
         auto decoder = MakeDisassembler(Engine::Zydis, wow64 ? Arch::X86 : Arch::X64);
-        f.tab->liveInsns_ = decoder->disassemble(bytes.data() + kTarget, 128, kTarget, 128);
-        f.tab->liveIdxOf_.clear();
-        for (size_t i = 0; i < f.tab->liveInsns_.size(); ++i)
-            f.tab->liveIdxOf_[f.tab->liveInsns_[i].address] = static_cast<int>(i);
+        auto historicalRows=decoder->disassemble(bytes.data()+kTarget,128,kTarget,128);
+        LiveListingFixtureAccess::historical(*f.tab,std::move(historicalRows));
         f.tab->followLiveRip_ = false;
-        f.tab->liveNavigate(kTarget);
-        f.tab->setLiveCursor(paused.regs.rip);
+        f.tab->liveNavigate(ds::RuntimeVA{kTarget}, f.tab->frameLiveTarget());
+        f.tab->setLiveCursor(ds::RuntimeVA{paused.regs.rip}, f.tab->frameLiveTarget());
         f.tab->liveBrowseValid_ = true; f.tab->liveBrowseVA_ = kTarget;
-        f.tab->liveCacheStart_ = kTarget;
-        f.tab->liveCacheSig_ = kTarget ^ (paused.regs.rip * 0x9E3779B97F4A7C15ull) ^
-            (uint64_t(f.tab->liveGen_) << 1) ^ (f.tab->functionsGen_ * 0xD6E8FEB86659FD93ull) ^
-            (uint64_t(paused.pid) << 33) ^ (uint64_t(f.ctx.staticEngine()) << 56);
         f.tab->lastScrolledRip_ = paused.regs.rip; f.tab->lastScrolledRipValid_ = true;
         f.tab->liveMode_ = 0;
         f.tab->focusRegistersTab_ = true; f.tab->lowerAdvancedMode_ = false;
         f.tab->lowerDockCollapsed_ = false;
-        settle(); capture(wow64 ? "binary-live-wow64" : "binary-live-x64");
+        historicalLive=true;settle();capture(wow64?"binary-live-wow64":"binary-live-x64");historicalLive=false;
     }
     // Real production drawer with authored enabled/disabled records. The
     // detached core still rejects interaction against this synthetic pause.
@@ -1053,9 +1230,7 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
     disabled.address = kTarget + 64; disabled.enabled = false; disabled.armed = false;
     disabled.condition = "rax == 0x10"; disabled.everyN = 7; disabled.hits = 19; disabled.stops = 3;
     paused.breakpoints.push_back(disabled);
-    f.tab->disabledBreakpoints_.insert(kTarget + 10);
-    f.tab->condBuf_[kTarget + 10] = "rcx == 0x10";
-    f.tab->everyNBuf_[kTarget + 10] = 7;
+    CHECK(seedFileBreakpoint(f, kTarget + 10, "rcx == 0x10", 7, false));
     f.tab->focusRegistersTab_ = false;
     f.tab->lowerAdvancedMode_ = false;
     for (int i = 0; i < 3; ++i) {
@@ -1081,8 +1256,10 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
     const auto oldNotes = f.tab->notes_;
     const bool oldNotesReload = f.tab->notesReloadEditor_;
     const auto oldOutput = f.detached.debugOutput;
-    f.tab->watches_ = {"rax", "rcx", "[rsp+8]", "0x1000"};
-    f.tab->recompileWatches();
+    CHECK(f.tab->syncWatchExpressions(f.ctx));
+    for (size_t count = f.tab->watches_.size(); count; --count) CHECK(f.tab->removeWatchExpression(f.ctx, count - 1));
+    for (const auto* expression : {"rax", "rcx", "[rsp+8]", "0x1000"}) CHECK(f.tab->appendWatchExpression(f.ctx, expression));
+    CHECK(f.tab->syncAnalystMetadata(f.ctx));
     f.tab->searchHits_ = {kTarget, kTarget + 64, kTarget + 128, kTarget + 192};
     f.tab->notes_ = "Authored UI review fixture\n\n"
         "Compare verify_token and parse_header using the FILE listing.\n"
@@ -1096,7 +1273,7 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
     f.tab->focusRegistersTab_ = false;
     f.tab->lowerDockCollapsed_ = false;
     f.tab->selectRepresentation(f.ctx, 0);
-    f.tab->setStaticCursor(kTarget + 10);
+    f.tab->setStaticCursor(ds::ImageVA{kTarget + 10});
     const char* drawerTitle = "Binary View drawers - authored FILE data / detached debugger";
     const DbgSnapshot* drawerSnapshot = &f.detached;
     auto paintDrawer = [&] {
@@ -1183,7 +1360,9 @@ static void captureAxiomBinaryView(const std::string&, const std::string& captur
     CHECK(authoredRunning.threads.size() == 3 && authoredRunning.threads.back().suspended);
     CHECK(!f.ctx.debug.snapshot().attached() && !f.ctx.debug.lifecycleSnapshot().busy);
 
-    f.tab->watches_ = oldWatches; f.tab->recompileWatches();
+    CHECK(f.tab->syncWatchExpressions(f.ctx));
+    for (size_t count = f.tab->watches_.size(); count; --count) CHECK(f.tab->removeWatchExpression(f.ctx, count - 1));
+    for (const auto& expression : oldWatches) CHECK(f.tab->appendWatchExpression(f.ctx, expression));
     f.tab->searchHits_ = oldSearchHits;
     f.tab->notes_ = oldNotes; f.tab->notesReloadEditor_ = oldNotesReload;
     f.detached.debugOutput = oldOutput;

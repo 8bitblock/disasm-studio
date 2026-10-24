@@ -3,13 +3,17 @@
 // must never become implicit permission to overwrite adjacent instructions.
 #include "Disasm/Assembler.h"
 
-static void closeMultiRowPatch(Fixture& f) {
+static void closeMultiRowPatch(Fixture& f) { return ds::PatchUiFixtureAccess::closeMultiRowPatch(f); }
+
+void ds::PatchUiFixtureAccess::closeMultiRowPatch(Fixture& f) {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     f.tab->openPatchPopup_ = false;
     f.tab->closePatchPopup_ = false;
 }
 
-static void multiRowPatchButton(Fixture& f, const char* label) {
+static void multiRowPatchButton(Fixture& f, const char* label) { return ds::PatchUiFixtureAccess::multiRowPatchButton(f, label); }
+
+void ds::PatchUiFixtureAccess::multiRowPatchButton(Fixture& f, const char* label) {
     auto body = [&] { f.tab->renderPatchPopup(f.ctx); };
     frame(body);
     ImGuiWindow* popup = ImGui::FindWindowByName("Patch");
@@ -22,6 +26,9 @@ static void multiRowPatchButton(Fixture& f, const char* label) {
 }
 
 static bool multiRowPatchTextPoint(Fixture& f, uint64_t address, int column,
+                                  ImVec2& point) { return ds::PatchUiFixtureAccess::multiRowPatchTextPoint(f, address, column, point); }
+
+bool ds::PatchUiFixtureAccess::multiRowPatchTextPoint(Fixture& f, uint64_t address, int column,
                                   ImVec2& point) {
     for (int i = 0; i < 4; ++i) f.assemblyFrame();
     ImGuiWindow* window = ImGui::FindWindowByName("Listing integration");
@@ -51,7 +58,9 @@ static bool multiRowPatchTextPoint(Fixture& f, uint64_t address, int column,
     return false;
 }
 
-static void checkMultiRowPatchDrag(const std::string& path, bool full, int firstColumn = 3) {
+static void checkMultiRowPatchDrag(const std::string& path, bool full, int firstColumn = 3) { return ds::PatchUiFixtureAccess::checkMultiRowPatchDrag(path, full, firstColumn); }
+
+void ds::PatchUiFixtureAccess::checkMultiRowPatchDrag(const std::string& path, bool full, int firstColumn) {
     Fixture f(path, full);
     ImVec2 first, last;
     if (!multiRowPatchTextPoint(f, kTarget, firstColumn, first) ||
@@ -86,7 +95,9 @@ static void checkMultiRowPatchDrag(const std::string& path, bool full, int first
     closeMultiRowPatch(f);
 }
 
-static void checkMultiRowPatchInput(const std::string& path, bool full) {
+static void checkMultiRowPatchInput(const std::string& path, bool full) { return ds::PatchUiFixtureAccess::checkMultiRowPatchInput(path, full); }
+
+void ds::PatchUiFixtureAccess::checkMultiRowPatchInput(const std::string& path, bool full) {
     Fixture f(path, full);
     CHECK(f.clickRow(kTarget, false));
     ImGuiIO& io = ImGui::GetIO();
@@ -131,7 +142,9 @@ static void checkMultiRowPatchInput(const std::string& path, bool full) {
     closeMultiRowPatch(f);
 }
 
-static void checkMultiRowPatchBounds(const std::string& path) {
+static void checkMultiRowPatchBounds(const std::string& path) { return ds::PatchUiFixtureAccess::checkMultiRowPatchBounds(path); }
+
+void ds::PatchUiFixtureAccess::checkMultiRowPatchBounds(const std::string& path) {
     {
         Fixture f(path);
         f.select({kTarget, kTarget + 2});
@@ -176,7 +189,9 @@ static void checkMultiRowPatchBounds(const std::string& path) {
     }
 }
 
-static void checkMultiRowPatchRetained(const std::string& path, bool changeBytes) {
+static void checkMultiRowPatchRetained(const std::string& path, bool changeBytes) { return ds::PatchUiFixtureAccess::checkMultiRowPatchRetained(path, changeBytes); }
+
+void ds::PatchUiFixtureAccess::checkMultiRowPatchRetained(const std::string& path, bool changeBytes) {
     Fixture f(path);
     f.select({kTarget, kTarget + 2, kTarget + 4});
     CHECK(f.tab->beginStaticInstructionPatch(f.ctx, kTarget + 2));
@@ -184,12 +199,11 @@ static void checkMultiRowPatchRetained(const std::string& path, bool changeBytes
     CHECK(f.tab->patchInstructionRecords_.size() == 3);
     // The modal owns snapshots independently of the listing selection and LRU.
     f.tab->selVAs_.clear();
-    f.tab->listingSelectedInstructions_.clear();
-    f.tab->listingSelectedBytes_ = 0;
-    f.tab->listingCursorInstruction_ = {};
+    f.tab->listingInstructions_.clearSelection();
+    f.tab->listingInstructions_.clearCursor();
     for (size_t page = 21; page < 118; ++page)
         CHECK(f.tab->ensureListingCodePage(f.ctx, page) != nullptr);
-    CHECK(f.tab->codePageCache_.count(20) == 0);
+    CHECK(f.tab->listingTopology_.pages().count(20) == 0);
     if (changeBytes) {
         const uint8_t changed = 0x90;
         CHECK(f.ctx.writeStaticImage(kTarget + 4, &changed, 1) == 1);
@@ -211,7 +225,9 @@ static void checkMultiRowPatchRetained(const std::string& path, bool changeBytes
     closeMultiRowPatch(f);
 }
 
-static void checkMultiRowPatchLongDraft(const std::string& path) {
+static void checkMultiRowPatchLongDraft(const std::string& path) { return ds::PatchUiFixtureAccess::checkMultiRowPatchLongDraft(path); }
+
+void ds::PatchUiFixtureAccess::checkMultiRowPatchLongDraft(const std::string& path) {
     Fixture f(path);
     constexpr size_t count = 80;
     f.tab->selVAs_.clear();
@@ -243,13 +259,15 @@ static void checkMultiRowPatchLongDraft(const std::string& path) {
     closeMultiRowPatch(f);
 }
 
-static void checkMultiRowPatchHexFallback(const std::string& path) {
+static void checkMultiRowPatchHexFallback(const std::string& path) { return ds::PatchUiFixtureAccess::checkMultiRowPatchHexFallback(path); }
+
+void ds::PatchUiFixtureAccess::checkMultiRowPatchHexFallback(const std::string& path) {
     Fixture f(path);
     CHECK(f.ctx.setStaticDecoderConfiguration(Engine::Zydis, Arch::X86_16));
     f.tab->synchronizeDocumentImage(f.ctx);
     f.ctx.staticAnalysis().cancelAndWaitIdle();
     f.layout();
-    f.tab->setStaticCursor(kTarget);
+    f.tab->setStaticCursor(ds::ImageVA{kTarget});
     CHECK(f.tab->ensureListingCodePage(f.ctx, 20) != nullptr);
     f.select({kTarget, kTarget + 2});
     CHECK(f.tab->beginStaticInstructionPatch(f.ctx, kTarget + 2));
@@ -261,7 +279,9 @@ static void checkMultiRowPatchHexFallback(const std::string& path) {
     closeMultiRowPatch(f);
 }
 
-static void checkMultiRowPatch(const std::string& path) {
+static void checkMultiRowPatch(const std::string& path) { return ds::PatchUiFixtureAccess::checkMultiRowPatch(path); }
+
+void ds::PatchUiFixtureAccess::checkMultiRowPatch(const std::string& path) {
     const int before = failures;
     checkMultiRowPatchInput(path, true);
     checkMultiRowPatchInput(path, false);
@@ -280,20 +300,17 @@ static void checkMultiRowPatch(const std::string& path) {
 
 // Called only by the existing opt-in contained-child fixture after it allocates
 // and maps scratch memory. This region is separate from its restoration cases.
-static void checkLiveMultiRowPatch(Fixture& f, uint64_t scratch) {
+static void checkLiveMultiRowPatch(Fixture& f, uint64_t scratch) { return ds::PatchUiFixtureAccess::checkLiveMultiRowPatch(f, scratch); }
+
+void ds::PatchUiFixtureAccess::checkLiveMultiRowPatch(Fixture& f, uint64_t scratch) {
     const int before = failures;
     constexpr uint64_t fileAddress = kTarget + 128;
     const uint64_t liveAddress = scratch + fileAddress;
     const DebugTargetIdentity owner{f.detached.pid, f.detached.sessionGeneration};
     const std::vector<uint8_t> original{0xFF, 0xC0, 0xFF, 0xC0, 0xFF, 0xC0};
-    CHECK(f.ctx.debug.writeMemoryForSession(owner.pid, owner.sessionGeneration,
-        liveAddress, original.data(), original.size()) == original.size());
-    f.tab->liveInsns_ = f.ctx.staticDisassembler()->disassemble(
-        original.data(), original.size(), liveAddress, 3);
-    CHECK(f.tab->liveInsns_.size() == 3);
-    f.tab->liveIdxOf_.clear();
-    for (size_t i = 0; i < f.tab->liveInsns_.size(); ++i)
-        f.tab->liveIdxOf_[f.tab->liveInsns_[i].address] = static_cast<int>(i);
+    CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(f.ctx.debug, ds::test::MemoryAuthority(f.ctx.debug.snapshot(), {owner.pid, owner.sessionGeneration}), RuntimeVA{liveAddress}, original.data(), original.size())));
+    CHECK(LiveListingFixtureAccess::capture(*f.tab,f.ctx,f.detached,liveAddress,original.size()));
+    CHECK(f.tab->liveListing_.rows().size()==3);
     f.tab->liveSessionIdentityValid_ = true;
     f.tab->liveSessionPidSeen_ = owner.pid;
     f.tab->liveSessionGenerationSeen_ = owner.sessionGeneration;
@@ -315,51 +332,50 @@ static void checkLiveMultiRowPatch(Fixture& f, uint64_t scratch) {
     f.tab->patchMode_ = 0;
     f.tab->patchHex_ = "B8 01 00 00 00 C3 90";
     multiRowPatchButton(f, "Apply");
+    CHECK(waitLivePatch(f));
     CHECK(f.ctx.staticProject().patches.empty());
     std::vector<uint8_t> observed(original.size());
-    CHECK(f.ctx.debug.readMemoryMaskedForSession(owner.pid, owner.sessionGeneration,
-        liveAddress, observed.data(), observed.size()) == observed.size());
+    CHECK(f.ctx.debug.readMemoryMasked(DebugTargetIdentity{owner.pid, owner.sessionGeneration}, RuntimeVA{liveAddress}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(observed.data()), observed.size()}) == observed.size());
     CHECK(observed == original);
 
     // A byte changed in the final selected row invalidates the whole live draft.
     const uint8_t changed = 0x90;
-    CHECK(f.ctx.debug.writeMemoryForSession(owner.pid, owner.sessionGeneration,
-        liveAddress + 4, &changed, 1) == 1);
+    CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(f.ctx.debug, ds::test::MemoryAuthority(f.ctx.debug.snapshot(), {owner.pid, owner.sessionGeneration}), RuntimeVA{liveAddress + 4}, &changed, 1)));
     f.tab->patchHex_ = "B8 01 00 00 00 C3";
     multiRowPatchButton(f, "Apply");
+    CHECK(waitLivePatch(f));
     CHECK(f.ctx.staticProject().patches.empty());
     CHECK(!f.tab->patchStatus_.empty());
     closeMultiRowPatch(f);
-    CHECK(f.ctx.debug.writeMemoryForSession(owner.pid, owner.sessionGeneration,
-        liveAddress, original.data(), original.size()) == original.size());
+    CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(f.ctx.debug, ds::test::MemoryAuthority(f.ctx.debug.snapshot(), {owner.pid, owner.sessionGeneration}), RuntimeVA{liveAddress}, original.data(), original.size())));
 
+    CHECK(LiveListingFixtureAccess::capture(*f.tab,f.ctx,f.detached,liveAddress,original.size()));
     CHECK(f.tab->beginLiveInstructionPatch(f.ctx, f.detached, liveAddress + 2));
     f.tab->patchMode_ = 1;
     f.tab->patchAsmText_ = "mov eax, 1; ret";
     multiRowPatchButton(f, "Apply");
+    CHECK(waitLivePatch(f));
     CHECK(f.ctx.staticProject().patches.size() == 1);
     CHECK(f.tab->patchPopupOutcome_.staticCommitted &&
           f.tab->patchPopupOutcome_.liveRequested && f.tab->patchPopupOutcome_.liveComplete);
     if (!f.tab->patchPopupOutcome_.liveComplete)
         std::printf("Live multi-row patch status: %s\n", f.tab->patchStatus_.c_str());
-    CHECK(f.ctx.debug.readMemoryMaskedForSession(owner.pid, owner.sessionGeneration,
-        liveAddress, observed.data(), observed.size()) == observed.size());
+    CHECK(f.ctx.debug.readMemoryMasked(DebugTargetIdentity{owner.pid, owner.sessionGeneration}, RuntimeVA{liveAddress}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(observed.data()), observed.size()}) == observed.size());
     CHECK(observed == std::vector<uint8_t>({0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}));
     closeMultiRowPatch(f);
     f.tab->revertPatchAt(f.ctx, fileAddress);
+    CHECK(waitLivePatch(f));
     CHECK(f.ctx.staticProject().patches.empty() && f.tab->livePatchOriginals_.empty());
-    CHECK(f.ctx.debug.readMemoryMaskedForSession(owner.pid, owner.sessionGeneration,
-        liveAddress, observed.data(), observed.size()) == observed.size());
+    CHECK(f.ctx.debug.readMemoryMasked(DebugTargetIdentity{owner.pid, owner.sessionGeneration}, RuntimeVA{liveAddress}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(observed.data()), observed.size()}) == observed.size());
     CHECK(observed == original);
     f.tab->mainView_ = 0;
     f.tab->selView_ = 0;
     f.tab->selVAs_.clear();
-    f.tab->liveInsns_.clear();
-    f.tab->liveIdxOf_.clear();
+    f.tab->liveListing_.retire();
     f.tab->liveSessionIdentityValid_ = false;
     f.tab->liveSessionPidSeen_ = 0;
     f.tab->liveSessionGenerationSeen_ = 0;
-    f.tab->setStaticCursor(kTarget);
+    f.tab->setStaticCursor(ds::ImageVA{kTarget});
     std::printf("Live multi-row patch workflow: %s (%d new failure(s))\n",
                 failures == before ? "PASS" : "FAIL", failures - before);
 }

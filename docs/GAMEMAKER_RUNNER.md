@@ -3,8 +3,10 @@
 This adapter was derived from the installed executable and validated against the
 running game on 5 September 2026. It is deliberately identified by the complete
 executable SHA-256, not a guessed GameMaker version or an instruction signature.
-The installed executable and `data.win` were never modified. Native probes used
-temporary debugger-owned process breakpoints, restored before detach.
+Signature discovery (below) can locate candidate fields in other builds, but that
+grants no instrumentation authority. The installed executable and `data.win` were
+never modified. Native probes used temporary debugger-owned process breakpoints,
+restored before detach.
 
 ## Identity and scope
 
@@ -95,8 +97,11 @@ at `0x285f2d` and `0x285fed`; a local catch must not invent a new entry incarnat
 
 ## Runtime data projections
 
-All offsets below are for the exact adapter only. Validate bounds, vtables,
-root byte extent, code index/name/archive identity and pointers before publication.
+All offsets below are for the exact adapter only and are encoded as `kNubbyLayout`
+(`GmlRunnerLayout` in `GameMakerRunnerLayout.h`). Every reader, the helper's dispatch
+projection and the assembly fast gate take them from the matched profile; no reader
+hardcodes a record offset. Validate bounds, vtables, root byte extent, code
+index/name/archive identity and pointers before publication.
 The compiled reader functions fail closed on invalid bounds. Heap code operands
 are resolved by the runner; they are not byte-for-byte identical to disk operands.
 
@@ -266,6 +271,93 @@ without resuming execution, so queued edits and UI selection also need the
 snapshot revision or full canonical slot identity; pause identity alone is not
 sufficient. `gamemaker_inspection_test` exercises those read-only projections,
 retained domains, token reuse, moved slots and bounded failure cases.
+
+## Signature discovery and unverified adapters
+
+Adapters live in a compiled table (`GmlRunnerProfiles`); readers take the matched
+profile explicitly rather than assuming this build. `GameMakerRunnerDiscovery`
+locates the same thirteen profile fields in an on-disk x64 PE whose hash has no
+adapter. A discovered profile is a **candidate**: it names no hash, claims no
+capabilities, and carries no proven relay unwind.
+
+Eleven signatures were derived from this build; each matches exactly once in its
+`.text`. Only rel32 and RIP-relative displacements are wildcards. Struct offsets
+(context `+0x50/+0x58/+0x8c/+0x9c`, variable map `+0x48`, registry node `+0x10`,
+CCode `+0x68/+0x88/+0x90/+0x9c` in the CCode constructor at `0x272a5f`),
+the interpreter prolog that `kNubbyDispatchRelayUnwind` describes and every
+displaced instruction stay concrete, so a different layout fails to match rather
+than matching wrongly. Discovery then requires:
+
+- exactly one match per signature, searched only in executable sections;
+- hook-site bytes identical to the adapter's `original` bytes, because
+  `GameMakerGates.asm` replays those exact instructions;
+- RIP targets wholly inside a non-executable section;
+- agreement between every capture of a field: the name-table append reads count,
+  extent (count+4) and the vector object; the registry lookup reads mask (+8) and
+  buckets; the context constructor's normal-interpreter call must equal the
+  discovered entry;
+- a candidate that passes `ValidateGmlRunnerProfile`.
+
+A candidate's record layout is copied from the target adapter. Signatures pin only
+the offsets their concrete bytes contain; the remaining layout fields (for example
+context `+0x38/+0x94`, the saved call record and CInstance `+0xbc/+0xc0`) are an
+assumption about the build until a live stop validates them.
+
+### Authorization to instrument (verified vs unverified)
+
+`DecideGmlAdapter` is the single gate on live instrumentation. A valid **pinned**
+adapter is *verified*: full authority, including numeric edits. A valid
+**discovered** adapter is instrumented only when the user ticks *Authorize
+unverified adapter* — then it is *unverified*: it may hook, read frames/globals/
+instances and step, but its executable and archive are not hash-checked and its
+empty `capabilityMask` denies numeric-edit authority (`GmlAdapterDecision::numericEdits()`
+is verified-only). Without that opt-in a discovered runner is refused, not
+instrumented. The session, snapshot (`unverified`), capabilities and the
+Communications UI all mark the unverified state; `connectGameMaker` no longer pins
+the runner to Nubby's executable name — it takes the process main image and lets
+the hash decide pinned vs discovered.
+
+The adapter crosses to the helper as a POD `GmlRunnerBinding` (protocol version 2),
+not the compiled table: the helper reconstructs and validates *that* profile
+against the live image, so a discovered build is checked at its own RVAs. A binding
+claiming `pinned` must equal a compiled adapter byte-for-byte, so edit authority
+cannot be forged; an unpinned binding is accepted only with the host's `authorized`
+flag and may carry no capabilities or proven unwind. The dispatch relay's
+body-state unwind travels in the binding (the pinned build carries
+`kNubbyDispatchRelayUnwind`); a discovered build supplies none, so its relay falls
+back to a leaf record — exceptions unwinding through the dispatch window on an
+unverified build are a known unproven limitation. `gamemaker_runner_binding_test`
+covers the binding round-trip, its validation, and every `DecideGmlAdapter` branch.
+
+The discovered live path (injecting and reading a non-pinned runner) is implemented
+and gated but has not been validated against a second GameMaker build; treat an
+unverified session as experimental until proven with the live acceptance harness.
+
+The `global` builtin getter (`0x1a110`) is not used: an identically shaped getter
+at `0x1a1a0` makes it ambiguous. The global object is read from the VM-side map
+test at `0x286b8c` instead. `gamemaker_runner_discovery_test` covers each failure
+class with synthetic PE fixtures and, when this exact executable is installed (or
+`DS_NUBBY_RUNNER` names it), requires discovery to reproduce every field of this
+adapter. Whether these signatures generalize to other runtime builds is unverified.
+
+## Record layout descriptor
+
+`GmlRunnerLayout` names every record offset and prefix the adapter reads: VM context,
+CCode, bytecode blob, saved call record, YYObject/CInstance, variable map and entry,
+instance registry header/bucket/node, the static name table geometry and RValue tag
+numbering with the boolean payload encoding. An all-zero layout is invalid, so a
+profile cannot silently inherit this build's offsets. `ValidateGmlRunnerLayout`
+requires every field to fit its record prefix (at most 256 bytes, bounding the
+helper's stack copies), distinct value tags and a zero `reserved` field.
+
+The host sends the layout in `GmlHelperInitConfig` (protocol version 2), and
+`DsGmlInitialize` refuses any layout that differs from its compiled pinned adapter
+before publishing the three context offsets the assembly fast gate compares.
+Not described by the layout: vtable pointers at record offset 0 and 8-byte pointer
+arrays (MSVC x64 ABI), register roles at the hook sites (RBX context, ECX PC and RDI
+operand top at dispatch; RCX at entry and lifecycle hooks) and the displaced
+instructions the gates replay. Hook-site byte identity pins those; a runner that
+changes them still needs gate changes, not only a new layout.
 
 ## Reproducible evidence
 

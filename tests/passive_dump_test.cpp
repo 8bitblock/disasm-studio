@@ -1,11 +1,13 @@
 #include "Core/PassiveDump.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <iterator>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -35,6 +37,203 @@ static PassiveSampleMetrics sample(uint64_t ms, double changed, double entropyDe
     return s;
 }
 
+// Authored export metadata: none of these fixtures loads a DLL or inspects a
+// process. Names intentionally outnumber EAT entries in several cases.
+static PassiveExportSnapshot exportSnapshot(
+        std::vector<uint32_t> functions,
+        std::initializer_list<std::pair<uint16_t, std::string>> names = {}) {
+    PassiveExportSnapshot s;
+    s.module.base = 0x180000000ull;
+    s.module.size = 0x100000;
+    s.dll = "Fixture.DLL";
+    s.exportRva = 0x1000;
+    s.exportSize = 0x4000;
+    s.ordinalBase = 7;
+    s.functions = std::move(functions);
+    s.exportBlob.resize(s.exportSize);
+    size_t cursor = 0x100;
+    for (const auto& [index, name] : names) {
+        assert(cursor + name.size() + 1 <= s.exportBlob.size());
+        s.nameOrdinals.push_back(index);
+        s.nameRvas.push_back(s.exportRva + static_cast<uint32_t>(cursor));
+        std::copy(name.begin(), name.end(), s.exportBlob.begin() + cursor);
+        cursor += name.size() + 1;
+    }
+    return s;
+}
+
+static void testExportAliasGroups() {
+    {
+        auto s = exportSnapshot({ 0x8000 }, { { 0, "Zulu" }, { 0, "Alpha" } });
+        auto r = GroupPassiveExportAliases({ s });
+        assert(!r.cancelled && !r.truncated && r.invalidNameRecords == 0);
+        assert(r.targets.size() == 1);
+        const auto& g = r.targets.front();
+        assert(g.resolvedVA == s.module.base + 0x8000 && g.alternativesComplete);
+        assert(g.alternatives.size() == 2);
+        assert(g.alternatives[0].name == "Alpha" && g.alternatives[1].name == "Zulu");
+        for (const auto& a : g.alternatives)
+            assert(a.dll == "fixture.dll" && !a.byOrdinal);
+    }
+    {
+        auto s = exportSnapshot({ 0x9000, 0x8000, 0x8000 }, { { 1, "Named" } });
+        auto r = GroupPassiveExportAliases({ s });
+        assert(r.targets.size() == 2 && r.targets[0].resolvedVA < r.targets[1].resolvedVA);
+        const auto& shared = r.targets[0];
+        assert(shared.alternativesComplete && shared.alternatives.size() == 2);
+        bool sawName = false, sawOrdinal = false;
+        for (const auto& a : shared.alternatives) {
+            sawName |= !a.byOrdinal && a.name == "Named";
+            sawOrdinal |= a.byOrdinal && a.ordinal == 9 && a.name.empty();
+        }
+        assert(sawName && sawOrdinal);
+        assert(r.targets[1].alternatives.size() == 1);
+        assert(r.targets[1].alternatives[0].byOrdinal && r.targets[1].alternatives[0].ordinal == 7);
+
+        s = exportSnapshot({ 0x8000, 0x8000 });
+        r = GroupPassiveExportAliases({ s });
+        assert(r.targets.size() == 1 && r.targets[0].alternativesComplete);
+        assert(r.targets[0].alternatives.size() == 2);
+        assert(r.targets[0].alternatives[0].ordinal == 7 && r.targets[0].alternatives[1].ordinal == 8);
+    }
+    {
+        // DLL spelling and named-export ordinal hints do not distinguish loader
+        // identities. Export name case does distinguish them.
+        auto a = exportSnapshot({ 0x8000 }, { { 0, "Mixed" }, { 0, "Mixed" } });
+        auto b = exportSnapshot({ 0x8000 }, { { 0, "Mixed" }, { 0, "mixed" } });
+        b.dll = "FIXTURE.dll";
+        b.ordinalBase = 100;
+        auto forward = GroupPassiveExportAliases({ a, b });
+        auto reverse = GroupPassiveExportAliases({ b, a });
+        assert(forward.targets.size() == 1 && reverse.targets.size() == 1);
+        const auto& f = forward.targets[0];
+        const auto& r = reverse.targets[0];
+        assert(f.alternativesComplete && r.alternativesComplete);
+        assert(f.alternatives.size() == 2 && r.alternatives.size() == 2);
+        assert(f.alternatives[0].name == "Mixed" && f.alternatives[1].name == "mixed");
+        for (size_t i = 0; i < f.alternatives.size(); ++i) {
+            assert(f.alternatives[i].dll == r.alternatives[i].dll);
+            assert(f.alternatives[i].name == r.alternatives[i].name);
+            assert(!f.alternatives[i].byOrdinal && !r.alternatives[i].byOrdinal);
+        }
+        auto highOrdinal = exportSnapshot({ 0x8000, 0x9000 }, { { 0, "Named" } });
+        highOrdinal.ordinalBase = 65536;
+        auto h = GroupPassiveExportAliases({ highOrdinal });
+        assert(h.targets.size() == 2);
+        assert(h.targets[0].alternativesComplete && h.targets[0].alternatives.size() == 1);
+        assert(h.targets[0].alternatives[0].name == "Named" && !h.targets[0].alternatives[0].byOrdinal);
+        assert(!h.targets[1].alternativesComplete && h.targets[1].alternatives.empty());
+    }
+    {
+        // A malformed name associated with one entry cannot invent an ordinal
+        // identity, and does not contaminate a different fully known entry.
+        auto s = exportSnapshot({ 0x8000, 0x9000 }, { { 0, "Lost" }, { 1, "Good" } });
+        s.nameRvas[0] = s.exportRva - 1;
+        auto r = GroupPassiveExportAliases({ s });
+        assert(r.invalidNameRecords == 1 && r.targets.size() == 2);
+        assert(!r.targets[0].alternativesComplete && r.targets[0].alternatives.empty());
+        assert(r.targets[1].alternativesComplete && r.targets[1].alternatives[0].name == "Good");
+        assert(!r.warnings.empty());
+
+        // If the damaged record cannot be assigned to an EAT index, all names
+        // from that module are incomplete.
+        s.nameOrdinals[0] = 99;
+        r = GroupPassiveExportAliases({ s });
+        assert(r.invalidNameRecords == 1);
+        for (const auto& g : r.targets) assert(!g.alternativesComplete);
+        assert(r.targets[0].alternatives.empty());
+    }
+    {
+        auto s = exportSnapshot({ 0x8000, 0x9000 }, { { 0, "Known" } });
+        s.namesComplete = false;
+        auto r = GroupPassiveExportAliases({ s });
+        assert(r.targets.size() == 2);
+        assert(!r.targets[0].alternativesComplete && r.targets[0].alternatives.size() == 1);
+        assert(!r.targets[1].alternativesComplete && r.targets[1].alternatives.empty());
+        s.namesComplete = true;
+        s.nameOrdinals.push_back(1);
+        r = GroupPassiveExportAliases({ s });
+        for (const auto& g : r.targets) assert(!g.alternativesComplete);
+        s.nameOrdinals.pop_back();
+        s.exportBlob.pop_back();
+        r = GroupPassiveExportAliases({ s });
+        for (const auto& g : r.targets) assert(!g.alternativesComplete);
+    }
+    {
+        auto s = exportSnapshot({ 0x8000, 0x9000, 0xa000, 0xb000 },
+                                { { 0, "" }, { 1, "Bad\nName" },
+                                  { 2, std::string(257, 'x') }, { 3, std::string(256, 'y') } });
+        auto r = GroupPassiveExportAliases({ s });
+        assert(r.invalidNameRecords == 3 && r.targets.size() == 4);
+        for (size_t i = 0; i < 3; ++i)
+            assert(!r.targets[i].alternativesComplete && r.targets[i].alternatives.empty());
+        assert(r.targets[3].alternativesComplete && r.targets[3].alternatives.size() == 1);
+        s = exportSnapshot({ 0x8000 }, { { 0, "NoTerminator" } });
+        s.nameRvas[0] = s.exportRva + s.exportSize - 2;
+        s.exportBlob[s.exportSize - 2] = 'A';
+        s.exportBlob[s.exportSize - 1] = 'B';
+        r = GroupPassiveExportAliases({ s });
+        assert(r.invalidNameRecords == 1 && !r.targets[0].alternativesComplete);
+        assert(r.targets[0].alternatives.empty());
+    }
+    {
+        auto s = exportSnapshot({ 0x8000, 0x9000 }, { { 1, "Unaffected" } });
+        size_t cursor = 0x400;
+        for (size_t i = 0; i < kPeUnpackMaxImportAlternatives + 1; ++i) {
+            const std::string name = "Alias" + std::to_string(i);
+            s.nameOrdinals.push_back(0);
+            s.nameRvas.push_back(s.exportRva + static_cast<uint32_t>(cursor));
+            std::copy(name.begin(), name.end(), s.exportBlob.begin() + cursor);
+            cursor += name.size() + 1;
+        }
+        auto r = GroupPassiveExportAliases({ s });
+        assert(r.truncated && !r.warnings.empty() && r.targets.size() == 2);
+        assert(r.targets[0].alternatives.size() == kPeUnpackMaxImportAlternatives);
+        assert(!r.targets[0].alternativesComplete);
+        assert(r.targets[1].alternativesComplete && r.targets[1].alternatives.size() == 1);
+    }
+    {
+        auto s = exportSnapshot({ 0x1200, 0x8000 }, { { 0, "Forward" }, { 1, "Direct" } });
+        const std::string forwarded = "Other.RealFunction";
+        std::copy(forwarded.begin(), forwarded.end(), s.exportBlob.begin() + 0x200);
+        auto r = GroupPassiveExportAliases({ s });
+        assert(r.skippedForwarders == 1 && r.targets.size() == 1);
+        assert(r.targets[0].resolvedVA == s.module.base + 0x8000);
+        assert(r.targets[0].alternativesComplete && r.targets[0].alternatives[0].name == "Direct");
+        assert(std::any_of(r.warnings.begin(), r.warnings.end(), [](const auto& w) {
+            return w.find("Forward") != std::string::npos || w.find("forward") != std::string::npos;
+        }));
+    }
+    {
+        auto known = exportSnapshot({ 0x8000 }, { { 0, "Known" } });
+        auto oversized = exportSnapshot(std::vector<uint32_t>(262145, 0));
+        auto r = GroupPassiveExportAliases({ known, oversized });
+        assert(r.truncated && r.targets.size() == 1 && !r.targets[0].alternativesComplete);
+        oversized = exportSnapshot({ 0x9000 });
+        oversized.nameRvas.resize(262145, oversized.exportRva);
+        r = GroupPassiveExportAliases({ known, oversized });
+        assert(r.truncated && r.targets.size() == 1 && !r.targets[0].alternativesComplete);
+        oversized = exportSnapshot({ 0x9000 });
+        oversized.exportBlob.resize((8u << 20) + 1);
+        r = GroupPassiveExportAliases({ known, oversized });
+        assert(r.truncated && r.targets.size() == 1 && !r.targets[0].alternativesComplete);
+        std::vector<PassiveExportSnapshot> many(257, known);
+        r = GroupPassiveExportAliases(many);
+        assert(r.truncated && r.targets.size() == 1 && !r.targets[0].alternativesComplete);
+        auto overflow = known;
+        overflow.module.base = UINT64_MAX - 1;
+        r = GroupPassiveExportAliases({ known, overflow });
+        assert(r.targets.size() == 1 && !r.targets[0].alternativesComplete);
+
+        auto cancelled = GroupPassiveExportAliases({ known }, [] { return true; });
+        assert(cancelled.cancelled && cancelled.targets.empty());
+        size_t polls = 0;
+        auto mid = exportSnapshot(std::vector<uint32_t>(300, 0x8000), { { 0, "Known" } });
+        cancelled = GroupPassiveExportAliases({ mid }, [&] { return ++polls >= 4; });
+        assert(cancelled.cancelled && cancelled.targets.empty());
+    }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     if (argc == 2 && std::string(argv[1]) == "--passive-dump-child") {
@@ -44,6 +243,7 @@ int main(int argc, char** argv) {
 #else
     (void)argc; (void)argv;
 #endif
+    testExportAliasGroups();
     {
         auto estimateSmall = EstimatePassiveDumpMemory(64ull * 1024 * 1024, true, true);
         assert(estimateSmall.accepted && estimateSmall.imageMultiplier == 6);
@@ -231,6 +431,8 @@ int main(int argc, char** argv) {
         assert(result.report.find("Page provenance map") != std::string::npos);
         assert(result.report.find("remote-valid") != std::string::npos);
         assert(result.report.find("PE reconstruction details") != std::string::npos);
+        assert(result.report.find("Runtime startup: UNVERIFIED") != std::string::npos);
+        assert(result.report.find("runnable") == std::string::npos);
     }
 
     {
@@ -258,6 +460,12 @@ int main(int argc, char** argv) {
         assert(result.success && result.rebuilt.success);
         assert(result.oep.trust == PassiveOepTrust::ManualOepValidated);
         assert(result.artifactAssessment == PassiveArtifactAssessment::RebuiltRunnable);
+        // Legacy enum value records entry/capture validation, not a verified
+        // fresh launch of this reconstructed artifact.
+        assert(result.report.find("entry validated; runtime unverified") != std::string::npos);
+        assert(result.report.find("Runtime startup: UNVERIFIED") != std::string::npos);
+        assert(result.report.find("runnable") == std::string::npos);
+        assert(result.rebuilt.report.find("runtime startup: UNVERIFIED") != std::string::npos);
         bool sawValidated = false;
         for (const auto& issue : result.rebuilt.issues)
             if (issue.code == "manual-oep-validated") sawValidated = true;

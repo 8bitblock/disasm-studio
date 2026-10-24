@@ -19,6 +19,7 @@ unsigned long gDsGmlXsaveBytes = 512;
 unsigned long long gDsGmlDispatchContinuation = 0, gDsGmlEntryContinuation = 0;
 unsigned long long gDsGmlInstanceConstructorContinuation = 0, gDsGmlInstanceDestructorContinuation = 0;
 unsigned long long gDsGmlFastControlSequenceAddress = 0;
+unsigned long gDsGmlContextDepthOffset = 0x94, gDsGmlContextCodeOffset = 0x38, gDsGmlContextAnchorOffset = 0x58;
 volatile long long gDsGmlFastAcceptedSequence = 1;
 volatile long gDsGmlFastAlwaysSlow = 1;
 alignas(64) DsGmlFastThread gDsGmlFastThreads[kDsGmlFastThreads]{};
@@ -112,9 +113,19 @@ int main() {
         std::memset(gDsGmlBreakpointBloom, 0, sizeof(gDsGmlBreakpointBloom));
     }
     fast.depth = 1;
-    const int previous = callbacks;
+    int previous = callbacks;
     TestGateFixture(0);
     if (callbacks != previous + 1) ++failures;
+    // The fast gate reads the depth through its layout offset, not a fixed 0x94:
+    // pointing it at a field holding 1 restores the callback-free path.
+    const uint32_t shiftedDepth = 1;
+    std::memcpy(gGateDummyContext + 0x44, &shiftedDepth, sizeof(shiftedDepth));
+    gDsGmlContextDepthOffset = 0x44;
+    previous = callbacks;
+    TestGateFixture(0);
+    if (callbacks != previous || std::memcmp(gGateBefore, gGateAfter, 128)) ++failures;
+    gDsGmlContextDepthOffset = 0x94;
+    std::memset(gGateDummyContext + 0x44, 0, sizeof(shiftedDepth));
     std::printf("gamemaker_helper_gate_test: %s\n", failures ? "FAILED" : "all checks passed");
     return failures ? 1 : 0;
 }

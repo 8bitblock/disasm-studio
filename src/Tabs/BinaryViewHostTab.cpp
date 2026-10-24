@@ -192,6 +192,10 @@ bool BinaryViewHostTab::renderTypeDraftPrompt(AppContext& ctx) {
                 ImGui::TextColored(theme::col::bad(), "%s", typeDraftPromptError_.c_str());
             bool resolved = false;
             if (ImGui::Button("Save")) resolved = child->saveTypeDraft(ctx, true, typeDraftPromptError_);
+            if (!resolved && !typeDraftPromptError_.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Review and retry Save")) resolved = child->retryTypeDraft(ctx, true, typeDraftPromptError_);
+            }
             ImGui::SameLine();
             if (ImGui::Button("Discard")) { child->discardTypeDraft(ctx); resolved = true; }
             ImGui::SameLine();

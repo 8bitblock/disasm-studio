@@ -157,7 +157,7 @@ void ExecutionHistoryView::render(const ExecutionHistorySnapshot& history, const
 
     const bool currentOwner = DebugTargetIdentityMatches(history.target,
         {live.pid, live.sessionGeneration});
-    if (live.state == DbgState::Paused) {
+    if (live.state == DbgState::Paused && live.registersValid && !live.cleanupOnly) {
         char detail[144]{};
         std::snprintf(detail, sizeof(detail), "Live TID %u  %s %0*llX%s", live.tid,
             live.is32 ? "EIP" : "RIP", live.is32 ? 8 : 16,
@@ -167,7 +167,8 @@ void ExecutionHistoryView::render(const ExecutionHistorySnapshot& history, const
         SameLineIfFits(ImGui::CalcTextSize(detail).x);
         ImGui::TextWrapped("%s", detail);
     } else {
-        const char* state = live.state == DbgState::Running ? "LIVE RUNNING" :
+        const char* state = live.state == DbgState::Paused ? "CURRENT REGISTERS UNAVAILABLE" :
+                            live.state == DbgState::Running ? "LIVE RUNNING" :
                             live.state == DbgState::Terminated ? "TARGET EXITED" : "DETACHED";
         StatePill(state, live.state == DbgState::Running ? theme::col::good() : theme::col::muted());
     }

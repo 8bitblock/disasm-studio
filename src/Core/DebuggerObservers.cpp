@@ -45,40 +45,169 @@ static void writeHexPayload(std::FILE* f, const std::vector<uint8_t>& bytes) {
     }
 }
 
-// ---- guided network observation (public shell + debug-thread probes) ---------
-void Debugger::startNetworkObservation() {
+
+DebugAdmission Debugger::submitTraceCoverage(DebugSessionAuthority expected,DebugBreakpointBinding binding,const std::vector<uint64_t>& sites,size_t limit) {
+    try {
+        if(sites.size()>65536)return {0,DebugCommandError::InvalidArgument};
+        DebugObserverRequest request;request.session=expected;request.traceBinding=std::move(binding);
+        request.operation=DebugObserverOperation::TraceStart;request.traceSites=sites;request.traceLimit=limit;
+        return submit(std::move(request));
+    }catch(...){return {0,DebugCommandError::AllocationFailed};}
+}
+DebugAdmission Debugger::submitObserverStop(DebugObserverOperation operation,DebugTargetIdentity expected,uint64_t expectedEpoch) {
+    if(!expected.valid() || !expectedEpoch)return {0,DebugCommandError::InvalidArgument};
+    DebugObserverRequest request;
+    {std::lock_guard lock(mtx_);request.session={{pid_,sessionGeneration_},controlEpoch_};}
+    if(expected.valid() && !DebugTargetIdentityMatches(expected,request.session.target))return {0,DebugCommandError::SessionChanged};
+    if(expectedEpoch && request.session.controlEpoch!=expectedEpoch)return {0,DebugCommandError::ControlEpochChanged};
+    request.operation=operation;
+    if(DebugObserverStarting(operation))return {0,DebugCommandError::InvalidArgument};
+    return submit(std::move(request));
+}
+DebugAdmission Debugger::submitNetworkObservation(bool start,DebugSessionAuthority expected) {
+    if(!expected.valid())return {0,DebugCommandError::InvalidArgument};
+    DebugObserverRequest request;
+    {std::lock_guard lock(mtx_);request.session={{pid_,sessionGeneration_},controlEpoch_};}
+    if(expected.valid() && request.session!=expected)return {0,DebugCommandError::SessionChanged};
+    request.operation=start?DebugObserverOperation::NetworkStart:DebugObserverOperation::NetworkStop;
+    return submit(std::move(request));
+}
+DebugAdmission Debugger::submitAuthorizationWatch(const AuthorizationWatchPlan& plan,DebugTargetIdentity expected,const AuthorizationWatchOptions& options,uint64_t expectedEpoch) {
+    if(!expected.valid() || !expectedEpoch)return {0,DebugCommandError::InvalidArgument};
+    try {
+        DebugObserverRequest request;
+        {std::lock_guard lock(mtx_);request.session={{pid_,sessionGeneration_},controlEpoch_};}
+        if(!DebugTargetIdentityMatches(expected,request.session.target))return {0,DebugCommandError::SessionChanged};
+        if(expectedEpoch && request.session.controlEpoch!=expectedEpoch)return {0,DebugCommandError::ControlEpochChanged};
+        request.operation=DebugObserverOperation::AuthorizationStart;
+        // Validate caller storage before copying it. admitObserver subsequently
+        // makes the sole frozen queue copy, so mutable shared aliases cannot race native dispatch.
+        request.authorization=std::shared_ptr<const AuthorizationWatchPlan>(&plan,[](const auto*){});
+        request.authorizationOptions=options;
+        return submit(std::move(request));
+    }catch(...){return {0,DebugCommandError::AllocationFailed};}
+}
+DebugAdmission Debugger::admitObserver(DebugObserverRequest request) {
+    const auto checked=ValidateDebugObserverRequest(request);if(checked!=DebugCommandError::None)return {0,checked};
+    std::shared_ptr<ObserverCommandWork> work;
+    try {
+        if(request.authorization)request.authorization=std::make_shared<const AuthorizationWatchPlan>(*request.authorization);
+        std::sort(request.traceSites.begin(),request.traceSites.end());
+        work=std::make_shared<ObserverCommandWork>();work->request=std::move(request);
+    }catch(...){return {0,DebugCommandError::AllocationFailed};}
+    const auto target=work->request.session.target;
+    DebugAdmission admitted;
     {
-        std::lock_guard<std::mutex> lk(mtx_);
-        // A terminated snapshot deliberately retains modules/register history,
-        // but it has no live debuggee in which probes can be installed. Keep
-        // this Core boundary authoritative even if a UI caller has stale state.
-        if (cleanupOnly_ || (state_ != DbgState::Running && state_ != DbgState::Paused)) {
-            networkObservationWant_.store(false);
-            networkCoverage_.requested = false;
-            return;
+        std::lock_guard lock(mtx_);
+        if(cleanupOnly_)return {0,DebugCommandError::CleanupOnly};
+        if(work->request.session!=DebugSessionAuthority{{pid_,sessionGeneration_},controlEpoch_})return {0,DebugCommandError::SessionChanged};
+        if(state_!=DbgState::Running && state_!=DbgState::Paused)return {0,DebugCommandError::NotPaused};
+        const size_t family=DebugObserverFamily(work->request.operation);
+        if(otherMutationCommandsBlockLocked() || gmlNumericCommandsBlockLocked() || observerCommands_[family] ||
+           pendingCommand_.command==Cmd::Detach || actionCaptureBackend_ ||
+           (family==0 && (pendingTraceStart_ || pendingTraceStop_)) ||
+           (family==1 && pendingNetworkSync_) || (family==2 && (pendingAuthorizationStart_ || pendingAuthorizationStop_)))return {0,DebugCommandError::Busy};
+        if(family==0 && DebugObserverStarting(work->request.operation)) {
+            if(const auto* expected=std::get_if<DebugBreakpointModule>(&work->request.traceBinding))
+                if(std::none_of(dbgModules_.begin(),dbgModules_.end(),[&](const auto& m){return m.base==expected->base.value() && m.size==expected->size && m.loadGeneration==expected->loadGeneration;}))return {0,DebugCommandError::ModuleChanged};
+            if(dbgModules_.size()>4096)return {0,DebugCommandError::Busy};
+            try {
+                for(const auto& module:dbgModules_) {
+                    const auto first=std::lower_bound(work->request.traceSites.begin(),work->request.traceSites.end(),module.base);
+                    const bool used=first!=work->request.traceSites.end() && *first-module.base<module.size;
+                    if(used) {
+                        if(work->modules.size()>=4096)return {0,DebugCommandError::Busy};
+                        work->modules.push_back({module.base,module.size,module.loadGeneration});
+                    }
+                }
+            }catch(...){return {0,DebugCommandError::AllocationFailed};}
         }
-        networkObservationWant_.store(true);
-        networkCoverage_.requested = true;
-        pendingNetworkSync_ = true;
+        admitted=commandJournal_.admitDescription(DescribeDebugObserver(work->request));
+        if(!admitted)return admitted;
+        work->id=admitted.id;observerCommands_[family]=std::move(work);
     }
-    requestTraceSyncBreak();
+    if(!requestTraceSyncBreak(target)) {
+        std::lock_guard lock(mtx_);
+        for(auto& pending:observerCommands_)if(pending && pending->id==admitted.id && !pending->executing) {
+            commandJournal_.completeObserver(admitted.id,DebugCommandOutcome::Failed,DebugCommandError::ExecutionFailed,{},"Could not acquire a native service event");pending.reset();break;
+        }
+    }
+    return admitted;
+}
+void Debugger::prepareObserverCommand(size_t family) {
+    std::lock_guard lock(mtx_);
+    auto& work=observerCommands_[family];if(!work || otherMutationCommandsBlockLocked() || gmlNumericCommandsBlockLocked())return;
+    if(!work->executing) {
+        if(work->request.session!=DebugSessionAuthority{{pid_,sessionGeneration_},controlEpoch_} || cleanupOnly_ || lifecycleCommandPending_) {
+            commandJournal_.completeObserver(work->id,DebugCommandOutcome::Retired,DebugCommandError::SessionChanged);work.reset();return;
+        }
+        commandJournal_.beginObserver(work->id);work->executing=true;
+        try {
+            const auto& request=work->request;
+            if(family==0 && DebugObserverStarting(request.operation)) {
+                for(const auto& expected:work->modules)
+                    if(std::none_of(dbgModules_.begin(),dbgModules_.end(),[&](const auto& m){return m.base==expected.base && m.size==expected.size && m.loadGeneration==expected.generation;}))throw DebugCommandError::ModuleChanged;
+                traceCoverage_.begin(request.traceSites,request.traceLimit);
+            }
+            if(family==2 && DebugObserverStarting(request.operation)) {
+                if(authorizationWatch_.active() || !authorizationBps_.empty() || !authorizationReturnBps_.empty())throw DebugCommandError::Busy;
+                if(dbgModules_.empty())throw DebugCommandError::ModuleChanged;
+                const auto& m=dbgModules_.front();
+                if(!ExactAuthorizationWatchModuleMatch(request.authorization->expectedModule,{m.base,m.size,m.name,m.path,m.loadGeneration}))throw DebugCommandError::ModuleChanged;
+                authorizationWatch_.prepare(*request.authorization,request.authorizationOptions);
+            }
+        }catch(DebugCommandError error){commandJournal_.completeObserver(work->id,DebugCommandOutcome::Failed,error);work.reset();return;}
+        catch(...){commandJournal_.completeObserver(work->id,DebugCommandOutcome::Failed,DebugCommandError::AllocationFailed);work.reset();return;}
+    }
+    const bool start=DebugObserverStarting(work->request.operation) && !work->cancel && !work->retired && work->error==DebugCommandError::None;
+    if(family==0){pendingTraceStart_=start;pendingTraceStop_=!start;if(!start)traceCoverage_.stop();}
+    if(family==1){networkObservationWant_=start;networkCoverage_.requested=start;pendingNetworkSync_=true;}
+    if(family==2){pendingAuthorizationStart_=start;pendingAuthorizationStop_=!start;if(!start)authorizationWatch_.stop();}
+}
+void Debugger::finishObserverCommand(size_t family) {
+    std::lock_guard lock(mtx_);auto& work=observerCommands_[family];if(!work || !work->executing)return;
+    const bool stopping=!DebugObserverStarting(work->request.operation) || work->cancel || work->retired || work->error!=DebugCommandError::None;
+    size_t installed=family==0?traceBps_.size():family==1?networkProbeBps_.size()+networkReturnBps_.size():authorizationBps_.size()+authorizationReturnBps_.size();
+    if((stopping && installed) || (family==0 && !traceCoverage_.active() && installed) || (family==2 && !authorizationWatch_.active() && installed)) {
+        if(work->error==DebugCommandError::None)work->error=DebugCommandError::RollbackFailed;
+        commandJournal_.observerRecovering(work->id,work->error);
+        nativeWriteRecoveryPending_=true;return;
+    }
+    const bool failed=work->error!=DebugCommandError::None;
+    const auto outcome=work->retired?DebugCommandOutcome::Retired:work->cancel?DebugCommandOutcome::Cancelled:failed?DebugCommandOutcome::Failed:DebugCommandOutcome::Succeeded;
+    DebugObserverReport report;report.effect=stopping?DebugObserverEffect::VerifiedRestored:DebugObserverEffect::PolicyApplied;report.installed=installed;
+    if(family==1)report.skipped=networkCoverage_.probesSkipped;
+    else {
+        const size_t requested=DescribeDebugObserver(work->request).requestedSites;
+        report.skipped=requested>(std::min)(requested,installed)?requested-installed:0;
+        report.generation=family==0?traceCoverage_.generation():authorizationWatch_.generation();
+    }
+    commandJournal_.completeObserver(work->id,outcome,work->error,report,
+        stopping?"Observer bytes restored or borrowed ownership released":installed?"Observer policy applied; installed count reflects this held event":"Observer policy applied; no probes installed at this event");
+    work.reset();
+}
+DebugCommandCancelResult Debugger::cancelObserverCommandLocked(DebugCommandId id,bool retire) {
+    for(auto& work:observerCommands_)if(work && work->id==id) {
+        if(!work->executing){commandJournal_.completeObserver(id,retire?DebugCommandOutcome::Retired:DebugCommandOutcome::Cancelled,DebugCommandError::None);work.reset();return DebugCommandCancelResult::Cancelled;}
+        work->cancel=!retire;work->retired=retire;
+        cmdCv_.notify_all();return DebugCommandCancelResult::Pending;
+    }
+    return DebugCommandCancelResult::Unknown;
+}
+void Debugger::retireObserverCommandsLocked() {
+    for(auto& work:observerCommands_)if(work)(void)cancelObserverCommandLocked(work->id,true);
+    retireGmlNumericLocked();
+}
+void Debugger::releaseObserverCommandsLocked(bool exited) {
+    for(auto& work:observerCommands_)if(work) {
+        commandJournal_.completeObserver(work->id,DebugCommandOutcome::Retired,work->error==DebugCommandError::None?DebugCommandError::SessionChanged:work->error,
+            {work->executing?(exited?DebugObserverEffect::TargetExited:DebugObserverEffect::VerifiedRestored):DebugObserverEffect::Unchanged});work.reset();
+    }
+    (void)repairGmlNumericLocked(exited);
 }
 
-void Debugger::stopNetworkObservation() {
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (cleanupOnly_) return;
-        networkObservationWant_.store(false);
-        networkCoverage_.requested = false;
-        pendingNetworkSync_ = state_ == DbgState::Running || state_ == DbgState::Paused;
-    }
-    requestTraceSyncBreak();
-}
+// ---- guided network observation (public shell + debug-thread probes) ---------
 
-void Debugger::enableNetTap(bool on) {
-    if (on) startNetworkObservation();
-    else stopNetworkObservation();
-}
 
 NetworkObservation Debugger::networkObservationSnapshot() {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -453,18 +582,23 @@ void Debugger::armNetTap() {
             }
         }
         if (conflict) { ++skipped; continue; }
-        if (probe.ownsByte) {
-            if (!readByteRPM((HANDLE)hProcess_, addr, probe.orig) || probe.orig == 0xCC ||
-                !replaceByteIfEqual((HANDLE)hProcess_, addr, probe.orig, 0xCC)) {
-                ++skipped;
-                continue;
-            }
-        }
+        if(probe.ownsByte && (!readByteRPM((HANDLE)hProcess_,addr,probe.orig) || probe.orig==0xCC)){++skipped;continue;}
         {
-            std::lock_guard<std::mutex> lk(mtx_);
-            networkProbeBps_[addr] = probe;
-            auto at = std::lower_bound(networkProbeBpAddrs_.begin(), networkProbeBpAddrs_.end(), addr);
-            networkProbeBpAddrs_.insert(at, addr);
+            std::lock_guard lock(mtx_);
+            networkProbeBps_.emplace(addr,probe);
+            try {
+                const auto at=std::lower_bound(networkProbeBpAddrs_.begin(),networkProbeBpAddrs_.end(),addr);
+                networkProbeBpAddrs_.insert(at,addr);
+            }catch(...){networkProbeBps_.erase(addr);throw;}
+        }
+        if(probe.ownsByte && !replaceByteIfEqual((HANDLE)hProcess_,addr,probe.orig,0xCC)) {
+            if(restoreDebuggerOwnedByte((HANDLE)hProcess_,addr,probe.orig)) {
+                std::lock_guard lock(mtx_);networkProbeBps_.erase(addr);std::erase(networkProbeBpAddrs_,addr);++skipped;
+            }else {
+                {std::lock_guard lock(mtx_);networkObservationWant_=false;networkCoverage_.requested=false;
+                 if(observerCommands_[1])observerCommands_[1]->error=DebugCommandError::WriteFailed;}
+                recordExecutionFailure("Server Watch install failed; original byte repair retained");break;
+            }
         }
     }
     std::string unsupportedCatalog =

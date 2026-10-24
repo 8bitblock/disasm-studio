@@ -13,7 +13,8 @@ The build is driven by **Visual Studio 2022 / MSBuild**, x64 only. There is a si
 - **Language standard:** `LanguageStandard` = `stdcpp20` with `ConformanceMode` (`/permissive-`) on. `MultiProcessorCompilation` is enabled for parallel `/MP` builds.
 - **Include path:** `$(ProjectDir)src` is added so headers resolve as `Core/...`, `Disasm/...`, `Tabs/...` etc. — the same include rooting the unit tests rely on (`/I src`).
 - **Preprocessor defines (all configs):** `UNICODE;_UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;_CRT_SECURE_NO_WARNINGS`. `NOMINMAX` matters because the codebase uses `std::min`/`std::max` freely; `WIN32_LEAN_AND_MEAN` keeps the Win32 headers (used heavily by `Debugger`, `ProcessManager`, the IP Helper paths) lean. Debug adds `_DEBUG`; Release adds `NDEBUG`.
-- **Output paths:** binaries land in `build\$(Platform)\$(Configuration)\` and intermediates in `build\int\$(Platform)\$(Configuration)\`. The Release exe is `build\x64\Release\DisasmStudio.exe`.
+- **Output paths:** binaries land in `build\$(Configuration)\` and intermediates in `build\int\$(Platform)\$(Configuration)\`. The Release exe is `build\Release\DisasmStudio.exe`.
+- **Verification output:** test binaries, logs, captures and scratch artifacts belong in `build\Tests\`; new manifest-run results default to `build\Tests\results\`. See [Build output layout](../BUILD_OUTPUT_LAYOUT.md) for the preserved historical paths.
 - **Release optimization:** `WholeProgramOptimization` (LTCG), `/O2` (`MaxSpeed`), `FunctionLevelLinking`, `IntrinsicFunctions`, plus linker `EnableCOMDATFolding` and `OptimizeReferences` to strip dead code. Debug is `/Od` (`Disabled`).
 - **Subsystem:** `Windows` (a GUI app, entry via `wWinMain` in `main.cpp`). An optional first command-line argument opens that target immediately; `CommandLineToArgvW` preserves quoted/Unicode paths.
 - **Resources:** `src\app.rc` (compiled by the resource compiler) embeds `src\app.ico`, giving the window/taskbar/Explorer icon. The icon is regenerated with `gen_app_icon.ps1`.
@@ -54,7 +55,7 @@ The project links the Windows system import libraries it needs, declared in `<Ad
 - Selects a complete VS 2022 C++ instance via **`vswhere.exe -version [17.0,18.0)`**, or accepts `-VisualStudioPath`/`VCPKG_VISUAL_STUDIO_PATH` for an explicit registered side-by-side instance. It resolves MSBuild from that same root rather than using whichever version happens to be on `PATH`.
 - Reads the selected instance's `Microsoft.VCToolsVersion.v143.default.txt`, validates the exact compiler, passes that minor as `VCToolsVersion`, and exports the same VS root/minor to the child vcpkg install for ABI alignment.
 - Parameters: `-Configuration` (`Release` default, or `Debug`), `-Platform` (`x64` only), `-VisualStudioPath`, `-VcpkgRoot`, `-Rebuild` (MSBuild `/t:Rebuild`), `-Clean` (`/t:Clean`, no build), and `-Verbosity` (`minimal` default).
-- Invokes MSBuild with `/m` (parallel), `/nologo`, and the chosen target, then **returns MSBuild's exit code** so it composes in scripts/CI. On success it prints the resolved exe path (`build\x64\Release\DisasmStudio.exe`); on failure it prints `Build FAILED (MSBuild exit code N)`.
+- Invokes MSBuild with `/m` (parallel), `/nologo`, and the chosen target, then **returns MSBuild's exit code** so it composes in scripts/CI. On success it prints the resolved exe path (`build\Release\DisasmStudio.exe`); on failure it prints `Build FAILED (MSBuild exit code N)`.
 
 A practical note from the project's own build workflow: a benign `'pwsh.exe' is not recognized` line can appear from a post-build step — it is harmless, and "Build succeeded" is the authoritative signal.
 

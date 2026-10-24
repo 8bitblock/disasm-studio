@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <future>
+#include "OwnedTask.h"
 #include <span>
 #include <string>
 
@@ -51,6 +51,7 @@ public:
     bool pending() const { return result_.valid(); }
     bool take(ArtifactWriteResult& result);
 private:
-    std::future<ArtifactWriteResult> result_;
+    detail::OwnedTask<ArtifactWriteResult> result_;
+    friend struct ArtifactWriteServiceTestAccess;
 };
 } // namespace ds

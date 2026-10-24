@@ -30,6 +30,10 @@ struct SymbolServiceLimits {
     size_t maxModules = 4096;
     size_t maxRetainedBytes = 64ull * 1024ull * 1024ull;
     size_t maxQueuedBytes = 16ull * 1024ull * 1024ull;
+    // Appended to preserve positional aggregate initialization of the original
+    // limits fields for embedders compiled against this header.
+    size_t maxStaticFunctions = 100000;
+    size_t maxStaticFunctionBytes = 24ull * 1024ull * 1024ull;
 };
 
 enum class SymbolLookupState : uint8_t {
@@ -37,6 +41,16 @@ enum class SymbolLookupState : uint8_t {
     Pending,
     Found,
     NotFound,
+};
+
+// Static catalogs are explicitly requested rather than being side effects of
+// point lookups. NotRequested lets a caller distinguish an idle bound session
+// from an enumeration that is still running.
+enum class SymbolCatalogState : uint8_t {
+    Unavailable,
+    NotRequested,
+    Pending,
+    Ready,
 };
 
 struct SymbolServiceStats {
@@ -57,6 +71,18 @@ struct SymbolServiceStats {
     size_t   pendingBytes = 0;
     bool     busy = false;
     std::string lastError;
+    // Appended so existing statistics keep their original offsets/order.
+    size_t   cachedStaticFunctions = 0;
+    size_t   staticFunctionBytes = 0;
+    bool     staticFunctionsPending = false;
+    bool     staticFunctionsTruncated = false;
+};
+
+// Renderer identity only. A busy try-lock returns unknown; zero identities must
+// never be compared as evidence of the same acquired symbol context.
+struct SymbolServiceIdentityStamp {
+    uint64_t generation = 0, revision = 0;
+    bool known() const noexcept { return generation != 0; }
 };
 
 // Injection seam for deterministic service tests. Production uses a private
@@ -72,6 +98,14 @@ public:
     virtual bool resolve(uint64_t address, std::string& name, uint64_t& displacement) = 0;
     virtual bool resolveDetailed(uint64_t address, SymbolRecord& result) = 0;
     virtual bool addressOf(const std::string& name, uint64_t& address) = 0;
+    // Optional for injected backends so existing embedders retain source
+    // compatibility. Production overrides this with worker-only DbgHelp work.
+    virtual bool enumerateStaticFunctions(size_t, size_t,
+                                          const std::function<bool()>&,
+                                          SymbolFunctionCatalog& result) {
+        result = {};
+        return true;
+    }
 };
 
 using SymbolServiceBackendFactory =
@@ -106,7 +140,15 @@ public:
                                     bool detailed = false);
     SymbolLookupState lookupName(const std::string& name, uint64_t& address);
 
+    // Queue one bounded function-symbol enumeration for the active static
+    // binary. Repeated requests coalesce. The immutable result is read through
+    // staticFunctionCatalog(); neither call invokes DbgHelp on the caller.
+    SymbolCatalogState requestStaticFunctionCatalog();
+    SymbolCatalogState staticFunctionCatalog(
+        std::shared_ptr<const SymbolFunctionCatalog>& result) const;
+
     SymbolServiceStats stats() const;
+    SymbolServiceIdentityStamp identityStamp() const;
     void cancelAndWaitIdle();
 
 private:

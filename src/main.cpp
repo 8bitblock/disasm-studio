@@ -24,6 +24,7 @@
 #include <string>
 #include <tchar.h>
 #include <utility>
+#include <vector>
 
 // --- Direct3D 11 globals -----------------------------------------------------
 static ID3D11Device*           g_pd3dDevice          = nullptr;
@@ -103,10 +104,19 @@ static std::wstring WideFromUtf8(const std::string& text) {
 }
 
 static int RunApplication(HINSTANCE hInstance) {
-    std::string startupPath;
+    std::vector<std::string> startupPaths;
+    size_t omittedStartupPaths = 0;
     int argc = 0;
     if (wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc)) {
-        if (argc >= 2) startupPath = Utf8FromWide(argv[1]);
+        for (int i = 1; i < argc; ++i) {
+            if (startupPaths.size() == ds::DocumentManager::kMaxDocuments) {
+                ++omittedStartupPaths;
+                continue;
+            }
+            auto path = Utf8FromWide(argv[i]);
+            if (path.empty()) ++omittedStartupPaths;
+            else startupPaths.push_back(std::move(path));
+        }
         ::LocalFree(argv);
     }
 
@@ -208,10 +218,12 @@ static int RunApplication(HINSTANCE hInstance) {
     // UI + mono faces, with the Segoe MDL2 icon font merged in (see Fonts.cpp).
     ds::ui::LoadFonts(ds::theme::UiScale());
 
-    // The constructor applies the saved theme and, when supplied, opens the
-    // command-line file through AppContext::loadBinaryPath.
-    ds::App app(std::move(startupPath));
+    // The shell stages all supplied files through its bounded asynchronous
+    // loader and the existing loss-preventing document transition barrier.
+    ds::App app;
+    app.queueOpenFiles(std::move(startupPaths), omittedStartupPaths);
     g_App = &app;
+    ::DragAcceptFiles(hwnd, TRUE);
 
     bool running = true;
     bool graphicsUnavailable = false;
@@ -522,6 +534,30 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     switch (msg) {
+        case WM_DROPFILES: {
+            const HDROP drop = reinterpret_cast<HDROP>(wParam);
+            struct FinishDrop { HDROP value; ~FinishDrop() { ::DragFinish(value); } } finish{drop};
+            std::vector<std::string> paths;
+            const UINT count = ::DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+            size_t omitted = 0;
+            const UINT take = (std::min)(count,
+                static_cast<UINT>(ds::DocumentManager::kMaxDocuments));
+            omitted = count - take;
+            for (UINT i = 0; i < take; ++i) {
+                const UINT length = ::DragQueryFileW(drop, i, nullptr, 0);
+                if (!length || length >= 32768) { ++omitted; continue; }
+                std::vector<wchar_t> path(length + 1, L'\0');
+                if (::DragQueryFileW(drop, i, path.data(), length + 1) != length) {
+                    ++omitted;
+                    continue;
+                }
+                auto converted = Utf8FromWide(path.data());
+                if (converted.empty()) ++omitted;
+                else paths.push_back(std::move(converted));
+            }
+            if (g_App) g_App->queueOpenFiles(std::move(paths), omitted);
+            return 0;
+        }
         case WM_NCCALCSIZE: {
             // Retain WS_OVERLAPPEDWINDOW (and therefore native snap/system
             // semantics), but give the client the former caption/frame area so

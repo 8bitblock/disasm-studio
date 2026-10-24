@@ -4,9 +4,9 @@
 #include "../Core/BinaryFile.h"
 #include "../Core/CFG.h"
 #include "../Core/FuncAnnotate.h"
+#include "../Core/Decompiler.h"
 #include "../Core/FunctionFilter.h"
 #include "../Core/JumpTableResolver.h"
-#include "../Core/PatchSet.h"
 #include "../Disasm/DisassemblerFactory.h"
 #include "../Disasm/IDisassembler.h"
 #include "../Disasm/JvmDisassembler.h"
@@ -36,7 +36,6 @@ namespace ds {
 struct CortexTab::AsyncState {
     enum class Phase : int {
         Idle,
-        Snapshot,
         Loading,
         Strings,
         Functions,
@@ -56,23 +55,16 @@ struct CortexTab::AsyncState {
 
     struct Request {
         Key key;
-        std::string path;
-        std::string displayName;
-        uint64_t expectedSize = 0;
-        bool mapped = false;
-        bool raw = false;
-        uint64_t imageBase = 0;
-        bool rawEntryExplicit = false;
-        uint64_t rawEntry = 0;
-        std::vector<AnalysisLandmark> landmarks;
-        std::vector<PjPatch> patches;
-        std::vector<size_t> patchSourceIndices;
-        uint64_t patchSourceProjectRevision = 0;
+        BinaryFile image; // owns a COW snapshot of exact current FILE bytes and metadata
         std::vector<PjFunctionOverride> functionOverrides;
         std::vector<PjDataOverride> dataOverrides;
+        TypeRegistry types;
         std::unordered_map<uint64_t, std::string> names;
         std::unordered_map<uint64_t, std::string> algorithmLabels;
-        std::vector<uint8_t> mappedBytes;
+        std::shared_ptr<const std::vector<StrResult>> strings;
+        std::shared_ptr<const std::vector<FuncResult>> functions;
+        std::shared_ptr<const CodeDataMap> codeData;
+        std::shared_ptr<const XrefIndex> xrefs;
         std::shared_ptr<const CrackmeTriageReport> crackmeTriage;
     };
 
@@ -88,6 +80,7 @@ struct CortexTab::AsyncState {
         std::vector<CortexFuncInfo> funcInfo;
         XrefIndex xref;
         CrackmeTriageReport crackmeTriage;
+        BehaviorFactReport behaviorFacts;
         CortexReport report;
     };
 
@@ -102,14 +95,6 @@ struct CortexTab::AsyncState {
     Completion completion;
     bool completionReady = false;
 
-    // A mapped image has no stable path to reload. Its snapshot is therefore
-    // staged in small render-frame slices before the worker starts; no worker
-    // ever borrows active static-document storage.
-    bool staging = false;
-    Request stagedRequest;
-    size_t stagedOffset = 0;
-    size_t stagedPatchIndex = 0;
-    size_t stagedPatchOffset = 0;
     std::string notice;
     std::string error;
 
@@ -207,6 +192,7 @@ uint64_t projectKnowledgeSignature(const ProjectState& project) {
         mixString(item, span.type);
         commit(item);
     }
+    commit(TypeRegistryDigest(project.typeRegistry));
     uint64_t h = xorAcc ^ (sumAcc + (project.names.size() * 0xD6E8FEB86659FD93ull)
                          + (project.algorithmLabels.size() * 0xA0761D6478BD642Full)
                          + (project.functionOverrides.size() * 0xE7037ED1A0B428DBull));
@@ -380,7 +366,6 @@ CortexTab::CortexTab() : async_(std::make_unique<AsyncState>()) {}
 
 CortexTab::~CortexTab() {
     async_->cancel.store(true, std::memory_order_release);
-    async_->staging = false;
     if (async_->worker.joinable()) async_->worker.join();
 }
 
@@ -417,48 +402,9 @@ void CortexTab::AsyncState::run(Request request) {
     };
 
     try {
-        BinaryFile bin;
-        bool loaded = false;
-        BinaryLoadOptions loadOptions;
-        loadOptions.cancelled = [this] { return cancelled(); };
-        if (request.mapped) {
-            if (request.mappedBytes.size() != request.expectedSize)
-                throw std::runtime_error("the live-image snapshot was incomplete");
-            loaded = bin.loadFromMemory(std::move(request.mappedBytes), request.imageBase,
-                                        request.displayName);
-        } else if (request.raw) {
-            loaded = bin.loadRaw(request.path, request.imageBase, loadOptions);
-            if (loaded && request.rawEntryExplicit)
-                loaded = bin.setRawEntryPointVA(request.rawEntry);
-            if (loaded) loaded = bin.setAnalysisLandmarks(std::move(request.landmarks));
-        } else {
-            loaded = bin.load(request.path, loadOptions);
-        }
-        if (!loaded && bin.loadError() == BinaryLoadError::Cancelled) {
-            if (!stopIfCancelled()) {
-                out.cancelled = true;
-                publish(std::move(out));
-            }
-            return;
-        }
-        if (!loaded) throw std::runtime_error("the analysis image could not be loaded");
-        if (!request.mapped &&
-            (bin.bytes().size() != request.expectedSize ||
-             bin.contentHash() != request.key.image.contentHash))
-            throw std::runtime_error("the source file changed after it was opened");
+        BinaryFile bin = std::move(request.image);
+        if (!bin.loaded()) throw std::runtime_error("the analysis snapshot is not loaded");
         if (stopIfCancelled()) return;
-
-        // Recreate the exact in-memory patch state over the pristine disk image.
-        // Application order is load-bearing: later overlapping patches win.
-        if (!request.mapped) {
-            for (const PjPatch& patch : request.patches) {
-                if (stopIfCancelled()) return;
-                if (patch.bytes.empty()) continue;
-                if (bin.writeImage(patch.address, patch.bytes.data(), patch.bytes.size()) !=
-                    patch.bytes.size())
-                    throw std::runtime_error("a saved patch no longer maps into the source image");
-            }
-        }
 
         request.key.decoder = DecoderConfigForImage(bin, request.key.decoder);
         out.key = request.key;
@@ -473,23 +419,35 @@ void CortexTab::AsyncState::run(Request request) {
             AttachGameMakerArchive(*dis, bin.gameMakerArchive());
 
         setPhase(Phase::Strings, bin.bytes().size());
-        out.strings = ScanStringsImage(bin, kDefaultStringScanCap, &progress);
+        out.strings = request.strings ? *request.strings
+            : ScanStringsImage(bin, kDefaultStringScanCap, &progress);
         if (stopIfCancelled()) return;
 
         setPhase(Phase::Functions);
-        const std::vector<uint64_t> functionSeeds =
-            analystSeeds(bin, request.functionOverrides);
-        const FunctionNoreturnDecisionResolver noreturnDecisions =
-            analystNoreturnDecisions(request.functionOverrides);
-        AnalyzeOut functionAnalysis = AnalyzeFunctionsNamed(
-            bin, *dis, out.strings, true, request.key.decoder,
-            [this] { return cancelled(); }, functionSeeds,
-            noreturnDecisions);
-        out.funcs = std::move(functionAnalysis.functions);
         std::shared_ptr<const CodeDataMap> codeData;
-        if (functionAnalysis.codeDataValid)
-            codeData = ApplyCodeDataOverrides(bin, request.dataOverrides,
-                std::make_shared<CodeDataMap>(std::move(functionAnalysis.codeData)));
+        if (request.functions && request.codeData) {
+            // Functions and classification are a paired pass: classification
+            // may recover additional roots, so an incomplete pair is rebuilt.
+            out.funcs = *request.functions;
+            codeData = request.codeData;
+        } else {
+            auto functionSeeds = analystSeeds(bin, request.functionOverrides);
+            for (const auto& binding : request.types.bindings) {
+                size_t available = 0;
+                if (bin.ptrFromVA(binding.functionVA, available) && available)
+                    functionSeeds.push_back(binding.functionVA);
+            }
+            std::sort(functionSeeds.begin(), functionSeeds.end());
+            functionSeeds.erase(std::unique(functionSeeds.begin(), functionSeeds.end()), functionSeeds.end());
+            const auto noreturnDecisions = analystNoreturnDecisions(request.functionOverrides);
+            AnalyzeOut functionAnalysis = AnalyzeFunctionsNamed(
+                bin, *dis, out.strings, true, request.key.decoder,
+                [this] { return cancelled(); }, functionSeeds, noreturnDecisions);
+            out.funcs = std::move(functionAnalysis.functions);
+            if (functionAnalysis.codeDataValid)
+                codeData = ApplyCodeDataOverrides(bin, request.dataOverrides,
+                    std::make_shared<CodeDataMap>(std::move(functionAnalysis.codeData)));
+        }
         if (stopIfCancelled()) return;
         applyFunctionOverrides(bin, request.functionOverrides, out.funcs);
 
@@ -505,29 +463,35 @@ void CortexTab::AsyncState::run(Request request) {
             [this] { return cancelled(); });
         if (xrefPlan.cancelled || stopIfCancelled()) return;
         setPhase(Phase::Xrefs, xrefPlan.decodeBytes);
-        out.xref.classificationApplied = xrefPlan.classificationApplied;
-        out.xref.classificationScopeDigest = xrefPlan.scopeDigest;
-        out.xref.classificationDataBytes = xrefPlan.classifiedDataBytes;
-        out.xref.classificationTruncated = xrefPlan.classificationTruncated;
-        XrefBuildLimits xrefLimits;
-        xrefLimits.cancelled = [this] { return cancelled(); };
-        xrefLimits.immediateTargetMapped = [&bin](uint64_t target) {
-            size_t available = 0;
-            return bin.ptrFromVA(target, available) != nullptr && available != 0;
-        };
-        for (const XrefCodeRange& range : xrefPlan.ranges) {
-            if (stopIfCancelled()) return;
-            size_t available = 0;
-            const uint8_t* bytes = bin.ptrFromVA(range.address, available);
-            if (!bytes) continue;
-            if (!BuildXrefInto(out.xref, bytes, static_cast<size_t>(
-                                  std::min<uint64_t>(available, range.size)),
-                              range.address, *dis, &progress,
-                              [&bin](const Instruction& instruction, uint64_t& target) {
-                                  return bin.resolveInstructionTarget(instruction, target);
-                              }, xrefLimits)) break;
+        if (request.xrefs &&
+            request.xrefs->classificationApplied == xrefPlan.classificationApplied &&
+            request.xrefs->classificationScopeDigest == xrefPlan.scopeDigest) {
+            out.xref = *request.xrefs;
+        } else {
+            out.xref.classificationApplied = xrefPlan.classificationApplied;
+            out.xref.classificationScopeDigest = xrefPlan.scopeDigest;
+            out.xref.classificationDataBytes = xrefPlan.classifiedDataBytes;
+            out.xref.classificationTruncated = xrefPlan.classificationTruncated;
+            XrefBuildLimits xrefLimits;
+            xrefLimits.cancelled = [this] { return cancelled(); };
+            xrefLimits.immediateTargetMapped = [&bin](uint64_t target) {
+                size_t available = 0;
+                return bin.ptrFromVA(target, available) != nullptr && available != 0;
+            };
+            for (const XrefCodeRange& range : xrefPlan.ranges) {
+                if (stopIfCancelled()) return;
+                size_t available = 0;
+                const uint8_t* bytes = bin.ptrFromVA(range.address, available);
+                if (!bytes) continue;
+                if (!BuildXrefInto(out.xref, bytes, static_cast<size_t>(
+                                      std::min<uint64_t>(available, range.size)),
+                                  range.address, *dis, &progress,
+                                  [&bin](const Instruction& instruction, uint64_t& target) {
+                                      return bin.resolveInstructionTarget(instruction, target);
+                                  }, xrefLimits)) break;
+            }
+            FinalizeXrefIndex(out.xref);
         }
-        FinalizeXrefIndex(out.xref);
         if (stopIfCancelled()) return;
 
         setPhase(Phase::Capabilities);
@@ -658,6 +622,13 @@ void CortexTab::AsyncState::run(Request request) {
                 if (ownerFor(source, owner)) addCandidate(owner);
             }
         };
+        std::unordered_set<uint64_t> typedFunctions;
+        for (const auto& binding : request.types.bindings) {
+            typedFunctions.insert(binding.functionVA);
+            addCandidate(binding.functionVA);
+        }
+        for (const auto& application : request.types.applications)
+            addReferenceOwners(application.address, true);
         for (const CrackmeTriageCorrelation& correlation : out.crackmeTriage.correlations)
             if (correlation.functionAddressValid) addCandidate(correlation.functionAddress);
         for (const CrackmeTriageEndpoint& endpoint : out.crackmeTriage.endpoints)
@@ -732,15 +703,31 @@ void CortexTab::AsyncState::run(Request request) {
             options.looksLikeVtable = [](uint64_t) { return false; };
 
             setPhase(Phase::Annotations, annotationCandidates.size());
+            // Prioritize explicit analyst-bound functions so unrelated network
+            // candidates cannot consume the bounded field-effect budget first.
+            std::vector<const FuncResult*> annotationWork;
+            for (const auto& function : out.funcs)
+                if (annotationCandidates.count(function.address)) annotationWork.push_back(&function);
+            std::stable_sort(annotationWork.begin(), annotationWork.end(), [&](const auto* a, const auto* b) {
+                return typedFunctions.count(a->address) > typedFunctions.count(b->address);
+            });
+            out.behaviorFacts.complete = true;
+            out.behaviorFacts.scope = "Bounded static field analysis: up to 128 candidate functions, 2,000 instructions per function and 4,096 facts; no gameplay was executed.";
+            if (typedFunctions.size() > maxCandidates) out.behaviorFacts.complete = false;
             uint32_t annotated = 0;
-            for (const FuncResult& function : out.funcs) {
-                if (!annotationCandidates.count(function.address)) continue;
+            for (const FuncResult* selectedFunction : annotationWork) {
+                const FuncResult& function = *selectedFunction;
                 if (annotated >= maxCandidates) break;
                 if (stopIfCancelled()) return;
-                if (function.size && function.size < 12) continue;
+                if (function.size && function.size < 12 && request.types.empty()) continue;
                 std::vector<FunctionChunk> owned = function.chunks;
-                if (owned.empty()) owned.push_back({function.address,
-                    function.size ? function.size : 4096u});
+                if (owned.empty()) {
+                    uint64_t length = function.size ? function.size : 4096u;
+                    const auto next = std::upper_bound(out.funcs.begin(), out.funcs.end(), function.address,
+                        [](uint64_t va, const FuncResult& item) { return va < item.address; });
+                    if (next != out.funcs.end()) length = std::min(length, next->address - function.address);
+                    owned.push_back({function.address, static_cast<uint32_t>(length)});
+                }
                 std::stable_sort(owned.begin(), owned.end(),
                     [entry = function.address](const FunctionChunk& a, const FunctionChunk& b) {
                         const bool ae = a.size && entry >= a.address && entry - a.address < a.size;
@@ -765,6 +752,25 @@ void CortexTab::AsyncState::run(Request request) {
                     [&bin](const Instruction& instruction, uint64_t& target) {
                         return bin.resolveInstructionTarget(instruction, target);
                     });
+                if (!request.types.empty()) {
+                    if (out.behaviorFacts.analyzedFunctions < 128 &&
+                        out.behaviorFacts.facts.size() < kMaxBehaviorReportFacts) {
+                        DecompileOptions decompile;
+                        decompile.typeRegistry = &request.types;
+                        decompile.target = DecompileTargetForBinary(bin, request.key.decoder.arch, function.callingConvention);
+                        decompile.nameFor = options.nameFor;
+                        const auto decoded = DecompileWithMap(graph, decompile);
+                        ++out.behaviorFacts.analyzedFunctions;
+                        out.behaviorFacts.complete &= decoded.complete && !function.ownershipTruncated &&
+                            decoded.behaviors.size() < kMaxBehaviorFactsPerFunction;
+                        for (const auto& fact : decoded.behaviors) {
+                            if (out.behaviorFacts.facts.size() == kMaxBehaviorReportFacts) {
+                                out.behaviorFacts.complete = false; break;
+                            }
+                            out.behaviorFacts.facts.push_back(fact);
+                        }
+                    } else out.behaviorFacts.complete = false;
+                }
                 FuncAnnotations annotations = AnnotateFunction(graph, options);
                 CortexFuncInfo info;
                 info.address = function.address;
@@ -867,6 +873,8 @@ void CortexTab::AsyncState::run(Request request) {
                 progress.store(annotated, std::memory_order_relaxed);
             }
         }
+        if (out.behaviorFacts.scope.empty()) out.behaviorFacts.scope =
+            "Named field effects currently require an x86/x64 function and explicit type metadata; no gameplay was executed.";
         if (stopIfCancelled()) return;
 
         if (!request.crackmeTriage) {
@@ -886,6 +894,7 @@ void CortexTab::AsyncState::run(Request request) {
         input.strings = &out.strings;
         input.funcInfo = &out.funcInfo;
         input.crackmeTriage = &out.crackmeTriage;
+        input.behaviorFacts = &out.behaviorFacts;
         out.report = BuildCortexReport(input);
         if (stopIfCancelled()) return;
         out.success = true;
@@ -907,135 +916,72 @@ CortexInput CortexTab::inputFor(AppContext& ctx) {
     in.strings      = &strings_;
     in.funcInfo     = &funcInfo_;
     in.crackmeTriage = &crackmeTriage_;
+    in.behaviorFacts = &behaviorFacts_;
     return in;
 }
 
 
 void CortexTab::analyze(AppContext& ctx) {
-    if (!ctx.staticBinary().loaded() ||
-        async_->running.load(std::memory_order_acquire) ||
-        async_->staging)
-        return;
-
-    // Adopt and join any completion before assigning a replacement std::thread.
+    if (!ctx.staticBinary().loaded() || async_->running.load(std::memory_order_acquire)) return;
+    // Adopt/join before assigning a replacement thread, including a completion
+    // which races with the first running-state observation.
     pumpAnalysis(ctx);
-    if (async_->running.load(std::memory_order_acquire) || async_->staging) return;
-    pumpAnalysis(ctx); // closes the narrow running->finished race before assignment
-
-    async_->error.clear();
-    async_->notice.clear();
-
+    if (async_->running.load(std::memory_order_acquire)) return;
+    pumpAnalysis(ctx);
+    async_->error.clear(); async_->notice.clear();
     AsyncState::Request request;
-    request.key.image = currentCortexIdentity(ctx);
-    request.key.knowledge = projectKnowledgeSignature(ctx.staticProject());
-    request.key.decoder = ctx.staticDecoderConfig();
-    request.path = ctx.staticBinary().path();
-    request.displayName = ctx.staticProject().name.empty()
-                        ? ctx.staticBinary().path() : ctx.staticProject().name;
-    request.expectedSize = ctx.staticBinary().bytes().size();
-    request.mapped = ctx.staticBinary().isMappedImage();
-    request.raw = ctx.staticBinary().format() == BinFormat::Raw;
-    request.imageBase = ctx.staticBinary().imageBase();
-    request.rawEntryExplicit = ctx.staticBinary().rawEntryExplicit();
-    request.rawEntry = request.rawEntryExplicit
-                     ? ctx.staticBinary().entryPointVA() : 0;
-    request.landmarks = ctx.staticBinary().analysisLandmarks();
-    request.names = ctx.staticProject().names;
-    request.algorithmLabels = ctx.staticProject().algorithmLabels;
-    request.functionOverrides = ctx.staticProject().functionOverrides;
-    request.dataOverrides = ctx.staticProject().dataOverrides;
-    const DocumentAnalysisCache& documentCache = ctx.staticAnalysisCache();
-    if (documentCache.matches(ctx.staticBinary(), ctx.staticAnalysis().epoch()))
-        request.crackmeTriage = documentCache.crackmeTriage;
-    uint64_t patchSnapshotBytes = 0;
-    if (!request.mapped) {
-        PjPatchSetPlan patchPlan = BuildPatchSetPlan(
-            ctx.staticProject().patches, ctx.staticProject().patchSets);
-        if (!patchPlan.success) {
-            async_->error = std::string(
-                "Cortex refused the invalid active patch selection: ") +
-                PjPatchSetPlanErrorText(patchPlan.error) + ".";
-            return;
+    try {
+        request.key.image = currentCortexIdentity(ctx);
+        request.key.knowledge = projectKnowledgeSignature(ctx.staticProject());
+        request.key.decoder = ctx.staticDecoderConfig();
+        // BinaryFile's OwnedImage shares immutable bytes and detaches on writes.
+        // This copy owns parser metadata and preserves current patches, mapping,
+        // raw entry/landmarks and captured modules without reopening their path.
+        request.image = ctx.staticBinary();
+        request.names = ctx.staticProject().names;
+        request.algorithmLabels = ctx.staticProject().algorithmLabels;
+        request.functionOverrides = ctx.staticProject().functionOverrides;
+        request.dataOverrides = ctx.staticProject().dataOverrides;
+        request.types = ctx.staticProject().typeRegistry;
+        const auto& cache = ctx.staticAnalysisCache();
+        const uint64_t decoder = AnalysisIsaSignature(request.key.decoder);
+        const auto overrides = ctx.staticProject().analysisOverrides();
+        const uint64_t overrideDigest = DigestAnalysisOverrides(&overrides);
+        if (cache.matches(ctx.staticBinary(), ctx.staticAnalysis().epoch())) {
+            request.strings = cache.strings; // byte-only scan, independent of the decoder
+            if (cache.functionProvenance.matches(decoder, overrideDigest))
+                request.functions = cache.functions;
+            if (cache.codeData && cache.codeData->imageRevision == request.image.imageRevision() &&
+                cache.codeDataProvenance.matches(decoder, overrideDigest))
+                request.codeData = cache.codeData;
+            if (cache.xrefs && cache.xrefProvenance.matches(decoder, overrideDigest) &&
+                (!cache.xrefs->classificationApplied ||
+                 (request.codeData && cache.xrefs->classificationScopeDigest == request.codeData->scopeDigest)))
+                request.xrefs = cache.xrefs;
+            if (cache.triageProvenance.matches(decoder, overrideDigest))
+                request.crackmeTriage = cache.crackmeTriage;
         }
-        request.patchSourceIndices = std::move(patchPlan.activePatchIndices);
-        request.patchSourceProjectRevision = ctx.projectRevision;
-        try {
-            request.patches.reserve(request.patchSourceIndices.size());
-            for (size_t sourceIndex : request.patchSourceIndices) {
-                const PjPatch& source = ctx.staticProject().patches[sourceIndex];
-                if (source.bytes.size() > UINT64_MAX - patchSnapshotBytes) {
-                    async_->error =
-                        "The active patch selection is too large to snapshot safely.";
-                    return;
-                }
-                patchSnapshotBytes += source.bytes.size();
-                PjPatch patch;
-                patch.address = source.address;
-                patch.patchSetId = source.patchSetId;
-                patch.bytes.reserve(source.bytes.size());
-                request.patches.push_back(std::move(patch));
-            }
-        } catch (const std::exception& e) {
-            async_->error = std::string(
-                "Unable to stage the active patch selection: ") + e.what();
-            return;
-        }
-    }
-
-    if (request.mapped) {
-        // reserve() allocates capacity but copies no input bytes. The actual
-        // snapshot advances in bounded slices from pumpAnalysis().
-        try {
-            request.mappedBytes.reserve(ctx.staticBinary().bytes().size());
-        } catch (const std::exception& e) {
-            async_->error = std::string("Unable to stage the live image: ") + e.what();
-            return;
-        }
-        async_->stagedRequest = std::move(request);
-        async_->stagedOffset = 0;
-        async_->stagedPatchIndex = async_->stagedPatchOffset = 0;
-        async_->staging = true;
-        async_->cancel.store(false, std::memory_order_release);
-        async_->setPhase(AsyncState::Phase::Snapshot,
-                         async_->stagedRequest.expectedSize);
-        async_->notice = "Taking an immutable live-image snapshot...";
-        return;
-    }
-
-    if (patchSnapshotBytes) {
-        async_->stagedRequest = std::move(request);
-        async_->stagedOffset = 0;
-        async_->stagedPatchIndex = async_->stagedPatchOffset = 0;
-        async_->staging = true;
-        async_->cancel.store(false, std::memory_order_release);
-        async_->setPhase(AsyncState::Phase::Snapshot, patchSnapshotBytes);
-        async_->notice = "Taking an immutable patch-state snapshot...";
-        return;
-    }
-
-    if (request.path.empty()) {
-        async_->error =
-            "Cortex cannot reload this target safely because it has no source path.";
+        if (request.functions && std::any_of(request.types.bindings.begin(), request.types.bindings.end(),
+                [&](const TypeBinding& binding) {
+                    return std::none_of(request.functions->begin(), request.functions->end(),
+                        [&](const auto& function) { return function.address == binding.functionVA; });
+                })) request.functions.reset();
+    } catch (const std::exception& e) {
+        async_->error = std::string("Unable to snapshot the current document for Cortex: ") + e.what();
         return;
     }
     async_->start(std::move(request));
 }
 
 void CortexTab::cancelAnalysis() {
-    if (async_->staging) {
-        async_->staging = false;
-        async_->stagedRequest = AsyncState::Request{};
-        async_->stagedOffset = 0;
-        async_->stagedPatchIndex = async_->stagedPatchOffset = 0;
-        async_->phase.store(static_cast<int>(AsyncState::Phase::Idle),
-                            std::memory_order_release);
-        async_->notice = "Cortex analysis cancelled.";
-        return;
-    }
     if (async_->running.load(std::memory_order_acquire)) {
         async_->cancel.store(true, std::memory_order_release);
         async_->notice = "Cancelling Cortex analysis...";
     }
+}
+
+bool CortexTab::analysisRunning() const {
+    return async_->running.load(std::memory_order_acquire);
 }
 
 void CortexTab::pumpAnalysis(AppContext& ctx) {
@@ -1044,100 +990,6 @@ void CortexTab::pumpAnalysis(AppContext& ctx) {
                projectKnowledgeSignature(ctx.staticProject()) == key.knowledge &&
                ctx.staticDecoderConfig() == key.decoder;
     };
-
-    if (async_->staging) {
-        ctx.wantContinuousRedraw = true;
-        AsyncState::Request& request = async_->stagedRequest;
-        if (!keyMatches(request.key) ||
-            ctx.staticBinary().isMappedImage() != request.mapped ||
-            ctx.staticBinary().bytes().size() != request.expectedSize) {
-            async_->staging = false;
-            async_->stagedRequest = AsyncState::Request{};
-            async_->stagedOffset = 0;
-            async_->stagedPatchIndex = async_->stagedPatchOffset = 0;
-            async_->phase.store(static_cast<int>(AsyncState::Phase::Idle),
-                                std::memory_order_release);
-            async_->error = "Cortex snapshot stopped because the active target changed.";
-        } else if (request.mapped) {
-            constexpr size_t kSnapshotBytesPerFrame = 4u * 1024u * 1024u;
-            const size_t remaining =
-                ctx.staticBinary().bytes().size() - async_->stagedOffset;
-            const size_t take = std::min(remaining, kSnapshotBytesPerFrame);
-            const uint8_t* begin =
-                ctx.staticBinary().bytes().data() + async_->stagedOffset;
-            request.mappedBytes.insert(request.mappedBytes.end(), begin, begin + take);
-            async_->stagedOffset += take;
-            async_->progress.store(AsyncState::boundedProgressTotal(async_->stagedOffset),
-                                   std::memory_order_relaxed);
-            if (async_->stagedOffset == ctx.staticBinary().bytes().size()) {
-                async_->staging = false;
-                async_->stagedOffset = 0;
-                async_->stagedPatchIndex = async_->stagedPatchOffset = 0;
-                AsyncState::Request complete = std::move(async_->stagedRequest);
-                async_->start(std::move(complete));
-            }
-        } else {
-            constexpr size_t kSnapshotBytesPerFrame = 4u * 1024u * 1024u;
-            size_t budget = kSnapshotBytesPerFrame;
-            bool valid =
-                request.patchSourceProjectRevision == ctx.projectRevision &&
-                request.patchSourceIndices.size() == request.patches.size();
-            while (valid && budget &&
-                   async_->stagedPatchIndex < request.patches.size()) {
-                const size_t destinationIndex = async_->stagedPatchIndex;
-                const size_t sourceIndex =
-                    request.patchSourceIndices[destinationIndex];
-                if (sourceIndex >= ctx.staticProject().patches.size()) {
-                    valid = false;
-                    break;
-                }
-                const PjPatch& source = ctx.staticProject().patches[sourceIndex];
-                PjPatch& destination = request.patches[destinationIndex];
-                valid = source.address == destination.address &&
-                        source.patchSetId == destination.patchSetId &&
-                        destination.bytes.capacity() >= source.bytes.size() &&
-                        async_->stagedPatchOffset <= source.bytes.size();
-                if (!valid) break;
-                const size_t remaining = source.bytes.size() - async_->stagedPatchOffset;
-                if (!remaining) {
-                    ++async_->stagedPatchIndex;
-                    async_->stagedPatchOffset = 0;
-                    continue;
-                }
-                const size_t take = std::min(remaining, budget);
-                const uint8_t* begin = source.bytes.data() + async_->stagedPatchOffset;
-                destination.bytes.insert(destination.bytes.end(), begin, begin + take);
-                async_->stagedPatchOffset += take;
-                async_->stagedOffset += take;
-                budget -= take;
-                if (async_->stagedPatchOffset == source.bytes.size()) {
-                    ++async_->stagedPatchIndex;
-                    async_->stagedPatchOffset = 0;
-                }
-            }
-            if (!valid) {
-                async_->staging = false;
-                async_->stagedRequest = AsyncState::Request{};
-                async_->stagedOffset = 0;
-                async_->stagedPatchIndex = async_->stagedPatchOffset = 0;
-                async_->phase.store(static_cast<int>(AsyncState::Phase::Idle),
-                                    std::memory_order_release);
-                async_->error =
-                    "Cortex patch snapshot stopped because the patch set changed.";
-            } else {
-                async_->progress.store(
-                    AsyncState::boundedProgressTotal(async_->stagedOffset),
-                    std::memory_order_relaxed);
-                if (async_->stagedPatchIndex == request.patches.size()) {
-                    async_->staging = false;
-                    async_->stagedOffset = 0;
-                    async_->stagedPatchIndex = async_->stagedPatchOffset = 0;
-                    AsyncState::Request complete = std::move(async_->stagedRequest);
-                    async_->start(std::move(complete));
-                }
-            }
-        }
-    }
 
     if (async_->running.load(std::memory_order_acquire)) {
         // A target/patch/knowledge change cannot invalidate worker memory (the
@@ -1188,6 +1040,7 @@ void CortexTab::pumpAnalysis(AppContext& ctx) {
     funcInfo_ = std::move(completion.funcInfo);
     xref_ = std::move(completion.xref);
     crackmeTriage_ = std::move(completion.crackmeTriage);
+    behaviorFacts_ = std::move(completion.behaviorFacts);
     rep_ = std::move(completion.report);
     analyzed_ = true;
     analyzedIdentity_ = completion.key.image;
@@ -1197,6 +1050,7 @@ void CortexTab::pumpAnalysis(AppContext& ctx) {
     behSel_ = rep_.behaviors.empty() ? -1 : 0;
     functionRowsDirty_ = true;
     chat_.clear();
+    chatBehaviorLinks_.clear();
     async_->notice = "Cortex analysis complete.";
     async_->error.clear();
 }
@@ -1207,8 +1061,10 @@ void CortexTab::ask(AppContext& ctx, const std::string& q) {
     const std::string question = q.substr(first, q.find_last_not_of(" \t\r\n") - first + 1);
     std::string a = AskCortex(rep_, inputFor(ctx), question);
     // Keep long sessions bounded without dropping the newest answer.
-    if (chat_.size() >= 64) chat_.erase(chat_.begin());
+    chatBehaviorLinks_.resize(chat_.size());
+    if (chat_.size() >= 64) { chat_.erase(chat_.begin()); chatBehaviorLinks_.erase(chatBehaviorLinks_.begin()); }
     chat_.emplace_back(question, std::move(a));
+    chatBehaviorLinks_.push_back(MatchCortexBehaviorQuestion(behaviorFacts_, question));
     scrollChat_ = true;
 }
 
@@ -1249,7 +1105,7 @@ void CortexTab::renderBehaviors(AppContext& ctx) {
             }
             if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
                 !behavior.addresses.empty())
-                ctx.gotoAddress(behavior.addresses.front());
+                ctx.gotoAddress(ds::ImageVA{behavior.addresses.front()});
             ui::ItemTooltip(behavior.explanation.c_str());
             ImGui::SetCursorPos(titlePos);
             ImGui::TextUnformatted(behavior.title.c_str());
@@ -1307,7 +1163,7 @@ void CortexTab::renderBehaviors(AppContext& ctx) {
                           static_cast<unsigned long long>(selected.addresses[i]));
             if (i) ui::SameLineIfFits(ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f);
             ImGui::PushID(static_cast<int>(i));
-            if (ImGui::SmallButton(label)) ctx.gotoAddress(selected.addresses[i]);
+            if (ImGui::SmallButton(label)) ctx.gotoAddress(ds::ImageVA{selected.addresses[i]});
             ui::ItemTooltip("Open this static FILE location in Binary View.");
             ImGui::PopID();
         }
@@ -1371,7 +1227,7 @@ void CortexTab::renderFunctions(AppContext& ctx) {
             ImGui::TableSetColumnIndex(0);
             const ImVec2 namePos = ImGui::GetCursorPos();
             if (ImGui::Selectable("##cx_function_row", false, ImGuiSelectableFlags_SpanAllColumns))
-                ctx.gotoAddress(function.address); // FILE VA zero is valid.
+                ctx.gotoAddress(ds::ImageVA{function.address}); // FILE VA zero is valid.
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
                 ImGui::BeginTooltip();
                 ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 420.0f * scale);
@@ -1385,7 +1241,7 @@ void CortexTab::renderFunctions(AppContext& ctx) {
                 ImGui::EndTooltip();
             }
             if (ImGui::BeginPopupContextItem("cx_function_actions")) {
-                if (ImGui::MenuItem("Open FILE location")) ctx.gotoAddress(function.address);
+                if (ImGui::MenuItem("Open FILE location")) ctx.gotoAddress(ds::ImageVA{function.address});
                 if (ImGui::MenuItem("Copy FILE address")) {
                     char address[40];
                     std::snprintf(address, sizeof(address), "FILE:0x%llX",
@@ -1439,6 +1295,16 @@ void CortexTab::renderQuestions(AppContext& ctx) {
             }
             ImGui::EndPopup();
         }
+        if (i < chatBehaviorLinks_.size()) for (const size_t index : chatBehaviorLinks_[i]) {
+            if (index >= behaviorFacts_.facts.size()) continue;
+            const auto& fact = behaviorFacts_.facts[index];
+            ImGui::PushID(static_cast<int>(index));
+            char target[64];
+            std::snprintf(target, sizeof(target), "Show FILE:0x%llX", static_cast<unsigned long long>(fact.instructionVA));
+            if (ImGui::SmallButton(target)) ctx.gotoAddress(ImageVA{fact.instructionVA});
+            ui::ItemTooltip(BehaviorSummary(fact).c_str());
+            ImGui::PopID();
+        }
         ImGui::Spacing();
         if (i + 1 < chat_.size()) ImGui::Separator();
         ImGui::PopID();
@@ -1461,19 +1327,20 @@ void CortexTab::renderQuestions(AppContext& ctx) {
             {"Persistent access", "how is valid user access remembered for the next launch?"},
             {"Packing", "is it packed?"},
             {"Notable strings", "show notable strings"},
+            {"Named field changes", "show field changes"},
             {"Entry point", "where is the entry point?"},
         };
         for (const Topic& topic : topics)
             if (ImGui::MenuItem(topic.label)) ask(ctx, topic.question);
         if (!chat_.empty() && !clearFits) {
             ImGui::Separator();
-            if (ImGui::MenuItem("Clear history")) { chat_.clear(); scrollChat_ = false; }
+            if (ImGui::MenuItem("Clear history")) { chat_.clear(); chatBehaviorLinks_.clear(); scrollChat_ = false; }
         }
         ImGui::EndPopup();
     }
     if (!chat_.empty() && clearFits) {
         ImGui::SameLine();
-        if (ImGui::Button("Clear history")) { chat_.clear(); scrollChat_ = false; }
+        if (ImGui::Button("Clear history")) { chat_.clear(); chatBehaviorLinks_.clear(); scrollChat_ = false; }
         ui::ItemTooltip("Clear this report's question history. Cortex retains the most recent 64 questions.");
     }
     const float askW = std::max(56.0f * scale,
@@ -1511,11 +1378,13 @@ void CortexTab::render(AppContext& ctx) {
         funcInfo_.clear();
         xref_.clear();
         crackmeTriage_ = {};
+        behaviorFacts_ = {};
         rep_ = {};
         analyzed_ = false;
         analyzedIdentity_ = {};
         behSel_ = -1;
         chat_.clear();
+        chatBehaviorLinks_.clear();
         input_[0] = '\0';
         functionFilter_[0] = '\0';
         functionRows_.clear();
@@ -1542,7 +1411,7 @@ void CortexTab::render(AppContext& ctx) {
          analyzedArch_ != ctx.staticArch()))
         analyzed_ = false;
 
-    bool busy = async_->staging || async_->running.load(std::memory_order_acquire);
+    bool busy = analysisRunning();
     if (busy) {
         if (ui::ToolbarIconButton(DS_ICON_STOP, "Cancel", "Cancel Cortex analysis"))
             cancelAnalysis();
@@ -1550,7 +1419,7 @@ void CortexTab::render(AppContext& ctx) {
                    analyzed_ ? "Re-analyze###tbib_Re-analyze" : "Analyze###tbib_Analyze", theme::col::accent(),
                    "Read the binary on a background worker and reason over it")) {
         analyze(ctx);
-        busy = async_->staging || async_->running.load(std::memory_order_acquire);
+        busy = analysisRunning();
     }
     if (analyzed_) {
         ui::SameLineIfFits(100.0f * scale);
@@ -1573,8 +1442,7 @@ void CortexTab::render(AppContext& ctx) {
             async_->phase.load(std::memory_order_acquire));
         const char* phaseText = "working";
         switch (phase) {
-            case AsyncState::Phase::Snapshot:     phaseText = "snapshotting image"; break;
-            case AsyncState::Phase::Loading:      phaseText = "loading private image"; break;
+            case AsyncState::Phase::Loading:      phaseText = "preparing current image"; break;
             case AsyncState::Phase::Strings:      phaseText = "scanning strings"; break;
             case AsyncState::Phase::Functions:    phaseText = "discovering functions"; break;
             case AsyncState::Phase::Xrefs:        phaseText = "building xrefs"; break;

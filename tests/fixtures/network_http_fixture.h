@@ -12,6 +12,7 @@
 #include <wininet.h>
 
 #include <cstdint>
+#include <atomic>
 #include <cstring>
 #include <string>
 
@@ -22,17 +23,58 @@ struct LocalHttpPeer {
     const char* expectedRequest = nullptr;
     const char* expectedBody = nullptr;
     const char* responseBody = nullptr;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> accepted{false}; // lets cancellation fixtures await the recv phase
 };
+
+inline bool WaitLocalHttpSocket(LocalHttpPeer& state, SOCKET socket,
+                                bool writable, ULONGLONG deadline) {
+    while (!state.cancelled.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
+        fd_set ready;
+        FD_ZERO(&ready); FD_SET(socket, &ready);
+        timeval poll{0, 50000};
+        const int result = select(0, writable ? nullptr : &ready,
+                                   writable ? &ready : nullptr, nullptr, &poll);
+        if (result == SOCKET_ERROR) return false;
+        if (result > 0) return !state.cancelled.load(std::memory_order_acquire);
+    }
+    return false;
+}
+
+inline DWORD JoinLocalHttpPeer(LocalHttpPeer& state, HANDLE worker) {
+    state.cancelled.store(true, std::memory_order_release);
+    // The worker uses nonblocking sockets and bounded cancellation polls. Join
+    // before its stack-owned state or listener can disappear, on failure too.
+    const DWORD joined = WaitForSingleObject(worker, INFINITE);
+    DWORD result = 99;
+    if (joined == WAIT_OBJECT_0) (void)GetExitCodeThread(worker, &result);
+    CloseHandle(worker);
+    closesocket(state.listener);
+    return result;
+}
 
 inline DWORD WINAPI LocalHttpReplyWorker(void* parameter) {
     auto* peerState = static_cast<LocalHttpPeer*>(parameter);
-    const SOCKET peer = accept(peerState->listener, nullptr, nullptr);
+    const ULONGLONG deadline = GetTickCount64() + 30000;
+    SOCKET peer = INVALID_SOCKET;
+    while (WaitLocalHttpSocket(*peerState, peerState->listener, false, deadline)) {
+        peer = accept(peerState->listener, nullptr, nullptr);
+        if (peer != INVALID_SOCKET || WSAGetLastError() != WSAEWOULDBLOCK) break;
+    }
     if (peer == INVALID_SOCKET) return 1;
+    u_long nonblocking = 1;
+    if (ioctlsocket(peer, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+        closesocket(peer);
+        return 1;
+    }
+    peerState->accepted.store(true, std::memory_order_release);
 
     std::string request;
     char chunk[1024]{};
     while (request.size() < 16u * 1024u) {
+        if (!WaitLocalHttpSocket(*peerState, peer, false, deadline)) break;
         const int received = recv(peer, chunk, static_cast<int>(sizeof(chunk)), 0);
+        if (received == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
         if (received <= 0) break;
         request.append(chunk, chunk + received);
         if (request.find("\r\n\r\n") != std::string::npos &&
@@ -47,8 +89,10 @@ inline DWORD WINAPI LocalHttpReplyWorker(void* parameter) {
         std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
     size_t sent = 0;
     while (sent < response.size()) {
+        if (!WaitLocalHttpSocket(*peerState, peer, true, deadline)) break;
         const int wrote = send(peer, response.data() + sent,
                                static_cast<int>(response.size() - sent), 0);
+        if (wrote == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
         if (wrote <= 0) break;
         sent += static_cast<size_t>(wrote);
     }
@@ -147,6 +191,11 @@ inline bool RunLocalWinHttpExchange() {
         closesocket(peerState.listener);
         return false;
     }
+    u_long nonblocking = 1;
+    if (ioctlsocket(peerState.listener, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+        closesocket(peerState.listener);
+        return false;
+    }
     HANDLE worker = CreateThread(nullptr, 0, LocalHttpReplyWorker, &peerState, 0, nullptr);
     if (!worker) {
         closesocket(peerState.listener);
@@ -156,6 +205,7 @@ inline bool RunLocalWinHttpExchange() {
     HINTERNET session = WinHttpOpen(L"DisasmStudioNetworkFixture/1.0",
         WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS, 0);
+    if (session) WinHttpSetTimeouts(session, 10000, 10000, 10000, 10000);
     HINTERNET connection = session ? WinHttpConnect(session, L"127.0.0.1",
         static_cast<INTERNET_PORT>(ntohs(local.sin_port)), 0) : nullptr;
     HINTERNET request = connection ? WinHttpOpenRequest(connection, L"POST",
@@ -188,11 +238,7 @@ inline bool RunLocalWinHttpExchange() {
     if (request) WinHttpCloseHandle(request);
     if (connection) WinHttpCloseHandle(connection);
     if (session) WinHttpCloseHandle(session);
-    WaitForSingleObject(worker, 5000);
-    DWORD workerResult = 99;
-    (void)GetExitCodeThread(worker, &workerResult);
-    CloseHandle(worker);
-    closesocket(peerState.listener);
+    const DWORD workerResult = JoinLocalHttpPeer(peerState, worker);
     return httpOk && workerResult == 0 && responseBody == "hosted-http-reply:accepted";
 }
 
@@ -218,6 +264,11 @@ inline bool RunLocalWinInetExchange() {
         closesocket(peerState.listener);
         return false;
     }
+    u_long nonblocking = 1;
+    if (ioctlsocket(peerState.listener, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+        closesocket(peerState.listener);
+        return false;
+    }
     HANDLE worker = CreateThread(nullptr, 0, LocalHttpReplyWorker, &peerState, 0, nullptr);
     if (!worker) {
         closesocket(peerState.listener);
@@ -226,6 +277,12 @@ inline bool RunLocalWinInetExchange() {
 
     HINTERNET session = InternetOpenW(L"DisasmStudioNetworkFixture/1.0",
         INTERNET_OPEN_TYPE_DIRECT, nullptr, nullptr, 0);
+    DWORD timeout = 10000;
+    if (session) {
+        InternetSetOptionW(session, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
+        InternetSetOptionW(session, INTERNET_OPTION_SEND_TIMEOUT, &timeout, sizeof(timeout));
+        InternetSetOptionW(session, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
+    }
     HINTERNET connection = session ? InternetConnectW(session, L"127.0.0.1",
         static_cast<INTERNET_PORT>(ntohs(local.sin_port)), nullptr, nullptr,
         INTERNET_SERVICE_HTTP, 0, 0) : nullptr;
@@ -257,11 +314,7 @@ inline bool RunLocalWinInetExchange() {
     if (request) InternetCloseHandle(request);
     if (connection) InternetCloseHandle(connection);
     if (session) InternetCloseHandle(session);
-    WaitForSingleObject(worker, 5000);
-    DWORD workerResult = 99;
-    (void)GetExitCodeThread(worker, &workerResult);
-    CloseHandle(worker);
-    closesocket(peerState.listener);
+    const DWORD workerResult = JoinLocalHttpPeer(peerState, worker);
     return httpOk && workerResult == 0 &&
            responseBody == "hosted-wininet-reply:accepted";
 }

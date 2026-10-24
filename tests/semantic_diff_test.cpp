@@ -121,6 +121,29 @@ void relocatedSectionsAreSemanticEquals() {
     assert(main->hunks.empty());
 }
 
+void addressWidthSurvivesProjectionAndRelocationMasking() {
+    Instruction decoded;decoded.mnemonic="lea";decoded.length=4;
+    TypedOperand operand;operand.kind=OperandKind::Memory;operand.baseRegister="rcx";
+    operand.displacementValid=true;operand.displacement=123;operand.addressWidthBits=64;
+    decoded.typedOperands={operand};
+    auto projected=MakeSemanticInstruction(decoded);
+    assert(projected.operands.size()==1 && projected.operands[0].addressWidthBits==64);
+    projected.operands[0].valueIsRelocation=true;
+    SemanticImage left,right;left.arch=right.arch=Arch::X64;
+    left.functions.push_back(linear(0x1000,"same",{projected,op(0x1004,"ret",FlowKind::Return)},true));
+    right=left;right.functions[0].instructions[0].operands[0].addressWidthBits=32;
+    const auto different=ComputeSemanticDiff(left,right);
+    assert(different.complete && different.matched.size()==1);
+    assert(different.matched[0].leftSemanticHash!=different.matched[0].rightSemanticHash);
+    assert(!different.matched[0].hunks.empty());
+    right.functions[0].instructions[0].operands[0].addressWidthBits=64;
+    right.functions[0].instructions[0].operands[0].displacement=456;
+    const auto relocation=ComputeSemanticDiff(left,right);
+    assert(relocation.complete && relocation.matched.size()==1);
+    assert(relocation.matched[0].leftSemanticHash==relocation.matched[0].rightSemanticHash);
+    assert(relocation.matched[0].hunks.empty());
+}
+
 void renamedFunctionsYieldOnlyExplicitProposals() {
     SemanticImage left, right;
     left.arch = right.arch = Arch::X64;
@@ -391,6 +414,7 @@ void cancellationBoundsAndWorkerAreExplicit() {
 int main() {
     relocatedSectionsAreSemanticEquals();
     renamedFunctionsYieldOnlyExplicitProposals();
+    addressWidthSurvivesProjectionAndRelocationMasking();
     insertedFunctionIsReported();
     reorderedBlocksStillMatch();
     constantOnlyChangeFallsBackToCfgAndProducesAHunk();

@@ -1,5 +1,7 @@
 # String action tracing
 
+The same window now includes a general [behavior investigation](BEHAVIOR_INVESTIGATION.md): start from a string or decoded x86/x64 instruction, inspect state reads/calls/input setup/conditions, prepare checked breakpoints and patch drafts, and send bounded original AOB context to Sig Scanner. The original value-change candidates described below remain available under **Value changes**.
+
 In Binary View's **Strings** navigator, find a message such as `added!`, right-click it, and choose **Trace related value changes**. The nonmodal trace window shows ranked candidate instructions, a heuristic function-name hint, and clickable evidence paths. Select a candidate and use **Show instruction**, **Show function**, or **Open Live Assembly**.
 
 FILE strings use the current analyzed image. LIVE strings require an exact mapping to that image; an unmatched heap string or a different module gives an explanation and retains the existing **Find references (where used)** route. Results describe FILE analysis even when started from a LIVE string. Opening an instruction in Live Assembly requires a fresh matching debugger/module identity. Neither tracing nor following its links executes, patches, or places breakpoints in the target.

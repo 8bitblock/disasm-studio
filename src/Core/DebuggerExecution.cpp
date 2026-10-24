@@ -4,6 +4,7 @@
 #include "DbgHelpLock.h"
 #include "StepLogic.h"
 #include "DebuggerExecutionPolicy.h"
+#include "DebuggerStepSuspension.h"
 #include "../Disasm/IDisassembler.h"
 #include <windows.h>
 #include <dbghelp.h>
@@ -16,14 +17,118 @@
 #include <limits>
 
 namespace ds {
-namespace {
-bool nativeThreadHasExited(void* raw) {
+// A peer can have queued INT3 before its exclusive-step suspension was acquired.
+// Rewind that proved event while retaining its count; it will hit the still-owned
+// trap after the original step finishes. Do not capture/disarm/count it twice.
+std::optional<bool> Debugger::deferSuspendedBreakpointPeer(uint32_t tid, uint64_t address,
+    bool firstChance, const debugger_detail::BreakpointStepOff& stepOff,
+    const debugger_detail::StepSuspensionOwner& suspensions) {
+    using Owner=debugger_detail::BreakpointRearmOwner;
+    if(!firstChance || address==UINT64_MAX || !stepOff || stepOff.recoveryRequired() ||
+       !suspensions.owns(stepOff.plan().thread))return std::nullopt;
+    DebugThreadIdentity peer;
+    uint8_t expected=0;
+    bool known=false;
+    {
+        std::lock_guard lock(mtx_);
+        const DebugTargetIdentity target{pid_,sessionGeneration_};
+        const auto current=[&](DebugThreadIdentity identity) {
+            return identity.target.pid==target.pid && identity.target.sessionGeneration==target.sessionGeneration &&
+                std::any_of(threadHandles_.begin(),threadHandles_.end(),
+                [&](const auto& entry){return entry.first==identity.tid && entry.incarnation==identity.incarnation;});
+        };
+        if(!current(stepOff.plan().thread))return std::nullopt;
+        const auto found=std::find_if(threadHandles_.begin(),threadHandles_.end(),
+            [&](const auto& entry){return entry.first==tid;});
+        if(found==threadHandles_.end())return std::nullopt;
+        peer={target,tid,found->incarnation};
+        if(!peer.valid() || stepOff.matchesThread(peer) || !suspensions.count(peer))return std::nullopt;
+        const auto inspect=[&](const auto& sites,Owner owner) {
+            const auto site=sites.find(address);
+            if(site==sites.end() || site->second.orig==0xCC)return false;
+            if(site->second.armed){expected=0xCC;return true;}
+            if(stepOff.at(address,owner)){expected=site->second.orig;return true;}
+            return false;
+        };
+        const auto user=bps_.find(address);
+        const bool userCurrent=user!=bps_.end() && user->second.originalKnown && !user->second.mappingRetired &&
+            softwareBreakpointBindingCurrentLocked(user->second.binding);
+        known=(userCurrent && inspect(bps_,Owner::User)) || inspect(networkProbeBps_,Owner::NetworkProbe) ||
+            inspect(networkReturnBps_,Owner::NetworkReturn) || inspect(authorizationBps_,Owner::Authorization) ||
+            inspect(authorizationReturnBps_,Owner::AuthorizationReturn);
+    }
+    if(!known)return std::nullopt;
+    const auto thread=threads_.find(tid);
+    Registers observed{};uint8_t actual=0;
+    if(thread==threads_.end() || !ctxReadFull(thread->second,observed) || observed.rip!=address+1 ||
+       !readByteRPM(static_cast<HANDLE>(hProcess_),address,actual) || actual!=expected) {
+        recordExecutionFailure("Queued breakpoint peer could not prove its suspended replay; target remains paused");
+        return false;
+    }
+    if(!ctxSetRip(thread->second,address))return false;
+    return true;
+}
+
+debugger_detail::ThreadSuspendAttempt suspendThreadExact(void* raw) {
+    using NativeSuspend = LONG (NTAPI*)(HANDLE, PULONG);
+    using StatusToError = ULONG (WINAPI*)(LONG);
+    static const auto native = reinterpret_cast<NativeSuspend>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendThread"));
+    static const auto translate = reinterpret_cast<StatusToError>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
+    auto result = debugger_detail::TrySuspendThread(native != nullptr,
+        [&](uint32_t& previous) -> int32_t {
+            ULONG count = 0;
+            const LONG status = native(static_cast<HANDLE>(raw), &count);
+            previous = count;
+            return status;
+        },
+        [&](uint32_t& previous, uint32_t& error) {
+            const DWORD count = SuspendThread(static_cast<HANDLE>(raw));
+            if (count == DWORD(-1)) { error = GetLastError(); return false; }
+            previous = count;
+            return true;
+        });
+    if (result.state == debugger_detail::ThreadSuspendState::Failed && result.nativeStatusValid)
+        result.error = translate ? translate(static_cast<LONG>(result.nativeStatus)) : ERROR_GEN_FAILURE;
+    return result;
+}
+
+bool exactThreadHasExited(void* raw, uint32_t tid) {
     const HANDLE handle = static_cast<HANDLE>(raw);
     if (!handle) return false;
-    if (WaitForSingleObject(handle, 0) == WAIT_OBJECT_0) return true;
+    const DWORD wait = WaitForSingleObject(handle, 0);
+    if (wait == WAIT_OBJECT_0) return true;
     DWORD status = STILL_ACTIVE;
-    return GetExitCodeThread(handle, &status) && status != STILL_ACTIVE;
-}
+    const bool queried = GetExitCodeThread(handle, &status) != FALSE;
+    if (queried && status != STILL_ACTIVE) return true;
+    if (wait == WAIT_TIMEOUT && queried) return false;
+
+    // CREATE_THREAD_DEBUG_INFO guarantees context and suspend rights, not the
+    // query/synchronize rights these exit probes require. Reopen only for read
+    // access and prove it is the exact retained kernel object: an exited TID
+    // alone cannot authorize retiring a recycled thread's suspension/repair.
+    using CompareHandles = BOOL (WINAPI*)(HANDLE, HANDLE);
+    static const auto compare = []() -> CompareHandles {
+        auto module = GetModuleHandleW(L"kernelbase.dll");
+        auto result = module ? GetProcAddress(module, "CompareObjectHandles") : nullptr;
+        if (!result) {
+            module = GetModuleHandleW(L"kernel32.dll");
+            result = module ? GetProcAddress(module, "CompareObjectHandles") : nullptr;
+        }
+        return reinterpret_cast<CompareHandles>(result);
+    }();
+    if (!tid || !compare) return false;
+    const HANDLE query = OpenThread(SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    if (!query) return false;
+    bool exited = false;
+    if (compare(handle, query)) {
+        status = STILL_ACTIVE;
+        exited = WaitForSingleObject(query, 0) == WAIT_OBJECT_0 ||
+            (GetExitCodeThread(query, &status) && status != STILL_ACTIVE);
+    }
+    CloseHandle(query);
+    return exited;
 }
 
 static constexpr uint32_t TRAP_FLAG = 0x100;
@@ -34,18 +139,22 @@ static constexpr uint32_t TRAP_FLAG = 0x100;
 // the engine (stepping, conditions, UI) is arch-agnostic.
 
 bool Debugger::ctxReadFull(void* hThread, Registers& out) {
+    return ctxReadFullForBitness(hThread, isWow64_.load(), out);
+}
+
+bool Debugger::ctxReadFullForBitness(void* hThread, bool is32, Registers& out) {
     out = Registers{};
-    if (isWow64_.load()) {
+    if (is32) {
         WOW64_CONTEXT c{}; c.ContextFlags = WOW64_CONTEXT_FULL;
         if (!Wow64GetThreadContext((HANDLE)hThread, &c)) return false;
-        out.rip = c.Eip; out.rsp = c.Esp; out.rbp = c.Ebp; out.rflags = c.EFlags;
+        out.rip = c.Eip; out.rsp = c.Esp; out.rbp = c.Ebp; out.rflags = debugger_detail::CanonicalContextFlags(c.EFlags);
         out.rax = c.Eax; out.rbx = c.Ebx; out.rcx = c.Ecx; out.rdx = c.Edx;
         out.rsi = c.Esi; out.rdi = c.Edi;   // r8-r15 don't exist in 32-bit mode
         return true;
     }
     CONTEXT c{}; c.ContextFlags = CONTEXT_FULL;
     if (!GetThreadContext((HANDLE)hThread, &c)) return false;
-    out.rip = c.Rip; out.rsp = c.Rsp; out.rbp = c.Rbp; out.rflags = c.EFlags;
+    out.rip = c.Rip; out.rsp = c.Rsp; out.rbp = c.Rbp; out.rflags = debugger_detail::CanonicalContextFlags(c.EFlags);
     out.rax = c.Rax; out.rbx = c.Rbx; out.rcx = c.Rcx; out.rdx = c.Rdx;
     out.rsi = c.Rsi; out.rdi = c.Rdi;
     out.r8  = c.R8;  out.r9  = c.R9;  out.r10 = c.R10; out.r11 = c.R11;
@@ -120,7 +229,7 @@ bool Debugger::retryPendingInstructionRewinds() {
     bool complete = true;
     for (const auto& [tid, rewind] : pending) {
         const auto owner = threads_.find(tid);
-        if (owner == threads_.end() || owner->second != rewind.thread || nativeThreadHasExited(rewind.thread)) {
+        if (owner == threads_.end() || owner->second != rewind.thread || exactThreadHasExited(rewind.thread, tid)) {
             // An exited thread's old handle/address grants no authority over a
             // replacement thread or a recycled native handle.
             std::lock_guard lock(mtx_);
@@ -136,17 +245,20 @@ void Debugger::recordExecutionFailure(std::string error) {
     if (executionFailure_.empty()) executionFailure_ = std::move(error);
     std::lock_guard lock(mtx_);
     mutationError_ = executionFailure_;
+    commandJournal_.fail(activeExecutionCommand_, DebugCommandError::ExecutionFailed, executionFailure_);
+    // A queued operation did not cause this failure and never reached native
+    // dispatch. Retire its permission without attributing target repair to it.
+    commandJournal_.complete(pendingCommand_.commandId, DebugCommandOutcome::Interrupted,
+        DebugCommandError::ExecutionFailed, {}, "native owner failure retired the queued command");
     finishExecutionHistoryLocked(executionFailure_);
     lastEvent_ = executionFailure_;
     ++mutationErrorRevision_;
+    if (checkedRunTo_.state == CheckedRunToState::Pending)
+        transitionCheckedRunToLocked(CheckedRunToState::Failed, executionFailure_);
     // The queued command was authorized before this failure was visible. It
     // must not silently become permission to resume a failed mutation. Detach
     // keeps its lifecycle priority; a new explicit command can retry afterward.
     if (pendingCommand_.command != Cmd::None && pendingCommand_.command != Cmd::Detach) {
-        if (pendingCommand_.checkedRunToToken &&
-            checkedRunTo_.requestToken == pendingCommand_.checkedRunToToken &&
-            checkedRunTo_.state == CheckedRunToState::Pending)
-            transitionCheckedRunToLocked(CheckedRunToState::Failed, executionFailure_);
         pendingCommand_ = {};
     }
 }
@@ -158,7 +270,7 @@ bool Debugger::updateControlFlag(uint32_t tid, uint32_t mask, bool on, const cha
         return false;
     }
     const HANDLE handle = static_cast<HANDLE>(thread->second);
-    if (nativeThreadHasExited(thread->second)) {
+    if (exactThreadHasExited(thread->second, tid)) {
         pendingControlFlagRepairs_.erase((uint64_t{tid} << 32) | mask);
         return true;
     }
@@ -196,7 +308,7 @@ bool Debugger::updateControlFlag(uint32_t tid, uint32_t mask, bool on, const cha
         pendingControlFlagRepairs_.erase(repairKey);
         return true;
     }
-    if (nativeThreadHasExited(thread->second)) {
+    if (exactThreadHasExited(thread->second, tid)) {
         pendingControlFlagRepairs_.erase(repairKey);
         return true;
     }
@@ -216,7 +328,7 @@ bool Debugger::retryPendingControlFlags() {
     for (const auto& repair : repairs) {
         const auto owner = threads_.find(repair.tid);
         if (owner == threads_.end() || owner->second != repair.thread ||
-            nativeThreadHasExited(repair.thread)) {
+            exactThreadHasExited(repair.thread, repair.tid)) {
             pendingControlFlagRepairs_.erase((uint64_t{repair.tid} << 32) | repair.mask);
             continue;
         }
@@ -227,119 +339,29 @@ bool Debugger::retryPendingControlFlags() {
 }
 
 bool Debugger::setTrapFlag(uint32_t tid, bool on) {
-    return updateControlFlag(tid, TRAP_FLAG, on, on ? "enable single step" : "disable single step");
+    const bool applied = updateControlFlag(tid, TRAP_FLAG, on, on ? "enable single step" : "disable single step");
+    if (applied && on) captureMemoryAccessStep(tid);
+    else if (memoryAccessStep_.tid == tid) memoryAccessStep_ = {};
+    return applied;
 }
 
 bool Debugger::setResumeFlag(uint32_t tid) {
     return updateControlFlag(tid, 0x10000, true, "resume hardware execution breakpoint");
 }
 
-// Program DR0-DR3 + DR7 on one thread from the current hwSlots_ table.
-bool Debugger::applyHwToThread(void* hThread) {
-    DWORD64 dr7 = 0;
-    DWORD64 addrs[4] = {0, 0, 0, 0};
-    for (int i = 0; i < 4; ++i) {
-        if (!hwSlots_[i].used) continue;
-        addrs[i] = hwSlots_[i].addr;
-        dr7 |= (DWORD64)1 << (i * 2);              // Ln: local enable for slot i
-
-        // RWn condition: 00=execute, 01=write, 11=read/write.
-        DWORD64 rw = 0;
-        switch (hwSlots_[i].kind) {
-            case HwKind::Execute:   rw = 0b00; break;
-            case HwKind::Write:     rw = 0b01; break;
-            case HwKind::ReadWrite: rw = 0b11; break;
-        }
-        // LENn: 00=1, 01=2, 11=4, 10=8 bytes. Execute must be length 1 (00).
-        DWORD64 len = 0b00;
-        if (hwSlots_[i].kind != HwKind::Execute) {
-            switch (hwSlots_[i].size) { case 2: len = 0b01; break; case 4: len = 0b11; break;
-                                         case 8: len = 0b10; break; default: len = 0b00; break; }
-        }
-        dr7 |= (rw  << (16 + i * 4));
-        dr7 |= (len << (18 + i * 4));
-    }
-    // DR0-DR7 are shared physical registers and the DR7 layout is identical for x86/x64.
-    // Program them via the NATIVE 64-bit CONTEXT even for a WOW64 thread: debug registers
-    // set through the 32-bit WOW64_CONTEXT are not reliably armed by the kernel, so a
-    // WOW64 hardware breakpoint set that way often never fires. 32-bit DR addresses
-    // zero-extend into the DWORD64 fields, and CONTEXT_DEBUG_REGISTERS touches only the DRs.
-    CONTEXT ctx{}; ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    if (!GetThreadContext((HANDLE)hThread, &ctx)) return false;
-    ctx.Dr0 = addrs[0]; ctx.Dr1 = addrs[1]; ctx.Dr2 = addrs[2]; ctx.Dr3 = addrs[3];
-    ctx.Dr7 = dr7;
-    ctx.Dr6 = 0;
-    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    if (!SetThreadContext((HANDLE)hThread, &ctx)) return false;
-    CONTEXT verify{}; verify.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    return GetThreadContext((HANDLE)hThread, &verify) && verify.Dr0 == addrs[0] &&
-        verify.Dr1 == addrs[1] && verify.Dr2 == addrs[2] && verify.Dr3 == addrs[3] &&
-        (verify.Dr7 & 0xffff00ff) == (dr7 & 0xffff00ff);
-}
-
-bool Debugger::applyHwAllThreads() {
-    // Capture every thread before writing any of them. A partial installation
-    // must roll back the exact native DR state, including pre-existing slots.
-    std::vector<std::pair<HANDLE, CONTEXT>> before;
-    before.reserve(threads_.size());
-    for (const auto& [tid, raw] : threads_) {
-        (void)tid;
-        if (nativeThreadHasExited(raw)) continue;
-        CONTEXT context{}; context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        if (!GetThreadContext((HANDLE)raw, &context)) {
-            if (nativeThreadHasExited(raw)) continue;
-            return false;
-        }
-        before.emplace_back((HANDLE)raw, context);
-    }
-    for (size_t index = 0; index < before.size(); ++index) {
-        if (applyHwToThread(before[index].first)) continue;
-        bool restored = true;
-        for (size_t rollback = 0; rollback <= index; ++rollback) {
-            auto& [handle, context] = before[rollback];
-            context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            if (!SetThreadContext(handle, &context)) { restored = false; continue; }
-            CONTEXT verify{}; verify.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            if (!GetThreadContext(handle, &verify) || verify.Dr0 != context.Dr0 ||
-                verify.Dr1 != context.Dr1 || verify.Dr2 != context.Dr2 ||
-                verify.Dr3 != context.Dr3 || (verify.Dr7 & 0xffff00ff) != (context.Dr7 & 0xffff00ff))
-                restored = false;
-        }
-        if (!restored) {
-            hardwareReconciliationRequired_ = true;
-            recordExecutionFailure("hardware breakpoint rollback could not be verified; target remains paused");
-        }
-        return false;
-    }
-    hardwareReconciliationRequired_ = false;
-    return true;
-}
-
-// Read DR6 for a thread and clear it (so the next hit is distinguishable).
-bool Debugger::readDr6Clear(uint32_t tid, uint64_t& dr6) {
-    dr6 = 0;
-    auto it = threads_.find(tid);
-    if (it == threads_.end()) return false;
-    // Read/clear DR6 via the native CONTEXT for both x86 and x64 (see applyHwToThread:
-    // the WOW64 debug-register view is unreliable). DR6 is the same physical register.
-    CONTEXT ctx{}; ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    if (!GetThreadContext((HANDLE)it->second, &ctx)) return false;
-    dr6 = ctx.Dr6;
-    if (ctx.Dr6 & 0xF) {
-        ctx.Dr6 = 0;
-        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        if (!SetThreadContext((HANDLE)it->second, &ctx)) return false;
-    }
-    return true;
-}
-
 void Debugger::captureContext(uint32_t tid) {
-    auto it = threads_.find(tid);
-    if (it == threads_.end()) return;
-    Registers r;
-    if (!ctxReadFull(it->second, r)) return;   // arch-aware (native CONTEXT or WOW64_CONTEXT)
     std::lock_guard<std::mutex> lk(mtx_);
-    regs_ = r;
+    advanceObservationLocked();
+    auto it = threads_.find(tid);
+    Registers r;
+    const bool read = it != threads_.end() && ctxReadFull(it->second, r);
+    if (read) publishRegisterContextLocked(tid, r);
+    else {
+        registersOwner_ = {}; // retain values for inspection, never current pause authority
+        lastEvent_ = "Paused register capture failed (error " +
+            std::to_string(it == threads_.end() ? ERROR_INVALID_HANDLE : GetLastError()) +
+            "); reselect the paused thread to retry";
+    }
 }
 
 Debugger::StepDecode Debugger::decodeAt(uint64_t va) {

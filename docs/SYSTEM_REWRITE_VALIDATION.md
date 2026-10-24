@@ -114,7 +114,11 @@ CI explicitly runs all three app-object integration suites and all live suites,
 including authorization watch. CI integration and the full/required-live runner
 also enable the real live patch-restoration fixture. A failed test category does
 not suppress the other categories after a successful Release build. Logs and
-machine-readable summaries are retained under `build/test-results`.
+machine-readable summaries are retained under `build/Tests/results`.
+
+The application executable is `build/Release/DisasmStudio.exe`; compiler
+intermediates remain in `build/int/x64/Release`. See
+[Build output layout](BUILD_OUTPUT_LAYOUT.md) for historical-artifact migration.
 
 ## Completed verification
 
@@ -140,7 +144,9 @@ The three app-object suites are `static_listing_actions_test`,
 suites are `x64_debug_test`, `wow64_debug_test`, and
 `authorization_watch_live_test`. Live patch restoration ran inside the final
 static integration suite and passed without skips. The following links refer to
-locally retained `build/` artifacts, which are excluded from Git.
+historical local `build/` artifacts, which are excluded from Git. When retained
+in a checkout, their migrated location is `build/Tests/<original name>`;
+older logs may no longer be present in every checkout.
 
 - [Consolidated results and executable SHA-256](../build/rewrite-verification-summary.json)
 - [Final Release build](../build/rewrite-release-complete.log)

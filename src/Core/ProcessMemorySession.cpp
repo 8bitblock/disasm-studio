@@ -1,4 +1,5 @@
 #include "ProcessMemorySession.h"
+#include "ProcessMemoryOwnership.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -448,6 +449,13 @@ ProcessMemoryWriteResult ProcessMemorySession::write(
     if (!impl_->canWrite)
         return finishFailure(ProcessMemoryWriteCode::WriteAccessUnavailable,
                              "the process-memory session is read-only");
+    PassiveMemoryWriteScope mutationOwner({impl_->identity.pid, impl_->identity.creationTime100ns});
+    if (!mutationOwner) {
+        const bool debuggerOwned = mutationOwner.refusal() == PassiveMemoryWriteScope::Refusal::DebuggerOwned;
+        return finishFailure(debuggerOwned ? ProcessMemoryWriteCode::DebuggerOwned : ProcessMemoryWriteCode::MutationBusy,
+            debuggerOwned ? "This process is owned by the debugger; select the debugger memory target to write it"
+                          : "Another native memory operation owns this process, or ownership capacity is unavailable; retry the write");
+    }
 
     struct NativeSpan {
         uint64_t address = 0;

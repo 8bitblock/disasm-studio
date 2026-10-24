@@ -9,6 +9,7 @@ IDI_APPICON ICON "app.ico"
 // Generated after the private helper project is built. The included file names
 // the current configuration's DLL and changes whenever its SHA-256 changes.
 #include "GameMakerHelperResource.rc"
+#include "ManagedDebuggerResource.rc"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION DS_VERSION_COMMA

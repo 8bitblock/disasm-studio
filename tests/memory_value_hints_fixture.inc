@@ -1,6 +1,8 @@
 // Actual decoder and listing renderer: scalar values preserve the address
 // domain and existing comments, and cached observations cannot cross sessions.
-static void checkMemoryValueHints(const std::string& path) {
+static void checkMemoryValueHints(const std::string& path) { return ds::DebuggerViewUiFixtureAccess::checkMemoryValueHints(path); }
+
+void ds::DebuggerViewUiFixtureAccess::checkMemoryValueHints(const std::string& path) {
     Fixture f(path);
     constexpr uint64_t dataAddress = 0x12340;
     const uint8_t code[] = {0x8B, 0x05, 0x3A, 0x21, 0x01, 0x00}; // mov eax,[rip+0x1213A]

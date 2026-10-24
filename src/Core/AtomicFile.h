@@ -37,6 +37,7 @@ ReadSource ReadValidated(
 
 // Writes a unique sibling temporary file, flushes it, then atomically installs
 // it. False means the durable transaction did not fully complete.
-bool Write(const std::filesystem::path& path, std::string_view data);
+// replace=false atomically refuses an existing destination (no backup rotation).
+bool Write(const std::filesystem::path& path, std::string_view data, bool replace = true);
 
 } // namespace ds::atomic_file

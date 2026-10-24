@@ -32,6 +32,7 @@ enum class PrismStartMode : uint8_t {
 const char* PrismStartModeName(PrismStartMode mode);
 
 class PrismSampler {
+    friend struct RuntimeLayoutUiFixtureAccess;
 public:
     // Rolling history bound: profiling continues after this many observations;
     // the oldest sample is discarded so refresh/memory cost stays predictable.

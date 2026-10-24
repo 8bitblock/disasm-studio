@@ -45,11 +45,14 @@ changes were preserved in this candidate.
   `DS_X64_BREAKPOINT_PAUSE_ONLY=1`. It verifies immediate pause/re-enable and
   StepOver in a launched singleworker target, then running pause/enable in a
   separate attached multiworker target, including normal disabled Continue/exit.
-- The full native x64 suite is **not clean**: four checked RunTo assertions fail
+- The original full native x64 run was **not clean**: four checked RunTo assertions failed
   when Windows refuses a peer suspension with error 5 and the debugger correctly
   keeps the target paused. The original multiworker/RunTo scenario reproduces
   this without pause/enable calls (`build/breakpoint-baseline-steps/baseline_steps.run.log`).
-  This is recorded as a validation limitation, not a passing full native suite.
+  That historical run remains a validation limitation. The October native-status
+  investigation subsequently reproduced the terminating-peer window and fixed
+  its exact handling without relaxing live-peer refusal. Both new regressions
+  and the complete current native suite pass; see [Native exclusive stepping](NATIVE_PEER_STEPPING.md).
 
 Build/test/source/object hashes and exact results are recorded in
 `build/breakpoint-pause-verification.json`. The two production suites retain

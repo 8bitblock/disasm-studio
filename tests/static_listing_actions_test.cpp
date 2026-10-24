@@ -1,6 +1,10 @@
+#include "fixtures/live_listing_fixture.h"
+#include "fixtures/canonical_fixture_path.h"
 // Headless integration against the actual Release application objects. No GPU,
 // native window, target process, network, or user project files are required.
 #include "App.h"
+#include "fixtures/memory_command_fixture.h"
+#include "fixtures/hardware_breakpoint_fixture.h"
 #include <fstream>
 #include <list>
 #include <map>
@@ -9,12 +13,10 @@
 #include <functional>
 #include "imgui.h"
 #include "imgui_internal.h"
-// The production UI intentionally has no scripting/test API. Expose this one
-// class's existing internals in the fixture instead of adding a public seam.
-#define private public
+// Ordinary product declarations; domain fixture friendship supplies test access.
 #include "Tabs/BinaryViewTab.h"
 #include "Tabs/BinaryViewHostTab.h"
-#undef private
+#include "Tabs/ConnectionsTab.h"
 #include "Ui/Widgets.h"
 #include "Ui/Fonts.h"
 #include "Ui/NotesEditor.h"
@@ -24,8 +26,28 @@
 #include <windows.h>
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>
+#include <new>
+
+// Arm only inside the Notes callback, never across the ImGui frame allocator.
+thread_local ptrdiff_t metadataAllocationFailure = -1;
+thread_local bool metadataAllocationPersistent = false;
+thread_local size_t metadataAllocationFailuresThrown = 0;
+void* operator new(size_t size) {
+    if (metadataAllocationFailure == 0) { if(!metadataAllocationPersistent) metadataAllocationFailure = -1; ++metadataAllocationFailuresThrown; throw std::bad_alloc{}; }
+    if (metadataAllocationFailure > 0) --metadataAllocationFailure;
+    if (void* result = std::malloc(size ? size : 1)) return result;
+    throw std::bad_alloc{};
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, size_t) noexcept { std::free(value); }
+
+#include "fixtures/static_listing_ui_access.h"
 
 using namespace ds;
+template<class T> concept HasPublicProjectDirty = requires(T& ctx) { ctx.markProjectDirty(); };
+static_assert(!HasPublicProjectDirty<AppContext>);
+static_assert(std::is_same_v<decltype(std::declval<AppContext&>().staticProject()), const ProjectState&>);
 static int failures = 0;
 #define CHECK(value) do { if (!(value)) { std::printf("FAIL line %d: %s\n", __LINE__, #value); ++failures; } } while (0)
 static constexpr uint64_t kTarget = 20 * 4096 + 8;
@@ -42,7 +64,9 @@ static void frame(const std::function<void()>& body, const char* title = "Listin
     ImGui::Render();
 }
 
-struct Fixture {
+static bool installFixtureProject(AppContext& ctx, const ProjectState* restored);
+
+struct ds::ListingUiFixtureAccess::Fixture {
     AppContext ctx;
     std::unique_ptr<BinaryViewTab> tab;
     DbgSnapshot detached;
@@ -61,17 +85,17 @@ struct Fixture {
         CHECK(ctx.applyPendingDocumentCommand().success);
         // Every case starts pristine. Previous cases exercise real mirroring and
         // may save a sidecar for the same content hash inside isolated APPDATA.
-        ctx.staticProject() = restored ? *restored : ProjectState{};
+        CHECK(installFixtureProject(ctx, restored));
         tab = std::make_unique<BinaryViewTab>(ctx.staticDocumentId());
         tab->synchronizeDocumentImage(ctx);
         ctx.staticAnalysis().cancelAndWaitIdle();
         tab->functions_.clear(); tab->funcIndex_.clear();
-        tab->functionsDirty_ = false; tab->decompOwnershipPending_ = false;
+        tab->functionsDirty_ = false; StaticDecompileUiFixtureAccess::ownership(*tab,ctx,false);
         tab->codeDataMap_.reset();
         tab->asmFullProgram_ = full;
         tab->frameSnap_ = &detached;
         layout();
-        tab->setStaticCursor(kTarget);
+        tab->setStaticCursor(ds::ImageVA{kTarget});
         if (full) CHECK(tab->ensureListingCodePage(ctx, 20) != nullptr);
         else {
             size_t available = 0;
@@ -83,22 +107,26 @@ struct Fixture {
 
     ~Fixture() {
         ctx.staticAnalysis().cancelAndWaitIdle();
-        ctx.staticProject().hash = 0;
+
         tab->frameSnap_ = nullptr;
     }
 
     void layout() {
-        tab->listRows_.clear();
+        std::vector<ListRowR> rows;
         for (uint64_t i = 0; i < 128; ++i) {
-            BinaryViewTab::ListRow row{};
-            row.type = ListingRowType::CodePage;
-            row.addr = i * 4096; row.aux = 4096;
-            row.sectionIndex = 0; row.codeRegion = 1;
-            tab->listRows_.push_back(row);
+            ListRowR row{}; row.type = ListingRowType::CodePage;
+            row.addr = i * 4096; row.aux = 4096; row.sectionIndex = 0; row.codeRegion = 1;
+            rows.push_back(row);
         }
-        tab->resetListingVirtualIndex(ctx, true);
-        tab->listingTopologyPending_ = false;
-        tab->listBuilt_ = true; tab->listSig_ = tab->listingSig(ctx);
+        const auto stamp = tab->listingSig(ctx);
+        CHECK(tab->listingTopology_.publish(stamp, stamp, rows, tab->listingAuthoritativeRoots(ctx)));
+    }
+    void classifyData(size_t descriptor) {
+        auto rows = tab->listingTopology_.rows();
+        rows[descriptor].type = ListingRowType::DataDirective;
+        rows[descriptor].dataSize = 4096;
+        const auto stamp = tab->listingSig(ctx);
+        CHECK(tab->listingTopology_.publish(stamp, stamp, rows, tab->listingAuthoritativeRoots(ctx)));
     }
 
     void select(std::initializer_list<uint64_t> addresses) {
@@ -159,23 +187,146 @@ struct Fixture {
         if (window) { ImGui::FocusWindow(window); ImGui::ActivateItemByID(window->GetID(activate)); }
         frame(body, "Selection actions");
     }
+
+    void mouseSelectionMenu(const char* label, bool enabled) {
+        // ActivateItemByID deliberately forces activation, even for disabled
+        // MenuItems. Resolve this item's real rectangle through ImGui's nav
+        // bookkeeping, clear that focus, then exercise ordinary mouse input.
+        ImRect bounds;
+        ImGuiID item = 0;
+        ImGui::GetIO().AddMousePosEvent(-1000, -1000);
+        frame([&] {
+            auto* window = ImGui::GetCurrentWindow();
+            auto& gui = *ImGui::GetCurrentContext();
+            item = window->GetID(label);
+            ImGui::FocusWindow(window);
+            ImGui::SetNavID(item, ImGuiNavLayer_Main, gui.CurrentFocusScopeId, ImRect());
+            gui.NavIdIsAlive = false;
+            tab->asmSelectionMenu(ctx, detached);
+            CHECK(gui.NavIdIsAlive);
+            bounds = window->NavRectRel[ImGuiNavLayer_Main];
+            bounds.Translate(window->Pos);
+            ImGui::SetNavID(0, ImGuiNavLayer_Main, gui.CurrentFocusScopeId, ImRect());
+        }, "Selection mouse actions");
+        CHECK(bounds.GetWidth() > 0 && bounds.GetHeight() > 0);
+        if (bounds.GetWidth() <= 0 || bounds.GetHeight() <= 0) return;
+        const ImVec2 point = bounds.GetCenter();
+        auto body = [&] { tab->asmSelectionMenu(ctx, detached); };
+        ImGui::GetIO().AddMousePosEvent(point.x, point.y);
+        frame(body, "Selection mouse actions");
+        if (enabled) CHECK(ImGui::GetCurrentContext()->HoveredId == item);
+        else CHECK(ImGui::GetCurrentContext()->HoveredIdIsDisabled);
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        frame(body, "Selection mouse actions");
+        ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        frame(body, "Selection mouse actions");
+    }
 };
 
+// Fixture setup writes saved intent through the document owner. Native state
+// remains independently authored or attached by each scenario.
+static bool seedFileBreakpoint(Fixture& fixture, uint64_t address, const char* condition = "",
+    uint32_t everyN = 0, bool enabled = true) { return ds::ListingUiFixtureAccess::seedFileBreakpoint(fixture, address, condition, everyN, enabled); }
+
+bool ds::ListingUiFixtureAccess::seedFileBreakpoint(Fixture& fixture, uint64_t address, const char* condition,
+    uint32_t everyN, bool enabled) {
+    auto edit = [&](const DocumentBreakpointCommand& command) {
+        auto prepared = fixture.ctx.prepareStaticBreakpointEdit(fixture.ctx.staticDocumentEditTicket(), command, "fixture breakpoint intent");
+        auto result = fixture.ctx.commitStaticBreakpointEdit(std::move(prepared));
+        if (result.applied()) fixture.ctx.notifyDocumentProjectEdited();
+        return result.accepted();
+    };
+    return edit(AddDocumentBreakpoints{{ImageVA{address}}}) &&
+        edit(SetDocumentBreakpointCondition{ImageVA{address}, condition, false}) &&
+        edit(SetDocumentBreakpointEveryN{ImageVA{address}, everyN}) &&
+        edit(SetDocumentBreakpointEnabled{ImageVA{address}, enabled}) && fixture.tab->syncFileBreakpointIntent(fixture.ctx);
+}
+
 #include "navigation_workflow_fixture.inc"
+#include "static_follow_fixture.inc"
 #include "workbench_workflow_fixture.inc"
+#include "type_annotations_fixture.inc"
+#include "type_native_fixture.inc"
 #include "function_navigator_fixture.inc"
 #include "static_xref_workflow_fixture.inc"
 #include "seven_improvements_fixture.inc"
+static bool installFixtureProject(AppContext& ctx, const ProjectState* restored) {
+    BinaryFile pristine = *ctx.staticBinary().snapshot();
+    const bool installed = AppContextFixtureAccess::active(ctx).replaceImage(std::move(pristine),
+        restored ? *restored : ProjectState{}, ctx.staticDecoderConfig(),
+        DocumentInstallPersistence::DurableSnapshot);
+    // The fixture installs directly through the document owner. Match the App
+    // transition's save-mirror refresh after the new image resets its revision.
+    if (installed) AppContextFixtureAccess::synchronizeProjectSaveMirror(ctx);
+    return installed;
+}
+static void checkFixturePersistenceIsolation(const std::string& path) {
+    uint64_t hash = 0;
+    {
+        Fixture first(path, false);
+        hash = first.ctx.staticProject().hash;
+        CHECK(first.ctx.editStaticAnalystMetadata(first.ctx.staticDocumentEditTicket(),
+            SetDocumentNotes{"persisted previous listing", {}}, "fixture notes").applied());
+        CHECK(first.ctx.saveProject());
+    }
+    ProjectState persisted;
+    CHECK(LoadProject(hash, persisted) && persisted.notes == "persisted previous listing");
+    {
+        Fixture next(path, false);
+        CHECK(next.ctx.staticProject().hash == hash && next.ctx.staticProject().notes.empty());
+        CHECK(AppContextFixtureAccess::active(next.ctx).persistence() == DocumentInstallPersistence::DurableSnapshot);
+        CHECK(LoadProject(hash, persisted) && persisted.notes == "persisted previous listing");
+        CHECK(next.ctx.editStaticAnalystMetadata(next.ctx.staticDocumentEditTicket(),
+            SetDocumentNotes{"fresh listing saved", {}}, "fixture notes").applied());
+        CHECK(next.ctx.saveProject());
+    }
+    CHECK(LoadProject(hash, persisted) && persisted.notes == "fresh listing saved");
+}
 #include "notes_editor_fixture.inc"
+static void installFixtureDebugModule(Debugger&, const DbgModule&);
+static void withFixtureModuleHidden(Debugger&, const DbgModule&, const std::function<void()>&);
+static bool waitLivePatch(Fixture& fixture) { return ds::PatchUiFixtureAccess::waitLivePatch(fixture); }
+
+bool ds::PatchUiFixtureAccess::waitLivePatch(Fixture& fixture) {
+    const auto deadline = GetTickCount64() + 6000;
+    while (fixture.tab->livePatchWorkflow_ && GetTickCount64() < deadline) {
+        fixture.tab->pumpLivePatch(fixture.ctx);
+        if (fixture.tab->livePatchWorkflow_) Sleep(2);
+    }
+    if (fixture.tab->livePatchWorkflow_) {
+        const auto receipt = fixture.tab->livePatchWorkflow_->workflow->receipt();
+        std::printf("LIVE PATCH timeout id=%llu phase=%d error=%d status=%s\n",
+            static_cast<unsigned long long>(receipt.id),int(receipt.phase),int(receipt.error),fixture.tab->patchStatus_.c_str());
+        return false;
+    }
+    fixture.detached = fixture.ctx.debug.snapshot();
+    return true;
+}
+#include "watch_expression_fixture.inc"
+#include "breakpoint_intent_fixture.inc"
+#include "types_intent_fixture.inc"
+#include "synthesis_intent_fixture.inc"
+#include "connections_intent_fixture.inc"
+#include "save_snapshot_fixture.inc"
+#include "owned_tasks_ui_fixture.inc"
 #include "value_origin_ui_fixture.inc"
+#include "decompiler_guided_fixture.inc"
 #include "string_trace_ui_fixture.inc"
+#include "beginner_behavior_fixture.inc"
+#include "pseudocode_source_scroll_fixture.inc"
 #include "memory_value_hints_fixture.inc"
 #include "instruction_copy_fixture.inc"
 #include "release_workbench_fixture.inc"
+#include "behavior_ui_fixture.inc"
 #include "navigator_refinement_fixture.inc"
+#include "string_byte_search_fixture.inc"
+#include "initial_listing_ui_fixture.inc"
 #include "hex_refinement_fixture.inc"
 #include "context_action_regressions.inc"
 #include "multi_row_patch_fixture.inc"
+#include "workflow_patch_fixture.inc"
+#include "workflow_history_fixture.inc"
+#include "workflow_navigation_fixture.inc"
 #include "patch_restoration_fixture.inc"
 #include "patch_tab_visibility_fixture.inc"
 #include "patch_panel_fixture.inc"
@@ -183,28 +334,31 @@ struct Fixture {
 #include "trace_workflow_fixture.inc"
 #include "execution_history_fixture.inc"
 #include "backtrace_ui_fixture.inc"
+#include "naming_evidence_fixture.inc"
 
-static void checkRetainedActions(const std::string& path) {
+static void checkRetainedActions(const std::string& path) { return ds::ListingUiFixtureAccess::checkRetainedActions(path); }
+
+void ds::ListingUiFixtureAccess::checkRetainedActions(const std::string& path) {
     Fixture f(path);
     CHECK(!f.tab->listingInstructionBoundaryExact(kTarget));
     f.select({kTarget, kTarget + 2});
-    CHECK(f.tab->listingSelectedInstructions_.size() == 2);
+    CHECK(f.tab->listingInstructions_.selectedCount() == 2);
     for (size_t page = 21; page < 118; ++page)
         CHECK(f.tab->ensureListingCodePage(f.ctx, page) != nullptr);
-    CHECK(f.tab->codePageCache_.count(20) == 0); // actual production LRU eviction
+    CHECK(f.tab->listingTopology_.pages().count(20) == 0); // actual production LRU eviction
     Instruction in; std::string error;
     CHECK(f.tab->listingActionInstruction(f.ctx, kTarget, in, error));
     CHECK(in.address == kTarget && in.length == 2);
     f.tab->toggleBreakpoint(f.ctx, kTarget);
     CHECK(f.tab->breakpoints_.count(kTarget) == 1);
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
-    CHECK(!f.tab->listingBoundaryAuthority_.analystAccepted(kTarget + 1));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
+    CHECK(!f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget + 1}));
     CHECK(f.tab->acceptListingInstructionBoundary(f.ctx, kTarget + 2));
     CHECK(f.tab->applyStaticInstructionPatch(f.ctx, kTarget, {0x90, 0x90}, 2, false));
     CHECK(f.ctx.staticProject().patches.size() == 1);
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(kTarget + 2));
-    CHECK(!f.tab->listingBoundaryAuthority_.analystAccepted(kTarget + 1));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget + 2}));
+    CHECK(!f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget + 1}));
     CHECK(f.tab->listingActionInstruction(f.ctx, kTarget, in, error) && in.length == 1);
 
     const uint8_t changed = 0xC3;
@@ -224,54 +378,59 @@ static void checkRetainedActions(const std::string& path) {
     f.tab->documentId_ = original;
 }
 
-static void checkSavedRestore(const std::string& path) {
+static void checkSavedRestore(const std::string& path) { return ds::ListingUiFixtureAccess::checkSavedRestore(path); }
+
+void ds::ListingUiFixtureAccess::checkSavedRestore(const std::string& path) {
     Fixture f(path);
-    f.tab->breakpoints_.insert(kTarget);
-    f.tab->listRows_.clear(); f.tab->listingRowsIndex_.reset({});
+    CHECK(seedFileBreakpoint(f, kTarget));
+    f.tab->listingTopology_.clear(f.tab->listingTopologyOwner(f.ctx));
     frame([&] { f.tab->restoreSavedBreakpointBoundaries(f.ctx); });
     CHECK(f.tab->staticBreakpointSavedRestore_.count(kTarget) == 1);
-    CHECK(!f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
+    CHECK(!f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
     f.layout();
     frame([&] { f.tab->armPendingStaticBreakpoints(f.ctx); });
     CHECK(f.tab->staticBreakpointSavedRestore_.empty());
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
     CHECK(f.tab->staticBreakpointValidationErrors_.empty());
     std::string detail;
     CHECK(std::string(f.tab->staticBreakpointStatus(f.ctx, kTarget, detail)) == "saved; not debugging");
 
-    f.tab->listingBoundaryAuthority_.clear();
-    f.tab->listRows_[20].type = ListingRowType::DataDirective;
-    f.tab->listRows_[20].dataSize = 4096;
+    f.tab->listingInstructions_.clearAuthority();
+    f.classifyData(20);
     f.tab->resetListingVirtualIndex(f.ctx);
     frame([&] { f.tab->restoreSavedBreakpointBoundaries(f.ctx); });
-    CHECK(!f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
+    CHECK(!f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
     CHECK(std::string(f.tab->staticBreakpointStatus(f.ctx, kTarget, detail)) == "saved; invalid instruction");
     CHECK(detail.find("data") != std::string::npos);
 }
 
-static void checkInputPaths(const std::string& path, bool full) {
+static void checkInputPaths(const std::string& path, bool full) { return ds::ListingUiFixtureAccess::checkInputPaths(path, full); }
+
+void ds::ListingUiFixtureAccess::checkInputPaths(const std::string& path, bool full) {
     Fixture f(path, full);
     CHECK(f.clickRow(kTarget, false)); // native ImGui mouse selection
     CHECK(f.tab->selVAs_.count(kTarget) == 1);
-    CHECK(!f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
+    CHECK(!f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
     CHECK(f.clickRow(kTarget, true)); // production gutter action on a ~ row
     CHECK(f.tab->breakpoints_.count(kTarget) == 1);
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
     f.tab->toggleBreakpoint(f.ctx, kTarget);
-    f.tab->listingBoundaryAuthority_.clear();
+    f.tab->listingInstructions_.clearAuthority();
     f.key(ImGuiKey_B); // actual BinaryViewTab::render keyboard dispatch
     CHECK(f.tab->breakpoints_.count(kTarget) == 1);
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
-    f.tab->listingBoundaryAuthority_.clear();
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
+    f.tab->listingInstructions_.clearAuthority();
     f.key(ImGuiKey_P);
     CHECK(f.tab->patchVA_ == kTarget && !f.tab->patchInstructionRecords_.empty());
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
     // Close the actual popup so it cannot consume later input.
     ImGui::ClosePopupsOverWindow(nullptr, false);
     f.tab->openPatchPopup_ = false; f.tab->closePatchPopup_ = false;
 }
 
-static void checkSavedPatchReopen(const std::string& path) {
+static void checkSavedPatchReopen(const std::string& path) { return ds::PatchUiFixtureAccess::checkSavedPatchReopen(path); }
+
+void ds::PatchUiFixtureAccess::checkSavedPatchReopen(const std::string& path) {
     ProjectState saved;
     {
         Fixture f(path);
@@ -287,12 +446,14 @@ static void checkSavedPatchReopen(const std::string& path) {
     const auto* bytes = reopened.ctx.staticBinary().ptrFromVA(kTarget, available);
     CHECK(available >= 2 && bytes[0] == 0x90 && bytes[1] == 0x90);
     frame([&] { reopened.tab->armPendingStaticBreakpoints(reopened.ctx); });
-    const auto* accepted = reopened.tab->listingBoundaryAuthority_.acceptedSnapshot(kTarget);
+    const auto* accepted = reopened.tab->listingInstructions_.acceptedSnapshot(ImageVA{kTarget});
     CHECK(accepted && accepted->instruction.length == 1 && accepted->bytes == std::vector<uint8_t>{0x90});
     CHECK(reopened.tab->staticBreakpointValidationErrors_.empty());
 }
 
-static void checkSavedPatchRecovery(const std::string& path) {
+static void checkSavedPatchRecovery(const std::string& path) { return ds::PatchUiFixtureAccess::checkSavedPatchRecovery(path); }
+
+void ds::PatchUiFixtureAccess::checkSavedPatchRecovery(const std::string& path) {
     ProjectState saved;
     saved.patchSets = {{9, "disabled saved experiment", false}};
     saved.patches = {{kTarget, {0xFF,0xC0}, {0x90,0x90}},
@@ -305,10 +466,13 @@ static void checkSavedPatchRecovery(const std::string& path) {
     auto* bytes = f.ctx.staticBinary().ptrFromVA(kTarget, available);
     CHECK(bytes && available >= 2 && bytes[0] == 0xFF && bytes[1] == 0xC0);
     const uint64_t revision = f.ctx.staticBinary().imageRevision();
+    const auto beforeRetry = f.ctx.staticDocumentEditTicket();
+    auto& document = AppContextFixtureAccess::active(f.ctx);
     frame([&] { CHECK(!f.tab->restoreSavedPatches(f.ctx, true)); });
     CHECK(project.patches.size() == 2 && f.ctx.staticBinary().imageRevision() == revision);
+    CHECK(document.revision() == beforeRetry.revision && document.projectUndoCount() == 0);
     frame([&] {
-        CHECK(!f.tab->applyPatchBytes(f.ctx, kTarget + 16, {0x90,0x90}, 2, false));
+        CHECK(!f.tab->applyPatchBytes(f.ctx, ImageVA{kTarget + 16}, {0x90,0x90}, 2, false));
         f.tab->revertPatchAt(f.ctx, kTarget, 0);
     });
     CHECK(project.patches.size() == 2 && f.ctx.staticBinary().imageRevision() == revision);
@@ -317,14 +481,37 @@ static void checkSavedPatchRecovery(const std::string& path) {
     CHECK(DeserializeProject(SerializeProject(project), roundtrip));
     CHECK(roundtrip.patches.size() == 2 && roundtrip.patchSets.size() == 1);
     CHECK(roundtrip.patches[1].orig == std::vector<uint8_t>({0x01,0x02}));
+    frame([&] { CHECK(f.tab->applyProjectEdit(f.ctx, SetDocumentName{ImageVA{kTarget}, "kept"}, "name")); });
+    CHECK(document.projectUndoCount() == 1);
+    const uint64_t beforeForget = document.revision();
     frame([&] { CHECK(f.tab->forgetUnrestoredPatch(f.ctx, 1)); });
     CHECK(!project.patchRecoveryPending && project.patches.size() == 1);
+    CHECK(document.revision() == beforeForget + 1 && document.projectUndoCount() == 0);
+    f.tab->saveProjectState(f.ctx);
+    CHECK(document.revision() == beforeForget + 1 && project.names.at(kTarget) == "kept");
     CHECK(f.tab->projectPatchWarning_.empty());
     bytes = f.ctx.staticBinary().ptrFromVA(kTarget, available);
     CHECK(bytes && bytes[0] == 0x90 && bytes[1] == 0x90);
+    frame([&] { CHECK(f.tab->restoreSavedPatches(f.ctx, true)); });
+    CHECK(document.revision() == beforeForget + 1);
+
+    Fixture stale(path, true, &saved);
+    const uint64_t pristineRevision = stale.ctx.staticProject().patchRecoveryImageRevision;
+    const uint8_t unrelated = 0x33;
+    CHECK(stale.ctx.writeStaticImage(kTarget + 32, &unrelated, 1) == 1);
+    frame([&] {
+        stale.tab->onBinaryLoaded(stale.ctx);
+        CHECK(stale.ctx.staticProject().patchRecoveryImageRevision == pristineRevision);
+        CHECK(!stale.tab->restoreSavedPatches(stale.ctx, true));
+        CHECK(!stale.tab->forgetUnrestoredPatch(stale.ctx, 1));
+    });
+    CHECK(stale.ctx.staticProject().patchRecoveryPending && stale.ctx.staticProject().patches.size() == 2);
+    CHECK(stale.tab->patchStatus_.find("pristine recovery image changed") != std::string::npos);
 }
 
-static void checkBigEndianPatchPadding(const std::string& path) {
+static void checkBigEndianPatchPadding(const std::string& path) { return ds::PatchUiFixtureAccess::checkBigEndianPatchPadding(path); }
+
+void ds::PatchUiFixtureAccess::checkBigEndianPatchPadding(const std::string& path) {
     Fixture f(path);
     DecoderConfig machine;
     machine.arch = Arch::ARM;
@@ -332,7 +519,7 @@ static void checkBigEndianPatchPadding(const std::string& path) {
     machine.engine = Engine::Capstone;
     CHECK(f.ctx.setStaticDecoderConfiguration(machine));
     frame([&] {
-        CHECK(f.tab->applyPatchBytes(f.ctx, kTarget, {0xE3,0xA0,0x00,0x01}, 8, true));
+        CHECK(f.tab->applyPatchBytes(f.ctx, ImageVA{kTarget}, {0xE3,0xA0,0x00,0x01}, 8, true));
     });
     size_t available = 0;
     const auto* bytes = f.ctx.staticBinary().ptrFromVA(kTarget, available);
@@ -341,7 +528,9 @@ static void checkBigEndianPatchPadding(const std::string& path) {
     CHECK(f.ctx.staticProject().patches.size() == 1 && f.ctx.staticProject().patches[0].bytes == expected);
 }
 
-static void checkContextMenu(const std::string& path, bool full) {
+static void checkContextMenu(const std::string& path, bool full) { return ds::ListingUiFixtureAccess::checkContextMenu(path, full); }
+
+void ds::ListingUiFixtureAccess::checkContextMenu(const std::string& path, bool full) {
     Fixture f(path, full);
     CHECK(f.clickRow(kTarget, false, ImGuiMouseButton_Right));
     f.assemblyFrame();
@@ -356,14 +545,16 @@ static void checkContextMenu(const std::string& path, bool full) {
         }
     }
     CHECK(f.ctx.staticProject().patches.size() == 1);
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
     size_t available = 0;
     const auto* bytes = f.ctx.staticBinary().ptrFromVA(kTarget, available);
     CHECK(available >= 2 && bytes[0] == 0x90 && bytes[1] == 0x90);
     ImGui::ClosePopupsOverWindow(nullptr, false);
 }
 
-static void checkPopupAfterEviction(const std::string& path) {
+static void checkPopupAfterEviction(const std::string& path) { return ds::ListingUiFixtureAccess::checkPopupAfterEviction(path); }
+
+void ds::ListingUiFixtureAccess::checkPopupAfterEviction(const std::string& path) {
     Fixture f(path);
     constexpr uint64_t patchAddress = kTarget + 8;
     CHECK(f.tab->cursorVA_ != patchAddress && !f.tab->selVAs_.count(patchAddress));
@@ -373,7 +564,7 @@ static void checkPopupAfterEviction(const std::string& path) {
     CHECK(f.tab->patchInstructionRecords_.size() == 1);
     for (size_t page = 21; page < 118; ++page)
         CHECK(f.tab->ensureListingCodePage(f.ctx, page) != nullptr);
-    CHECK(f.tab->codePageCache_.count(20) == 0);
+    CHECK(f.tab->listingTopology_.pages().count(20) == 0);
     Instruction in; std::string error;
     CHECK(!f.tab->listingActionInstruction(f.ctx, patchAddress, in, error));
     f.tab->patchMode_ = 0;
@@ -384,20 +575,22 @@ static void checkPopupAfterEviction(const std::string& path) {
     if (popup) { ImGui::FocusWindow(popup); ImGui::ActivateItemByID(popup->GetID("Apply")); }
     frame(popupBody);
     CHECK(f.ctx.staticProject().patches.size() == 1);
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(patchAddress));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{patchAddress}));
     size_t available = 0;
     const auto* bytes = f.ctx.staticBinary().ptrFromVA(patchAddress, available);
     CHECK(available >= 2 && bytes[0] == 0x90 && bytes[1] == 0x90);
     ImGui::ClosePopupsOverWindow(nullptr, false);
 }
 
-static void checkSelectionMenu(const std::string& path, bool full) {
+static void checkSelectionMenu(const std::string& path, bool full) { return ds::ListingUiFixtureAccess::checkSelectionMenu(path, full); }
+
+void ds::ListingUiFixtureAccess::checkSelectionMenu(const std::string& path, bool full) {
     Fixture f(path, full);
     f.select({kTarget, kTarget + 2});
-    f.tab->codePageCache_.clear(); f.tab->asmWindowInsns_.clear();
+    f.tab->resetListingVirtualIndex(f.ctx, false); f.tab->asmWindowInsns_.clear();
     f.selectionMenu("Add breakpoints on selection");
     CHECK(f.tab->breakpoints_.count(kTarget) && f.tab->breakpoints_.count(kTarget + 2));
-    CHECK(f.tab->listingBoundaryAuthority_.analystAccepted(kTarget));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
     f.selectionMenu("NOP out selection");
     CHECK(f.ctx.staticProject().patches.size() == 2);
     size_t available = 0;
@@ -405,7 +598,56 @@ static void checkSelectionMenu(const std::string& path, bool full) {
     CHECK(available >= 4 && bytes[0] == 0x90 && bytes[1] == 0x90 && bytes[2] == 0x90 && bytes[3] == 0x90);
 }
 
-static void checkGameMakerActions(const std::string& directory) {
+static void checkClassifiedSelectionMenu(const std::string& path, bool full) { return ds::ListingUiFixtureAccess::checkClassifiedSelectionMenu(path, full); }
+
+void ds::ListingUiFixtureAccess::checkClassifiedSelectionMenu(const std::string& path, bool full) {
+    Fixture f(path, full);
+    f.select({kTarget, kTarget + 2});
+    CHECK(f.tab->acceptListingInstructionBoundary(f.ctx, kTarget));
+    CHECK(f.tab->acceptListingInstructionBoundary(f.ctx, kTarget + 2));
+    // Populate the exact selection cache and prove normal mouse activation works
+    // before changing classification. These actions do not alter image bytes.
+    const auto bookmarkCount = f.ctx.staticProject().bookmarks.size();
+    CHECK(bookmarkCount == 0);
+    f.mouseSelectionMenu("Hot-patch this selection...", true);
+    CHECK(f.tab->hotSiteValid_ && f.tab->hotSiteVA_ == kTarget && f.tab->hotOrigLen_ == 4);
+    f.tab->hotSiteValid_ = false;
+    f.tab->hotFocus_ = false;
+    f.tab->pathPending_ = false;
+    f.tab->synthPending_ = false;
+
+    // Model a same-image listing/classification publication. The selected and
+    // explicitly accepted snapshots remain, while the new topology identifies
+    // their bytes as data. A cached success or address-only acceptance must not
+    // keep context actions enabled after current validation rejects the rows.
+    f.classifyData(20);
+    f.tab->resetListingVirtualIndex(f.ctx);
+    CHECK(f.tab->listingInstructions_.selectedCount() == 2);
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget + 2}));
+    Instruction instruction;
+    std::string error;
+    CHECK(!f.tab->listingActionInstruction(f.ctx, kTarget, instruction, error));
+    CHECK(error.find("data") != std::string::npos);
+
+    f.mouseSelectionMenu("Bookmark selection", false);
+    CHECK(f.ctx.staticProject().bookmarks.size() == bookmarkCount);
+    f.mouseSelectionMenu("Explore paths from here...", false);
+    CHECK(!f.tab->pathPending_);
+    f.mouseSelectionMenu("Synthesize equivalent...", false);
+    CHECK(!f.tab->synthPending_);
+    f.mouseSelectionMenu("Hot-patch this selection...", false);
+    CHECK(!f.tab->hotSiteValid_ && !f.tab->hotFocus_);
+    f.mouseSelectionMenu("Add breakpoints on selection", false);
+    CHECK(f.tab->breakpoints_.empty());
+    f.mouseSelectionMenu("NOP out selection", false);
+    CHECK(f.ctx.staticProject().patches.empty());
+    CHECK(f.tab->listingInstructions_.analystAccepted(ImageVA{kTarget}));
+}
+
+static void checkGameMakerActions(const std::string& directory) { return ds::GameMakerUiFixtureAccess::checkGameMakerActions(directory); }
+
+void ds::GameMakerUiFixtureAccess::checkGameMakerActions(const std::string& directory) {
     const auto bytes=gmltest::BuildArchive();
     const std::string path=directory+"\\gml-actions.win";
     {std::ofstream file(path,std::ios::binary);file.write(reinterpret_cast<const char*>(bytes.bytes.data()),bytes.bytes.size());}
@@ -413,7 +655,7 @@ static void checkGameMakerActions(const std::string& directory) {
     CHECK(ctx.beginBinaryLoadPath(path));bool loaded=false;
     for(int i=0;i<1000;++i){const auto result=ctx.pollBinaryLoad();if(result.completed){loaded=result.success;break;}Sleep(2);}
     CHECK(loaded);CHECK(ctx.applyPendingDocumentCommand().success);
-    ctx.staticProject()=ProjectState{};
+    CHECK(installFixtureProject(ctx,nullptr));
     BinaryViewTab tab(ctx.staticDocumentId());tab.synchronizeDocumentImage(ctx);ctx.staticAnalysis().cancelAndWaitIdle();
     CHECK(ctx.staticArch()==Arch::GML);
     tab.toggleBreakpoint(ctx,bytes.childOffset);
@@ -451,7 +693,7 @@ static void checkGameMakerActions(const std::string& directory) {
             tab.asmFullProgram_ = false;
             tab.asmWindowInsns_ = instructions;
             tab.asmWindowBoundaryExact_ = true;
-            tab.listRows_.clear(); tab.listingRowsIndex_.reset({}); tab.codeDataMap_.reset();
+            tab.listingTopology_.clear(tab.listingTopologyOwner(ctx)); tab.codeDataMap_.reset();
             frame([&] {
                 tab.asmFlow_.clear(); tab.rowGlow_.clear();
                 tab.asmGotLaneX_ = tab.asmGotAddrX_ = false;
@@ -536,7 +778,7 @@ static void checkGameMakerActions(const std::string& directory) {
 
             clickRow(bytes.variableInstruction, false);
             CHECK(tab.cursorVA_ == bytes.variableInstruction && tab.selVAs_.count(bytes.variableInstruction) == 1);
-            CHECK(tab.listingCursorInstruction_.instruction.mnemonic == "push.v");
+            CHECK(tab.listingInstructions_.cursorSnapshot()->instruction.mnemonic == "push.v");
             Instruction action; std::string error;
             CHECK(tab.listingActionInstruction(ctx, bytes.variableInstruction, action, error));
             CHECK(action.address == bytes.variableInstruction && action.length == 8 && action.mnemonic == "push.v" &&
@@ -554,7 +796,7 @@ static void checkGameMakerActions(const std::string& directory) {
             CHECK(tab.cursorVA_ == bytes.rootOffset);
             clickRow(bytes.rootOffset, false, true);
             CHECK(tab.cursorVA_ == bytes.stringInstruction);
-            tab.setStaticCursor(bytes.variableInstruction);
+            tab.setStaticCursor(ds::ImageVA{bytes.variableInstruction});
             tab.showHints_ = true;
             toggleReadableToolbar();
             CHECK(tab.gmlReadableInstructions_ != readable);
@@ -567,29 +809,36 @@ static void checkGameMakerActions(const std::string& directory) {
     CHECK(tab.investigationPublished_ && tab.investigationPublished_->functions.size()==2);
     if(tab.investigationPublished_){const auto archive=ctx.staticBinary().gameMakerArchive();for(const auto& code:archive->code){const auto& rows=tab.investigationPublished_->functions;CHECK(std::any_of(rows.begin(),rows.end(),[&](const auto& row){return row.name==code.name && row.location.valid && row.location.value==code.entryFileOffset();}));}}
     for(int mode=0;mode<8;++mode){tab.gmlBrowseKind_=mode;frame([&]{if(ImGui::BeginTabBar("gml_test")){tab.renderGameMakerTab(ctx);ImGui::EndTabBar();}});}
-    ctx.staticAnalysis().cancelAndWaitIdle();ctx.staticProject().hash=0;
+    ctx.staticAnalysis().cancelAndWaitIdle();
 }
 
-static AnalysisResult referenceResult(Fixture& f) {
-    AnalysisResult result;
+#include "gamemaker_intent_fixture.inc"
+
+static AnalysisResult referenceResult(Fixture& f) { return ds::NavigationUiFixtureAccess::referenceResult(f); }
+
+AnalysisResult ds::NavigationUiFixtureAccess::referenceResult(Fixture& f) {
+    AnalysisResult result; result.set<XrefAnalysisOutput>();
     result.epoch = f.ctx.staticAnalysis().epoch();
-    result.xrefImageRevision = f.ctx.staticBinary().imageRevision();
-    result.xrefDecoderSignature = AnalysisIsaSignature(f.ctx.staticDecoderConfig());
+    result.as<XrefAnalysisOutput>().xrefImageRevision = f.ctx.staticBinary().imageRevision();
+    result.as<XrefAnalysisOutput>().xrefDecoderSignature = AnalysisIsaSignature(f.ctx.staticDecoderConfig());
     const auto overrides = f.ctx.staticProject().analysisOverrides();
-    result.xrefOverrideDigest = DigestAnalysisOverrides(&overrides);
+    result.as<XrefAnalysisOutput>().xrefOverrideDigest = DigestAnalysisOverrides(&overrides);
     auto map = std::make_shared<CodeDataMap>();
-    map->imageRevision = result.xrefImageRevision;
+    map->imageRevision = result.as<XrefAnalysisOutput>().xrefImageRevision;
     map->scopeDigest = 0x1234;
-    result.codeData = map;
-    result.xref = std::make_shared<XrefIndex>();
-    result.xref->classificationApplied = true;
-    result.xref->classificationScopeDigest = map->scopeDigest;
-    result.xref->toTarget[0] = {kTarget, kTarget + 2};
-    result.xref->acceptedEdges = 2;
+    result.as<XrefAnalysisOutput>().codeData = map;
+    auto xref = std::make_shared<XrefIndex>();
+    xref->classificationApplied = true;
+    xref->classificationScopeDigest = map->scopeDigest;
+    xref->toTarget[0] = {kTarget, kTarget + 2};
+    xref->acceptedEdges = 2;
+    result.as<XrefAnalysisOutput>().xref = std::move(xref);
     return result;
 }
 
-static void checkReferenceWorkflow(const std::string& path) {
+static void checkReferenceWorkflow(const std::string& path) { return ds::NavigationUiFixtureAccess::checkReferenceWorkflow(path); }
+
+void ds::NavigationUiFixtureAccess::checkReferenceWorkflow(const std::string& path) {
     Fixture f(path);
     auto result = referenceResult(f);
     CHECK(f.tab->adoptStaticXrefResult(f.ctx, result));
@@ -597,14 +846,16 @@ static void checkReferenceWorkflow(const std::string& path) {
     for (int wrong = 0; wrong < 4; ++wrong) {
         auto stale = result;
         if (wrong == 0) ++stale.epoch;
-        if (wrong == 1) ++stale.xrefImageRevision;
-        if (wrong == 2) ++stale.xrefDecoderSignature;
-        if (wrong == 3) ++stale.xrefOverrideDigest;
+        if (wrong == 1) ++stale.as<XrefAnalysisOutput>().xrefImageRevision;
+        if (wrong == 2) ++stale.as<XrefAnalysisOutput>().xrefDecoderSignature;
+        if (wrong == 3) ++stale.as<XrefAnalysisOutput>().xrefOverrideDigest;
         CHECK(!f.tab->adoptStaticXrefResult(f.ctx, stale));
         CHECK(f.ctx.staticAnalysisCache().xrefs == accepted);
     }
     auto wrongScope = referenceResult(f);
-    wrongScope.xref->classificationScopeDigest++;
+    auto wrongScopeXref = std::make_shared<XrefIndex>(*wrongScope.as<XrefAnalysisOutput>().xref);
+    wrongScope.as<XrefAnalysisOutput>().xref = wrongScopeXref;
+    wrongScopeXref->classificationScopeDigest++;
     CHECK(!f.tab->adoptStaticXrefResult(f.ctx, wrongScope));
     f.tab->startXrefSearch(f.ctx, 0, false);
     CHECK(f.tab->xrefPinned_ && f.tab->xrefTargetValid_ && f.tab->xrefTarget_ == 0);
@@ -651,7 +902,9 @@ static void checkReferenceWorkflow(const std::string& path) {
     f.tab->frameSnap_ = &f.detached;
 }
 
-static void checkListingColumns(const std::string& path) {
+static void checkListingColumns(const std::string& path) { return ds::ListingUiFixtureAccess::checkListingColumns(path); }
+
+void ds::ListingUiFixtureAccess::checkListingColumns(const std::string& path) {
     Fixture f(path);
     for (float scale : {1.0f, 1.5f, 2.0f}) {
         theme::SetUiScale(scale);
@@ -675,7 +928,7 @@ static void checkListingColumns(const std::string& path) {
         f.assemblyFrame();
         CHECK(!table->Columns[3].IsEnabled);
         CHECK(f.tab->cursorVA_ == kTarget);
-        CHECK(f.tab->codePageCache_.size() <= 96);
+        CHECK(f.tab->listingTopology_.pages().size() <= 96);
         size_t iniBytes = 0;
         const char* ini = ImGui::SaveIniSettingsToMemory(&iniBytes);
         CHECK(ini && iniBytes && std::string(ini, iniBytes).find("[Table][") != std::string::npos);
@@ -683,7 +936,7 @@ static void checkListingColumns(const std::string& path) {
             f.tab->renderAssemblyFull(f.ctx);
             CHECK(ImGui::GetCurrentWindow()->RootWindow->Flags & ImGuiWindowFlags_NoSavedSettings);
         }, "Narrow listing integration", ImVec2(820, 560));
-        CHECK(f.tab->codePageCache_.size() <= 96);
+        CHECK(f.tab->listingTopology_.pages().size() <= 96);
         table = ImGui::GetCurrentContext()->Tables.GetByKey(tableId);
         if (table) table->Columns[3].IsUserEnabledNextFrame = true;
     }
@@ -694,7 +947,9 @@ static bool sameRgb(ImU32 a, ImU32 b) {
     return (a & IM_COL32(255, 255, 255, 0)) == (b & IM_COL32(255, 255, 255, 0));
 }
 
-static void checkListingVisualSignals(const std::string& path) {
+static void checkListingVisualSignals(const std::string& path) { return ds::ListingUiFixtureAccess::checkListingVisualSignals(path); }
+
+void ds::ListingUiFixtureAccess::checkListingVisualSignals(const std::string& path) {
     Fixture f(path);
     const uint64_t first = kTarget;
     std::vector<Instruction> rows;
@@ -727,11 +982,12 @@ static void checkListingVisualSignals(const std::string& path) {
     f.tab->annSig_ = f.tab->listingSig(f.ctx);
     f.tab->showNames_ = false;
     f.tab->showStringComments_ = f.tab->showFnNotes_ = f.tab->showHints_ = true;
-    f.tab->setStaticCursor(rows[1].address);
-    f.tab->breakpoints_.insert(rows[0].address);
+    f.tab->setStaticCursor(ds::ImageVA{rows[1].address});
+    CHECK(seedFileBreakpoint(f, rows[0].address));
     f.tab->traceInstructionHitsFile_[rows[3].address] = 1;
     DbgSnapshot paused;
     paused.state = DbgState::Paused; paused.regs.rip = rows[0].address;
+    paused.registersValid = true;
     paused.lastEvent = "Breakpoint hit";
 
     const auto priorTheme = theme::CurrentTheme();
@@ -835,21 +1091,12 @@ static void checkListingVisualSignals(const std::string& path) {
             // Exercise the actual LIVE row renderer from a retained display
             // cache. There is no attached process; identity-checked reads return
             // empty and the existing matching cache supplies all rendered rows.
-            f.tab->liveInsns_.assign(rows.begin(), rows.begin() + 5);
-            f.tab->liveIdxOf_.clear(); f.tab->liveFuncSet_.clear();
-            for (size_t i = 0; i < f.tab->liveInsns_.size(); ++i)
-                f.tab->liveIdxOf_[f.tab->liveInsns_[i].address] = static_cast<int>(i);
-            f.tab->liveBrowseValid_ = false;
-            f.tab->liveCacheStart_ = first;
-            f.tab->liveCacheSig_ = first ^ (paused.regs.rip * 0x9E3779B97F4A7C15ull) ^
-                (static_cast<uint64_t>(f.tab->liveGen_) << 1) ^
-                (f.tab->functionsGen_ * 0xD6E8FEB86659FD93ull) ^
-                (static_cast<uint64_t>(f.tab->symPid_) << 33) ^
-                (static_cast<uint64_t>(f.ctx.staticEngine()) << 56);
+            LiveListingFixtureAccess::historical(*f.tab,std::vector<Instruction>(rows.begin(),rows.begin()+5));
+            f.tab->liveFuncSet_.clear();f.tab->liveBrowseValid_=false;
             paused.breakpoints = {{first, {}, 1, 1}};
             f.tab->lastScrolledRip_ = first; f.tab->lastScrolledRipValid_ = true;
             f.tab->showRegHints_ = false;
-            f.tab->setLiveCursor(rows[1].address);
+            f.tab->setLiveCursor(ds::RuntimeVA{rows[1].address}, f.tab->frameLiveTarget());
             int withoutTrace = 0, withTrace = 0;
             for (bool traced : {false, true}) {
                 f.tab->traceInstructionHitsLive_.clear();
@@ -861,7 +1108,7 @@ static void checkListingVisualSignals(const std::string& path) {
                     const ImGuiID liveTableId = ImGui::GetCurrentWindow()->GetID("live_asm");
                     const int foregroundBefore = ImGui::GetForegroundDrawList()->VtxBuffer.Size;
                     ImGui::LogToBuffer();
-                    f.tab->renderLiveListing(f.ctx, paused, first);
+                    LiveListingFixtureAccess::renderHistorical(*f.tab,f.ctx,paused,first);
                     const std::string liveText = ImGui::GetCurrentContext()->LogBuffer.c_str();
                     ImGui::LogFinish();
                     CHECK(liveText.find("decoder branch annotation retained") != std::string::npos);
@@ -883,7 +1130,7 @@ static void checkListingVisualSignals(const std::string& path) {
                 }, "Live visual signal integration", ImVec2(3000, 1000));
             }
             CHECK(withTrace > withoutTrace); // coverage adds real rendered glow geometry
-            f.tab->setStaticCursor(rows[1].address);
+            f.tab->setStaticCursor(ds::ImageVA{rows[1].address});
         }
     }
     f.tab->frameSnap_ = &f.detached;
@@ -912,7 +1159,9 @@ static ImGuiWindow* activeWorkbenchContent() {
     return content;
 }
 
-static void checkWorkbenchDestination(const char* name) {
+static void checkWorkbenchDestination(const char* name) { return ds::WorkbenchUiFixtureAccess::checkWorkbenchDestination(name); }
+
+void ds::WorkbenchUiFixtureAccess::checkWorkbenchDestination(const char* name) {
     ImGuiWindow* main = ImGui::FindWindowByName("##main");
     ImGuiWindow* content = activeWorkbenchContent();
     CHECK(main && content);
@@ -935,7 +1184,9 @@ static void workbenchChord(App& app, ImVec2 size, ImGuiKey key) {
     workbenchFrame(app, size);
 }
 
-static void checkWorkbenchBounds(ImVec2 size) {
+static void checkWorkbenchBounds(ImVec2 size) { return ds::WorkbenchUiFixtureAccess::checkWorkbenchBounds(size); }
+
+void ds::WorkbenchUiFixtureAccess::checkWorkbenchBounds(ImVec2 size) {
     const char* bands[] = {"##MainMenuBar", "##tabstrip",
                           "##debugbar", "##main", "##status"};
     ImGuiWindow* documents = ImGui::FindWindowByName("##document-strip");
@@ -957,7 +1208,9 @@ static void checkWorkbenchBounds(ImVec2 size) {
     CHECK(std::abs(previousBottom - size.y) <= 1.0f);
 }
 
-static void checkWorkbenchShell() {
+static void checkWorkbenchShell() { return ds::WorkbenchUiFixtureAccess::checkWorkbenchShell(); }
+
+void ds::WorkbenchUiFixtureAccess::checkWorkbenchShell() {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGui::GetIO().ClearInputKeys();
@@ -1070,9 +1323,159 @@ namespace ds {
 struct AppExitTestAccess {
     static AppContext& context(App& app) { return app.ctx_; }
     static void poll(App& app) { app.ctx_.pollArtifactWrites(); app.pollExit(); }
+    static void checkLiveAttempts(App& app) {
+        for (const auto origin : {LiveDocumentOpenOrigin::AttachMain, LiveDocumentOpenOrigin::HostedDll})
+            for (uint64_t base : {uint64_t{0}, uint64_t{0x1000}}) {
+                auto& pending = origin == LiveDocumentOpenOrigin::AttachMain ? app.attachMainDocumentPending_ : app.dllRetargetPending_;
+                auto& failed = origin == LiveDocumentOpenOrigin::AttachMain ? app.attachMainDocumentFailure_ : app.dllRetargetFailure_;
+                pending = {true, 123, 7, base, 0, 9};
+                AppContext::DocumentCommandOutcome outcome;
+                outcome.hadCommand = outcome.liveModule = true; outcome.liveOrigin = origin;
+                outcome.livePid = 123; outcome.liveSessionGeneration = 7; outcome.liveBase = base;
+                outcome.liveModuleGeneration = 9;
+                app.recordLiveDocumentOutcome(outcome);
+                CHECK(!pending.valid && failed.matches(123,7,base,9));
+                CHECK(!failed.matches(123,7,base,10) && !failed.matches(123,7,base+1,9));
+                pending = {true,123,7,base,0,10};
+                app.recordLiveDocumentOutcome(outcome); // Late failure A cannot consume pending B.
+                CHECK(pending.matches(123,7,base,10) && failed.matches(123,7,base,9));
+                outcome.success = true; outcome.liveModuleGeneration = 10;
+                bool escaped = false;
+                metadataAllocationFailure = 0; metadataAllocationPersistent = true;
+                try { app.recordLiveDocumentOutcome(outcome); } catch (...) { escaped = true; }
+                metadataAllocationFailure = -1; metadataAllocationPersistent = false;
+                CHECK(!escaped && !pending.valid && !failed.valid);
+                if (origin == LiveDocumentOpenOrigin::AttachMain) {
+                    CHECK(app.attachMainDocumentSessionValid_ && app.attachMainDocumentPid_ == 123);
+                    CHECK(app.attachMainDocumentGeneration_ == 7 && app.attachMainDocumentBase_ == base && app.attachMainDocumentModuleGeneration_ == 10);
+                } else {
+                    CHECK(app.dllRetargetPid_ == 123 && app.dllRetargetGeneration_ == 7);
+                    CHECK(app.dllRetargetBase_ == base && app.dllRetargetModuleGeneration_ == 10);
+                }
+            }
+    }
+    static BinaryViewTab* view(App& app) {
+        (void)app.binaryView_->paletteSymbols(app.ctx_);
+        return app.binaryView_->activeChild_;
+    }
 };
 namespace debugger_detail {
 struct LifecycleTestAccess {
+    static size_t pendingBreakpointAdds(Debugger& debugger, uint64_t address) {
+        std::lock_guard lock(debugger.mtx_);size_t count=0;
+        for(size_t i=0;i<debugger.pendingSoftwareBreakpointCount_;++i) {
+            const auto& work=debugger.pendingSoftwareBreakpointCommands_[i];
+            if(!work)continue;
+            for(const auto& edit:work->request.edits)
+                if(const auto* create=std::get_if<DebugSoftwareBreakpointCreate>(&edit);create && create->address.value()==address)++count;
+        }
+        return count;
+    }
+    static void publishMemoryFixture(Debugger& debugger, const DbgModule* module,
+                                     uint64_t generation = 71, uint64_t maskedByte = 0,
+                                     bool hostedDll = false) {
+        // Read-only authored storage in this test process. No debug API attaches,
+        // launches, suspends, or writes to a process; reset before destruction.
+        {
+            std::lock_guard lock(debugger.mtx_);
+            debugger.state_ = module ? DbgState::Paused : DbgState::Detached;
+            debugger.pid_ = module ? GetCurrentProcessId() : 0;
+            debugger.sessionGeneration_ = module ? generation : 0;
+            debugger.isWow64_ = false;
+            debugger.controlEpoch_ = module ? generation : 0;
+            debugger.stopGeneration_ = module ? 1 : 0;
+            debugger.tid_ = debugger.activeTid_ = module ? GetCurrentThreadId() : 0;
+            debugger.cleanupOnly_ = false;
+            debugger.threadHandles_.clear();debugger.threadList_.clear();
+            debugger.regs_={};debugger.registersOwner_={};
+            if(module) {
+                debugger.threadHandles_.push_back({GetCurrentThreadId(),nullptr,1});
+                ThreadInfo row;row.tid=GetCurrentThreadId();row.incarnation=1;
+                debugger.threadList_.push_back(row);
+                debugger.regs_.rip=module->base;
+                debugger.registersOwner_={{GetCurrentProcessId(),generation},generation,1,GetCurrentThreadId(),module->base};
+            }
+            debugger.advanceObservationLocked();debugger.advanceMemoryObservationLocked();
+            debugger.dllHostedLaunch_ = module && hostedDll;
+            debugger.dllTargetMatched_ = module && hostedDll;
+            debugger.dllTargetBase_ = module && hostedDll ? module->base : 0;
+            debugger.dllTargetSize_ = module && hostedDll ? module->size : 0;
+            debugger.dllTargetLoadGeneration_ = module && hostedDll ? module->loadGeneration : 0;
+            debugger.dllTargetPath_ = module && hostedDll ? module->path : std::string{};
+            debugger.dbgModules_.clear();
+            if (module) debugger.dbgModules_.push_back(*module);
+            debugger.bps_.clear(); debugger.bpAddrs_.clear();
+            if (maskedByte) {
+                debugger.bps_[maskedByte].orig = 0x90;
+                debugger.bps_[maskedByte].originalKnown = true;
+                debugger.bpAddrs_.push_back(maskedByte);
+            }
+        }
+        std::lock_guard lock(debugger.hProcMtx_);
+        debugger.hProcessShared_ = module ? GetCurrentProcess() : nullptr;
+        debugger.hProcessIdentity_ = module
+            ? DebugTargetIdentity{GetCurrentProcessId(), generation} : DebugTargetIdentity{};
+    }
+    static void stopWorkerForLaunchRouting(Debugger& debugger) {
+        // Inspect the real request queue without allowing the native startup
+        // owner to consume it. This fixture-only debugger never owns a target.
+        {
+            std::lock_guard lock(debugger.lifecycleMtx_);
+            debugger.lifecycleShutdown_ = true;
+        }
+        debugger.lifecycleCv_.notify_all();
+        if (debugger.lifecycleThread_.joinable()) debugger.lifecycleThread_.join();
+        std::lock_guard lock(debugger.lifecycleMtx_);
+        debugger.lifecycleShutdown_ = false;
+    }
+    static std::optional<DbgLaunchRequest> takeLaunchForRouting(Debugger& debugger) {
+        std::lock_guard lock(debugger.lifecycleMtx_);
+        auto request = std::move(debugger.lifecycleLaunch_);
+        debugger.lifecycleLaunch_.reset();
+        debugger.lifecycleQueued_ = false;
+        debugger.lifecycle_ = {};
+        return request;
+    }
+
+    static void withLiveCodeOwnershipBusy(Debugger& debugger, const std::function<void()>& action);
+    static void withLiveCodeWitnessChanged(Debugger& debugger, unsigned field,
+        uint64_t moduleBase, const std::function<void()>& action);
+    static void publishHostedModuleWitness(Debugger& debugger, const DbgModule& module) {
+        std::lock_guard state(debugger.mtx_);
+        debugger.dllHostedLaunch_ = true; debugger.dllTargetMatched_ = true;
+        debugger.dllTargetBase_ = module.base; debugger.dllTargetSize_ = module.size;
+        debugger.dllTargetLoadGeneration_ = module.loadGeneration;
+    }
+    static void publishReadOnlyModule(Debugger& debugger, DebugTargetIdentity target, const DbgModule& module) {
+        std::lock_guard state(debugger.mtx_); std::lock_guard process(debugger.hProcMtx_);
+        debugger.pid_ = target.pid; debugger.sessionGeneration_ = target.sessionGeneration;
+        debugger.state_ = target.valid() ? DbgState::Running : DbgState::Detached;
+        debugger.hProcessIdentity_ = target;
+        debugger.hProcessShared_ = target.valid() ? GetCurrentProcess() : nullptr;
+        debugger.dbgModules_.clear(); if (target.valid()) debugger.dbgModules_.push_back(module);
+    }
+    static void withoutModule(Debugger& debugger, const DbgModule& module, const std::function<void()>& action) {
+        std::vector<DbgModule> original;
+        {
+            std::lock_guard lock(debugger.mtx_);
+            auto visible=debugger.dbgModules_;
+            const auto removed=std::erase_if(visible,[&](const auto& row) {
+                return row.base==module.base && row.size==module.size && row.loadGeneration==module.loadGeneration;
+            });
+            CHECK(removed==1);
+            original.swap(debugger.dbgModules_); debugger.dbgModules_.swap(visible);
+        }
+        const auto restore=[&] { std::lock_guard lock(debugger.mtx_); debugger.dbgModules_.swap(original); };
+        try { action(); } catch(...) { restore(); throw; }
+        restore();
+    }
+    static void installModule(Debugger& debugger, const DbgModule& module) {
+        std::lock_guard lock(debugger.mtx_);
+        auto found = std::find_if(debugger.dbgModules_.begin(),debugger.dbgModules_.end(),
+            [&](const auto& value){ return value.base == module.base; });
+        if (found == debugger.dbgModules_.end()) debugger.dbgModules_.push_back(module);
+        else *found = module;
+    }
     static void publish(Debugger& debugger, DbgLifecycleSnapshot snapshot) {
         // This fixture never queues native work, changes DbgState or gives the
         // idle lifecycle worker a target. Only public completion evidence varies.
@@ -1088,7 +1491,20 @@ struct LifecycleTestAccess {
 }
 }
 
-static void checkApplicationExit(const std::string& path) {
+#include "file_workflow_fixture.inc"
+#include "owned_live_module_fixture.inc"
+#include "live_pseudocode_owner_fixture.inc"
+
+static void installFixtureDebugModule(Debugger& debugger, const DbgModule& module) {
+    debugger_detail::LifecycleTestAccess::installModule(debugger,module);
+}
+static void withFixtureModuleHidden(Debugger& debugger, const DbgModule& module, const std::function<void()>& action) {
+    debugger_detail::LifecycleTestAccess::withoutModule(debugger,module,action);
+}
+
+static void checkApplicationExit(const std::string& path) { return ds::DocumentLifecycleUiFixtureAccess::checkApplicationExit(path); }
+
+void ds::DocumentLifecycleUiFixtureAccess::checkApplicationExit(const std::string& path) {
     enum class ArtifactCase { Success, Failure, ReportFailure };
     const auto root = std::filesystem::path(path).parent_path();
     for (const auto scenario : {ArtifactCase::Success, ArtifactCase::Failure, ArtifactCase::ReportFailure}) {
@@ -1204,7 +1620,248 @@ static void checkApplicationExit(const std::string& path) {
     }
 }
 
+static void checkDocumentViewCheckpoint(const std::string& path) { return ds::DocumentLifecycleUiFixtureAccess::checkDocumentViewCheckpoint(path); }
+
+void ds::DocumentLifecycleUiFixtureAccess::checkDocumentViewCheckpoint(const std::string& path) {
+    const auto failuresBefore = failures;
+    Fixture f(path);
+    auto& document = AppContextFixtureAccess::active(f.ctx);
+    document.setSaveCallback([](const auto&, const auto&, std::string&) { return true; });
+    CHECK(f.tab->saveProjectState(f.ctx));
+    CHECK(document.editAnnotations(document.editTicket(), SetDocumentName{ImageVA{0}, "history"}, "history").applied());
+    CHECK(document.replayProjectEdit(document.editTicket(), false).applied());
+    const auto undo = document.projectUndoCount(), redo = document.projectRedoCount();
+    const auto before = SerializeProject(document.project());
+    const auto revision = document.revision();
+    CHECK(!f.tab->listingLayout_.sections.empty());
+    f.tab->listingLayout_.sections[0].folded = !f.tab->listingLayout_.sections[0].folded;
+    f.tab->listingLayoutChanged(f.ctx);
+    f.tab->setStaticCursor(ImageVA{0});
+    size_t refusals = 0;
+    for (ptrdiff_t at = 0; at < 32; ++at) {
+        metadataAllocationFailure = at;
+        const bool accepted = f.tab->saveProjectState(f.ctx);
+        const bool consumed = metadataAllocationFailure == -1;
+        metadataAllocationFailure = -1;
+        if (accepted) { CHECK(!consumed); break; }
+        ++refusals;
+        CHECK(consumed && document.viewCheckpointPending() && f.tab->listingLayoutDirty_);
+        CHECK(f.tab->projectCheckpointError_ && SerializeProject(document.project()) == before);
+        CHECK(document.revision() == revision && document.projectUndoCount() == undo && document.projectRedoCount() == redo);
+        CHECK(!f.ctx.beginProjectSave() && !f.ctx.projectSaveFuture.valid());
+        CHECK(!f.ctx.saveProject() && document.revision() == revision);
+        std::string error;
+        CHECK(!document.flush(&error) && !document.close(&error) && document.open());
+        CHECK(!f.ctx.clearStaticImage(&error) && document.binary().loaded());
+    }
+    CHECK(refusals >= 2 && refusals < 32 && !document.viewCheckpointPending());
+    CHECK(!f.tab->listingLayoutDirty_ && !f.tab->projectCheckpointError_);
+    CHECK(document.revision() == revision + 1 && document.projectUndoCount() == undo && document.projectRedoCount() == redo);
+    CHECK(document.project().lastCursorValid && document.project().lastCursor == 0);
+    metadataAllocationFailure = 0;
+    CHECK(f.tab->saveProjectState(f.ctx));
+    CHECK(metadataAllocationFailure == 0); metadataAllocationFailure = -1;
+
+    // Unrelated same-frame metadata and byte changes preserve mapping/layout
+    // ownership and must not strand the user's view preference.
+    f.tab->listingLayout_.sections[0].folded = !f.tab->listingLayout_.sections[0].folded;
+    f.tab->listingLayoutChanged(f.ctx);
+    CHECK(document.editAnnotations(document.editTicket(), SetDocumentName{ImageVA{0}, "kept_name"}, "name").applied());
+    CHECK(document.editAnalystMetadata(document.editTicket(), SetDocumentNotes{"kept notes", {}}, "notes").applied());
+    const uint8_t patched = 0x90;
+    CHECK(document.writeImage(0, &patched, 1) == 1);
+    const auto historyBeforeView = document.projectUndoCount();
+    CHECK(f.tab->saveProjectState(f.ctx));
+    CHECK(document.project().names.at(0) == "kept_name" && document.project().notes == "kept notes");
+    CHECK(document.projectUndoCount() == historyBeforeView && !document.viewCheckpointPending());
+
+    // A competing view checkpoint cannot be overwritten using a freshly read
+    // global ticket; explicit reload is the recovery path.
+    f.tab->listingLayout_.sections[0].folded = !f.tab->listingLayout_.sections[0].folded;
+    f.tab->listingLayoutChanged(f.ctx);
+    auto competing = f.tab->listingLayout_;
+    competing.peHeaderVisible = !competing.peHeaderVisible;
+    CHECK(document.checkpointView(document.editTicket(), ImageVA{16}, true, &competing).accepted);
+    const auto competingSaved = SerializeProject(document.project());
+    CHECK(!f.tab->saveProjectState(f.ctx) && SerializeProject(document.project()) == competingSaved);
+    CHECK(f.tab->listingLayoutDirty_ && f.tab->projectCheckpointError_);
+    metadataAllocationFailure = 0;
+    CHECK(!f.tab->reloadListingLayout(f.ctx));
+    metadataAllocationFailure = -1;
+    CHECK(f.tab->listingLayoutDirty_ && SerializeProject(document.project()) == competingSaved);
+    CHECK(f.tab->reloadListingLayout(f.ctx) && !f.tab->listingLayoutDirty_);
+
+    // Different documents may have identical counters. A retained child cannot
+    // publish its cursor or layout into that other owner.
+    const auto originalDocument = f.ctx.staticDocumentId();
+    const auto otherPath = path + ".checkpoint-other";
+    { std::ofstream file(otherPath, std::ios::binary); file.put('\x90'); file.put('\xC3'); }
+    CHECK(f.ctx.beginRawLoadPath(otherPath, 8192, Arch::X64, 8192, {}, {}));
+    bool otherLoaded = false;
+    for (size_t i = 0; i < 1000; ++i) {
+        const auto result = f.ctx.pollBinaryLoad();
+        if (result.completed) { otherLoaded = result.success; break; }
+        Sleep(2);
+    }
+    CHECK(otherLoaded && f.ctx.applyPendingDocumentCommand().success);
+    CHECK(f.ctx.staticDocumentId() != originalDocument);
+    const auto otherBefore = SerializeProject(f.ctx.staticProject());
+    CHECK(!f.tab->saveProjectState(f.ctx));
+    CHECK(SerializeProject(f.ctx.staticProject()) == otherBefore);
+    CHECK(f.ctx.queueActivateStaticDocument(originalDocument));
+    CHECK(f.ctx.applyPendingDocumentCommand().success);
+
+    // Same-document replacement can restart the byte revision. Saving before
+    // synchronization is refused; an allocation-failed load retains the retry.
+    CHECK(document.flush());
+    BinaryFile replacement; CHECK(replacement.loadRaw(path, 4096));
+    ProjectState replacementProject; replacementProject.hash = replacement.contentHash();
+    CHECK(document.replaceImage(std::move(replacement), std::move(replacementProject), Engine::Zydis, Arch::X64,
+        DocumentInstallPersistence::DurableSnapshot));
+    AppContextFixtureAccess::synchronizeProjectSaveMirror(f.ctx);
+    const auto replacedBefore = SerializeProject(document.project());
+    CHECK(!f.tab->saveProjectState(f.ctx) && SerializeProject(document.project()) == replacedBefore);
+    metadataAllocationFailure = 0;
+    CHECK(!f.tab->synchronizeDocumentImage(f.ctx));
+    metadataAllocationFailure = -1;
+    CHECK(!f.tab->observedImageGenerationValid_ && !f.tab->projectLoaded_);
+    CHECK(!f.tab->saveProjectState(f.ctx) && SerializeProject(document.project()) == replacedBefore);
+    CHECK(f.tab->synchronizeDocumentImage(f.ctx));
+    f.ctx.staticAnalysis().cancelAndWaitIdle();
+    CHECK(f.tab->saveProjectState(f.ctx));
+
+    // Invalid drafts block the real transition path, then recover without
+    // losing the existing project. Blank documents remain freely closable.
+    f.tab->listingLayout_.sections[0].name.assign(257, 'x');
+    f.tab->listingLayoutChanged(f.ctx);
+    std::string error;
+    // Non-started presentation owners submit no native command. A refused view
+    // checkpoint must leave these owners intact before transition retirement.
+    f.tab->livePatchWorkflow_ = std::make_unique<BinaryViewTab::PendingLivePatch>();
+    f.tab->livePatchWorkflow_->document = document.editTicket();
+    f.tab->livePatchWorkflow_->workflow = std::make_unique<LivePatchWorkflow>(
+        f.ctx.debug, document.id(), PreparedDocumentPatch{}, DebugMemoryWriteRequest{});
+    f.tab->stackWrite_ = std::make_unique<BinaryViewTab::PendingStackWrite>();
+    f.tab->stackWrite_->attempt = 177;
+    auto* const pendingLive = f.tab->livePatchWorkflow_.get();
+    auto* const pendingStack = f.tab->stackWrite_.get();
+    CHECK(!f.tab->prepareDocumentTransition(f.ctx, true, error) && !error.empty());
+    CHECK(f.tab->livePatchWorkflow_.get() == pendingLive && f.tab->stackWrite_.get() == pendingStack);
+    if (f.tab->livePatchWorkflow_) CHECK(!f.tab->livePatchWorkflow_->workflow->retired());
+    if (f.tab->stackWrite_) CHECK(f.tab->stackWrite_->attempt == 177);
+    f.tab->livePatchWorkflow_.reset(); f.tab->stackWrite_.reset();
+    CHECK(!document.close(&error) && document.viewCheckpointPending());
+    CHECK(f.tab->reloadListingLayout(f.ctx));
+    CHECK(f.tab->prepareDocumentTransition(f.ctx, true, error));
+    CHECK(f.ctx.clearStaticImage(&error));
+    CHECK(f.tab->synchronizeDocumentImage(f.ctx) && f.tab->saveProjectState(f.ctx));
+    CHECK(f.tab->prepareDocumentTransition(f.ctx, true, error));
+
+    // App's verified exit must keep the document alive while its layout cannot
+    // checkpoint, rather than letting a sidecar save acknowledge an old view.
+    App app;
+    auto& ctx = AppExitTestAccess::context(app);
+    CHECK(ctx.beginRawLoadPath(path, 0, Arch::X64, 0, {}, {}));
+    bool loaded = false;
+    for (size_t i = 0; i < 1000; ++i) {
+        const auto result = ctx.pollBinaryLoad();
+        if (result.completed) { loaded = result.success; break; }
+        Sleep(2);
+    }
+    CHECK(loaded && ctx.applyPendingDocumentCommand().success);
+    auto* view = AppExitTestAccess::view(app);
+    CHECK(view != nullptr);
+    if (view) {
+        ctx.staticAnalysis().cancelAndWaitIdle();
+        CHECK(view->synchronizeDocumentImage(ctx));
+        view->listingLayout_.sections[0].name.assign(257, 'x');
+        view->listingLayoutChanged(ctx);
+        app.requestExit(); AppExitTestAccess::poll(app);
+        CHECK(!app.wantsExit() && !app.exitFailureReason().empty());
+        CHECK(AppContextFixtureAccess::active(ctx).viewCheckpointPending());
+        CHECK(view->reloadListingLayout(ctx));
+        app.requestExit(); AppExitTestAccess::poll(app);
+        CHECK(app.wantsExit());
+    }
+    std::printf("Document view UI: %zu allocation refusals; owner reconciliation, pending save/close/exit and retry %s\n",
+        refusals, failures == failuresBefore ? "passed" : "FAILED");
+}
+
+static void checkNativePseudocodeFormatting(const std::string& path) { ds::DecompilerUiFixtureAccess::checkNativePseudocodeFormatting(path); }
+
+void ds::DecompilerUiFixtureAccess::checkNativePseudocodeFormatting(const std::string& path) {
+    Fixture f(path);
+    auto& tab = *f.tab;
+    StaticDecompileUiFixtureAccess::ownership(tab, f.ctx, true);
+    const auto context = StaticDecompileUiFixtureAccess::context(tab, false);
+    tab.decompValid_ = true;
+    tab.functionsDirty_ = false;
+    DecompResult original;
+    original.text = "__int64 beautify(__int64 arg) {\n    return call(arg, argument_with_long_name_one, argument_with_long_name_two, argument_with_long_name_three, argument_with_long_name_four);\n}\n";
+    original.lineVA = {0, 0, 0};
+    original.lineOrigins = {{}, {0, true, SourceOriginGranularity::Instruction}, {}};
+    original.complete = false;
+    original.incompleteReason = "authored partial input";
+    original.diagnostics.push_back({DecompileDiagnosticKind::ClippedInput, "retained diagnostic"});
+    StaticDecompileUiFixtureAccess::seed(tab, f.ctx, 0, context, original);
+    tab.pseudoLang_ = 1;
+    tab.applyDecompLang(original);
+    CHECK(tab.pseudoBeautify_ && tab.decompFormatDiagnostic_.empty());
+    CHECK(!tab.decompComplete_ && tab.decompIncompleteReason_ == original.incompleteReason);
+    CHECK(tab.decompDiagnostics_.size() == 1 && tab.decompDiagnostics_[0].message == "retained diagnostic");
+    CHECK(tab.decompLines_.size() == tab.decompLineOrigins_.size());
+    CHECK(tab.decompLines_.size() == tab.decompLineVA_.size());
+    CHECK(tab.decompLines_.size() == tab.decompLineTextOffsets_.size());
+    size_t wrappedZeroOrigins = 0;
+    for (size_t i = 0; i < tab.decompLines_.size(); ++i) {
+        const auto& origin = tab.decompLineOrigins_[i];
+        if (origin.valid) {
+            ++wrappedZeroOrigins;
+            CHECK(origin.va == 0 && origin.granularity == SourceOriginGranularity::Instruction);
+        }
+        if (tab.decompLines_[i].empty()) CHECK(!origin.valid);
+    }
+    CHECK(wrappedZeroOrigins > 3);
+    CHECK(!tab.decompSyntax_.spans.empty());
+    const std::string formatted = tab.decompText_;
+    tab.pseudoBeautify_ = false;
+    tab.refreshDecompPresentation();
+    CHECK(tab.decompText_ == DecompileToPython(original).text);
+    tab.pseudoBeautify_ = true;
+    tab.refreshDecompPresentation();
+    CHECK(tab.decompText_ == formatted);
+    tab.pseudoLang_ = 0;
+    tab.refreshDecompPresentation();
+    CHECK(tab.decompText_.find("    return call(") != std::string::npos);
+    const auto* cached = StaticDecompileUiFixtureAccess::cached(tab, 0, context);
+    CHECK(cached && cached->text == original.text && cached->lineVA == original.lineVA);
+    CHECK(cached && cached->lineOrigins[1].valid && cached->lineOrigins[1].va == 0);
+    CHECK(cached && !cached->complete && cached->diagnostics.size() == 1);
+    // LIVE formatting consumes the captured result; changing presentation does
+    // not acquire another memory read or borrow FILE source addresses.
+    auto live = std::make_shared<LiveDecompileObservation>();
+    live->result = original;
+    tab.livePresentationObservation_ = live;
+    tab.refreshLivePseudocodePresentation();
+    CHECK(tab.pseudoLines_.size() == tab.pseudoOrigins_.size());
+    CHECK(tab.pseudoLines_.size() == tab.pseudoLineOffsets_.size());
+    CHECK(!tab.pseudoSyntax_.spans.empty());
+    CHECK(tab.livePresentationObservation_->result.text == original.text);
+    tab.pseudoBeautify_ = false;
+    tab.refreshLivePseudocodePresentation();
+    CHECK(tab.pseudoText_ == original.text);
+    CHECK(tab.pseudoOrigins_[1].valid && tab.pseudoOrigins_[1].va == 0);
+    // A retired image/ownership publication cannot be resurrected by a format
+    // or language toggle before the next analysis result arrives.
+    tab.retireStaticDecompilation();
+    tab.refreshDecompPresentation();
+    CHECK(!tab.decompPresentationAvailable_ && tab.decompText_.empty() && tab.decompLineOrigins_.empty());
+}
+
 int main() {
+    // Keep the last completed fixture visible if a later native assertion or
+    // access violation terminates the process while its output is redirected.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     char patchRestorationChild[8]{};
     if (GetEnvironmentVariableA("DS_PATCH_RESTORATION_CHILD", patchRestorationChild,
                                static_cast<DWORD>(sizeof(patchRestorationChild))) &&
@@ -1214,7 +1871,8 @@ int main() {
     }
     char temporary[MAX_PATH]{};
     if (!GetEnvironmentVariableA("DS_STATIC_LISTING_TEST_ROOT", temporary, MAX_PATH)) return 2;
-    const std::string path = std::string(temporary) + "\\listing.raw";
+    const std::string fixtureRoot = ds::test::CanonicalFixtureRoot(temporary);
+    const std::string path = fixtureRoot + "\\listing.raw";
     { std::ofstream output(path, std::ios::binary); for (size_t i = 0; i < 128 * 4096 / 2; ++i) { output.put('\xFF'); output.put('\xC0'); } }
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -1238,15 +1896,28 @@ int main() {
         char liveScrollOnly[8]{};
         const bool onlyLiveScroll = GetEnvironmentVariableA("DS_LIVE_SCROLL_ONLY",
             liveScrollOnly, sizeof(liveScrollOnly)) && liveScrollOnly[0] == '1';
-        if (onlyLiveScroll) {
+        char beautifyOnly[8]{};
+        const bool onlyBeautify = GetEnvironmentVariableA("DS_BEAUTIFY_ONLY",
+            beautifyOnly, sizeof(beautifyOnly)) && beautifyOnly[0] == '1';
+        char staticFollowOnly[8]{};
+        const bool onlyStaticFollow = GetEnvironmentVariableA("DS_STATIC_FOLLOW_ONLY", staticFollowOnly, sizeof(staticFollowOnly)) && staticFollowOnly[0] == '1';
+        if (onlyStaticFollow) {
+            checkStaticFollowWorkflow(path);
+        } else if (onlyBeautify) {
+            checkNativePseudocodeFormatting(path);
+        } else if (onlyLiveScroll) {
             checkLiveAssemblyScrolling(path);
         } else {
+        checkFixturePersistenceIsolation(path);
         checkRetainedActions(path);
+        checkNativePseudocodeFormatting(path);
         checkSavedRestore(path);
         checkInputPaths(path, true);
         checkInputPaths(path, false);
         checkSelectionMenu(path, true);
         checkSelectionMenu(path, false);
+        checkClassifiedSelectionMenu(path, true);
+        checkClassifiedSelectionMenu(path, false);
         checkSavedPatchReopen(path);
         checkSavedPatchRecovery(path);
         checkBigEndianPatchPadding(path);
@@ -1254,19 +1925,41 @@ int main() {
         checkContextMenu(path, false);
         checkPopupAfterEviction(path);
         checkMultiRowPatch(path);
+        checkWorkflowPatchTransactions(path);
+        checkWorkflowHistory(path);
+        checkWorkflowNavigation(path);
         checkReferenceWorkflow(path);
         checkNavigationWorkflow(path);
+        checkStaticFollowWorkflow(path);
         checkIntentWorkflows(path);
+        checkTypeAnnotationsWorkbench(path);
+        checkNativePersistentTypes(path);
         checkWorkflowRefinement(path);
         checkNavigatorRefinement(path);
+        checkStringByteSearchWorkflow(path);
+        checkInitialListingAdoption(path);
         checkFunctionNavigator(path);
         checkStaticXrefWorkflow(path);
         checkNotesAndTypesPreservation(path);
+        checkDocumentViewCheckpoint(path);
         checkCompletePinnedReferences(path);
         checkTypesClosePrompt(path);
         checkNotesEditorBoundaries();
+    checkMetadataEditors(path);
+    checkDocumentWatchExpressions(path);
+    checkDocumentBreakpointIntent(path);
+    checkDocumentTypesIntent(path);
+    checkDocumentSynthesisIntent(path);
+        checkConnectionsIntent(path);
+    checkDocumentSaveSnapshot(path);
+    checkOwnedBinaryLoadTasks(path);
+    checkOwnedLiveModuleLoads(path);
         checkValueOriginWorkbench(path);
+        checkDecompilerGuidedWorkbench(path);
         checkStringTraceWorkbench(path);
+        checkBehaviorWorkbench(path);
+        checkBeginnerBehavior(path);
+        checkPseudocodeSourceScroll(path);
         checkMemoryValueHints(path);
         checkInstructionCopy(path);
         checkContextActionDispatcher(path);
@@ -1275,24 +1968,31 @@ int main() {
         checkLivePatchMappingAndSkippedOutcome(path);
         checkStaticPatchRestoration(path);
         checkLivePatchByteRestoration(path);
+        checkFileBreakpointNativeReceipts(path);
         checkPatchTabVisibility(path);
         checkLiveAssemblyScrolling(path);
         checkTraceWorkflow(path);
         checkExecutionHistoryView();
         checkBacktraceWorkbench(path);
+        checkNamingEvidenceWorkbench(path);
         checkListingColumns(path);
         checkListingVisualSignals(path);
-        checkGameMakerActions(temporary);
+        checkGameMakerActions(fixtureRoot);
+        checkSavedGameMakerIntent(fixtureRoot);
         checkReleaseWorkbench(path);
         checkRegisterEditorPresentation(path);
         checkInspectorObservationValidity(path);
         checkWorkbenchShell();
         checkApplicationExit(path);
+        checkFileWorkflows(path);
         checkPaletteActionRetention();
+        checkPaletteByteOffsetNavigation(path);
         checkShellKeyboardNavigation();
         checkUiConsistencyMatrix();
         checkHexRefinement(path); // actual-font matrix runs after default-font fixtures
         checkPatchPanelRestoration(path);
+        captureDecompilerGuidedWorkbench(path);
+        captureBehaviorWorkbench(path);
         }
     } catch (const std::exception& error) { std::printf("EXCEPTION: %s\n", error.what()); ++failures; }
     ImGui::DestroyContext();

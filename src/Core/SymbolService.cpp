@@ -48,6 +48,12 @@ public:
     bool addressOf(const std::string& name, uint64_t& address) override {
         return resolver_.addressOf(name, address);
     }
+    bool enumerateStaticFunctions(size_t maxCount, size_t maxBytes,
+                                  const std::function<bool()>& cancelled,
+                                  SymbolFunctionCatalog& result) override {
+        return resolver_.enumerateStaticFunctions(maxCount, maxBytes,
+                                                  cancelled, result);
+    }
 
 private:
     SymbolResolver resolver_;
@@ -96,6 +102,17 @@ void sanitizeRecord(SymbolRecord& value) {
         compactTo(local.name, kMaxLocalName);
         compactTo(local.type, kMaxSymbolText);
         compactTo(local.location, kMaxLocalLocation);
+        if (local.storage > SymbolLocalStorage::Constant)
+            local.storage = SymbolLocalStorage::Unknown;
+        if (!local.widthValid || !local.widthBits) {
+            local.widthValid = false;
+            local.widthBits = 0;
+        }
+        if (local.scope > SymbolLocalScope::Range ||
+            (local.scope == SymbolLocalScope::Range && local.scopeEnd <= local.scopeStart))
+            local.scope = SymbolLocalScope::Unknown;
+        if (local.scope == SymbolLocalScope::Unknown) local.scopeStart = local.scopeEnd = 0;
+        if (local.scope == SymbolLocalScope::QueryPoint) local.scopeEnd = 0;
         compactLocals.push_back(std::move(local));
     }
     value.locals.swap(compactLocals);
@@ -108,6 +125,98 @@ size_t recordCost(const SymbolRecord& value) {
         cost += sizeof(SymbolLocal) + local.name.size() + local.type.size() +
                 local.location.size();
     return cost;
+}
+
+void sanitizeFunctionName(std::string& value) {
+    compactTo(value, kMaxSymbolText);
+    for (char& ch : value) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20 || byte == 0x7f) ch = '?';
+    }
+}
+
+size_t functionCost(const SymbolFunctionRecord& value) {
+    return sizeof(SymbolFunctionRecord) + value.name.size();
+}
+
+bool preferFunction(const SymbolFunctionRecord& candidate,
+                    const SymbolFunctionRecord& current) {
+    if (candidate.publicSymbol != current.publicSymbol)
+        return !candidate.publicSymbol;
+    if ((candidate.size != 0) != (current.size != 0)) return candidate.size != 0;
+    if (candidate.name.size() != current.name.size())
+        return candidate.name.size() < current.name.size();
+    return candidate.name < current.name;
+}
+
+std::shared_ptr<const SymbolFunctionCatalog> sanitizeFunctionCatalog(
+    SymbolFunctionCatalog input, uint64_t generation,
+    size_t maxCount, size_t maxBytes, size_t& retainedBytes) {
+    auto output = std::make_shared<SymbolFunctionCatalog>();
+    output->generation = generation;
+    output->truncated = input.truncated;
+    retainedBytes = sizeof(SymbolFunctionCatalog);
+    if (!maxCount || maxBytes <= retainedBytes) {
+        output->truncated = output->truncated || !input.functions.empty();
+        return output;
+    }
+
+    const size_t maxByBytes = (maxBytes - retainedBytes) /
+                              sizeof(SymbolFunctionRecord);
+    output->functions.reserve((std::min)({input.functions.size(), maxCount,
+                                          maxByBytes}));
+    std::unordered_map<uint64_t, size_t> byAddress;
+    byAddress.reserve(output->functions.capacity());
+    const size_t scanCap = maxCount > ((std::numeric_limits<size_t>::max)() - 1024) / 4
+        ? (std::numeric_limits<size_t>::max)() : maxCount * 4 + 1024;
+    const size_t scanCount = (std::min)(input.functions.size(), scanCap);
+    if (scanCount < input.functions.size()) output->truncated = true;
+
+    for (size_t i = 0; i < scanCount; ++i) {
+        SymbolFunctionRecord candidate = std::move(input.functions[i]);
+        sanitizeFunctionName(candidate.name);
+        if (candidate.name.empty() || candidate.name.find('\0') != std::string::npos) {
+            output->truncated = true;
+            continue;
+        }
+        if (candidate.size && candidate.address >
+            (std::numeric_limits<uint64_t>::max)() - candidate.size) {
+            candidate.size = 0;
+            output->truncated = true;
+        }
+        auto existing = byAddress.find(candidate.address);
+        if (existing != byAddress.end()) {
+            SymbolFunctionRecord& current = output->functions[existing->second];
+            if (!preferFunction(candidate, current)) continue;
+            const size_t oldCost = functionCost(current);
+            const size_t newCost = functionCost(candidate);
+            if (newCost > oldCost && newCost - oldCost >
+                maxBytes - (std::min)(retainedBytes, maxBytes)) {
+                output->truncated = true;
+                continue;
+            }
+            retainedBytes -= (std::min)(retainedBytes, oldCost);
+            retainedBytes += newCost;
+            current = std::move(candidate);
+            continue;
+        }
+        const size_t cost = functionCost(candidate);
+        if (output->functions.size() >= maxCount ||
+            cost > maxBytes - (std::min)(retainedBytes, maxBytes)) {
+            output->truncated = true;
+            break;
+        }
+        const size_t index = output->functions.size();
+        output->functions.push_back(std::move(candidate));
+        byAddress.emplace(output->functions.back().address, index);
+        retainedBytes += cost;
+    }
+    std::sort(output->functions.begin(), output->functions.end(),
+              [](const SymbolFunctionRecord& a, const SymbolFunctionRecord& b) {
+                  if (a.address != b.address) return a.address < b.address;
+                  return a.name < b.name;
+              });
+    return output;
 }
 
 void copyBasicRecord(const SymbolRecord& source, SymbolRecord& destination) {
@@ -137,7 +246,7 @@ struct SymbolService::Impl {
         std::shared_ptr<void> liveHandle;
         std::vector<SymbolModuleSpec> modules;
     };
-    enum class RequestKind : uint8_t { Bind, Reset, Address, Name };
+    enum class RequestKind : uint8_t { Bind, Reset, Address, Name, StaticFunctions };
     struct Request {
         RequestKind kind = RequestKind::Reset;
         uint64_t generation = 0;
@@ -166,8 +275,13 @@ struct SymbolService::Impl {
         limits.maxAddressCache = (std::max<size_t>)(1, (std::min<size_t>)(limits.maxAddressCache, 262144));
         limits.maxNameCache = (std::max<size_t>)(1, (std::min<size_t>)(limits.maxNameCache, 65536));
         limits.maxModules = (std::max<size_t>)(1, (std::min<size_t>)(limits.maxModules, 16384));
+        limits.maxStaticFunctions = (std::max<size_t>)(1,
+            (std::min<size_t>)(limits.maxStaticFunctions, 1000000));
         limits.maxRetainedBytes = (std::max<size_t>)(1024 * 1024,
             (std::min<size_t>)(limits.maxRetainedBytes, 1024ull * 1024ull * 1024ull));
+        limits.maxStaticFunctionBytes = (std::max<size_t>)(256,
+            (std::min<size_t>)(limits.maxStaticFunctionBytes,
+                limits.maxRetainedBytes / 2));
         limits.maxQueuedBytes = (std::max<size_t>)(64 * 1024,
             (std::min<size_t>)(limits.maxQueuedBytes, 256ull * 1024ull * 1024ull));
         if (!factory) factory = [] { return std::make_unique<ResolverBackend>(); };
@@ -189,12 +303,15 @@ struct SymbolService::Impl {
         pendingBasicAddresses.clear();
         pendingDetailedAddresses.clear();
         pendingNames.clear();
+        staticFunctionsPending = false;
+        staticFunctions.reset();
         addresses.clear();
         addressOrder.clear();
         names.clear();
         nameOrder.clear();
         addressBytes = 0;
         nameBytes = 0;
+        staticFunctionBytes = 0;
         pendingBytes = 0;
     }
 
@@ -275,6 +392,9 @@ struct SymbolService::Impl {
                                       : pendingBasicAddresses.erase(request.address) != 0;
         } else if (request.kind == RequestKind::Name) {
             erased = pendingNames.erase(request.nameKey) != 0;
+        } else if (request.kind == RequestKind::StaticFunctions) {
+            erased = staticFunctionsPending;
+            staticFunctionsPending = false;
         }
         if (erased) pendingBytes -= (std::min)(pendingBytes, request.pendingCost);
     }
@@ -339,8 +459,20 @@ struct SymbolService::Impl {
             auto order = std::find(addressOrder.begin(), addressOrder.end(), request.address);
             if (order != addressOrder.end()) addressOrder.erase(order);
         }
+        // The catalog owns at most half of the retained-memory budget. Trim
+        // optional rich locals before evicting unrelated point-lookups so the
+        // combined catalog/cache accounting remains a hard bound.
+        while (staticFunctionBytes + cost > limits.maxRetainedBytes &&
+               !result.locals.empty()) {
+            const auto& local = result.locals.back();
+            const size_t localCost = sizeof(SymbolLocal) + local.name.size() +
+                                     local.type.size() + local.location.size();
+            cost -= (std::min)(cost, localCost);
+            result.locals.pop_back();
+        }
         while ((addresses.size() >= limits.maxAddressCache ||
-                addressBytes + nameBytes + cost > limits.maxRetainedBytes) &&
+                addressBytes + nameBytes + staticFunctionBytes + cost >
+                    limits.maxRetainedBytes) &&
                !addressOrder.empty()) {
             const uint64_t victim = addressOrder.front();
             addressOrder.pop_front();
@@ -350,7 +482,8 @@ struct SymbolService::Impl {
                 addresses.erase(found);
             }
         }
-        while (addressBytes + nameBytes + cost > limits.maxRetainedBytes && !nameOrder.empty()) {
+        while (addressBytes + nameBytes + staticFunctionBytes + cost >
+               limits.maxRetainedBytes && !nameOrder.empty()) {
             const std::string victim = std::move(nameOrder.front());
             nameOrder.pop_front();
             auto found = names.find(victim);
@@ -383,7 +516,8 @@ struct SymbolService::Impl {
             if (order != nameOrder.end()) nameOrder.erase(order);
         }
         while ((names.size() >= limits.maxNameCache ||
-                addressBytes + nameBytes + cost > limits.maxRetainedBytes) &&
+                addressBytes + nameBytes + staticFunctionBytes + cost >
+                    limits.maxRetainedBytes) &&
                !nameOrder.empty()) {
             const std::string victim = std::move(nameOrder.front());
             nameOrder.pop_front();
@@ -393,7 +527,8 @@ struct SymbolService::Impl {
                 names.erase(entry);
             }
         }
-        while (addressBytes + nameBytes + cost > limits.maxRetainedBytes && !addressOrder.empty()) {
+        while (addressBytes + nameBytes + staticFunctionBytes + cost >
+               limits.maxRetainedBytes && !addressOrder.empty()) {
             const uint64_t victim = addressOrder.front();
             addressOrder.pop_front();
             auto entry = addresses.find(victim);
@@ -410,6 +545,55 @@ struct SymbolService::Impl {
         ++revision;
     }
 
+    void publishStaticFunctions(const Request& request,
+                                SymbolFunctionCatalog catalog) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (request.generation != generation) {
+                ++staleResults;
+                return;
+            }
+        }
+        size_t cost = 0;
+        auto sanitized = sanitizeFunctionCatalog(
+            std::move(catalog), request.generation,
+            limits.maxStaticFunctions, limits.maxStaticFunctionBytes, cost);
+
+        std::lock_guard<std::mutex> lock(mutex);
+        if (request.generation != generation) {
+            ++staleResults;
+            return;
+        }
+        retirePendingLocked(request);
+        staticFunctionBytes = 0;
+        staticFunctions.reset();
+        while (addressBytes + nameBytes + cost > limits.maxRetainedBytes &&
+               !addressOrder.empty()) {
+            const uint64_t victim = addressOrder.front();
+            addressOrder.pop_front();
+            auto entry = addresses.find(victim);
+            if (entry != addresses.end()) {
+                addressBytes -= (std::min)(addressBytes, entry->second.cost);
+                addresses.erase(entry);
+            }
+        }
+        while (addressBytes + nameBytes + cost > limits.maxRetainedBytes &&
+               !nameOrder.empty()) {
+            const std::string victim = std::move(nameOrder.front());
+            nameOrder.pop_front();
+            auto entry = names.find(victim);
+            if (entry != names.end()) {
+                nameBytes -= (std::min)(nameBytes, entry->second.cost);
+                names.erase(entry);
+            }
+        }
+        staticFunctions = std::move(sanitized);
+        staticFunctionBytes = cost;
+        lastError.clear();
+        ++completed;
+        ++revision;
+    }
+
     void publishWorkerFailure() noexcept {
         try {
             std::lock_guard<std::mutex> lock(mutex);
@@ -419,6 +603,7 @@ struct SymbolService::Impl {
             pendingBasicAddresses.clear();
             pendingDetailedAddresses.clear();
             pendingNames.clear();
+            staticFunctionsPending = false;
             pendingBytes = 0;
             lastError = "The symbol worker stopped after an unexpected internal exception.";
             ++failures;
@@ -499,6 +684,18 @@ struct SymbolService::Impl {
                         uint64_t address = 0;
                         const bool found = backend->addressOf(request.name, address);
                         publishName(request, found, address);
+                    } else if (request.kind == RequestKind::StaticFunctions) {
+                        SymbolFunctionCatalog catalog;
+                        const bool enumerated = backend->enumerateStaticFunctions(
+                            limits.maxStaticFunctions,
+                            limits.maxStaticFunctionBytes,
+                            [this, generation = request.generation] {
+                                return !generationIsCurrent(generation);
+                            }, catalog);
+                        if (!enumerated || !generationIsCurrent(request.generation))
+                            publishCancellation(request);
+                        else
+                            publishStaticFunctions(request, std::move(catalog));
                     }
                 }
             } catch (const std::exception& error) {
@@ -538,12 +735,15 @@ struct SymbolService::Impl {
     std::unordered_set<uint64_t> pendingBasicAddresses;
     std::unordered_set<uint64_t> pendingDetailedAddresses;
     std::unordered_set<std::string> pendingNames;
+    bool staticFunctionsPending = false;
+    std::shared_ptr<const SymbolFunctionCatalog> staticFunctions;
     std::unordered_map<uint64_t, AddressResult> addresses;
     std::deque<uint64_t> addressOrder;
     std::unordered_map<std::string, NameResult> names;
     std::deque<std::string> nameOrder;
     size_t addressBytes = 0;
     size_t nameBytes = 0;
+    size_t staticFunctionBytes = 0;
     size_t pendingBytes = 0;
 
     uint64_t requested = 0;
@@ -697,7 +897,8 @@ SymbolLookupState SymbolService::lookupAddress(uint64_t address, SymbolRecord& r
     }
     const size_t pendingCount = impl_->pendingBasicAddresses.size() +
                                 impl_->pendingDetailedAddresses.size() +
-                                impl_->pendingNames.size();
+                                impl_->pendingNames.size() +
+                                (impl_->staticFunctionsPending ? 1u : 0u);
     if (pendingCount >= impl_->limits.maxPending) {
         ++impl_->dropped;
         return SymbolLookupState::Unavailable;
@@ -715,9 +916,11 @@ SymbolLookupState SymbolService::lookupAddress(uint64_t address, SymbolRecord& r
         ++impl_->dropped;
         return SymbolLookupState::Unavailable;
     }
-    requestedSet.insert(address);
-    impl_->pendingBytes += request.pendingCost;
-    impl_->queue.push_back(std::move(request));
+    const auto pending = requestedSet.insert(address).first;
+    const auto cost = request.pendingCost;
+    try { impl_->queue.push_back(std::move(request)); }
+    catch (...) { requestedSet.erase(pending); throw; }
+    impl_->pendingBytes += cost;
     ++impl_->requested;
     impl_->wake.notify_one();
     return SymbolLookupState::Pending;
@@ -746,7 +949,8 @@ SymbolLookupState SymbolService::lookupName(const std::string& name, uint64_t& a
         return SymbolLookupState::Pending;
     }
     if (impl_->pendingBasicAddresses.size() + impl_->pendingDetailedAddresses.size() +
-        impl_->pendingNames.size() >= impl_->limits.maxPending) {
+        impl_->pendingNames.size() + (impl_->staticFunctionsPending ? 1u : 0u) >=
+            impl_->limits.maxPending) {
         ++impl_->dropped;
         return SymbolLookupState::Unavailable;
     }
@@ -763,12 +967,78 @@ SymbolLookupState SymbolService::lookupName(const std::string& name, uint64_t& a
         ++impl_->dropped;
         return SymbolLookupState::Unavailable;
     }
-    impl_->pendingNames.insert(key);
-    impl_->pendingBytes += request.pendingCost;
-    impl_->queue.push_back(std::move(request));
+    const auto pending = impl_->pendingNames.insert(key).first;
+    const auto cost = request.pendingCost;
+    try { impl_->queue.push_back(std::move(request)); }
+    catch (...) { impl_->pendingNames.erase(pending); throw; }
+    impl_->pendingBytes += cost;
     ++impl_->requested;
     impl_->wake.notify_one();
     return SymbolLookupState::Pending;
+}
+
+SymbolCatalogState SymbolService::requestStaticFunctionCatalog() {
+    std::unique_lock<std::mutex> lock(impl_->mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return SymbolCatalogState::Pending;
+    if (impl_->stopping || !impl_->session ||
+        impl_->session->kind != Impl::SessionKind::Binary ||
+        impl_->failedGeneration == impl_->generation)
+        return SymbolCatalogState::Unavailable;
+    if (impl_->staticFunctions) return SymbolCatalogState::Ready;
+    if (impl_->staticFunctionsPending) {
+        ++impl_->coalesced;
+        return SymbolCatalogState::Pending;
+    }
+    const size_t pendingCount = impl_->pendingBasicAddresses.size() +
+                                impl_->pendingDetailedAddresses.size() +
+                                impl_->pendingNames.size();
+    if (pendingCount >= impl_->limits.maxPending) {
+        ++impl_->dropped;
+        return SymbolCatalogState::Unavailable;
+    }
+
+    Impl::Request request;
+    request.kind = Impl::RequestKind::StaticFunctions;
+    request.generation = impl_->generation;
+    request.session = impl_->session;
+    request.pendingCost = sizeof(Impl::Request);
+    if (request.pendingCost > impl_->limits.maxQueuedBytes -
+                              (std::min)(impl_->pendingBytes,
+                                         impl_->limits.maxQueuedBytes)) {
+        ++impl_->dropped;
+        return SymbolCatalogState::Unavailable;
+    }
+    const auto cost = request.pendingCost;
+    impl_->queue.push_back(std::move(request));
+    impl_->staticFunctionsPending = true;
+    impl_->pendingBytes += cost;
+    ++impl_->requested;
+    impl_->wake.notify_one();
+    return SymbolCatalogState::Pending;
+}
+
+SymbolCatalogState SymbolService::staticFunctionCatalog(
+    std::shared_ptr<const SymbolFunctionCatalog>& result) const {
+    result.reset();
+    std::unique_lock<std::mutex> lock(impl_->mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return SymbolCatalogState::Pending;
+    if (impl_->stopping || !impl_->session ||
+        impl_->session->kind != Impl::SessionKind::Binary ||
+        impl_->failedGeneration == impl_->generation)
+        return SymbolCatalogState::Unavailable;
+    if (impl_->staticFunctions) {
+        result = impl_->staticFunctions;
+        ++impl_->cacheHits;
+        return SymbolCatalogState::Ready;
+    }
+    if (impl_->staticFunctionsPending) return SymbolCatalogState::Pending;
+    return SymbolCatalogState::NotRequested;
+}
+
+SymbolServiceIdentityStamp SymbolService::identityStamp() const {
+    std::unique_lock<std::mutex> lock(impl_->mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return {};
+    return {impl_->generation, impl_->revision};
 }
 
 SymbolServiceStats SymbolService::stats() const {
@@ -789,11 +1059,19 @@ SymbolServiceStats SymbolService::stats() const {
     result.revision = impl_->revision;
     result.queued = impl_->queue.size();
     result.pending = impl_->pendingBasicAddresses.size() +
-                     impl_->pendingDetailedAddresses.size() + impl_->pendingNames.size();
+                     impl_->pendingDetailedAddresses.size() + impl_->pendingNames.size() +
+                     (impl_->staticFunctionsPending ? 1u : 0u);
     result.cachedAddresses = impl_->addresses.size();
     result.cachedNames = impl_->names.size();
-    result.retainedBytes = impl_->addressBytes + impl_->nameBytes;
+    result.cachedStaticFunctions = impl_->staticFunctions
+        ? impl_->staticFunctions->functions.size() : 0;
+    result.staticFunctionBytes = impl_->staticFunctionBytes;
+    result.retainedBytes = impl_->addressBytes + impl_->nameBytes +
+                           impl_->staticFunctionBytes;
     result.pendingBytes = impl_->pendingBytes;
+    result.staticFunctionsPending = impl_->staticFunctionsPending;
+    result.staticFunctionsTruncated = impl_->staticFunctions &&
+                                      impl_->staticFunctions->truncated;
     result.busy = impl_->busy;
     result.lastError = impl_->lastError;
     return result;

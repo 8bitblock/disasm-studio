@@ -45,7 +45,7 @@ struct ModuleAnalysisCache {
     std::shared_ptr<const CodeDataMap> codeData;
     uint64_t                   listingCodeBytes = 0;
     uint64_t                   listingCodePages = 0;
-    std::shared_ptr<XrefIndex> xref;
+    std::shared_ptr<const XrefIndex> xref;
     std::string                summary;
     bool stringsTruncated = false;
     bool funcsValid = false, stringsValid = false, listingValid = false;

@@ -126,6 +126,7 @@ uint64_t instructionHash(const SemanticInstruction& instruction,
         mixText(hash, operand.indexRegister);
         mixIntegral(hash, operand.scale);
         mixByte(hash, operand.pcRelative ? 1u : 0u);
+        mixIntegral(hash, operand.addressWidthBits);
         mixByte(hash, operand.valueIsRelocation ? 1u : 0u);
 
         if (operand.kind == OperandKind::Immediate || operand.kind == OperandKind::Pointer) {
@@ -843,6 +844,7 @@ SemanticInstruction MakeSemanticInstruction(const Instruction& instruction) {
         operand.displacement = input.displacement;
         operand.displacementValid = input.displacementValid;
         operand.pcRelative = input.pcRelative;
+        operand.addressWidthBits = input.addressWidthBits;
         const bool directFlowValue = inputIndex == directFlowOperand;
         const bool absoluteMemory = input.kind == OperandKind::Memory &&
                                     input.baseRegister.empty() && input.indexRegister.empty();

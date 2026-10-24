@@ -493,12 +493,69 @@ static bool parseAddrString(const std::string& s, uint64_t& out) {
     return true;
 }
 
-void ConnectionsTab::renderLocalApiFramework(AppContext& ctx) {
-    ConnectionConfig& cfg = ctx.staticProject().connection;
-    if (apiProjectHash_ != ctx.staticProject().hash) {
-        apiProjectHash_ = ctx.staticProject().hash;
-        std::snprintf(apiTokenBuf_, sizeof(apiTokenBuf_), "%s", cfg.accessToken.c_str());
+bool ConnectionsTab::appendConnectionEvent(AppContext& ctx) {
+    try {
+        if (!ctx.validStaticConnectionsDraft(apiDraft_)) {
+            apiStatus_ = "The project or timeline changed. Review and retry; use New draft after a document, image or timeline change.";
+            return false;
+        }
+        ConnectionEnvelope event;
+        std::string error;
+        if (!DeserializeConnectionEnvelope(apiEventBuf_, event, &error)) { apiStatus_.swap(error); return false; }
+        auto prepared = ctx.prepareStaticConnectionsEdit(apiDraft_, AppendDocumentConnection{std::move(event)}, "append connection event");
+        if (!prepared.ready()) { apiStatus_ = prepared.preview().error; return false; }
+        std::string accepted = prepared.preview().historyBarrier
+            ? "Accepted. Older events were removed; this large edit cleared undo history."
+            : "Accepted. The timeline retains its newest 512 events.";
+        const auto result = ctx.commitStaticConnectionsEdit(std::move(prepared));
+        if (!result.accepted()) { apiStatus_ = result.error; return false; }
+        if (result.applied()) ctx.notifyDocumentProjectEdited();
+        apiDraft_ = apiTimelineDraft_ = ctx.beginStaticConnectionsDraft();
+        apiStatus_.swap(accepted);
+        return true;
+    } catch (const std::bad_alloc&) {
+        try { apiStatus_ = "Insufficient memory to prepare the event; the draft and saved timeline were kept."; } catch (...) {}
+        return false;
     }
+}
+bool ConnectionsTab::clearConnectionEvents(AppContext& ctx) {
+    try {
+        auto prepared = ctx.prepareStaticConnectionsEdit(apiTimelineDraft_, ClearDocumentConnections{}, "clear connection events");
+        if (!prepared.ready()) { apiStatus_ = prepared.preview().error; return false; }
+        std::string accepted = prepared.preview().historyBarrier
+            ? "Cleared events. This large edit cleared undo history." : "Cleared events.";
+        const auto result = ctx.commitStaticConnectionsEdit(std::move(prepared));
+        if (!result.accepted()) { apiStatus_ = result.error; return false; }
+        if (result.applied()) ctx.notifyDocumentProjectEdited();
+        apiTimelineDraft_ = ctx.beginStaticConnectionsDraft();
+        apiStatus_.swap(accepted);
+        return true;
+    } catch (const std::bad_alloc&) {
+        try { apiStatus_ = "Insufficient memory to prepare Clear; saved events were kept."; } catch (...) {}
+        return false;
+    }
+}
+bool ConnectionsTab::retryConnectionDraft(AppContext& ctx) {
+    const auto retry = ctx.retryStaticConnectionsDraft(apiDraft_);
+    if (!retry) {
+        apiStatus_ = "The document, image or timeline changed. The old draft is kept; start a new draft to target this timeline.";
+        return false;
+    }
+    apiDraft_ = retry; apiStatus_.clear(); return true;
+}
+bool ConnectionsTab::newConnectionDraft(AppContext& ctx) {
+    const auto draft = ctx.beginStaticConnectionsDraft();
+    if (!draft) { apiStatus_ = "Load a document before starting a timeline draft."; return false; }
+    apiDraft_ = apiTimelineDraft_ = draft; apiEventBuf_[0] = 0; apiStatus_.clear(); return true;
+}
+
+void ConnectionsTab::renderLocalApiFramework(AppContext& ctx) {
+    const ConnectionConfig& cfg = std::as_const(ctx).staticProject().connection;
+    // Disabled config has no draft to preserve. Refresh its bounded display for
+    // the actual document, including equal-content documents with other tokens.
+    std::snprintf(apiTokenBuf_, sizeof(apiTokenBuf_), "%s", cfg.accessToken.c_str());
+    if (!apiDraft_) apiDraft_ = ctx.beginStaticConnectionsDraft();
+    apiTimelineDraft_ = ctx.beginStaticConnectionsDraft();
 
     ui::PanelHeader("Local API schema");
     ImGui::PushTextWrapPos();
@@ -532,28 +589,16 @@ void ConnectionsTab::renderLocalApiFramework(AppContext& ctx) {
         ImGui::TextDisabled("Paste a schema message to validate and append it to the project timeline.");
         ImGui::InputTextMultiline("##apievent", apiEventBuf_, sizeof(apiEventBuf_),
                                   ImVec2(-1.0f, 96.0f * theme::UiScale()));
-        if (ImGui::Button("Validate + append")) {
-            ConnectionEnvelope ev;
-            std::string err;
-            if (DeserializeConnectionEnvelope(apiEventBuf_, ev, &err)) {
-                ctx.staticProject().connectionEvents.push_back(std::move(ev));
-                if (ctx.staticProject().connectionEvents.size() > 512)
-                    ctx.staticProject().connectionEvents.erase(
-                        ctx.staticProject().connectionEvents.begin(),
-                        ctx.staticProject().connectionEvents.begin() +
-                        (ctx.staticProject().connectionEvents.size() - 512));
-                ctx.markProjectDirty();
-                apiStatus_ = "accepted";
-            } else {
-                apiStatus_ = err;
-            }
-        }
+        if (ImGui::Button("Validate + append")) appendConnectionEvent(ctx);
         ui::SameLineIfFits(95.0f * theme::UiScale());
         if (ImGui::SmallButton("Clear events") &&
-            !ctx.staticProject().connectionEvents.empty()) {
-            ctx.staticProject().connectionEvents.clear();
-            ctx.markProjectDirty();
+            !ctx.staticProject().connectionEvents.empty()) clearConnectionEvents(ctx);
+        if (apiDraft_ && !ctx.validStaticConnectionsDraft(apiDraft_)) {
+            ImGui::TextColored(theme::col::warn(), "This draft needs review before it can be appended.");
+            if (ImGui::SmallButton("Review and retry draft")) retryConnectionDraft(ctx);
         }
+        ui::SameLineIfFits(150.0f * theme::UiScale());
+        if (ImGui::SmallButton("New draft for this document")) newConnectionDraft(ctx);
         if (!apiStatus_.empty()) {
             ImGui::TextDisabled("%s", apiStatus_.c_str());
         }
@@ -570,8 +615,11 @@ void ConnectionsTab::renderLocalApiFramework(AppContext& ctx) {
             ImGui::TableSetupColumn("Payload");
             ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 120.0f * theme::UiScale());
             ImGui::TableHeadersRow();
-            for (int i = (int)ctx.staticProject().connectionEvents.size() - 1;
-                 i >= 0; --i) {
+            ImGui::PushTextWrapPos(-1.0f);
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(ctx.staticProject().connectionEvents.size()));
+            while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const int i = static_cast<int>(ctx.staticProject().connectionEvents.size()) - 1 - row;
                 const ConnectionEnvelope& e =
                     ctx.staticProject().connectionEvents[(size_t)i];
                 ImGui::TableNextRow(); ImGui::PushID(i);
@@ -581,15 +629,26 @@ void ConnectionsTab::renderLocalApiFramework(AppContext& ctx) {
                 uint64_t va = 0;
                 if (parseAddrString(e.address, va)) {
                     if (ImGui::Selectable(e.address.c_str(), false, ImGuiSelectableFlags_SpanAllColumns))
-                        ctx.gotoAddress(va);
+                        ctx.gotoAddress(ds::ImageVA{va});
                 } else {
                     ImGui::TextDisabled("%s", e.address.empty() ? "-" : e.address.c_str());
                 }
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(e.method.c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(e.payloadJson.c_str());
+                ImGui::TableNextColumn();
+                const size_t previewBytes = (std::min)(e.payloadJson.size(), size_t{4096});
+                ImGui::TextUnformatted(e.payloadJson.data(), e.payloadJson.data() + previewBytes);
+                if (ImGui::BeginPopupContextItem("payload")) {
+                    if (ImGui::MenuItem("Copy complete payload")) ImGui::SetClipboardText(e.payloadJson.c_str());
+                    ImGui::EndPopup();
+                }
+                if (previewBytes != e.payloadJson.size()) {
+                    ui::ItemTooltip("Payload preview is limited to 4,096 bytes. Right-click to copy the complete payload.");
+                    ImGui::SameLine(); ImGui::TextDisabled("...");
+                }
                 ImGui::TableNextColumn(); ImGui::TextDisabled("%s", e.timestamp.c_str());
                 ImGui::PopID();
             }
+            ImGui::PopTextWrapPos();
             ui::EndDataTable();
         }
         ImGui::TreePop();
@@ -1021,7 +1080,7 @@ void ConnectionsTab::renderPayloadCapture(AppContext& ctx) {
         // A triage handoff is identity-bound. If the analyst switches documents,
         // reattaches, or already had an unrelated watch running, stop before any
         // more internal probes can be planted for the wrong target.
-        ctx.debug.stopNetworkObservation();
+        observerCommandReceipt_.accept(ctx.debug.submitNetworkObservation(false,{{debug.pid,debug.sessionGeneration},debug.controlEpoch}));
         on = false;
         observationNextRefresh_ = 0.0;
     }
@@ -1049,6 +1108,7 @@ void ConnectionsTab::renderPayloadCapture(AppContext& ctx) {
     }
 
     ui::PanelHeader("Server Watch", "Resolve / connect / request / response / payload");
+    observerCommandReceipt_.render(ctx.debug,"Server Watch");
     ui::StatePill(on ? observation_.coverage.active ? "Observing" : "Arming" : "Stopped",
         on ? observation_.coverage.active ? theme::col::accent() : theme::col::warn() : theme::col::muted());
     ui::SameLineIfFits(240.0f * scale);
@@ -1064,9 +1124,9 @@ void ConnectionsTab::renderPayloadCapture(AppContext& ctx) {
     ImGui::BeginDisabled(!canStart && !on);
     if (ui::AccentButton(on ? "Stop Server Watch" : "Start Server Watch",
             on ? theme::col::warn() : theme::col::accent())) {
-        if (on) ctx.debug.stopNetworkObservation();
-        else    ctx.debug.startNetworkObservation();
-        on = !on;
+        if (on) observerCommandReceipt_.accept(ctx.debug.submitNetworkObservation(false,{{debug.pid,debug.sessionGeneration},debug.controlEpoch}));
+        else    observerCommandReceipt_.accept(ctx.debug.submitNetworkObservation(true,{{debug.pid,debug.sessionGeneration},debug.controlEpoch}));
+        on = ctx.debug.netTapEnabled();
         observationNextRefresh_ = 0.0;
     }
     ImGui::EndDisabled();
@@ -1361,7 +1421,7 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                 besideAction("Open continuation in Live Assembly");
                 if (ImGui::SmallButton("Open continuation in Live Assembly"))
                     ctx.gotoAddressLive(
-                        selectedEvent->caller,
+                        ds::RuntimeVA{selectedEvent->caller},
                         { selectedEvent->pid, selectedEvent->sessionGeneration });
             }
             if (debugLive && eventMatchesActiveSession &&
@@ -1575,9 +1635,8 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                         if (!runtimeAddress || !ValidCodeByteSignature(signature))
                             return false;
                         std::array<uint8_t, kCodeByteSignatureMax> live{};
-                        const size_t got = ctx.debug.readMemoryMaskedForSession(
-                            debug.pid, debug.sessionGeneration, runtimeAddress,
-                            live.data(), signature.length);
+                        const size_t got = ctx.debug.readMemoryMasked(DebugTargetIdentity{debug.pid, debug.sessionGeneration}, RuntimeVA{runtimeAddress},
+                            std::span<uint8_t>{live.data(), signature.length});
                         available = got == signature.length;
                         return available && CodeByteSignatureMatches(
                             signature, live.data(), got);
@@ -1692,18 +1751,18 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                         ImGui::SetTooltip("%s", staticFlow->honestyLabel.c_str());
                     if (staticFlow->callsiteValid) {
                         if (ImGui::SmallButton("Open static call"))
-                            ctx.gotoAddress(staticFlow->callsite);
+                            ctx.gotoAddress(ds::ImageVA{staticFlow->callsite});
                     }
                     if (staticFlow->useAddressValid) {
                         if (staticFlow->callsiteValid) besideAction("Open static use");
                         if (ImGui::SmallButton("Open static use"))
-                            ctx.gotoAddress(staticFlow->useAddress);
+                            ctx.gotoAddress(ds::ImageVA{staticFlow->useAddress});
                     }
                     if (staticFlow->decisionAddressValid) {
                         if (staticFlow->callsiteValid || staticFlow->useAddressValid)
                             besideAction("Open static decision");
                         if (ImGui::SmallButton("Open static decision"))
-                            ctx.gotoAddress(staticFlow->decisionAddress);
+                            ctx.gotoAddress(ds::ImageVA{staticFlow->decisionAddress});
                     }
                     if (staticStatusDecision) {
                         ImGui::SeparatorText("Static transport-status prediction");
@@ -1725,12 +1784,12 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                             "Server Watch observed the API return only. The comparison, branch, and arm below are static lineage; downstream execution was not observed.");
                         if (staticStatusDecision->comparisonAddressValid &&
                             ImGui::SmallButton("Open static status comparison"))
-                            ctx.gotoAddress(staticStatusDecision->comparisonAddress);
+                            ctx.gotoAddress(ds::ImageVA{staticStatusDecision->comparisonAddress});
                         if (staticStatusDecision->decisionAddressValid) {
                             if (staticStatusDecision->comparisonAddressValid)
                                 besideAction("Open static status branch");
                             if (ImGui::SmallButton("Open static status branch"))
-                                ctx.gotoAddress(staticStatusDecision->decisionAddress);
+                                ctx.gotoAddress(ds::ImageVA{staticStatusDecision->decisionAddress});
                         }
                         if (staticStatusCodeValidated && observedDispositionValid &&
                             observedDisposition == NetworkReturnDisposition::Failure &&
@@ -1739,7 +1798,7 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                                 staticStatusDecision->decisionAddressValid)
                                 besideAction("Open predicted failure arm");
                             if (ImGui::SmallButton("Open predicted failure arm"))
-                                ctx.gotoAddress(staticStatusDecision->failureAddress);
+                                ctx.gotoAddress(ds::ImageVA{staticStatusDecision->failureAddress});
                         } else if (staticStatusCodeValidated && observedDispositionValid &&
                                    observedDisposition == NetworkReturnDisposition::Success &&
                                    staticStatusDecision->successAddressValid) {
@@ -1747,7 +1806,7 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                                 staticStatusDecision->decisionAddressValid)
                                 besideAction("Open predicted success arm");
                             if (ImGui::SmallButton("Open predicted success arm"))
-                                ctx.gotoAddress(staticStatusDecision->successAddress);
+                                ctx.gotoAddress(ds::ImageVA{staticStatusDecision->successAddress});
                         } else if (staticStatusCodeValidated && observedDispositionValid &&
                                    observedDisposition ==
                                    NetworkReturnDisposition::Indeterminate) {
@@ -1770,7 +1829,7 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                                     std::snprintf(label, sizeof(label), "0x%llX",
                                         (unsigned long long)hop.address);
                                     if (ImGui::SmallButton(label))
-                                        ctx.gotoAddress(hop.address);
+                                        ctx.gotoAddress(ds::ImageVA{hop.address});
                                     ui::SameLineIfFits(160.0f * scale);
                                 }
                                 ImGui::TextWrapped("%s%s%s%s%s",
@@ -1826,12 +1885,12 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                                 "A complete live/static continuation/reply comparison/branch byte check is unavailable. Match/mismatch path navigation is disabled.");
                         if (staticReplyDecision->comparisonAddressValid &&
                             ImGui::SmallButton("Open reply comparison"))
-                            ctx.gotoAddress(staticReplyDecision->comparisonAddress);
+                            ctx.gotoAddress(ds::ImageVA{staticReplyDecision->comparisonAddress});
                         if (staticReplyDecision->decisionAddressValid) {
                             if (staticReplyDecision->comparisonAddressValid)
                                 besideAction("Open comparison branch");
                             if (ImGui::SmallButton("Open comparison branch"))
-                                ctx.gotoAddress(staticReplyDecision->decisionAddress);
+                                ctx.gotoAddress(ds::ImageVA{staticReplyDecision->decisionAddress});
                         }
                         if (staticReplyDecision->matchAddressValid) {
                             if (staticReplyDecision->comparisonAddressValid ||
@@ -1839,7 +1898,7 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                                 besideAction("Open match path");
                             ImGui::BeginDisabled(!staticReplyCodeValidated);
                             if (ImGui::SmallButton("Open match path"))
-                                ctx.gotoAddress(staticReplyDecision->matchAddress);
+                                ctx.gotoAddress(ds::ImageVA{staticReplyDecision->matchAddress});
                             ImGui::EndDisabled();
                             if (ImGui::IsItemHovered(
                                     ImGuiHoveredFlags_AllowWhenDisabled) &&
@@ -1858,7 +1917,7 @@ void ConnectionsTab::renderObservationWorkspace(AppContext& ctx, const DbgSnapsh
                                 besideAction("Open mismatch path");
                             ImGui::BeginDisabled(!staticReplyCodeValidated);
                             if (ImGui::SmallButton("Open mismatch path"))
-                                ctx.gotoAddress(staticReplyDecision->mismatchAddress);
+                                ctx.gotoAddress(ds::ImageVA{staticReplyDecision->mismatchAddress});
                             ImGui::EndDisabled();
                             if (ImGui::IsItemHovered(
                                     ImGuiHoveredFlags_AllowWhenDisabled) &&
@@ -1945,8 +2004,8 @@ void ConnectionsTab::renderObservationLog(AppContext& ctx, bool& on, bool canSta
                 } else {
                     std::string err;
                     if (ctx.debug.setNetCaptureLogFile(path, /*append=*/false, &err)) {
-                        if (!on) ctx.debug.startNetworkObservation();
-                        if (!ctx.debug.netTapEnabled()) {
+                        if (!on) observerCommandReceipt_.accept(ctx.debug.submitNetworkObservation(true,{{current.pid,current.sessionGeneration},current.controlEpoch}));
+                        if (!ctx.debug.netTapEnabled() && !observerCommandReceipt_.pending(ctx.debug)) {
                             // Core performs its own live-state check. If the
                             // process exited in the narrow interval after our
                             // post-picker snapshot, close the just-opened file
@@ -1958,7 +2017,7 @@ void ConnectionsTab::renderObservationLog(AppContext& ctx, bool& on, bool canSta
                                 "Log start cancelled: the debug target ended before Server Watch could start.";
                             ui::Toast(ui::ToastKind::Warn, capLogStatus_);
                         } else {
-                            on = true;
+                            on = ctx.debug.netTapEnabled();
                             capLogStatus_ = "Opening network payload log: " + path;
                             ui::Toast(ui::ToastKind::Info, "Network payload log requested");
                         }

@@ -21,6 +21,8 @@ unsigned long long gDsGmlEntryContinuation = 0;
 unsigned long long gDsGmlInstanceConstructorContinuation = 0;
 unsigned long long gDsGmlInstanceDestructorContinuation = 0;
 unsigned long long gDsGmlFastControlSequenceAddress = 0;
+// Context offsets the assembly fast gate compares; published from the layout before enabling.
+unsigned long gDsGmlContextDepthOffset = 0, gDsGmlContextCodeOffset = 0, gDsGmlContextAnchorOffset = 0;
 volatile long long gDsGmlFastAcceptedSequence = 0;
 volatile long gDsGmlFastAlwaysSlow = 1;
 alignas(64) DsGmlFastThread gDsGmlFastThreads[kDsGmlFastThreads]{};
@@ -64,6 +66,9 @@ struct BreakpointPage {
 };
 struct State {
     uint64_t nonce = 0, session = 0, generation = 0, archive = 0, runnerBase = 0;
+    GmlRunnerProfile profileStorage{};         // reconstructed from the init binding, helper-owned
+    const GmlRunnerProfile* profile = nullptr; // -> profileStorage, set before gState publication
+    uint32_t dispatchContextBytes = 0;          // context prefix covering every per-dispatch field
     HANDLE host = nullptr;
     GmlHelperMailbox* mailbox = nullptr;
     uint32_t codeCount = 0;
@@ -85,6 +90,11 @@ HMODULE gModule = nullptr;
 volatile LONG gInitializing = 0;
 __declspec(thread) ThreadTrack* gThread = nullptr;
 
+template<class T> T fieldAt(const uint8_t* bytes, size_t offset) noexcept {
+    T value{};
+    std::memcpy(&value, bytes + offset, sizeof(value));
+    return value;
+}
 bool copyBytes(uint64_t address, void* output, size_t size) noexcept {
     __try { std::memcpy(output, reinterpret_cast<const void*>(address), size); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -281,23 +291,19 @@ bool appendVariables(GmlHelperStop& stop, uint64_t objectAddress, GmlVariableSco
     if (!objectAddress) return false;
     GmlRunnerObjectView object;
     GmlRunnerVariableMapView map;
-    if (!ReadGmlRunnerObject(reader(), gState->runnerBase, objectAddress, object) || !object.variableMap ||
-        !ReadGmlRunnerVariableMap(reader(), object.variableMap, map)) { stop.variablesComplete = 0; return false; }
+    if (!ReadGmlRunnerObject(reader(), gState->runnerBase, *gState->profile, objectAddress, object) || !object.variableMap ||
+        !ReadGmlRunnerVariableMap(reader(), *gState->profile, object.variableMap, map)) { stop.variablesComplete = 0; return false; }
     uint32_t found = 0;
     bool complete = true;
     for (uint32_t i = 0; i < map.capacity; ++i) {
         GmlRunnerVariableEntry entry;
-        if (!ReadGmlRunnerVariableEntry(reader(), map, i, entry)) { stop.variablesComplete = 0; return false; }
+        if (!ReadGmlRunnerVariableEntry(reader(), *gState->profile, map, i, entry)) { stop.variablesComplete = 0; return false; }
         if (!entry.valueAddress) continue;
         ++found;
         GmlRValue value;
         if (!checkedRead(nullptr, entry.valueAddress, &value, sizeof(value))) { complete = false; stop.variablesComplete = 0; continue; }
-        GmlNumericKind kind = GmlNumericKind::None;
-        if (value.typeTag == 0) kind = GmlNumericKind::Real;
-        else if (value.typeTag == 7) kind = GmlNumericKind::Int32;
-        else if (value.typeTag == 10) kind = GmlNumericKind::Int64;
-        else if (value.typeTag == 13) kind = GmlNumericKind::Boolean;
-        else continue;
+        const GmlNumericKind kind = GmlRunnerValueKind(gState->profile->layout, value.typeTag);
+        if (kind == GmlNumericKind::None) continue;
         if (stop.numericSlotCount == kGmlMaxNumericSlots) { stop.variablesComplete = 0; return false; }
         auto& slot = stop.numericSlots[stop.numericSlotCount++];
         slot = {};
@@ -315,7 +321,7 @@ bool appendVariables(GmlHelperStop& stop, uint64_t objectAddress, GmlVariableSco
         slot.scope = scope;
         slot.objectIndex = object.objectIndex;
         slot.runtimeInstanceNumber = object.instanceNumber;
-        if (ReadGmlRunnerVariableName(reader(), gState->runnerBase, entry.runtimeId, slot.name, sizeof(slot.name)))
+        if (ReadGmlRunnerVariableName(reader(), gState->runnerBase, *gState->profile, entry.runtimeId, slot.name, sizeof(slot.name)))
             slot.nameLength = static_cast<uint32_t>(std::strlen(slot.name));
         else complete = false;
     }
@@ -360,7 +366,7 @@ bool projectFrames(ThreadTrack& thread, const GmlRunnerContextView& initial,
             } else frame.flags |= kGmlFrameLocationIsContinuation;
             if (collectVariables && self) {
                 GmlRunnerObjectView selfView;
-                if (ReadGmlRunnerObject(reader(), gState->runnerBase, self, selfView)) {
+                if (ReadGmlRunnerObject(reader(), gState->runnerBase, *gState->profile, self, selfView)) {
                     frame.runtimeInstanceNumber = selfView.instanceNumber;
                     if (selfView.isInstance) frame.instanceId = instanceToken(self);
                 }
@@ -375,7 +381,7 @@ bool projectFrames(ThreadTrack& thread, const GmlRunnerContextView& initial,
             }
             if (!logicalDepth) break;
             GmlRunnerSavedFrameView saved;
-            if (!ReadGmlRunnerSavedFrame(reader(), gState->runnerBase, context, anchor, saved)) {
+            if (!ReadGmlRunnerSavedFrame(reader(), gState->runnerBase, *gState->profile, context, anchor, saved)) {
                 stop.framesComplete = 0; remaining = 1; break;
             }
             anchor = saved.previousAnchor;
@@ -388,8 +394,8 @@ bool projectFrames(ThreadTrack& thread, const GmlRunnerContextView& initial,
         }
         if (!context.nativeParent) break;
         uint32_t parentPc = 0;
-        if (!checkedRead(nullptr, context.nativeParent + 0x8c, &parentPc, sizeof(parentPc)) ||
-            !ReadGmlRunnerContext(reader(), gState->runnerBase, context.nativeParent, parentPc, 0, context)) {
+        if (!checkedRead(nullptr, context.nativeParent + gState->profile->layout.context.pc, &parentPc, sizeof(parentPc)) ||
+            !ReadGmlRunnerContext(reader(), gState->runnerBase, *gState->profile, context.nativeParent, parentPc, 0, context)) {
             stop.framesComplete = 0; break;
         }
     }
@@ -439,7 +445,7 @@ void notifyDebugger(uint64_t sequence) {
     __except (privateExceptionFilter(GetExceptionCode())) { InterlockedExchange(&gDsGmlEnabled, 0); }
 }
 
-bool registerRelay(RelayUnwind& output, uint64_t relay, bool dispatch) {
+bool registerRelay(RelayUnwind& output, uint64_t relay, const uint8_t* unwind, uint32_t unwindBytes) {
     if (!relay) return true;
     // A small owned RW metadata allocation is placed within 32-bit RVA distance
     // above the relay. Runtime unwind metadata never changes executable bytes.
@@ -450,7 +456,10 @@ bool registerRelay(RelayUnwind& output, uint64_t relay, bool dispatch) {
     for (uint32_t i = 0; i < 4096 && !memory; ++i)
         memory = VirtualAlloc(reinterpret_cast<void*>(start + uint64_t(i) * granularity), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!memory) return false;
-    if (dispatch) std::memcpy(memory, kNubbyDispatchRelayUnwind.data(), kNubbyDispatchRelayUnwind.size());
+    // A proven body-state record for the dispatch relay's native frame; a leaf
+    // record otherwise (entry/lifecycle relays, and an unverified build whose
+    // interpreter frame is unproven).
+    if (unwind && unwindBytes) std::memcpy(memory, unwind, unwindBytes);
     else { const uint8_t leaf[] = {1, 0, 0, 0}; std::memcpy(memory, leaf, sizeof(leaf)); }
     output.allocation = memory;
     output.function.BeginAddress = 0;
@@ -499,7 +508,7 @@ extern "C" void DsGmlOnInstanceDestructor(const GateRegisters* registers) noexce
 }
 
 extern "C" void DsGmlOnDispatch(const GateRegisters* registers) noexcept {
-    if (!gState || !gDsGmlEnabled) return;
+    if (!gState || !gState->profile || !gDsGmlEnabled) return;
     auto* thread = threadTrack();
     if (!thread) return;
     if ((++thread->progress & 1023u) == 0 && !hostAlive()) return;
@@ -507,24 +516,26 @@ extern "C" void DsGmlOnDispatch(const GateRegisters* registers) noexcept {
     // The exact profile gates these immutable layouts. A tiny SEH guarded copy
     // tracks call incarnation changes without VirtualQuery or object projection
     // at every opcode. Full checked projection follows only a stop/step match.
-    uint64_t raw[20];
-    if (!copyBytes(registers->rbx, raw, sizeof(raw))) return;
+    const auto& layout = gState->profile->layout.context;
+    uint8_t raw[kGmlRunnerMaxRecordBytes];
+    if (!copyBytes(registers->rbx, raw, gState->dispatchContextBytes)) return;
     GmlRunnerContextView context;
     context.address = registers->rbx;
-    context.operandBuffer = raw[2];
-    context.operandCapacity = static_cast<uint32_t>(raw[17]);
+    context.operandBuffer = fieldAt<uint64_t>(raw, layout.operandBuffer);
+    context.operandCapacity = fieldAt<uint32_t>(raw, layout.operandCapacity);
     context.operandBufferEnd = context.operandBuffer + context.operandCapacity;
-    context.anchor = raw[11];
-    context.logicalDepth = static_cast<uint32_t>(raw[18] >> 32);
+    context.anchor = fieldAt<uint64_t>(raw, layout.anchor);
+    context.logicalDepth = fieldAt<uint32_t>(raw, layout.logicalDepth);
     context.byteOffset = static_cast<uint32_t>(registers->rcx);
+    const uint64_t codeAddress = fieldAt<uint64_t>(raw, layout.code);
     if (!context.operandBuffer || context.operandCapacity > kGmlRunnerMaxOperandCapacity ||
         context.operandBufferEnd < context.operandBuffer || context.anchor < context.operandBuffer ||
         context.anchor > context.operandBufferEnd) return;
     auto* track = contextTrack(*thread, context.address, true);
     if (!track || !updateTrack(*track, context)) return;
-    if (track->codeAddress != raw[7]) {
-        if (!ReadGmlRunnerCode(reader(), gState->runnerBase, raw[7], track->code)) return;
-        track->codeAddress = raw[7];
+    if (track->codeAddress != codeAddress) {
+        if (!ReadGmlRunnerCode(reader(), gState->runnerBase, *gState->profile, codeAddress, track->code)) return;
+        track->codeAddress = codeAddress;
     }
     context.code = track->code;
     GmlCodeLocation location;
@@ -558,7 +569,7 @@ extern "C" void DsGmlOnDispatch(const GateRegisters* registers) noexcept {
     // enumeration occurs only after a real stop matches, never per instruction.
     auto& projected = thread->projected;
     if (step || reason != GmlStopReason::None) {
-        if (!ReadGmlRunnerContext(reader(), gState->runnerBase, registers->rbx,
+        if (!ReadGmlRunnerContext(reader(), gState->runnerBase, *gState->profile, registers->rbx,
                                  static_cast<uint32_t>(registers->rcx), registers->rdi, context)) return;
         projected.frameCount = projected.numericSlotCount = 0;
         if (!projectFrames(*thread, context, projected, false)) return;
@@ -594,12 +605,12 @@ extern "C" void DsGmlOnDispatch(const GateRegisters* registers) noexcept {
         InterlockedExchange(&gState->stopOwner, 0); return;
     }
     uint64_t globalObject = 0;
-    if (checkedRead(nullptr, gState->runnerBase + NubbyGameMakerRunner().globalObjectRva, &globalObject, sizeof(globalObject)))
+    if (checkedRead(nullptr, gState->runnerBase + gState->profile->globalObjectRva, &globalObject, sizeof(globalObject)))
         projected.globalsComplete = appendVariables(projected, globalObject, GmlVariableScope::Global, 0, 0) ? 1u : 0u;
     projected.variablesComplete = 0; // this is active frames/self/global, not every world instance
     InstanceProjection instanceProjection{ &projected, selectedObjectIndex, selectedInstanceId };
     GmlRunnerInstanceEnumeration enumeration;
-    projected.instancesComplete = EnumerateGmlRunnerInstances(reader(), gState->runnerBase, kGmlMaxInstances,
+    projected.instancesComplete = EnumerateGmlRunnerInstances(reader(), gState->runnerBase, *gState->profile, kGmlMaxInstances,
         projectInstance, &instanceProjection, enumeration) && enumeration.complete && gState->lifetimesComplete ? 1u : 0u;
     projected.selectedObjectIndex = selectedObjectIndex;
     projected.selectedInstanceId = selectedInstanceId;
@@ -611,7 +622,7 @@ extern "C" void DsGmlOnDispatch(const GateRegisters* registers) noexcept {
     projected.identity = { GetCurrentProcessId(), GetCurrentThreadId(), gState->session, gState->generation, sequence };
     projected.location = location;
     projected.reason = reason;
-    projected.adapterId = kGmlNubbyAdapterId;
+    projected.adapterId = gState->profile->adapterId;
     projected.dispatchSiteId = 1;
     gState->mailbox->stop = projected;
     MemoryBarrier();
@@ -653,8 +664,28 @@ extern "C" DWORD WINAPI DsGmlInitialize(void* parameter) noexcept {
         return reject(GmlHelperInitStatus::UnsupportedRunner,ERROR_NOT_SUPPORTED);
     }
     gDsGmlXsaveMask=xstate.mask;gDsGmlXsaveBytes=xstate.bytes;
-    const auto& profile = NubbyGameMakerRunner();
-    if (header.adapterId != profile.adapterId || header.runnerSize != profile.imageSize ||
+    // The adapter to instrument arrives as a binding, not this build's compiled
+    // table. A pinned binding must equal a compiled adapter byte-for-byte, so a
+    // caller cannot forge edit authority. A discovered (unpinned) binding may be
+    // instrumented only when the host user explicitly authorized it; its layout
+    // and hook-site bytes are still validated against the live image, and it
+    // gains no edit authority (capabilityMask is empty).
+    if (!ValidateGmlRunnerBinding(header.binding) || header.adapterId != header.binding.adapterId) {
+        InterlockedExchange(&gInitializing, 0);
+        return reject(GmlHelperInitStatus::UnsupportedRunner, ERROR_NOT_SUPPORTED);
+    }
+    if (header.binding.pinned) {
+        const auto* adapter = FindGmlRunnerProfile(header.binding.adapterId);
+        if (!adapter || !GmlRunnerProfilePinned(*adapter) || !(MakeGmlRunnerBinding(*adapter) == header.binding)) {
+            InterlockedExchange(&gInitializing, 0);
+            return reject(GmlHelperInitStatus::UnsupportedRunner, ERROR_NOT_SUPPORTED);
+        }
+    } else if (!header.authorized) {
+        InterlockedExchange(&gInitializing, 0);
+        return reject(GmlHelperInitStatus::UnsupportedRunner, ERROR_NOT_SUPPORTED);
+    }
+    const GmlRunnerProfile profile = GmlRunnerProfileFromBinding(header.binding);
+    if (header.runnerSize != profile.imageSize ||
         header.dispatchContinuation != header.runnerBase + profile.instructionDispatch.rva + profile.instructionDispatch.byteCount ||
         header.entryContinuation != header.runnerBase + profile.interpreterEntry.rva + profile.interpreterEntry.byteCount ||
         header.instanceConstructorContinuation != header.runnerBase + profile.instanceConstructor.rva + profile.instanceConstructor.byteCount ||
@@ -668,7 +699,12 @@ extern "C" DWORD WINAPI DsGmlInitialize(void* parameter) noexcept {
     auto* state = new (stateMemory) State{};
     state->nonce = header.nonce; state->session = header.sessionGeneration;
     state->generation = header.helperGeneration; state->archive = header.archiveHash;
-    state->runnerBase = header.runnerBase; state->host = reinterpret_cast<HANDLE>(header.hostProcessHandle);
+    state->runnerBase = header.runnerBase;
+    state->profileStorage = profile; state->profile = &state->profileStorage;
+    const auto& contextLayout = profile.layout.context;
+    state->dispatchContextBytes = (std::max)({contextLayout.operandBuffer + 8u, contextLayout.operandCapacity + 4u,
+        contextLayout.anchor + 8u, contextLayout.logicalDepth + 4u, contextLayout.code + 8u});
+    state->host = reinterpret_cast<HANDLE>(header.hostProcessHandle);
     state->mailbox = reinterpret_cast<GmlHelperMailbox*>(header.mailboxAddress);
     state->codeCount = header.codeCount;
     bool valid = checkedRead(nullptr, reinterpret_cast<uint64_t>(config->codes), state->codes,
@@ -684,10 +720,12 @@ extern "C" DWORD WINAPI DsGmlInitialize(void* parameter) noexcept {
             code.byteSize && code.byteSize <= kGmlRunnerMaxCodeBytes && code.entryOffset < code.byteSize &&
             (!i || state->codes[i - 1].codeIndex < code.codeIndex);
     }
-    if (!valid || !registerRelay(state->relays[0], header.dispatchRelayAddress, true) ||
-        !registerRelay(state->relays[1], header.entryRelayAddress, false) ||
-        !registerRelay(state->relays[2], header.instanceConstructorRelayAddress, false) ||
-        !registerRelay(state->relays[3], header.instanceDestructorRelayAddress, false)) {
+    if (!valid ||
+        !registerRelay(state->relays[0], header.dispatchRelayAddress,
+                       profile.dispatchRelayUnwind.data(), profile.dispatchRelayUnwindBytes) ||
+        !registerRelay(state->relays[1], header.entryRelayAddress, nullptr, 0) ||
+        !registerRelay(state->relays[2], header.instanceConstructorRelayAddress, nullptr, 0) ||
+        !registerRelay(state->relays[3], header.instanceDestructorRelayAddress, nullptr, 0)) {
         freeState(state); InterlockedExchange(&gInitializing, 0);
         return reject(GmlHelperInitStatus::InvalidConfig, ERROR_INVALID_DATA);
     }
@@ -695,6 +733,9 @@ extern "C" DWORD WINAPI DsGmlInitialize(void* parameter) noexcept {
     gDsGmlEntryContinuation = header.entryContinuation;
     gDsGmlInstanceConstructorContinuation = header.instanceConstructorContinuation;
     gDsGmlInstanceDestructorContinuation = header.instanceDestructorContinuation;
+    gDsGmlContextDepthOffset = contextLayout.logicalDepth;
+    gDsGmlContextCodeOffset = contextLayout.code;
+    gDsGmlContextAnchorOffset = contextLayout.anchor;
     gState = state;
     gDsGmlFastControlSequenceAddress = reinterpret_cast<uint64_t>(&state->mailbox->control.commandSequence);
     InterlockedExchange(&gDsGmlEnabled, 1);

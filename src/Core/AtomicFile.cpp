@@ -226,7 +226,7 @@ ReadSource ReadValidated(const fs::path& path, std::string& out,
     return ReadSource::None;
 }
 
-bool Write(const fs::path& path, std::string_view data) {
+bool Write(const fs::path& path, std::string_view data, bool replace) {
     std::lock_guard<std::mutex> lock(gAtomicFileMutex);
     if (path.empty()) return false;
     std::error_code ec;
@@ -243,7 +243,20 @@ bool Write(const fs::path& path, std::string_view data) {
             if (alreadyExists) continue;
             return false;
         }
-        return installReplacement(path, temp);
+        if (replace) return installReplacement(path, temp);
+#ifdef _WIN32
+        const bool installed = ::MoveFileExW(temp.c_str(), path.c_str(),
+                                             MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (!installed) ::DeleteFileW(temp.c_str());
+        return installed;
+#else
+        // A same-directory hard-link installation is atomic and cannot replace
+        // a concurrently-created destination, unlike rename on POSIX.
+        fs::create_hard_link(temp, path, ec);
+        const bool installed = !ec;
+        fs::remove(temp, ec);
+        return installed;
+#endif
     }
     return false;
 }

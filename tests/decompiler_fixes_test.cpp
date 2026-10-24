@@ -7,6 +7,8 @@
 //       (no duplicated outer-loop body).
 //   (3) inter-block constant/copy propagation in the data-flow pass.
 //   (4) x86 cdecl/stdcall stack-argument detection ([esp+N]/[ebp+N]).
+//   (5) a unique conditional natural-loop latch becomes a real do/while in C
+//       and a first-iteration-guarded while in Python.
 //
 // The real engines can't run here, so a MockDisassembler replays a canned x86/x64
 // instruction stream keyed by VA. We BuildCFG + Decompile and assert on the text.
@@ -502,6 +504,106 @@ int main() {
         CHECK(has(unknownOut, "__asm { add rax, rsi };"));
         DataFlowResult unknownDf = AnalyzeDataFlow(g, {}, {}, true, Arch::X64, DecompileABI::Unknown);
         CHECK(unknownDf.ok && unknownDf.args.empty());
+    }
+
+    // --- (8) post-tested natural loop: execute the body once, then test. ---
+    //   H: inc eax ; cmp eax,ecx ; jl H ; ret
+    // A generic while(1)+conditional continue hides the actual post-test.  The
+    // Python form uses a first-iteration guard in the header so `continue`
+    // retains do/while semantics (it still evaluates the condition).
+    {
+        Asm a;
+        const uint64_t header = a.op(2, "inc", "eax");
+        a.op(2, "cmp", "eax, ecx");
+        const uint64_t latch = a.br(2, "jl", header);
+        a.ret();
+
+        MockDisassembler dis;
+        for (const Instruction& instruction : a.ins) dis.at[instruction.address] = instruction;
+        std::vector<uint8_t> bytes(static_cast<size_t>(a.cur - a.base));
+        const ControlFlowGraph graph = BuildCFG(bytes.data(), bytes.size(), a.base, dis, 2000);
+        DecompileOptions options;
+        options.deepDataFlow = false;
+        const DecompResult c = DecompileWithMap(graph, options);
+        const size_t open = c.text.find("do {");
+        const size_t body = c.text.find("eax++;");
+        const size_t close = c.text.find("} while (eax < ecx);");
+        CHECK(open != std::string::npos && body > open && close > body);
+        CHECK(c.text.find("while (1)") == std::string::npos);
+
+        const DecompResult py = DecompileToPython(c);
+        CHECK(py.text.find("__ds_do_first_0 = True") != std::string::npos);
+        CHECK(py.text.find("while __ds_do_first_0 or (s64(eax) < s64(ecx)):") != std::string::npos);
+        CHECK(py.text.find("__ds_do_first_0 = False") != std::string::npos);
+        CHECK(py.text.find("do {") == std::string::npos);
+        CHECK(py.lineVA.size() == py.lineOrigins.size());
+        CHECK(py.lineVA.size() == countOf(py.text, "\n"));
+        bool mappedCondition = false;
+        size_t lineBegin = 0;
+        for (size_t line = 0; line < py.lineVA.size(); ++line) {
+            const size_t lineEnd = py.text.find('\n', lineBegin);
+            const std::string rendered = py.text.substr(lineBegin, lineEnd - lineBegin);
+            mappedCondition |= py.lineVA[line] == latch &&
+                               rendered.find("while __ds_do_first_0 or") != std::string::npos;
+            lineBegin = lineEnd == std::string::npos ? py.text.size() : lineEnd + 1;
+        }
+        CHECK(mappedCondition);
+        if (g_fail) std::printf("--- test8 C ---\n%s\n--- Python ---\n%s\n",
+                                c.text.c_str(), py.text.c_str());
+    }
+
+    // --- (9) guarded Python do/while lowering remains collision-free and a
+    // source `continue` returns to the condition-bearing while header. ---
+    {
+        DecompResult c;
+        c.text = "int guard_collision()\n{\n"
+                 "    __ds_do_first_0 = 7;\n"
+                 "    do {\n"
+                 "        if (flag) continue;\n"
+                 "        work();\n"
+                 "    } while (ready);\n"
+                 "}\n";
+        const DecompResult py = DecompileToPython(c);
+        CHECK(py.text.find("__ds_do_first_0 = 7") != std::string::npos);
+        CHECK(py.text.find("__ds_do_first_1 = True") != std::string::npos);
+        CHECK(py.text.find("while __ds_do_first_1 or (ready):") != std::string::npos);
+        CHECK(py.text.find("if flag:\n            continue") != std::string::npos);
+        if (g_fail) std::printf("--- test9 Python ---\n%s\n", py.text.c_str());
+    }
+
+    // --- (10) a multi-block do/while keeps an internal edge to the condition
+    // latch as a boundary instead of consuming/duplicating the latch body. ---
+    {
+        Asm a(0x3000);
+        const uint64_t header = a.op(2, "mov", "dword ptr [rdx], eax");
+        a.op(2, "test", "ebx, ebx");
+        const uint64_t skip = a.cur; a.cur += 2;
+        a.op(2, "inc", "eax");
+        const uint64_t latch = a.op(2, "dec", "ecx");
+        a.op(2, "cmp", "ecx, 0");
+        a.br(2, "jne", header);
+        a.ret();
+        a.ins.push_back(mk(skip, 2, "je", "", true, false, latch));
+
+        MockDisassembler dis;
+        for (const Instruction& instruction : a.ins) dis.at[instruction.address] = instruction;
+        std::vector<uint8_t> bytes(static_cast<size_t>(a.cur - a.base));
+        DecompileOptions options;
+        options.deepDataFlow = false;
+        const DecompResult c = DecompileWithMap(
+            BuildCFG(bytes.data(), bytes.size(), a.base, dis, 2000), options);
+        CHECK(c.text.find("do {") != std::string::npos);
+        CHECK(c.text.find("} while (") != std::string::npos &&
+              c.text.find("ecx) !=") != std::string::npos);
+        CHECK(countOf(c.text, "eax++;") == 1);
+        CHECK(countOf(c.text, "ecx--;") == 1);
+        const DecompResult py = DecompileToPython(c);
+        CHECK(countOf(py.text, "eax += 1") == 1);
+        CHECK(countOf(py.text, "ecx -= 1") == 1);
+        CHECK(py.text.find("while __ds_do_first_0 or (") != std::string::npos &&
+              py.text.find("u64(ecx) != u64(0)") != std::string::npos);
+        if (g_fail) std::printf("--- test10 C ---\n%s\n--- Python ---\n%s\n",
+                                c.text.c_str(), py.text.c_str());
     }
 
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }

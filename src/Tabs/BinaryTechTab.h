@@ -16,6 +16,8 @@ namespace ds {
 // the loaded binary (imports, packer sections, byte patterns); select a
 // capability to inspect the associated code and jump to it in the Binary View.
 class BinaryTechTab final : public ITab {
+    friend struct ComparisonUiFixtureAccess;
+    friend struct AnalysisCaptureUiFixtureAccess;
 public:
     const char* name() const override { return "Binary Tech"; }
     void render(AppContext& ctx) override;

@@ -165,7 +165,7 @@ static bool TryGetArmLiteralReference(const Instruction& in, Arch arch,
 }
 
 static bool isUnconditionalTransfer(const Instruction& in) {
-    if (InstructionIsUnconditionalBranch(in)) return true;
+    if (in.flow.kind != FlowKind::None) return InstructionIsUnconditionalBranch(in);
     if (!in.isBranch || in.isCall || in.isRet) return false;
     const std::string m = lowerCopy(in.mnemonic);
     return m == "jmp" || m == "b" || m == "b.w" || m == "bx" || m == "br" ||

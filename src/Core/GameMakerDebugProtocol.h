@@ -4,6 +4,7 @@
 // Both sides copy records; no STL objects, target-owned strings, vtables or native
 // HANDLE values cross this boundary. Stop records are immutable while their
 // Win32 debug event is held. Control publication occurs under that same event.
+#include "GameMakerRunnerLayout.h"
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -11,7 +12,7 @@
 namespace ds {
 
 inline constexpr uint64_t kGmlProtocolMagic = 0x314742444D474453ull; // DSGMDBG1
-inline constexpr uint32_t kGmlProtocolVersion = 1;
+inline constexpr uint32_t kGmlProtocolVersion = 2; // 2: GmlHelperInitConfig carries the runner layout
 inline constexpr uint32_t kGmlStopExceptionCode = 0xE0474D01u;
 inline constexpr uint32_t kGmlNoCodeIndex = UINT32_MAX;
 inline constexpr uint32_t kGmlMaxBreakpoints = 4096;
@@ -219,6 +220,11 @@ struct GmlHelperInitConfig {
     uint32_t reserved = 0;
     GmlHelperInitStatus status = GmlHelperInitStatus::Pending;
     uint32_t errorCode = 0;
+    // Set only for a valid discovered (unpinned) adapter the host user explicitly
+    // authorized. The helper rejects an unpinned binding without it.
+    uint32_t authorized = 0;
+    uint32_t authorizedReserved = 0;
+    GmlRunnerBinding binding{}; // the exact adapter the helper validates and reads
     GmlHelperCodeMap codes[kGmlMaxHelperCodes]{};
 };
 
@@ -240,8 +246,13 @@ struct GmlHelperInitPrefix {
     uint32_t codeCount = 0, reserved = 0;
     GmlHelperInitStatus status = GmlHelperInitStatus::Pending;
     uint32_t errorCode = 0;
+    uint32_t authorized = 0;
+    uint32_t authorizedReserved = 0;
+    GmlRunnerBinding binding{};
 };
 static_assert(sizeof(GmlHelperInitPrefix) == offsetof(GmlHelperInitConfig, codes));
+static_assert(offsetof(GmlHelperInitPrefix, binding) == offsetof(GmlHelperInitConfig, binding));
+static_assert(offsetof(GmlHelperInitPrefix, authorized) == offsetof(GmlHelperInitConfig, authorized));
 static_assert(offsetof(GmlHelperInitPrefix, instanceConstructorContinuation) == offsetof(GmlHelperInitConfig, instanceConstructorContinuation));
 static_assert(offsetof(GmlHelperInitPrefix, status) == offsetof(GmlHelperInitConfig, status));
 

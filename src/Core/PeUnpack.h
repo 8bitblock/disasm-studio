@@ -6,6 +6,7 @@
 // any imports it resolved while observing the process; this module performs no
 // process access and is deterministic/testable on its own.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,6 +21,15 @@ struct PeUnpackIssue {
     std::string      message;
 };
 
+inline constexpr size_t kPeUnpackMaxImportAlternatives = 32;
+
+struct PeUnpackImportAlternative {
+    std::string dll;
+    std::string name;
+    uint16_t ordinal = 0;
+    bool byOrdinal = false;
+};
+
 // A loader-resolved import observed in an IAT slot. slotVA must be inside the
 // captured image. Named and ordinal imports are both supported.
 struct PeUnpackImport {
@@ -29,6 +39,11 @@ struct PeUnpackImport {
     uint16_t    ordinal = 0;
     bool        byOrdinal = false;
     uint64_t    resolvedVA = 0; // evidence/reporting only
+    // Direct export identities retained by address-based observation. Multiple
+    // distinct identities or incomplete evidence cannot select a loader name.
+    // Empty + complete retains compatibility with an explicit scalar identity.
+    std::vector<PeUnpackImportAlternative> alternatives;
+    bool alternativesComplete = true;
 };
 
 struct PeUnpackOptions {

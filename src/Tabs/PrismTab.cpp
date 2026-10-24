@@ -79,13 +79,13 @@ bool navigateAddress(AppContext& ctx, uint32_t sampledPid,
                 const uint64_t staticAddress = ctx.staticBinary().imageBase() + delta;
                 size_t available = 0;
                 if (ctx.staticBinary().ptrFromVA(staticAddress, available) && available) {
-                    ctx.gotoAddress(staticAddress);
+                    ctx.gotoAddress(ds::ImageVA{staticAddress});
                     return true;
                 }
             }
         }
     }
-    ctx.gotoAddressLive(runtimeAddress, target);
+    ctx.gotoAddressLive(ds::RuntimeVA{runtimeAddress}, target);
     return true;
 }
 
@@ -207,6 +207,7 @@ void drawVerticalSplitter(const char* id, const ImVec2& localPos,
 } // namespace
 
 void PrismTab::render(AppContext& ctx) {
+    ctx.activePrismSampler = &sampler_;
     const float scale = theme::UiScale();
     bool running = sampler_.running();
     ui::PanelHeader("Prism", "Process activity and sampled call paths");
@@ -220,6 +221,7 @@ void PrismTab::render(AppContext& ctx) {
         ImGui::EndDisabled();
     } else {
         stopRequested_ = false;
+        ImGui::BeginDisabled(ctx.behaviorDiscovery.busy());
         if (ui::ToolbarIconButton(DS_ICON_PLAY, "Start", "Start profiling the target process")) {
             uint32_t pid = 0;
             if (!parsePid(pidBuf_, pid)) {
@@ -238,6 +240,8 @@ void PrismTab::render(AppContext& ctx) {
                               PrismStartModeName(mode));
             }
         }
+        ImGui::EndDisabled();
+        if (ctx.behaviorDiscovery.busy()) ImGui::TextDisabled("Behavior discovery owns the current sampling window.");
     }
 
     running = sampler_.running();

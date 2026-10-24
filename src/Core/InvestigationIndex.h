@@ -71,6 +71,10 @@ struct InvestigationByteResult {
     InvestigationAddress location;
     std::string preview;
     std::string evidence;
+    // A file-only match has no VA, but remains navigable in Hex. These are
+    // independent coordinates; file offset zero is valid.
+    uint64_t fileOffset = 0;
+    bool fileOffsetValid = false;
 };
 
 struct InvestigationXref {

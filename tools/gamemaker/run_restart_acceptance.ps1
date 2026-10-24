@@ -9,7 +9,7 @@ $projectRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 Set-Location -LiteralPath $projectRoot
 $gameDirectory="C:\Program Files (x86)\Steam\steamapps\common\Nubby's Number Factory"
 $gameExecutable=Join-Path $gameDirectory 'NNF_FULLVERSION.exe'
-$intentPath=Join-Path $projectRoot 'build\gamemaker-live-test\restart-intent.json'
+$intentPath=Join-Path $projectRoot 'build\Tests\gamemaker-live-test\restart-intent.json'
 $intentDigest=(Get-FileHash -LiteralPath $intentPath -Algorithm SHA256).Hash
 $ownedPid=$PreviousPid
 $ownedStart=$PreviousStart
@@ -43,12 +43,12 @@ for($run=0;$run -lt $Runs;$run++) {
     Start-Sleep -Seconds 8
     if((Get-FileHash -LiteralPath $intentPath -Algorithm SHA256).Hash -ne $intentDigest){throw 'The saved intent file changed between restarts.'}
     $number=$FirstLogNumber+$run
-    $log=Join-Path $projectRoot "build\gamemaker-live-restart-$number.log"
-    & (Join-Path $projectRoot 'build\gamemaker-live-test\live_debugger_test.exe') $ownedPid > $log 2>&1
+    $log=Join-Path $projectRoot "build\Tests\gamemaker-live-restart-$number.log"
+    & (Join-Path $projectRoot 'build\Tests\gamemaker-live-test\live_debugger_test.exe') $ownedPid > $log 2>&1
     $result=$LASTEXITCODE
     Get-Content -LiteralPath $log | Where-Object {$_ -match 'REBIND|BENCH|FAIL|PASSED|DETACH|WATCH'}
     $records+=[pscustomobject]@{run=$number;pid=$ownedPid;started=$ownedStart;exitCode=$result;intentSha256=$intentDigest;log=$log}
-    $records | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $projectRoot 'build\gamemaker-restart-acceptance.json')
+    $records | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $projectRoot 'build\Tests\gamemaker-restart-acceptance.json')
     if($result -ne 0){throw "Restart acceptance failed for test-owned PID $ownedPid. See $log"}
 }
 Write-Output "Final test-owned PID=$ownedPid start=$ownedStart"

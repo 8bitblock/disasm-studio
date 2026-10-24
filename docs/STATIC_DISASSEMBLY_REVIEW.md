@@ -25,6 +25,11 @@ The Release x64 build passed using the installed VS Community host and MSVC v143
 
 All five test executables listed above passed, including `static_listing_actions_test` with zero failures. The production-object UI suite exercised Midnight and Light themes at 820×560 and 1600×960 with 1.0×, 1.5×, and 2.0× scaling. See `build/static-workflow-ui-tests.log`. The integration runner now selects the production v143 toolset when a newer Visual Studio installation hosts the build. This was headless UI verification; a new native debugger session was not part of this static-workflow review.
 
-## Remaining opportunities
+## October 2026 follow and ownership update
 
-Static Enter-follow currently handles control-flow targets; typed data-reference handoff to Hex would reduce additional navigation steps. Pinned reference searches retain the existing 3,000-hit display cap, even when the complete index contains more results. Those are separate changes from the cursor-following panel cache. No whole-app speed multiplier or peak-RSS benchmark is claimed by this review.
+- Enter, address double-click, context Follow, and inline branch links share retained-instruction and boundary validation. Proven and still-valid analyst-selected (`!`) boundaries are actionable in both full-program and windowed listings; provisional (`~`) or changed instructions cannot supply a follow target.
+- Follow uses the authoritative control-flow destination first. An unambiguous decoder-proven static memory or pointer operand otherwise opens mapped FILE Hex, preserving the source and representation in back/forward history. Address zero is valid. Dynamic register/FS/GS memory, ordinary immediate constants, ambiguous targets, and file-unbacked data remain unavailable.
+- Function ownership uses a generation-invalidated interval index over explicit entries and actual chunks, including chunks before their function's entry. Exact entries win overlaps, followed by the greatest owning function entry and original inventory index. Gaps no longer require scanning all preceding functions.
+- The full FILE listing retains its visible address when zoom, DPI, fonts or density change row height. This uses the existing address-recovery path; an explicit Go/follow/history destination takes precedence and normal wheel scrolling remains independent of the selected instruction.
+- The older pinned-reference 3,000-hit display limitation was already removed: pinned FILE references use the complete retained index with clipped rendering and incremental filtering, covered by `checkCompletePinnedReferences`.
+- See [Disassembly accuracy review](DISASSEMBLY_ACCURACY_REVIEW.md) for decoder changes and current verification. No whole-app speed multiplier or peak-RSS benchmark is claimed.

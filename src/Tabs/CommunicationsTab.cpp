@@ -265,20 +265,17 @@ void CommunicationsTab::connectionWorkerLoop(std::stop_token stop) {
 }
 
 void CommunicationsTab::refreshProcesses() {
-    // The selection follows the PID, not the row index: re-enumerating + re-sorting
-    // must not move module/connection actions to a different process.
-    const uint32_t prevPid = (selProc_ >= 0 && selProc_ < (int)procs_.size()) ? procs_[selProc_].pid : 0;
-    procs_ = pm_.enumerate();
+    processCatalog_.requestRefresh();
     enumerated_ = true;
-    std::sort(procs_.begin(), procs_.end(),
-              [](const ProcessInfo& a, const ProcessInfo& b) {
-                  const int byName = _stricmp(a.name.c_str(), b.name.c_str());
-                  return byName == 0 ? a.pid < b.pid : byName < 0;
-              });
+}
+
+void CommunicationsTab::pumpProcesses() {
+    const ProcessInfo previous = (selProc_ >= 0 && selProc_ < (int)procs_.size()) ? procs_[selProc_] : ProcessInfo{};
+    if (!processCatalog_.poll(procs_, processStatus_)) return;
     selProc_ = -1;
-    if (prevPid)
+    if (previous.pid)
         for (int i = 0; i < (int)procs_.size(); ++i)
-            if (procs_[i].pid == prevPid) { selProc_ = i; break; }
+            if (SameProcessSelection(previous, procs_[i])) { selProc_ = i; break; }
     // A refreshed process may have loaded new modules or initialized its VM.
     modsForPid_ = 0;
     jdwpInjectPid_ = 0;
@@ -291,9 +288,14 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
         refreshProcesses();
     ui::SameLineIfFits(115.0f * scale);
     ImGui::TextDisabled("%d process(es)", (int)procs_.size());
+    if (processCatalog_.busy()) { ImGui::SameLine(); ImGui::TextDisabled("Refreshing..."); }
 
     DbgSnapshot snap = ctx.debug.snapshot();
     const auto lifecycle = ctx.debug.lifecycleSnapshot();
+    const auto managed = ctx.managedDebugger.snapshot();
+    const bool managedOwnsTarget = managed &&
+        (managed->state == ManagedState::Starting || managed->state == ManagedState::Running ||
+         managed->state == ManagedState::Paused || managed->state == ManagedState::Stopping);
     ui::SameLineIfFits(210.0f * scale);
     char targetDetail[40]{};
     if (snap.attached()) std::snprintf(targetDetail, sizeof(targetDetail), "PID %u", snap.pid);
@@ -320,24 +322,26 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
         ImGui::PopTextWrapPos();
     }
     ImGui::SetNextItemWidth(-1.0f);
-    ui::SearchBox("##pfilter", "process name or PID...", filter_, sizeof(filter_), -1.0f);
+    ui::SearchBox("##pfilter", "game/window, name, path, parent or PID...", filter_, sizeof(filter_), -1.0f);
+    ImGui::PushTextWrapPos();
+    ImGui::TextDisabled("Visible windows first. Hover for path and parent details.");
+    ImGui::PopTextWrapPos();
+    if (!processStatus_.empty()) ImGui::TextWrapped("%s", processStatus_.c_str());
     if (!status_.empty()) ImGui::TextWrapped("%s", status_.c_str());
+    if (managedOwnsTarget)
+        ImGui::TextWrapped("Disconnect the .NET / C# session before starting a native debugger session.");
 
-    std::string needle = filter_;
-    for (char& c : needle) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     std::vector<int> visible;
     for (int i = 0; i < static_cast<int>(procs_.size()); ++i) {
-        std::string haystack = procs_[i].name + " " + std::to_string(procs_[i].pid);
-        for (char& c : haystack) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (needle.empty() || haystack.find(needle) != std::string::npos) visible.push_back(i);
+        if (MatchProcessFilter(procs_[i], filter_)) visible.push_back(i);
     }
     if (visible.empty()) {
         if (procs_.empty()) {
-            if (ui::EmptyState(DS_ICON_REFRESH, "No processes found",
-                              "Refresh the process list to try again.", "Refresh processes"))
+            if (ui::EmptyState(DS_ICON_REFRESH, processCatalog_.busy() ? "Reading process details" : "No processes found",
+                              "The list includes game windows and launcher relationships.", "Refresh processes"))
                 refreshProcesses();
         } else if (ui::EmptyState(DS_ICON_SEARCH, "No matching processes",
-                                 "Try another process name or PID.", "Clear filter")) {
+                                 "Try a window title, executable path, parent name or PID.", "Clear filter")) {
             filter_[0] = '\0';
         }
         return;
@@ -345,12 +349,17 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
     if (filter_[0]) ImGui::TextDisabled("%zu of %zu processes", visible.size(), procs_.size());
 
     // Fill the remaining height so the list only scrolls when truly overflowing.
-    if (ui::BeginDataTable("procs", 5,
+    const bool wideProcessList = ImGui::GetContentRegionAvail().x >= 760.0f * scale;
+    if (ui::BeginDataTable("procs", wideProcessList ? 7 : 5,
             ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY |
             ImGuiTableFlags_Resizable, ImVec2(0, ImGui::GetContentRegionAvail().y))) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, 60 * scale);
-        ImGui::TableSetupColumn("Process");
+        ImGui::TableSetupColumn(wideProcessList ? "Process" : "Process / window");
+        if (wideProcessList) {
+            ImGui::TableSetupColumn("Window");
+            ImGui::TableSetupColumn("Parent");
+        }
         ImGui::TableSetupColumn("Arch", ImGuiTableColumnFlags_WidthFixed, 40 * scale);
         ImGui::TableSetupColumn("Access", ImGuiTableColumnFlags_WidthFixed, 55 * scale);
         ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 110 * scale);
@@ -365,17 +374,35 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
             ImGui::PushID(i);
             ImGui::TableSetColumnIndex(0); ImGui::Text("%u", p.pid);
             ImGui::TableSetColumnIndex(1);
-            if (ImGui::Selectable(p.name.c_str(), selProc_ == i,
+            const auto singleLine = [](std::string text) {
+                for (char& character : text) if (character == '\r' || character == '\n' || character == '\t') character = ' ';
+                return text;
+            };
+            if (ImGui::Selectable(singleLine(p.name).c_str(), selProc_ == i,
                                   ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap))
                 selProc_ = i;
-            ui::ItemTooltip(p.name.c_str());
-            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(p.is64 ? "x64" : "x86");
-            ImGui::TableSetColumnIndex(3);
+            ui::ItemTooltip(ProcessDescription(p).c_str());
+            if (wideProcessList) {
+                ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(p.windowTitle.empty() ? "-" : singleLine(p.windowTitle).c_str());
+                ui::ItemTooltip(p.path.empty() ? "Executable path unavailable" : p.path.c_str());
+                ImGui::TableSetColumnIndex(3);
+                if (!p.parentName.empty()) ImGui::Text("%s (%u)", singleLine(p.parentName).c_str(), p.ppid);
+                else if (p.ppid) ImGui::TextDisabled("PID %u (unverified)", p.ppid);
+                else ImGui::TextDisabled("-");
+            } else {
+                // Equal two-line rows keep native clipping correct even when a
+                // process has no visible window. Full metadata stays in hover.
+                ImGui::TextDisabled("%s", p.windowTitle.empty() ? "No visible title" : singleLine(p.windowTitle).c_str());
+                ui::ItemTooltip(ProcessDescription(p).c_str());
+            }
+            ImGui::TableSetColumnIndex(wideProcessList ? 4 : 2); ImGui::TextUnformatted(ProcessArchitectureLabel(p));
+            ImGui::TableSetColumnIndex(wideProcessList ? 5 : 3);
             ImGui::TextColored(p.canOpen ? theme::col::good() : theme::col::bad(),
-                               "%s", p.canOpen ? "ok" : "denied");
-            ImGui::TableSetColumnIndex(4);
+                               "%s", p.canOpen ? "query" : "unknown");
+            ui::ItemTooltip(ProcessDescription(p).c_str());
+            ImGui::TableSetColumnIndex(wideProcessList ? 6 : 4);
             bool isAttached = snap.attached() && snap.pid == p.pid;
-            ImGui::BeginDisabled(lifecycle.busy);
+            ImGui::BeginDisabled(lifecycle.busy || (!isAttached && managedOwnsTarget));
             if (isAttached) {
                 if (ImGui::SmallButton("Detach")) {
                     ctx.debug.requestDetach({snap.pid, snap.sessionGeneration});
@@ -384,7 +411,7 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
             } else if (ImGui::SmallButton("Attach")) {
                 // App consumes the identity-bound completion even if the user
                 // changes workspace while Windows is establishing the session.
-                if (ctx.debug.requestAttach(p.pid)) status_.clear();
+                if (ValidateProcessSelection(p, status_) && ctx.debug.requestAttach(p.pid, p.creationTime)) status_.clear();
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
@@ -394,8 +421,10 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
             // the session is detached and every pristine byte is restored.
             ImGui::BeginDisabled(!p.canOpen || isAttached || lifecycle.busy);
             if (ImGui::SmallButton("Dump")) {
-                ctx.requestedPassiveDumpPid = p.pid;
-                ctx.requestedPassiveDump = true;
+                if (ValidateProcessSelection(p, status_)) {
+                    ctx.requestedPassiveDumpPid = p.pid;
+                    ctx.requestedPassiveDump = true;
+                }
             }
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -670,19 +699,18 @@ void CommunicationsTab::renderJdwp(AppContext& ctx) {
         ImGui::SetNextItemWidth((std::min)(500.0f * scale, ImGui::GetContentRegionAvail().x));
         if (ImGui::BeginCombo("##jdwp_process", processPreview.c_str())) {
             ImGui::SetNextItemWidth(-1.0f);
-            ui::SearchBox("##jdwp_process_filter", "process name or PID...",
+            ui::SearchBox("##jdwp_process_filter", "window, process, path, parent or PID...",
                           jdwpProcessFilter_, sizeof(jdwpProcessFilter_), -1.0f);
             std::string needle = jdwpProcessFilter_;
             for (char& c : needle) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             size_t shown = 0;
             for (int i = 0; i < static_cast<int>(procs_.size()); ++i) {
                 const std::string label = procs_[i].name + " (PID " + std::to_string(procs_[i].pid) + ")";
-                std::string haystack = label;
-                for (char& c : haystack) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                if (!needle.empty() && haystack.find(needle) == std::string::npos) continue;
+                if (!MatchProcessFilter(procs_[i], needle)) continue;
                 ++shown;
                 ImGui::PushID(i);
                 if (ImGui::Selectable(label.c_str(), selProc_ == i)) selProc_ = i;
+                ui::ItemTooltip(ProcessDescription(procs_[i]).c_str());
                 ImGui::PopID();
             }
             if (!shown) ImGui::TextDisabled("No processes match this name or PID.");
@@ -1189,7 +1217,7 @@ void CommunicationsTab::renderGameMakerSession(AppContext& ctx,
     if (ui::AccentButton("Start GML debugging", theme::col::accent())) {
         gmlStatus_.clear();
         if (ctx.debug.connectGameMaker(archive, ctx.staticBinary().path(), ctx.staticBinary().contentHash(),
-                                      ctx.staticProject().gmlBreakpoints, gmlStatus_))
+                                      ctx.staticProject().gmlBreakpoints, gmlStatus_, gmlAllowUnverified_))
             ctx.gmlExecutionMode = true;
     }
     ImGui::EndDisabled();
@@ -1197,6 +1225,14 @@ void CommunicationsTab::renderGameMakerSession(AppContext& ctx,
     ImGui::BeginDisabled(session.state == GameMakerSessionState::Disconnected || session.state == GameMakerSessionState::Inert);
     if (ImGui::Button("Stop GML debugging")) ctx.debug.disconnectGameMaker();
     ImGui::EndDisabled();
+    // Opt-in for runners with no exact built-in adapter: a signature-discovered
+    // adapter can debug an unrecognized GameMaker build, but the executable and
+    // archive are unverified and value editing stays disabled.
+    ImGui::BeginDisabled(session.state != GameMakerSessionState::Disconnected);
+    ImGui::Checkbox("Authorize unverified adapter (discovered build; read/step only)", &gmlAllowUnverified_);
+    ImGui::EndDisabled();
+    if (matching && session.unverified)
+        ui::StatePill("UNVERIFIED ADAPTER \xE2\x80\x94 values cannot be edited", theme::col::warn());
     if (!(matching && session.ready()) && (!native.attached() || !archive))
         ImGui::TextWrapped("Open the game's data.win as a document, attach its running process in Processes & Attach, then start GML debugging here.");
 
@@ -1254,7 +1290,7 @@ void CommunicationsTab::renderGameMakerSession(AppContext& ctx,
             ImGui::TextWrapped("Stopped in %s + %u", code.name.c_str(), session.stop->location.byteOffset);
             const bool sameArchive = archive && ctx.staticBinary().contentHash() == session.archiveHash;
             ImGui::BeginDisabled(!sameArchive);
-            if (ImGui::Button("Show GML instruction")) ctx.gotoAddress(code.bytecodeOffset + session.stop->location.byteOffset);
+            if (ImGui::Button("Show GML instruction")) ctx.gotoAddress(ds::ImageVA{code.bytecodeOffset + session.stop->location.byteOffset});
             ImGui::EndDisabled();
             if (!sameArchive) ImGui::TextWrapped("Activate the connected archive document to navigate this stop.");
         }
@@ -1266,10 +1302,12 @@ void CommunicationsTab::renderGameMakerSession(AppContext& ctx,
 }
 
 void CommunicationsTab::render(AppContext& ctx) {
+    pumpProcesses();
+    if (processCatalog_.busy()) ctx.wantContinuousRedraw = true;
     const float scale = theme::UiScale();
     ui::PanelHeader("Communications", "Processes, connections and runtime debugging");
     static const char* views[] = {
-        "Processes & Attach", "Network Monitor", "Java / JDWP", "GameMaker / GML"
+        "Processes & Attach", "Network Monitor", "Java / JDWP", "GameMaker / GML", ".NET / C#"
     };
 
     if (ctx.requestedLiveObservation) {
@@ -1284,7 +1322,7 @@ void CommunicationsTab::render(AppContext& ctx) {
     // scrolling page.  Each mode receives the full content viewport and keeps its
     // retained state while the user moves between them.
     if(ctx.requestedGameMakerConnection){ctx.requestedGameMakerConnection=false;workspaceView_=3;}
-    workspaceView_ = ui::TabStrip("##communications_views", views, 4,
+    workspaceView_ = ui::TabStrip("##communications_views", views, 5,
                                    workspaceView_);
 
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,
@@ -1297,6 +1335,10 @@ void CommunicationsTab::render(AppContext& ctx) {
         ImGui::BeginChild("##communications_network", ImVec2(0, 0),
                           ImGuiChildFlags_None);
         systemConnections_.render(ctx);
+        ImGui::EndChild();
+    } else if (workspaceView_ == 4) {
+        ImGui::BeginChild("##communications_managed", ImVec2(0, 0), ImGuiChildFlags_None);
+        renderManaged(ctx);
         ImGui::EndChild();
     } else if(workspaceView_==3){
         ImGui::BeginChild("##communications_gamemaker",ImVec2(0,0),ImGuiChildFlags_None);
@@ -1330,7 +1372,11 @@ void CommunicationsTab::render(AppContext& ctx) {
             const auto& selected = procs_[selProc_];
             ui::PanelHeader(selected.name.c_str(), "Selected process");
             ImGui::TextDisabled("PID %u  |  %s  |  %s", selected.pid,
-                selected.is64 ? "x64" : "x86", selected.canOpen ? "query access" : "access denied");
+                ProcessArchitectureLabel(selected), selected.canOpen ? "query access" : "query unavailable");
+            if (!selected.windowTitle.empty()) ImGui::TextWrapped("Window: %s", selected.windowTitle.c_str());
+            ImGui::TextWrapped("Path: %s", selected.path.empty() ? "Unavailable" : selected.path.c_str());
+            if (selected.ppid) ImGui::TextWrapped("Parent: %s (PID %u)",
+                selected.parentName.empty() ? "Identity unavailable" : selected.parentName.c_str(), selected.ppid);
         }
         if (ImGui::BeginTabBar("##process_details")) {
             if (ImGui::BeginTabItem("Modules")) {

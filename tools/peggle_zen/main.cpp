@@ -137,7 +137,7 @@ class Game {
     Module module_;
     zen::Layout layout_;
     std::vector<zen::Range> code_;
-    std::array<std::vector<uint8_t>,3> signatureBytes_;
+    std::array<std::vector<uint8_t>,4> signatureBytes_;
     bool read(uint32_t address,void* output,size_t size) {
         return memory_.read(identity_,address,output,size)==size;
     }
@@ -147,7 +147,7 @@ class Game {
         if (!current.alive || !ds::ProcessMemoryIdentityMatches(current.identity,identity_))
             throw std::runtime_error("The exact game process has exited or changed. Rescan.");
     }
-    std::array<uint32_t,3> sites() const { return {layout_.boardSite,layout_.layoutSite,layout_.zenSite}; }
+    std::array<uint32_t,4> sites() const { return {layout_.boardSite,layout_.layoutSite,layout_.zenSite,layout_.powerupSite}; }
 public:
     void connect(DWORD requestedPid,bool write) {
         DWORD pid=requestedPid;
@@ -185,8 +185,13 @@ public:
         layout_=zen::resolve(code_);
         if (layout_.appGlobal<module_.base || static_cast<uint64_t>(layout_.appGlobal)+4>moduleEnd)
             throw std::runtime_error("The AOB's global pointer slot is outside the game module.");
+        // The powerup signature must still name the two counters it is trusted to address.
+        for (const uint32_t name:{layout_.zenNameAddress,layout_.fireNameAddress})
+            if (name<module_.base || static_cast<uint64_t>(name)+16>moduleEnd)
+                throw std::runtime_error("A powerup name literal is outside the game module.");
+        zen::validatePowerupNames(reader(),layout_);
         const auto addresses=sites();
-        const std::array<const char*,3> patterns{zen::kBoardAob,zen::kLayoutAob,zen::kZenAob};
+        const std::array<const char*,4> patterns{zen::kBoardAob,zen::kLayoutAob,zen::kZenAob,zen::kPowerupAob};
         for (size_t i=0;i<addresses.size();++i) {
             auto& bytes=signatureBytes_[i]; bytes.resize(zen::Pattern(patterns[i]).bytes.size());
             if (!read(addresses[i],bytes.data(),bytes.size())) throw std::runtime_error("AOB bytes changed during scan.");
@@ -198,11 +203,14 @@ public:
         std::vector<zen::Range> finalSignatures;
         for (size_t i=0;i<addresses.size();++i) finalSignatures.push_back({addresses[i],signatureBytes_[i]});
         const auto finalLayout=zen::resolve(finalSignatures);
-        if (finalLayout.appGlobal!=layout_.appGlobal) throw std::runtime_error("AOB operands changed during scan.");
+        if (finalLayout.appGlobal!=layout_.appGlobal || finalLayout.countOffset!=layout_.countOffset ||
+            finalLayout.fireOffset!=layout_.fireOffset || finalLayout.zenNameAddress!=layout_.zenNameAddress ||
+            finalLayout.fireNameAddress!=layout_.fireNameAddress)
+            throw std::runtime_error("AOB operands changed during scan.");
         validateSession();
     }
     zen::State status() { validateSession(); return zen::inspect(reader(),layout_,module_.base); }
-    zen::Grant grant() {
+    zen::Grant grant(zen::Powerup powerup) {
         validateSession();
         BriefPause pause;
         pause.begin(identity_.pid,[this] { validateSession(); });
@@ -214,7 +222,7 @@ public:
                 throw std::runtime_error("Code changed since the AOB scan; no write made.");
         }
         const auto state=status();
-        const auto plan=zen::planGrant(state);
+        const auto plan=zen::planGrant(state,powerup);
         zen::validateLoadedBall(reader(),state,module_.base);
         if (static_cast<int32_t>(zen::read32(reader(),plan.address))!=plan.before)
             throw std::runtime_error("The charge changed before the write; retry.");
@@ -224,9 +232,11 @@ public:
         return plan;
     }
     void print(const zen::State& state) const {
-        std::cout<<"PID "<<identity_.pid<<" | AOB matches: 1 / 1 / 1\n"
-                 <<"Player "<<(state.player+1)<<" | Zen charges: "<<state.charges<<" | Game state: "<<state.phase<<"\n"
-                 <<"Counter: 0x"<<std::hex<<std::uppercase<<state.countAddress<<std::dec<<"\n";
+        std::cout<<"PID "<<identity_.pid<<" | AOB matches: 1 / 1 / 1 / 1\n"
+                 <<"Player "<<(state.player+1)<<" | ZenBall charges: "<<state.zenCharges
+                 <<" | Fireball charges: "<<state.fireCharges<<" | Game state: "<<state.phase<<"\n"
+                 <<std::hex<<std::uppercase<<"ZenBall counter: 0x"<<state.zenAddress
+                 <<" | Fireball counter: 0x"<<state.fireAddress<<std::dec<<"\n";
     }
 };
 
@@ -250,30 +260,38 @@ void verifyFile(const std::filesystem::path& path) {
     const size_t sections=pe+24+fileValue<uint16_t>(bytes,pe+20);
     const uint32_t base=fileValue<uint32_t>(bytes,pe+24+28);
     if (!count || count>96) throw std::runtime_error("Invalid PE section count.");
-    std::vector<zen::Range> ranges;
+    // Executable sections carry the signatures; every mapped section can spell the names.
+    std::vector<zen::Range> ranges,mapped;
     for (unsigned i=0;i<count;++i) {
         const size_t section=sections+i*40;
         const auto flags=fileValue<uint32_t>(bytes,section+36);
-        if (!(flags&IMAGE_SCN_MEM_EXECUTE)) continue;
         const auto rva=fileValue<uint32_t>(bytes,section+12);
         const auto size=fileValue<uint32_t>(bytes,section+16);
         const auto raw=fileValue<uint32_t>(bytes,section+20);
         if (raw>bytes.size() || size>bytes.size()-raw || static_cast<uint64_t>(base)+rva+size>UINT32_MAX)
-            throw std::runtime_error("Invalid executable section.");
-        ranges.push_back({base+rva,std::vector<uint8_t>(bytes.begin()+raw,bytes.begin()+raw+size)});
+            throw std::runtime_error("Invalid PE section.");
+        zen::Range range{base+rva,std::vector<uint8_t>(bytes.begin()+raw,bytes.begin()+raw+size)};
+        if (flags&IMAGE_SCN_MEM_EXECUTE) ranges.push_back(range);
+        mapped.push_back(std::move(range));
     }
     const auto layout=zen::resolve(ranges);
-    std::cout<<"Read-only file verification: all 3 AOBs have exactly one match.\n"<<std::hex<<std::uppercase
+    zen::validatePowerupNames([&mapped](uint32_t address,void* output,size_t length) {
+        return zen::readRanges(mapped,address,output,length); },layout);
+    std::cout<<"Read-only file verification: all 4 AOBs have exactly one match.\n"
+               "Both powerup literals read back as ZenBall and Fireball.\n"<<std::hex<<std::uppercase
              <<"Board getter: 0x"<<layout.boardSite<<" | Layout: 0x"<<layout.layoutSite<<" | Zen consumer: 0x"<<layout.zenSite
+             <<" | Powerup status: 0x"<<layout.powerupSite
              <<"\nApp global slot: 0x"<<layout.appGlobal<<" | Board +0x"<<layout.boardOffset<<" | Logic +0x"<<layout.logicOffset
-             <<"\nCurrent player +0x"<<layout.playerOffset<<" | Zen charges +0x"<<layout.countOffset<<std::dec<<"\n";
+             <<"\nCurrent player +0x"<<layout.playerOffset<<" | ZenBall charges +0x"<<layout.countOffset
+             <<" | Fireball charges +0x"<<layout.fireOffset<<std::dec<<"\n";
 }
-int perform(DWORD pid,bool grant) {
+int perform(DWORD pid,bool grant,zen::Powerup powerup=zen::Powerup::Zen) {
     try {
         Game game; game.connect(pid,grant);
         if (grant) {
-            const auto result=game.grant();
-            std::cout<<"Added one Zen charge: "<<result.before<<" -> "<<result.after<<". Return to Peggle and fire.\n";
+            const auto result=game.grant(powerup);
+            std::cout<<"Added one "<<zen::powerupLabel(result.powerup)<<" charge: "<<result.before<<" -> "<<result.after
+                     <<". Return to Peggle and fire.\n";
         } else game.print(game.status());
         return 0;
     } catch (const std::exception& error) {
@@ -295,20 +313,28 @@ int wmain(int argc,wchar_t** argv) {
             } else if (argument==L"--verify-file" && i+1<argc) {
                 if (i+2!=argc || !action.empty() || pid) throw std::runtime_error("Use --verify-file <path> on its own.");
                 verifyFile(argv[++i]); return 0;
-            } else if ((argument==L"--check" || argument==L"--grant") && action.empty()) action=argument;
+            } else if ((argument==L"--check" || argument==L"--grant" || argument==L"--grant-fireball") &&
+                       action.empty()) action=argument;
             else if (argument==L"--help") {
-                std::cout<<"PeggleZen.exe [--pid PID] [--check | --grant]\nPeggleZen.exe --verify-file <analysis.exe>\nWithout an action, opens the console menu.\n"; return 0;
+                std::cout<<"PeggleZen.exe [--pid PID] [--check | --grant | --grant-fireball]\n"
+                           "PeggleZen.exe --verify-file <analysis.exe>\n"
+                           "--grant adds one ZenBall charge; --grant-fireball adds one Fireball charge.\n"
+                           "Without an action, opens the console menu.\n"; return 0;
             } else throw std::runtime_error("Unknown argument. Use --help.");
         }
-        if (!action.empty()) return perform(pid,action==L"--grant");
-        SetConsoleTitleW(L"Peggle - One Zen Shot");
-        std::cout<<"PEGGLE - ONE ZEN SHOT\nOpen a level and leave a ball ready to fire.\n";
+        if (!action.empty())
+            return perform(pid,action!=L"--check",
+                           action==L"--grant-fireball" ? zen::Powerup::Fire : zen::Powerup::Zen);
+        SetConsoleTitleW(L"Peggle - One Powerup Shot");
+        std::cout<<"PEGGLE - ONE POWERUP SHOT\nOpen a level and leave a ball ready to fire.\n";
         for (std::string choice;;) {
-            std::cout<<"\n[1] Give one Zen shot\n[2] Check game / rescan\n[0] Exit\n> "<<std::flush;
+            std::cout<<"\n[1] Give one Zen shot\n[2] Give one Fireball shot\n"
+                       "[3] Check game / rescan\n[0] Exit\n> "<<std::flush;
             if (!std::getline(std::cin,choice) || choice=="0") break;
-            if (choice=="1") perform(pid,true);
-            else if (choice=="2") perform(pid,false);
-            else std::cout<<"Enter 1, 2, or 0.\n";
+            if (choice=="1") perform(pid,true,zen::Powerup::Zen);
+            else if (choice=="2") perform(pid,true,zen::Powerup::Fire);
+            else if (choice=="3") perform(pid,false);
+            else std::cout<<"Enter 1, 2, 3, or 0.\n";
         }
         return 0;
     } catch (const std::exception& error) { std::cerr<<error.what()<<"\n"; return 1; }

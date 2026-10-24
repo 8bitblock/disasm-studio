@@ -21,6 +21,7 @@
 //   .\binaryfile_pe_va_test.exe
 //
 #include "Core/BinaryFile.h"
+#include "Core/PatchedOutputProject.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -98,6 +99,31 @@ int main() {
     CHECK(bf.machine() == MachineArch::X86);
     CHECK(!bf.is64Bit());
     CHECK(bf.sections().size() == 1);
+
+    // Ordinary code edits preserve annotation mappings; header edits do not,
+    // even when they only change the header span and leave sections untouched.
+    {
+        const std::string outputPath = "pe32_carryover_test.bin";
+        auto checkOutput = [&](const std::vector<uint8_t>& data, bool matches) {
+            { std::ofstream out(outputPath, std::ios::binary);
+              out.write(reinterpret_cast<const char*>(data.data()), data.size()); }
+            BinaryFile output;
+            CHECK(output.load(outputPath));
+            CHECK(PatchedOutputMappingMatches(bf, output) == matches);
+        };
+        auto outputBytes = bytes;
+        outputBytes[0x400] = 0xC3;
+        checkOutput(outputBytes, true);
+        put32(outputBytes, 0x98 + 60, 0x200);
+        checkOutput(outputBytes, false);
+        outputBytes = bytes;
+        put32(outputBytes, 0x178 + 12, 0x2000);
+        checkOutput(outputBytes, false);
+        outputBytes = bytes;
+        put32(outputBytes, 0x98 + 28, 0x500000);
+        checkOutput(outputBytes, false);
+        std::remove(outputPath.c_str());
+    }
     if (bf.sections().size() == 1) {
         const Section& s = bf.sections()[0];
         CHECK(s.virtualAddress == 0x1000);

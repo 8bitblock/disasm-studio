@@ -21,10 +21,13 @@
 //
 #include "Core/CFG.h"
 #include "Core/Decompiler.h"
+#include "Core/DecompileOutputWriter.h"
 #include "Disasm/IDisassembler.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -101,8 +104,18 @@ static std::string trimmed(const std::string& l) {
     return a == std::string::npos ? std::string() : l.substr(a, b - a + 1);
 }
 
+static bool containsOrigin(const std::vector<SourceOrigin>& origins, uint64_t va) {
+    for (const SourceOrigin& origin : origins)
+        if (origin.valid && origin.va == va) return true;
+    return false;
+}
+
 int main(int argc, char** argv) {
     std::string logicalFixture;
+    std::string typedMemoryFixture;
+    std::string sourceFixture;
+    std::string evidenceFixture;
+    std::string evidencePlainFixture;
     // ---- (1)+(2) exact translation of a synthetic pseudo-C result ----------
     {
         DecompResult c;
@@ -280,13 +293,20 @@ int main(int argc, char** argv) {
         };
         DecompileOptions opt;
         opt.deepDataFlow = false; // keep the architectural EAX spelling requested by the analyst
-        DecompResult py = DecompileToPython(DecompileWithMap(buildG(ins), opt));
+        ControlFlowGraph externalGraph = buildG(ins);
+        const BasicBlock* tail = nullptr;
+        for (const BasicBlock& block : externalGraph.blocks)
+            if (block.start == kCallVA) tail = &block;
+        CHECK(!externalGraph.complete);
+        CHECK(tail && tail->fallthroughTargetValid && tail->fallthroughTarget == kBase + 13);
+        DecompResult py = DecompileToPython(DecompileWithMap(externalGraph, opt));
         const std::string expected =
             "def sub_4000():\n"
             "    if eax != 0:\n"
             "        goto_label(\"loc_123456\")\n"
             "    else:\n"
-            "        sub_6543321()\n";
+            "        sub_6543321()\n"
+            "        goto_label(\"ext_400D\")  # external fallthrough\n";
         if (py.text != expected)
             std::printf("--- external-branch Python ---\n%s--- expected ---\n%s", py.text.c_str(), expected.c_str());
         CHECK(py.text == expected);
@@ -294,10 +314,10 @@ int main(int argc, char** argv) {
         const std::vector<std::string> lines = splitLines(py.text);
         CHECK(py.lineVA.size() == lines.size());
         CHECK(py.lineOrigins.size() == lines.size());
-        CHECK(lines.size() == 5);
-        if (lines.size() == 5 && py.lineOrigins.size() == 5) {
-            const uint64_t expectedVA[] = { 0, kBranchVA, kBranchVA, kBranchVA, kCallVA };
-            for (size_t i = 0; i < 5; ++i) {
+        CHECK(lines.size() == 6);
+        if (lines.size() == 6 && py.lineOrigins.size() == 6) {
+            const uint64_t expectedVA[] = { 0, kBranchVA, kBranchVA, kBranchVA, kCallVA, kCallVA };
+            for (size_t i = 0; i < 6; ++i) {
                 CHECK(py.lineVA[i] == expectedVA[i]);
                 CHECK(py.lineOrigins[i].valid == (i != 0));
                 if (i != 0) {
@@ -755,8 +775,8 @@ int main(int argc, char** argv) {
             { 0x4320, "al",  "dl",  8,  "je",
               "(uint8_t)(a1) == (uint8_t)(a2)", "u8(a1) == u8(a2)" },
             { 0x4340, "ah",  "dh",  8,  "jne",
-              "(uint8_t)(a1 >> 8) != (uint8_t)(a2 >> 8)",
-              "u8(a1 >> 8) != u8(a2 >> 8)" },
+              "(uint8_t)((a1) >> 8) != (uint8_t)((a2) >> 8)",
+              "u8((a1) >> 8) != u8((a2) >> 8)" },
             { 0x4360, "ax",  "dx",  16, "je",
               "(uint16_t)(a1) == (uint16_t)(a2)", "u16(a1) == u16(a2)" },
             { 0x4380, "eax", "edx", 32, "jne",
@@ -1385,16 +1405,38 @@ int main(int argc, char** argv) {
             "        }\n"
             "    }\n"
             "}\n";
-        c.lineVA = { 0, 0, 0x6000, 0x6004, 0x6000, 0x6000, 0x6010,
+        c.lineVA = { 0, 0, 0x6000, 0x6004, 0x6000, 0x6008, 0x6010,
                      0x6014, 0x6010, 0x6010, 0x6018, 0x6010, 0x6000, 0 };
+        c.lineOrigins.resize(c.lineVA.size());
+        for (size_t line = 0; line < c.lineVA.size(); ++line)
+            if (c.lineVA[line])
+                c.lineOrigins[line] = {c.lineVA[line], true,
+                                       SourceOriginGranularity::Instruction};
+        c.lineOriginSets.resize(c.lineVA.size());
+        c.lineOriginSets[5] = {
+            {0x6008, true, SourceOriginGranularity::Instruction},
+            {0x600C, true, SourceOriginGranularity::Instruction},
+        };
+        c.lineOriginSets[6] = {
+            {0x6010, true, SourceOriginGranularity::Instruction},
+            {0x6012, true, SourceOriginGranularity::Instruction},
+        };
         DecompResult py = DecompileToPython(c);
         std::vector<std::string> L = splitLines(py.text);
         CHECK(py.lineVA.size() == L.size());
+        CHECK(py.lineOrigins.size() == L.size());
+        CHECK(py.lineOriginSets.size() == L.size());
         int ei = lineWith(L, "elif b:");
         CHECK(ei >= 0);
         if (ei >= 0) {
             CHECK(L[(size_t)ei].find_first_not_of(' ') == 4);
             CHECK(py.lineVA[(size_t)ei] == 0x6010);
+            CHECK(py.lineOrigins[(size_t)ei].valid &&
+                  py.lineOrigins[(size_t)ei].va == 0x6010);
+            CHECK(containsOrigin(py.lineOriginSets[(size_t)ei], 0x6008));
+            CHECK(containsOrigin(py.lineOriginSets[(size_t)ei], 0x600C));
+            CHECK(containsOrigin(py.lineOriginSets[(size_t)ei], 0x6010));
+            CHECK(containsOrigin(py.lineOriginSets[(size_t)ei], 0x6012));
         }
         CHECK(lineWith(L, "        if b:") < 0);
         CHECK(lineWith(L, "    else:") >= 0); // nested conditional's final else is retained
@@ -1497,6 +1539,271 @@ int main(int argc, char** argv) {
         CHECK(py.text.find("Widget local") == std::string::npos);
         CHECK(py.text.find("ULL") == std::string::npos);
         CHECK(py.text.find("NULL") == std::string::npos);
+    }
+
+    // C++ spelling must not leak into simple Python assignments. Exercise the
+    // user's exact string example alongside qualifiers, nested template commas,
+    // constructor arguments, literal punctuation, and split source origins.
+    {
+        DecompResult c;
+        c.text =
+            "std::string source_text(const std::string &name, int count, consume, helper, make_values)\n"
+            "{\n"
+            "    std::string stringsss = \"this is some text\";\n"
+            "    std::string direct(\"direct text\");\n"
+            "    std::string braced{\"brace text\"};\n"
+            "    const std::string &alias = stringsss;\n"
+            "    std::basic_string<char> basic = \"basic text\";\n"
+            "    std::vector<std::pair<int, int>> pairs = make_values(1, 2);\n"
+            "    const auto decorated = helper(name, count);\n"
+            "    std::string first = \"one,two\", second = helper(\"three,four\", count); /* both initialized */\n"
+            "    std::string punctuation = \"https://host/a/*b*/; x && y, z->q\"; // literal punctuation\n"
+            "    std::string escaped = \"quote: \\\"yes\\\"; slash: \\\\; newline: \\n\";\n"
+            "    int scratch; /* no value recovered */\n"
+            "    int unused, kept = count + 1;\n"
+            "    Widget constructed(7);\n"
+            "    std::string repeated(3, 'x');\n"
+            "    std::string copied(alias);\n"
+            "    return consume(stringsss, direct, braced, alias, basic, pairs, decorated, first, second, punctuation, escaped, kept, constructed, repeated, copied);\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size());
+        c.lineOrigins.resize(source.size());
+        for (size_t i = 2; i + 1 < source.size(); ++i) {
+            c.lineVA[i] = (i - 2) * 4;
+            c.lineOrigins[i] = {c.lineVA[i], true, SourceOriginGranularity::Instruction};
+        }
+        const DecompResult before = c;
+        const DecompResult py = DecompileToPython(c);
+        sourceFixture += py.text;
+        const auto lines = splitLines(py.text);
+        CHECK(!lines.empty() && lines.front() ==
+              "def source_text(name, count, consume, helper, make_values):");
+        const std::pair<const char*, const char*> expected[] = {
+            {"std::string stringsss =", "stringsss = \"this is some text\""},
+            {"std::string direct(", "direct = \"direct text\""},
+            {"std::string braced{", "braced = \"brace text\""},
+            {"const std::string &alias", "alias = stringsss"},
+            {"std::basic_string<char>", "basic = \"basic text\""},
+            {"std::vector<std::pair<int, int>>", "pairs = make_values(1, 2)"},
+            {"const auto decorated", "decorated = helper(name, count)"},
+            {"std::string first =", "first = \"one,two\""},
+            {"std::string first =", "second = helper(\"three,four\", count)  # both initialized"},
+            {"std::string punctuation", "punctuation = \"https://host/a/*b*/; x && y, z->q\"  # literal punctuation"},
+            {"std::string escaped", "escaped = \"quote: \\\"yes\\\"; slash: \\\\; newline: \\n\""},
+            {"int scratch;", "# no value recovered"},
+            {"int unused, kept", "kept = count + 1"},
+            {"Widget constructed(7)", "constructed = Widget(7)"},
+            {"std::string repeated", "repeated = std.string(3, 'x')"},
+            {"std::string copied", "copied = std.string(alias)"},
+            {"return consume(", "return consume(stringsss, direct, braced, alias, basic, pairs, decorated, first, second, punctuation, escaped, kept, constructed, repeated, copied)"},
+        };
+        CHECK(py.lineVA.size() == lines.size());
+        CHECK(py.lineOrigins.size() == lines.size());
+        for (const auto& test : expected) {
+            const int original = lineWith(source, test.first);
+            const int output = lineWith(lines, test.second);
+            if (output < 0) std::printf("Missing Python source line: %s\n", test.second);
+            CHECK(original >= 0 && output >= 0);
+            if (original >= 0 && output >= 0 && (size_t)output < py.lineOrigins.size()) {
+                CHECK(trimmed(lines[(size_t)output]) == test.second);
+                CHECK(py.lineVA[(size_t)output] == c.lineVA[(size_t)original]);
+                CHECK(py.lineOrigins[(size_t)output].valid);
+                CHECK(py.lineOrigins[(size_t)output].va == c.lineOrigins[(size_t)original].va);
+                CHECK(py.lineOrigins[(size_t)output].granularity == SourceOriginGranularity::Instruction);
+            }
+        }
+        CHECK(lineWith(lines, "scratch =") < 0);
+        CHECK(lineWith(lines, "unused") < 0);
+        CHECK(c.text == before.text && c.lineVA == before.lineVA);
+        CHECK(c.lineOrigins.size() == before.lineOrigins.size());
+        for (size_t i = 0; i < c.lineOrigins.size(); ++i) {
+            CHECK(c.lineOrigins[i].va == before.lineOrigins[i].va);
+            CHECK(c.lineOrigins[i].valid == before.lineOrigins[i].valid);
+            CHECK(c.lineOrigins[i].granularity == before.lineOrigins[i].granularity);
+        }
+        const int atZero = lineWith(lines, "stringsss =");
+        if (atZero >= 0) CHECK(py.lineOrigins[(size_t)atZero].valid &&
+                              py.lineOrigins[(size_t)atZero].va == 0);
+        const int first = lineWith(lines, "first =");
+        const int second = lineWith(lines, "second =");
+        CHECK(first >= 0 && second == first + 1);
+    }
+
+    // A type-looking first word is insufficient evidence for a declaration.
+    // These expressions must stay executable, including uppercase calls and
+    // assignments to names that could also be C++ class names.
+    {
+        DecompResult c;
+        c.text =
+            "int declaration_guards(value, helper, READY, CHECK, LIMIT, MASK, Widget)\n"
+            "{\n"
+            "    READY(value);\n"
+            "    Widget = helper(value);\n"
+            "    MASK += value;\n"
+            "    LIMIT < value;\n"
+            "    READY(value) && CHECK(value);\n"
+            "    return Widget + MASK;\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size());
+        c.lineOrigins.resize(source.size());
+        for (size_t i = 2; i + 1 < source.size(); ++i) {
+            c.lineVA[i] = 0xA000 + i * 4;
+            c.lineOrigins[i] = {c.lineVA[i], true, SourceOriginGranularity::Instruction};
+        }
+        const DecompResult before = c;
+        const DecompResult py = DecompileToPython(c);
+        sourceFixture += py.text;
+        const auto lines = splitLines(py.text);
+        CHECK(!lines.empty() && lines.front() ==
+              "def declaration_guards(value, helper, READY, CHECK, LIMIT, MASK, Widget):");
+        const std::pair<const char*, const char*> expected[] = {
+            {"    READY(value);", "READY(value)"},
+            {"    Widget =", "Widget = helper(value)"},
+            {"    MASK +=", "MASK += value"},
+            {"    LIMIT <", "LIMIT < value"},
+            {"    READY(value) &&", "int(bool(READY(value) and CHECK(value)))"},
+            {"    return Widget", "return Widget + MASK"},
+        };
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+        for (const auto& test : expected) {
+            const int original = lineWith(source, test.first);
+            const int output = lineWith(lines, test.second);
+            if (output < 0) std::printf("Missing Python expression: %s\n", test.second);
+            CHECK(original >= 0 && output >= 0);
+            if (original >= 0 && output >= 0 && (size_t)output < py.lineOrigins.size()) {
+                CHECK(trimmed(lines[(size_t)output]) == test.second);
+                CHECK(py.lineVA[(size_t)output] == c.lineVA[(size_t)original]);
+                CHECK(py.lineOrigins[(size_t)output].valid);
+                CHECK(py.lineOrigins[(size_t)output].va == c.lineOrigins[(size_t)original].va);
+            }
+        }
+        CHECK(c.text == before.text && c.lineVA == before.lineVA);
+    }
+
+    // Signature type parsing shares the same nested template/qualifier rules.
+    // Defaults do not become names, and unnamed qualified parameters retain
+    // their original ordinals instead of exposing a type's final component.
+    {
+        DecompResult c;
+        c.text =
+            "std::vector<std::pair<int, int>> const &source_headers(std::map<int, std::pair<int, int>> const &entries, const ns::Record &, std::pair<int, int>, std::string label = \"default, name\", int limit = defaults(1, 2), READY)\n"
+            "{\n"
+            "    int unknown_scalar;\n"
+            "    std::string unknown_text;\n"
+            "    ns::Widget unknown_object;\n"
+            "    std::vector<std::pair<int, int>> unknown_values;\n"
+            "    Widget factory();\n"
+            "    const char *unknown_pointer; /* storage only */\n"
+            "    return entries;\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size());
+        c.lineOrigins.resize(source.size());
+        c.lineVA[8] = 0xA100;
+        c.lineOrigins[8] = {0xA100, true, SourceOriginGranularity::Instruction};
+        const DecompResult before = c;
+        const DecompResult py = DecompileToPython(c);
+        sourceFixture += py.text;
+        const std::string expected =
+            "def source_headers(entries, a2, a3, label, limit, READY):\n"
+            "    # storage only\n"
+            "    return entries\n";
+        CHECK(py.text == expected);
+        const auto lines = splitLines(py.text);
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+        const int returned = lineWith(lines, "return entries");
+        if (returned >= 0) {
+            CHECK(py.lineVA[(size_t)returned] == 0xA100);
+            CHECK(py.lineOrigins[(size_t)returned].valid);
+        }
+        CHECK(c.text == before.text && c.lineVA == before.lineVA);
+    }
+
+    // Known scalar/array initialization can display as Python values. A native
+    // string constructor with an embedded NUL still has native length semantics
+    // and therefore must remain explicit even though its argument is a literal.
+    {
+        DecompResult c;
+        c.text =
+            "int source_initializers(consume)\n"
+            "{\n"
+            "    int number(7);\n"
+            "    const int braced{8};\n"
+            "    int zero{};\n"
+            "    bool ready{};\n"
+            "    void *null_pointer{};\n"
+            "    int values[]{1, 2, 3};\n"
+            "    int matrix[2][2] = {{1, 2}, {3, 4}};\n"
+            "    const char *labels[] = {\"{a,b}\", \"x; y\"};\n"
+            "    auto deduced{7};\n"
+            "    auto deduced_list = {7};\n"
+            "    auto deduced_text{\"hello\"};\n"
+            "    std::string embedded(\"ab\\0cd\");\n"
+            "    std::string copied_embedded = \"ab\\0\" \"cd\";\n"
+            "    std::string chars{'a', 'b'};\n"
+            "    Widget item{7};\n"
+            "    std::vector<int> sequence{3, 4};\n"
+            "    return consume(number, braced, zero, ready, null_pointer, values, matrix, labels, deduced, deduced_list, deduced_text, embedded, copied_embedded, chars, item, sequence);\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size());
+        c.lineOrigins.resize(source.size());
+        for (size_t i = 2; i + 1 < source.size(); ++i) {
+            c.lineVA[i] = 0xA200 + i * 4;
+            c.lineOrigins[i] = {c.lineVA[i], true, SourceOriginGranularity::Instruction};
+        }
+        const DecompResult before = c;
+        const DecompResult py = DecompileToPython(c);
+        sourceFixture += py.text;
+        const auto lines = splitLines(py.text);
+        const std::pair<const char*, const char*> expected[] = {
+            {"int number(", "number = 7"},
+            {"const int braced", "braced = 8"},
+            {"int zero{}", "zero = 0"},
+            {"bool ready{}", "ready = False"},
+            {"void *null_pointer{}", "null_pointer = None"},
+            {"int values[]", "values = [1, 2, 3]"},
+            {"int matrix[2][2]", "matrix = [[1, 2], [3, 4]]"},
+            {"const char *labels[]", "labels = [\"{a,b}\", \"x; y\"]"},
+            {"auto deduced{", "deduced = 7"},
+            {"auto deduced_list =", "deduced_list = [7]"},
+            {"auto deduced_text{", "deduced_text = \"hello\""},
+            {"std::string embedded(", "embedded = std.string(\"ab\\0cd\")"},
+            {"std::string copied_embedded =", "copied_embedded = std.string(\"ab\\0\" \"cd\")"},
+            {"std::string chars{", "chars = list_init(\"std::string\", ['a', 'b'])"},
+            {"Widget item{", "item = list_init(\"Widget\", [7])"},
+            {"std::vector<int> sequence{", "sequence = list_init(\"std::vector<int>\", [3, 4])"},
+        };
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+        for (const auto& test : expected) {
+            const int original = lineWith(source, test.first);
+            const int output = lineWith(lines, test.second);
+            if (output < 0) std::printf("Missing Python initializer: %s\n", test.second);
+            CHECK(original >= 0 && output >= 0);
+            if (original >= 0 && output >= 0 && (size_t)output < py.lineOrigins.size()) {
+                CHECK(trimmed(lines[(size_t)output]) == test.second);
+                CHECK(py.lineVA[(size_t)output] == c.lineVA[(size_t)original]);
+                CHECK(py.lineOrigins[(size_t)output].valid);
+                CHECK(py.lineOrigins[(size_t)output].va == c.lineOrigins[(size_t)original].va);
+            }
+        }
+        CHECK(c.text == before.text && c.lineVA == before.lineVA);
+    }
+
+    // Parentheses inside a templated return type are not the function's header.
+    {
+        const DecompResult c{
+            "std::function<int(int, int)> factory(const std::function<int(int, int)> &callback)\n"
+            "{\n"
+            "    return callback;\n"
+            "}\n",
+            {0, 0, 0xA300, 0}
+        };
+        const auto py = DecompileToPython(c);
+        CHECK(py.text == "def factory(callback):\n    return callback\n");
+        CHECK(py.lineVA == std::vector<uint64_t>({0, 0xA300}));
     }
 
     // ---- conservative source-level for/range recovery -----------------------
@@ -1671,6 +1978,20 @@ int main(int argc, char** argv) {
             "    }\n"
             "}\n";
         c.lineVA.resize(splitLines(c.text).size(), 0);
+        c.lineVA[3] = 0x8800;
+        c.lineVA[5] = 0x8810;
+        c.lineOrigins.resize(c.lineVA.size());
+        c.lineOrigins[3] = {0x8800, true, SourceOriginGranularity::Instruction};
+        c.lineOrigins[5] = {0x8810, true, SourceOriginGranularity::Instruction};
+        c.lineOriginSets.resize(c.lineVA.size());
+        c.lineOriginSets[3] = {
+            {0x8800, true, SourceOriginGranularity::Instruction},
+            {0x8804, true, SourceOriginGranularity::Instruction},
+        };
+        c.lineOriginSets[5] = {
+            {0x8810, true, SourceOriginGranularity::Instruction},
+            {0x8814, true, SourceOriginGranularity::Instruction},
+        };
         DecompResult py = DecompileToPython(c);
         std::vector<std::string> L = splitLines(py.text);
         int grouped = lineWith(L, "case 0 | 1:");
@@ -1680,6 +2001,17 @@ int main(int argc, char** argv) {
         if (body < L.size()) CHECK(trimmed(L[body]) == "use(x)");
         CHECK(lineWith(L, "case 0:") < 0);
         CHECK(py.lineVA.size() == L.size());
+        CHECK(py.lineOrigins.size() == L.size());
+        CHECK(py.lineOriginSets.size() == L.size());
+        if (grouped >= 0) {
+            const size_t line = static_cast<size_t>(grouped);
+            CHECK(py.lineVA[line] == 0x8800);
+            CHECK(py.lineOrigins[line].valid && py.lineOrigins[line].va == 0x8800);
+            CHECK(containsOrigin(py.lineOriginSets[line], 0x8800));
+            CHECK(containsOrigin(py.lineOriginSets[line], 0x8804));
+            CHECK(containsOrigin(py.lineOriginSets[line], 0x8810));
+            CHECK(containsOrigin(py.lineOriginSets[line], 0x8814));
+        }
     }
 
     // Representative "closest to source" golden. This deliberately combines
@@ -1757,8 +2089,15 @@ int main(int argc, char** argv) {
             DecompileDiagnosticKind::ClippedInput,
             DecompileDiagnosticKind::InstructionLimit,
             DecompileDiagnosticKind::DecodeFailure,
+            DecompileDiagnosticKind::InvalidInstruction,
+            DecompileDiagnosticKind::MissingDelaySlot,
+            DecompileDiagnosticKind::JumpTableLimit,
+            DecompileDiagnosticKind::MissingTarget,
+            DecompileDiagnosticKind::ExternalTarget,
             DecompileDiagnosticKind::MissingChunk,
+            DecompileDiagnosticKind::OverlappingChunk,
             DecompileDiagnosticKind::TruncatedOwnership,
+            DecompileDiagnosticKind::AddressOverflow,
             DecompileDiagnosticKind::Other,
         };
         for (DecompileDiagnosticKind kind : kinds) {
@@ -2202,11 +2541,373 @@ int main(int argc, char** argv) {
         CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
     }
 
+    // CMOV r32 clears the upper half on both paths. Keep both narrowings
+    // when translating the lifter's predicated storage assignment to Python.
+    {
+        DecompileOptions opt;
+        opt.target = { Arch::X64, DecompileABI::Win64 };
+        const auto c = DecompileWithMap(buildG({
+            mk(0x9000, 3, "mov", "rax, rcx"),
+            mk(0x9003, 3, "cmp", "r8, r9"),
+            mk(0x9006, 3, "cmovne", "eax, edx"),
+            mk(0x9009, 1, "ret", "", true, true),
+        }), opt);
+        const auto py = DecompileToPython(c);
+        CHECK(py.text.find("u32(a2)") != std::string::npos);
+        CHECK(py.text.find("u32(a1)") != std::string::npos);
+        if (py.text.find(" else ") == std::string::npos)
+            std::printf("--- CMOV C ---\n%s--- CMOV Python ---\n%s", c.text.c_str(), py.text.c_str());
+        CHECK(py.text.find(" else ") != std::string::npos);
+        CHECK(py.text.find('?') == std::string::npos);
+        logicalFixture += py.text;
+
+        DecompResult nested;
+        nested.text = "int conditional_values(a, b, c)\n{\n"
+                      "    result = (a) ? ((b) ? (3) : (4)) : (5);\n"
+                      "    return result;\n}\n";
+        const auto nestedPy = DecompileToPython(nested);
+        CHECK(nestedPy.text.find('?') == std::string::npos);
+        CHECK(nestedPy.text.find("(3) if (b) else (4)") != std::string::npos);
+        logicalFixture += nestedPy.text;
+    }
+
+    // The normal explicit High route adopts memory producers that the strict
+    // scalar presenter cannot own. Language/alias changes must use that shared
+    // model, including a caller's synthetic warning and exact byte/line spans.
+    {
+        auto memory = [](const char* base, OperandAccess access) {
+            TypedOperand out;
+            out.kind = OperandKind::Memory; out.baseRegister = base;
+            out.widthBits = 32; out.access = access;
+            out.addressWidthBits = 64; // Matches the exact x64 load/store bytes below.
+            return out;
+        };
+        auto load = mk(0xA000, 2, "mov", "eax, dword ptr [rcx]");
+        load.bytes = "8B 01";
+        load.typedOperands = {regOp("eax", 32, OperandAccess::Write), memory("rcx", OperandAccess::Read)};
+        auto add = mk(0xA002, 3, "add", "eax, 100");
+        add.bytes = "83 C0 64";
+        TypedOperand amount;
+        amount.kind = OperandKind::Immediate; amount.immediate = 100;
+        amount.widthBits = 32; amount.access = OperandAccess::Read;
+        add.typedOperands = {regOp("eax", 32, OperandAccess::ReadWrite), amount};
+        auto store = mk(0xA005, 2, "mov", "dword ptr [rdx], eax");
+        store.bytes = "89 02";
+        store.typedOperands = {memory("rdx", OperandAccess::Write), regOp("eax", 32, OperandAccess::Read)};
+        auto ret = mk(0xA007, 1, "ret", "", true, true);
+        ret.bytes = "C3"; ret.flow.kind = FlowKind::Return;
+        ret.registersRead = {"rsp"}; ret.registersWritten = {"rsp"};
+        MockDisassembler exactDecoder;
+        for (const auto& item : {load, add, store, ret}) exactDecoder.at.emplace(item.address, item);
+        const uint8_t exactBytes[] = {0x8B, 0x01, 0x83, 0xC0, 0x64, 0x89, 0x02, 0xC3};
+        const auto graph = BuildCFG(exactBytes, sizeof(exactBytes), load.address, exactDecoder, 2000);
+        CHECK(graph.complete);
+        DecompileOptions options;
+        options.target = {Arch::X64, DecompileABI::Win64};
+        options.representation = DecompileRepresentationLevel::High;
+        FunctionPrototype prototype;
+        CHECK(ParseFunctionPrototype("uint32_t typed_memory_roundtrip(uint32_t *source, uint32_t *destination)", prototype));
+        options.prototype = std::make_shared<const FunctionPrototype>(prototype);
+        const auto original = DecompileWithMap(graph, options);
+        if (!original.complete)
+            std::printf("Typed memory fixture: graph complete=%d IR complete=%d reason=%s\n%s\n",
+                graph.complete, original.normalizedIR && original.normalizedIR->complete,
+                original.incompleteReason.c_str(), original.text.c_str());
+        CHECK(original.generalPresentation && !original.presentation && original.outputTokensOwned);
+        CHECK(original.normalizedIR && original.presentationBindings && original.complete);
+        auto spansIntact = [](const DecompResult& result) {
+            const auto lines = splitLines(result.text);
+            if (result.lineVA.size() != lines.size() || result.lineOrigins.size() != lines.size() ||
+                result.lineOriginSets.size() != lines.size() || result.tokenRanges.empty()) return false;
+            bool hasValue = false;
+            for (const auto& token : result.tokenRanges) {
+                if (!token.byteLength || token.byteOffset > result.text.size() ||
+                    token.byteLength > result.text.size() - token.byteOffset) return false;
+                const size_t line = static_cast<size_t>(std::count(result.text.begin(), result.text.begin() + token.byteOffset, '\n'));
+                const size_t newline = token.byteOffset ? result.text.rfind('\n', token.byteOffset - 1) : std::string::npos;
+                const size_t column = newline == std::string::npos ? token.byteOffset : token.byteOffset - newline - 1;
+                if (token.line != line || token.column != column) return false;
+                for (const auto& binding : token.values) {
+                    if (!binding.irValue) continue;
+                    hasValue = true;
+                    const auto value = std::find_if(result.values.begin(), result.values.end(), [&](const auto& item) {
+                        return item.id == binding.valueId;
+                    });
+                    if (value == result.values.end() ||
+                        std::find(value->irValues.begin(), value->irValues.end(), binding.irValue) == value->irValues.end()) return false;
+                }
+            }
+            return hasValue;
+        };
+        const auto python = DecompileToPython(original);
+        CHECK(python.language == DecompileLanguage::Python && python.outputTokensOwned);
+        CHECK(python.generalPresentation == original.generalPresentation && python.normalizedIR == original.normalizedIR);
+        CHECK(spansIntact(original) && spansIntact(python));
+        CHECK(python.text.find("def typed_memory_roundtrip(source, destination):") != std::string::npos);
+        auto damagedText = original;
+        damagedText.text = "this is deliberately not C or Python";
+        damagedText.tokenRanges.clear(); damagedText.lineOrigins.clear();
+        CHECK(DecompileToPython(damagedText).text == python.text);
+        logicalFixture += python.text;
+        typedMemoryFixture = python.text;
+
+        auto unknownAddressWidth = graph;
+        for (auto& block : unknownAddressWidth.blocks)
+            for (auto& instruction : block.insns)
+                for (auto& operand : instruction.typedOperands)
+                    if (operand.kind == OperandKind::Memory) operand.addressWidthBits = 0;
+        const auto unknownWidth = DecompileWithMap(unknownAddressWidth, options);
+        CHECK(unknownWidth.generalPresentation && !unknownWidth.complete);
+        CHECK(unknownWidth.text.find("unknown_load32(") != std::string::npos &&
+              unknownWidth.text.find("unknown_store32(") != std::string::npos);
+        CHECK(DecompileToPython(unknownWidth).text.find("unknown_load32(") != std::string::npos);
+
+        const auto eligible = std::find_if(original.values.begin(), original.values.end(), [](const auto& value) {
+            return value.aliasEligible && value.anchor.kind == ValueAnchorKind::Definition && value.storage.storage == "rax";
+        });
+        CHECK(eligible != original.values.end());
+        if (eligible != original.values.end()) {
+            const std::vector<ValueAnnotation> aliases{{eligible->anchor, "memory_result"}};
+            auto named = original;
+            CHECK(ApplyDecompileValueAnnotations(named, aliases));
+            // A caller may add display diagnostics after obtaining a model.
+            // Rerendering must preserve this decoration, never infer it from text.
+            named.complete = false;
+            named.incompleteReason = "caller retained only the selected source range";
+            named.diagnostics.push_back({DecompileDiagnosticKind::ClippedInput, named.incompleteReason});
+            PrependDecompileWarning(named);
+            const auto warnedText = named.text;
+            PrependDecompileWarning(named);
+            CHECK(named.text == warnedText && named.incompleteWarningPresent);
+            auto warnedPython = DecompileToPython(named);
+            CHECK(warnedPython.text.starts_with("# WARNING: incomplete decompilation: " + named.incompleteReason + "\n"));
+            CHECK(warnedPython.incompleteWarningPresent && warnedPython.generalPresentation == original.generalPresentation);
+            CHECK(spansIntact(named) && spansIntact(warnedPython));
+            CHECK(named.lineOriginSets.front().empty() && warnedPython.lineOriginSets.front().empty());
+            CHECK(ApplyDecompileValueAnnotations(warnedPython, {}));
+            CHECK(warnedPython.text.find("memory_result") == std::string::npos && warnedPython.incompleteWarningPresent);
+            CHECK(warnedPython.text.starts_with("# WARNING: incomplete decompilation: " + named.incompleteReason + "\n"));
+            CHECK(spansIntact(warnedPython));
+            CHECK(ApplyDecompileValueAnnotations(warnedPython, aliases));
+            CHECK(warnedPython.text == DecompileToPython(named).text && spansIntact(warnedPython));
+            CHECK(ApplyDecompileValueAnnotations(named, {}));
+            CHECK(named.text.starts_with("// WARNING: incomplete decompilation: ") && spansIntact(named));
+            CHECK(DecompileToPython(named).text != python.text);
+            CHECK(original.text.find("WARNING") == std::string::npos && original.complete);
+        }
+
+        auto compatibility = options;
+        compatibility.representation = DecompileRepresentationLevel::LegacyOptions;
+        const auto legacy = DecompileWithMap(graph, compatibility);
+        CHECK(!legacy.generalPresentation && DecompileToPython(legacy).generalPresentation == nullptr);
+        CHECK(Decompile(graph, compatibility) == legacy.text);
+        compatibility.representation = DecompileRepresentationLevel::Low;
+        compatibility.deepDataFlow = false;
+        const auto low = DecompileWithMap(graph, compatibility);
+        compatibility.deepDataFlow = true;
+        CHECK(!low.generalPresentation && DecompileWithMap(graph, compatibility).text == low.text);
+        CHECK(DecompileToPython(low).generalPresentation == nullptr);
+
+        auto incomplete = graph;
+        incomplete.complete = false;
+        incomplete.incompleteReason = "the producer retained only a prefix";
+        auto oversized = graph;
+        oversized.blocks.resize(4097); // Admission caps the graph before normalizing it.
+        size_t admissionResolverCalls = 0;
+        auto bounded = options;
+        bounded.nameFor = [&](uint64_t) {
+            ++admissionResolverCalls;
+            return std::string("must_not_resolve_over_budget_input");
+        };
+        bool modelLimit = false;
+        try {
+            (void)DecompileWithMap(oversized, bounded);
+        } catch (const DecompileOutputRefusal& error) {
+            modelLimit = error.status == DecompileOutputStatus::ModelLimit;
+        } catch (...) {
+            CHECK(false);
+        }
+        CHECK(modelLimit && admissionResolverCalls == 0);
+        for (const bool allocationFailure : {false, true}) {
+            size_t resolverCalls = 0;
+            auto failing = options;
+            failing.nameFor = [&](uint64_t) -> std::string {
+                ++resolverCalls;
+                if (allocationFailure) throw std::bad_alloc{};
+                throw std::runtime_error("injected typed producer failure");
+            };
+            bool refused = false;
+            try {
+                (void)DecompileWithMap(incomplete, failing);
+            } catch (const DecompileOutputRefusal& error) {
+                refused = error.status == (allocationFailure ? DecompileOutputStatus::AllocationFailure
+                                                            : DecompileOutputStatus::Failed);
+            } catch (...) {
+                CHECK(false);
+            }
+            CHECK(refused && resolverCalls == 1); // No second, unbounded compatibility attempt.
+        }
+        auto cancelled = options;
+        cancelled.cancelled = [] { return true; };
+        const auto stopped = DecompileWithMap(graph, cancelled);
+        CHECK(!stopped.complete && !stopped.generalPresentation && !stopped.presentation);
+    }
+
+    // Evidence is tied to operations actually present in the C lift, not to
+    // function names, strings, or analyst comment text. Enabling explanations
+    // changes only comments, and preserves real VA-zero instruction ownership.
+    {
+        DecompResult c;
+        c.text =
+            "int evidence_memory(buf)\n"
+            "{\n"
+            "    value = (uint8_t)*(buf); /* observed load */\n"
+            "    *(buf + 1) = value;\n"
+            "    *(buf + 2) += value;\n"
+            "    *(buf + 2) <<= 1;\n"
+            "    *(*(buf + 3)) = value;\n"
+            "    return value;\n"
+            "}\n";
+        const auto source = splitLines(c.text);
+        c.lineVA.resize(source.size(), 0);
+        c.lineOrigins.resize(source.size());
+        for (size_t i = 2; i + 1 < source.size(); ++i) {
+            c.lineVA[i] = (i - 2) * 4;
+            c.lineOrigins[i] = {c.lineVA[i], true, SourceOriginGranularity::Instruction};
+        }
+        const auto plain = DecompileToPython(c);
+        const auto explained = DecompileToPython(c, {true});
+        evidenceFixture += explained.text;
+        evidencePlainFixture += plain.text;
+        const auto lines = splitLines(explained.text);
+        CHECK(explained.lineVA == plain.lineVA);
+        CHECK(explained.lineOrigins.size() == plain.lineOrigins.size());
+        CHECK(lines.size() == explained.lineVA.size());
+        CHECK(plain.text.find("evidence:") == std::string::npos);
+        CHECK(lineWith(lines, "# observed load; evidence: reads native memory; sN/uN preserve signed/unsigned N-bit conversion") >= 0);
+        CHECK(lineWith(lines, "mem[buf + 1] = value  # evidence: writes native memory") >= 0);
+        CHECK(lineWith(lines, "mem[buf + 2] += value  # evidence: reads and writes native memory") >= 0);
+        CHECK(lineWith(lines, "mem[buf + 2] <<= 1  # evidence: reads and writes native memory") >= 0);
+        CHECK(lineWith(lines, "mem[mem[buf + 3]] = value  # evidence: reads and writes native memory") >= 0);
+        const int load = lineWith(lines, "value = u8(mem[buf])");
+        if (load >= 0) {
+            CHECK(explained.lineOrigins[(size_t)load].valid);
+            CHECK(explained.lineOrigins[(size_t)load].va == 0);
+        }
+        for (size_t i = 0; i < explained.lineOrigins.size(); ++i) {
+            CHECK(explained.lineOrigins[i].va == plain.lineOrigins[i].va);
+            CHECK(explained.lineOrigins[i].valid == plain.lineOrigins[i].valid);
+            CHECK(explained.lineOrigins[i].granularity == plain.lineOrigins[i].granularity);
+        }
+
+        DecompResult noEvidence;
+        noEvidence.text =
+            "int evidence_literals(u8, consume)\n{\n"
+            "    uint8_payload = u8(7);\n"
+            "    value = consume(\"*(p) (uint8_t) __asm { cpuid } goto loc_AB\");\n"
+            "    return uint8_payload; /* reads *(p), then casts (uint8_t) */\n}\n";
+        const auto literalPlain = DecompileToPython(noEvidence);
+        const auto literalExplained = DecompileToPython(noEvidence, {true});
+        CHECK(literalPlain.text == literalExplained.text);
+        evidenceFixture += literalExplained.text;
+        evidencePlainFixture += literalPlain.text;
+
+        // Evidence annotations must not inhibit structural rewrites: an init
+        // read from memory can still be absorbed into a safe range expression.
+        DecompResult loop;
+        loop.text = "int evidence_loop(buf, consume)\n{\n"
+                    "    i = *(buf);\n"
+                    "    for (; i < 4; i++) {\n"
+                    "        consume(i);\n"
+                    "    }\n}\n";
+        const auto loopPlain = DecompileToPython(loop);
+        const auto loopExplained = DecompileToPython(loop, {true});
+        CHECK(loopExplained.text.find("for i in range(mem[buf], 4):") != std::string::npos);
+        CHECK(loopPlain.lineVA == loopExplained.lineVA);
+        CHECK(splitLines(loopPlain.text).size() == splitLines(loopExplained.text).size());
+        evidenceFixture += loopExplained.text;
+        evidencePlainFixture += loopPlain.text;
+    }
+
+    // Opaque native instructions and unstructured control flow remain explicit
+    // placeholders. The explanations never invent a high-level implementation.
+    {
+        DecompResult c;
+        c.text = "int evidence_unknown(target)\n{\n"
+                 "    __asm { cpuid }; /* native operation */\n"
+                 "    if (target == 0) goto loc_10;\n"
+                 "    goto *(target);\n"
+                 "loc_10:\n"
+                 "    return target;\n}\n";
+        c.lineVA = {0, 0, 0, 4, 8, 16, 16, 0};
+        c.lineOrigins.resize(c.lineVA.size());
+        c.lineOrigins[2] = {0, true, SourceOriginGranularity::Instruction};
+        c.lineOrigins[3] = {4, true, SourceOriginGranularity::Instruction};
+        c.lineOrigins[4] = {8, true, SourceOriginGranularity::Instruction};
+        const auto py = DecompileToPython(c, {true});
+        const auto lines = splitLines(py.text);
+        evidenceFixture += py.text;
+        evidencePlainFixture += DecompileToPython(c).text;
+        CHECK(lineWith(lines, "asm('cpuid')  # native operation; evidence: native instruction retained; high-level effects unresolved") >= 0);
+        CHECK(lineWith(lines, "goto_label(\"loc_10\")  # evidence: direct branch; goto_label is a control-flow placeholder") >= 0);
+        CHECK(lineWith(lines, "indirect_jump(target)  # evidence: computed branch; indirect_jump is a control-flow placeholder") >= 0);
+        const int instruction = lineWith(lines, "asm('cpuid')");
+        if (instruction >= 0) CHECK(py.lineOrigins[(size_t)instruction].valid &&
+                                     py.lineOrigins[(size_t)instruction].va == 0);
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+
+        DecompileOptions legacy;
+        legacy.deepDataFlow = false;
+        const auto graph = buildG({mk(0, 4, "mov", "eax, [rcx]"),
+                                  mk(4, 2, "cpuid", ""),
+                                  mk(6, 1, "ret", "", true, true)});
+        const auto native = DecompileWithMap(graph, legacy);
+        const auto nativePy = DecompileToPython(native, {true});
+        CHECK(nativePy.text.find("evidence: reads native memory") != std::string::npos);
+        CHECK(nativePy.text.find("high-level effects unresolved") != std::string::npos);
+        CHECK(native.text == Decompile(graph, legacy));
+    }
+
+    // Comment delimiters may be quoted data or part of the evidence's own
+    // prose. Keep their content verbatim while producing valid Python syntax.
+    {
+        DecompResult c;
+        c.text = "int evidence_comments(consume)\n{\n"
+                 "    value = consume(\"https://host/path/*literal*/\"); /* first */ /* second */\n"
+                 "    value += 1; /* marker /* remains comment text */\n"
+                 "    return value; // analyst says \"/*\" and \"//\"\n}\n";
+        const auto py = DecompileToPython(c, {true});
+        evidenceFixture += py.text;
+        evidencePlainFixture += DecompileToPython(c).text;
+        const auto lines = splitLines(py.text);
+        CHECK(lineWith(lines, "consume(\"https://host/path/*literal*/\")  # first; second") >= 0);
+        CHECK(lineWith(lines, "value += 1  # marker /* remains comment text") >= 0);
+        CHECK(lineWith(lines, "return value  # analyst says \"/*\" and \"//\"") >= 0);
+        CHECK(py.text.find("evidence:") == std::string::npos);
+        CHECK(py.lineVA.size() == lines.size() && py.lineOrigins.size() == lines.size());
+    }
+
     if (g_fail) { std::printf("\n%d CHECK(s) FAILED\n", g_fail); return 1; }
     // Optional output lets the behavior check execute the actual transformed
     // fixture under Python; the ordinary Core runner continues to use no args.
     if (argc == 2 && std::string(argv[1]) == "--emit-logical-fixture") {
         std::printf("%s", logicalFixture.c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--emit-typed-memory-fixture") {
+        std::printf("%s", typedMemoryFixture.c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--emit-source-fixture") {
+        std::printf("%s", sourceFixture.c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--emit-evidence-fixture") {
+        std::printf("%s", evidenceFixture.c_str());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--emit-evidence-plain-fixture") {
+        std::printf("%s", evidencePlainFixture.c_str());
         return 0;
     }
     std::printf("decompiler_python_test: all checks passed\n");

@@ -1,3 +1,5 @@
+#include "fixtures/register_command_fixture.h"
+#include "fixtures/software_breakpoint_fixture.h"
 // Real nested x64 calls in our own short-lived child. No user process is used.
 #include "Core/Backtrace.h"
 
@@ -32,8 +34,8 @@ static void checkBacktraceLiveFixture(const char* self) {
     const DebugTargetIdentity owner{initial.pid, initial.sessionGeneration};
     const uint64_t leafEntry = remoteAddress(initial,
         reinterpret_cast<const void*>(&backtraceFixtureLeaf));
-    CHECK(leafEntry && debugger.addBreakpointForSession(owner, leafEntry));
-    CHECK(debugger.continueForSession(owner));
+    CHECK(leafEntry && ds::test::BreakpointSucceeded(ds::test::CompleteBreakpointEdit(debugger,owner,[&](const ds::DbgSnapshot& bpSnapshot) { return ds::test::BreakpointCreate(bpSnapshot,ds::RuntimeVA{leafEntry}); })));
+    CHECK(([&] { auto captured = debugger.snapshot().pauseIdentity(); captured.target = owner; return debugger.submit(DebugExecutionRequest{DebugExecutionCommand::Continue, captured}); }()));
     DbgSnapshot stopped;
     bool nestedStop = false;
     for (int elapsed = 0; elapsed < 8000; elapsed += 10) {
@@ -77,7 +79,7 @@ static void checkBacktraceLiveFixture(const char* self) {
 
         auto refresh = [&] {
             const auto before = debugger.snapshot();
-            CHECK(debugger.refreshCallStackForSession(owner, stopped.activeTid));
+            CHECK(debugger.refreshCallStack(before.heldStopIdentity()));
             bool refreshed = false;
             for (int elapsed = 0; elapsed < 8000; elapsed += 10) {
                 const auto after = debugger.snapshot();
@@ -96,26 +98,27 @@ static void checkBacktraceLiveFixture(const char* self) {
             }
             CHECK(refreshed);
         };
-        CHECK(!debugger.refreshCallStackForSession(
-            {owner.pid, owner.sessionGeneration + 1}, stopped.activeTid));
-        CHECK(!debugger.refreshCallStackForSession(owner, stopped.activeTid + 1));
+        auto staleRefresh = stopped.heldStopIdentity();
+        ++staleRefresh.session.target.sessionGeneration;
+        CHECK(!debugger.refreshCallStack(staleRefresh));
+        staleRefresh = stopped.heldStopIdentity(); ++staleRefresh.selected.tid;
+        CHECK(!debugger.refreshCallStack(staleRefresh));
+        staleRefresh = stopped.heldStopIdentity(); ++staleRefresh.selected.incarnation;
+        CHECK(!debugger.refreshCallStack(staleRefresh));
         refresh();
 
         // Returning a register to its old value must not resurrect a stale walk.
-        CHECK(debugger.setRegisterForSession(owner.pid, owner.sessionGeneration,
-            "rsp", stopped.regs.rsp + 8, stopped.activeTid, &stopped.regs.rip));
+        CHECK(ds::test::WriteRegister(debugger,stopped.pauseIdentity(), "rsp", stopped.regs.rsp + 8));
         CHECK(debugger.snapshot().frames.empty());
-        CHECK(debugger.setRegisterForSession(owner.pid, owner.sessionGeneration,
-            "rsp", stopped.regs.rsp, stopped.activeTid, &stopped.regs.rip));
+        CHECK(ds::test::WriteRegister(debugger,debugger.snapshot().pauseIdentity(), "rsp", stopped.regs.rsp));
+        CHECK(debugger.snapshot().regs == stopped.regs);
         CHECK(debugger.snapshot().frames.empty());
         refresh();
 
         // Even an identical checked stack write retires the old observation.
         uint64_t stackWord = 0;
-        CHECK(debugger.readMemoryForSession(owner.pid, owner.sessionGeneration,
-            stopped.regs.rsp, &stackWord, sizeof(stackWord)) == sizeof(stackWord));
-        CHECK(debugger.writeMemoryForSession(owner.pid, owner.sessionGeneration,
-            stopped.regs.rsp, &stackWord, sizeof(stackWord)) == sizeof(stackWord));
+        CHECK(debugger.readMemory(DebugTargetIdentity{owner.pid, owner.sessionGeneration}, RuntimeVA{stopped.regs.rsp}, std::span<uint8_t>{reinterpret_cast<uint8_t*>(&stackWord), sizeof(stackWord)}) == sizeof(stackWord));
+        CHECK(ds::test::MemoryCommitted(ds::test::CompleteMemoryWrite(debugger, ds::test::MemoryAuthority(debugger.snapshot(), {owner.pid, owner.sessionGeneration}), RuntimeVA{stopped.regs.rsp}, &stackWord, sizeof(stackWord))));
         CHECK(debugger.snapshot().frames.empty());
         refresh();
     }
@@ -124,7 +127,7 @@ static void checkBacktraceLiveFixture(const char* self) {
         CHECK(TerminateProcess(child, 0) != FALSE);
     CHECK(debugger.detach());
     if (child) { WaitForSingleObject(child, 5000); CloseHandle(child); }
-    CHECK(!debugger.refreshCallStackForSession(owner, stopped.activeTid));
+    CHECK(!debugger.refreshCallStack(stopped.heldStopIdentity()));
     std::printf("[%s] native backtrace frames, refresh, retirement and ownership\n",
         g_fail == failuresBefore ? "pass" : "fail");
 }

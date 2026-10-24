@@ -1,7 +1,9 @@
 // Production ImGui composition and input regressions for the approved workbench.
 // Synthetic register snapshots exercise presentation/edit cancellation only; this
 // fixture never attaches, executes a target, or requests a register write.
-static ImGuiWindow* releaseWindow(const char* fragment) {
+static ImGuiWindow* releaseWindow(const char* fragment) { return ds::WorkbenchUiFixtureAccess::releaseWindow(fragment); }
+
+ImGuiWindow* ds::WorkbenchUiFixtureAccess::releaseWindow(const char* fragment) {
     for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows)
         if (window->LastFrameActive == ImGui::GetFrameCount() &&
             std::strstr(window->Name, fragment)) return window;
@@ -9,7 +11,10 @@ static ImGuiWindow* releaseWindow(const char* fragment) {
 }
 
 static void releaseActivate(ImGuiWindow* window, const char* label,
-                            const char* scope = nullptr) {
+                            const char* scope = nullptr) { return ds::WorkbenchUiFixtureAccess::releaseActivate(window, label, scope); }
+
+void ds::WorkbenchUiFixtureAccess::releaseActivate(ImGuiWindow* window, const char* label,
+                            const char* scope) {
     CHECK(window != nullptr);
     if (!window) return;
     const ImGuiID id = scope
@@ -18,7 +23,9 @@ static void releaseActivate(ImGuiWindow* window, const char* label,
     ImGui::ActivateItemByID(id);
 }
 
-static void checkReleaseWorkbench(const std::string& path) {
+static void checkReleaseWorkbench(const std::string& path) { return ds::WorkbenchUiFixtureAccess::checkReleaseWorkbench(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkReleaseWorkbench(const std::string& path) {
     ImGui::ClosePopupsOverWindow(nullptr, false);
     ImGui::ClearActiveID();
     ImGui::GetIO().ClearInputKeys();
@@ -310,13 +317,19 @@ static void checkReleaseWorkbench(const std::string& path) {
     }
 }
 
-static void checkRegisterEditorPresentation(const std::string& path) {
+static void checkRegisterEditorPresentation(const std::string& path) { return ds::WorkbenchUiFixtureAccess::checkRegisterEditorPresentation(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkRegisterEditorPresentation(const std::string& path) {
     Fixture f(path);
     f.detached.state = DbgState::Paused;
+    f.detached.registersValid = true;
+    f.detached.controlEpoch = 2;
+    f.detached.stopGeneration = 3;
     f.detached.pid = 424242;
     f.detached.sessionGeneration = 7;
     f.detached.activeTid = 3;
     f.detached.regs.rax = 0x1234;
+    f.detached.threads = {{3,0,false,101}};
     f.tab->focusRegistersTab_ = true;
     f.tab->lowerAdvancedMode_ = false;
     std::string visibleText;
@@ -343,32 +356,44 @@ static void checkRegisterEditorPresentation(const std::string& path) {
     CHECK(visibleText.find("Paused / register editing available") != std::string::npos);
     CHECK(visibleText.find("RAX") != std::string::npos);
     CHECK(visibleText.find("0000000000001234") != std::string::npos);
+    f.detached.registersValid = false;
+    settle();
+    CHECK(visibleText.find("Current registers unavailable") != std::string::npos);
     activateRax("Edit");
-    CHECK(f.tab->regEditIdx_ == 4);
+    CHECK(f.tab->registerInspection_.row() == -1);
+    f.detached.registersValid = true;
+    settle();
+    activateRax("Edit");
+    CHECK(f.tab->registerInspection_.row() == 4);
     CHECK(visibleText.find("Editing RAX") != std::string::npos);
     CHECK(visibleText.find("Save") != std::string::npos && visibleText.find("Cancel") != std::string::npos);
     activateRax("Cancel");
-    CHECK(f.tab->regEditIdx_ == -1);
+    CHECK(f.tab->registerInspection_.row() == -1);
     CHECK(visibleText.find("RAX edit cancelled") != std::string::npos);
     CHECK(f.detached.regs.rax == 0x1234);
 
     // A captured value remains visible after resuming, while its edit affordance
     // is disabled and a pending edit retires rather than crossing a pause owner.
     activateRax("Edit");
-    CHECK(f.tab->regEditIdx_ == 4);
+    CHECK(f.tab->registerInspection_.row() == 4);
     f.detached.state = DbgState::Running;
     settle();
-    CHECK(f.tab->regEditIdx_ == -1);
+    CHECK(f.tab->registerInspection_.row() == -1);
     CHECK(visibleText.find("Last captured registers / read-only while running") != std::string::npos);
     activateRax("Edit");
-    CHECK(f.tab->regEditIdx_ == -1);
+    CHECK(f.tab->registerInspection_.row() == -1);
     f.detached.state = DbgState::Paused;
     settle();
     activateRax("Edit");
-    CHECK(f.tab->regEditIdx_ == 4);
+    CHECK(f.tab->registerInspection_.row() == 4);
+    ++f.detached.threads[0].incarnation; // same TID/RIP/stop cannot preserve a draft
+    settle();
+    CHECK(f.tab->registerInspection_.row() == -1);
+    activateRax("Edit");
+    CHECK(f.tab->registerInspection_.row() == 4);
     ++f.detached.activeTid;
     settle();
-    CHECK(f.tab->regEditIdx_ == -1);
+    CHECK(f.tab->registerInspection_.row() == -1);
     CHECK(visibleText.find("Edit cancelled: the target, thread, or paused instruction changed.") != std::string::npos);
     CHECK(!f.ctx.debug.snapshot().attached());
     CHECK(!f.ctx.debug.lifecycleSnapshot().busy);
@@ -376,7 +401,9 @@ static void checkRegisterEditorPresentation(const std::string& path) {
     ImGui::ClearActiveID();
 }
 
-static void checkInspectorObservationValidity(const std::string& path) {
+static void checkInspectorObservationValidity(const std::string& path) { return ds::WorkbenchUiFixtureAccess::checkInspectorObservationValidity(path); }
+
+void ds::WorkbenchUiFixtureAccess::checkInspectorObservationValidity(const std::string& path) {
     Fixture f(path);
     const uint64_t branchAddress = 0x1018;
     const uint8_t branchBytes[] = {0x75, 0x16}; // jne 0x1030, decoded by production Zydis/Capstone
@@ -384,10 +411,13 @@ static void checkInspectorObservationValidity(const std::string& path) {
     CHECK(f.ctx.staticDisassembler()->decodeOne(branchBytes, sizeof(branchBytes), branchAddress, branch));
     CHECK(branch.flow.kind == FlowKind::ConditionalBranch);
     f.detached.state = DbgState::Paused;
+    f.detached.registersValid = true;
+    f.detached.controlEpoch = 3; f.detached.stopGeneration = 5;
     f.detached.pid = 424242;
     f.detached.sessionGeneration = 88;
     f.detached.activeTid = 3;
     f.detached.regs.rip = branchAddress;
+    f.detached.threads = {{3,branchAddress,false,103}};
     f.detached.regs.rflags = 0; // JNE would be taken if this were a current verified pause.
     f.tab->cursorVA_ = branchAddress;
     f.tab->cursorValid_ = f.tab->cursorLive_ = true;
@@ -395,8 +425,7 @@ static void checkInspectorObservationValidity(const std::string& path) {
     f.tab->liveMode_ = 0;
     f.tab->liveSessionPidSeen_ = f.detached.pid;
     f.tab->liveSessionGenerationSeen_ = f.detached.sessionGeneration;
-    f.tab->liveInsns_ = {branch};
-    f.tab->liveIdxOf_ = {{branchAddress, 0}};
+    LiveListingFixtureAccess::historical(*f.tab,{branch});
     AuthorizationTrailConclusion conclusion;
     conclusion.kind = AuthorizationTrailConclusionKind::FeaturePermitted;
     conclusion.status = AuthorizationTrailConclusionStatus::Supported;
@@ -418,6 +447,37 @@ static void checkInspectorObservationValidity(const std::string& path) {
         CHECK(visibleText.find("Jump will be taken") == std::string::npos);
         CHECK(visibleText.find("Jump will not be taken") == std::string::npos);
     };
+    f.detached.registersValid = false;
+    paint();
+    CHECK(!f.tab->registerInspection_.inspection().values);
+    CHECK(visibleText.find("Registers unavailable / no owned capture") != std::string::npos);
+    f.detached.registersValid = true;
+    paint();
+    CHECK(f.tab->registerInspection_.inspection().current);
+    f.detached.registersValid = false;
+    f.detached.regs.rax = 0xDEADBEEF; // unowned display debris is not a captured observation
+    paint();
+    CHECK(visibleText.find("DEADBEEF") == std::string::npos);
+    CHECK(visibleText.find("last captured") != std::string::npos);
+    CHECK(f.tab->registerInspection_.inspection().values &&
+        f.tab->registerInspection_.inspection().values->rax == 0);
+    ++f.detached.threads[0].incarnation;
+    paint();
+    CHECK(!f.tab->registerInspection_.inspection().values);
+    CHECK(visibleText.find("Registers unavailable / no owned capture") != std::string::npos);
+    f.detached.registersValid = true;
+    f.detached.regs.rax = 0;
+    paint();
+    CHECK(f.tab->registerInspection_.inspection().current &&
+        f.tab->registerInspection_.inspection().threadIncarnation == f.detached.threads[0].incarnation);
+    CHECK(!f.tab->registerInspection_.changed(&Registers::rax));
+    f.detached.registersValid = false;
+    ++f.detached.activeTid;
+    paint();
+    CHECK(!f.tab->registerInspection_.inspection().values);
+    --f.detached.activeTid;
+    f.detached.regs.rax = 0;
+    f.detached.registersValid = true;
     paint();
     unknownOutcome();
     CHECK(visibleText.find("Current paused context or instruction bytes could not be verified") != std::string::npos);
@@ -443,5 +503,29 @@ static void checkInspectorObservationValidity(const std::string& path) {
     CHECK(visibleText.find("Previous analysis / refresh pending") != std::string::npos);
     CHECK(visibleText.find(AuthorizationTrailConclusionKindText(conclusion.kind)) == std::string::npos);
     f.tab->functionsDirty_ = false;
+    // The UI can miss the entire resume/re-stop interval. A retained Hit must
+    // not authorize first adoption at the same address in a later native stop.
+    AuthorizationExperimentRequest request;
+    request.target = {424242, 88}; request.threadId = 3;
+    request.module = {0x140000000, 0x2000, "fixture.exe", path, 7};
+    request.architecture = AuthorizationExperimentArchitecture::X64;
+    request.returnWidth = AuthorizationExperimentReturnWidth::Al;
+    request.staticImageBaseValid = request.staticCallsiteValid = request.staticContinuationValid = true;
+    request.staticContinuation = 5;
+    CHECK(f.tab->authorizationExperiment_.request(request) == AuthorizationExperimentIssue::None);
+    const auto pending = f.tab->authorizationExperiment_.snapshot();
+    f.detached.regs.rip = request.module.base + 5;
+    f.detached.checkedRunTo.state = CheckedRunToState::Hit;
+    f.detached.checkedRunTo.requestToken = pending.generation;
+    f.detached.checkedRunTo.target = request.target;
+    f.detached.checkedRunTo.tid = request.threadId;
+    f.detached.checkedRunTo.address = f.detached.regs.rip;
+    f.detached.checkedRunTo.hitPause = f.detached.pauseIdentity();
+    ++f.detached.stopGeneration;
+    f.tab->updateAuthorizationExperiment(f.ctx, f.detached);
+    CHECK(f.tab->authorizationExperiment_.snapshot().state == AuthorizationExperimentState::Invalidated);
+    CHECK(f.tab->authorizationExperiment_.snapshot().issue == AuthorizationExperimentIssue::RunToCancelled);
+    CHECK(!f.tab->authorizationExperiment_.snapshot().originalAccumulatorValid);
+    CHECK(!f.ctx.debug.snapshot().attached());
     f.detached = {};
 }

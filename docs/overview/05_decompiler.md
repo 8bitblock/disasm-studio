@@ -7,9 +7,13 @@ statement, and — when enabled — runs a **data-flow pre-pass** that names loc
 propagates copies and constants, eliminates dead assignments, infers types, and
 recovers return expressions. The result reads much closer to real C than a raw
 instruction-by-instruction transliteration. This is deliberately *not* a
-full-blown decompiler (no SSA, no global type lattice, no inter-procedural type
-recovery) — it is a "good enough to read" structurer, and every heuristic edge is
-labelled as such in the UI.
+full-blown decompiler: it does not recover every source variable or provide a
+global inter-procedural type lattice. It now retains a normalized typed IR with
+register slices, SSA-style reaching values and merge inputs, memory/flag
+versions, exact callee links and token/multi-instruction provenance. Low, Mid and
+High select register, typed and readable presentations. Optional Guided mode
+exposes evidence and names for proved value lifetimes; see
+[Guided decompiler](../GUIDED_DECOMPILER.md).
 
 The subsystem lives in two pure-logic, UI-free Core modules (so they are
 unit-testable in the sandbox):
@@ -17,7 +21,9 @@ unit-testable in the sandbox):
 - `src/Core/Decompiler.{h,cpp}` — the **structurer** plus the legacy per-instruction operand lifter.
 - `src/Core/DataFlow.{h,cpp}` — the optional **data-flow pre-pass** (`AnalyzeDataFlow`).
 
-The single public entry point is `ds::Decompile(const ControlFlowGraph&, const DecompileOptions&)`.
+`ds::DecompileWithMap` returns the text and its full semantic/source model;
+`ds::Decompile` is the text-only convenience entry point. Python remains a
+display-side transform of the C result and preserves those identities.
 
 ### Inputs and options — `DecompileOptions`
 
@@ -33,9 +39,12 @@ The single public entry point is `ds::Decompile(const ControlFlowGraph&, const D
   binds this to `BinaryViewTab::dataRefToken`, which checks the IAT/import map,
   user renames/symbols, and finally attempts to read a printable ASCII/UTF string
   at the address.
-- `signature` — an optional inferred `"<rettype> (args)"` header (e.g.
-  `"__int64 (a1, a2)"`). When present, the function name is spliced in at the
-  `(`; otherwise the header falls back to `__int64 <name>()`.
+- `prototype` — a structural function prototype whose supported parameter
+  names bind to the corresponding entry values under the known ABI. The legacy
+  `signature` string is parsed only for callers that do not supply a prototype.
+- `bindings` — an immutable snapshot of analyst value aliases, confirmed types
+  and scoped symbol-local evidence. Names apply through proved token identities,
+  never by replacing all occurrences of a register or printed identifier.
 - `deepDataFlow` (default **true**) — the **A/B kill-switch**. With it on,
   `Decompile` runs `AnalyzeDataFlow` and emits named/propagated/DCE'd statements;
   with it off (or if the data-flow pass returns `ok == false`), it falls back to
@@ -279,6 +288,59 @@ masked for `0xCC` breakpoints and decodes with the debuggee-bitness decoder.
 - The view participates in the broader analysis: `nameFor`/`dataRefFor` pull in
   user renames, imports, and string literals, so renaming a function in the
   listing immediately improves the pseudocode (`decompVA_ = 0` invalidation).
+
+### Python source presentation
+
+The Python language choice uses `DecompileToPython` to turn the cached pseudo-C
+into readable Python pseudocode. For example:
+
+```cpp
+std::string stringsss = "this is some text";
+const std::string &message = stringsss;
+auto count{7};
+```
+
+```python
+stringsss = "this is some text"
+message = stringsss
+count = 7
+```
+
+- Qualified types, nested template types, scalar declarations, references and
+  `auto` lose their declaration syntax while retaining names and initializers.
+  Multiple initialized locals become separate assignments in evaluation order.
+- Ordinary literal-only `std::string text("hello")` and `text{"hello"}` become
+  `text = "hello"`. Other constructors stay explicit, such as
+  `std.string(3, 'x')` and `Widget(7)`; these are pseudocode calls, not Python
+  standard-library functions. Embedded-NUL string construction retains its
+  native constructor rather than silently changing the string length. Other
+  object brace initializers use `list_init("Type", [values])` to keep their
+  distinct constructor-selection meaning visible.
+- Comments become `#` comments; quoted URLs, punctuation and escapes stay in
+  the value. Arrays with explicit aggregate values display as lists. Direct
+  `auto value{7}` stays scalar, while `auto values = {7}` becomes a list.
+- Each resulting line retains its source instruction origin, including multiple
+  assignments from one declaration and a valid instruction address of zero.
+  The cached C output, diagnostics and completeness are unchanged.
+
+This is a presentation transform, not general C++ compilation or recovery of
+original source names and object layouts from a stripped binary. Unknown scalar
+locals gain no invented value, and native width/memory/control-flow intrinsics
+remain when ordinary Python would hide the operation's meaning.
+
+Run `tests/run_core_tests.ps1 decompiler_python_test` to build the text and mapping
+regressions, then `py tests/decompiler_python_source_execution_test.py <test.exe>`
+with the resulting executable to parse and execute the fixed generated fixtures.
+
+### Readable display formatting
+
+The full, split and live pseudocode views default to **Beautify**, with readable
+spacing/indentation, long-expression wrapping and theme-aware syntax colors.
+Python keeps four-space blocks and familiar argument spacing; pseudo-C keeps its
+braces and statements. The toggle restores the raw layout, and copying follows
+the displayed text. Formatting preserves source origins (including valid VA
+zero), diagnostics and the unchanged pseudo-C cache. See
+[code beautification](../CODE_BEAUTIFICATION.md) for mapping and verification.
 
 ### Performance characteristics
 
