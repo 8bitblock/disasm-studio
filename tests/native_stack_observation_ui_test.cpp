@@ -1,6 +1,7 @@
 #include "fixtures/native_allocation_fixture.h"
 #include "fixtures/register_command_fixture.h"
 #include "fixtures/memory_command_fixture.h"
+#include "fixtures/native_action_fixture.h"
 #include "App.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -47,6 +48,16 @@ struct LifecycleTestAccess {
         PausedRegisterSnapshot absent=original;const auto result=debugger.readPausedRegistersForPause(pause,absent);
         {std::lock_guard lock(debugger.mtx_);retired.swap(debugger.threadHandles_);}
         CHECK(!result&&result.error==DebugCommandError::ThreadUnavailable&&!absent.thread.valid()&&!absent.pause.valid());
+        const auto unavailable=debugger.snapshot();
+        CHECK(!unavailable.registersValid&&!unavailable.registerObservationRevision&&!unavailable.pauseIdentity().valid());
+        // Restoring a handle does not recreate a captured native context. Use
+        // the public recovery path and await its checked terminal receipt.
+        CHECK(test::SelectThreadFixture(debugger,pause.target,pause.tid));
+        const auto recovered=debugger.snapshot();
+        CHECK(recovered.registersValid&&recovered.registerObservationRevision&&recovered.pauseIdentity().valid());
+        CHECK(recovered.pauseIdentity().target.pid==pause.target.pid&&
+            recovered.sessionGeneration==pause.target.sessionGeneration&&
+            recovered.activeTid==pause.tid&&recovered.stopGeneration!=pause.stopGeneration);
     }
 };
 }
@@ -124,6 +135,7 @@ void ds::StackObservationUiTestAccess::exercise(const char* output){
     CHECK(ctx.debug.readPausedRegistersForPause(snap.pauseIdentity(),native)&&native.thread.valid());
     if(thread!=snap.threads.end())CHECK(native.thread==thread->identity(target));
     debugger_detail::LifecycleTestAccess::reporting(ctx.debug,snap.pauseIdentity());
+    snap=ctx.debug.snapshot();CHECK(snap.pauseIdentity().valid());
     bool hot=false;for(unsigned retry=0;retry<100&&!hot;++retry){frame([&]{const auto s=tab.stackObservationScope(ctx,snap);if(!s)return;
         if(!tab.stackValueForRow(ctx,*s,0).known())return;refuseAllocation=true;const auto cached=tab.stackValueForRow(ctx,*s,0);refuseAllocation=false;hot=cached.known()&&cached.value==0;});Sleep(1);}CHECK(hot);
     bool zeroFollow=false;for(unsigned retry=0;retry<100&&!zeroFollow;++retry){frame([&]{const auto s=tab.stackObservationScope(ctx,snap);if(!s)return;
