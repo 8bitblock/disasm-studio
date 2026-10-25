@@ -88,3 +88,14 @@ combinations passed.
 Main-agent logs are under `build/state-semantics-review/`. Final subagent logs
 are under `build/namer-leaf-agent/`, `build/namer-leaf-agent-final/`, and
 `build/state-comment-temporal-tests/`.
+
+## Consolidated-main merge verification — 25 October 2026
+
+Tested source commit: `c625df3f785f924516529ee601d46cd5a4bc31b4`. The remote feature and the existing consolidated work are both retained in this merge.
+
+- Release x64 and embedded managed/GameMaker resource verification passed.
+- Seven focused Core suites passed: `function_namer_test`, `function_namer_pipeline_test`, `funcannotate_test`, `analysis_cache_test`, `state_semantics_pipeline_test`, `analysis_service_test`, `string_action_trace_test`.
+- The actual `feature_tabs_ui_test` and `release_workbench_test` suites passed against the rebuilt production runtime.
+- Isolated startup remained alive for five seconds and the check closed its own process. The first direct-script attempt was blocked by the Windows unsigned-script policy; the inspected script passed with a child-process execution policy, without changing machine policy.
+- Logs and per-suite summaries are retained in `B:\DisasmStudio-validation\2026-10-25-github`.
+- The shared manifest now declares 240 tests. These are focused merge checks; the complete 240-test controlled gate and unrelated live suites were not rerun. The earlier 239-test gate applies to the pre-merge source only.
