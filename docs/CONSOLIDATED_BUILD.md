@@ -9,6 +9,10 @@ snapshots, final verification and installation status. Application output is
 `build/Release/DisasmStudio.exe`. Executables left in older worktrees do not update
 automatically.
 
+The [complete grouped additions and fixes](MAIN_BRANCH_ADDITIONS_2026_10_25.md)
+lists the implemented changes from all consolidated workflows and the 25 October
+check for later edits.
+
 ## Historical 20 October source integration
 
 The earlier integration workspace was `5b06/disasm-studio-main`, on
