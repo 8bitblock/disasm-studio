@@ -95,6 +95,7 @@ Evidence and usage: [Behavior discovery](BEHAVIOR_DISCOVERY.md),
 - Corrected PUSH/POP widths, sign extension, partial registers and post-increment destinations; recovered proven outgoing Win64/SysV stack arguments and x86 entry-stack parameters without inventing aliases across uncertainty.
 - Added path-sensitive input/argument analysis, convergence-aware propagation and explicit incomplete diagnostics, replacing silent fixed-pass assumptions.
 - Preserved independently enterable CFG roots, disconnected owned chunks, lower-address cold chunks, external fallthrough targets and deterministic overlap ownership.
+- Added executable, file-backed PE TLS callbacks and their callees as discovery roots, with malformed/non-executable/duplicate checks. Real call chains are prioritized before heuristic roots consume limits, and the function-count limit is visible.
 - Preserved switch fallthrough, shared labels, sparse cases and external targets; Python uses explicit dispatch/goto placeholders when structured match syntax would change behavior.
 - Added structural prototypes, normalized typed IR and eligible shared C/Python output for scalar, conditional, loop and broader supported forms. Unsupported/legacy paths retain explicit compatibility fallbacks; a complete typed migration is not claimed.
 - Added proven short-circuit conditions, nested else-if and do/while handling while preserving evaluation order and every contributing branch origin.
@@ -131,6 +132,7 @@ Evidence and usage: [Guided decompiler](GUIDED_DECOMPILER.md),
 
 ## Navigation, editing and presentation fixes
 
+- Corrected RISC-V PC-relative destinations, linked/unlinked transfers and x1/x5 return patterns, including compressed encodings; unresolved JALR stays unresolved and overflow refuses. Preserved conditional ARM BX/BXJ continuation and classified linked PowerPC LR/CTR transfers as indirect calls in either byte order; CFG and code/data analysis honor the authoritative flow model.
 - Added Follow RIP/EIP and a command-palette route with exact stop ownership; recentering clears browsing anchors while retaining FILE/LIVE navigation history.
 - Unified FILE Enter, double-click, context Follow and branch links around decoded destinations or a proven mapped memory operand. Unresolved/provisional/changed targets are refused with feedback; popup Enter cannot dispatch twice.
 - Fixed exact function status for long/cold chunks, Ctrl+G exact/prefix/substring ranking and keyboard choice, repeated Hex-follow visibility, held-Alt navigation and stale representation IDs.
@@ -138,6 +140,7 @@ Evidence and usage: [Guided decompiler](GUIDED_DECOMPILER.md),
 - Added default-on Beautify and shared syntax colors for native full/split/live pseudocode and Sources, with bounded worker/cached formatting, exact originals, source maps and explicit formatting refusals.
 - Fixed Hex undo/redo draft handling: accepted edits retire a staged high nibble; refused edits preserve it. Alt-arrow history no longer leaks into repeating Hex cursor movement.
 - Added bounded sequential startup/drop opening, Recent Files and supported-format filters, retaining dirty-save barriers and document limits.
+- Hardened Save Binary As recovery preflight and source-overwrite warnings; added optional mapping-checked annotation carryover into a new hash-bound output project without replacing existing destination annotations or replaying patches on the saved baseline.
 - Preserved the approved compact layout, all feature pages and existing Step Into/Over/Out controls while integrating the new routes and evidence panels.
 
 Evidence: [Workflow fixes](WORKFLOW_FIX_REVIEW.md),
