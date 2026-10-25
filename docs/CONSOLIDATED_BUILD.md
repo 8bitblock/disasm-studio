@@ -12,6 +12,8 @@ automatically.
 The [complete grouped additions and fixes](MAIN_BRANCH_ADDITIONS_2026_10_25.md)
 lists the implemented changes from all consolidated workflows and the 25 October
 check for later edits.
+The later [GitHub state-naming integration](STATE_NAMES_AND_COMMENTS.md) records
+the remote feature reconciliation and its separate validation.
 
 ## Historical 20 October source integration
 

@@ -19,6 +19,9 @@
 //   - a single notable API call                         -> <api>_wrapper
 //   - a distinctive identifier-like referenced string   -> that string
 //
+//   - a complete typed scalar leaf operation             -> read_field_1c,
+//                                                           is_field_1c_one, ...
+//
 // Two layers, so the interesting part is unit-testable without a disassembler:
 //   GuessFromEvidence()  - PURE: FuncEvidence -> a name + human-readable reason.
 //   FunctionNamer::name() - collects FuncEvidence per function by disassembling
@@ -61,7 +64,7 @@ inline const char* NameConfidenceLabel(NameConfidence confidence) {
 
 enum class NameEvidenceKind {
     AnalysisRoot, ImportCall, TailCall, StringReference,
-    ResultCheck, ResultReturn, StoredOperation, ReturnShape
+    ResultCheck, ResultReturn, StoredOperation, ReturnShape, ScalarOperation
 };
 inline const char* NameEvidenceKindLabel(NameEvidenceKind kind) {
     switch (kind) {
@@ -73,6 +76,7 @@ inline const char* NameEvidenceKindLabel(NameEvidenceKind kind) {
     case NameEvidenceKind::ResultReturn: return "result return";
     case NameEvidenceKind::StoredOperation: return "stored operation";
     case NameEvidenceKind::ReturnShape: return "return shape";
+    case NameEvidenceKind::ScalarOperation: return "scalar operation";
     }
     return "observation";
 }
@@ -150,6 +154,21 @@ struct BehaviorNameEvidence {
     bool complete = false;
 };
 
+// An exact scalar operation from a short, completely inspected x86/x64 leaf.
+// Field offsets and register names describe the observed storage, not an
+// inferred class, Boolean declaration, or application meaning.
+enum class ScalarFunctionKind : uint8_t {
+    None, Getter, SetZero, SetOne, IsZero, IsNonzero, IsOne, IsNotOne
+};
+struct ScalarFunctionEvidence {
+    ScalarFunctionKind kind = ScalarFunctionKind::None;
+    std::string sourceIdentifier; // field_1c, global_401000, ecx
+    std::string sourceDescription; // exact typed storage, e.g. [rcx+0x1c]
+    uint16_t widthBits = 0;
+    uint64_t instructionVA = 0;
+    bool complete = false; // every reachable path and full return width checked
+};
+
 // Evidence gathered about one function body. Kept deliberately small and free of
 // engine types so the synthesis below is pure and testable.
 struct FuncEvidence {
@@ -162,6 +181,7 @@ struct FuncEvidence {
     std::vector<NumericTextPredicateEvidence> numericTextPredicates; // bounded per parser call
     std::vector<StringActionNameEvidence> stringActions; // bounded string + stored-operation evidence
     std::vector<BehaviorNameEvidence> behaviors; // separately grounded entity + exact field behavior
+    ScalarFunctionEvidence scalarFunction;
     bool isThunk      = false;          // body is essentially one jmp to a single target
     std::string thunkApi;               // API a thunk tail-jumps to ("" if its target isn't an API)
     bool selfRecursive = false;

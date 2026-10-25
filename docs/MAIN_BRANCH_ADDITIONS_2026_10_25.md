@@ -14,14 +14,17 @@ and all 1,234 recorded paths across the six remaining original feature worktrees
 were unchanged. The removed `1e18` checkout has an identical archived tree and
 its work was already integrated. Nine recovery refs and all 25 previous archive
 refs remain intact; the additional `1e18` archive brings the archive count to 26.
-This follow-up adds the inventory and audit record, not new application code.
+That initial follow-up added the inventory and audit record, not application code.
+The subsequent GitHub synchronization adds the state-naming feature described at
+the end of this document.
 
 The source/build/test changes passed the complete controlled gate at
 `b0e566df244251b9ee46a7dcfe0c163acfb7da6a`: **239/239 tests** (228 Core,
 4 Live, 7 production-object UI), clean Release x64, embedded-resource checks,
-library boundaries, startup and input/artifact integrity checks. Later commits
-only document those results. The gate was completed on 24 October at 23:20 Sydney
-time; it was not rerun for this documentation-only follow-up. See the
+library boundaries, startup and input/artifact integrity checks. The initial
+consolidation documentation commits only recorded those results. The gate was completed on 24 October at 23:20 Sydney
+time; it was not rerun for the initial documentation-only follow-up and does not
+cover the later GitHub state-naming merge. See the
 [consolidation and validation record](LOCAL_CONSOLIDATION_2026_10_24.md).
 
 ## Where the workflows came together
@@ -324,7 +327,7 @@ Evidence: [Workflow fixes](WORKFLOW_FIX_REVIEW.md),
 - Replaced the guided value-name fixture's stale 8,192-allocation ceiling with a measured exhaustive preparation sweep (11,599 allocations on the pinned compiler), preserving rollback and allocation-free commit checks.
 - Corrected the stack UI fixture to assert revoked register authority after deliberate handle removal, recapture through checked thread selection, and refresh its stop snapshot. Production debugger checks were not weakened; the full final gate includes the corrected fixture.
 - Preserved historical documentation snapshots with exact-byte attributes, normalized current-document line-ending budgets and restored exact archived manifest bytes after the checkout audit.
-- Reverified all 1,058 recorded source/configuration inputs, 99 dependencies and seven artifacts on 25 October with no hash differences. The full 239-test result remains applicable to the application source; this follow-up runs documentation checks only.
+- Reverified all 1,058 recorded source/configuration inputs, 99 dependencies and seven artifacts on 25 October before GitHub synchronization with no hash differences. The 239-test result covers that pre-synchronization source; the later state-naming merge has separate validation.
 - Preserved earlier failed attempts and their diagnostics. The supported short gate output root avoids this machine's generated compiler-path limit; no long-path compiler fix is claimed.
 
 The recorded gate used the default configuration with optional engines and
@@ -337,3 +340,11 @@ review findings, scratch recovery bootstraps, REA installations and archived
 experiments are not claimed as shipped fixes. The full typed-decompiler migration,
 general executable Python equivalence and fully runnable recovery of protected
 applications remain outside the completed claims.
+
+## Subsequent GitHub state-naming integration
+
+- Reconciled GitHub commit `2c997bc` with local main, retaining both histories and the newer immutable ownership, structured naming evidence and exact comparison contracts.
+- Added bounded complete scalar-leaf names for getters, zero/one stores and exact zero/nonzero/one/not-one predicates. Higher-priority grounded names remain authoritative, and a field offset does not establish a shared object type or game-specific meaning.
+- Added source-valid State annotations for exact comparisons, bit masks and constant stores, with bounded same-block load provenance, branch alternatives and wording that identifies an earlier comparison after its inputs change.
+- Preserved current per-flag and exact API-result reasoning, unresolved branch explanations, and side-effect-aware zero-return classification while integrating the older feature.
+- Advanced the derived-analysis cache to schema 11 and registered the dual-decoder x86/x64 state-semantics test in the current manifest, bringing its inventory to 240 tests. Focused merge verification is recorded in [state names and comments](STATE_NAMES_AND_COMMENTS.md) and the appended additions log; the earlier 239-test gate is historical for this new source.
