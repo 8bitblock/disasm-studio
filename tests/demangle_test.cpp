@@ -68,6 +68,28 @@ int main() {
         ++failures;
     }
 
+    // Rust legacy (_ZN...17h<16hex>E) and Rust v0 (_R..., RFC 2603) symbols.
+    expectEq("_ZN4core3fmt5write17h0123456789abcdefE", "core::fmt::write");
+    expectEq("_ZN66_$LT$cheatgear..pages..Router$u20$as$u20$core..ops..drop..Drop$GT$4drop17hfedcba9876543210E",
+             "<cheatgear::pages::Router as core::ops::drop::Drop>::drop");
+    expectEq("_ZN9cheatgear4main17h1122334455667788E.llvm.42",
+             "cheatgear::main .llvm.42");
+    expectEq("_RNvCs1234_9cheatgear4main", "cheatgear::main");
+    expectEq("_RNvNtNtCs1234_7corelib14plugin_manager6Plugin4load",
+             "corelib::plugin_manager::Plugin::load");
+    expectEq("_RINvNtC4core3mem7replacejEC7mycrate",
+             "core::mem::replace::<usize>");
+    expectEq("_RNvXCs1234_7mycrateNtB2_6WidgetNtNtC4core3ops4Drop4drop",
+             "<mycrate::Widget as core::ops::Drop>::drop");
+    // Reserved future Rust version digits and cyclic/forward backrefs fail closed.
+    expectEq("_R1NvC3foo3bar", "_R1NvC3foo3bar");
+    expectEq("_RB0_", "_RB0_");
+    if (DemangleSymbol("_RNvCs1234_9cheatgear4main").scheme != DemangleScheme::Rust ||
+        DemangleSymbol("_ZN4core3fmt5write17h0123456789abcdefE").scheme != DemangleScheme::Rust) {
+        std::cerr << "Rust demangle scheme tag failed\n";
+        ++failures;
+    }
+
     // Malformed/adversarial names fail closed and preserve the exact raw text.
     expectEq("_Z999999999999999999999999x", "_Z999999999999999999999999x");
     expectEq("_ZN3foo", "_ZN3foo");

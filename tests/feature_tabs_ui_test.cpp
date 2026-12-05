@@ -1007,6 +1007,7 @@ static void setScannerFixtureTarget(Debugger& debugger, const std::optional<Owne
 #include "managed_debugger_ui_fixture.inc"
 #include "live_export_ui_fixture.inc"
 #include "adaptive_unpack_ui_fixture.inc"
+#include "unpack_evidence_capture_fixture.inc"
 
 int main() {
     char temporary[MAX_PATH]{};
@@ -1057,6 +1058,13 @@ int main() {
             captureLibraryCodePages(path, captureDirectory);
             captureAxiomCommunicationsPages(captureDirectory);
             captureAxiomRuntimePages(path, captureDirectory);
+        }
+        if (GetEnvironmentVariableA("DS_UNPACK_CAPTURE_DIR", captureDirectory, MAX_PATH)) {
+            theme::SetUiScale(1.0f);
+            ui::LoadFonts(theme::UiScale());
+            io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+            ds::UnpackEvidenceUiFixtureAccess::capture(captureDirectory,
+                std::filesystem::path(path).parent_path() / "unpack-evidence");
         }
         if (GetEnvironmentVariableA("DS_MANAGED_CAPTURE_DIR", captureDirectory, MAX_PATH)) {
             theme::SetUiScale(1.0f);

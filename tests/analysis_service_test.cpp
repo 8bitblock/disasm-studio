@@ -2692,6 +2692,46 @@ int main() {
         CHECK(!cancellationTruncated, "cancellation is distinct from result-cap truncation");
     }
 
+    // Structured PE string scanning prioritizes non-executable data sections
+    // (.rdata) over preceding executable code sections (.text) so opcode-like
+    // ASCII runs in large .text sections cannot starve real .rdata strings.
+    {
+        std::vector<uint8_t> peStrBytes(0x3000, 0);
+        auto put16 = [&](size_t off, uint16_t v) { std::memcpy(peStrBytes.data() + off, &v, 2); };
+        auto put32 = [&](size_t off, uint32_t v) { std::memcpy(peStrBytes.data() + off, &v, 4); };
+        auto put64 = [&](size_t off, uint64_t v) { std::memcpy(peStrBytes.data() + off, &v, 8); };
+        put16(0, 0x5A4D); put32(0x3C, 0x80); put32(0x80, 0x00004550u);
+        put16(0x84, 0x8664u); put16(0x86, 2); put16(0x94, 0xF0); put16(0x96, 0x22);
+        put16(0x98, 0x20Bu); put32(0x98 + 16, 0x1000u); put64(0x98 + 24, 0x140000000ull);
+        put32(0x98 + 32, 0x1000u); put32(0x98 + 36, 0x200u);
+        put32(0x98 + 56, 0x3000u); put32(0x98 + 60, 0x400u); put32(0x98 + 108, 16u);
+        std::memcpy(peStrBytes.data() + 0x188, ".text", 5);
+        put32(0x188 + 8, 0x1000u); put32(0x188 + 12, 0x1000u);
+        put32(0x188 + 16, 0x1000u); put32(0x188 + 20, 0x1000u); put32(0x188 + 36, 0x60000020u);
+        std::memcpy(peStrBytes.data() + 0x188 + 40, ".rdata", 6);
+        put32(0x188 + 40 + 8, 0x1000u); put32(0x188 + 40 + 12, 0x2000u);
+        put32(0x188 + 40 + 16, 0x1000u); put32(0x188 + 40 + 20, 0x2000u); put32(0x188 + 40 + 36, 0x40000040u);
+        for (size_t k = 0; k < 10; ++k) {
+            char noise[16];
+            std::snprintf(noise, sizeof(noise), "CODE_NOISE_%zu", k);
+            std::memcpy(peStrBytes.data() + 0x1000 + k * 24, noise, std::strlen(noise));
+        }
+        const char* rdataStr = "RDATA_REAL_STRING";
+        std::memcpy(peStrBytes.data() + 0x2000, rdataStr, std::strlen(rdataStr));
+
+        BinaryFile peStrBin;
+        CHECK(peStrBin.loadFromMemory(peStrBytes, 0x140000000ull, "rdata_priority.exe"),
+              "load structured PE string priority fixture");
+        bool capped = false;
+        const std::vector<StrResult> cappedStrs = ScanStringsImage(peStrBin, 3, nullptr, &capped);
+        const bool foundRdata = std::any_of(cappedStrs.begin(), cappedStrs.end(),
+            [&](const StrResult& s) { return s.text == rdataStr; });
+        const bool foundCodeNoise = std::any_of(cappedStrs.begin(), cappedStrs.end(),
+            [](const StrResult& s) { return s.text.rfind("CODE_NOISE_", 0) == 0; });
+        CHECK(capped && foundRdata && !foundCodeNoise,
+              "structured PE string scan retains .rdata string ahead of earlier .text noise at cap");
+    }
+
     // Raw base is a real function root (not entryRVA evidence), and the naming
     // layer describes it honestly. Explicit validity keeps VA 0 usable too.
     {

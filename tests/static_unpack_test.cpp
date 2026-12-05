@@ -284,8 +284,25 @@ static void checkEntryCandidateIntegration() {
     }
     CHECK(get<uint32_t>(source, 0x98 + 16) == 0x1400);
 
+    // Auto Unpack carries the job to completion: a unique recovered entry is
+    // applied in the same pass, so the disk image already points at 0x1000 and
+    // the entry is trusted, without an explicit analyst OEP.
+    {
+        auto autoOptions = options;
+        autoOptions.rebuildDiskPe = true;
+        autoOptions.autoApplyRecoveredOep = true;
+        const auto autoResult = StaticUnpackPe(source, autoOptions);
+        CHECK(autoResult.success && autoResult.diskImageReady);
+        CHECK(autoResult.oepTrusted && autoResult.entryRVA == 0x1000);
+        CHECK(get<uint32_t>(autoResult.image, 0x98 + 16) == 0x1000);
+        CHECK(autoResult.oepAssessment.find("Auto Unpack applied the uniquely recovered") != std::string::npos);
+        // The decoded mapping keeps the original header entry for provenance.
+        CHECK(get<uint32_t>(autoResult.mappedImage, 0x98 + 16) == 0x1400);
+    }
+
     // Unsupported metadata, incomplete tables, and multiple matching wrappers
-    // cannot select an entry or alter the original header's trust.
+    // cannot select an entry or alter the original header's trust, and Auto
+    // Unpack never applies an ambiguous or absent candidate.
     for (int variant = 0; variant < 3; ++variant) {
         auto changed = source;
         if (variant == 0) put<uint32_t>(changed, 0x98 + 112 + 10 * 8, 0);
@@ -295,7 +312,9 @@ static void checkEntryCandidateIntegration() {
             entry_recovery_fixture::RuntimeFunction(changed, 4, 0x1500, 0x1512);
             put<uint32_t>(changed, 0x98 + 116 + 3 * 8, 5 * 12);
         }
-        const auto result = StaticUnpackPe(changed, options);
+        auto variantOptions = options;
+        variantOptions.autoApplyRecoveredOep = true;
+        const auto result = StaticUnpackPe(changed, variantOptions);
         CHECK(result.success && result.entryRecoveryAttempted);
         CHECK(result.entryRecovery.candidates.empty());
         CHECK(result.entryRVA == 0x1400 && !result.oepTrusted);
@@ -315,6 +334,55 @@ static void checkEntryCandidateIntegration() {
     CHECK(cancelled.entryRecovery.candidates.empty());
     CHECK(cancelled.image.empty() && !cancelled.diskImageReady);
     CHECK(cancelled.entryRVA == 0x1400 && !cancelled.oepTrusted);
+
+    // Follow-on native main() and Rust lang_start / rust_main recovery inside
+    // __scrt_common_main_seh when UCRT invoke_main + Rust entry shim are present.
+    {
+        auto rustSource = source;
+        put<uint32_t>(rustSource, 0x98 + 116 + 3 * 8, 7 * 12);
+        entry_recovery_fixture::RuntimeFunction(rustSource, 4, 0x1500, 0x1520); // main
+        entry_recovery_fixture::RuntimeFunction(rustSource, 5, 0x1600, 0x1620); // rust_main
+        entry_recovery_fixture::RuntimeFunction(rustSource, 6, 0x1700, 0x1720); // rust_lang_start
+        // Place UCRT invoke_main sequence inside crt (0x1200..0x1300) at +0x30 (0x1230):
+        const size_t inv = 0x1230;
+        rustSource[inv + 0] = 0xE8; entry_recovery_fixture::Relative(rustSource, inv + 1, 0x1235, 0x1400);
+        rustSource[inv + 5] = 0x48; rustSource[inv + 6] = 0x8B; rustSource[inv + 7] = 0xF8;
+        rustSource[inv + 8] = 0xE8; entry_recovery_fixture::Relative(rustSource, inv + 9, 0x123D, 0x1400);
+        rustSource[inv + 13] = 0x48; rustSource[inv + 14] = 0x8B; rustSource[inv + 15] = 0x18;
+        rustSource[inv + 16] = 0xE8; entry_recovery_fixture::Relative(rustSource, inv + 17, 0x1245, 0x1400);
+        rustSource[inv + 21] = 0x4C; rustSource[inv + 22] = 0x8B; rustSource[inv + 23] = 0xC7;
+        rustSource[inv + 24] = 0x48; rustSource[inv + 25] = 0x8B; rustSource[inv + 26] = 0xD3;
+        rustSource[inv + 27] = 0x8B; rustSource[inv + 28] = 0x08;
+        rustSource[inv + 29] = 0xE8; entry_recovery_fixture::Relative(rustSource, inv + 30, 0x1252, 0x1500);
+        rustSource[inv + 34] = 0x8B; rustSource[inv + 35] = 0xD8;
+        // Place Rust Shape 2 shim at main (0x1500):
+        const uint8_t rustShim[] = {
+            0x48,0x83,0xEC,0x28,
+            0x4C,0x8B,0xC2,
+            0x48,0x63,0xD1,
+            0x48,0x8D,0x0D, 0,0,0,0,
+            0xE8, 0,0,0,0,
+            0x48,0x83,0xC4,0x28,
+            0xC3
+        };
+        std::memcpy(rustSource.data() + 0x1500, rustShim, sizeof(rustShim));
+        entry_recovery_fixture::Relative(rustSource, 0x1500 + 13, 0x1500 + 17, 0x1600);
+        entry_recovery_fixture::Relative(rustSource, 0x1500 + 18, 0x1500 + 22, 0x1700);
+        rustSource[0x1600] = 0xC3;
+        rustSource[0x1700] = 0xC3;
+
+        const auto followResult = StaticUnpackPe(rustSource, options);
+        CHECK(followResult.success && followResult.entryRecovery.candidates.size() == 1);
+        if (!followResult.entryRecovery.candidates.empty()) {
+            const auto& c = followResult.entryRecovery.candidates.front();
+            CHECK(c.mainRva == 0x1500);
+            CHECK(c.rustMainRva == 0x1600);
+            CHECK(c.rustLangStartRva == 0x1700);
+            CHECK(c.confidence > 0.95f && c.confidence < 1.0f);
+        }
+        CHECK(followResult.report.find("main=0x1500") != std::string::npos);
+        CHECK(followResult.report.find("rust_main=0x1600") != std::string::npos);
+    }
 
     // Only an explicit analyst-selected entry changes the disk PE. The
     // untouched mapping and the runtime-unverified report remain available.
@@ -376,6 +444,22 @@ int main() {
     CHECK(unpacked.report.find("Input consumed") != std::string::npos);
     CHECK(unpacked.report.find("entry validation: validated") != std::string::npos);
     CHECK(unpacked.report.find("runtime launch: UNVERIFIED") != std::string::npos);
+
+    // Renamed non-standard protector section names (e.g. ".[nv") with standard
+    // virtual-only targets and verified LZMA1 PACKER_INFO streams still achieve
+    // >90% probe and reconstruction confidence.
+    {
+        Fixture renamedVmp = packed;
+        std::memset(renamedVmp.bytes.data() + renamedVmp.sectionTable + 40, 0, 8);
+        std::memcpy(renamedVmp.bytes.data() + renamedVmp.sectionTable + 40, ".[nv", 4);
+        const auto renamedProbe = ProbeStaticPackedPe(renamedVmp.bytes);
+        CHECK(renamedProbe.recognized && renamedProbe.likelyVmProtect);
+        CHECK(renamedProbe.recommended == StaticUnpackStrategy::VmprotectPackerInfo);
+        CHECK(renamedProbe.confidence >= 0.92f);
+        const auto renamedUnpacked = StaticUnpackPe(renamedVmp.bytes);
+        CHECK(renamedUnpacked.success && renamedUnpacked.oepTrusted);
+        CHECK(renamedUnpacked.confidence >= 0.95f && renamedUnpacked.confidence < 1.0f);
+    }
 
     // The descriptor/container path is bitness-neutral and the final handoff
     // reconstructs PE32 as well as PE32+.

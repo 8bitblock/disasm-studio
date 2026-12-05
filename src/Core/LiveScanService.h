@@ -39,6 +39,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -52,6 +53,42 @@ enum class LiveKind : uint32_t { Strings, Xref, ReadImage, Pattern, Decompile, L
 struct LiveRange { uint64_t base = 0; uint64_t size = 0; };
 
 using MemReader = std::function<size_t(uint64_t va, void* out, size_t n)>;
+
+struct LiveModuleSpan {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    bool isSystemModule = false;
+};
+
+struct LiveMemoryRegion {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    uint32_t state = 0;
+    uint32_t protect = 0;
+    uint32_t type = 0;
+    bool readable = false;
+    bool executable = false;
+};
+
+struct LiveStringScanOptions {
+    bool includePrivateMemory = true;
+    bool includeSystemModules = false;
+    uint64_t maxPrivateRegionBytes = 32ull * 1024 * 1024;
+    uint64_t maxTotalPrivateBytes  = 192ull * 1024 * 1024;
+};
+
+inline constexpr size_t kDefaultLiveStringScanCap = 300000;
+inline constexpr size_t kDefaultLiveStringByteCap = 512ull * 1024 * 1024;
+
+// Partition live memory into string-scan priority tiers so large .text code
+// sections or high-entropy packer stubs (.vmp*, .themida, .upx*) cannot
+// exhaust strCap before unpacked .rdata/.data and private heap strings are read.
+std::vector<LiveRange> BuildPrioritizedLiveStringRanges(
+    uint64_t mainBase, uint64_t mainSize,
+    std::span<const LiveModuleSpan> modules,
+    std::span<const LiveMemoryRegion> regions,
+    const MemReader& headerReader = {},
+    const LiveStringScanOptions& options = {});
 
 struct OwnedLiveDecompileRequest {
     std::shared_ptr<const LiveDecompileTicket> ticket;

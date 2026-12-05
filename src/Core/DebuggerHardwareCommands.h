@@ -26,7 +26,7 @@ struct DebugHardwareCauseSlot {
     DebugHardwareBreakpointId breakpoint;
     uint64_t configurationRevision = 0, actionGeneration = 0;
     DebugHardwareBreakpointSpec specification;
-    bool known = false, actionOwner = false;
+    bool known = false, actionOwner = false, internalEntryOwner = false, internalSyscallOwner = false;
     friend bool operator==(const DebugHardwareCauseSlot&,const DebugHardwareCauseSlot&) noexcept = default;
 };
 struct DebugHardwareCause {
@@ -42,7 +42,7 @@ struct DebugHardwareEventEvidence {
     uint64_t nativeStatus = 0, effectiveStatus = 0;
     std::optional<DebugHardwareCause> observed; // immutable native cause, including a failed clear
     std::optional<DebugHardwareCause> retained;
-    uint8_t userSlots = 0, actionSlots = 0, retiredSlots = 0, unknownSlots = 0;
+    uint8_t userSlots = 0, actionSlots = 0, entrySlots = 0, syscallSlots = 0, retiredSlots = 0, unknownSlots = 0;
     bool unmatchedStatus = false, complete = false;
     bool unmatched() const noexcept { return retiredSlots || unknownSlots || unmatchedStatus; }
 };

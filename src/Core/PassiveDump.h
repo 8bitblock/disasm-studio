@@ -248,6 +248,21 @@ PassiveArtifactAssessment AssessPassiveArtifact(bool rebuildSucceeded,
                                                  PassiveOepTrust oepTrust,
                                                  bool usedDiskBackfill) noexcept;
 
+// A unique static CRT entry candidate recovered from the capture. This is a
+// scored hypothesis surfaced to the analyst, not adopted automatically: the
+// passive dump stays conservative (header entry unverified) unless the analyst
+// re-dumps with this address as the manual OEP. For a packed target (VMProtect
+// etc.) the header entry is the stub and this is the real OEP.
+struct PassiveRecoveredEntry {
+    bool attempted = false;
+    bool unique = false;      // exactly one supported candidate
+    bool ambiguous = false;   // multiple candidates; none surfaced
+    bool validatesAgainstCapture = false; // section-backed, executable captured page
+    uint32_t entryRva = 0;
+    float confidence = 0.0f;
+    std::string evidence;
+};
+
 struct PassiveDumpRequest {
     // Exactly one source is used. A non-zero pid snapshots an existing process;
     // otherwise executable is launched normally without DEBUG_* creation flags.
@@ -304,6 +319,7 @@ struct PassiveDumpResult {
     uint32_t incompleteImportSlots = 0;
     PassiveWorkerFailure workerFailure = PassiveWorkerFailure::None;
     PassiveOepAssessment oep{};
+    PassiveRecoveredEntry recoveredEntry{};
     PassiveArtifactAssessment artifactAssessment = PassiveArtifactAssessment::RawCaptureOnly;
     PassiveMemoryAssessment memory{};
     uint32_t pid = 0;
@@ -324,6 +340,14 @@ struct PassiveDumpResult {
 // handle; inaccessible/protected processes are still returned with a blank path.
 std::vector<PassiveProcessInfo> EnumeratePassiveProcesses(size_t cap = 4096);
 
+// Rebuild an already-captured passive snapshot with an explicit manual OEP VA,
+// without re-opening, re-suspending, or re-reading any live process. Preserves
+// the original PassiveCapture and observedImports, re-validates the OEP against
+// captured executable pages, and updates rebuilt/artifactAssessment/report.
+PassiveDumpResult RebuildPassiveDumpFromCapture(PassiveDumpResult captured,
+                                                uint64_t manualOepVA,
+                                                bool normalizeRelocations = true);
+
 // One-job, thread-safe worker. Results are moved out by tryTakeResult().
 class PassiveDumpService {
 public:
@@ -334,6 +358,14 @@ public:
     PassiveDumpService& operator=(const PassiveDumpService&) = delete;
 
     bool start(PassiveDumpRequest request, std::string* error = nullptr);
+    // Rebuild an existing captured result on the worker thread with a manual OEP
+    // (for example a surfaced static CRT entry candidate), without re-capturing
+    // or terminating any still-contained launched target. On false, `captured`
+    // remains owned by the caller.
+    bool rebuildFromCapture(PassiveDumpResult& captured,
+                            uint64_t manualOepVA,
+                            bool normalizeRelocations = true,
+                            std::string* error = nullptr);
     void requestCapture();
     void cancel();
     void cancelAndWait();

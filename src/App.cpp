@@ -21,6 +21,7 @@
 #include "Core/PeArtifactType.h"
 #include "Core/AttachImagePolicy.h"
 #include "Core/AddressInspector.h"
+#include "Core/WindowsPrivilege.h"
 
 #include "Ui/Theme.h"
 #include "Ui/Fonts.h"
@@ -1747,14 +1748,20 @@ AppContext::BinaryLoadCandidate AppContext::buildBinaryLoadCandidate(
     const std::string& path,
     const std::shared_ptr<std::atomic_bool>& cancelled) {
     BinaryLoadCandidate result;
-    result.path = path;
+    (void)ResolveOpenBinaryPath(path, result.path);
+    if (IsSourcePackagePath(result.path)) {
+        result.redirectToSources = true;
+        result.success = true;
+        return result;
+    }
     const auto cancellationRequested = [&] {
         return cancelled && cancelled->load(std::memory_order_acquire);
     };
     BinaryFile candidate;
     BinaryLoadOptions loadOptions;
     loadOptions.cancelled = cancellationRequested;
-    if (!candidate.load(path, loadOptions)) {
+    loadOptions.sharedFileFallback = ReadWindowsFileShared;
+    if (!candidate.load(result.path, loadOptions)) {
         result.cancelled = candidate.loadError() == BinaryLoadError::Cancelled;
         result.error = candidate.loadErrorText().empty()
                      ? "The binary could not be loaded."
@@ -1781,6 +1788,7 @@ AppContext::BinaryLoadCandidate AppContext::buildBinaryLoadCandidate(
         result.error = "Binary load cancelled.";
         return result;
     }
+    if (!candidate.path().empty()) result.path = candidate.path();
     bool ignoredInvalidRawProject = false;
     std::string projectLoadWarning;
     std::optional<RawLoadSelection> restoredRawSelection;
@@ -1850,6 +1858,12 @@ AppContext::BinaryLoadCandidate AppContext::buildBinaryLoadCandidate(
         result.error = "Binary load cancelled.";
         return result;
     }
+    metadata.packer = DetectPacker(candidate, {}, cancellationRequested);
+    if (cancellationRequested()) {
+        result.cancelled = true;
+        result.error = "Binary load cancelled.";
+        return result;
+    }
     constexpr size_t kFirmwareUiProbeCap = 512ull * 1024ull * 1024ull;
     metadata.firmware = candidate.format() == BinFormat::Raw &&
                         candidate.bytes().size() <= kFirmwareUiProbeCap
@@ -1886,20 +1900,22 @@ AppContext::BinaryLoadCandidate AppContext::buildRawLoadCandidate(
     const std::string& path, uint64_t base, RawLoadSelection selection,
     const std::shared_ptr<std::atomic_bool>& cancelled) {
     BinaryLoadCandidate result;
-    result.path = path;
+    (void)ResolveOpenBinaryPath(path, result.path);
     const auto cancellationRequested = [&] {
         return cancelled && cancelled->load(std::memory_order_acquire);
     };
     BinaryLoadOptions loadOptions;
     loadOptions.cancelled = cancellationRequested;
+    loadOptions.sharedFileFallback = ReadWindowsFileShared;
     BinaryFile image;
-    if (!image.loadRaw(path, base, loadOptions)) {
+    if (!image.loadRaw(result.path, base, loadOptions)) {
         result.cancelled = image.loadError() == BinaryLoadError::Cancelled;
         result.error = image.loadErrorText().empty()
                      ? "The Raw image could not be loaded."
                      : image.loadErrorText();
         return result;
     }
+    if (!image.path().empty()) result.path = image.path();
     if (cancellationRequested()) {
         result.cancelled = true;
         result.error = "Raw binary load cancelled.";
@@ -1939,6 +1955,11 @@ bool AppContext::stageBinaryLoadCandidate(BinaryLoadCandidate candidate) {
         documentCommandError_ = candidate.error.empty()
                               ? "The binary could not be loaded." : candidate.error;
         return false;
+    }
+    if (candidate.redirectToSources && !candidate.path.empty()) {
+        documentCommandError_.clear();
+        requestSourcePath(std::move(candidate.path));
+        return true;
     }
     if (pendingDocumentCommand_) {
         documentCommandError_ =
@@ -2188,6 +2209,7 @@ AppContext::BinaryLoadPoll AppContext::pollBinaryLoad() {
         poll.path = candidate.path;
         poll.cancelled = candidate.cancelled;
         poll.offerRaw = candidate.offerRaw;
+        poll.redirectToSources = candidate.redirectToSources && !candidate.cancelled;
         const bool keptFile = candidate.keptFile;
         poll.success = stageBinaryLoadCandidate(std::move(candidate));
         if (keptFile && poll.success) poll.liveOutcome.success = true;
@@ -2518,7 +2540,7 @@ bool AppContext::openBinaryDialog() {
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner   = ::GetActiveWindow();
-    ofn.lpstrFilter = L"Programs, sources and firmware\0*.exe;*.dll;*.sys;*.elf;*.so;*.so.*;*.dylib;*.o;*.macho;*.out;*.bin;*.rom;*.class;*.jar;*.zip;*.win;*.asar;*.js;*.mjs;*.cjs;*.jsx;*.ts;*.tsx;*.json;*.html;*.css;*.\0All Files (including extensionless binaries)\0*.*\0";
+    ofn.lpstrFilter = L"Programs, shortcuts, sources and firmware\0*.exe;*.dll;*.sys;*.lnk;*.elf;*.so;*.so.*;*.dylib;*.o;*.macho;*.out;*.bin;*.rom;*.class;*.jar;*.zip;*.win;*.asar;*.js;*.mjs;*.cjs;*.jsx;*.ts;*.tsx;*.json;*.html;*.css;*.\0All Files (including extensionless binaries)\0*.*\0";
     ofn.lpstrFile   = file.data();
     ofn.nMaxFile    = static_cast<DWORD>(file.size());
     ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -3291,6 +3313,7 @@ void App::retireActiveDocumentRequests() {
     // document. The debugger/JDWP/Prism targets are intentionally not touched:
     // they are app-global and survive static tab switches.
     ctx_.requestedGoto = {};
+    ctx_.requestedGotoViewValid = false;
     ctx_.requestedFollowRip = false;
     ctx_.requestedLiveAssembly = false;
     ctx_.requestedLiveAssemblyTarget = {};
@@ -3483,6 +3506,8 @@ void App::renderMenuBar() {
         ImGui::SameLine(0.0f, 12.0f * k);
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("Open Binary...", "Ctrl+O")) openFileDialog();
+            if (ImGui::MenuItem("Open Installed / Running App...", "Ctrl+Shift+O"))
+                openAppPopup_.open = true;
             if (ImGui::MenuItem("Open JavaScript / Electron...")) ctx_.openSourceDialog();
             if (ImGui::MenuItem("Open as Raw...")) openRawFileDialog();
             renderRecentFilesMenu();
@@ -3689,6 +3714,20 @@ void App::renderMenuBar() {
                 antiDebugPopupOpen_ = true;
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Configure an opt-in, reversible concealment policy for the next debug session.");
+            if (!IsCurrentProcessElevated()) {
+                if (ImGui::MenuItem("Launch as Invoker (Bypass UAC Manifest)", nullptr, false,
+                        !ctx_.debug.snapshot().attached() && ctx_.binaryLaunchable())) {
+                    std::string err;
+                    if (!ctx_.launchAndDebug(err, true, /*runAsInvoker=*/true))
+                        ui::Toast(ui::ToastKind::Error, "Launch failed: " + err);
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("Launch a requireAdministrator-manifested executable without UAC elevation (__COMPAT_LAYER=RunAsInvoker) for user-mode debugging.");
+                if (ImGui::MenuItem("Restart as Administrator..."))
+                    relaunchAsAdministrator();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Relaunch DisasmStudio elevated with SeDebugPrivilege so Administrator or DACL-hardened applications can be opened, dumped or debugged.");
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("Passive Process Dump..."))
                 passiveDumpPopup_.open = true;
@@ -3707,7 +3746,7 @@ void App::renderMenuBar() {
             if (ImGui::MenuItem("Static Packed-PE Recovery...", nullptr, false, canStaticUnpack))
                 staticUnpackPopup_.open = true;
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("Parse VMProtect-style PACKER_INFO blocks or bounded embedded LZMA streams without executing the target.");
+                ImGui::SetTooltip("Restore UPX images exactly, parse VMProtect-style PACKER_INFO blocks, or recover bounded embedded LZMA streams without executing the target.");
             if (ImGui::MenuItem("Adaptive Unpack...", nullptr, false, canUnpack))
                 unpackPopup_.open = true;
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -4073,6 +4112,10 @@ bool App::requestStaticUnpack(bool automatic) {
     request.options.strategy = automatic ? StaticUnpackStrategy::Auto
         : static_cast<StaticUnpackStrategy>(staticUnpackPopup_.strategy);
     request.options.rebuildDiskPe = automatic || staticUnpackPopup_.rebuildDiskPe;
+    // Auto Unpack finishes in one pass: apply a uniquely recovered original
+    // entry so the result is a complete, entry-validated image to work on,
+    // rather than leaving an explicit "use candidate OEP" second step.
+    request.options.autoApplyRecoveredOep = automatic;
     request.options.maxInputBytes = 512ull * 1024ull * 1024ull;
     request.options.maxOutputBytes = static_cast<size_t>(std::clamp(staticUnpackPopup_.maxOutputMiB, 16, 512)) * 1024ull * 1024ull;
     request.options.maxDictionaryBytes = static_cast<size_t>(std::clamp(staticUnpackPopup_.maxDictionaryMiB, 1, 64)) * 1024ull * 1024ull;
@@ -4180,19 +4223,28 @@ void App::renderStaticUnpackPopup() {
 
     const bool pending = staticUnpackService_.pending();
     const StaticUnpackProgress progress = staticUnpackService_.progress();
-    ImGui::TextWrapped("Recover compressed PE sections without executing the sample. Automatic mode validates VMProtect-style PACKER_INFO descriptors first, then falls back to bounded embedded LZMA-alone recovery. All decode, dictionary, block, and output sizes are capped.");
+    ImGui::TextWrapped("Recover compressed PE sections without executing the sample. Automatic mode restores UPX images from their checksummed metadata (original header, imports, relocations, exports and resources), then validates VMProtect-style PACKER_INFO descriptors, then falls back to bounded embedded LZMA-alone recovery. All decode, dictionary, block, and output sizes are capped.");
     if (!staticUnpackPopup_.sourcePath.empty())
         ImGui::TextWrapped("Source: %s", staticUnpackPopup_.sourcePath.c_str());
 
     ImGui::BeginDisabled(pending);
+    // Rows map to stored enum values; Upx was appended after ManualBlocks.
     const char* strategies[] = {
-        "Automatic: PACKER_INFO, then LZMA-alone",
+        "Automatic: UPX, PACKER_INFO, then LZMA-alone",
         "VMProtect PACKER_INFO only",
-        "Embedded LZMA-alone only"
+        "Embedded LZMA-alone only",
+        "UPX only (restore the original PE)"
     };
+    const StaticUnpackStrategy strategyValues[] = {
+        StaticUnpackStrategy::Auto, StaticUnpackStrategy::VmprotectPackerInfo,
+        StaticUnpackStrategy::EmbeddedLzmaAlone, StaticUnpackStrategy::Upx
+    };
+    int strategyRow = 0;
+    for (int row = 0; row < IM_ARRAYSIZE(strategyValues); ++row)
+        if (static_cast<int>(strategyValues[row]) == staticUnpackPopup_.strategy) strategyRow = row;
     ImGui::SetNextItemWidth(340.0f * theme::UiScale());
-    ImGui::Combo("Recovery strategy", &staticUnpackPopup_.strategy,
-                 strategies, IM_ARRAYSIZE(strategies));
+    if (ImGui::Combo("Recovery strategy", &strategyRow, strategies, IM_ARRAYSIZE(strategies)))
+        staticUnpackPopup_.strategy = static_cast<int>(strategyValues[strategyRow]);
     ImGui::Checkbox("Reconstruct an aligned disk-layout PE", &staticUnpackPopup_.rebuildDiskPe);
     ImGui::InputInt("Maximum decompressed output (MiB)", &staticUnpackPopup_.maxOutputMiB, 64, 256);
     staticUnpackPopup_.maxOutputMiB = std::clamp(staticUnpackPopup_.maxOutputMiB, 16, 512);
@@ -4248,12 +4300,24 @@ void App::renderStaticUnpackPopup() {
                                        : (result.success || result.decoded)
                                            ? theme::col::warn()
                                            : theme::col::bad();
-        ImGui::TextColored(resultColor, "%s | confidence %.0f%% | %zu block(s)",
-                           StaticUnpackStrategyName(result.strategy), result.confidence * 100.0f,
-                           result.blocks.size());
-        ImGui::Text("Descriptor file offset 0x%llX | mapped %zu bytes | disk artifact %zu bytes",
-                    static_cast<unsigned long long>(result.probe.packerInfoOffset),
-                    result.mappedImage.size(), result.image.size());
+        if (result.strategy == StaticUnpackStrategy::Upx) {
+            // UPX has no PACKER_INFO descriptor or block plan; report its own evidence.
+            uint64_t headerOffset = 0;
+            for (const auto& evidence : result.probe.evidence)
+                if (evidence.code == "upx-pack-header") headerOffset = evidence.fileOffset;
+            ImGui::TextColored(resultColor, "%s | confidence %.0f%% | %s",
+                               StaticUnpackStrategyName(result.strategy), result.confidence * 100.0f,
+                               result.success ? "original PE restored" : "not restored");
+            ImGui::Text("Pack header file offset 0x%llX | restored disk image %zu bytes",
+                        static_cast<unsigned long long>(headerOffset), result.image.size());
+        } else {
+            ImGui::TextColored(resultColor, "%s | confidence %.0f%% | %zu block(s)",
+                               StaticUnpackStrategyName(result.strategy), result.confidence * 100.0f,
+                               result.blocks.size());
+            ImGui::Text("Descriptor file offset 0x%llX | mapped %zu bytes | disk artifact %zu bytes",
+                        static_cast<unsigned long long>(result.probe.packerInfoOffset),
+                        result.mappedImage.size(), result.image.size());
+        }
         if (result.diskImageReady) {
             ImGui::TextColored(theme::col::warn(),
                                "Entry RVA 0x%08X | %s / runtime unverified", result.entryRVA,
@@ -4320,16 +4384,22 @@ void App::renderStaticUnpackPopup() {
 
         if (ImGui::BeginChild("##static_evidence", ImVec2(0, 125.0f * theme::UiScale()),
                               ImGuiChildFlags_Borders)) {
-            for (const StaticUnpackEvidence& evidence : result.probe.evidence)
-                ImGui::BulletText("[%3.0f%%] %s: %s (file +0x%llX)", evidence.confidence * 100.0f,
-                                  evidence.code.c_str(), evidence.detail.c_str(),
-                                  static_cast<unsigned long long>(evidence.fileOffset));
+            ImGui::PushTextWrapPos(0.0f); // long restoration summaries wrap instead of clipping
+            for (const StaticUnpackEvidence& evidence : result.probe.evidence) {
+                ImGui::Bullet();
+                ImGui::TextWrapped("[%3.0f%%] %s: %s (file +0x%llX)", evidence.confidence * 100.0f,
+                                   evidence.code.c_str(), evidence.detail.c_str(),
+                                   static_cast<unsigned long long>(evidence.fileOffset));
+            }
             for (const StaticUnpackIssue& issue : result.issues) {
                 const ImVec4 color = issue.severity == StaticUnpackSeverity::Error ? theme::col::bad() :
                                      issue.severity == StaticUnpackSeverity::Warning ? theme::col::warn() :
                                      theme::col::muted();
-                ImGui::TextColored(color, "%s: %s", issue.code.c_str(), issue.message.c_str());
+                ImGui::PushStyleColor(ImGuiCol_Text, color);
+                ImGui::TextWrapped("%s: %s", issue.code.c_str(), issue.message.c_str());
+                ImGui::PopStyleColor();
             }
+            ImGui::PopTextWrapPos();
         }
         ImGui::EndChild();
 
@@ -4394,13 +4464,18 @@ void App::renderStaticUnpackPopup() {
 }
 
 void App::renderAntiDebugPopup() {
+    auto syncPinnedRvasText = [&] {
+        const std::string formatted = FormatPinnedDirectSyscallRvas(antiDebugDraft_.pinnedDirectSyscallRvas);
+        std::snprintf(antiDebugPinnedRvasBuf_.data(), antiDebugPinnedRvasBuf_.size(), "%s", formatted.c_str());
+    };
     if (antiDebugPopupOpen_) {
         antiDebugPopupOpen_ = false;
         antiDebugDraft_ = ctx_.debug.antiDebugPolicy();
+        syncPinnedRvasText();
         antiDebugError_.clear();
         ImGui::OpenPopup("Hide Debugger / Anti-Anti-Debug");
     }
-    prepareWorkbenchDialog(760.0f, 660.0f, ImGuiCond_FirstUseEver);
+    prepareWorkbenchDialog(780.0f, 700.0f, ImGuiCond_FirstUseEver);
     if (!ImGui::BeginPopupModal("Hide Debugger / Anti-Anti-Debug", nullptr,
                                 ImGuiWindowFlags_NoSavedSettings)) return;
 
@@ -4412,36 +4487,71 @@ void App::renderAntiDebugPopup() {
                            "Policy is session-atomic. Detach before changing it; live statistics remain visible below.");
 
     ImGui::BeginDisabled(attached);
-    if (ImGui::Button("Recommended coverage")) {
-        antiDebugDraft_.normalizePeb = true;
-        antiDebugDraft_.normalizeProcessHeap = true;
-        antiDebugDraft_.hideProcessDebugQueries = true;
-        antiDebugDraft_.hideKernelDebuggerQuery = true;
-        antiDebugDraft_.acceptThreadHideRequests = true;
-        antiDebugDraft_.neutralizeInvalidHandleClose = true;
-        antiDebugDraft_.maskDebugRegisters = true;
-        antiDebugDraft_.syntheticClock = true;
-        // Software RDTSC traps necessarily patch target code and cannot offer
-        // the Hv backend's transparent coverage. Keep them explicit opt-in.
-        antiDebugDraft_.rdtsc = RdtscInterception::Off;
+    if (ImGui::Button("Recommended (Protector-Safe)")) {
+        const auto savedPinned = antiDebugDraft_.pinnedDirectSyscallRvas;
+        antiDebugDraft_ = RecommendedAntiDebugPolicy();
+        antiDebugDraft_.pinnedDirectSyscallRvas = savedPinned;
+        syncPinnedRvasText();
     }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Byte-clean stealth: conceals PEB/heap flags, uses hardware entry BP, neutralizes invalid-handle exceptions, and intercepts direct x64 syscalls (0F 05) via NX-only pages + DR0-DR3 promotion WITHOUT writing 0xCC into ntdll.dll or target code (safe for VMProtect / Themida integrity checks).");
     ImGui::SameLine();
-    if (ImGui::Button("Disable all")) antiDebugDraft_ = {};
+    if (ImGui::Button("API Hook Coverage (patches ntdll)")) {
+        antiDebugDraft_ = ApiHookAntiDebugPolicy();
+        syncPinnedRvasText();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Installs INT3 traps on ntdll debug-query/context/clock exports. Avoid on protectors like VMProtect that hash ntdll.dll in memory (causes 0xC0000005).");
+    ImGui::SameLine();
+    if (ImGui::Button("Disable all")) {
+        antiDebugDraft_ = {};
+        syncPinnedRvasText();
+    }
 
-    ImGui::SeparatorText("Environment normalization");
+    ImGui::SeparatorText("Environment & integrity protection");
+    ImGui::Checkbox("Preserve code & ntdll.dll byte integrity (no INT3 hooks - required for VMProtect / Themida)", &antiDebugDraft_.preserveCodeIntegrity);
+    ImGui::Checkbox("Hide PEB BeingDebugged flag (IsDebuggerPresent / direct PEB reads)", &antiDebugDraft_.hideBeingDebugged);
     ImGui::Checkbox("Normalize PEB NtGlobalFlag debug flags", &antiDebugDraft_.normalizePeb);
-    ImGui::TextWrapped("PEB BeingDebugged remains unchanged to preserve Windows initial breaks, Pause and Detach.");
+    ImGui::TextWrapped("%s", antiDebugDraft_.hideBeingDebugged
+        ? "PEB BeingDebugged is cleared to 0; Pause and Detach temporarily re-expose it across verified wake breakpoints."
+        : "PEB BeingDebugged remains unchanged unless selected above.");
     ImGui::Checkbox("Normalize validated process-heap debug flags", &antiDebugDraft_.normalizeProcessHeap);
 
-    ImGui::SeparatorText("Native query mediation");
+    ImGui::SeparatorText("Native query & breakpoint mediation");
+    ImGui::Checkbox("Use hardware execute breakpoint for Launch-at-Entry (preserves packed stub CRC)", &antiDebugDraft_.hardwareEntryBreakpoint);
+    ImGui::Checkbox("Byte-clean ntdll.dll syscall DR0-DR3 traps (CheckRemoteDebuggerPresent / GetContext / SetThread)", &antiDebugDraft_.byteCleanNtdllDrHooks);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Places hardware execute traps directly on ntdll's 0F 05 syscall instructions (NtQueryInformationProcess, NtGetContextThread, NtSetInformationThread, NtQuerySystemInformation) with ZERO 0xCC patches and ZERO page faults.");
+    ImGui::Checkbox("Intercept direct x64 syscalls (0F 05) via NX-only pages + DR0-DR3 promotion (byte-clean)", &antiDebugDraft_.interceptDirectSyscalls);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Strips only EXECUTE (PAGE_READONLY/PAGE_READWRITE) on main-image pages with plausible 0F 05 sites so data reads/writes run at native speed with 0 faults, then promotes active syscall sites to DR0-DR3 and restores EXECUTE permanently.");
+    ImGui::SetNextItemWidth(340.0f * theme::UiScale());
+    if (ImGui::InputTextWithHint("Pinned direct-syscall RVAs (DR0-DR3)",
+                                 "e.g. 0x2FF2313 (up to 3 hex RVAs; 0 page faults)",
+                                 antiDebugPinnedRvasBuf_.data(), antiDebugPinnedRvasBuf_.size())) {
+        std::vector<uint64_t> parsed;
+        std::string parseErr;
+        if (ParsePinnedDirectSyscallRvas(antiDebugPinnedRvasBuf_.data(), parsed, &parseErr)) {
+            antiDebugDraft_.pinnedDirectSyscallRvas = std::move(parsed);
+            antiDebugError_.clear();
+        } else {
+            antiDebugError_ = parseErr;
+        }
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Main-image RVAs armed directly on hardware execute registers (DR0-DR3) at startup: 0 page-protection changes, 0 data/non-syscall faults, survives VirtualProtect. Uncheck NX-only scan above to trap ONLY pinned RVAs.");
+    ImGui::Checkbox("Neutralize invalid-handle close probes (first-chance 0xC0000008 + optional ntdll/syscall)", &antiDebugDraft_.neutralizeInvalidHandleClose);
+    const bool queryMediationUnavailable = antiDebugDraft_.preserveCodeIntegrity && !antiDebugDraft_.usesDirectSyscallMediation();
+    ImGui::BeginDisabled(queryMediationUnavailable);
     ImGui::Checkbox("Hide process debug port/object/flags queries", &antiDebugDraft_.hideProcessDebugQueries);
     ImGui::Checkbox("Hide kernel-debugger system query", &antiDebugDraft_.hideKernelDebuggerQuery);
     ImGui::Checkbox("Accept ThreadHideFromDebugger without losing control", &antiDebugDraft_.acceptThreadHideRequests);
-    ImGui::Checkbox("Neutralize invalid-handle close probes", &antiDebugDraft_.neutralizeInvalidHandleClose);
     ImGui::Checkbox("Mask target-visible DR0-DR7 context queries", &antiDebugDraft_.maskDebugRegisters);
+    ImGui::EndDisabled();
 
     ImGui::SeparatorText("Time virtualization");
-    ImGui::Checkbox("Synthetic monotonic QPC and system time", &antiDebugDraft_.syntheticClock);
+    ImGui::BeginDisabled(antiDebugDraft_.preserveCodeIntegrity);
+    ImGui::Checkbox("Synthetic monotonic QPC and system time (patches ntdll)", &antiDebugDraft_.syntheticClock);
     int rdtsc = static_cast<int>(antiDebugDraft_.rdtsc);
     const char* rdtscModes[] = { "Off", "Main executable", "All executable images" };
     ImGui::SetNextItemWidth(230.0f * theme::UiScale());
@@ -4450,6 +4560,16 @@ void App::renderAntiDebugPopup() {
     if (antiDebugDraft_.rdtsc != RdtscInterception::Off)
         ImGui::TextColored(theme::col::warn(),
                            "Software timing traps patch only statically proven reachable sites; generated/self-modifying code is not covered.");
+    ImGui::EndDisabled();
+    if (antiDebugDraft_.preserveCodeIntegrity)
+        ImGui::TextColored(theme::col::good(),
+                           "%s",
+                           antiDebugDraft_.usesDirectSyscallMediation()
+                               ? "Byte-clean protector mode active: zero 0xCC patches; direct syscalls mediated via DR0-DR3 / NX-only pages."
+                               : "Byte-clean protector mode active: zero 0xCC patches will be written to ntdll.dll or target code.");
+    else if (antiDebugDraft_.requiresNtdllHooks() || antiDebugDraft_.rdtsc != RdtscInterception::Off)
+        ImGui::TextColored(theme::col::warn(),
+                           "Note: INT3 patches in ntdll.dll or target code can trigger 0xC0000005 integrity crashes in VMProtect/Themida.");
     ImGui::EndDisabled();
 
     const AntiDebugCapabilityReport capabilities = BuildAntiDebugCapabilityReport(antiDebugDraft_);
@@ -4482,6 +4602,43 @@ void App::renderAntiDebugPopup() {
                 static_cast<unsigned long long>(s.memoryFieldRestoreFailures),
                 static_cast<unsigned long long>(s.antiTrapRestoreFailures));
         }
+        if (s.directSyscallPagesArmed || s.directSyscallPinnedArmed ||
+            s.directSyscallNtdllDrsArmed || s.directSyscallsObserved ||
+            s.directSyscallNxExecFaults || s.exceptionContextsMasked ||
+            s.debugObjectQueriesScrubbed) {
+            ImGui::TextDisabled("Direct/ntdll syscalls (DR+NX): %llu ntdll DR(s), %llu pinned DR(s), %llu site(s) on %llu NX page(s); %llu NX fault(s) (%llu non-syscall, 0 data), %llu DR promo(s), %llu DR hit(s), %llu exc-CTX masked, %llu DebugObj scrubbed; %llu obs, %llu concealed.",
+                static_cast<unsigned long long>(s.directSyscallNtdllDrsArmed),
+                static_cast<unsigned long long>(s.directSyscallPinnedArmed),
+                static_cast<unsigned long long>(s.directSyscallCandidateSites),
+                static_cast<unsigned long long>(s.directSyscallPagesArmed),
+                static_cast<unsigned long long>(s.directSyscallNxExecFaults),
+                static_cast<unsigned long long>(s.directSyscallNonSyscallFaults),
+                static_cast<unsigned long long>(s.directSyscallDrPromotions),
+                static_cast<unsigned long long>(s.directSyscallDrHits),
+                static_cast<unsigned long long>(s.exceptionContextsMasked),
+                static_cast<unsigned long long>(s.debugObjectQueriesScrubbed),
+                static_cast<unsigned long long>(s.directSyscallsObserved),
+                static_cast<unsigned long long>(s.directSyscallsConcealed));
+        }
+        if (!s.recentDirectSyscalls.empty()) {
+            if (ImGui::BeginChild("##direct_syscall_log", ImVec2(0, 96.0f * theme::UiScale()),
+                                  ImGuiChildFlags_Borders)) {
+                for (const DirectSyscallEventSummary& ev : s.recentDirectSyscalls) {
+                    char loc[40]{};
+                    if (ev.rva) std::snprintf(loc, sizeof(loc), "main+0x%llX", static_cast<unsigned long long>(ev.rva));
+                    else std::snprintf(loc, sizeof(loc), "0x%llX", static_cast<unsigned long long>(ev.va));
+                    ImGui::TextColored(ev.concealed ? theme::col::good() : theme::col::muted(),
+                                       "%s  SSN=0x%X %s (class=%u) [%s, %s] x%llu%s%s",
+                                       loc, ev.ssn, ev.callName.c_str(), ev.infoClass,
+                                       ev.concealed ? "CONCEALED" : "pass-through",
+                                       ev.viaDr ? "DR" : "NX",
+                                       static_cast<unsigned long long>(ev.count),
+                                       ev.reason.empty() ? "" : " - ",
+                                       ev.reason.c_str());
+                }
+            }
+            ImGui::EndChild();
+        }
         if (s.rdtscDiscoveryBudgetTotal) {
             ImGui::TextDisabled("RDTSC discovery: %llu instruction(s), %llu/%llu budget remaining, %llu image(s) capped%s",
                 static_cast<unsigned long long>(s.rdtscDiscoveryInstructions),
@@ -4512,15 +4669,378 @@ void App::renderAntiDebugPopup() {
 
     ImGui::BeginDisabled(attached);
     if (ImGui::Button("Apply for next session", ImVec2(180.0f * theme::UiScale(), 0))) {
+        std::vector<uint64_t> parsed;
         std::string error;
-        if (ctx_.debug.setAntiDebugPolicy(antiDebugDraft_, &error)) {
-            ui::Toast(ui::ToastKind::Success,
-                      antiDebugDraft_.enabled() ? "Debugger concealment policy armed for the next session."
-                                                : "Debugger concealment disabled.");
-            ImGui::CloseCurrentPopup();
-        } else antiDebugError_ = error;
+        if (!ParsePinnedDirectSyscallRvas(antiDebugPinnedRvasBuf_.data(), parsed, &error)) {
+            antiDebugError_ = error;
+        } else {
+            antiDebugDraft_.pinnedDirectSyscallRvas = std::move(parsed);
+            if (ctx_.debug.setAntiDebugPolicy(antiDebugDraft_, &error)) {
+                ui::Toast(ui::ToastKind::Success,
+                          antiDebugDraft_.enabled() ? "Debugger concealment policy armed for the next session."
+                                                    : "Debugger concealment disabled.");
+                ImGui::CloseCurrentPopup();
+            } else antiDebugError_ = error;
+        }
     }
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+std::string AppContext::findOriginalPackedExecutable() const {
+    if (!staticBinary().loaded() || staticBinary().isMappedImage()) return {};
+    const std::string& path = staticBinary().path();
+    if (path.empty()) return {};
+
+    static const char* const kRecoveredSuffixes[] = {
+        ".static-unpacked.exe",
+        ".static-recovered-analysis.exe",
+        ".passive-recovered-analysis.exe",
+        ".passive-reconstructed.exe",
+        ".unpacked.exe",
+    };
+    std::string lower = path;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const char* suffix : kRecoveredSuffixes) {
+        const size_t suffixLen = std::strlen(suffix);
+        if (lower.size() <= suffixLen ||
+            lower.compare(lower.size() - suffixLen, suffixLen, suffix) != 0)
+            continue;
+        const std::string candidate = path.substr(0, path.size() - suffixLen) + ".exe";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(pathFromUtf8(candidate), ec))
+            return candidate;
+    }
+    return {};
+}
+
+bool AppContext::launchAndDebug(std::string& err, bool breakAtEntry,
+                                bool runAsInvoker, bool runFreely) {
+    if (!binaryLaunchable()) {
+        err = staticBinary().loaded() && !binaryDebugArchitectureMatches()
+            ? std::string("the Win32 debugger requires a matching x86/x64 PE machine and decoder mode; active architecture is ") + ArchName(staticArch())
+            : "the active image is not a launchable on-disk PE executable";
+        return false;
+    }
+
+    const auto& packer = staticRuntimeMetadata().packer;
+    const bool hasResidualProtector = std::any_of(
+        packer.evidence.begin(), packer.evidence.end(),
+        [](const PackerEvidence& ev) { return ev.code == "residual-protector-sections"; });
+
+    std::string targetExe = staticBinary().path();
+    if (hasResidualProtector) {
+        const std::string origPacked = findOriginalPackedExecutable();
+        if (!origPacked.empty()) {
+            targetExe = origPacked;
+            if (!debug.antiDebugPolicy().enabled() || debug.antiDebugPolicy().requiresNtdllHooks())
+                (void)debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+            ui::Toast(ui::ToastKind::Info,
+                "Launching original packed executable with Byte-Clean Hide Debugger (static artifact has uninitialized protector imports on disk).");
+        } else {
+            err = "this static-recovered protector artifact moved the entry past the protector stub, leaving runtime imports uninitialized on disk (launching it directly crashes with 0xC0000005). Open the original packed executable and use Hide & Run, or attach to a running process.";
+            return false;
+        }
+    } else if (packer.applicable && packer.verdict == PackerVerdict::Packed) {
+        const bool isProtectorOrVm = std::any_of(
+            packer.families.begin(), packer.families.end(),
+            [](const PackerIdentification& fam) {
+                return fam.cls == PackerClass::Protector || fam.cls == PackerClass::Virtualizer;
+            });
+        if (isProtectorOrVm) {
+            if (!debug.antiDebugPolicy().enabled()) {
+                (void)debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+                ui::Toast(ui::ToastKind::Info,
+                    "Armed Byte-Clean Hide Debugger automatically for protector-packed target.");
+            } else if (debug.antiDebugPolicy().requiresNtdllHooks() ||
+                       debug.antiDebugPolicy().rdtsc != RdtscInterception::Off) {
+                ui::Toast(ui::ToastKind::Warn,
+                    "Active Hide Debugger policy patches ntdll/code with INT3, which can trigger 0xC0000005 in VMProtect/Themida. Switch to 'Recommended (Protector-Safe)' if startup crashes.");
+            }
+        }
+    }
+
+    DbgLaunchRequest request;
+    request.executable = std::move(targetExe);
+    request.breakAtEntry = breakAtEntry && !runFreely;
+    request.runFreely = runFreely;
+    request.runAsInvoker = runAsInvoker;
+    return requestDebugLaunch(std::move(request), err) != 0;
+}
+
+void App::renderElevationPromptPopup() {
+    if (elevationPromptOpen_) {
+        elevationPromptOpen_ = false;
+        ImGui::OpenPopup("Administrator Rights Required (Error 740)");
+    }
+    prepareWorkbenchDialog(580.0f, 0.0f);
+    if (!ImGui::BeginPopupModal("Administrator Rights Required (Error 740)", nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
+        return;
+
+    ImGui::TextWrapped("Windows blocked normal startup because this executable's manifest requests Administrator elevation (error 740):");
+    if (!elevationPromptExecutable_.empty())
+        ImGui::TextColored(theme::col::accent(), "%s", elevationPromptExecutable_.c_str());
+    ImGui::Spacing();
+    ImGui::TextWrapped("Choose 'Restart as Administrator' for full hardware/driver/SeDebugPrivilege access, or 'Launch as Invoker' to start and debug its user-mode code immediately without UAC elevation.");
+    ImGui::Separator();
+
+    if (!IsCurrentProcessElevated()) {
+        if (ImGui::Button("Restart as Administrator...")) {
+            ImGui::CloseCurrentPopup();
+            relaunchAsAdministrator();
+        }
+        ImGui::SameLine();
+    }
+    if (ImGui::Button("Launch as Invoker (no UAC)")) {
+        DbgLaunchRequest req;
+        req.executable = elevationPromptExecutable_;
+        req.breakAtEntry = elevationPromptBreakAtEntry_;
+        req.runFreely = elevationPromptRunFreely_;
+        req.runAsInvoker = true;
+        std::string launchErr;
+        if (!ctx_.requestDebugLaunch(std::move(req), launchErr))
+            ui::Toast(ui::ToastKind::Error, "Launch as Invoker failed: " + launchErr);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void App::relaunchAsAdministrator() {
+    if (IsCurrentProcessElevated()) {
+        ui::Toast(ui::ToastKind::Info, "DisasmStudio is already running as Administrator.");
+        return;
+    }
+    if (!ctx_.saveProject()) {
+        ui::Toast(ui::ToastKind::Error, ctx_.projectSaveError.empty()
+            ? "Could not save the current project before relaunching." : ctx_.projectSaveError);
+        return;
+    }
+    const std::string reopenPath =
+        (ctx_.staticBinary().loaded() && !ctx_.staticBinary().isMappedImage())
+            ? ctx_.staticBinary().path()
+            : std::string();
+    std::string error;
+    if (RelaunchDisasmStudioElevated(reopenPath, &error)) {
+        requestExit();
+    } else if (!error.empty()) {
+        ui::Toast(ui::ToastKind::Warn, error);
+    }
+}
+
+void App::renderOpenAppPopup() {
+    if (ctx_.requestedOpenAppDialog) {
+        ctx_.requestedOpenAppDialog = false;
+        openAppPopup_.open = true;
+    }
+    if (installedAppCatalog_.poll(openAppPopup_.apps, openAppPopup_.status)) {
+        if (openAppPopup_.selected >= static_cast<int>(openAppPopup_.apps.size()))
+            openAppPopup_.selected = -1;
+    }
+    if (openAppPopup_.open) {
+        openAppPopup_.open = false;
+        openAppPopup_.error.clear();
+        installedAppCatalog_.requestRefresh();
+        ImGui::OpenPopup("Open Installed / Running App");
+    }
+
+    const float scale = theme::UiScale();
+    prepareWorkbenchDialog(860.0f, 620.0f, ImGuiCond_FirstUseEver);
+    if (!ImGui::BeginPopupModal("Open Installed / Running App", nullptr,
+                                ImGuiWindowFlags_NoSavedSettings)) return;
+
+    ImGui::TextWrapped("Discover running applications, Start Menu/Desktop shortcuts, Registry installs, and hidden %%LOCALAPPDATA%% tools without browsing hidden system folders.");
+    ImGui::SetNextItemWidth(380.0f * scale);
+    ui::SearchBox("##open_app_filter", "Search app name, exe, window title, PID, or path...",
+                  openAppPopup_.filter, sizeof(openAppPopup_.filter));
+    ImGui::SameLine();
+    ImGui::BeginDisabled(installedAppCatalog_.busy());
+    if (ImGui::Button("Refresh")) installedAppCatalog_.requestRefresh();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Browse Disk...")) {
+        ImGui::CloseCurrentPopup();
+        openFileDialog();
+        ImGui::EndPopup();
+        return;
+    }
+    if (installedAppCatalog_.busy()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("Scanning apps...");
+    }
+
+    std::vector<int> visible;
+    visible.reserve(openAppPopup_.apps.size());
+    for (int i = 0; i < static_cast<int>(openAppPopup_.apps.size()); ++i) {
+        if (MatchInstalledAppFilter(openAppPopup_.apps[static_cast<size_t>(i)], openAppPopup_.filter))
+            visible.push_back(i);
+    }
+    if (openAppPopup_.selected < 0 && !visible.empty())
+        openAppPopup_.selected = visible.front();
+
+    ImGui::TextDisabled("Showing %zu of %zu discovered application(s)",
+                        visible.size(), openAppPopup_.apps.size());
+    if (!openAppPopup_.status.empty())
+        ImGui::TextDisabled("%s", openAppPopup_.status.c_str());
+
+    auto openSelectedBinary = [&](const InstalledAppInfo& app) -> bool {
+        if (ctx_.beginBinaryLoadPath(app.path)) {
+            openAppPopup_.error.clear();
+            investigation_.cancel();
+            investigationSubmittedGeneration_ = 0;
+            investigationSubmittedLiveTarget_ = {};
+            ctx_.requestedTab = "Binary View";
+            ImGui::CloseCurrentPopup();
+            return true;
+        }
+        openAppPopup_.error = ctx_.documentCommandError().empty()
+            ? "Could not open " + app.path
+            : ctx_.documentCommandError();
+        return false;
+    };
+
+    const float footerReserve = 96.0f * scale;
+    if (ImGui::BeginTable("##open_apps_table", 4,
+            ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+            ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+            ImVec2(0, (std::max)(140.0f * scale, ImGui::GetContentRegionAvail().y - footerReserve)))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Application", ImGuiTableColumnFlags_WidthFixed, 200.0f * scale);
+        ImGui::TableSetupColumn("Executable", ImGuiTableColumnFlags_WidthFixed, 145.0f * scale);
+        ImGui::TableSetupColumn("Status / Source", ImGuiTableColumnFlags_WidthFixed, 150.0f * scale);
+        ImGui::TableSetupColumn("Path", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(visible.size()));
+        while (clipper.Step()) {
+            for (int r = clipper.DisplayStart; r < clipper.DisplayEnd; ++r) {
+                const int idx = visible[static_cast<size_t>(r)];
+                const InstalledAppInfo& app = openAppPopup_.apps[static_cast<size_t>(idx)];
+                ImGui::TableNextRow();
+                ImGui::PushID(idx);
+                ImGui::TableSetColumnIndex(0);
+                if (ImGui::Selectable(app.displayName.c_str(), openAppPopup_.selected == idx,
+                                      ImGuiSelectableFlags_SpanAllColumns |
+                                      ImGuiSelectableFlags_AllowDoubleClick)) {
+                    openAppPopup_.selected = idx;
+                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                        !ctx_.documentCommandPending()) {
+                        openSelectedBinary(app);
+                    }
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::BeginTooltip();
+                    ImGui::TextUnformatted(app.displayName.c_str());
+                    if (!app.windowTitle.empty())
+                        ImGui::Text("Window: %s", app.windowTitle.c_str());
+                    if (app.running && app.pid)
+                        ImGui::Text("Running PID: %u", app.pid);
+                    ImGui::TextWrapped("Path: %s", app.path.c_str());
+                    ImGui::EndTooltip();
+                }
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextUnformatted(app.exeName.c_str());
+                ImGui::TableSetColumnIndex(2);
+                if (app.running) {
+                    ImGui::TextColored(theme::col::good(), "PID %u (%s)",
+                                       app.pid, app.source.c_str());
+                } else {
+                    ImGui::TextDisabled("%s", app.source.c_str());
+                }
+                ImGui::TableSetColumnIndex(3);
+                ImGui::TextUnformatted(app.path.c_str());
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndTable();
+    }
+
+    const InstalledAppInfo* sel =
+        (openAppPopup_.selected >= 0 &&
+         openAppPopup_.selected < static_cast<int>(openAppPopup_.apps.size()))
+            ? &openAppPopup_.apps[static_cast<size_t>(openAppPopup_.selected)]
+            : nullptr;
+    const DbgSnapshot snap = ctx_.debug.snapshot();
+    const auto lifecycle = ctx_.debug.lifecycleSnapshot();
+    const bool attached = snap.attached();
+
+    ImGui::Checkbox("Arm Recommended Hide Debugger before Launch / Attach",
+                    &openAppPopup_.armRecommendedHideDebugger);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Enables PEB/BeingDebugged concealment, hardware entry breakpoint, query/close neutralization and synthetic clock for packed or protected targets (e.g. VMProtect).");
+
+    if (!openAppPopup_.error.empty())
+        ImGui::TextColored(theme::col::bad(), "%s", openAppPopup_.error.c_str());
+
+    auto armHideIfRequested = [&] {
+        if (!openAppPopup_.armRecommendedHideDebugger || attached) return;
+        const auto cur = ctx_.debug.antiDebugPolicy();
+        if (!cur.enabled() || cur.requiresNtdllHooks())
+            (void)ctx_.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+    };
+
+    ImGui::BeginDisabled(!sel || ctx_.documentCommandPending());
+    if (ImGui::Button("Open in Binary View") && sel)
+        openSelectedBinary(*sel);
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!sel || attached || lifecycle.busy || ctx_.managedDebugActive());
+    if (ImGui::Button("Launch & Debug") && sel) {
+        armHideIfRequested();
+        DbgLaunchRequest req;
+        req.executable = sel->path;
+        req.runFreely = openAppPopup_.armRecommendedHideDebugger;
+        req.breakAtEntry = !req.runFreely;
+        std::string launchErr;
+        if (!ctx_.documentCommandPending()) (void)ctx_.beginBinaryLoadPath(sel->path);
+        if (ctx_.requestDebugLaunch(std::move(req), launchErr)) {
+            openAppPopup_.error.clear();
+            ImGui::CloseCurrentPopup();
+        } else {
+            openAppPopup_.error = "Launch failed: " + launchErr;
+        }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!sel || !sel->running || !sel->pid || attached || lifecycle.busy || ctx_.managedDebugActive());
+    if (ImGui::Button("Attach Debugger") && sel) {
+        armHideIfRequested();
+        if (ctx_.debug.requestAttach(sel->pid, sel->creationTime)) {
+            openAppPopup_.error.clear();
+            ImGui::CloseCurrentPopup();
+        } else {
+            openAppPopup_.error = "Could not start debugger attach.";
+        }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!sel || !sel->running || !sel->pid || attached || lifecycle.busy);
+    if (ImGui::Button("Passive Dump...") && sel) {
+        ctx_.requestedPassiveDumpPid = sel->pid;
+        ctx_.requestedPassiveDump = true;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+
+    if (!IsCurrentProcessElevated()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Restart as Admin...")) {
+            ImGui::CloseCurrentPopup();
+            relaunchAsAdministrator();
+        }
+    }
+
     ImGui::SameLine();
     if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
@@ -4531,16 +5051,18 @@ void App::browsePassiveExecutable() {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = GetActiveWindow();
-    ofn.lpstrFilter = L"Windows executables\0*.exe\0All Files\0*.*\0";
+    ofn.lpstrFilter = L"Windows executables and shortcuts\0*.exe;*.lnk\0All Files\0*.*\0";
     ofn.lpstrFile = file.data();
     ofn.nMaxFile = static_cast<DWORD>(file.size());
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (!GetOpenFileNameW(&ofn)) return;
-    std::string path;
-    if (!utf8FromWide(file.data(), path)) {
+    std::string rawPath;
+    if (!utf8FromWide(file.data(), rawPath)) {
         passiveDumpPopup_.error = "Could not encode the selected launch path as UTF-8.";
         return;
     }
+    std::string path;
+    (void)ResolveOpenBinaryPath(rawPath, path);
     strncpy_s(passiveDumpPopup_.launchPath, path.c_str(), _TRUNCATE);
     const size_t slash = path.find_last_of("/\\");
     if (slash != std::string::npos) {
@@ -4906,6 +5428,43 @@ void App::renderPassiveDumpPopup() {
             else if (!manualOepValidated)
                 ImGui::TextWrapped("The unchanged PE-header entry may still be a loader/protector stub. A manually selected OEP validates an entry address; runtime startup remains unverified.");
         }
+        // A static CRT entry recovered from the capture. For a packed target the
+        // header entry is the stub and this is the real OEP; applying it fills
+        // the OEP field so the analyst can re-dump with a validated entry.
+        const PassiveRecoveredEntry& recovered = result.recoveredEntry;
+        if (recovered.unique) {
+            const uint64_t recoveredVA = result.module.base + recovered.entryRva;
+            ImGui::TextColored(recovered.validatesAgainstCapture ? theme::col::good() : theme::col::warn(),
+                "Recovered entry candidate: 0x%llX (static CRT entry, %.0f%%%s)",
+                static_cast<unsigned long long>(recoveredVA), recovered.confidence * 100.0f,
+                recovered.validatesAgainstCapture ? ", section-backed executable page" : ", unvalidated");
+            if (!recovered.evidence.empty()) ImGui::TextWrapped("%s", recovered.evidence.c_str());
+            const bool alreadyValidatedAtRecovered = manualOepValidated && result.oep.effectiveVA == recoveredVA;
+            const bool alreadyFilled = std::strtoull(passiveDumpPopup_.manualOep, nullptr, 16) == recoveredVA;
+            ImGui::BeginDisabled(busy || alreadyValidatedAtRecovered || !recovered.validatesAgainstCapture);
+            if (ImGui::Button("Apply recovered OEP to capture")) {
+                formatHexU64(passiveDumpPopup_.manualOep, sizeof(passiveDumpPopup_.manualOep), recoveredVA);
+                std::string error;
+                passiveDumpPopup_.error.clear();
+                if (!passiveDumpService_.rebuildFromCapture(
+                        passiveDumpPopup_.result, recoveredVA,
+                        passiveDumpPopup_.normalizeRelocations, &error)) {
+                    passiveDumpPopup_.error = error;
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(busy || alreadyFilled || !recovered.validatesAgainstCapture);
+            if (ImGui::Button("Use recovered OEP (re-dump to validate)"))
+                formatHexU64(passiveDumpPopup_.manualOep, sizeof(passiveDumpPopup_.manualOep), recoveredVA);
+            ImGui::EndDisabled();
+            if (recovered.validatesAgainstCapture && !alreadyValidatedAtRecovered)
+                ImGui::SameLine(), ImGui::TextDisabled("rebuilds retained capture directly, or fills Optional OEP VA");
+        } else if (recovered.ambiguous) {
+            ImGui::TextDisabled("Entry recovery found multiple candidates; none surfaced. Select an OEP manually.");
+        } else if (recovered.attempted) {
+            ImGui::TextDisabled("Entry recovery found no supported CRT entry; the header entry may be a protector stub.");
+        }
         for (const std::string& warning : result.warnings)
             ImGui::TextColored(theme::col::warn(), "%s", warning.c_str());
         for (const PeUnpackIssue& issue : result.rebuilt.issues) {
@@ -5042,6 +5601,8 @@ void App::renderDocumentStrip(float width, float height) {
             if (ImGui::MenuItem("Close document", "Ctrl+W")) close = active->id;
         }
         if (ImGui::MenuItem("Open another binary...", "Ctrl+O")) openFileDialog();
+        if (ImGui::MenuItem("Open installed / running app...", "Ctrl+Shift+O"))
+            openAppPopup_.open = true;
         ImGui::EndPopup();
     }
     if (hovered) {
@@ -5075,6 +5636,8 @@ void App::renderDocumentStrip(float width, float height) {
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Open another binary...", "Ctrl+O")) openFileDialog();
+        if (ImGui::MenuItem("Open installed / running app...", "Ctrl+Shift+O"))
+            openAppPopup_.open = true;
         if (ImGui::MenuItem("Open as Raw...")) openRawFileDialog();
         if (ImGui::MenuItem("Close active document", "Ctrl+W", false, active != documents.end()))
             close = active->id;
@@ -7475,6 +8038,17 @@ void App::renderUnpackPopup() {
                                  "Entropy settle", "Run free", "Manual OEP" };
     ImGui::BeginDisabled(active);
     ImGui::Combo("Strategy", &unpackPopup_.strategy, strategies, IM_ARRAYSIZE(strategies));
+    const PackerReport& packerTriage = ctx_.staticRuntimeMetadata().packer;
+    if (packerTriage.applicable && packerTriage.route != PackerRoute::None) {
+        ImGui::TextWrapped("Static triage: %s. %s", packerTriage.summary.c_str(), packerTriage.routeAdvice.c_str());
+        const int suggested = static_cast<int>(packerTriage.suggestedStrategy);
+        if (packerTriage.route == PackerRoute::AdaptiveUnpack && suggested != unpackPopup_.strategy &&
+            suggested >= 0 && suggested < IM_ARRAYSIZE(strategies)) {
+            char label[96];
+            std::snprintf(label, sizeof(label), "Use suggested strategy (%s)", strategies[suggested]);
+            if (ImGui::SmallButton(label)) unpackPopup_.strategy = suggested;
+        }
+    }
     ImGui::Checkbox("Contain new launch in a Windows job", &unpackPopup_.containedLaunch);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("One process, kill-on-close containment. This limits child-process escape and lifetime; it does not virtualize filesystem or network access.");
     ImGui::Checkbox("Continue automatically after initial loader capture", &unpackPopup_.autoRun);
@@ -7561,6 +8135,25 @@ void App::renderUnpackPopup() {
     }
     ImGui::EndChild();
 
+    if (!packerTriage.oepHints.empty()) {
+        // The hint is a FILE VA at the preferred base; only its RVA transfers
+        // to the observed runtime module, and only once that base is known.
+        const PackerOepHint& hint = packerTriage.oepHints.front();
+        const uint64_t fileBase = ctx_.staticBinary().imageBase();
+        const bool rebasable = unpackPopup_.moduleSize && hint.targetVA >= fileBase &&
+            hint.targetVA - fileBase < unpackPopup_.moduleSize &&
+            unpackPopup_.moduleBase <= UINT64_MAX - (hint.targetVA - fileBase);
+        ImGui::TextWrapped("Static tail-jump hint: %s transfers to RVA 0x%llX in %s (%.0f%% confidence). Hypothesis: break there, then rebuild once it executes.",
+                           hint.pattern.c_str(), static_cast<unsigned long long>(hint.targetVA - fileBase),
+                           hint.targetSection.c_str(), hint.confidence * 100.0f);
+        ImGui::BeginDisabled(!rebasable);
+        if (ImGui::SmallButton("Use static hint as OEP") && rebasable)
+            formatHexU64(unpackPopup_.manualOep, sizeof(unpackPopup_.manualOep),
+                         unpackPopup_.moduleBase + (hint.targetVA - fileBase));
+        ImGui::EndDisabled();
+        if (!rebasable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Start observation first so the runtime module base is known.");
+    }
     ImGui::SetNextItemWidth(220.0f * theme::UiScale());
     ImGui::InputText("OEP VA", unpackPopup_.manualOep, sizeof(unpackPopup_.manualOep), ImGuiInputTextFlags_CharsHexadecimal);
     uint64_t oep = 0;
@@ -7679,6 +8272,9 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
 
     // File
     add(DS_ICON_FOLDER, "Open Binary...", "Ctrl+O", [this] { openFileDialog(); });
+    add(DS_ICON_SEARCH, "Open Installed / Running App...", "Ctrl+Shift+O", [this] {
+        openAppPopup_.open = true;
+    }, "open app process localappdata shortcut lnk cheatgear installed running");
     add(DS_ICON_FOLDER, "Open JavaScript / Electron...", "app.asar / package.json / sources",
         [this] { ctx_.openSourceDialog(); }, "javascript electron node source python asar");
     add(DS_ICON_FOLDER, "Open as Raw...", "shellcode / firmware", [this] { openRawFileDialog(); });
@@ -7756,7 +8352,12 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
     const bool running  = dbg.state == DbgState::Running;
     add(nullptr, "Hide Debugger / Anti-Anti-Debug...", "Debug policy", [this] {
         antiDebugPopupOpen_ = true;
-    });
+    }, "anti debug hide debugger vmprotect themida isdebuggerpresent peb");
+    if (!IsCurrentProcessElevated()) {
+        add(nullptr, "Restart as Administrator...", "UAC elevation + SeDebugPrivilege", [this] {
+            relaunchAsAdministrator();
+        }, "admin administrator elevate uac sedebugprivilege access denied 740");
+    }
     add(nullptr, "Passive Process Dump...", "read-only capture", [this] {
         passiveDumpPopup_.open = true;
     });
@@ -7778,8 +8379,8 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
         add(DS_ICON_LIGHTNING, "Auto Unpack...", "Automatic static recovery", [this] {
             staticUnpackPopup_.open = true;
             requestStaticUnpack(true);
-        }, "automatic unpack packed compressed recover VMProtect PACKER_INFO LZMA");
-        add(DS_ICON_LIGHTNING, "Static Packed-PE Recovery...", "PACKER_INFO / LZMA", [this] {
+        }, "automatic unpack packed compressed recover UPX VMProtect PACKER_INFO LZMA");
+        add(DS_ICON_LIGHTNING, "Static Packed-PE Recovery...", "UPX / PACKER_INFO / LZMA", [this] {
             staticUnpackPopup_.open = true;
         });
     }
@@ -7993,6 +8594,7 @@ bool App::wantsContinuousRedraw() {
     if (ctx_.artifactWrites.pending() || ctx_.binaryLoadPending() || ctx_.liveModuleLoadPending() || ctx_.staticAnalysis().bulkPending() || ctx_.moduleAnalysisPending() ||
         ctx_.livescan.busy() || ctx_.staticCodeExport().pending() ||
         staticUnpackService_.pending() || unpackService_.busy() || passiveDumpService_.busy() ||
+        installedAppCatalog_.busy() ||
         ctx_.traceSeedPlanning) return true;
     {
         const InvestigationServicePending pending = investigation_.pending();
@@ -8050,7 +8652,8 @@ void App::renderHelpWindow() {
 
         group("##help_global", "Global", {
             { "F1",             "Open this grouped shortcut and interaction reference." },
-            { "Ctrl+O",         "Open a binary." },
+            { "Ctrl+O",         "Open a binary (or .lnk shortcut)." },
+            { "Ctrl+Shift+O",   "Browse running processes and installed / %LOCALAPPDATA% apps." },
             { "Ctrl+K",         "Open or close the command palette." },
             { "Ctrl+1 ... 9",   "Switch directly to one of the first nine workbench tabs." },
             { "Ctrl+Tab",       "Switch to the next open document." },
@@ -8164,8 +8767,11 @@ void App::render() {
             finishOwnedDocumentLoad(false, binaryLoad.error.empty()
                 ? (binaryLoad.cancelled ? "Binary load cancelled." : "The binary could not be loaded.")
                 : binaryLoad.error);
-        if (binaryLoad.success)
-            ui::Toast(ui::ToastKind::Info, "Loaded binary; opening document: " + binaryLoad.path);
+        if (binaryLoad.success) {
+            ui::Toast(ui::ToastKind::Info, binaryLoad.redirectToSources
+                ? ("Opened sources: " + binaryLoad.path)
+                : ("Loaded binary; opening document: " + binaryLoad.path));
+        }
         else if (binaryLoad.cancelled) {
             queuedOpenFiles_.clear();
             ui::Toast(ui::ToastKind::Info, "Binary load cancelled.");
@@ -8191,8 +8797,24 @@ void App::render() {
     if (lifecycle.completed && lifecycle.requestId != lastDebugLifecycleCompletion_) {
         lastDebugLifecycleCompletion_ = lifecycle.requestId;
         if (lifecycle.cancelled) ui::Toast(ui::ToastKind::Info, "Debugger startup cancelled.");
-        else if (!lifecycle.succeeded) ui::Toast(ui::ToastKind::Error, lifecycle.error.empty()
-            ? "Debugger command failed." : lifecycle.error);
+        else if (!lifecycle.succeeded) {
+            std::string errMsg = lifecycle.error.empty() ? "Debugger command failed." : lifecycle.error;
+            if (!IsCurrentProcessElevated() &&
+                lifecycle.command == DbgLifecycleCommand::Launch &&
+                errMsg.find("740") != std::string::npos &&
+                !ctx_.lastDebugLaunchExecutable.empty()) {
+                elevationPromptExecutable_ = ctx_.lastDebugLaunchExecutable;
+                elevationPromptBreakAtEntry_ = ctx_.lastDebugLaunchBreakAtEntry;
+                elevationPromptRunFreely_ = ctx_.lastDebugLaunchRunFreely;
+                elevationPromptOpen_ = true;
+            } else if (!IsCurrentProcessElevated() &&
+                       (errMsg.find("740") != std::string::npos ||
+                        errMsg.find("err 5") != std::string::npos ||
+                        errMsg.find("error 5") != std::string::npos)) {
+                errMsg += " Use Debug > Restart as Administrator for elevated or protected targets.";
+            }
+            ui::Toast(ui::ToastKind::Error, errMsg);
+        }
         else if (lifecycle.command != DbgLifecycleCommand::Detach &&
                  (dbg.state == DbgState::Running || dbg.state == DbgState::Paused) &&
                  DebugTargetIdentityMatches(lifecycle.target, {dbg.pid, dbg.sessionGeneration})) {
@@ -8418,7 +9040,9 @@ void App::render() {
     const bool popupOpen = ImGui::IsPopupOpen(nullptr,
         ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
     if (!ImGui::GetIO().WantTextInput && !popupOpen && !palette_.isOpen()) {
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O))
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_O))
+            openAppPopup_.open = true;
+        else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O))
             openFileDialog();
 
         // Browser-style document controls match the visual document strip. All
@@ -8462,11 +9086,26 @@ void App::render() {
     renderTabCardStrip(dbg);
     renderMainWindow(dbg);
     renderStatusBar(dbg);
+    if (ctx_.requestedAntiDebugPopup) {
+        ctx_.requestedAntiDebugPopup = false;
+        antiDebugPopupOpen_ = true;
+    }
+    if (ctx_.requestedAutoUnpack) {
+        ctx_.requestedAutoUnpack = false;
+        staticUnpackPopup_.open = true;
+        requestStaticUnpack(true);
+    }
+    if (ctx_.requestedAdaptiveUnpack) {
+        ctx_.requestedAdaptiveUnpack = false;
+        unpackPopup_.open = true;
+    }
     renderRawLoadPopup();
     renderDllDebugPopup();
     renderUnpackPopup();
     renderStaticUnpackPopup();
     renderAntiDebugPopup();
+    renderOpenAppPopup();
+    renderElevationPromptPopup();
     renderPassiveDumpPopup();
     renderSymbolSettingsPopup();
     executionHistoryView_.render(executionHistory_, dbg);

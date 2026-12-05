@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <unordered_map>
 #include <unordered_set>
@@ -770,7 +771,8 @@ GuessedName contextualSemanticGuess(const FuncEvidence& e) {
 // meaningful verb. Ordered most-specific / most-telling first so a function that
 // e.g. reads a file *and* memcpys gets "read_file" rather than "copy_memory".
 // Returns "" when nothing recognizable is called.
-std::string semanticName(const std::vector<std::string>& apis) {
+std::string semanticName(const FuncEvidence& evidence) {
+    const auto& apis = evidence.apis;
     // Never infer behavior from a substring in an unknown vendor export. Keep
     // punctuation inside the API name significant, and normalize only real
     // import/calling-convention decoration. ANSI/Wide variants are admitted for
@@ -805,12 +807,36 @@ std::string semanticName(const std::vector<std::string>& apis) {
     if (exact({"virtualalloc", "virtualalloc2", "virtualalloc2fromapp"})) return "allocate_memory";
     if (exact({"virtualprotect", "virtualprotectex", "virtualprotectfromapp", "mprotect"})) return "change_protection";
 
-    // --- anti-analysis / privilege / enumeration ---
+    // --- hardware DMA / MemProcFS / LeechCore ---
+    if (exact({"vmmdll_memwrite", "lcwrite", "lcwriteex"})) return "dma_write_memory";
+    if (exact({"vmmdll_memread", "vmmdll_memreadex", "vmmdll_memreadpage",
+               "vmmdll_scatter_executeread", "vmmdll_scatter_execute", "lcread", "lcreadex"}))
+        return "dma_read_memory";
+    if (exact({"vmmdll_pidgetfromname", "vmmdll_pidlist", "vmmdll_processgetinformation",
+               "vmmdll_processgetinformationall"}))
+        return "dma_find_process";
+    if (exact({"vmmdll_map_getmodule", "vmmdll_map_getmodulefromname", "vmmdll_map_geteatz",
+               "vmmdll_map_getiat", "vmmdll_processgetmodulebase"}))
+        return "dma_query_modules";
+    if (exact({"vmmdll_initialize", "vmmdll_initializeplugins"})) return "init_dma_vmm";
+    if (exact({"lccreate", "lccreateex"})) return "init_leechcore";
+    if (exact({"lccommand", "vmmdll_configget", "vmmdll_configset"})) return "configure_dma_device";
+
+    // --- anti-analysis / privilege / enumeration / diagnostics ---
     if (exact({"isdebuggerpresent", "checkremotedebuggerpresent"})) return "check_debugger";
     if (win({"process32first", "process32next"}) || exact({"enumprocesses", "k32enumprocesses"})) return "enumerate_processes";
     if (win({"module32first", "module32next"}) || exact({"enumprocessmodules", "enumprocessmodulesex", "k32enumprocessmodules", "k32enumprocessmodulesex"})) return "enumerate_modules";
     if (exact({"thread32first", "thread32next"})) return "enumerate_threads";
     if (exact({"createtoolhelp32snapshot"})) return "create_system_snapshot";
+    if (exact({"openprocess", "ntopenprocess", "zwopenprocess"})) return "open_process";
+    if (exact({"virtualquery", "virtualqueryex", "ntqueryvirtualmemory", "zwqueryvirtualmemory"})) return "query_virtual_memory";
+    if (exact({"deviceiocontrol", "ntdeviceiocontrolfile", "zwdeviceiocontrolfile"})) return "device_io_control";
+    if (exact({"ntquerysysteminformation", "zwquerysysteminformation"})) return "query_system_info";
+    if (exact({"ntqueryinformationprocess", "zwqueryinformationprocess"})) return "query_process_info";
+    if (exact({"ntsetinformationthread", "zwsetinformationthread"})) return "set_thread_info";
+    if (exact({"minidumpwritedump"})) return "write_minidump";
+    if (win({"symfromaddr", "symfromname", "symgetmoduleinfo64", "symloadmoduleex", "syminitialize"})) return "resolve_debug_symbols";
+    if (exact({"rtlcapturestackbacktrace"}) || win({"stackwalk64", "stackwalk"})) return "capture_stack_trace";
     if (exact({"adjusttokenprivileges"})) return "adjust_privileges";
     if (win({"lookupprivilegevalue", "lookupprivilegename", "lookupprivilegedisplayname"})) return "lookup_privilege";
     if (exact({"openprocesstoken", "openthreadtoken"})) return "open_access_token";
@@ -824,9 +850,82 @@ std::string semanticName(const std::vector<std::string>& apis) {
 
     // --- network ---
     if (win({"urldownloadtofile"})) return "download_file";
-    if (win({"internetreadfile", "internetreadfileex"}) || exact({"winhttpreaddata", "winhttpreaddataex"})) return "http_read";
-    if (win({"httpsendrequest", "httpsendrequestex"}) || exact({"winhttpsendrequest"})) return "http_request";
-    if (win({"internetopen", "internetopenurl", "internetconnect", "httpopenrequest"}) || exact({"winhttpopen", "winhttpopenrequest", "winhttpconnect"})) return "http_connect";
+
+    // Keep the transport stage visible in a guessed name. A WinHTTP BOOL is
+    // status, not the response content; ReceiveResponse/QueryHeaders alone do
+    // not establish a payload read. WinINet can also carry FTP, so its generic
+    // read/write calls acquire HTTP context only beside an HTTP-specific call.
+    const bool requestSend = win({"httpsendrequest", "httpsendrequestex", "httpendrequest"}) ||
+        exact({"winhttpsendrequest"});
+    const bool requestBody = exact({"winhttpwritedata"});
+    const bool requestCreate = win({"httpopenrequest"}) || exact({"winhttpopenrequest"});
+    const bool requestHeaders = win({"httpaddrequestheaders"}) || exact({"winhttpaddrequestheaders"});
+    const bool responseReceive = exact({"winhttpreceiveresponse"});
+    // Query flags may select request headers too; the API spelling does not
+    // establish response direction or an inbound payload.
+    const bool queryHeaders = win({"httpqueryinfo"}) || exact({"winhttpqueryheaders"});
+    const bool httpBodyRead = exact({"winhttpreaddata", "winhttpreaddataex"});
+    const bool internetRead = exact({"internetreadfile"}) || win({"internetreadfileex"});
+    const bool internetWrite = exact({"internetwritefile"});
+    const bool httpContext = requestSend || requestBody || requestCreate || requestHeaders ||
+        responseReceive || queryHeaders || httpBodyRead;
+    const bool responseBody = httpBodyRead || (httpContext && internetRead);
+    const bool sendsBody = requestBody || (httpContext && internetWrite);
+
+    // Exact public C APIs only. Preserve underscores and reject arbitrary
+    // vendor suffixes, mangled C++ methods and invented A/W variants. File JSON
+    // readers/writers are deliberately excluded from HTTP payload candidates.
+    const bool jsonParse = exact({"cjson_parse", "cjson_parsewithlength", "cjson_parsewithopts",
+        "cjson_parsewithlengthopts", "json_loads", "json_loadb", "json_tokener_parse",
+        "json_tokener_parse_ex", "json_tokener_parse_verbose", "yyjson_read", "yyjson_read_opts"});
+    const bool jsonSerialize = exact({"cjson_print", "cjson_printunformatted", "cjson_printbuffered",
+        "cjson_printpreallocated", "json_dumps", "json_dumpb", "json_object_to_json_string",
+        "json_object_to_json_string_ext", "json_object_to_json_string_length", "yyjson_write",
+        "yyjson_write_opts", "yyjson_mut_write", "yyjson_mut_write_opts", "yyjson_val_write",
+        "yyjson_val_write_opts", "yyjson_mut_val_write", "yyjson_mut_val_write_opts"});
+    const bool jsonFileRead = exact({"json_load_file", "json_loadf", "json_loadfd",
+        "json_object_from_file", "json_object_from_fd", "yyjson_read_file", "yyjson_read_fp"});
+    const bool jsonFileWrite = exact({"json_dump_file", "json_dumpf", "json_dumpfd",
+        "json_object_to_file", "json_object_to_file_ext", "json_object_to_fd",
+        "yyjson_write_file", "yyjson_write_fp", "yyjson_mut_write_file", "yyjson_mut_write_fp"});
+
+    // Co-occurring JSON and HTTP APIs are useful navigation hints, but the
+    // naming collector does not prove shared handles/buffers or path ordering.
+    // Retain that uncertainty in the name and require an unsampled small body.
+    const bool compoundScope = !evidence.bodySampled && !evidence.evidenceTruncated &&
+        evidence.instrCount > 0 && evidence.instrCount <= 192 &&
+        evidence.callCount > 0 && evidence.callCount <= 16 &&
+        !jsonFileRead && !jsonFileWrite;
+    if (compoundScope) {
+        const bool jsonRequest = jsonSerialize && (requestSend || sendsBody);
+        const bool jsonResponse = jsonParse && responseBody;
+        if (jsonRequest && jsonResponse) return "json_http_exchange_candidate";
+        if (jsonRequest) return "send_json_http_request_candidate";
+        if (jsonResponse) return "parse_json_http_response_candidate";
+    }
+    if ((requestSend || sendsBody) && (responseBody || responseReceive))
+        return evidence.bodySampled || evidence.evidenceTruncated
+            ? "http_io" : "http_request_response_candidate";
+    if (responseBody) return "read_http_response";
+    if (requestSend) return "send_http_request";
+    if (sendsBody) return "write_http_request_body";
+    if (queryHeaders) return "query_http_headers";
+    if (responseReceive) return "receive_http_response";
+    if (requestCreate) return "build_http_request";
+    if (requestHeaders) return "configure_http_request_headers";
+    if (exact({"winhttpsetcredentials"})) return "set_http_credentials";
+    if (exact({"winhttpconnect"})) return "open_http_connection";
+    if (exact({"winhttpopen"})) return "open_http_session";
+    if (internetRead && internetWrite) return "read_write_internet_data";
+    if (internetRead) return "read_internet_data";
+    if (internetWrite) return "write_internet_data";
+    if (win({"internetopenurl"})) return "open_internet_url";
+    if (win({"internetconnect"})) return "open_internet_connection";
+    if (win({"internetopen"})) return "open_internet_session";
+    // libcurl can transfer non-HTTP protocols too. Options/constants and URL
+    // ownership would be needed before assigning an HTTP-specific operation.
+    if (exact({"curl_easy_perform", "curl_multi_perform", "curl_multi_socket_action"}))
+        return "perform_url_transfer";
     {
         const bool snd = exact({"send", "sendto", "sendmsg", "wsasend", "wsasendto", "wsasendmsg"});
         const bool rcv = exact({"recv", "recvfrom", "recvmsg", "wsarecv", "wsarecvfrom", "wsarecvmsg", "wsarecvex"});
@@ -837,6 +936,28 @@ std::string semanticName(const std::vector<std::string>& apis) {
         if (win({"wsasocket"}) || exact({"socket", "wsastartup", "bind", "listen", "accept", "acceptex", "wsaaccept"}))
             return "socket_setup";
     }
+
+    // JSON processing remains useful when no transport operation is present.
+    // A parser alone is not a validator, and getters do not imply a reply or
+    // an authorization decision. Keep file operations separate from text APIs.
+    if ((jsonParse || jsonFileRead) && (jsonSerialize || jsonFileWrite)) return "process_json";
+    if (jsonFileRead) return "read_json_file";
+    if (jsonFileWrite) return "write_json_file";
+    if (jsonParse) return "parse_json";
+    if (jsonSerialize) return "serialize_json";
+    if (exact({"cjson_additemtoobject", "cjson_additemtoobjectcs", "cjson_additemtoarray",
+            "cjson_addstringtoobject", "cjson_addnumbertoobject", "cjson_addbooltoobject",
+            "cjson_addarraytoobject", "cjson_addobjecttoobject", "json_object_set",
+            "json_object_set_new", "json_array_append", "json_array_append_new",
+            "json_object_object_add", "json_object_object_add_ex", "json_object_array_add"}))
+        return "build_json";
+    // json_object_get is intentionally absent: Jansson uses it for lookup but
+    // json-c uses the same export spelling only to retain a reference.
+    if (exact({"cjson_getobjectitem", "cjson_getobjectitemcasesensitive", "cjson_getarrayitem",
+            "json_array_get", "json_object_object_get",
+            "json_object_object_get_ex", "json_object_array_get_idx", "yyjson_obj_get",
+            "yyjson_obj_getn", "yyjson_arr_get"}))
+        return "read_json_field";
 
     // --- registry ---
     const bool registryRead = win({"regqueryvalue", "regqueryvalueex", "reggetvalue", "regquerymultiplevalues"});
@@ -1985,6 +2106,316 @@ ScalarFunctionEvidence scalarLeafEvidence(const std::vector<Instruction>& body,
     return evidence;
 }
 
+std::string moduleTokenToSnake(std::string_view tok) {
+    std::string out;
+    out.reserve(tok.size() + 4);
+    for (size_t k = 0; k < tok.size(); ++k) {
+        const unsigned char c = (unsigned char)tok[k];
+        const bool up = std::isupper(c) != 0;
+        const bool prevLowerOrDigit = k > 0 && (std::islower((unsigned char)tok[k - 1]) ||
+                                                std::isdigit((unsigned char)tok[k - 1]));
+        const bool nextLower = k + 1 < tok.size() && std::islower((unsigned char)tok[k + 1]);
+        if (up && !out.empty() && out.back() != '_' && (prevLowerOrDigit || nextLower))
+            out.push_back('_');
+        if (std::isalnum(c)) out.push_back((char)std::tolower(c));
+        else if (!out.empty() && out.back() != '_') out.push_back('_');
+    }
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    size_t b = 0;
+    while (b < out.size() && out[b] == '_') ++b;
+    return out.substr(b);
+}
+
+std::string joinBoundedSnakeTokens(const std::vector<std::string>& rawTokens, size_t maxChars = 48) {
+    std::vector<std::string> clean;
+    clean.reserve(rawTokens.size());
+    for (const std::string& raw : rawTokens) {
+        std::string t = moduleTokenToSnake(raw);
+        if (t.empty()) continue;
+        if (!clean.empty() && clean.back() == t) continue;
+        clean.push_back(std::move(t));
+    }
+    if (clean.empty()) return {};
+    std::string out;
+    for (const std::string& t : clean) {
+        const size_t add = out.empty() ? t.size() : t.size() + 1;
+        if (!out.empty() && out.size() + add > maxChars) break;
+        if (!out.empty()) out.push_back('_');
+        out += t;
+    }
+    if (out.size() > maxChars) out.resize(maxChars);
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    if (!out.empty() && std::isdigit((unsigned char)out[0])) out = "fn_" + out;
+    return out;
+}
+
+bool isGenericStdModuleRoot(const std::string& root) {
+    static constexpr const char* kNoiseRoots[] = {
+        "core", "alloc", "std", "fmt", "usize", "isize",
+        "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128",
+        "f32", "f64", "str", "char", "bool", "result", "option", "vec", "slice",
+        "string", "box", "sync", "cell", "ops", "iter", "cmp", "mem", "ptr",
+        "pin", "task", "future", "panicking", "any", "hash", "collections",
+    };
+    for (const char* item : kNoiseRoots)
+        if (root == item) return true;
+    return false;
+}
+
+// Parse a qualified Rust/C++ module or type path ("cheatgear::pages::unreal::target_picker",
+// "unreal::gnames::Searcher") into a concise snake_case identifier. Standard-library
+// and primitive panic fragments ("Option::unwrap", "usize::MAX") are rejected so
+// assertion messages never masquerade as the caller's own symbol.
+bool qualifiedModuleSymbolCandidate(const std::string& raw, std::string& outName) {
+    outName.clear();
+    if (raw.size() < 6 || raw.size() > 140 || raw.find("::") == std::string::npos)
+        return false;
+
+    // Strip balanced `<...>` generic arguments while rejecting general prose/whitespace.
+    std::string stripped;
+    stripped.reserve(raw.size());
+    int angleDepth = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const unsigned char c = (unsigned char)raw[i];
+        if (c == '<') { ++angleDepth; continue; }
+        if (c == '>') {
+            if (angleDepth <= 0) return false;
+            --angleDepth;
+            continue;
+        }
+        if (angleDepth > 0) {
+            if (c < 0x20 || c == 0x7F) return false;
+            continue;
+        }
+        if (std::isspace(c)) return false;
+        stripped.push_back((char)c);
+    }
+    if (angleDepth != 0 || stripped.find("::") == std::string::npos) return false;
+
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos < stripped.size()) {
+        const size_t sep = stripped.find("::", pos);
+        const std::string seg = stripped.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
+        if (seg.empty()) {
+            if (pos == 0 && sep != std::string::npos) { pos = sep + 2; continue; }
+            return false;
+        }
+        if (!(std::isalpha((unsigned char)seg[0]) || seg[0] == '_')) return false;
+        for (unsigned char c : seg)
+            if (!(std::isalnum(c) || c == '_')) return false;
+        parts.push_back(seg);
+        if (sep == std::string::npos) break;
+        pos = sep + 2;
+    }
+    if (parts.size() < 2 || parts.size() > 10) return false;
+
+    const std::string rootSnake = moduleTokenToSnake(parts.front());
+    if (rootSnake.empty() || isGenericStdModuleRoot(rootSnake)) return false;
+
+    auto isStructuralMiddle = [](const std::string& tok) {
+        return tok == "pages" || tok == "src" || tok == "imp" || tok == "internal" ||
+               tok == "detail" || tok == "private" || tok == "mod" || tok == "lib" ||
+               tok == "containers" || tok == "widgets";
+    };
+    std::vector<std::string> chosen;
+    chosen.push_back(parts.front());
+    std::vector<std::string> tail;
+    for (size_t i = 1; i + 1 < parts.size(); ++i) {
+        const std::string s = moduleTokenToSnake(parts[i]);
+        if (!isStructuralMiddle(s)) tail.push_back(parts[i]);
+    }
+    tail.push_back(parts.back());
+    const size_t keepTail = std::min<size_t>(tail.size(), 3);
+    for (size_t i = tail.size() - keepTail; i < tail.size(); ++i)
+        chosen.push_back(tail[i]);
+
+    outName = joinBoundedSnakeTokens(chosen, 52);
+    return outName.size() >= 4 && !isAnonymousSubName(outName);
+}
+
+bool hasSourceCodeExtension(std::string_view path, size_t* stemLenOut = nullptr) {
+    static constexpr std::string_view kExts[] = {
+        ".rs", ".cpp", ".cxx", ".cc", ".c", ".hpp", ".hh", ".h", ".inl", ".go", ".zig"
+    };
+    for (std::string_view ext : kExts) {
+        if (path.size() > ext.size() &&
+            std::equal(ext.rbegin(), ext.rend(), path.rbegin(), [](char a, char b) {
+                return a == (char)std::tolower((unsigned char)b);
+            })) {
+            if (stemLenOut) *stemLenOut = path.size() - ext.size();
+            return true;
+        }
+    }
+    return false;
+}
+
+int sourceLocationTier(std::string_view rawFile) {
+    std::string normPath;
+    normPath.reserve(rawFile.size());
+    for (unsigned char c : rawFile)
+        normPath.push_back(c == '\\' ? '/' : (char)std::tolower(c));
+    if (normPath.find("/rustc/") != std::string::npos ||
+        normPath.rfind("library/", 0) == 0 ||
+        normPath.find("/library/core/") != std::string::npos ||
+        normPath.find("/library/alloc/") != std::string::npos ||
+        normPath.find("/library/std/") != std::string::npos)
+        return 2; // standard library
+    if (normPath.find("/.cargo/") != std::string::npos ||
+        normPath.find("/cargo/registry/") != std::string::npos ||
+        normPath.find("/registry/src/") != std::string::npos ||
+        normPath.find("/vcpkg/") != std::string::npos ||
+        normPath.find("/third_party/") != std::string::npos ||
+        normPath.find("/vendor/") != std::string::npos)
+        return 1; // third-party crate / dependency
+    return 0;     // workspace / application source
+}
+
+std::string stripCargoSemverSuffix(std::string_view seg) {
+    for (size_t i = 1; i + 1 < seg.size(); ++i) {
+        if (seg[i] == '-' && std::isdigit((unsigned char)seg[i + 1]))
+            return std::string(seg.substr(0, i));
+    }
+    return std::string(seg);
+}
+
+std::string formatSourceLocationName(std::string_view rawFile, uint32_t line) {
+    if (rawFile.size() < 5 || rawFile.size() > 260) return {};
+    if (rawFile.find('/') == std::string_view::npos &&
+        rawFile.find('\\') == std::string_view::npos)
+        return {}; // require an actual directory path so bare filenames in prose never match
+    for (unsigned char c : rawFile)
+        if (c < 0x20 || c == 0x7F || c == '"' || c == '\'' || c == '?' || c == '*')
+            return {};
+    size_t dummyStem = 0;
+    if (!hasSourceCodeExtension(rawFile, &dummyStem)) return {};
+
+    std::vector<std::string> segs;
+    std::string cur;
+    for (unsigned char c : rawFile) {
+        if (c == '/' || c == '\\') {
+            if (!cur.empty() && cur != ".") segs.push_back(std::move(cur));
+            cur.clear();
+        } else {
+            cur.push_back((char)c);
+        }
+    }
+    if (!cur.empty()) segs.push_back(std::move(cur));
+    if (segs.empty()) return {};
+
+    size_t fileStemLen = segs.back().size();
+    hasSourceCodeExtension(segs.back(), &fileStemLen);
+    segs.back().resize(fileStemLen);
+    if (segs.back().empty()) return {};
+
+    const int tier = sourceLocationTier(rawFile);
+    std::vector<std::string> tokens;
+    auto pushMeaningfulTail = [&](size_t fromIdx, size_t maxStems) {
+        std::vector<std::string> stems;
+        for (size_t i = fromIdx; i < segs.size(); ++i) {
+            const std::string low = moduleTokenToSnake(segs[i]);
+            if (low.empty() || low == "src" || low == "pages" || low == "platform_impl")
+                continue;
+            if ((low == "mod" || low == "lib" || low == "index") && i + 1 >= segs.size() && !stems.empty())
+                continue;
+            stems.push_back(segs[i]);
+        }
+        if (stems.empty() && !segs.empty()) stems.push_back(segs.back());
+        const size_t takeCount = std::min<size_t>(stems.size(), maxStems);
+        for (size_t i = stems.size() - takeCount; i < stems.size(); ++i)
+            tokens.push_back(stems[i]);
+    };
+
+    if (tier == 2) {
+        tokens.push_back("rust");
+        size_t libIdx = segs.size();
+        for (size_t i = 0; i < segs.size(); ++i) {
+            if (moduleTokenToSnake(segs[i]) == "library" && i + 1 < segs.size()) {
+                libIdx = i + 1;
+                break;
+            }
+        }
+        if (libIdx < segs.size()) {
+            tokens.push_back(segs[libIdx]);
+            pushMeaningfulTail(libIdx + 1, 2);
+        } else {
+            pushMeaningfulTail(0, 2);
+        }
+    } else if (tier == 1) {
+        size_t crateIdx = segs.size();
+        for (size_t i = 0; i < segs.size(); ++i) {
+            const std::string lowSeg = lowerText(segs[i]);
+            if (lowSeg.find("crates.io-") != std::string::npos ||
+                lowSeg.find("github.com-") != std::string::npos)
+                continue; // skip Cargo registry host directory (e.g. index.crates.io-<hash>)
+            for (size_t k = 1; k + 1 < segs[i].size(); ++k) {
+                if (segs[i][k] == '-' && std::isdigit((unsigned char)segs[i][k + 1])) {
+                    crateIdx = i;
+                    break;
+                }
+            }
+            if (crateIdx < segs.size()) break;
+        }
+        if (crateIdx < segs.size()) {
+            tokens.push_back(stripCargoSemverSuffix(segs[crateIdx]));
+            pushMeaningfulTail(crateIdx + 1, 2);
+        } else {
+            pushMeaningfulTail(0, 2);
+        }
+    } else {
+        size_t srcIdx = segs.size();
+        for (size_t i = 0; i < segs.size(); ++i) {
+            if (moduleTokenToSnake(segs[i]) == "src") { srcIdx = i; break; }
+        }
+        if (srcIdx > 0 && srcIdx < segs.size()) {
+            tokens.push_back(stripCargoSemverSuffix(segs[srcIdx - 1]));
+            pushMeaningfulTail(srcIdx + 1, 2);
+        } else {
+            pushMeaningfulTail(0, 3);
+        }
+    }
+
+    std::string base = joinBoundedSnakeTokens(tokens, 46);
+    if (base.size() < 3) return {};
+    if (line > 0) base += "_L" + std::to_string(line);
+    return base;
+}
+
+const char* startupLandmarkName(StartupLandmarkKind kind, const char** reasonOut = nullptr) {
+    const char* name = nullptr;
+    const char* reason = nullptr;
+    switch (kind) {
+    case StartupLandmarkKind::SecurityInitCookie:
+        name = "security_init_cookie";
+        reason = "CRT __security_init_cookie called by image entry stub";
+        break;
+    case StartupLandmarkKind::ScrtCommonMainSeh:
+        name = "scrt_common_main_seh";
+        reason = "MSVC CRT __scrt_common_main_seh dispatched from image entry stub";
+        break;
+    case StartupLandmarkKind::NativeMain:
+        name = "main";
+        reason = "application main() invoked by CRT startup";
+        break;
+    case StartupLandmarkKind::RustMain:
+        name = "rust_main";
+        reason = "Rust application entry passed to std::rt::lang_start";
+        break;
+    case StartupLandmarkKind::RustLangStart:
+        name = "rust_lang_start";
+        reason = "Rust runtime std::rt::lang_start_internal invoked by main()";
+        break;
+    case StartupLandmarkKind::TlsCallback:
+        name = "tls_callback";
+        reason = "PE TLS directory callback entry";
+        break;
+    default:
+        break;
+    }
+    if (reasonOut) *reasonOut = reason;
+    return name;
+}
+
 } // namespace
 
 std::string ToSnakeIdentifier(const std::string& api) {
@@ -2028,6 +2459,15 @@ static GuessedName synthesizeName(const FuncEvidence& e) {
     // described as an image entry point: flat blobs have no such header field.
     if (e.isRawStart) { set("start", "analyst-selected raw image base", NameConfidence::High); return g; }
     if (e.isEntry) { set("start", "image entry point", NameConfidence::High); return g; }
+    if (e.startupLandmark != StartupLandmarkKind::None &&
+        e.startupLandmark != StartupLandmarkKind::TlsCallback) {
+        const char* landmarkReason = nullptr;
+        if (const char* landmark = startupLandmarkName(e.startupLandmark, &landmarkReason);
+            landmark && landmarkReason) {
+            set(landmark, landmarkReason, NameConfidence::High);
+            return g;
+        }
+    }
 
     // 2) Thunk / wrapper that tail-jumps straight to a known import.
     if (e.isThunk && !e.thunkApi.empty()) {
@@ -2091,11 +2531,21 @@ static GuessedName synthesizeName(const FuncEvidence& e) {
         }
 
         // 7) Semantic name from the set of imported APIs it calls.
-        std::string s = semanticName(e.apis);
+        std::string s = semanticName(e);
         if (!s.empty()) {
             std::string r = "calls " + joinApis(e.apis);
             if (e.selfRecursive) r += "; recursive";
-            set(std::move(s), std::move(r));
+            const bool jsonProtocolCandidate = s == "json_http_exchange_candidate" ||
+                s == "send_json_http_request_candidate" || s == "parse_json_http_response_candidate";
+            const bool httpProtocolCandidate = s == "http_request_response_candidate";
+            if (jsonProtocolCandidate)
+                r += "; JSON and HTTP operations co-occur in the bounded function; "
+                     "shared payload, request/response association and runtime execution are unproven";
+            else if (httpProtocolCandidate)
+                r += "; HTTP request and response operations co-occur in the bounded function; "
+                     "shared handles, request/response association and runtime execution are unproven";
+            set(std::move(s), std::move(r), jsonProtocolCandidate || httpProtocolCandidate
+                ? NameConfidence::Low : NameConfidence::Medium);
             return g;
         }
         // 8) Thin wrapper around exactly one notable API.
@@ -2181,6 +2631,62 @@ static GuessedName synthesizeName(const FuncEvidence& e) {
         }
     }
 
+    // 12) Qualified module/type path string ("crate::module::item"). Kept below
+    // API/leaf/embedded-identifier synthesis and explicitly marked low-confidence
+    // because an inlined callee or metadata descriptor can donate the path.
+    for (const std::string& s : e.strings) {
+        std::string modName;
+        if (qualifiedModuleSymbolCandidate(s, modName)) {
+            set(std::move(modName),
+                "references module/type path \"" + s.substr(0, 120) +
+                "\"; caller vs inlined helper ownership remains heuristic",
+                NameConfidence::Low);
+            return g;
+        }
+    }
+
+    // 13) Embedded source location descriptor (e.g. Rust core::panic::Location)
+    // or explicit source-code file path reference.
+    for (const auto& loc : e.sourceLocations) {
+        std::string locName = formatSourceLocationName(loc.file, loc.line);
+        if (!locName.empty()) {
+            std::string basis = loc.file.substr(0, 140);
+            if (loc.line > 0) basis += ":" + std::to_string(loc.line);
+            set(std::move(locName),
+                "references source location " + basis + "; may reflect an inlined callee",
+                NameConfidence::Low);
+            return g;
+        }
+    }
+    for (const std::string& s : e.strings) {
+        std::string_view cleanPath = s;
+        for (std::string_view marker : {"crates/", "/home/", "/Users/", "/rustc/", "library/", "src/"}) {
+            const size_t pos = cleanPath.find(marker);
+            if (pos != std::string_view::npos && pos > 0) {
+                cleanPath = cleanPath.substr(pos);
+                break;
+            }
+        }
+        std::string pathName = formatSourceLocationName(cleanPath, 0);
+        if (!pathName.empty()) {
+            set(std::move(pathName),
+                "references source file \"" + std::string(cleanPath.substr(0, 140)) +
+                "\"; may reflect an inlined callee",
+                NameConfidence::Low);
+            return g;
+        }
+    }
+
+    // 14) PE TLS directory callback entry when no more specific behavior won.
+    if (e.startupLandmark == StartupLandmarkKind::TlsCallback) {
+        const char* landmarkReason = nullptr;
+        if (const char* landmark = startupLandmarkName(e.startupLandmark, &landmarkReason);
+            landmark && landmarkReason) {
+            set(landmark, landmarkReason, NameConfidence::High);
+            return g;
+        }
+    }
+
     return g;   // no confident guess; caller keeps sub_<addr>
 }
 
@@ -2190,7 +2696,9 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
     report.bodySampled = e.bodySampled;
     report.evidenceTruncated = e.evidenceTruncated;
     report.sampledInstructionCount = static_cast<uint32_t>((std::max)(0, e.instrCount));
-    if (g.guessed && e.bodySampled && !e.isEntry && !e.isRawStart &&
+    const bool authoritativeRoot = e.isEntry || e.isRawStart ||
+        e.startupLandmark != StartupLandmarkKind::None;
+    if (g.guessed && e.bodySampled && !authoritativeRoot &&
         !(e.isThunk && !e.thunkApi.empty()))
         report.confidence = NameConfidence::Low;
     for (const auto& observation : e.observations)
@@ -2205,6 +2713,11 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
         };
         if (e.isRawStart) add(NameEvidenceKind::AnalysisRoot, "analyst-selected raw image base");
         else if (e.isEntry) add(NameEvidenceKind::AnalysisRoot, "image entry point");
+        if (e.startupLandmark != StartupLandmarkKind::None) {
+            const char* landmarkReason = nullptr;
+            if (startupLandmarkName(e.startupLandmark, &landmarkReason) && landmarkReason)
+                add(NameEvidenceKind::AnalysisRoot, landmarkReason);
+        }
         if (e.isThunk && !e.thunkApi.empty()) add(NameEvidenceKind::TailCall, e.thunkApi);
         if (!e.bodySampled && (e.retOnly || e.retZero))
             add(NameEvidenceKind::ReturnShape, e.retZero ? "returns zero" : "return-only stub");
@@ -2213,6 +2726,12 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
                 "-bit " + e.scalarFunction.sourceDescription + "; complete scalar leaf operation");
         for (const auto& api : e.apis) add(NameEvidenceKind::ImportCall, api);
         for (const auto& value : e.strings) add(NameEvidenceKind::StringReference, value);
+        for (const auto& loc : e.sourceLocations) {
+            std::string desc = loc.file;
+            if (loc.line > 0) desc += ":" + std::to_string(loc.line);
+            if (loc.column > 0) desc += ":" + std::to_string(loc.column);
+            add(NameEvidenceKind::SourceLocation, std::move(desc));
+        }
         for (const auto& use : e.apiResultUses) {
             if (use.checked) add(NameEvidenceKind::ResultCheck, use.api + " result feeds an equality/zero branch");
             if (use.returned) add(NameEvidenceKind::ResultReturn, use.api +
@@ -2297,6 +2816,169 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         return p;
     };
 
+    // Precompute non-executable mapped data VA ranges and PE CRT/Rust/TLS startup
+    // landmarks without invoking the disassembler so Pass 1/Pass 2 streaming invariants
+    // remain identical.
+    std::vector<std::pair<uint64_t, uint64_t>> nonExecDataRanges;
+    if (bin.loaded() && bin.format() != BinFormat::Raw) {
+        for (const Section& sec : bin.sections()) {
+            const bool isCode = sec.executable || (sec.characteristics & 0x00000020u) != 0;
+            if (isCode) continue;
+            const uint64_t extent = std::max<uint64_t>(sec.virtualSize, sec.rawSize);
+            if (!extent || bin.imageBase() > UINT64_MAX - sec.virtualAddress) continue;
+            const uint64_t sBegin = bin.imageBase() + sec.virtualAddress;
+            const uint64_t sEnd = sBegin > UINT64_MAX - extent ? UINT64_MAX : sBegin + extent;
+            nonExecDataRanges.emplace_back(sBegin, sEnd);
+        }
+    }
+    const auto isNonExecDataVA = [&](uint64_t va) {
+        for (const auto& [lo, hi] : nonExecDataRanges)
+            if (va >= lo && va < hi) return true;
+        return false;
+    };
+    const auto isKnownFunctionStart = [&](uint64_t va) {
+        return std::binary_search(functionStarts.begin(), functionStarts.end(), va);
+    };
+
+    std::unordered_map<uint64_t, StartupLandmarkKind> startupLandmarks;
+    if (bin.loaded() && (bin.format() == BinFormat::PE32 || bin.format() == BinFormat::PE32Plus)) {
+        for (uint64_t cbVA : bin.peTls().callbacks) {
+            if (!startValid || cbVA != startVA)
+                startupLandmarks.try_emplace(cbVA, StartupLandmarkKind::TlsCallback);
+        }
+        if (bin.is64Bit() && startValid && !rawAnalysisStart) {
+            auto relTarget64 = [](const uint8_t* base, size_t dispOff, size_t nextOff,
+                                  uint64_t baseVA, uint64_t& dst) -> bool {
+                int32_t disp = 0;
+                std::memcpy(&disp, base + dispOff, sizeof(disp));
+                const uint64_t nextVA = baseVA + nextOff;
+                if (disp >= 0) {
+                    const uint64_t u = static_cast<uint64_t>(disp);
+                    if (nextVA > UINT64_MAX - u) return false;
+                    dst = nextVA + u;
+                } else {
+                    const uint64_t mag = uint64_t(0) - static_cast<uint64_t>(int64_t(disp));
+                    if (nextVA < mag) return false;
+                    dst = nextVA - mag;
+                }
+                return true;
+            };
+            size_t entryAvail = 0;
+            const uint8_t* ep = bin.ptrFromVA(startVA, entryAvail);
+            size_t lead = 0;
+            while (ep && lead < 8 && lead < entryAvail) {
+                if (ep[lead] == 0x90) { ++lead; continue; }
+                if (lead + 4 <= entryAvail && ep[lead] == 0xF3 && ep[lead + 1] == 0x0F &&
+                    ep[lead + 2] == 0x1E && ep[lead + 3] == 0xFA) {
+                    lead += 4;
+                    continue;
+                }
+                break;
+            }
+            uint64_t cookieVA = 0, scrtVA = 0;
+            if (ep && entryAvail >= lead + 18 &&
+                ep[lead] == 0x48 && ep[lead + 1] == 0x83 && ep[lead + 2] == 0xEC && ep[lead + 3] == 0x28 &&
+                ep[lead + 4] == 0xE8 &&
+                ep[lead + 9] == 0x48 && ep[lead + 10] == 0x83 && ep[lead + 11] == 0xC4 && ep[lead + 12] == 0x28 &&
+                ep[lead + 13] == 0xE9) {
+                relTarget64(ep, lead + 5, lead + 9, startVA, cookieVA);
+                relTarget64(ep, lead + 14, lead + 18, startVA, scrtVA);
+            } else if (ep && entryAvail >= lead + 14 &&
+                       ep[lead] == 0x48 && ep[lead + 1] == 0x83 && ep[lead + 2] == 0xEC && ep[lead + 3] == 0x28 &&
+                       ep[lead + 4] == 0xE8 && ep[lead + 9] == 0xE8) {
+                relTarget64(ep, lead + 5, lead + 9, startVA, cookieVA);
+                relTarget64(ep, lead + 10, lead + 14, startVA, scrtVA);
+            }
+            if (cookieVA && scrtVA && cookieVA != startVA && scrtVA != startVA && cookieVA != scrtVA) {
+                if (isKnownFunctionStart(cookieVA))
+                    startupLandmarks[cookieVA] = StartupLandmarkKind::SecurityInitCookie;
+                if (isKnownFunctionStart(scrtVA))
+                    startupLandmarks[scrtVA] = StartupLandmarkKind::ScrtCommonMainSeh;
+
+                size_t scrtAvail = 0;
+                const uint8_t* sp = bin.ptrFromVA(scrtVA, scrtAvail);
+                const size_t scrtSpan = std::min<size_t>(scrtAvail, 1024);
+                uint64_t mainVA = 0;
+                bool mainAmbiguous = false;
+                for (size_t off = 32; sp && off + 36 <= scrtSpan; ++off) {
+                    if (sp[off] != 0xE8 ||
+                        sp[off + 5] != 0x48 || sp[off + 6] != 0x8B || sp[off + 7] != 0xF8 ||
+                        sp[off + 8] != 0xE8 ||
+                        sp[off + 13] != 0x48 || sp[off + 14] != 0x8B || sp[off + 15] != 0x18 ||
+                        sp[off + 16] != 0xE8 ||
+                        sp[off + 21] != 0x4C || sp[off + 22] != 0x8B || sp[off + 23] != 0xC7 ||
+                        sp[off + 24] != 0x48 || sp[off + 25] != 0x8B || sp[off + 26] != 0xD3 ||
+                        sp[off + 27] != 0x8B || sp[off + 28] != 0x08 ||
+                        sp[off + 29] != 0xE8)
+                        continue;
+                    const bool savesInt =
+                        (sp[off + 34] == 0x8B && sp[off + 35] == 0xD8) ||
+                        (off + 37 <= scrtSpan && sp[off + 34] == 0x48 &&
+                         sp[off + 35] != 0x00 && sp[off + 35] == 0x63 && sp[off + 36] == 0xD8);
+                    if (!savesInt) continue;
+                    uint64_t candMain = 0;
+                    size_t candAvail = 0;
+                    if (!relTarget64(sp, off + 30, off + 34, scrtVA, candMain) ||
+                        candMain == scrtVA || !bin.ptrFromVA(candMain, candAvail) || candAvail < 16)
+                        continue;
+                    if (mainVA && mainVA != candMain) { mainAmbiguous = true; break; }
+                    mainVA = candMain;
+                }
+                if (mainVA && !mainAmbiguous) {
+                    if (isKnownFunctionStart(mainVA))
+                        startupLandmarks[mainVA] = StartupLandmarkKind::NativeMain;
+                    size_t mainAvail = 0;
+                    const uint8_t* mp = bin.ptrFromVA(mainVA, mainAvail);
+                    size_t mainSpan = std::min<size_t>(mainAvail, 96);
+                    const auto nextAfterMain = std::upper_bound(
+                        functionStarts.begin(), functionStarts.end(), mainVA);
+                    if (nextAfterMain != functionStarts.end())
+                        mainSpan = static_cast<size_t>(std::min<uint64_t>(mainSpan, *nextAfterMain - mainVA));
+
+                    const bool movR9Rdx = mp && mainSpan >= 27 &&
+                        ((mp[4] == 0x4C && mp[5] == 0x8B && mp[6] == 0xCA) ||
+                         (mp[4] == 0x49 && mp[5] == 0x89 && mp[6] == 0xD1));
+                    const bool movR8Rdx = mp && mainSpan >= 27 &&
+                        ((mp[4] == 0x4C && mp[5] == 0x8B && mp[6] == 0xC2) ||
+                         (mp[4] == 0x49 && mp[5] == 0x89 && mp[6] == 0xD0));
+
+                    uint64_t rustMainVA = 0, langStartVA = 0;
+                    if (movR9Rdx &&
+                        mp[0] == 0x48 && mp[1] == 0x83 && mp[2] == 0xEC &&
+                        mp[7] == 0x4C && mp[8] == 0x63 && mp[9] == 0xC1 &&
+                        mp[10] == 0x48 && mp[11] == 0x8D && mp[12] == 0x05 &&
+                        relTarget64(mp, 13, 17, mainVA, rustMainVA)) {
+                        const uint8_t frameImm = mp[3];
+                        for (size_t k = 17; k + 10 <= mainSpan; ++k) {
+                            if (mp[k] == 0xE8 &&
+                                mp[k + 5] == 0x48 && mp[k + 6] == 0x83 &&
+                                mp[k + 7] == 0xC4 && mp[k + 8] == frameImm && mp[k + 9] == 0xC3) {
+                                relTarget64(mp, k + 1, k + 5, mainVA, langStartVA);
+                                break;
+                            }
+                        }
+                    } else if (movR8Rdx &&
+                               mp[0] == 0x48 && mp[1] == 0x83 && mp[2] == 0xEC &&
+                               mp[7] == 0x48 && mp[8] == 0x63 && mp[9] == 0xD1 &&
+                               mp[10] == 0x48 && mp[11] == 0x8D && mp[12] == 0x0D &&
+                               mp[17] == 0xE8 &&
+                               mp[22] == 0x48 && mp[23] == 0x83 && mp[24] == 0xC4 &&
+                               mp[25] == mp[3] && mp[26] == 0xC3) {
+                        relTarget64(mp, 13, 17, mainVA, rustMainVA);
+                        relTarget64(mp, 18, 22, mainVA, langStartVA);
+                    }
+                    if (rustMainVA && langStartVA &&
+                        rustMainVA != mainVA && langStartVA != mainVA && rustMainVA != langStartVA) {
+                        if (isKnownFunctionStart(rustMainVA))
+                            startupLandmarks[rustMainVA] = StartupLandmarkKind::RustMain;
+                        if (isKnownFunctionStart(langStartVA))
+                            startupLandmarks[langStartVA] = StartupLandmarkKind::RustLangStart;
+                    }
+                }
+            }
+        }
+    }
+
     // ---- Pass 1: detect thunks so calls *to* a thunk resolve to its API. ----
     struct ThunkInfo {
         bool isThunk = false;
@@ -2375,6 +3057,103 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
     // Richer IR work is optional, locally grounded and bounded across the whole
     // naming pass. Ordinary functions keep the existing cheap streaming path.
     size_t behaviorFunctions = 0;
+    struct DeferredSpecificityCandidate {
+        size_t funcIndex = 0;
+        FuncEvidence evidence;
+    };
+    std::vector<DeferredSpecificityCandidate> deferredSpecificity;
+    std::unordered_map<std::string, uint32_t> locationDocFreq;
+    std::unordered_map<std::string, uint32_t> moduleDocFreq;
+    auto locationFreqKey = [](const SourceLocationEvidence& loc) {
+        return nameKey(loc.file) + ":" + std::to_string(loc.line);
+    };
+
+    const auto readPrintableSlice = [&](uint64_t ptrVA, uint64_t len, std::string& outSlice) -> bool {
+        outSlice.clear();
+        if (len < 4 || len > 260 || !isNonExecDataVA(ptrVA)) return false;
+        size_t avail = 0;
+        const uint8_t* bytes = bin.ptrFromVA(ptrVA, avail);
+        if (!bytes || avail < len) return false;
+        const size_t n = static_cast<size_t>(len);
+        for (size_t k = 0; k < n; ++k) {
+            const unsigned char c = bytes[k];
+            if (c < 0x20 || c == 0x7F) return false;
+        }
+        outSlice.assign(reinterpret_cast<const char*>(bytes), n);
+        return true;
+    };
+
+    const auto tryReadSourceLocationAt = [&](uint64_t descVA, uint64_t instrVA,
+                                             SourceLocationEvidence& outLoc) -> bool {
+        if (!isNonExecDataVA(descVA)) return false;
+        size_t avail = 0;
+        const uint8_t* bytes = bin.ptrFromVA(descVA, avail);
+        if (!bytes) return false;
+        uint64_t strPtr = 0, strLen = 0;
+        uint32_t line = 0, col = 0;
+        if (bin.is64Bit()) {
+            if (avail < 24) return false;
+            std::memcpy(&strPtr, bytes + 0, 8);
+            std::memcpy(&strLen, bytes + 8, 8);
+            std::memcpy(&line, bytes + 16, 4);
+            std::memcpy(&col, bytes + 20, 4);
+        } else {
+            if (avail < 16) return false;
+            uint32_t ptr32 = 0, len32 = 0;
+            std::memcpy(&ptr32, bytes + 0, 4);
+            std::memcpy(&len32, bytes + 4, 4);
+            std::memcpy(&line, bytes + 8, 4);
+            std::memcpy(&col, bytes + 12, 4);
+            strPtr = ptr32;
+            strLen = len32;
+        }
+        if (line < 1 || line > 500000 || col < 1 || col > 10000) return false;
+        std::string fileSlice;
+        if (!readPrintableSlice(strPtr, strLen, fileSlice) ||
+            !hasSourceCodeExtension(fileSlice) ||
+            (fileSlice.find('/') == std::string::npos && fileSlice.find('\\') == std::string::npos))
+            return false;
+        outLoc = { std::move(fileSlice), line, col, instrVA, descVA };
+        return true;
+    };
+
+    const auto tryReadFatStrDescriptorAt = [&](uint64_t descVA, std::string& outSlice,
+                                               uint64_t& outPtrVA) -> bool {
+        outSlice.clear();
+        outPtrVA = 0;
+        if (!isNonExecDataVA(descVA)) return false;
+        size_t avail = 0;
+        const uint8_t* bytes = bin.ptrFromVA(descVA, avail);
+        if (!bytes) return false;
+        const size_t ptrSize = bin.is64Bit() ? 8u : 4u;
+        for (size_t field = 0; field < 3; ++field) {
+            const size_t off = field * ptrSize;
+            if (avail < off + 2 * ptrSize) break;
+            uint64_t strPtr = 0, strLen = 0;
+            if (bin.is64Bit()) {
+                std::memcpy(&strPtr, bytes + off, 8);
+                std::memcpy(&strLen, bytes + off + 8, 8);
+            } else {
+                uint32_t p32 = 0, l32 = 0;
+                std::memcpy(&p32, bytes + off, 4);
+                std::memcpy(&l32, bytes + off + 4, 4);
+                strPtr = p32;
+                strLen = l32;
+            }
+            if (strLen < 6 || strLen > 160) continue;
+            std::string candidate;
+            if (!readPrintableSlice(strPtr, strLen, candidate)) continue;
+            std::string modDummy;
+            if (qualifiedModuleSymbolCandidate(candidate, modDummy) ||
+                !formatSourceLocationName(candidate, 0).empty() ||
+                !identifierString({candidate}).empty()) {
+                outSlice = std::move(candidate);
+                outPtrVA = strPtr;
+                return true;
+            }
+        }
+        return false;
+    };
 
     for (size_t i = 0; i < funcs.size(); ++i) {
         if (stopped()) return {};
@@ -2390,6 +3169,12 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
             observeName(e, NameEvidenceKind::AnalysisRoot,
                 rawAnalysisStart ? "analyst-selected raw image base" : "image entry point",
                 f.address, true);
+        if (auto lm = startupLandmarks.find(f.address); lm != startupLandmarks.end()) {
+            e.startupLandmark = lm->second;
+            const char* lmReason = nullptr;
+            if (startupLandmarkName(lm->second, &lmReason) && lmReason)
+                observeName(e, NameEvidenceKind::AnalysisRoot, lmReason, f.address, true);
+        }
         if (auto it = thunks.find(f.address); it != thunks.end()) {
             e.isThunk  = it->second.isThunk;
             e.thunkApi = it->second.api;
@@ -2554,10 +3339,57 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                 e.connectivityResultReturned = e.connectivityResultReturned || returned;
             }
         };
-        std::unordered_set<std::string> apiSeen, strSeen;
+        std::unordered_set<std::string> apiSeen, strSeen, locSeen, modFreqSeen;
         std::vector<std::pair<uint64_t, std::string>> actionStrings;
+        auto findPairedSliceLength = [&](size_t atIdx, const std::string& rawStr) -> size_t {
+            if (rawStr.size() <= 8) return 0;
+            auto tryCandidateLen = [&](uint64_t imm) -> bool {
+                if (imm < 4 || imm > 240 || imm >= rawStr.size()) return false;
+                const size_t n = static_cast<size_t>(imm);
+                if ((static_cast<unsigned char>(rawStr[n]) & 0xC0u) == 0x80u) return false;
+                const std::string prefix = rawStr.substr(0, n);
+                const std::string_view rest(rawStr.data() + n, rawStr.size() - n);
+                std::string modPrefix, modFull;
+                if (qualifiedModuleSymbolCandidate(prefix, modPrefix) &&
+                    !qualifiedModuleSymbolCandidate(rawStr, modFull))
+                    return true;
+                if (hasSourceCodeExtension(prefix) && !hasSourceCodeExtension(rawStr))
+                    return true;
+                if (!identifierString({prefix}).empty() && identifierString({rawStr}).empty())
+                    return true;
+                if (identifierString({rawStr}).empty() &&
+                    (rest.starts_with("crates/") || rest.starts_with("/rustc/") ||
+                     rest.starts_with("src/") || rest.starts_with("library/")))
+                    return true;
+                return false;
+            };
+            const size_t lo = atIdx > 3 ? atIdx - 3 : 0;
+            const size_t hi = std::min<size_t>(insns.size() - 1, atIdx + 3);
+            for (size_t k = lo; k <= hi; ++k) {
+                if (k == atIdx) continue;
+                bool crossedBoundary = false;
+                const size_t stepLo = std::min(k, atIdx), stepHi = std::max(k, atIdx);
+                for (size_t sIdx = stepLo; sIdx < stepHi; ++sIdx) {
+                    if (InstructionIsCall(insns[sIdx]) || InstructionEndsBlock(insns[sIdx]) ||
+                        leaders.count(insns[sIdx + 1].address)) {
+                        crossedBoundary = true;
+                        break;
+                    }
+                }
+                if (crossedBoundary) continue;
+                if (nameKey(insns[k].mnemonic) != "mov" || insns[k].typedOperands.size() != 2)
+                    continue;
+                const TypedOperand& srcOp = insns[k].typedOperands[1];
+                if (srcOp.kind == OperandKind::Immediate && !srcOp.pcRelative &&
+                    tryCandidateLen(srcOp.immediate))
+                    return static_cast<size_t>(srcOp.immediate);
+            }
+            return 0;
+        };
+
         uint64_t previousEnd = f.address;
-        for (const auto& in : insns) {
+        for (size_t insnIdx = 0; insnIdx < insns.size(); ++insnIdx) {
+            const auto& in = insns[insnIdx];
             if ((e.instrCount & 0x3Fu) == 0 && stopped()) return {};
             ++e.instrCount;
             // Linear adjacency is insufficient at a merge: another predecessor
@@ -2677,18 +3509,55 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                     clearResultFlow();
                 }
 
-                // String reference?
+                // String or read-only metadata descriptor reference?
                 uint64_t d = 0;
-                bool hasDataRef = TryGetInstrDataRef(in, d);
+                const bool directDataRef = TryGetInstrDataRef(in, d);
+                bool hasDataRef = directDataRef;
                 if (!hasDataRef) hasDataRef = TryGetInstrImmRef(in, d); // x86-32 offset string, VA 0 valid
-                if (hasDataRef && stringRefFor) {
-                    std::string s = stringRefFor(d);
+                if (hasDataRef) {
+                    std::string s = stringRefFor ? stringRefFor(d) : std::string();
+                    if (!s.empty()) {
+                        if (const size_t sliceLen = findPairedSliceLength(insnIdx, s))
+                            s.resize(sliceLen);
+                    }
                     if (!s.empty() && s.size() <= 2048 && actionStrings.size() < 64)
                         actionStrings.emplace_back(in.address, s);
                     if (!s.empty() && strSeen.insert(s).second) {
                         observeName(e, NameEvidenceKind::StringReference, s, in.address, true, d, true);
                         if (e.strings.size() < 32) e.strings.push_back(s);
                         else e.evidenceTruncated = true;
+                        std::string modName;
+                        if (qualifiedModuleSymbolCandidate(s, modName) &&
+                            modFreqSeen.insert(nameKey(modName)).second)
+                            ++moduleDocFreq[nameKey(modName)];
+                    }
+                    if (directDataRef && !nonExecDataRanges.empty()) {
+                        SourceLocationEvidence loc;
+                        if (tryReadSourceLocationAt(d, in.address, loc)) {
+                            const std::string key = locationFreqKey(loc);
+                            if (locSeen.insert(key).second) {
+                                ++locationDocFreq[key];
+                                observeName(e, NameEvidenceKind::SourceLocation,
+                                    loc.file + ":" + std::to_string(loc.line) + ":" + std::to_string(loc.column),
+                                    in.address, true, d, true, NameConfidence::Medium);
+                                if (e.sourceLocations.size() < 16) e.sourceLocations.push_back(std::move(loc));
+                                else e.evidenceTruncated = true;
+                            }
+                        } else if (s.empty()) {
+                            std::string fatStr;
+                            uint64_t fatPtr = 0;
+                            if (tryReadFatStrDescriptorAt(d, fatStr, fatPtr) &&
+                                strSeen.insert(fatStr).second) {
+                                observeName(e, NameEvidenceKind::StringReference, fatStr,
+                                    in.address, true, fatPtr, true);
+                                if (e.strings.size() < 32) e.strings.push_back(fatStr);
+                                else e.evidenceTruncated = true;
+                                std::string modName;
+                                if (qualifiedModuleSymbolCandidate(fatStr, modName) &&
+                                    modFreqSeen.insert(nameKey(modName)).second)
+                                    ++moduleDocFreq[nameKey(modName)];
+                            }
+                        }
                     }
                 }
                 if (zeroesAccumulator(in)) accKnownZero = true;
@@ -2793,9 +3662,55 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
 
         GuessedName g = GuessFromEvidence(e);
         if (!g.guessed) { out[i].evidence = std::move(g.evidence); continue; }
-        if (e.bodySampled && !(e.isThunk && !e.thunkApi.empty()) && !e.isEntry && !e.isRawStart)
+        const bool needsModuleRank = g.reason.starts_with("references module/type path ") &&
+                                     modFreqSeen.size() > 1;
+        const bool needsLocationRank = g.reason.starts_with("references source location ") &&
+                                       e.sourceLocations.size() > 1;
+        const bool authoritativeRoot = e.isEntry || e.isRawStart ||
+                                       e.startupLandmark != StartupLandmarkKind::None;
+        if (e.bodySampled && !(e.isThunk && !e.thunkApi.empty()) && !authoritativeRoot)
             g.reason += "; bounded body sample; remaining instructions not inspected";
         synthesized[i] = std::move(g);
+        if (needsModuleRank || needsLocationRank)
+            deferredSpecificity.push_back({ i, std::move(e) });
+    }
+
+    // Re-rank functions that referenced multiple module paths or source locations
+    // so workspace-specific sites beat generic inlined helpers (e.g. page.rs:48).
+    for (auto& item : deferredSpecificity) {
+        if (stopped()) return {};
+        FuncEvidence& ev = item.evidence;
+        if (ev.sourceLocations.size() > 1) {
+            std::stable_sort(ev.sourceLocations.begin(), ev.sourceLocations.end(),
+                [&](const SourceLocationEvidence& a, const SourceLocationEvidence& b) {
+                    const int tierA = sourceLocationTier(a.file);
+                    const int tierB = sourceLocationTier(b.file);
+                    if (tierA != tierB) return tierA < tierB;
+                    const uint32_t freqA = locationDocFreq[locationFreqKey(a)];
+                    const uint32_t freqB = locationDocFreq[locationFreqKey(b)];
+                    return freqA < freqB;
+                });
+        }
+        if (ev.strings.size() > 1) {
+            std::stable_sort(ev.strings.begin(), ev.strings.end(),
+                [&](const std::string& a, const std::string& b) {
+                    std::string modA, modB;
+                    const bool okA = qualifiedModuleSymbolCandidate(a, modA);
+                    const bool okB = qualifiedModuleSymbolCandidate(b, modB);
+                    if (okA != okB) return okA > okB;
+                    if (!okA) return false;
+                    const uint32_t freqA = moduleDocFreq[nameKey(modA)];
+                    const uint32_t freqB = moduleDocFreq[nameKey(modB)];
+                    return freqA < freqB;
+                });
+        }
+        GuessedName g = GuessFromEvidence(ev);
+        if (!g.guessed) continue;
+        const bool authoritativeRoot = ev.isEntry || ev.isRawStart ||
+                                       ev.startupLandmark != StartupLandmarkKind::None;
+        if (ev.bodySampled && !(ev.isThunk && !ev.thunkApi.empty()) && !authoritativeRoot)
+            g.reason += "; bounded body sample; remaining instructions not inspected";
+        synthesized[item.funcIndex] = std::move(g);
     }
 
     // Reserve every current name, including anonymous names that will remain

@@ -25,19 +25,37 @@ enum class RdtscInterception : uint8_t {
 // Every switch is deliberately false/off by default.  The policy is captured at
 // attach/launch time so a session cannot become half-concealed while it is running.
 struct AntiDebugPolicy {
-    bool normalizePeb = false;               // PEB NtGlobalFlag; BeingDebugged remains unchanged for controls
+    bool normalizePeb = false;               // PEB NtGlobalFlag normalization
+    bool hideBeingDebugged = false;          // PEB BeingDebugged = 0 (with wake-mediated Pause/Detach)
     bool normalizeProcessHeap = false;       // process-heap Flags + ForceFlags
     bool hideProcessDebugQueries = false;    // NtQueryInformationProcess debug classes
     bool hideKernelDebuggerQuery = false;    // NtQuerySystemInformation class 35
-    bool acceptThreadHideRequests = false;    // Nt[Query/Set]InformationThread class 17
-    bool neutralizeInvalidHandleClose = false;// NtClose invalid-handle probe
-    bool maskDebugRegisters = false;          // NtGet/SetContextThread mediation
-    bool syntheticClock = false;              // NtQueryPerformanceCounter/SystemTime
+    bool acceptThreadHideRequests = false;   // Nt[Query/Set]InformationThread class 17
+    bool neutralizeInvalidHandleClose = false;// NtClose + direct-syscall invalid-handle probe
+    bool maskDebugRegisters = false;         // NtGet/SetContextThread mediation
+    bool hardwareEntryBreakpoint = false;    // byte-clean DR execute entry breakpoint for packed stubs
+    bool preserveCodeIntegrity = false;      // skip all INT3 code patches in ntdll/images (VMProtect/Themida CRC safe)
+    bool byteCleanNtdllDrHooks = false;      // byte-clean DR0-DR3 traps on ntdll NtQueryInformationProcess/GetContext/SetThread/SystemInfo (0xCC-free)
+    bool interceptDirectSyscalls = false;    // byte-clean NX-only page guard + DR0-DR3 promotion for direct x64 0F 05 syscalls
+    std::vector<uint64_t> pinnedDirectSyscallRvas; // up to 3 main-image RVAs armed directly on DR0-DR3 (0 page faults, survives VirtualProtect)
+    bool syntheticClock = false;             // NtQueryPerformanceCounter/SystemTime
     RdtscInterception rdtsc = RdtscInterception::Off;
 
     bool enabled() const;
     bool requiresNtdllHooks() const;
+    bool mediatesCalls() const;
+    bool usesDirectSyscallMediation() const;
 };
+
+// Protector-safe default: conceals PEB BeingDebugged/NtGlobalFlag, heap flags,
+// hardware entry BP, first-chance invalid-handle exceptions, and byte-clean
+// direct-syscall interception (NX-only pages + DR0-DR3 promotion) WITHOUT
+// writing any 0xCC patches into ntdll.dll or target code (VMProtect/Themida safe).
+AntiDebugPolicy RecommendedAntiDebugPolicy();
+
+// Full user-mode API hook preset: adds INT3 traps on ntdll query/thread/context/clock
+// exports for targets that do not hash ntdll.dll in memory.
+AntiDebugPolicy ApiHookAntiDebugPolicy();
 
 enum class AntiDebugCall : uint8_t {
     NtQueryInformationProcess,
@@ -47,6 +65,8 @@ enum class AntiDebugCall : uint8_t {
     NtClose,
     NtGetContextThread,
     NtSetContextThread,
+    NtContinue,
+    NtQueryObject,
     NtQueryPerformanceCounter,
     NtQuerySystemTime,
 };
@@ -147,6 +167,74 @@ private:
     std::vector<PendingAntiDebugRearm> pending_;
 };
 
+// Pure helpers for byte-clean x64 direct-syscall (`0F 05`) interception via
+// NX-only page demotion (data reads/writes run at native speed with 0 faults)
+// paired with DR0-DR3 hardware execute breakpoint promotion.
+bool IsExecutablePageProtect(uint32_t protect) noexcept;
+uint32_t StripExecutePageProtect(uint32_t protect) noexcept;
+std::optional<uint32_t> ParseX64NtdllSyscallNumber(const uint8_t* bytes, size_t len) noexcept;
+std::optional<size_t> FindX64NtdllSyscallOffset(const uint8_t* bytes, size_t len) noexcept;
+bool LooksLikeDirectSyscallFollowBytes(const uint8_t* afterSyscall, size_t len) noexcept;
+std::vector<uint64_t> FindDirectSyscallCandidates(uint64_t baseVa,
+                                                  const uint8_t* bytes,
+                                                  size_t len,
+                                                  size_t maxCandidates = 4096);
+
+// Zero TotalNumberOfObjects/Handles and HighWaterNumberOfObjects/Handles for any
+// "DebugObject" entry inside an x64 NtQueryObject(ObjectType[s]Information) buffer.
+// Returns the number of DebugObject entries scrubbed in-place.
+size_t ScrubX64DebugObjectTypesBuffer(uint8_t* buffer, size_t bytesWritten, uint32_t infoClass) noexcept;
+
+inline constexpr uint32_t kDirectSyscallSpeculativePromoteFaults = 8;
+inline constexpr uint32_t kDirectSyscallHotPagePruneFaults = 64;
+inline constexpr size_t   kDirectSyscallMaxGuardedPages = 512;
+inline constexpr size_t   kDirectSyscallMaxDrSlots = 4;
+inline constexpr size_t   kDirectSyscallMaxSpeculativeDrSlots = 2;
+inline constexpr size_t   kDirectSyscallRecentEventCap = 16;
+
+// Parse comma/space/semicolon-separated hex RVAs (optional "0x", "main+", or "+"
+// prefix), deduplicated and capped at kDirectSyscallMaxDrSlots.
+bool ParsePinnedDirectSyscallRvas(std::string_view text,
+                                  std::vector<uint64_t>& out,
+                                  std::string* error = nullptr);
+std::string FormatPinnedDirectSyscallRvas(const std::vector<uint64_t>& rvas);
+
+struct DirectSyscallEventSummary {
+    uint64_t va = 0;
+    uint64_t rva = 0;
+    uint32_t ssn = 0;
+    uint32_t infoClass = 0;
+    std::string callName;
+    std::string reason;
+    bool concealed = false;
+    bool viaDr = false;
+    uint64_t count = 1;
+};
+
+struct PendingNxPageRearm {
+    uint32_t tid = 0;
+    uint64_t pageBase = 0;
+    uint64_t ownerImageBase = 0;
+};
+
+// Multi-thread lease tracker for temporarily-executable NX direct-syscall pages.
+// While any thread holds a lease on `pageBase`, the page stays executable; the
+// last thread to finish its single-step owns re-stripping EXECUTE.
+class NxPageRearmState {
+public:
+    bool begin(uint32_t tid, uint64_t pageBase, uint64_t ownerImageBase) noexcept;
+    const PendingNxPageRearm* find(uint32_t tid) const noexcept;
+    bool hasPage(uint64_t pageBase) const noexcept;
+    std::optional<PendingNxPageRearm> take(uint32_t tid) noexcept;
+    std::optional<PendingNxPageRearm> takeOwner(uint64_t ownerImageBase) noexcept;
+    std::optional<PendingNxPageRearm> takeAny() noexcept;
+    size_t size() const { return pending_.size(); }
+    void clear() { pending_.clear(); }
+
+private:
+    std::vector<PendingNxPageRearm> pending_;
+};
+
 struct SyntheticClockConfig {
     uint64_t qpcStart = 10'000'000;
     uint64_t qpcFrequency = 10'000'000;       // 10 MHz
@@ -212,6 +300,21 @@ struct AntiDebugSessionStats {
     bool rdtscDiscoveryBudgetExhausted = false;
     uint64_t rdtscDiscoveryBudgetTotal = 0;
     uint64_t rdtscDiscoveryBudgetRemaining = 0;
+    uint64_t directSyscallCandidateSites = 0;
+    uint64_t directSyscallPagesArmed = 0;
+    uint64_t directSyscallPinnedArmed = 0;
+    uint64_t directSyscallNtdllDrsArmed = 0;
+    uint64_t directSyscallNxExecFaults = 0;
+    uint64_t directSyscallNonSyscallFaults = 0;
+    uint64_t directSyscallDrHits = 0;
+    uint64_t directSyscallDrPromotions = 0;
+    uint64_t directSyscallPagesRetired = 0;
+    uint64_t directSyscallPagesPruned = 0;
+    uint64_t directSyscallsObserved = 0;
+    uint64_t directSyscallsConcealed = 0;
+    uint64_t exceptionContextsMasked = 0;
+    uint64_t debugObjectQueriesScrubbed = 0;
+    std::vector<DirectSyscallEventSummary> recentDirectSyscalls;
     std::vector<std::string> warnings;
     uint64_t warningsDropped = 0;       // distinct warnings rejected by the cap
     uint64_t warningsDeduplicated = 0;  // repeated warning occurrences suppressed
@@ -220,5 +323,8 @@ struct AntiDebugSessionStats {
 inline constexpr size_t kAntiDebugWarningCap = 32;
 bool AddAntiDebugWarning(AntiDebugSessionStats& stats, std::string warning,
                          size_t cap = kAntiDebugWarningCap);
+void RecordDirectSyscallEvent(AntiDebugSessionStats& stats,
+                              DirectSyscallEventSummary event,
+                              size_t cap = kDirectSyscallRecentEventCap);
 
 } // namespace ds

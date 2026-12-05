@@ -1,4 +1,5 @@
 #include "StaticUnpack.h"
+#include "UpxUnpack.h"
 
 #include <algorithm>
 #include <array>
@@ -265,6 +266,16 @@ bool vmpName(const std::string& name) {
     for (unsigned char c : name) lower.push_back(static_cast<char>(std::tolower(c)));
     return lower == ".vmp0" || lower == ".vmp1" || lower == ".vmp2" ||
            lower.find("vmp") != std::string::npos;
+}
+
+bool isStandardPeSectionName(const std::string& name) {
+    std::string lower;
+    lower.reserve(name.size());
+    for (unsigned char c : name) lower.push_back(static_cast<char>(std::tolower(c)));
+    return lower == ".text" || lower == "code" || lower == ".rdata" || lower == ".data" ||
+           lower == ".pdata" || lower == ".xdata" || lower == ".idata" || lower == ".edata" ||
+           lower == ".rsrc" || lower == ".reloc" || lower == ".tls" || lower == ".bss" ||
+           lower == ".gfids" || lower == ".00cfg" || lower == ".crt";
 }
 
 void initializeEntryAssessment(const PeView& pe, StaticUnpackResult& result) {
@@ -743,7 +754,20 @@ std::optional<TableCandidate> recoverPackerInfo(const std::vector<uint8_t>& inpu
     if (tableBytes > input.size() || input.size() - tableBytes < 8) return std::nullopt;
 
     bool packerSection = false;
-    for (const auto& section : pe.sections) packerSection = packerSection || vmpName(section.name);
+    bool hasNonStandardRawSection = false;
+    for (const auto& section : pe.sections) {
+        packerSection = packerSection || vmpName(section.name);
+        if (section.rawSize > 0 && !isStandardPeSectionName(section.name))
+            hasNonStandardRawSection = true;
+    }
+    bool hasStandardVirtualTarget = false;
+    for (const auto* target : targets) {
+        if (target && isStandardPeSectionName(target->name)) {
+            hasStandardVirtualTarget = true;
+            break;
+        }
+    }
+    const bool renamedPackerLayout = !packerSection && hasStandardVirtualTarget && hasNonStandardRawSection;
     std::optional<TableCandidate> best;
     const uint64_t last = input.size() - tableBytes;
     for (uint64_t offset = 8; offset <= last; ++offset) {
@@ -788,7 +812,8 @@ std::optional<TableCandidate> recoverPackerInfo(const std::vector<uint8_t>& inpu
             std::copy_n(input.data() + propertiesRaw, 5, candidate.properties.begin());
             candidate.validProperties = true;
             candidate.propertiesOffset = propertiesRaw;
-            candidate.confidence = 0.82f + (packerSection ? 0.12f : 0.0f) +
+            candidate.confidence = 0.82f +
+                (packerSection ? 0.12f : (renamedPackerLayout ? 0.10f : 0.0f)) +
                 (targets.size() > 1 ? 0.04f : 0.0f);
             for (size_t i = 0; i < candidate.blocks.size(); ++i) {
                 auto& block = candidate.blocks[i];
@@ -1029,8 +1054,10 @@ std::string buildReport(const StaticUnpackResult& result) {
     for (const auto& candidate : result.entryRecovery.candidates) {
         s << "  candidate entry RVA=" << hexValue(candidate.entryRva)
           << "; cookie init=" << hexValue(candidate.cookieInitRva)
-          << "; CRT startup=" << hexValue(candidate.crtStartupRva)
-          << "; security cookie=" << hexValue(candidate.securityCookieRva)
+          << "; CRT startup=" << hexValue(candidate.crtStartupRva);
+        if (candidate.mainRva) s << "; main=" << hexValue(candidate.mainRva);
+        if (candidate.rustMainRva) s << "; rust_main=" << hexValue(candidate.rustMainRva);
+        s << "; security cookie=" << hexValue(candidate.securityCookieRva)
           << "; runtime-function record=" << hexValue(candidate.runtimeFunctionRecordRva)
           << "; confidence=" << candidate.confidence << "\n"
           << "      evidence: " << candidate.evidence << "\n";
@@ -1086,12 +1113,38 @@ void appendPeIssues(const PeUnpackResult& pe, std::vector<StaticUnpackIssue>& is
 
 } // namespace
 
+bool DecodeRawLzma1(const uint8_t* input, size_t inputSize, unsigned lc, unsigned lp, unsigned pb,
+                    size_t expectedSize, std::vector<uint8_t>& output, std::string& error,
+                    const StaticUnpackCancelFn& cancelled) {
+    output.clear();
+    if (lc > 8 || lp > 4 || pb > 4 || lc + lp > 8 || !expectedSize || !input) {
+        error = "invalid LZMA parameters";
+        return false;
+    }
+    // The whole output serves as the dictionary, as in UPX's stub decoder.
+    const uint32_t dictionary = static_cast<uint32_t>(
+        std::min<size_t>(std::max<size_t>(expectedSize, 4096), UINT32_MAX));
+    const std::array<uint8_t, 5> props{
+        static_cast<uint8_t>((pb * 5 + lp) * 9 + lc),
+        static_cast<uint8_t>(dictionary), static_cast<uint8_t>(dictionary >> 8),
+        static_cast<uint8_t>(dictionary >> 16), static_cast<uint8_t>(dictionary >> 24) };
+    LzmaDecodeResult decoded = decodeLzma1(input, inputSize, props, dictionary, expectedSize,
+                                           expectedSize, cancelled, {});
+    if (decoded.status != LzmaStatus::Ok || decoded.output.size() != expectedSize) {
+        error = decoded.message.empty() ? "LZMA decode failed" : decoded.message;
+        return false;
+    }
+    output = std::move(decoded.output);
+    return true;
+}
+
 const char* StaticUnpackStrategyName(StaticUnpackStrategy strategy) {
     switch (strategy) {
     case StaticUnpackStrategy::Auto: return "automatic";
     case StaticUnpackStrategy::VmprotectPackerInfo: return "VMProtect PACKER_INFO";
     case StaticUnpackStrategy::EmbeddedLzmaAlone: return "embedded LZMA-alone";
     case StaticUnpackStrategy::ManualBlocks: return "manual bounded blocks";
+    case StaticUnpackStrategy::Upx: return "UPX";
     }
     return "unknown";
 }
@@ -1141,6 +1194,28 @@ StaticUnpackProbe ProbeStaticPackedPe(const std::vector<uint8_t>& input,
                                    probe.confidence });
         probe.summary = probe.recognized ? "Explicit bounded manual recovery plan." : "Manual plan is empty or over cap.";
         return probe;
+    }
+    if (options.strategy == StaticUnpackStrategy::Auto || options.strategy == StaticUnpackStrategy::Upx) {
+        UpxPackHeader upx;
+        std::string reason;
+        if (ProbeUpxPe(input, upx, reason)) {
+            probe.recognized = true;
+            probe.confidence = 0.99f;
+            probe.recommended = StaticUnpackStrategy::Upx;
+            probe.evidence.push_back({ "upx-pack-header",
+                "Checksummed UPX pack header (format version " + std::to_string(upx.version) + ", " +
+                    UpxMethodName(upx.method) + ", filter " + hexValue(upx.filter) + ") at file offset " +
+                    hexValue(upx.offset) + ".",
+                upx.offset, probe.confidence });
+            probe.summary = "UPX-packed PE: the pack header records the compressed original image and header.";
+            return probe;
+        }
+        if (options.strategy == StaticUnpackStrategy::Upx) {
+            addIssue(probe.issues, StaticUnpackSeverity::Error, "upx-header",
+                     "No valid UPX pack header was found (" + reason + ").");
+            probe.summary = "UPX recovery was requested, but no checksummed UPX pack header was found.";
+            return probe;
+        }
     }
 
     PeView pe;
@@ -1218,6 +1293,52 @@ StaticUnpackProbe ProbeStaticPackedPe(const std::vector<uint8_t>& input,
     return probe;
 }
 
+// UPX stores the original header, so a verified restore has an authoritative
+// entry point. Any checksum, structure or limit failure publishes no image.
+static StaticUnpackResult staticUnpackUpx(const std::vector<uint8_t>& input,
+                                          const StaticUnpackOptions& options,
+                                          const StaticUnpackCancelFn& cancelled,
+                                          const StaticUnpackProgressFn& progress,
+                                          StaticUnpackResult result) {
+    publish(progress, StaticUnpackPhase::Decompressing, 0, input.size());
+    UpxUnpackOptions upxOptions;
+    upxOptions.maxOutputBytes = options.maxOutputBytes;
+    UpxUnpackResult upx = UpxUnpackPe(input, upxOptions, cancelled);
+    if (upx.status == UpxUnpackStatus::Cancelled) {
+        result.cancelled = true;
+        addIssue(result.issues, StaticUnpackSeverity::Info, "cancelled", "Static UPX recovery was cancelled.");
+        publish(progress, StaticUnpackPhase::Cancelled);
+        result.report = buildReport(result);
+        return result;
+    }
+    if (upx.status != UpxUnpackStatus::Ok) {
+        addIssue(result.issues, StaticUnpackSeverity::Error, "upx-restore",
+                 std::string("UPX recovery failed (") + UpxUnpackStatusName(upx.status) + "): " + upx.error +
+                 ". A modified or protected UPX image may still unpack with Adaptive Unpack.");
+        publish(progress, StaticUnpackPhase::Failed);
+        result.report = buildReport(result);
+        return result;
+    }
+    result.success = result.decoded = result.diskImageReady = true;
+    result.oepTrusted = true;
+    result.entryRVA = upx.entryRva;
+    result.confidence = 0.99f;
+    result.oepAssessment = "The original PE header was restored from the checksummed UPX metadata; "
+                           "its entry point is the pre-packing OEP recorded by UPX.";
+    std::ostringstream detail;
+    detail << "UPX format version " << unsigned(upx.header.version) << (upx.exact ? " (exact layout)" : "")
+           << ", " << UpxMethodName(upx.header.method) << ", filter " << hexValue(upx.header.filter)
+           << ": compressed " << upx.header.cLen << " -> " << upx.header.uLen << " bytes; restored "
+           << upx.importDescriptors << " import descriptor(s) / " << upx.importThunks << " thunk(s), "
+           << upx.relocations << " relocation(s), " << upx.resourcesRestored << " uncompressed resource(s), exports "
+           << (upx.exportsRebuilt ? "rebuilt" : "unchanged") << ", overlay " << upx.overlayBytes << " byte(s).";
+    addIssue(result.issues, StaticUnpackSeverity::Info, "upx-restored", detail.str());
+    result.image = std::move(upx.image);
+    publish(progress, StaticUnpackPhase::Complete, input.size(), input.size());
+    result.report = buildReport(result);
+    return result;
+}
+
 static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
                                              const StaticUnpackOptions& options,
                                              const StaticUnpackCancelFn& cancelled,
@@ -1252,6 +1373,8 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
     result.confidence = result.probe.confidence;
     result.strategy = options.strategy == StaticUnpackStrategy::Auto
         ? result.probe.recommended : options.strategy;
+    if (result.strategy == StaticUnpackStrategy::Upx)
+        return staticUnpackUpx(input, options, cancelled, progress, std::move(result));
 
     PeView pe;
     std::vector<StaticUnpackIssue> peParseIssues;
@@ -1662,16 +1785,37 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
     peOptions.runtimeImageBase = options.runtimeImageBase ? options.runtimeImageBase : pe.preferredBase;
     peOptions.hasOep = options.hasOep;
     peOptions.oepVA = options.oepVA;
-    if (options.hasOep) {
+    // Auto Unpack carries the job to completion: apply a uniquely recovered
+    // original entry in this same pass instead of leaving the analyst a second
+    // "use candidate OEP" step. The candidate must be the only supported one and
+    // land in an executable decoded section (the same bar the explicit action
+    // uses). It never overrides an explicit analyst OEP.
+    bool autoAppliedRecoveredOep = false;
+    if (!options.hasOep && options.autoApplyRecoveredOep &&
+        result.entryRecovery.candidates.size() == 1 && !result.entryRecovery.ambiguous &&
+        !result.entryRecovery.truncated && !result.entryRecovery.cancelled) {
+        const uint32_t candidateRva = result.entryRecovery.candidates.front().entryRva;
+        const PeSection* owner = sectionForRva(pe, candidateRva, false);
+        if (owner && (owner->characteristics & kScnExecutable) &&
+            peOptions.runtimeImageBase <= UINT64_MAX - candidateRva) {
+            peOptions.hasOep = true;
+            peOptions.oepVA = peOptions.runtimeImageBase + candidateRva;
+            autoAppliedRecoveredOep = true;
+        }
+    }
+    const bool hasEffectiveOep = peOptions.hasOep;
+    if (hasEffectiveOep) {
         // Live reconstruction can reflect observed executable protection on a
         // formerly data-only section. Static recovery has no such observation:
         // validate against the original decoded layout before that repair path.
-        const uint64_t selectedRva = options.oepVA - peOptions.runtimeImageBase;
-        const PeSection* owner = options.oepVA >= peOptions.runtimeImageBase && selectedRva <= UINT32_MAX
+        const uint64_t selectedRva = peOptions.oepVA - peOptions.runtimeImageBase;
+        const PeSection* owner = peOptions.oepVA >= peOptions.runtimeImageBase && selectedRva <= UINT32_MAX
             ? sectionForRva(pe, static_cast<uint32_t>(selectedRva), false) : nullptr;
         if (!owner || !(owner->characteristics & kScnExecutable)) {
             result.oepTrusted = false;
-            result.oepAssessment = "The analyst-selected entry is not inside an executable section of the decoded PE.";
+            result.oepAssessment = autoAppliedRecoveredOep
+                ? "The recovered entry candidate is not inside an executable section of the decoded PE."
+                : "The analyst-selected entry is not inside an executable section of the decoded PE.";
             addIssue(result.issues, StaticUnpackSeverity::Error, "oep-section", result.oepAssessment);
             publish(progress, StaticUnpackPhase::Failed, 0, 0, outputDone);
             result.report = buildReport(result);
@@ -1687,9 +1831,14 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
         result.image = std::move(rebuilt.image);
         result.diskImageReady = true;
         result.entryRVA = rebuilt.entryRVA;
-        if (options.hasOep) {
+        if (hasEffectiveOep) {
             result.oepTrusted = true;
-            result.oepAssessment = "The analyst-selected OEP was validated against the decoded mapped PE and written to the disk image.";
+            result.oepAssessment = autoAppliedRecoveredOep
+                ? ("Auto Unpack applied the uniquely recovered original entry (RVA " +
+                   hexValue(result.entryRecovery.candidates.front().entryRva) +
+                   "), validated inside an executable decoded section and written to the disk image. "
+                   "Runtime startup is not verified.")
+                : "The analyst-selected OEP was validated against the decoded mapped PE and written to the disk image.";
         }
         if (!result.oepTrusted) {
             addIssue(result.issues, StaticUnpackSeverity::Warning, "oep-unverified",
@@ -1697,6 +1846,21 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
         }
         addIssue(result.issues, StaticUnpackSeverity::Info, "packer-sections-retained",
                  "Packer sections were retained; safe reference-aware stripping is outside this static pass.");
+        if (result.strategy == StaticUnpackStrategy::VmprotectPackerInfo && !result.blocks.empty()) {
+            bool allLzmaComplete = true;
+            for (const auto& block : result.blocks) {
+                if (!block.complete || block.codec != StaticUnpackCodec::Lzma1) {
+                    allLzmaComplete = false;
+                    break;
+                }
+            }
+            if (allLzmaComplete) {
+                const float verifiedConfidence = result.oepTrusted ? 0.97f : 0.95f;
+                for (auto& block : result.blocks)
+                    block.confidence = std::max(block.confidence, 0.95f);
+                result.confidence = std::min(0.99f, std::max(result.confidence, verifiedConfidence));
+            }
+        }
         result.success = true;
         publish(progress, StaticUnpackPhase::Complete, result.image.size(), result.image.size(), outputDone,
                 static_cast<uint32_t>(result.blocks.size()), static_cast<uint32_t>(result.blocks.size()));

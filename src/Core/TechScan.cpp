@@ -1,4 +1,5 @@
 #include "TechScan.h"
+#include "PackerDetect.h"
 #include "AddressSpan.h"
 #include "BinaryFile.h"
 #include "JavaScan.h"
@@ -70,6 +71,121 @@ void mk(std::vector<uint8_t>& b, std::vector<bool>& m, std::initializer_list<int
 }
 
 } // namespace
+
+std::vector<Capability> PackerCapabilities(const PackerReport& packer) {
+    std::vector<Capability> out;
+    if (!packer.applicable || packer.cancelled) return out;
+    auto hexText = [](uint64_t value) {
+        char buffer[24];
+        std::snprintf(buffer, sizeof(buffer), "0x%llx", static_cast<unsigned long long>(value));
+        return std::string(buffer);
+    };
+    bool nativeFamily = false;
+    for (const auto& family : packer.families) {
+        Capability c;
+        const char* suffix = " packer";
+        switch (family.cls) {
+        case PackerClass::Protector: case PackerClass::Virtualizer: suffix = " protector"; break;
+        case PackerClass::Installer: suffix = ""; break;
+        case PackerClass::ManagedObfuscator: suffix = " obfuscator"; break;
+        default: break;
+        }
+        nativeFamily |= family.cls != PackerClass::Installer;
+        c.name = family.family + suffix;
+        c.category = family.cls == PackerClass::Installer ? "container" : "packer";
+        c.confidence = family.confidence;
+        c.detail = std::string(PackerClassName(family.cls));
+        if (!family.version.empty()) c.detail += " " + family.version;
+        c.detail += ": ";
+        for (size_t i = 0; i < family.evidence.size() && i < 6; ++i) {
+            if (i) c.detail += "; ";
+            c.detail += family.evidence[i].detail;
+            if (!c.addressValid && family.evidence[i].vaValid) {
+                c.address = family.evidence[i].va;
+                c.addressValid = true;
+            }
+        }
+        if (!packer.routeAdvice.empty() && &family == &packer.families.front())
+            c.detail += ". Route: " + packer.routeAdvice;
+        out.push_back(std::move(c));
+    }
+    if (!nativeFamily && packer.verdict != PackerVerdict::NotIndicated) {
+        Capability c;
+        c.name = packer.verdict == PackerVerdict::Packed ? "Packed image (unidentified packer)"
+                                                          : "Possibly packed image";
+        c.category = "packer";
+        c.confidence = std::clamp(packer.score, 0.05f, 0.95f);
+        std::vector<const PackerEvidence*> ranked;
+        for (const auto& e : packer.evidence) if (e.weight > 0.0f) ranked.push_back(&e);
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto* a, const auto* b) { return a->weight > b->weight; });
+        c.detail = "Generic indicators: ";
+        for (size_t i = 0; i < ranked.size() && i < 5; ++i) {
+            if (i) c.detail += "; ";
+            c.detail += ranked[i]->detail;
+            if (!c.addressValid && ranked[i]->vaValid) { c.address = ranked[i]->va; c.addressValid = true; }
+        }
+        if (!packer.routeAdvice.empty()) c.detail += ". Route: " + packer.routeAdvice;
+        out.push_back(std::move(c));
+    }
+    for (const auto& hint : packer.oepHints) {
+        Capability c;
+        c.name = "Static tail-jump OEP hint";
+        c.category = "unpack";
+        c.confidence = packer.verdict == PackerVerdict::Packed ? hint.confidence : hint.confidence * 0.8f;
+        c.address = hint.sourceVA;
+        c.addressValid = true;
+        c.addresses = { hint.sourceVA };
+        c.hitCount = 1;
+        c.detail = hint.pattern + " at " + hexText(hint.sourceVA) + " transfers to " + hexText(hint.targetVA) +
+                   " in runtime-filled section " + hint.targetSection +
+                   " (OEP hypothesis: verify with Adaptive Unpack before dumping)";
+        out.push_back(std::move(c));
+    }
+    for (auto& c : out) c.analyzer = "PackerDetect";
+    return out;
+}
+
+std::vector<Capability> PayloadCapabilities(const BinaryFile& bin, const PayloadScanResult& payloads) {
+    std::vector<Capability> out;
+    for (const auto& p : payloads.payloads) {
+        Capability c;
+        c.name = p.encoding == PayloadEncoding::Plain ? std::string("Embedded PE payload")
+                                                      : std::string(PayloadEncodingName(p.encoding)) + " PE payload";
+        c.category = "payload";
+        c.confidence = p.confidence;
+        c.detail = p.detail;
+        std::string where;
+        if (bin.hasOverlay() && p.offset >= bin.overlayOffset()) where = "overlay";
+        if (where.empty()) {
+            for (const auto& r : bin.resources()) {
+                if (r.mapped && r.dataSize && p.offset >= r.fileOffset && p.offset - r.fileOffset < r.dataSize) {
+                    where = "resource " + (r.typeNamed ? r.typeName : std::to_string(r.typeId)) + "/" +
+                            (r.nameNamed ? r.name : std::to_string(r.nameId));
+                    break;
+                }
+            }
+        }
+        if (where.empty()) {
+            for (const auto& s : bin.sections()) {
+                if (s.rawSize && p.offset >= s.rawOffset && p.offset - s.rawOffset < s.rawSize) { where = "section " + s.name; break; }
+            }
+        }
+        if (!where.empty()) c.detail += " [" + where + "]";
+        uint64_t va = 0;
+        if (!bin.isMappedImage() && bin.offsetToVA(p.offset, va)) {
+            c.address = va;
+            c.addressValid = true;
+            c.addresses = { va };
+        }
+        c.hitCount = 1;
+        c.analyzer = "PayloadCarve";
+        c.payload = std::make_shared<const EmbeddedPayload>(p);
+        out.push_back(std::move(c));
+    }
+    if (payloads.truncated && !out.empty())
+        out.front().detail += " (payload scan reached a bounded limit; later payloads may be unreported)";
+    return out;
+}
 
 std::vector<Capability> ScanCapabilities(
     const BinaryFile& bin, const std::function<bool()>& cancelled) {
@@ -153,46 +269,24 @@ std::vector<Capability> ScanCapabilities(
         }
     }
 
-    // ---- 2) Packer / protector section names ----
-    struct Pk { const char* sec; const char* name; };
-    static const Pk kPackers[] = {
-        { "UPX0", "UPX" }, { "UPX1", "UPX" }, { "UPX2", "UPX" },
-        { ".vmp0", "VMProtect" }, { ".vmp1", "VMProtect" },
-        { ".themida", "Themida/WinLicense" }, { ".winlice", "Themida/WinLicense" },
-        { ".aspack", "ASPack" }, { ".adata", "ASPack" },
-        { ".petite", "Petite" }, { ".nsp0", "NsPack" }, { ".nsp1", "NsPack" },
-        { ".enigma1", "Enigma" }, { ".enigma2", "Enigma" }, { ".mpress1", "MPRESS" }, { ".mpress2", "MPRESS" },
-        { ".boom", "BoxedApp" }, { ".perplex", "Perplex" },
-    };
-    std::vector<std::string> packerSecs;
-    std::string packerName;
-    uint64_t packerAddr = 0;
-    bool packerAddrValid = false;
-    for (const auto& s : bin.sections())
-        for (const auto& pk : kPackers)
-            if (stopped()) return {};
-            else
-            if (s.name == pk.sec) {
-                packerSecs.push_back(s.name);
-                packerName = pk.name;
-                if (!packerAddrValid) {
-                    if (CheckedAddressAdd(bin.imageBase(), s.virtualAddress,
-                                          packerAddr)) {
-                        packerAddrValid = true;
-                    }
-                }
-            }
-    if (!packerSecs.empty()) {
-        Capability c;
-        c.name = packerName + " packer";
-        c.category = "packer";
-        c.confidence = 0.8f;
-        c.address = packerAddr;
-        c.addressValid = packerAddrValid;
-        c.detail = "Section names: ";
-        for (size_t i = 0; i < packerSecs.size(); ++i) { if (i) c.detail += ", "; c.detail += packerSecs[i]; }
-        c.detail += " (image may be packed/protected)";
-        out.push_back(std::move(c));
+    // ---- 2) Packer / protector triage (PackerDetect) ----
+    // Families, the generic packed verdict and static tail-jump OEP hints all
+    // retain their evidence and confidence; none is promoted to proof.
+    {
+        if (stopped()) return {};
+        const PackerReport packer = DetectPacker(bin, {}, cancelled);
+        if (packer.cancelled || stopped()) return {};
+        for (auto& c : PackerCapabilities(packer)) out.push_back(std::move(c));
+    }
+
+    // ---- 2b) Embedded PE payloads (PayloadCarve) ----
+    // Plain, XOR, text-encoded and compressed second stages in sections,
+    // resources or overlay. The image's own header at offset 0 is excluded.
+    {
+        if (stopped()) return {};
+        const PayloadScanResult payloads = ScanEmbeddedPayloads(bin.bytes(), {}, cancelled);
+        if (payloads.cancelled || stopped()) return {};
+        for (auto& c : PayloadCapabilities(bin, payloads)) out.push_back(std::move(c));
     }
 
     // ---- 3) Distinctive byte patterns ----
@@ -252,7 +346,7 @@ std::vector<Capability> ScanCapabilities(
     }
 
     // Provenance: everything above came from TechScan's own rules.
-    for (auto& c : out) c.analyzer = "TechScan";
+    for (auto& c : out) if (c.analyzer.empty()) c.analyzer = "TechScan";
 
     // ---- 4) Java launcher / embedded JAR (JavaScan) ----
     {

@@ -240,6 +240,9 @@
     <ClInclude Include="src\Tabs\BinaryViewValueOrigin.h" />
     <ClInclude Include="src\Tabs\BinaryViewStringTrace.h" />
     <ClInclude Include="src\Core\TechScan.h" />
+    <ClInclude Include="src\Core\PackerDetect.h" />
+    <ClInclude Include="src\Core\PayloadCarve.h" />
+    <ClInclude Include="src\Core\WindowsPrivilege.h" />
     <ClInclude Include="src\Core\JavaScan.h" />
     <ClInclude Include="src\Core\Inflate.h" />
     <ClInclude Include="src\Core\RuntimeScan.h" />
@@ -306,6 +309,7 @@
     <ClInclude Include="src\Core\PeUnpack.h" />
     <ClInclude Include="src\Core\AdaptiveUnpack.h" />
     <ClInclude Include="src\Core\StaticUnpack.h" />
+    <ClInclude Include="src\Core\UpxUnpack.h" />
     <ClInclude Include="src\Core\PassiveDump.h" />
     <ClInclude Include="src\Core\AntiDebug.h" />
     <ClInclude Include="src\Core\LiveCodeObservation.h" />

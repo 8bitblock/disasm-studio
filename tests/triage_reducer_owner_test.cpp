@@ -174,7 +174,87 @@ template<class F> void cancellationSweep(const char* name,F build) {
     }
     std::printf("%s cancellation checkpoints %zu\n",name,calls);
 }
+
+static void checkNetworkLiteralRecovery() {
+    auto binary=image();
+    const uint64_t payloadAddress=entry+0x80;
+    const std::string payload=
+        R"({"license":"example-license-material-longer-than-the-display-preview","machine":"fixture","operation":"activate"})";
+    std::vector<uint8_t> code={0x49,0xb9,0,0,0,0,0,0,0,0,0xe8,0x31,0,0,0,0xc3};
+    put<uint64_t>(code,2,payloadAddress); // mov r9, payload; call send; ret
+    CHECK(binary->writeImage(entry,code.data(),code.size())==code.size(),
+          "write actual request-body argument setup");
+    CHECK(binary->writeImage(payloadAddress,
+          reinterpret_cast<const uint8_t*>(payload.c_str()),payload.size()+1)==payload.size()+1,
+          "write full request JSON into retained image");
+    auto input=inputs(binary,1);
+    auto functions=std::make_shared<FunctionsAnalysisOutput>(*input.functions);
+    functions->functions[0].size=static_cast<uint32_t>(code.size());input.functions=functions;
+    auto strings=std::make_shared<StringsAnalysisOutput>();
+    StrResult string;string.address=payloadAddress;string.text=payload;strings->strings.push_back(string);
+    input.strings=strings;
+    auto source=CaptureTriageSource(input);
+    auto seed=BuildTriageSeedInputs(source,{});
+    auto initial=RunCrackmeTriage(seed.input);
+    auto setup=BuildTriageImageEvidence(source,seed,initial,{});
+    auto imageFacts=std::make_shared<TriageImageEvidence>(*setup.facts);
+    imageFacts->namesByVA[entry+0x40]="winhttp.dll!WinHttpSendRequest";
+    ObservedDecoder decoder(input.decoder);
+    auto facts=BuildTriageFunctionEvidence(source,imageFacts,decoder,{});
+    CHECK(facts->functions.size()==1 && facts->functions[0].annotations.apiCalls.size()==1,
+          "actual decode and annotation retain request call");
+    if(facts->functions.empty() || facts->functions[0].annotations.apiCalls.empty())return;
+    const auto& call=facts->functions[0].annotations.apiCalls[0];
+    const auto preview=std::find_if(call.arguments.begin(),call.arguments.end(),
+        [](const auto& argument){return argument.index==3;});
+    CHECK(preview!=call.arguments.end() && preview->stringLiteral==payload.substr(0,40) &&
+          preview->stringLiteralTruncated,"annotation preserves its bounded display preview");
+    auto build=[&](std::shared_ptr<const TriageFunctionEvidence> retained,size_t cap) {
+        TriageLocalLimits limits;limits.calls.maxStringBytes=cap;
+        return BuildTriageLocalEvidence(source,std::move(retained),decoder,{},limits);
+    };
+    const auto argument=[&](const std::shared_ptr<const TriageLocalEvidence>& local)
+        ->const CrackmeTriageApiArgumentInput* {
+        if(local->apiCalls.empty())return nullptr;
+        const auto& arguments=local->apiCalls[0].arguments;
+        const auto found=std::find_if(arguments.begin(),arguments.end(),
+            [](const auto& value){return value.ordinal==3;});
+        return found==arguments.end()?nullptr:&*found;
+    };
+    for(size_t cap:{payload.size()-1,payload.size(),payload.size()+1}) {
+        const auto local=build(facts,cap);const auto* body=argument(local);
+        CHECK(body && body->literal==payload.substr(0,cap) &&
+              body->literalTruncated==(cap<payload.size()),
+              "full request literal restoration preserves inclusive cap and truncation");
+        CHECK(local->apiCallsComplete==(cap>=payload.size()),
+              "request literal truncation retires complete-call claim");
+        CHECK(body && body->addressValid && body->address==payloadAddress &&
+              body->fileOffsetValid && body->fileOffset==0x480 && body->encodingValid &&
+              body->encoding==CrackmeLiteralEncoding::Ascii,
+              "restored request JSON keeps exact image navigation and encoding");
+    }
+    for(int variant=0;variant<4;++variant) {
+        auto changedImage=std::make_shared<TriageImageEvidence>(*imageFacts);
+        if(variant==0)changedImage->stringsByVA.erase(payloadAddress);
+        if(variant==1)changedImage->stringsByVA[payloadAddress]="different literal at the same address";
+        if(variant==2)changedImage->stringTruncatedByVA[payloadAddress]=true;
+        if(variant==3)changedImage->stringTruncatedByVA.erase(payloadAddress);
+        auto changedFunctions=std::make_shared<TriageFunctionEvidence>(*facts);
+        changedFunctions->image=changedImage;
+        const auto local=build(changedFunctions,512);const auto* body=argument(local);
+        CHECK(body && body->literal==(variant<2?payload.substr(0,40):payload) &&
+              body->literalTruncated && !local->apiCallsComplete,
+              "missing/mismatched full text and unknown/truncated source retain uncertainty");
+    }
+    const auto zero=build(facts,0);
+    CHECK(!argument(zero) && !zero->apiCallsComplete,
+          "zero literal budget omits text with explicit incomplete coverage");
+    CHECK(preview!=call.arguments.end() && preview->stringLiteral==payload.substr(0,40),
+          "restoring triage evidence never mutates annotation previews");
+}
+
 int main() {
+    checkNetworkLiteralRecovery();
     const std::function<bool()> keep=[] {return false;};Fixture f;
     f.functions->functions[0].annotations.returnObservation.complete=true;
     f.functions->functions[0].annotations.returnObservation.kind=FunctionReturnKind::CanonicalBoolean;

@@ -36,7 +36,7 @@ private:
     void refreshProcesses();
     void pumpProcesses();
     void renderProcesses(AppContext& ctx);
-    void renderModules();
+    void renderModules(AppContext& ctx);
     void renderConnections(AppContext& ctx);
     void renderJdwp(AppContext& ctx);         // Java debug (JDWP) console
     void renderManaged(AppContext& ctx);      // .NET / C# source debugger

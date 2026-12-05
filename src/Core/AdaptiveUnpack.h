@@ -82,6 +82,9 @@ struct UnpackLimits {
     size_t regions = 100000, modules = 2048, readAttempts = 131072;
     size_t exports = 1000000, exportReadAttempts = 262144;
     size_t importScanBytes = 32ull << 20, imports = 16384;
+    // Forwarded-export aliases retained for IAT run grouping, and bounded reads
+    // used to follow simple API-redirection stubs in private executable memory.
+    size_t forwarders = 65536, stubReads = 8192;
 };
 enum class UnpackWorkStatus : uint8_t {
     Ready, Partial, NoBytes, NoContext, Retired, Cancelled, InvalidRequest, Overloaded, Failed
@@ -103,7 +106,7 @@ private:
     size_t image_ = 0, metadata_ = 0;
 };
 
-struct UnpackFileSection { uint64_t rva = 0, virtualSize = 0, rawSize = 0; };
+struct UnpackFileSection { uint64_t rva = 0, virtualSize = 0, rawSize = 0; uint32_t characteristics = 0; };
 class UnpackFileMetadata {
 public:
     const std::string& path() const noexcept { return path_; }
@@ -188,6 +191,16 @@ struct UnpackImportRecovery {
     std::vector<PeUnpackImport> imports;
     bool complete = true, retired = false, overloaded = false;
     size_t readAttempts = 0, unknownNames = 0, rejectedOrdinals = 0;
+    // Forwarded exports resolved to a direct export address (e.g.
+    // KERNEL32!HeapAlloc -> NTDLL!RtlAllocateHeap). An IAT slot holding that
+    // address may then be attributed to the forwarding module so one original
+    // descriptor run is not split. API-set targets resolve only through a
+    // unique direct export of the same name among the captured modules.
+    size_t forwarderAliases = 0, apiSetAliases = 0, unresolvedForwarders = 0;
+    // Slots that held a pointer to a recognized jmp/push-ret/mov-jmp stub in
+    // private executable memory outside every module, followed to an export.
+    size_t redirectedSlots = 0, stubReads = 0;
+    bool stubBudgetExhausted = false, stubMapUnavailable = false;
 };
 UnpackImportRecovery RecoverUnpackImports(const UnpackCapturedSource&,
     const UnpackSparseCapture&, std::span<const UnpackModule>, bool originalLayout,

@@ -77,6 +77,7 @@ namespace debugger_detail { struct LifecycleTestAccess; }
 // hotkeys.
 class BinaryViewTab final : public ITab {
     friend struct ConnectionsUiFixtureAccess;
+    friend struct UnpackEvidenceUiFixtureAccess;
     friend struct SignatureUiFixtureAccess;
     friend struct LiveModuleLoadTestAccess;
     friend struct ListingUiFixtureAccess;
@@ -203,6 +204,8 @@ private:
     bool stringTraceCurrent(AppContext& ctx) const;
     void requestStringActionTrace(AppContext& ctx, uint64_t va, const std::string& text, bool live,
                                   bool instructionSeed = false);
+    // Sources tab handoff: navigate to a source token found in native bytes.
+    void consumeNativeStringLink(AppContext& ctx);
     bool stringTraceSignature(AppContext& ctx, const std::vector<Instruction>& instructions,
                               bool wildcard, std::string& pattern, std::string& error);
     bool handoffStringTraceSignature(AppContext& ctx, const std::vector<Instruction>& instructions,
@@ -721,7 +724,8 @@ private:
     ListingTopologyController listingTopology_;
     ListingTopologyOwner listingTopologyOwner(AppContext& ctx) const;
     ListingTopologyAccess listingTopologyAccess(AppContext& ctx);
-    std::vector<uint64_t> listingAuthoritativeRoots(AppContext& ctx) const;
+    std::vector<uint64_t> listingAuthoritativeRoots(
+        AppContext& ctx, std::optional<size_t> incomingRowCount = std::nullopt) const;
     void finishListingTopologyWork(AppContext& ctx);
     ListingInstructionController listingInstructions_;
     int staticInstructionFollowFrame_ = -1;
@@ -1788,6 +1792,11 @@ private:
     uint64_t              stringsToken_   = 0;      // matches the in-flight LiveScanService request
     uint32_t              stringsAutoPid_ = 0;     // exact debugger identity already auto-scanned
     uint64_t              stringsAutoSessionGeneration_ = 0;
+    bool                  stringsLiveIncludePrivate_ = true;  // include readable non-exec MEM_PRIVATE regions
+    bool                  stringsLiveIncludeSystem_  = false; // include Windows system DLLs in live string scan
+    bool                  stringsAutoSawRunning_     = false;
+    bool                  stringsAutoRescanPending_  = false;
+    double                stringsAutoRescanDueAt_    = 0.0;
     std::string           notes_;
     DocumentNotesSession  notesSession_;
     DocumentEditTicket    notesEditTicket_;

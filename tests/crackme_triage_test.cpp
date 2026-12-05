@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace ds;
@@ -171,7 +172,147 @@ static void realTargetAcceptance(const char* path) {
                 report.completeness.reason.c_str(), path);
 }
 
+static void httpJsonEvidenceTests() {
+    auto find = [](const CrackmeTriageReport& report, NetworkArtifactKind kind,
+                   std::string_view value) -> const NetworkArtifact* {
+        for (const auto& artifact : report.artifacts)
+            if (artifact.kind == kind && artifact.value == value) return &artifact;
+        return nullptr;
+    };
+    const std::string payload = R"({"success":false,"url":"https://payload.example.net/","items":[1,true,null]})";
+    CrackmeTriageInput input;
+    CrackmeTriageApiCallInput call;
+    call.dll = "winhttp.dll"; call.name = "__imp_WinHttpSendRequest";
+    call.functionAddressValid = true; call.functionAddress = 0;
+    CrackmeTriageApiArgumentInput body;
+    body.ordinal = 3; body.literal = payload;
+    body.addressValid = true; body.address = 0;
+    body.fileOffsetValid = true; body.fileOffset = 0;
+    body.encodingValid = true;
+    call.arguments.push_back(body);
+    input.apiCalls.push_back(call);
+    auto report = RunCrackmeTriage(input);
+    const auto* artifact = find(report, NetworkArtifactKind::JsonRequestBody, payload);
+    CHECK(artifact && artifact->functionAddressValid && artifact->functionAddress == 0);
+    CHECK(artifact && !artifact->decisionEligible && !artifact->replyLinked);
+    CHECK(artifact && artifact->sources.front().literalAddressValid &&
+          artifact->sources.front().literalAddress == 0 && artifact->sources.front().fileOffsetValid);
+    CHECK(report.endpoints.empty()); // payload URLs are not transport arguments
+    CHECK(report.replyDecisionFlows.empty());
+
+    for (const auto& [dll, api, ordinal] : std::vector<std::tuple<std::string, std::string, size_t>>{
+             {"wininet", "HttpSendRequestW", 3}, {"winhttp", "WinHttpWriteData", 1}}) {
+        input.apiCalls[0].dll = dll; input.apiCalls[0].name = api;
+        input.apiCalls[0].arguments[0].ordinal = ordinal;
+        CHECK(hasArtifact(RunCrackmeTriage(input), NetworkArtifactKind::JsonRequestBody));
+    }
+    input.apiCalls[0].dll = "wininet";
+    input.apiCalls[0].name = "InternetWriteFile"; // also supports FTP
+    CHECK(!hasArtifact(RunCrackmeTriage(input), NetworkArtifactKind::JsonRequestBody));
+    input.apiCalls[0] = call;
+    input.apiCalls[0].arguments[0].literalTruncated = true;
+    report = RunCrackmeTriage(input);
+    CHECK(!hasArtifact(report, NetworkArtifactKind::JsonRequestBody));
+    CHECK(report.completeness.sourcesTruncated);
+    input.apiCalls[0] = call;
+    input.limits.maxStringBytes = payload.size() - 1;
+    CHECK(!hasArtifact(RunCrackmeTriage(input), NetworkArtifactKind::JsonRequestBody));
+    input.limits.maxStringBytes = 512;
+    CrackmeTriageApiArgumentInput count;
+    count.ordinal = 4; count.immediateValid = true;
+    input.apiCalls[0].arguments.push_back(count);
+    for (const size_t length : {size_t(0), payload.size() - 1, payload.size() + 1}) {
+        input.apiCalls[0].arguments[1].immediate = length;
+        CHECK(!hasArtifact(RunCrackmeTriage(input), NetworkArtifactKind::JsonRequestBody));
+    }
+    input.apiCalls[0].arguments[1].immediate = payload.size();
+    CHECK(hasArtifact(RunCrackmeTriage(input), NetworkArtifactKind::JsonRequestBody));
+    input.apiCalls[0] = call;
+    input.apiCalls[0].dll = "unrelated.dll";
+    CHECK(!hasArtifact(RunCrackmeTriage(input), NetworkArtifactKind::JsonRequestBody));
+    input.apiCalls[0] = call;
+    input.apiCalls[0].name = "WinHttpReadData";
+    input.apiCalls[0].arguments[0].ordinal = 1;
+    report = RunCrackmeTriage(input);
+    CHECK(!hasArtifact(report, NetworkArtifactKind::JsonRequestBody));
+    CHECK(!hasArtifact(report, NetworkArtifactKind::JsonPayload)); // initial output buffer is not a response
+
+    input.apiCalls[0] = call;
+    input.apiCalls[0].name = "WinHttpOpenRequest";
+    input.apiCalls[0].arguments = {{1, "verb", "PATCH"}, {2, "path", "/v2/widgets?id=7"}};
+    report = RunCrackmeTriage(input);
+    CHECK(find(report, NetworkArtifactKind::HttpMethod, "PATCH"));
+    CHECK(find(report, NetworkArtifactKind::Route, "/v2/widgets?id=7"));
+    input.apiCalls[0].arguments[1].literal = "/";
+    CHECK(find(RunCrackmeTriage(input), NetworkArtifactKind::Route, "/"));
+
+    const std::string headers = "Content-Type: application/json\r\nAccept: application/problem+json\r\nAuthorization: Bearer example\r\n";
+    input.apiCalls[0].name = "WinHttpAddRequestHeaders";
+    body.ordinal = 1; body.literal = headers; body.encoding = CrackmeLiteralEncoding::Utf16Le;
+    input.apiCalls[0].arguments = {body};
+    report = RunCrackmeTriage(input);
+    CHECK(find(report, NetworkArtifactKind::Header, "content-type: application/json"));
+    artifact = find(report, NetworkArtifactKind::Header, "accept: application/problem+json");
+    CHECK(artifact && artifact->sources.front().literalAddress == headers.find("Accept:") * 2);
+    CHECK(find(report, NetworkArtifactKind::Header, "authorization: Bearer example"));
+
+    std::vector<uint8_t> bytes;
+    const std::string pretty = "{\n  \"success\": false,\n  \"items\": [1, 2]\n}";
+    appendAscii(bytes, pretty);
+    bytes.push_back(0); // separate the adjacent ASCII and UTF-16 encodings
+    const std::string response = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"error\":\"denied\"}";
+    const size_t responseAt = appendWide(bytes, response);
+    appendAscii(bytes, "POST /v2/widgets HTTP/1.1\r\nHost: api.example.net\r\n\r\n{\"id\":1}");
+    CrackmeTriageInput embedded;
+    embedded.bytes = bytes.data(); embedded.size = bytes.size();
+    embedded.offsetToVA = [](uint64_t offset, uint64_t& va) { va = offset; return true; };
+    report = RunCrackmeTriage(embedded);
+    CHECK(find(report, NetworkArtifactKind::JsonPayload, pretty));
+    CHECK(find(report, NetworkArtifactKind::HttpResponse, "HTTP/1.1 403 Forbidden"));
+    CHECK(find(report, NetworkArtifactKind::HttpRequest, "POST /v2/widgets HTTP/1.1"));
+    artifact = find(report, NetworkArtifactKind::JsonPayload, R"({"error":"denied"})");
+    CHECK(artifact && artifact->sources.front().literalFileOffset ==
+          responseAt + response.find('{') * 2);
+    for (const auto& item : report.artifacts)
+        if (item.kind != NetworkArtifactKind::Endpoint && item.kind != NetworkArtifactKind::Route)
+            CHECK(!item.decisionEligible); // JSON false/status text is not acceptance proof
+
+    // Byte-scanned JSON must not produce hosted server trails even when send
+    // and read calls share its owner. The JSON itself remains navigable.
+    bytes.clear();
+    appendAscii(bytes, payload);
+    embedded.bytes = bytes.data(); embedded.size = bytes.size();
+    XrefIndex payloadRefs;
+    payloadRefs.complete = true;
+    payloadRefs.toTarget[0] = {0x1010};
+    payloadRefs.toTarget[0x2000] = {0x1020};
+    payloadRefs.toTarget[0x2008] = {0x1030};
+    embedded.xrefs = &payloadRefs;
+    embedded.functions = {{0x1000, "json_worker", 0x100}};
+    embedded.imports = {{"winhttp", "WinHttpSendRequest", 0x2000, true},
+                        {"winhttp", "WinHttpReadData", 0x2008, true}};
+    report = RunCrackmeTriage(embedded);
+    CHECK(report.endpoints.empty() && report.trails.empty());
+    artifact = find(report, NetworkArtifactKind::JsonPayload, payload);
+    CHECK(artifact && artifact->functionAddressValid && artifact->functionAddress == 0x1000);
+    CHECK(artifact && artifact->honestyLabel.find("direction") != std::string::npos);
+
+    for (const std::string invalid : {"{\"success\":true,}", "[1,]", "{\"x\":1} suffix", "{not json}"}) {
+        bytes.clear(); appendAscii(bytes, invalid);
+        embedded.bytes = bytes.data(); embedded.size = bytes.size();
+        report = RunCrackmeTriage(embedded);
+        CHECK(!hasArtifact(report, NetworkArtifactKind::JsonPayload));
+        for (const auto& item : report.artifacts) CHECK(!item.decisionEligible);
+    }
+    input.limits.maxArtifacts = 0;
+    report = RunCrackmeTriage(input);
+    CHECK(report.artifacts.empty() && report.completeness.sourcesTruncated);
+    input.cancelled = [] { return true; };
+    CHECK(RunCrackmeTriage(input).completeness.cancelled);
+}
+
 int main(int argc, char** argv) {
+    httpJsonEvidenceTests();
     std::vector<uint8_t> bytes;
     const size_t irrelevant = appendAscii(bytes, "https://dearimgui.com/faq");
     (void)irrelevant;

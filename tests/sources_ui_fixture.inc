@@ -417,6 +417,245 @@ static void checkSourcesProductionUi(const std::string& nativePath) {
         }
     }
     nativeUnchanged();
+
+    // Invalid UTF-8 is decoded as Node/Electron decode it, never refused. The
+    // notice reports replacements; an explicit encoding re-reads the entry.
+    const std::string latinPath = nativePath + ".latin1.js";
+    const std::string latin = "const word = 'caf\xe9';\nfunction shout(){ return word; }\n";
+    { std::ofstream output(latinPath, std::ios::binary); output.write(latin.data(), latin.size()); }
+    tab.openPath(latinPath);
+    settle();
+    CHECK(tab.error().empty() && !tab.showingBytes());
+    CHECK(tab.decoding() && tab.decoding()->replaced == 1 && tab.decoding()->encoding == SourceTextEncoding::Utf8);
+    CHECK(tab.sourceText() == "const word = 'caf\xEF\xBF\xBD';\nfunction shout(){ return word; }\n");
+    CHECK(tab.pseudocode() && !tab.pseudocode()->functions.empty());
+    CHECK(logged.find("U+FFFD") != std::string::npos);
+    tab.setEncoding(SourceTextEncoding::Windows1252);
+    settle();
+    CHECK(tab.encoding() == SourceTextEncoding::Windows1252 && tab.sourceText().find("caf\xC3\xA9") != std::string::npos);
+    tab.setEncoding(SourceTextEncoding::Bytes);
+    settle();
+    CHECK(tab.showingBytes() && tab.entryBytes() == latin);
+    CHECK(logged.find("63 6F 6E 73 74") != std::string::npos); // "const" in a hex row
+    nativeUnchanged();
+
+    // A native module is shown as bytes and strings, not as refused source.
+    const std::string modulePath = nativePath + ".native.node";
+    std::string module(1024, '\0');
+    module[0] = 'M'; module[1] = 'Z'; module[60] = static_cast<char>(0x80);
+    module.replace(0x80, 4, std::string("PE\0\0", 4));
+    module[0x80 + 23] = 0x20;
+    module.replace(0x200, 22, "electron_native_marker");
+    { std::ofstream output(modulePath, std::ios::binary); output.write(module.data(), module.size()); }
+    tab.openPath(modulePath);
+    settle();
+    CHECK(tab.error().empty() && tab.showingBytes() && tab.entryBytes() == module);
+    CHECK(tab.decoding() && tab.decoding()->format == "Windows PE DLL (native module)");
+    bool marker = false;
+    if (tab.entryStrings())
+        for (const auto& item : tab.entryStrings()->strings) marker |= item.text == "electron_native_marker" && item.offset == 0x200;
+    CHECK(marker);
+    tab.goToByteOffset(0x200);
+    CHECK(tab.selectedByteOffset() == 0x200);
+    paint(); paint(true);
+    CHECK(logged.find("Windows PE DLL") != std::string::npos);
+    CHECK(logged.find("00000200") != std::string::npos);
+    auto captureSources = [&](const char* filename) {
+        char captureDirectory[MAX_PATH]{};
+        if (!GetEnvironmentVariableA("DS_SOURCES_CAPTURE_DIR", captureDirectory, MAX_PATH)) return;
+        std::filesystem::create_directories(captureDirectory);
+        std::string captureError;
+        const bool saved = ds::test::captureUiFrame(std::filesystem::path(captureDirectory) / filename, &captureError);
+        if (!saved) std::printf("Sources capture failed: %s\n", captureError.c_str());
+        CHECK(saved);
+    };
+    captureSources("sources-bytes.bmp");
+    nativeUnchanged();
+
+    // Package-wide search runs on its own worker. Opening a hit selects the
+    // entry and navigates to the match without touching the native document.
+    tab.openPath(fixture.string());
+    settle();
+    auto waitSearch = [&] {
+        for (int i = 0; i < 15000 && tab.searching(); ++i) { Sleep(2); tab.pump(); }
+        CHECK(!tab.searching());
+    };
+    tab.searchPackage({"contextBridge"});
+    waitSearch();
+    CHECK(tab.searchResults() && !tab.searchResults()->hits.empty());
+    if (tab.searchResults() && !tab.searchResults()->hits.empty()) {
+        const auto hit = tab.searchResults()->hits.front();
+        CHECK(tab.package()->entries[hit.entry].path == "preload.js" && hit.line == 3);
+        tab.openSearchHit(0);
+        settle();
+        CHECK(tab.selectedEntry() == hit.entry && tab.selectedSourceOffset() == hit.offset);
+        CHECK(tab.sourceText().compare(static_cast<size_t>(hit.offset), 13, "contextBridge") == 0);
+    }
+    tab.searchElectronSurface();
+    waitSearch();
+    CHECK(tab.searchResults());
+    if (tab.searchResults()) {
+        CHECK(tab.searchResults()->needleHits.size() > 5);
+        CHECK(tab.searchResults()->needleHits[0] >= 1); // ipcMain.handle in main.js
+        CHECK(tab.searchResults()->needleHits[5] >= 1); // webPreferences in main.js
+    }
+    paint(); paint(true);
+    CHECK(logged.find("main.js:") != std::string::npos); // The scan opened the Find tab with hits.
+    captureSources("sources-search.bmp");
+    nativeUnchanged();
+
+    auto writeFile = [](const std::string& path, const std::string& bytes) {
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+        std::ofstream output(path, std::ios::binary);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    auto readFile = [](const std::string& path) {
+        std::ifstream input(path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(input)), {});
+    };
+    auto selectPath = [&](const std::string& path) {
+        if (!tab.package()) return;
+        for (size_t i = 0; i < tab.package()->entries.size(); ++i)
+            if (tab.package()->entries[i].path == path) { tab.selectEntry(i); break; }
+        settle();
+    };
+
+    // Clicking a name selects it: definitions resolve in the file, uses cycle,
+    // and string literals are picked whole.
+    selectPath("main.js");
+    {
+        const std::string& text = tab.sourceText();
+        const size_t use = text.find("then(createWindow)");
+        CHECK(use != std::string::npos);
+        tab.selectSourceToken(use + 7);
+        CHECK(tab.token() == "createWindow");
+        CHECK(tab.goToDefinition());
+        const size_t definition = tab.selectedSourceOffset();
+        CHECK(definition < use && text.substr(definition, 40).find("createWindow") != std::string::npos);
+        CHECK(tab.goToNextUse(true) && tab.token() == "createWindow");
+        tab.selectSourceToken(text.find("fixture:greeting") + 3);
+        CHECK(tab.token() == "fixture:greeting");
+        CHECK(!tab.goToDefinition());
+        paint(); paint(true);
+        CHECK(logged.find("Find in native code") != std::string::npos);
+    }
+    nativeUnchanged();
+
+    // A token found in native bytes: package modules on disk and the image open
+    // in Binary View. Opening a hit hands over offset + expected bytes only.
+    {
+        const std::string appDirectory = nativePath + ".native-app";
+        const std::string script = "const addon = require('./build/Release/addon.node');\naddon.openWidget();\n";
+        writeFile(appDirectory + "/package.json", "{\"name\":\"native-app\",\"main\":\"index.js\"}");
+        writeFile(appDirectory + "/index.js", script);
+        std::string addon = module;
+        addon.replace(0x240, 11, std::string("openWidget\0", 11));
+        writeFile(appDirectory + "/build/Release/addon.node", addon);
+        tab.openPath(appDirectory);
+        settle();
+        selectPath("index.js");
+        tab.selectSourceToken(script.find("openWidget") + 2);
+        CHECK(tab.token() == "openWidget");
+        auto waitNative = [&] {
+            paint();
+            for (int i = 0; i < 15000 && tab.searchingBinaries(); ++i) { Sleep(2); tab.pump(); }
+            CHECK(!tab.searchingBinaries());
+        };
+        tab.searchBinaries(ctx, tab.token());
+        waitNative();
+        const auto* modules = tab.nativeModuleResults();
+        CHECK(modules && modules->modules.size() == 1 && tab.binaryViewHits() == 0);
+        if (modules && modules->modules.size() == 1) {
+            CHECK(modules->modules[0].format == "Windows PE DLL (native module)");
+            CHECK(modules->modules[0].search.hits.size() == 1);
+            if (!modules->modules[0].search.hits.empty())
+                CHECK(modules->modules[0].search.hits[0].offset == 0x240 && modules->modules[0].search.hits[0].whole);
+        }
+        paint(); paint(true);
+        CHECK(logged.find("build/Release/addon.node (1 match)") != std::string::npos);
+        // The raw fixture image open in Binary View is 4096 x 0xC3.
+        tab.searchBinaries(ctx, "\xC3\xC3\xC3\xC3");
+        waitNative();
+        CHECK(tab.binaryViewHits() == 256);
+        ctx.requestedTab.clear();
+        CHECK(tab.openBinaryViewHit(ctx, 0, true));
+        CHECK(ctx.requestedTab == "Binary View" && ctx.requestedNativeLink.pending && ctx.requestedNativeLink.path.empty());
+        CHECK(SameDocumentResultImage(ctx.requestedNativeLink.owner, ctx.staticResultIdentity()));
+        CHECK(ctx.requestedNativeLink.fileOffset == 0 && ctx.requestedNativeLink.expected == "\xC3\xC3\xC3\xC3");
+        CHECK(ctx.requestedNativeLink.findUses);
+        ctx.requestedNativeLink = {};
+        ctx.requestedTab.clear();
+        paint(); paint(true);
+        CHECK(logged.find("Binary View: feature.raw") != std::string::npos);
+        captureSources("sources-native.bmp");
+    }
+    nativeUnchanged();
+
+    // Editing: a loose file is replaced in place (CRLF kept, one backup) and an
+    // archived entry rewrites the archive. Both reload at the same entry.
+    {
+        auto waitSave = [&] {
+            for (int i = 0; i < 15000 && tab.savingEdit(); ++i) { Sleep(2); tab.pump(); }
+            CHECK(!tab.savingEdit());
+            settle();
+        };
+        const std::string editDirectory = nativePath + ".edit-app";
+        const std::string original = "const value = 1;\r\nmodule.exports = value;\r\n";
+        writeFile(editDirectory + "/package.json", "{\"name\":\"edit-app\",\"main\":\"main.js\"}");
+        writeFile(editDirectory + "/main.js", original);
+        tab.openPath(editDirectory);
+        settle();
+        selectPath("main.js");
+        CHECK(tab.sourceText() == original);
+        CHECK(tab.beginEdit() && tab.editing() && !tab.editDirty());
+        CHECK(tab.editText() == "const value = 1;\nmodule.exports = value;\n");
+        paint(); paint(true);
+        CHECK(logged.find("Editing") != std::string::npos);
+        captureSources("sources-edit.bmp");
+        tab.setEditText("const value = 2;\nmodule.exports = value;\n");
+        CHECK(tab.editDirty());
+        CHECK(tab.saveEdit());
+        waitSave();
+        CHECK(tab.lastSave() && tab.lastSave()->ok() && !tab.editing());
+        CHECK(tab.sourceText() == "const value = 2;\r\nmodule.exports = value;\r\n");
+        CHECK(readFile(editDirectory + "/main.js") == "const value = 2;\r\nmodule.exports = value;\r\n");
+        CHECK(readFile(editDirectory + "/main.js.disasm-backup") == original);
+        paint(); paint(true);
+        CHECK(logged.find("Original kept as") != std::string::npos);
+
+        const std::string editArchive = nativePath + ".edit.asar";
+        writeFile(editArchive, archive);
+        tab.openPath(editArchive);
+        settle();
+        selectPath("modules/messages.cjs");
+        CHECK(tab.sourceText() == authored);
+        size_t pairs = 0, lone = 0;
+        for (size_t i = 0; i < authored.size(); ++i) {
+            if (authored[i] == '\r' && i + 1 < authored.size() && authored[i + 1] == '\n') { ++pairs; ++i; }
+            else if (authored[i] == '\r' || authored[i] == '\n') ++lone;
+        }
+        const bool crlf = pairs && !lone; // The editor shows consistent CRLF as LF.
+        CHECK(tab.beginEdit());
+        tab.setEditText(tab.editText() + "// edited in the archive\n");
+        CHECK(tab.saveEdit());
+        waitSave();
+        CHECK(tab.lastSave() && tab.lastSave()->ok() && tab.lastSave()->newHeaderSha256.size() == 64);
+        CHECK(tab.sourceText() == authored + "// edited in the archive" + (crlf ? "\r\n" : "\n"));
+        CHECK(tab.package() && tab.package()->entries.size() == 2 && tab.package()->name == "sources-ui-fixture");
+        CHECK(readFile(editArchive + ".disasm-backup") == archive);
+        paint(); paint(true);
+        CHECK(logged.find("ASAR header SHA-256") != std::string::npos);
+
+        // A lossy decode is never written back silently.
+        tab.openPath(latinPath);
+        settle();
+        CHECK(tab.beginEdit());
+        tab.setEditText(tab.editText() + "// more\n");
+        CHECK(!tab.saveEdit() && !tab.editError().empty());
+        tab.discardEdit();
+        CHECK(!tab.editing() && readFile(latinPath) == latin);
+    }
+    nativeUnchanged();
     // Superseding a large translation must never publish its completed work
     // over the subsequent small source selection.
     tab.openPath(largePath);

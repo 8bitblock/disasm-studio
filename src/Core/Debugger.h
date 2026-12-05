@@ -85,7 +85,9 @@ struct DbgLaunchRequest {
     // CREATE_PROCESS event before TLS, because clearing BeingDebugged may omit
     // the loader's initial breakpoint. Entry/hosted/watch plans remain separate.
     bool breakAtEntry = true;
+    bool runFreely = false; // launch and run immediately without initial/entry stop (e.g. Hide & Run)
     bool containedJob = false;
+    bool runAsInvoker = false; // pass __COMPAT_LAYER=RunAsInvoker to launch requireAdministrator EXEs without UAC
     std::optional<AuthorizationWatchPlan> authorizationPlan;
     AuthorizationWatchOptions authorizationOptions{};
     bool prelaunchNetworkObservation = false;
@@ -411,7 +413,9 @@ public:
                          bool breakAtEntry = true, bool containedJob = false,
                          const AuthorizationWatchPlan* authorizationPlan = nullptr,
                          AuthorizationWatchOptions authorizationOptions = {},
-                         bool prelaunchNetworkObservation = false);
+                         bool prelaunchNetworkObservation = false,
+                         bool runAsInvoker = false,
+                         bool runFreely = false);
 
     // Launch a validated bitness-compatible DLL host. lpApplicationName comes
     // from plan.executable while the already Windows-quoted argv is passed as
@@ -731,11 +735,15 @@ private:
     void   threadEntry(uint32_t pid, bool launch, std::wstring applicationPath,
                        std::wstring commandLine, bool breakAtEntry,
                        std::optional<DllDebugLaunchPlan> dllPlan,
-                       bool containedJob, uint64_t controlEpoch) noexcept;
+                       bool containedJob, uint64_t controlEpoch,
+                       bool runAsInvoker = false,
+                       bool runFreely = false) noexcept;
     void   threadMain(uint32_t pid, bool launch, std::wstring applicationPath,
                       std::wstring commandLine, bool breakAtEntry,
                       std::optional<DllDebugLaunchPlan> dllPlan,
-                      bool containedJob, uint64_t controlEpoch);
+                      bool containedJob, uint64_t controlEpoch,
+                      bool runAsInvoker = false,
+                      bool runFreely = false);
     void   emergencyThreadCleanup(const char* reason) noexcept;
     uint64_t beginSessionControl();
     bool   waitForStartup(std::string& err);
@@ -837,6 +845,10 @@ private:
         uint64_t configurationRevision = 0;
         DebugBreakpointBinding binding{DebugBreakpointProcessAddress{}};
         bool mappingRetired = false;
+        bool internalEntryOwner = false;
+        bool internalSyscallOwner = false;
+        bool internalSyscallSpeculative = false;
+        bool internalSyscallPinned = false;
     };
     using HardwareSlots = std::array<HwSlot,4>;
     struct HardwareCauseLedger {
@@ -902,9 +914,29 @@ private:
         const debugger_detail::HardwareContext& context, DebugHardwareEventEvidence& evidence, bool consume = true) noexcept;
     bool retireHardwareCauseAtOtherEventLocked(DebugThreadIdentity thread) noexcept;
     void retireHardwareCausesLocked(std::optional<DebugThreadIdentity> thread = {}) noexcept;
-    std::optional<DebugThreadIdentity> hardwareThreadIdentityLocked(void* handle) const noexcept;
+    std::optional<DebugThreadIdentity> hardwareThreadIdentityLocked(void* handle, bool allowKernelCompare = true) const noexcept;
     bool   applyHwToThread(void* hThread);
     bool   applyHwAllThreads();
+    bool   armInternalEntryHardwareBp(uint64_t addr, uint64_t moduleBase,
+                                      uint64_t moduleSize, uint64_t moduleGen);
+    bool   clearInternalEntryHardwareBp();
+    bool   armInternalSyscallHardwareBp(uint64_t addr, uint64_t moduleBase,
+                                        uint64_t moduleSize, uint64_t moduleGen,
+                                        bool speculative,
+                                        bool pinned = false,
+                                        uint64_t* evictedSpeculativeAddr = nullptr);
+    bool   confirmInternalSyscallHardwareBp(uint64_t addr);
+    bool   clearInternalSyscallHardwareBp(uint64_t addr);
+    bool   clearAllInternalSyscallHardwareBps();
+    bool   armInternalKiExceptionHardwareBp(uint64_t addr, uint64_t moduleBase,
+                                            uint64_t moduleSize, uint64_t moduleGen);
+    bool   transitionInternalKiExceptionToContinueHardwareBp(uint64_t continueVa,
+                                                             uint64_t unwindVa,
+                                                             uint64_t moduleBase,
+                                                             uint64_t moduleSize,
+                                                             uint64_t moduleGen);
+    bool   restoreInternalKiExceptionHardwareBp();
+    bool   anyHardwareSlotUsedLocked() const noexcept;
     bool   readDr6Clear(uint32_t tid, uint64_t& dr6, DebugHardwareEventEvidence& evidence, const NativeHardwareApi* native = nullptr);
 
     enum class AntiTrapKind : uint8_t {
@@ -923,12 +955,31 @@ private:
                            uint64_t ownerImageBase, uint64_t ownerImageSize);
     bool   handleAntiTrap(uint64_t va, uint32_t tid);
     bool   normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning = false,
-                    const debugger_detail::HeapInventoryEvidence* heapInventory = nullptr);
+                    const debugger_detail::HeapInventoryEvidence* heapInventory = nullptr,
+                    bool allowHideBeingDebugged = true,
+                    bool allowLaunchPebHeapFallback = false);
+    void   reConcealWakeBeingDebugged();
     bool   verifyAntiDebugSyntheticReturns();
     void   armAntiDebugForImage(uint64_t base, uint64_t size, bool mainImage,
                                 const std::string& moduleName,
                                 const std::string& modulePath,
-                                bool modulePathTrusted);
+                                bool modulePathTrusted,
+                                uint64_t moduleGen = 0);
+    void   populateDirectSyscallSsns(uint64_t ntdllBase, uint64_t ntdllSize);
+    size_t countHiddenFromDebuggerThreads() const noexcept;
+    void   prepareByteCleanNtdllSyscallDrs(uint64_t ntdllBase, uint64_t ntdllSize, uint64_t ntdllGen);
+    void   armByteCleanNtdllSyscallDrs();
+    void   armPinnedDirectSyscallsForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
+    void   armDirectSyscallGuardForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
+    bool   handleDirectSyscall(uint64_t va, uint32_t tid, bool viaDr);
+    bool   tryHandleNxDirectSyscallFault(uint32_t tid, uint64_t faultAddr, uint64_t rip,
+                                         bool& needPause);
+    bool   handleNxRearmSingleStep(uint32_t tid);
+    void   releaseNxRearmForExitingThread(uint32_t tid);
+    bool   handlePromotedDirectSyscallHit(uint32_t tid, uint8_t syscallSlots,
+                                          bool willPause, bool& needResumeFlag);
+    bool   completePendingNtQueryObjectFilter(uint32_t tid);
+    void   writeAntiDebugDiagnosticLog(const char* phase, uint32_t excCode = 0, uint64_t excVa = 0);
     void   restoreAntiDebugState(bool targetAlive);
     void   retireAntiDebugImage(uint64_t imageBase);
     void   addAntiDebugWarning(std::string warning);
@@ -1378,6 +1429,52 @@ private:
     size_t                           antiDebugRdtscBudgetRemaining_ = 0; // debug-thread only
     bool                             antiDebugCallHooksAllowed_ = true; // false when CET/unknown mitigation makes synthetic RET unsafe
 
+    // Byte-clean x64 direct-syscall (`0F 05`) guard state (debug-thread only).
+    struct NxSyscallPage {
+        uint64_t pageBase = 0;
+        uint64_t ownerImageBase = 0;
+        uint64_t ownerImageSize = 0;
+        uint64_t ownerModuleGen = 0;
+        uint32_t originalProtect = 0;
+        uint32_t demotedProtect = 0;
+        bool armed = false;
+        bool retired = false;
+        uint32_t nonSyscallExecFaults = 0;
+        uint32_t syscallHits = 0;
+        std::vector<uint64_t> candidates;
+    };
+    std::unordered_map<uint32_t, AntiDebugCall> directSyscallSsns_;
+    std::unordered_map<uint64_t, NxSyscallPage> nxSyscallPages_;
+    std::unordered_set<uint64_t>                promotedSyscallAddrs_;
+    NxPageRearmState                            pendingNxRearms_;
+    uint64_t                                    antiDebugMainImageBase_ = 0;
+    uint64_t                                    antiDebugMainImageSize_ = 0;
+    uint64_t                                    antiDebugNtdllBase_ = 0;
+    uint64_t                                    antiDebugNtdllSize_ = 0;
+    uint64_t                                    antiDebugNtdllGen_ = 0;
+    uint64_t                                    kiUserExceptionDispatcherVa_ = 0;
+    uint64_t                                    ntdllContinueSyscallVa_ = 0;
+    uint64_t                                    rtlRestoreContextVa_ = 0;
+    uint64_t                                    activeExceptionMaskVa_ = 0;
+    uint64_t                                    activeExceptionUnwindVa_ = 0;
+    uint32_t                                    pendingKiExceptionMaskTid_ = 0;
+    HwSlot                                      savedKiExceptionSlot_{};
+    HwSlot                                      savedKiExceptionUnwindSlot_{};
+    bool                                        hasSavedKiExceptionSlot_ = false;
+    bool                                        hasSavedKiExceptionUnwindSlot_ = false;
+    bool                                        sessionIsLaunch_ = false;
+    uint32_t                                    antiDebugExplorerPid_ = 0;
+    struct PendingNtQueryObjectFilter {
+        uint64_t bufferVa = 0;
+        size_t   bufferLen = 0;
+        uint64_t returnLengthVa = 0;
+        uint32_t infoClass = 0;
+        uint32_t spoofParentPid = 0; // non-zero => NtQueryInformationProcess(ProcessBasicInformation)
+    };
+    std::unordered_map<uint32_t, PendingNtQueryObjectFilter> pendingNtQueryObjectFilters_;
+    std::vector<std::string>                    antiDebugDiagEvents_;
+    std::vector<uint64_t>                       pendingNtdllSyscallDrs_;
+
     // Debug-thread-local handles (only touched on the debug thread).
     void*  hProcess_ = nullptr;                         // HANDLE
     bool   dbgHelpSessionInited_ = false;                // debug-thread-owned unwind session
@@ -1402,6 +1499,9 @@ private:
     // hProcMtx_ critical section as that handle. Never infer this from a later
     // snapshot: a detach/reattach can occur between the two observations.
     DebugTargetIdentity hProcessIdentity_{};
+    std::array<uint64_t, 2> concealedBeingDebuggedAddrs_{}; // guarded by hProcMtx_
+    size_t concealedBeingDebuggedCount_ = 0;                // guarded by hProcMtx_
+    std::atomic<bool> wakeExposedBeingDebugged_{false};
 };
 
 } // namespace ds

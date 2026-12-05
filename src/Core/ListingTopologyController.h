@@ -48,12 +48,12 @@ struct ListingTopologyAccess {
 };
 
 struct ListingTopologyLimits {
-    size_t descriptors = 1048576;
-    size_t topologyBytes = 256u * 1024u * 1024u;
+    size_t descriptors = 2097152;
+    size_t topologyBytes = 512u * 1024u * 1024u;
     size_t pages = 96;
     size_t pageBytes = 16u * 1024u * 1024u;
     size_t cacheBytes = 64u * 1024u * 1024u;
-    size_t checkpoints = 65536;
+    size_t checkpoints = 262144;
     size_t targets = 262144;
 };
 
@@ -82,6 +82,7 @@ public:
     size_t retainedCacheBytes() const;
     size_t retainedTopologyBytes() const;
     size_t rootLimit() const { return limits_.checkpoints; }
+    size_t descriptorLimit() const { return limits_.descriptors; }
     size_t pendingCount() const { return codePagePrefixPending_.size(); }
     bool needsBuild(const ListingTopologyStamp& stamp) const { return !listBuilt_ || !(stamp == listStamp_); }
     void acknowledgeBuild(const ListingTopologyStamp& stamp) { listBuilt_ = true; listStamp_ = stamp; }

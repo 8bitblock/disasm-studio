@@ -249,15 +249,44 @@ std::shared_ptr<const TriageLocalEvidence> BuildTriageLocalEvidence(
                     typed.name.erase(0, bang + 1);
                 }
             }
+            const bool networkCall = LookupNetworkApi(typed.dll, typed.name).has_value();
             for (const ApiArgumentObservation& argument : observation.arguments) { poll.tick(); 
                 CrackmeTriageApiArgumentInput converted;
                 converted.ordinal = argument.index;
                 converted.name = argument.parameter;
                 converted.literal = argument.stringLiteral;
+                converted.literalTruncated = argument.stringLiteralTruncated;
                 converted.address = argument.referencedAddress;
                 converted.addressValid = argument.referencedAddressValid;
                 converted.immediate = argument.immediate;
                 converted.immediateValid = argument.immediateValid;
+                if (networkCall) {
+                    // Annotation strings are short display previews. Recover
+                    // evidence only from the same image's exact string start;
+                    // an interior/missing address or a mismatched prefix must
+                    // not acquire a different literal's contents.
+                    if (converted.addressValid && !converted.literal.empty()) {
+                        const auto full = stringsByVA.find(converted.address);
+                        if (full != stringsByVA.end() &&
+                            full->second.starts_with(argument.stringLiteral)) {
+                            const size_t kept = (std::min)(full->second.size(),
+                                limits.calls.maxStringBytes);
+                            converted.literal.assign(full->second.data(), kept);
+                            const auto truncated = stringTruncatedByVA.find(
+                                converted.address);
+                            converted.literalTruncated = kept != full->second.size() ||
+                                (truncated != stringTruncatedByVA.end()
+                                    ? truncated->second
+                                    : true);
+                        }
+                    }
+                    if (converted.literal.size() > limits.calls.maxStringBytes) {
+                        converted.literal.resize(limits.calls.maxStringBytes);
+                        converted.literalTruncated = true;
+                    }
+                    if (converted.literalTruncated)
+                        result->apiCallsComplete = false;
+                }
                 if (converted.addressValid) {
                     converted.fileOffsetValid = passInputs.bin->vaToOffset(
                         converted.address, converted.fileOffset);
@@ -800,7 +829,7 @@ std::shared_ptr<const TriageLocalEvidence> BuildTriageLocalEvidence(
                     }
                 }
             }
-            if (LookupNetworkApi(typed.dll, typed.name)) {
+            if (networkCall) {
                 if (result->apiCalls.size() < limits.calls.maxTypedCalls)
                     result->apiCalls.push_back(std::move(typed));
                 else

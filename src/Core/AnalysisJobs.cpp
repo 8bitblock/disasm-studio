@@ -319,6 +319,150 @@ void sortDedupAndCap(std::vector<T>& values, size_t cap, bool& wasTruncated,
     }
 }
 
+struct ByteSpan {
+    size_t offset = 0;
+    size_t length = 0;
+};
+
+// Partition structured images into non-executable spans first and executable
+// section spans second. On large binaries (e.g. 24+ MB .text before .rdata),
+// sequential offset-0 scanning filled the string cap with accidental opcode
+// ASCII runs before reaching .rdata. Raw images and images without executable
+// sections retain a single [0, n) span so progress/cancellation checkpoints
+// and small-image outputs remain identical.
+void buildStringScanSpans(const BinaryFile& bin, size_t n,
+                          std::vector<ByteSpan>& primary,
+                          std::vector<ByteSpan>& secondary) {
+    primary.clear();
+    secondary.clear();
+    if (!n) return;
+    if (bin.format() == BinFormat::Raw || bin.sections().empty()) {
+        primary.push_back({ 0, n });
+        return;
+    }
+
+    std::vector<std::pair<size_t, size_t>> execRanges;
+    for (const Section& s : bin.sections()) {
+        const bool isCode = s.executable || (s.characteristics & 0x00000020u) != 0;
+        if (!isCode || !s.rawSize || s.rawOffset >= n) continue;
+        const size_t start = static_cast<size_t>(s.rawOffset);
+        const uint64_t rawEnd64 = s.rawOffset + std::min<uint64_t>(s.rawSize, n - s.rawOffset);
+        const size_t end = static_cast<size_t>(std::min<uint64_t>(rawEnd64, n));
+        if (end > start) execRanges.emplace_back(start, end);
+    }
+    if (execRanges.empty()) {
+        primary.push_back({ 0, n });
+        return;
+    }
+
+    std::sort(execRanges.begin(), execRanges.end());
+    size_t cursor = 0;
+    for (const auto& [rawStart, rawEnd] : execRanges) {
+        if (rawEnd <= cursor) continue;
+        const size_t start = std::max(rawStart, cursor);
+        if (start > cursor) primary.push_back({ cursor, start - cursor });
+        if (!secondary.empty() && secondary.back().offset + secondary.back().length == start)
+            secondary.back().length += rawEnd - start;
+        else
+            secondary.push_back({ start, rawEnd - start });
+        cursor = rawEnd;
+    }
+    if (cursor < n) primary.push_back({ cursor, n - cursor });
+}
+
+template <class Emit>
+bool scanNarrowSpans(const uint8_t* base, const std::vector<ByteSpan>& spans,
+                     size_t& accepted, size_t acceptedLimit,
+                     size_t& progressBase, size_t& nextPoll, Emit&& emit,
+                     std::atomic<uint32_t>* progress = nullptr,
+                     const std::function<bool()>& cancelled = {}) {
+    if (!base || accepted >= acceptedLimit) return true;
+    for (const ByteSpan& span : spans) {
+        if (!span.length) continue;
+        const uint8_t* d = base + span.offset;
+        const size_t n = span.length;
+        for (size_t i = 0; i < n;) {
+            const size_t progressPos = progressBase + i;
+            if (progressPos >= nextPoll && pollStringScan(progressPos, nextPoll, progress, cancelled))
+                return false;
+            const size_t start = i;
+            size_t chars = 0;
+            size_t storeEnd = start;
+            while (i < n) {
+                const size_t innerPos = progressBase + i;
+                if (innerPos >= nextPoll && pollStringScan(innerPos, nextPoll, progress, cancelled))
+                    return false;
+                const size_t unit = printableUtf8Unit(d + i, n - i);
+                if (!unit) break;
+                if (i + unit - start <= kMaxStoredStringBytes) storeEnd = i + unit;
+                i += unit;
+                ++chars;
+            }
+            if (chars >= 4) {
+                OffsetString s;
+                s.offset = span.offset + start;
+                s.text.assign(reinterpret_cast<const char*>(d + start), storeEnd - start);
+                s.textTruncated = storeEnd < i;
+                if (emit(std::move(s)) && ++accepted >= acceptedLimit) {
+                    progressBase += i;
+                    return true;
+                }
+            }
+            if (i == start) ++i;
+        }
+        progressBase += n;
+    }
+    return true;
+}
+
+template <class Emit>
+bool scanWideAsciiSpans(const uint8_t* base, const std::vector<ByteSpan>& spans,
+                        size_t& accepted, size_t acceptedLimit,
+                        size_t& progressBase, size_t& nextPoll, Emit&& emit,
+                        const std::function<bool()>& cancelled = {}) {
+    if (!base || accepted >= acceptedLimit) return true;
+    for (const ByteSpan& span : spans) {
+        if (span.length < 2) { progressBase += span.length; continue; }
+        const uint8_t* d = base + span.offset;
+        const size_t n = span.length;
+        for (size_t i = 0; i + 1 < n;) {
+            const size_t progressPos = progressBase + i;
+            if (progressPos >= nextPoll && pollStringScan(progressPos, nextPoll, nullptr, cancelled))
+                return false;
+            const size_t start = i;
+            size_t j = i;
+            size_t chars = 0;
+            std::string text;
+            text.reserve(64);
+            while (j + 1 < n && d[j + 1] == 0
+                   && ((d[j] >= 0x20 && d[j] < 0x7F) || d[j] == '\t')) {
+                const size_t innerPos = progressBase + j;
+                if (innerPos >= nextPoll && pollStringScan(innerPos, nextPoll, nullptr, cancelled))
+                    return false;
+                if (text.size() < kMaxStoredStringBytes) text.push_back((char)d[j]);
+                j += 2;
+                ++chars;
+            }
+            if (chars >= 4) {
+                OffsetString s;
+                s.offset = span.offset + start;
+                s.text = std::move(text);
+                s.wide = true;
+                s.textTruncated = chars > kMaxStoredStringBytes;
+                if (emit(std::move(s)) && ++accepted >= acceptedLimit) {
+                    progressBase += j;
+                    return true;
+                }
+                i = j;
+            } else {
+                ++i;
+            }
+        }
+        progressBase += n;
+    }
+    return true;
+}
+
 } // namespace
 
 std::vector<StrResult> ScanStringsImage(const BinaryFile& bin, size_t cap,
@@ -333,8 +477,12 @@ std::vector<StrResult> ScanStringsImage(const BinaryFile& bin, size_t cap,
     const size_t n = d.size();
     const size_t perKindLimit = onePastCap(cap);
 
-    // Scan each encoding to cap+1 independently, then merge by address. This keeps
-    // a narrow-string-heavy image from starving every UTF-16 result at the old cap.
+    std::vector<ByteSpan> primarySpans, secondarySpans;
+    buildStringScanSpans(bin, n, primarySpans, secondarySpans);
+
+    // Scan non-executable data spans first and cap/merge them before admitting
+    // executable-section strings into any remaining capacity. Otherwise low-VA
+    // .text opcode noise would evict higher-VA .rdata strings when sorted by VA.
     std::vector<StrResult> narrow, wide;
     narrow.reserve(std::min<size_t>(cap, 4096));
     wide.reserve(std::min<size_t>(cap, 1024));
@@ -344,18 +492,23 @@ std::vector<StrResult> ScanStringsImage(const BinaryFile& bin, size_t cap,
         dst.push_back({ va, std::move(s.text), s.wide, s.textTruncated });
         return true;
     };
-    if (!scanNarrow(data, n, perKindLimit,
-                    [&](OffsetString&& s) { return mappedEmit(narrow, std::move(s)); },
-                    progress, cancelled))
-        return out;
-    if (!scanWideAscii(data, n, perKindLimit,
-                       [&](OffsetString&& s) { return mappedEmit(wide, std::move(s)); },
-                       cancelled))
-        return out;
-    if (cancelled && cancelled()) return out;
-    if (progress) {
-        const size_t u32max = std::numeric_limits<uint32_t>::max();
-        progress->store((uint32_t)std::min(n, u32max), std::memory_order_relaxed);
+    size_t narrowProgressBase = 0;
+    size_t narrowNextPoll = (progress || cancelled) ? 0 : std::numeric_limits<size_t>::max();
+    size_t wideProgressBase = 0;
+    size_t wideNextPoll = cancelled ? 0 : std::numeric_limits<size_t>::max();
+    {
+        size_t accepted = 0;
+        auto emitNarrow = [&](OffsetString&& s) { return mappedEmit(narrow, std::move(s)); };
+        if (!scanNarrowSpans(data, primarySpans, accepted, perKindLimit,
+                             narrowProgressBase, narrowNextPoll, emitNarrow, progress, cancelled))
+            return out;
+    }
+    {
+        size_t accepted = 0;
+        auto emitWide = [&](OffsetString&& s) { return mappedEmit(wide, std::move(s)); };
+        if (!scanWideAsciiSpans(data, primarySpans, accepted, perKindLimit,
+                                wideProgressBase, wideNextPoll, emitWide, cancelled))
+            return out;
     }
 
     bool wasTruncated = narrow.size() > cap || wide.size() > cap;
@@ -363,6 +516,67 @@ std::vector<StrResult> ScanStringsImage(const BinaryFile& bin, size_t cap,
     std::move(narrow.begin(), narrow.end(), std::back_inserter(out));
     std::move(wide.begin(), wide.end(), std::back_inserter(out));
     sortDedupAndCap(out, cap, wasTruncated, [](const StrResult& s) { return s.address; });
+
+    if (!secondarySpans.empty()) {
+        if (out.size() < cap) {
+            const size_t remainingCap = cap - out.size();
+            const size_t secondaryLimit = onePastCap(remainingCap);
+            std::vector<StrResult> secNarrow, secWide;
+            size_t acceptedNarrow = 0, acceptedWide = 0;
+            if (!scanNarrowSpans(data, secondarySpans, acceptedNarrow, secondaryLimit,
+                                 narrowProgressBase, narrowNextPoll,
+                                 [&](OffsetString&& s) { return mappedEmit(secNarrow, std::move(s)); },
+                                 progress, cancelled))
+                return {};
+            if (!scanWideAsciiSpans(data, secondarySpans, acceptedWide, secondaryLimit,
+                                    wideProgressBase, wideNextPoll,
+                                    [&](OffsetString&& s) { return mappedEmit(secWide, std::move(s)); },
+                                    cancelled))
+                return {};
+            wasTruncated = wasTruncated || secNarrow.size() > remainingCap || secWide.size() > remainingCap;
+            std::vector<StrResult> secOut;
+            secOut.reserve(secNarrow.size() + secWide.size());
+            std::move(secNarrow.begin(), secNarrow.end(), std::back_inserter(secOut));
+            std::move(secWide.begin(), secWide.end(), std::back_inserter(secOut));
+            sortDedupAndCap(secOut, remainingCap, wasTruncated, [](const StrResult& s) { return s.address; });
+            if (!secOut.empty()) {
+                std::move(secOut.begin(), secOut.end(), std::back_inserter(out));
+                std::sort(out.begin(), out.end(), [](const StrResult& a, const StrResult& b) {
+                    if (a.address != b.address) return a.address < b.address;
+                    return a.wide < b.wide;
+                });
+            }
+        } else if (!wasTruncated) {
+            // Check whether executable spans hold at least one additional string so
+            // `truncated` remains accurate when primary spans hit `cap` exactly.
+            size_t probeNarrow = 0, probeWide = 0;
+            bool extra = false;
+            if (!scanNarrowSpans(data, secondarySpans, probeNarrow, 1,
+                                 narrowProgressBase, narrowNextPoll,
+                                 [&](OffsetString&& s) {
+                                     uint64_t va = 0;
+                                     if (!bin.offsetToVA(s.offset, va)) return false;
+                                     extra = true;
+                                     return true;
+                                 }, progress, cancelled))
+                return {};
+            if (!extra && !scanWideAsciiSpans(data, secondarySpans, probeWide, 1,
+                                              wideProgressBase, wideNextPoll,
+                                              [&](OffsetString&& s) {
+                                                  uint64_t va = 0;
+                                                  if (!bin.offsetToVA(s.offset, va)) return false;
+                                                  extra = true;
+                                                  return true;
+                                              }, cancelled))
+                return {};
+            if (extra) wasTruncated = true;
+        }
+    }
+    if (cancelled && cancelled()) return {};
+    if (progress) {
+        const size_t u32max = std::numeric_limits<uint32_t>::max();
+        progress->store((uint32_t)std::min(n, u32max), std::memory_order_relaxed);
+    }
     if (truncated) *truncated = wasTruncated;
     return out;
 }
@@ -431,7 +645,18 @@ static void ApplyGuessedNames(AnalyzeOut& out, const BinaryFile& bin,
         if (strings.empty()) return std::string();
         auto it = std::lower_bound(strings.begin(), strings.end(), va,
                                    [](const StrResult& s, uint64_t a) { return s.address < a; });
-        return (it != strings.end() && it->address == va) ? it->text : std::string();
+        if (it != strings.end() && it->address == va) return it->text;
+        if (it != strings.begin()) {
+            const auto prev = std::prev(it);
+            if (!prev->wide && va > prev->address) {
+                const uint64_t delta = va - prev->address;
+                if (delta < prev->text.size() &&
+                    prev->text.size() - static_cast<size_t>(delta) >= 4 &&
+                    (static_cast<unsigned char>(prev->text[static_cast<size_t>(delta)]) & 0xC0u) != 0x80u)
+                    return prev->text.substr(static_cast<size_t>(delta));
+            }
+        }
+        return std::string();
     };
 
     const bool rawStart = bin.format() == BinFormat::Raw;

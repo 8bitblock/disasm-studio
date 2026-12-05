@@ -1,7 +1,9 @@
 # Validate the single source inventory and the headers crossing library boundaries.
 [CmdletBinding()]
-param([switch]$PassThru, [string]$SourceRoot = (Split-Path -Parent $PSScriptRoot))
+param([switch]$PassThru, [string]$SourceRoot)
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in param defaults.
+if (!$SourceRoot) { $SourceRoot = Split-Path -Parent $PSScriptRoot }
 $repo = [IO.Path]::GetFullPath($SourceRoot).TrimEnd([char[]]'\/')
 [xml]$inventory = Get-Content -LiteralPath (Join-Path $repo 'DisasmStudio.sources.props') -Raw
 $items = @($inventory.Project.ItemGroup.DsRuntimeSource)

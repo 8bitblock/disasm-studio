@@ -16,6 +16,24 @@ Use [native software breakpoint requests](#native-software-breakpoint-requests) 
   remains unchanged. Lost helper/module proof retires the request and holds the retirement
   event; its bounded visibility marker grants no consumption authority. Cleanup injection
   retains its original owner and does not depend on Running admission.
+- **Protector concealment, wakes, privileges and cross-page reads.** `EnableCurrentProcessDebugPrivilege`
+  enables `SeDebugPrivilege` (`SE_DEBUG_NAME`) when present on the process token before live inspection,
+  passive dump, or debugger attach; non-elevated access-denied or `ERROR_ELEVATION_REQUIRED` (`740`) errors
+  offer explicit UAC relaunch (`RelaunchDisasmStudioElevated`) or `runAsInvoker` (`__COMPAT_LAYER=RunAsInvoker`).
+  Multi-page `ReadProcessMemory` failures at an uncommitted or `PAGE_NOACCESS` boundary fall back to
+  page-aligned contiguous prefix reads. Protector-compatible `AntiDebugPolicy` options remain opt-in:
+  `RecommendedAntiDebugPolicy()` enables `preserveCodeIntegrity` (suppressing `0xCC` hooks in `ntdll.dll` and
+  forbidding software entry-BP fallback for CRC-protected targets, while `ApiHookAntiDebugPolicy()` opts into
+  `ntdll.dll` `INT3` hooks) together with `interceptDirectSyscalls` (byte-clean x64 direct-syscall `0F 05`
+  interception via NX-only `PAGE_READONLY`/`PAGE_READWRITE`/`PAGE_WRITECOPY` page demotion with zero
+  data-read faults, dynamically resolved `ntdll` SSNs, `DR0`–`DR3` promotion via `internalSyscallOwner`,
+  hot-page speculative DR offloading/pruning, and conditional protection restoration on detach);
+  `hideBeingDebugged` clears `PEB.BeingDebugged` (`+ WOW64 PEB32`) before TLS callbacks on Launch and at
+  initial break on Attach while temporarily restoring `1` around `DebugBreakProcess` (`DbgUiRemoteBreakin`)
+  wakes so `Pause` and `Detach` keep working; `hardwareEntryBreakpoint` arms an internal `DR0`–`DR3` execute
+  trap (`internalEntryOwner`); and `neutralizeInvalidHandleClose` continues first-chance `0xC0000008`
+  (`STATUS_INVALID_HANDLE`) probes with `DBG_CONTINUE`. User-mode concealment never claims kernel-driver
+  anti-cheat bypass.
 
 Remote-allocation preparation, publication, pointer lifetime and failed-free obligations are defined once under [native register mutation authority](native-execution.md#native-pause-and-register-authority).
 

@@ -4,9 +4,11 @@
 // Real Win32 process enumeration, attach/detach (debug API), and memory reads.
 // This is the native-process backend for the Communications + Memory tabs.
 //
+#include "BinaryMetadataTypes.h"
 #include <cstdint>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -94,6 +96,63 @@ public:
     bool busy() const { return busy_.load(std::memory_order_acquire); }
 private:
     struct Result { std::vector<ProcessInfo> processes; std::string status; };
+    void run(std::stop_token stop);
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool requested_ = false;
+    std::optional<Result> ready_;
+    std::atomic<bool> busy_{false};
+    std::jthread worker_;
+};
+
+// Resolve a Windows Shell Link (.lnk) or 0-byte WindowsApps AppExecLink reparse
+// stub to its backing target binary when that target exists on disk. Preserves
+// `utf8Path` unchanged when the input is already a direct file or cannot be
+// resolved to an existing file.
+bool ResolveOpenBinaryPath(const std::string& utf8Path,
+                           std::string& resolvedUtf8Out,
+                           std::string* noteOut = nullptr);
+
+// Win32 shared-file reader compatible with BinaryLoadOptions::sharedFileFallback.
+// Opens files with FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE (so
+// running or self-updating binaries held with DELETE share mode still open) and
+// transparently follows 0-byte AppExecLink reparse stubs or .lnk shortcuts.
+bool ReadWindowsFileShared(const std::string& utf8Path,
+                           uint64_t maxBytes,
+                           size_t readChunkBytes,
+                           const std::function<bool()>& cancelled,
+                           std::vector<uint8_t>& bytesOut,
+                           std::string& resolvedUtf8PathOut,
+                           BinaryLoadError& errorOut,
+                           std::string& errorTextOut);
+
+struct InstalledAppInfo {
+    std::string displayName;
+    std::string exeName;
+    std::string path;
+    std::string source;       // Running, LocalAppData, Start Menu, Desktop, Registry
+    std::string windowTitle;
+    uint32_t    pid = 0;
+    uint64_t    creationTime = 0;
+    bool        running = false;
+    bool        is64 = false;
+    bool        bitnessKnown = false;
+};
+
+bool MatchInstalledAppFilter(const InstalledAppInfo& app, std::string_view query);
+std::vector<InstalledAppInfo> EnumerateInstalledAndRunningApps(
+    std::string* status = nullptr,
+    std::stop_token stop = {});
+
+class InstalledAppCatalog {
+public:
+    InstalledAppCatalog();
+    ~InstalledAppCatalog();
+    void requestRefresh();
+    bool poll(std::vector<InstalledAppInfo>& apps, std::string& status);
+    bool busy() const { return busy_.load(std::memory_order_acquire); }
+private:
+    struct Result { std::vector<InstalledAppInfo> apps; std::string status; };
     void run(std::stop_token stop);
     std::mutex mutex_;
     std::condition_variable cv_;

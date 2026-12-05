@@ -43,6 +43,36 @@ int main() {
     assert(!DecideAntiDebugCall(p, AntiDebugCall::NtQueryInformationProcess, 31, 3).intercept);
     auto kernel = DecideAntiDebugCall(p, AntiDebugCall::NtQuerySystemInformation, 35, 2);
     assert(kernel.intercept && kernel.output == AntiDebugOutput::KernelDebuggerInfo);
+    auto kernelPadded = DecideAntiDebugCall(p, AntiDebugCall::NtQuerySystemInformation, 35, 8);
+    assert(kernelPadded.intercept && kernelPadded.requiredOutputBytes == 2 &&
+           kernelPadded.output == AntiDebugOutput::KernelDebuggerInfo);
+    assert(!DecideAntiDebugCall(p, AntiDebugCall::NtQuerySystemInformation, 35, 1).intercept);
+
+    const AntiDebugPolicy rec = RecommendedAntiDebugPolicy();
+    assert(rec.enabled() && rec.preserveCodeIntegrity && !rec.requiresNtdllHooks());
+    assert(rec.normalizePeb && rec.hideBeingDebugged && rec.normalizeProcessHeap);
+    assert(rec.neutralizeInvalidHandleClose && rec.hardwareEntryBreakpoint);
+    assert(rec.byteCleanNtdllDrHooks && rec.interceptDirectSyscalls && rec.mediatesCalls());
+    assert(rec.hideProcessDebugQueries && rec.hideKernelDebuggerQuery &&
+           rec.acceptThreadHideRequests && rec.maskDebugRegisters);
+    assert(!rec.syntheticClock && rec.rdtsc == RdtscInterception::Off);
+    const auto recReport = BuildAntiDebugCapabilityReport(rec);
+    bool reportsConcealedBeingDebugged = false, reportsHwEntry = false, reportsByteClean = false,
+         reportsDirectSyscall = false, reportsVisibleInRec = false;
+    for (const auto& coverage : recReport.userModeCoverage) {
+        reportsConcealedBeingDebugged |= coverage.find("reversible PEB.BeingDebugged concealment") != std::string::npos;
+        reportsHwEntry |= coverage.find("byte-clean hardware execute entry breakpoint") != std::string::npos;
+        reportsByteClean |= coverage.find("byte-clean protector mode") != std::string::npos;
+        reportsDirectSyscall |= coverage.find("NX-only pages") != std::string::npos;
+        reportsVisibleInRec |= coverage.find("PEB.BeingDebugged remains visible") != std::string::npos;
+    }
+    assert(reportsConcealedBeingDebugged && reportsHwEntry && reportsByteClean &&
+           reportsDirectSyscall && !reportsVisibleInRec);
+
+    const AntiDebugPolicy hooks = ApiHookAntiDebugPolicy();
+    assert(hooks.enabled() && !hooks.preserveCodeIntegrity && hooks.requiresNtdllHooks());
+    assert(hooks.hideProcessDebugQueries && hooks.hideKernelDebuggerQuery && hooks.acceptThreadHideRequests);
+    assert(hooks.neutralizeInvalidHandleClose && hooks.maskDebugRegisters && hooks.syntheticClock);
     assert(DecideAntiDebugCall(p, AntiDebugCall::NtSetInformationThread, 17, 0,
                               false, 8, true, false).intercept);
     assert(!DecideAntiDebugCall(p, AntiDebugCall::NtSetInformationThread, 17, 0,
@@ -160,6 +190,116 @@ int main() {
     assert(stats.warnings.size() == 2 && stats.warningsDropped == 1);
     assert(!AddAntiDebugWarning(stats, std::string(400, 'x'), 2));
     assert(stats.warningsDropped == 2);
+
+    // NX-only page protection demotion (strip EXECUTE while keeping READ/WRITE).
+    assert(IsExecutablePageProtect(0x20u));  // PAGE_EXECUTE_READ
+    assert(IsExecutablePageProtect(0x40u));  // PAGE_EXECUTE_READWRITE
+    assert(IsExecutablePageProtect(0x80u));  // PAGE_EXECUTE_WRITECOPY
+    assert(!IsExecutablePageProtect(0x02u)); // PAGE_READONLY
+    assert(!IsExecutablePageProtect(0x120u));// PAGE_EXECUTE_READ | PAGE_GUARD
+    assert(StripExecutePageProtect(0x20u) == 0x02u);  // RX -> R
+    assert(StripExecutePageProtect(0x40u) == 0x04u);  // RWX -> RW
+    assert(StripExecutePageProtect(0x80u) == 0x08u);  // WCX -> WC
+    assert(StripExecutePageProtect(0x220u) == 0x202u);// preserve PAGE_NOCACHE
+    assert(StripExecutePageProtect(0x10u) == 0u);     // PAGE_EXECUTE (execute-only) skipped safely
+    assert(StripExecutePageProtect(0x120u) == 0u);    // PAGE_GUARD skipped
+    assert(StripExecutePageProtect(0x01u) == 0u);     // PAGE_NOACCESS skipped
+    assert(StripExecutePageProtect(0x04u) == 0u);     // already non-exec
+
+    // x64 ntdll SSN extraction.
+    const uint8_t win11Stub[] = {
+        0x4C, 0x8B, 0xD1, 0xB8, 0x19, 0x00, 0x00, 0x00,
+        0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
+        0x75, 0x03, 0x0F, 0x05, 0xC3
+    };
+    const auto parsedSsn = ParseX64NtdllSyscallNumber(win11Stub, sizeof(win11Stub));
+    assert(parsedSsn && *parsedSsn == 0x19u);
+    const auto syscOff = FindX64NtdllSyscallOffset(win11Stub, sizeof(win11Stub));
+    assert(syscOff && *syscOff == 18u);
+    const uint8_t reorderedStub[] = { 0xB8, 0x36, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0xD1, 0x0F, 0x05, 0xC3 };
+    const auto parsedReordered = ParseX64NtdllSyscallNumber(reorderedStub, sizeof(reorderedStub));
+    assert(parsedReordered && *parsedReordered == 0x36u);
+    const uint8_t hookedStub[] = { 0xE9, 0x11, 0x22, 0x33, 0x44, 0xB8, 0x19, 0x00, 0x00, 0x00, 0x0F, 0x05 };
+    assert(!ParseX64NtdllSyscallNumber(hookedStub, sizeof(hookedStub)).has_value());
+    assert(!FindX64NtdllSyscallOffset(hookedStub, sizeof(hookedStub)).has_value());
+    const uint8_t badSsnStub[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0x00, 0x20, 0x00, 0x00, 0x0F, 0x05, 0xC3 };
+    assert(!ParseX64NtdllSyscallNumber(badSsnStub, sizeof(badSsnStub)).has_value());
+
+    // Direct-syscall candidate follow-byte filtering.
+    const uint8_t followRet[] = { 0xC3 };
+    const uint8_t followJmp[] = { 0xE9, 0x10, 0x00, 0x00, 0x00 };
+    const uint8_t followAddRsp[] = { 0x48, 0x83, 0xC4, 0x38 };
+    const uint8_t followTest[] = { 0x85, 0xC0 };
+    const uint8_t followJunk[] = { 0xF4, 0x00 }; // hlt
+    const uint8_t followZero[] = { 0x00, 0x00 }; // add [rax], al (zero padding)
+    assert(LooksLikeDirectSyscallFollowBytes(followRet, sizeof(followRet)));
+    assert(LooksLikeDirectSyscallFollowBytes(followJmp, sizeof(followJmp)));
+    assert(LooksLikeDirectSyscallFollowBytes(followAddRsp, sizeof(followAddRsp)));
+    assert(LooksLikeDirectSyscallFollowBytes(followTest, sizeof(followTest)));
+    assert(!LooksLikeDirectSyscallFollowBytes(followJunk, sizeof(followJunk)));
+    assert(!LooksLikeDirectSyscallFollowBytes(followZero, sizeof(followZero)));
+
+    const uint8_t scanBlob[] = {
+        0x90, 0x0F, 0x05, 0xC3,             // offset 1: valid syscall; ret
+        0x0F, 0x05, 0x00, 0x00,             // offset 4: packed/zero noise (rejected)
+        0x0F, 0x05, 0x48, 0x83, 0xC4, 0x38, // offset 8: valid syscall; add rsp, 0x38
+        0x0F, 0x05, 0xF4                    // offset 14: hlt noise (rejected)
+    };
+    const auto cands = FindDirectSyscallCandidates(0x140001000ULL, scanBlob, sizeof(scanBlob));
+    assert(cands.size() == 2 && cands[0] == 0x140001001ULL && cands[1] == 0x140001008ULL);
+
+    // Multi-thread NX page re-arm leases.
+    NxPageRearmState nxRearms;
+    assert(nxRearms.begin(101, 0x140001000ULL, 0x140000000ULL));
+    assert(nxRearms.begin(102, 0x140001000ULL, 0x140000000ULL));
+    assert(!nxRearms.begin(101, 0x140002000ULL, 0x140000000ULL));
+    assert(nxRearms.hasPage(0x140001000ULL) && nxRearms.size() == 2);
+    auto nx1 = nxRearms.take(101);
+    assert(nx1 && nx1->pageBase == 0x140001000ULL && nxRearms.hasPage(0x140001000ULL));
+    auto nx2 = nxRearms.take(102);
+    assert(nx2 && !nxRearms.hasPage(0x140001000ULL) && nxRearms.size() == 0);
+    assert(nxRearms.begin(103, 0x140003000ULL, 0x140000000ULL));
+    assert(nxRearms.takeOwner(0x140000000ULL) && !nxRearms.takeOwner(0x140000000ULL));
+
+    // Pinned direct-syscall RVA parsing/formatting and event deduplication.
+    std::vector<uint64_t> pinned;
+    std::string parseErr;
+    assert(ParsePinnedDirectSyscallRvas("main+0x2FF2313, 0x2FF2313; +1234", pinned, &parseErr));
+    assert(pinned.size() == 2 && pinned[0] == 0x2FF2313ULL && pinned[1] == 0x1234ULL);
+    assert(FormatPinnedDirectSyscallRvas(pinned) == "0x2FF2313, 0x1234");
+    assert(!ParsePinnedDirectSyscallRvas("0x0", pinned, &parseErr) && !parseErr.empty());
+    assert(!ParsePinnedDirectSyscallRvas("0x1, 0x2, 0x3, 0x4", pinned, &parseErr)); // > 3 cap
+    assert(!ParsePinnedDirectSyscallRvas("0xZZZ", pinned, &parseErr));
+    AntiDebugPolicy pinnedOnly;
+    pinnedOnly.preserveCodeIntegrity = true;
+    pinnedOnly.hideProcessDebugQueries = true;
+    pinnedOnly.pinnedDirectSyscallRvas = { 0x2FF2313ULL };
+    assert(pinnedOnly.enabled() && !pinnedOnly.requiresNtdllHooks() && pinnedOnly.usesDirectSyscallMediation());
+
+    AntiDebugSessionStats evStats;
+    RecordDirectSyscallEvent(evStats, { 0x142FF2313ULL, 0x2FF2313ULL, 0x19u, 7u, "NtQueryInformationProcess", "concealed", true, true, 1 }, 2);
+    RecordDirectSyscallEvent(evStats, { 0x142FF2313ULL, 0x2FF2313ULL, 0x19u, 7u, "NtQueryInformationProcess", "concealed", true, true, 1 }, 2);
+    assert(evStats.recentDirectSyscalls.size() == 1 && evStats.recentDirectSyscalls[0].count == 2);
+    RecordDirectSyscallEvent(evStats, { 0x142FF2313ULL, 0x2FF2313ULL, 0x19u, 30u, "NtQueryInformationProcess", "concealed", true, true, 1 }, 2);
+    RecordDirectSyscallEvent(evStats, { 0x142FF2313ULL, 0x2FF2313ULL, 0x19u, 0u, "NtQueryInformationProcess", "pass through", false, true, 1 }, 2);
+    assert(evStats.recentDirectSyscalls.size() == 2 && evStats.recentDirectSyscalls[0].infoClass == 30u);
+
+    // NtQueryObject(ObjectTypesInformation=3) DebugObject scrubbing.
+    std::vector<uint8_t> objBuf(8 + 104 + 24, 0);
+    objBuf[0] = 1; // NumberOfTypes = 1
+    objBuf[8 + 0] = 22; // Length = 22 bytes ("DebugObject")
+    objBuf[8 + 2] = 24; // MaximumLength = 24 bytes
+    objBuf[8 + 16] = 3; // TotalNumberOfObjects = 3
+    objBuf[8 + 20] = 2; // TotalNumberOfHandles = 2
+    objBuf[8 + 32] = 5; // HighWaterNumberOfObjects = 5
+    objBuf[8 + 36] = 4; // HighWaterNumberOfHandles = 4
+    const char16_t kDbgObj[] = u"DebugObject";
+    for (size_t i = 0; i < 11; ++i) {
+        objBuf[8 + 104 + i * 2] = static_cast<uint8_t>(kDbgObj[i]);
+        objBuf[8 + 104 + i * 2 + 1] = 0;
+    }
+    assert(ScrubX64DebugObjectTypesBuffer(objBuf.data(), objBuf.size(), 3) == 1);
+    assert(objBuf[8 + 16] == 0 && objBuf[8 + 20] == 0 && objBuf[8 + 32] == 0 && objBuf[8 + 36] == 0);
 
     std::cout << "anti_debug_test: ok\n";
     return 0;

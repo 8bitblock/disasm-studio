@@ -6,6 +6,7 @@
 #include "../Core/JvmAttach.h"
 #include "../Core/NetworkEndpoint.h"
 #include "../Core/GameMakerArchive.h"
+#include "../Core/WindowsPrivilege.h"
 #include "../Disasm/JvmDisassembler.h"
 #include "../Ui/Fonts.h"
 #include "../Ui/Icons.h"
@@ -320,6 +321,19 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
         ImGui::PushTextWrapPos();
         ImGui::TextColored(theme::col::bad(), "%s", lifecycle.error.c_str());
         ImGui::PopTextWrapPos();
+        if (!IsCurrentProcessElevated() &&
+            (lifecycle.error.find("err 5") != std::string::npos ||
+             lifecycle.error.find("error 5") != std::string::npos ||
+             lifecycle.error.find("740") != std::string::npos ||
+             lifecycle.error.find("Administrator") != std::string::npos)) {
+            if (ImGui::SmallButton("Restart as Administrator...")) {
+                std::string relaunchErr;
+                const std::string reopen = ctx.staticBinary().loaded() && !ctx.staticBinary().isMappedImage()
+                    ? ctx.staticBinary().path() : std::string();
+                if (!RelaunchDisasmStudioElevated(reopen, &relaunchErr) && !relaunchErr.empty())
+                    status_ = relaunchErr;
+            }
+        }
     }
     ImGui::SetNextItemWidth(-1.0f);
     ui::SearchBox("##pfilter", "game/window, name, path, parent or PID...", filter_, sizeof(filter_), -1.0f);
@@ -362,7 +376,7 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
         }
         ImGui::TableSetupColumn("Arch", ImGuiTableColumnFlags_WidthFixed, 40 * scale);
         ImGui::TableSetupColumn("Access", ImGuiTableColumnFlags_WidthFixed, 55 * scale);
-        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 110 * scale);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, (wideProcessList ? 156.0f : 110.0f) * scale);
         ImGui::TableHeadersRow();
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(visible.size()));
@@ -382,6 +396,50 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
                                   ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap))
                 selProc_ = i;
             ui::ItemTooltip(ProcessDescription(p).c_str());
+            const bool isAttached = snap.attached() && snap.pid == p.pid;
+            if (ImGui::BeginPopupContextItem("proc_ctx")) {
+                selProc_ = i;
+                if (ImGui::MenuItem("Open executable in Binary View", nullptr, false,
+                                    !p.path.empty() && !ctx.documentCommandPending())) {
+                    if (ctx.beginBinaryLoadPath(p.path)) {
+                        status_.clear();
+                        ctx.requestedTab = "Binary View";
+                    } else {
+                        status_ = ctx.documentCommandError();
+                    }
+                }
+                if (!p.path.empty() && ImGui::MenuItem("Copy executable path"))
+                    ImGui::SetClipboardText(p.path.c_str());
+                ImGui::Separator();
+                if (isAttached) {
+                    if (ImGui::MenuItem("Detach", nullptr, false, !lifecycle.busy)) {
+                        ctx.debug.requestDetach({snap.pid, snap.sessionGeneration});
+                        status_.clear();
+                    }
+                } else {
+                    if (ImGui::MenuItem("Attach debugger", nullptr, false,
+                                        !lifecycle.busy && !managedOwnsTarget)) {
+                        if (ValidateProcessSelection(p, status_) && ctx.debug.requestAttach(p.pid, p.creationTime))
+                            status_.clear();
+                    }
+                    if (ImGui::MenuItem("Hide & Attach debugger (Protector-Safe)", nullptr, false,
+                                        !lifecycle.busy && !managedOwnsTarget)) {
+                        const auto cur = ctx.debug.antiDebugPolicy();
+                        if (!cur.enabled() || cur.requiresNtdllHooks())
+                            (void)ctx.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+                        if (ValidateProcessSelection(p, status_) && ctx.debug.requestAttach(p.pid, p.creationTime))
+                            status_.clear();
+                    }
+                }
+                if (ImGui::MenuItem("Passive Process Dump...", nullptr, false,
+                                    p.canOpen && !isAttached && !lifecycle.busy)) {
+                    if (ValidateProcessSelection(p, status_)) {
+                        ctx.requestedPassiveDumpPid = p.pid;
+                        ctx.requestedPassiveDump = true;
+                    }
+                }
+                ImGui::EndPopup();
+            }
             if (wideProcessList) {
                 ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(p.windowTitle.empty() ? "-" : singleLine(p.windowTitle).c_str());
                 ui::ItemTooltip(p.path.empty() ? "Executable path unavailable" : p.path.c_str());
@@ -401,17 +459,26 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
                                "%s", p.canOpen ? "query" : "unknown");
             ui::ItemTooltip(ProcessDescription(p).c_str());
             ImGui::TableSetColumnIndex(wideProcessList ? 6 : 4);
-            bool isAttached = snap.attached() && snap.pid == p.pid;
             ImGui::BeginDisabled(lifecycle.busy || (!isAttached && managedOwnsTarget));
             if (isAttached) {
                 if (ImGui::SmallButton("Detach")) {
                     ctx.debug.requestDetach({snap.pid, snap.sessionGeneration});
                     status_.clear();
                 }
-            } else if (ImGui::SmallButton("Attach")) {
-                // App consumes the identity-bound completion even if the user
-                // changes workspace while Windows is establishing the session.
-                if (ValidateProcessSelection(p, status_) && ctx.debug.requestAttach(p.pid, p.creationTime)) status_.clear();
+            } else {
+                if (ImGui::SmallButton("Attach")) {
+                    // App consumes the identity-bound completion even if the user
+                    // changes workspace while Windows is establishing the session.
+                    if (ValidateProcessSelection(p, status_) && ctx.debug.requestAttach(p.pid, p.creationTime)) status_.clear();
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Hide & Attach")) {
+                    const auto cur = ctx.debug.antiDebugPolicy();
+                    if (!cur.enabled() || cur.requiresNtdllHooks())
+                        (void)ctx.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+                    if (ValidateProcessSelection(p, status_) && ctx.debug.requestAttach(p.pid, p.creationTime)) status_.clear();
+                }
+                ui::ItemTooltip("Arm Protector-Safe Hide Debugger (freezes threads until BeingDebugged=0, bypasses patched DbgUiRemoteBreakin, masks DRs/syscalls) and attach.");
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
@@ -431,6 +498,23 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
                 ImGui::SetTooltip(isAttached
                     ? "Detach first so debugger-owned breakpoint bytes are restored before passive capture."
                     : "Open a read-only snapshot workflow; this does not attach a debugger or inject code.");
+            if (wideProcessList) {
+                ImGui::SameLine();
+                ImGui::BeginDisabled(p.path.empty() || ctx.documentCommandPending());
+                if (ImGui::SmallButton("Open")) {
+                    if (ctx.beginBinaryLoadPath(p.path)) {
+                        status_.clear();
+                        ctx.requestedTab = "Binary View";
+                    } else {
+                        status_ = ctx.documentCommandError();
+                    }
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip(p.path.empty()
+                        ? "Executable path is unavailable (try running as Administrator)."
+                        : "Open this process's on-disk executable in Binary View.");
+            }
             ImGui::PopID();
         }
         }
@@ -438,7 +522,7 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
     }
 }
 
-void CommunicationsTab::renderModules() {
+void CommunicationsTab::renderModules(AppContext& ctx) {
     ui::PanelHeader("Loaded modules");
     if (selProc_ < 0 || selProc_ >= (int)procs_.size()) {
         ui::EmptyState(DS_ICON_SEARCH, "No process selected",
@@ -455,25 +539,54 @@ void CommunicationsTab::renderModules() {
             "The process may have exited or denied access. Refresh after it initializes.");
         return;
     }
-    if (ui::BeginDataTable("mods", 3,
+    if (ui::BeginDataTable("mods", 4,
             ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY |
             ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable,
             ImVec2(0, ImGui::GetContentRegionAvail().y),
-            (std::max)(ImGui::GetContentRegionAvail().x, 560.0f * theme::UiScale()))) {
+            (std::max)(ImGui::GetContentRegionAvail().x, 620.0f * theme::UiScale()))) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Module", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Base", ImGuiTableColumnFlags_WidthFixed, 150 * theme::UiScale());
         ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 90 * theme::UiScale());
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 60 * theme::UiScale());
         ImGui::TableHeadersRow();
-        for (auto& m : mods_) {
+        for (size_t idx = 0; idx < mods_.size(); ++idx) {
+            auto& m = mods_[idx];
             ImGui::TableNextRow();
+            ImGui::PushID(static_cast<int>(idx));
             ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(m.name.c_str());
             const std::string moduleDetail = m.name + (m.path.empty() ? "" : "\n" + m.path);
             ui::ItemTooltip(moduleDetail.c_str());
+            if (ImGui::BeginPopupContextItem("mod_ctx")) {
+                if (ImGui::MenuItem("Open module file in Binary View", nullptr, false,
+                                    !m.path.empty() && !ctx.documentCommandPending())) {
+                    if (ctx.beginBinaryLoadPath(m.path)) {
+                        status_.clear();
+                        ctx.requestedTab = "Binary View";
+                    } else {
+                        status_ = ctx.documentCommandError();
+                    }
+                }
+                if (!m.path.empty() && ImGui::MenuItem("Copy module path"))
+                    ImGui::SetClipboardText(m.path.c_str());
+                ImGui::EndPopup();
+            }
             ui::PushMono();
             ImGui::TableSetColumnIndex(1); ImGui::Text("0x%llX", (unsigned long long)m.base);
             ImGui::TableSetColumnIndex(2); ImGui::Text("%llu KB", (unsigned long long)(m.size / 1024));
             ui::PopMono();
+            ImGui::TableSetColumnIndex(3);
+            ImGui::BeginDisabled(m.path.empty() || ctx.documentCommandPending());
+            if (ImGui::SmallButton("Open")) {
+                if (ctx.beginBinaryLoadPath(m.path)) {
+                    status_.clear();
+                    ctx.requestedTab = "Binary View";
+                } else {
+                    status_ = ctx.documentCommandError();
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::PopID();
         }
         ui::EndDataTable();
     }
@@ -1377,10 +1490,22 @@ void CommunicationsTab::render(AppContext& ctx) {
             ImGui::TextWrapped("Path: %s", selected.path.empty() ? "Unavailable" : selected.path.c_str());
             if (selected.ppid) ImGui::TextWrapped("Parent: %s (PID %u)",
                 selected.parentName.empty() ? "Identity unavailable" : selected.parentName.c_str(), selected.ppid);
+            if (!selected.path.empty()) {
+                ImGui::BeginDisabled(ctx.documentCommandPending());
+                if (ImGui::SmallButton("Open executable in Binary View")) {
+                    if (ctx.beginBinaryLoadPath(selected.path)) {
+                        status_.clear();
+                        ctx.requestedTab = "Binary View";
+                    } else {
+                        status_ = ctx.documentCommandError();
+                    }
+                }
+                ImGui::EndDisabled();
+            }
         }
         if (ImGui::BeginTabBar("##process_details")) {
             if (ImGui::BeginTabItem("Modules")) {
-                renderModules();
+                renderModules(ctx);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Connections")) {

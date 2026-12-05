@@ -4,3 +4,6 @@
 docs/history/2026-09-25-context/** -text -whitespace
 # Documentation byte budgets must not vary with checkout platform.
 docs/current/**/*.md text eol=lf
+# Packed UPX ground-truth inputs are compared byte-for-byte.
+tests/fixtures/upx/*.exe binary
+tests/fixtures/upx/*.dll binary

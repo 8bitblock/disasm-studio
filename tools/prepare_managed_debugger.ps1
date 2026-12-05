@@ -5,10 +5,12 @@ Prepare the pinned private .NET debugger resources for the single app executable
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ResourceFile,
-    [string]$CacheDirectory = (Join-Path $PSScriptRoot '../build/managed-adapter'),
+    [string]$CacheDirectory,
     [switch]$Offline
 )
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in param defaults.
+if (!$CacheDirectory) { $CacheDirectory = Join-Path $PSScriptRoot '../build/managed-adapter' }
 $version = '3.2.0-1092'
 $digest = '3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a'
 $cache = [IO.Path]::GetFullPath($CacheDirectory)

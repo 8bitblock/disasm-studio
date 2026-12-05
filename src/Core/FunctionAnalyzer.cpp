@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -277,6 +278,42 @@ void FunctionAnalyzer::prologueScan(const BinaryFile& bin, IDisassembler& dis, A
             [](uint64_t value, const LiteralSpan& span) { return value < span.first; });
         return it != literals.begin() && va < std::prev(it)->second;
     };
+    const bool structuredPe = bin.format() == BinFormat::PE32 || bin.format() == BinFormat::PE32Plus;
+    auto standardCodeName = [](const std::string& name) {
+        std::string low = lowerCopy(name);
+        return low == ".text" || low == "code" || low == ".itext" || low == ".text$mn" || low == "init" || low == "page";
+    };
+    auto highEntropyBlob = [](const uint8_t* bytes, size_t size) {
+        if (!bytes || size < 4096) return false;
+        const size_t sample = std::min<size_t>(size, 1u << 20);
+        uint64_t counts[256]{};
+        for (size_t k = 0; k < sample; ++k) ++counts[bytes[k]];
+        double bits = 0.0;
+        const double inv = 1.0 / static_cast<double>(sample);
+        for (uint64_t c : counts) {
+            if (!c) continue;
+            const double p = static_cast<double>(c) * inv;
+            // Manual natural-log entropy conversion avoids pulling <cmath> log2 surprises:
+            // -sum(p * log2(p)) >= 7.2
+            bits -= p * (std::log(p) * 1.4426950408889634);
+        }
+        return bits >= 7.2;
+    };
+    bool hasUnpackedStandardCode = false;
+    const uint64_t entryVA = bin.hasEntryPoint() ? bin.entryPointVA() : 0;
+    if (structuredPe) {
+        for (const auto& s : bin.sections()) {
+            if (!s.executable || !s.rawSize || !standardCodeName(s.name)) continue;
+            uint64_t sva = 0;
+            size_t av = 0;
+            if (!CheckedAddressAdd(bin.imageBase(), s.virtualAddress, sva)) continue;
+            const uint8_t* sp = bin.ptrFromVA(sva, av);
+            if (sp && !highEntropyBlob(sp, std::min<size_t>(av, static_cast<size_t>(s.rawSize)))) {
+                hasUnpackedStandardCode = true;
+                break;
+            }
+        }
+    }
     for (const auto& s : bin.sections()) {
         if (cancelled && cancelled()) { cancelled_ = true; return; }
         if (!s.executable) continue;
@@ -286,6 +323,18 @@ void FunctionAnalyzer::prologueScan(const BinaryFile& bin, IDisassembler& dis, A
         const uint8_t* p = bin.ptrFromVA(sectionVA, avail);
         if (!p) continue;
         size_t n = std::min<size_t>(avail, (size_t)s.rawSize);
+        // When a PE already has a normal unpacked code section (for example .text
+        // after static VMProtect/PACKER_INFO recovery), do not run blind x86/ARM
+        // byte-pattern prologue heuristics across retained non-entry high-entropy
+        // packer/VM sections: compressed streams and VM bytecode match short 3-4
+        // byte prologues thousands of times by chance while authoritative .pdata,
+        // TLS callbacks, exports, and direct CALL targets still seed real stubs.
+        const bool containsEntry = bin.hasEntryPoint() && entryVA >= sectionVA &&
+                                   entryVA - sectionVA < std::max(s.virtualSize, s.rawSize);
+        if (hasUnpackedStandardCode && !containsEntry && !standardCodeName(s.name) &&
+            highEntropyBlob(p, n)) {
+            continue;
+        }
         const size_t stride = thumb ? 2 : (a32 || a64 ? 4 : 1);
         for (size_t i = 0; i + (thumb ? 2 : 4) <= n; i += stride) {
             if (prologueBytesScanned_ >= kMaxScanBytes) {
@@ -978,6 +1027,11 @@ FunctionAnalyzer::analyze(const BinaryFile& bin, IDisassembler& dis, Arch arch,
     for (size_t i = loaderLimit; i < analystLimit; ++i)
         admitStart(seeds[i], FunctionSeedKind::Analyst,
                    FunctionBoundaryConfidence::Authoritative);
+    // `work` is drained LIFO (`work.back()`). Reversing the initial authoritative
+    // queue ensures Entry, Exports, and TLS callbacks explore their direct callees
+    // (such as `main` called from CRT startup) before 25k+ `.pdata` entries can
+    // exhaust the global reachability instruction budget.
+    std::reverse(work.begin(), work.end());
     const size_t classifierLimit = std::min(classifierSeedEnd, seeds.size());
     size_t nextHeuristicSeed = analystLimit;
 

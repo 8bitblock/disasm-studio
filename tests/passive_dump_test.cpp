@@ -422,6 +422,12 @@ int main(int argc, char** argv) {
         assert(result.memory.accepted);
         assert(result.oep.trust == PassiveOepTrust::HeaderEntryUnverified);
         assert(result.artifactAssessment == PassiveArtifactAssessment::RebuiltAnalysisOnly);
+        // Entry recovery is attempted and surfaced without changing the
+        // conservative trust; a unique candidate must validate against the
+        // capture it was found in.
+        assert(result.recoveredEntry.attempted);
+        assert(!result.recoveredEntry.unique || result.recoveredEntry.validatesAgainstCapture);
+        assert(result.report.find("Recovered entry candidate:") != std::string::npos);
         bool sawUnverified = false;
         for (const auto& issue : result.rebuilt.issues)
             if (issue.code == "oep-unverified") sawUnverified = true;
@@ -470,6 +476,22 @@ int main(int argc, char** argv) {
         for (const auto& issue : result.rebuilt.issues)
             if (issue.code == "manual-oep-validated") sawValidated = true;
         assert(sawValidated);
+
+        // Rebuild directly from the already-captured result on the worker
+        // without re-attaching or re-dumping the live process.
+        result.oep.trust = PassiveOepTrust::HeaderEntryUnverified;
+        result.artifactAssessment = PassiveArtifactAssessment::RebuiltAnalysisOnly;
+        const uint64_t expectedOepVA = reinterpret_cast<uintptr_t>(module) + entryRva;
+        assert(service.rebuildFromCapture(result, expectedOepVA, &error));
+        const auto rebuildDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (service.busy() && std::chrono::steady_clock::now() < rebuildDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        PassiveDumpResult rebuiltFromSaved;
+        assert(!service.busy() && service.tryTakeResult(rebuiltFromSaved));
+        assert(rebuiltFromSaved.success && rebuiltFromSaved.rebuilt.success);
+        assert(rebuiltFromSaved.oep.trust == PassiveOepTrust::ManualOepValidated);
+        assert(rebuiltFromSaved.oep.entryRVA == entryRva);
+        assert(rebuiltFromSaved.artifactAssessment == PassiveArtifactAssessment::RebuiltRunnable);
     }
 
     if (GetEnvironmentVariableW(L"DS_PASSIVE_LAUNCH_SMOKE", nullptr, 0)) {

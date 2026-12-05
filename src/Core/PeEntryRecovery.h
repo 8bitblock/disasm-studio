@@ -21,6 +21,12 @@ struct PeEntryCandidate {
     uint32_t crtRuntimeFunctionRecordRva = 0;
     uint32_t cookieLoadRva = 0;
     uint32_t cookieCompareRva = 0;
+    // Optional follow-on startup targets inside __scrt_common_main_seh -> main
+    // -> std::rt::lang_start_internal(rust_main). Zero when absent or outside
+    // the recognized exact x64 instruction shapes.
+    uint32_t mainRva = 0;
+    uint32_t rustMainRva = 0;
+    uint32_t rustLangStartRva = 0;
     float confidence = 0.0f;
     std::string evidence;
 };

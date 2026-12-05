@@ -1580,6 +1580,34 @@ void BinaryViewTab::renderAssembly(AppContext& ctx) {
                 else runErr_ = "Launch failed: " + err;
             }
         }
+        const auto& packer = ctx.staticRuntimeMetadata().packer;
+        const bool hasResidualProtector = std::any_of(
+            packer.evidence.begin(), packer.evidence.end(),
+            [](const PackerEvidence& ev) { return ev.code == "residual-protector-sections"; });
+        if (canLaunch && packer.applicable &&
+            (packer.verdict == PackerVerdict::Packed ||
+             (hasResidualProtector && !ctx.findOriginalPackedExecutable().empty()))) {
+            const char* hideBtn = hasResidualProtector ? "Hide & Debug Original" : "Hide & Run";
+            nextToolbarItem(hideBtn);
+            if (ImGui::SmallButton(hideBtn)) {
+                const auto cur = ctx.debug.antiDebugPolicy();
+                if (!cur.enabled() || cur.requiresNtdllHooks())
+                    (void)ctx.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+                std::string err;
+                if (ctx.launchAndDebug(err, /*breakAtEntry=*/false, /*runAsInvoker=*/false, /*runFreely=*/true))
+                    runErr_.clear();
+                else
+                    runErr_ = "Launch failed: " + err;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Arm Byte-Clean Protector Hide Debugger (PEB/heap concealment, 4-slot ntdll DR traps, SEH/NtContinue DR masking, parent-PID concealment, zero INT3 patches) and run.");
+            if (!hasResidualProtector) {
+                nextToolbarItem("Auto Unpack...");
+                if (ImGui::SmallButton("Auto Unpack...")) ctx.requestedAutoUnpack = true;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Run static packed-PE recovery without executing the target.");
+            }
+        }
         if (!runErr_.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, theme::col::bad());
             ImGui::TextWrapped("%s", runErr_.c_str());
@@ -1632,19 +1660,68 @@ ListingTopologyOwner BinaryViewTab::listingTopologyOwner(AppContext& ctx) const 
     return {listingInstructionScope(ctx), ctx.staticBinary().imageRevision(),
             ctx.staticBinary().loaded() ? ctx.staticBinary().contentHash() : 0, ctx.staticAnalysis().epoch()};
 }
-std::vector<uint64_t> BinaryViewTab::listingAuthoritativeRoots(AppContext& ctx) const {
-    std::vector<uint64_t> roots;
-    if (ctx.staticBinary().hasEntryPoint()) roots.push_back(ctx.staticBinary().entryPointVA());
+std::vector<uint64_t> BinaryViewTab::listingAuthoritativeRoots(
+    AppContext& ctx, std::optional<size_t> incomingRowCount) const {
+    const size_t checkpointCap = listingTopology_.rootLimit();
+    if (!checkpointCap) return {};
+    // Reserve checkpoint headroom so interactive scrolling/prefix propagation on
+    // non-root pages never exhausts limits_.checkpoints after root installation.
+    const size_t reserveForBrowse = checkpointCap > 4096 ? 4096 : checkpointCap / 4;
+    size_t maxRoots = checkpointCap - reserveForBrowse;
+    const size_t descriptorCap = listingTopology_.descriptorLimit();
+    const size_t currentRows = incomingRowCount.value_or(listingTopology_.rows().size());
+    if (descriptorCap <= currentRows) return {};
+    maxRoots = std::min(maxRoots, (descriptorCap - currentRows) / 2);
+    if (!maxRoots) return {};
+
+    std::vector<uint64_t> priorityRoots;
+    if (ctx.staticBinary().hasEntryPoint())
+        priorityRoots.push_back(ctx.staticBinary().entryPointVA());
     for (const Func& function : functions_) {
-        if (!function.analystDefined && function.boundaryConfidence == FunctionBoundaryConfidence::Heuristic) continue;
-        roots.push_back(function.address);
-        if (roots.size() > listingTopology_.rootLimit()) return roots;
-        for (const FunctionChunk& chunk : function.chunks) if (chunk.size) {
-            roots.push_back(chunk.address);
-            if (roots.size() > listingTopology_.rootLimit()) return roots;
+        const bool highPriority = function.analystDefined || function.isExport ||
+            function.seedKind == FunctionSeedKind::Entry ||
+            function.seedKind == FunctionSeedKind::Loader ||
+            function.seedKind == FunctionSeedKind::Symbol ||
+            function.seedKind == FunctionSeedKind::Analyst ||
+            function.seedKind == FunctionSeedKind::TlsCallback;
+        if (!highPriority) continue;
+        priorityRoots.push_back(function.address);
+        for (const FunctionChunk& chunk : function.chunks)
+            if (chunk.size && chunk.address != function.address)
+                priorityRoots.push_back(chunk.address);
+    }
+    std::sort(priorityRoots.begin(), priorityRoots.end());
+    priorityRoots.erase(std::unique(priorityRoots.begin(), priorityRoots.end()),
+                        priorityRoots.end());
+    if (priorityRoots.size() >= maxRoots) {
+        priorityRoots.resize(maxRoots);
+        return priorityRoots;
+    }
+
+    std::vector<uint64_t> otherRoots;
+    otherRoots.reserve(std::min<size_t>(functions_.size(), maxRoots - priorityRoots.size()));
+    for (const Func& function : functions_) {
+        if (!function.analystDefined &&
+            function.boundaryConfidence == FunctionBoundaryConfidence::Heuristic)
+            continue;
+        if (!std::binary_search(priorityRoots.begin(), priorityRoots.end(), function.address))
+            otherRoots.push_back(function.address);
+        for (const FunctionChunk& chunk : function.chunks) {
+            if (chunk.size && chunk.address != function.address &&
+                !std::binary_search(priorityRoots.begin(), priorityRoots.end(), chunk.address))
+                otherRoots.push_back(chunk.address);
         }
     }
-    return roots;
+    std::sort(otherRoots.begin(), otherRoots.end());
+    otherRoots.erase(std::unique(otherRoots.begin(), otherRoots.end()), otherRoots.end());
+    const size_t remaining = maxRoots - priorityRoots.size();
+    if (otherRoots.size() > remaining) otherRoots.resize(remaining);
+
+    priorityRoots.insert(priorityRoots.end(), otherRoots.begin(), otherRoots.end());
+    std::sort(priorityRoots.begin(), priorityRoots.end());
+    priorityRoots.erase(std::unique(priorityRoots.begin(), priorityRoots.end()),
+                        priorityRoots.end());
+    return priorityRoots;
 }
 ListingTopologyAccess BinaryViewTab::listingTopologyAccess(AppContext& ctx) {
     rebuildFunctionIndexes();
@@ -10483,11 +10560,23 @@ void BinaryViewTab::guessFunctionNames(AppContext& ctx) {
         return it != importMap_.end() ? it->second : std::string();
     };
     // A printable string literal at a data address (strings_ is sorted by address).
+    // Also resolves interior narrow offsets inside concatenated Rust/packed string blobs.
     auto stringRefFor = [this](uint64_t va) -> std::string {
         if (strings_.empty()) return std::string();
         auto it = std::lower_bound(strings_.begin(), strings_.end(), va,
                                    [](const Strng& s, uint64_t a) { return s.address < a; });
-        return (it != strings_.end() && it->address == va) ? it->text : std::string();
+        if (it != strings_.end() && it->address == va) return it->text;
+        if (it != strings_.begin()) {
+            const auto prev = std::prev(it);
+            if (!prev->wide && va > prev->address) {
+                const uint64_t delta = va - prev->address;
+                if (delta < prev->text.size() &&
+                    prev->text.size() - static_cast<size_t>(delta) >= 4 &&
+                    (static_cast<unsigned char>(prev->text[static_cast<size_t>(delta)]) & 0xC0u) != 0x80u)
+                    return prev->text.substr(static_cast<size_t>(delta));
+            }
+        }
+        return std::string();
     };
 
     const bool rawStart = ctx.staticBinary().format() == BinFormat::Raw;
@@ -10605,32 +10694,90 @@ void BinaryViewTab::scanStrings(AppContext& ctx) {
     listingTopology_.acknowledgeBuild(listingSig(ctx));
 
     if (stringsLive_) {
-        // LIVE: scan the attached process's module images OFF the render thread (reading
-        // hundreds of MB via ReadProcessMemory would otherwise freeze the UI). We pick
-        // the module ranges here (main module first, so module strings keep a STABLE
-        // address across rescans) and hand them + a memory-reader to LiveScanService.
+        // LIVE: scan the attached process's memory OFF the render thread, ordering
+        // unpacked main-module .rdata/.data first, then companion DLL data and
+        // readable non-executable MEM_PRIVATE allocations, then .text code, and
+        // high-entropy packer stubs (.vmp*, .themida, .upx*) last so opcode/packer
+        // noise can never exhaust the string budget before real strings are read.
         const DbgSnapshot& snap = *frameSnap_;
         stringsScanLive_ = true;
         if (!snap.attached()) return;
         stringsLiveOwner_ = {snap.pid, snap.sessionGeneration};
-        ProcessManager pm;
-        std::vector<ModuleInfo> mods = pm.modules(snap.pid);
-        const uint64_t mainBase = liveMainBase(ctx);
-        std::stable_sort(mods.begin(), mods.end(), [&](const ModuleInfo& a, const ModuleInfo& b) {
-            if ((a.base == mainBase) != (b.base == mainBase)) return a.base == mainBase;   // main module first
-            return a.base < b.base;
-        });
-        std::vector<LiveRange> ranges;
-        ranges.reserve(mods.size());
-        for (const auto& m : mods) if (m.size) ranges.push_back({ m.base, (uint64_t)m.size });
+        auto isWindowsSystemModulePath = [](std::string_view path, std::string_view name) noexcept {
+            std::string lower;
+            lower.reserve(path.size());
+            for (unsigned char c : path) {
+                if (c == '/') lower.push_back('\\');
+                else if (c >= 'A' && c <= 'Z') lower.push_back(static_cast<char>(c - 'A' + 'a'));
+                else lower.push_back(static_cast<char>(c));
+            }
+            if (lower.find(":\\windows\\system32\\") != std::string::npos ||
+                lower.find(":\\windows\\syswow64\\") != std::string::npos ||
+                lower.find(":\\windows\\winsxs\\") != std::string::npos ||
+                lower.find("\\windows\\system32\\") != std::string::npos ||
+                lower.find("\\windows\\syswow64\\") != std::string::npos ||
+                lower.find("\\windows\\winsxs\\") != std::string::npos)
+                return true;
+            if (lower.empty()) {
+                std::string nlow;
+                nlow.reserve(name.size());
+                for (unsigned char c : name)
+                    nlow.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+                if (nlow == "ntdll.dll" || nlow == "kernel32.dll" || nlow == "kernelbase.dll" ||
+                    nlow == "user32.dll" || nlow == "gdi32.dll" || nlow == "advapi32.dll")
+                    return true;
+            }
+            return false;
+        };
+        uint64_t mainBase = liveMainBase(ctx);
+        if (!mainBase && !snap.modules.empty()) mainBase = snap.modules.front().base;
+        uint64_t mainSize = 0;
+        std::vector<LiveModuleSpan> modSpans;
+        modSpans.reserve(snap.modules.size());
+        for (const auto& m : snap.modules) {
+            if (m.base == mainBase && m.size) mainSize = m.size;
+            if (m.base && m.size) {
+                modSpans.push_back({
+                    m.base, m.size,
+                    m.base != mainBase && isWindowsSystemModulePath(m.path, m.name)
+                });
+            }
+        }
+        if (modSpans.empty()) {
+            ProcessManager pm;
+            for (const auto& m : pm.modules(snap.pid)) {
+                if (m.base == mainBase && m.size) mainSize = static_cast<uint64_t>(m.size);
+                if (m.base && m.size) {
+                    modSpans.push_back({
+                        m.base, static_cast<uint64_t>(m.size),
+                        m.base != mainBase && isWindowsSystemModulePath(m.path, m.name)
+                    });
+                }
+            }
+        }
+        const auto regionMap = ctx.debug.queryRegions(DebugTargetIdentity{snap.pid, snap.sessionGeneration});
+        std::vector<LiveMemoryRegion> liveRegions;
+        liveRegions.reserve(regionMap.regions.size());
+        for (const auto& rg : regionMap.regions) {
+            liveRegions.push_back({
+                rg.base, rg.size, rg.state, rg.protect, rg.type, rg.read, rg.exec
+            });
+        }
         MemReader reader = [dbg = &ctx.debug, pid = snap.pid,
                             generation = snap.sessionGeneration](uint64_t va, void* out, size_t n) {
             if (!out && n) return size_t{0};
             return dbg->readMemoryMasked(DebugTargetIdentity{pid, generation}, RuntimeVA{va},
                 std::span<uint8_t>{reinterpret_cast<uint8_t*>(out), n});
         };
+        LiveStringScanOptions opts;
+        opts.includePrivateMemory = stringsLiveIncludePrivate_;
+        opts.includeSystemModules = stringsLiveIncludeSystem_;
+        std::vector<LiveRange> ranges = BuildPrioritizedLiveStringRanges(
+            mainBase, mainSize, modSpans, liveRegions, reader, opts);
         stringsScanning_ = true;
-        stringsToken_ = ctx.livescan.requestStrings(std::move(ranges), std::move(reader), ctx.livescan.epoch());
+        stringsToken_ = ctx.livescan.requestStrings(
+            std::move(ranges), std::move(reader), ctx.livescan.epoch(),
+            kDefaultLiveStringScanCap, kDefaultLiveStringByteCap);
         return;
     }
 
@@ -10876,6 +11023,7 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
     if (stringsScanLive_) stringsScanning_ = false;
     stringsScanLive_ = false; stringsToken_ = 0;
     stringsAutoPid_ = 0; stringsAutoSessionGeneration_ = 0;
+    stringsAutoSawRunning_ = false; stringsAutoRescanPending_ = false; stringsAutoRescanDueAt_ = 0.0;
     if (xrefHitsLive_ || xrefScanning_) {
         xrefHits_.clear(); xrefFileHits_.reset(); xrefScanning_ = false; xrefToken_ = 0;
         xrefHitsLive_ = false; xrefTarget_ = 0; xrefStatus_.clear();
@@ -13860,6 +14008,7 @@ void BinaryViewTab::renderLiveListing(AppContext& ctx, const DbgSnapshot& snap, 
         return;
     }
     if (frameOwnership != LiveCodeObservationState::Current) {
+        ctx.wantContinuousRedraw = true;
         ImGui::TextColored(theme::col::warn(), "Live observation changed. Refreshing...");
         return;
     }
@@ -18620,7 +18769,12 @@ void BinaryViewTab::startXrefSearch(AppContext& ctx, uint64_t target,
         // thread (up to 64 MB of ReadProcessMemory + decode would otherwise stall the
         // UI). Collect the exec ranges here; LiveScanService decodes them with a
         // debuggee-bitness decoder (the file engine mis-decodes a 32-bit WOW64 target).
-        std::vector<LiveRange> ranges;
+        uint64_t mainBase = liveMainBase(ctx);
+        if (!mainBase && !snap.modules.empty()) mainBase = snap.modules.front().base;
+        uint64_t mainSize = 0;
+        for (const auto& m : snap.modules)
+            if (m.base == mainBase && m.size) { mainSize = m.size; break; }
+        std::vector<LiveRange> mainExecRanges, otherExecRanges;
         const auto regionMap = ctx.debug.queryRegions(DebugTargetIdentity{snap.pid, snap.sessionGeneration});
         std::string scopeWarning = regionMap.complete ? std::string{} :
             (regionMap.error.empty() ? "Region enumeration did not finish." : regionMap.error);
@@ -18630,10 +18784,14 @@ void BinaryViewTab::startXrefSearch(AppContext& ctx, uint64_t target,
                 if (scopeWarning.empty()) scopeWarning = "Protected executable ranges were not read.";
                 continue;
             }
-            // The worker owns the 64 MiB budget. Keep the full inventory so
-            // omitted tails/ranges are reported as incomplete reference scope.
-            ranges.push_back({ rg.base, rg.size });
+            const bool inMain = mainBase && mainSize && rg.base >= mainBase &&
+                                rg.base - mainBase < mainSize;
+            (inMain ? mainExecRanges : otherExecRanges).push_back({ rg.base, rg.size });
         }
+        std::vector<LiveRange> ranges;
+        ranges.reserve(mainExecRanges.size() + otherExecRanges.size());
+        ranges.insert(ranges.end(), mainExecRanges.begin(), mainExecRanges.end());
+        ranges.insert(ranges.end(), otherExecRanges.begin(), otherExecRanges.end());
         DecoderConfig decoder;
         decoder.engine = ctx.staticDisassembler()
                        ? ctx.staticDisassembler()->engine() : Engine::Zydis;
@@ -18648,7 +18806,7 @@ void BinaryViewTab::startXrefSearch(AppContext& ctx, uint64_t target,
         xrefScanning_ = true;
         xrefStatus_   = "scanning...";
         xrefToken_    = ctx.livescan.requestXref(std::move(ranges), target, decoder, std::move(reader),
-            ctx.livescan.epoch(), kHitCap, 64ull * 1024 * 1024, std::move(scopeWarning));
+            ctx.livescan.epoch(), kHitCap, 256ull * 1024 * 1024, std::move(scopeWarning));
         return;
     }
     // FILE: reuse the document's worker-built index. Never decode the image on
@@ -22162,6 +22320,8 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 // Explicit FILE navigation must win over first-attach auto-scan.
                 stringsAutoPid_ = ssnap.pid;
                 stringsAutoSessionGeneration_ = ssnap.sessionGeneration;
+                stringsAutoSawRunning_ = ssnap.state == DbgState::Running;
+                stringsAutoRescanPending_ = false;
                 const bool needsFileScan = stringsLive_ ||
                     (!stringsScanned_ && !stringsScanning_);
                 stringsLive_ = false;
@@ -22169,30 +22329,72 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             }
             // Discoverability: the first time we're attached to a new process, flip to
             // Live and scan once automatically so live strings "just work" without the
-            // user having to find the Live toggle.
+            // user having to find the Live toggle. When a launched/packed process starts
+            // running, schedule one automatic follow-up rescan after startup unpacking settles.
             if (ssnap.attached() && ssnap.pid &&
                 (stringsAutoPid_ != ssnap.pid ||
                  stringsAutoSessionGeneration_ != ssnap.sessionGeneration)) {
                 stringsAutoPid_ = ssnap.pid;
                 stringsAutoSessionGeneration_ = ssnap.sessionGeneration;
+                stringsAutoSawRunning_ = ssnap.state == DbgState::Running;
+                stringsAutoRescanPending_ = stringsAutoSawRunning_;
+                stringsAutoRescanDueAt_ = ImGui::GetTime() + 2.5;
                 stringsLive_    = true;
                 scanStrings(ctx);
+            } else if (ssnap.attached() && ssnap.pid == stringsAutoPid_ &&
+                       ssnap.sessionGeneration == stringsAutoSessionGeneration_) {
+                if (!stringsAutoSawRunning_ && ssnap.state == DbgState::Running) {
+                    stringsAutoSawRunning_ = true;
+                    if (stringsLive_) {
+                        stringsAutoRescanPending_ = true;
+                        stringsAutoRescanDueAt_ = ImGui::GetTime() + 2.5;
+                    }
+                }
+                if (stringsAutoRescanPending_) {
+                    if (!stringsLive_) {
+                        stringsAutoRescanPending_ = false;
+                    } else if (!stringsScanning_ && ImGui::GetTime() >= stringsAutoRescanDueAt_) {
+                        stringsAutoRescanPending_ = false;
+                        scanStrings(ctx);
+                    } else {
+                        ctx.wantContinuousRedraw = true;
+                    }
+                }
             }
             bool canScan = stringsLive_ ? ssnap.attached() : ctx.staticBinary().loaded();
-            ImGui::SetCursorScreenPos(ImVec2(stringHeading.x + ImGui::GetContentRegionAvail().x - 28.0f * sideScale,
+            const float headingAvailX = ImGui::GetContentRegionAvail().x;
+            const float toolsBtnW = 28.0f * sideScale;
+            if (ssnap.attached() && headingAvailX >= 190.0f * sideScale) {
+                const float rescanBtnW = ImGui::CalcTextSize("Rescan").x +
+                    ImGui::GetStyle().FramePadding.x * 2.0f + 4.0f * sideScale;
+                ImGui::SetCursorScreenPos(ImVec2(stringHeading.x + headingAvailX - toolsBtnW - rescanBtnW,
+                    stringHeading.y + 5.0f * sideScale));
+                if (ImGui::SmallButton("Rescan##live_strings")) {
+                    stringsLive_ = true;
+                    stringsAutoRescanPending_ = false;
+                    scanStrings(ctx);
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Re-scan live process memory (unpacked .rdata/.data, companion DLLs, and private heap buffers).");
+            }
+            ImGui::SetCursorScreenPos(ImVec2(stringHeading.x + headingAvailX - toolsBtnW,
                 stringHeading.y + 5.0f * sideScale));
             if (ImGui::SmallButton("...##string_tools")) ImGui::OpenPopup("string_scan_tools");
             if (ImGui::BeginPopup("string_scan_tools")) {
             ImGui::BeginDisabled(!canScan);
-            if (ImGui::SmallButton("Scan")) scanStrings(ctx);
+            if (ImGui::SmallButton("Scan")) {
+                stringsAutoRescanPending_ = false;
+                scanStrings(ctx);
+            }
             ImGui::EndDisabled();
             ImGui::SameLine();
             if (ImGui::Checkbox("Live", &stringsLive_)) {
                 // Always invalidate the old mode/token; scanStrings gracefully leaves
                 // an actionable empty state when no process/file is available.
+                stringsAutoRescanPending_ = false;
                 scanStrings(ctx);
             }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scan loaded module images in the attached process. Search bytes also searches readable heap and stack regions.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scan live process memory (.rdata/.data sections first, plus private/heap allocations). Search bytes also searches readable stack and heap regions.");
             ImGui::SameLine();
             ImGui::TextDisabled(stringsLive_ ? "LIVE" : "FILE");
             if (ImGui::IsItemHovered())
@@ -22200,7 +22402,31 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     stringsTruncated_ ? "A scan safety limit was reached; results may be incomplete."
                                       : "Addresses belong to the displayed FILE or LIVE source.");
             if (stringsLive_) {
-                ImGui::TextWrapped("Module strings are a snapshot. Scan again after execution to refresh them.");
+                if (ImGui::Checkbox("Include private/heap data", &stringsLiveIncludePrivate_)) {
+                    stringsAutoRescanPending_ = false;
+                    scanStrings(ctx);
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Scan readable non-executable MEM_PRIVATE allocations (heap strings and dynamically unpacked buffers).");
+                if (ImGui::Checkbox("Include Windows system DLLs", &stringsLiveIncludeSystem_)) {
+                    stringsAutoRescanPending_ = false;
+                    scanStrings(ctx);
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Also scan ntdll/kernel32/user32 and other C:\\Windows system DLLs after the target module.");
+                if (ssnap.attached() && !ssnap.modules.empty() &&
+                    (!ctx.staticBinary().loaded() || !ctx.staticBinary().isMappedImage()) &&
+                    !ctx.documentCommandPending() && !ctx.liveModuleLoadPending()) {
+                    if (ImGui::SmallButton("Open unpacked live module")) {
+                        (void)ctx.loadLiveModule({ssnap.pid, ssnap.sessionGeneration},
+                                                 ssnap.modules.front(),
+                                                 LiveDocumentOpenOrigin::Manual);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Capture the running main module from RAM as an unpacked static document for Functions, Pseudocode, and Xrefs.");
+                }
+                ImGui::TextWrapped("Live strings prioritize unpacked .rdata/.data and heap data before code sections. Rescan after runtime unpacking to refresh.");
                 if (!stringsLiveStatus_.empty()) ImGui::TextWrapped("%s", stringsLiveStatus_.c_str());
             } else {
                 ImGui::TextWrapped("Collected strings from mapped file bytes. Search bytes includes file-only data and overlays.");
@@ -27344,7 +27570,9 @@ void BinaryViewTab::render(AppContext& ctx) {
                 auto requested = listingSig(ctx);
                 requested.layout = ar.listingRevision;
                 if (listingTopology_.publish(requested, listingSig(ctx),
-                        ar.as<ListingAnalysisOutput>().listRows, listingAuthoritativeRoots(ctx), stringsLive_)) {
+                        ar.as<ListingAnalysisOutput>().listRows,
+                        listingAuthoritativeRoots(ctx, ar.as<ListingAnalysisOutput>().listRows.size()),
+                        stringsLive_)) {
                     std::vector<Strng>().swap(retainedListingStrings_);
                     listingUsesRetainedStrings_ = false;
                     finishListingTopologyWork(ctx);
@@ -27620,6 +27848,9 @@ void BinaryViewTab::render(AppContext& ctx) {
         const DocumentAddressSpace space = ctx.requestedGoto.addressSpace();
         const DebugTargetIdentity gotoTarget = ctx.requestedGoto.target();
         const auto fileOffsetOwner = ctx.requestedFileOffsetOwner;
+        const bool viewRequested = ctx.requestedGotoViewValid;
+        const DocumentView requestedView = ctx.requestedGotoView;
+        ctx.requestedGotoViewValid = false;
         const bool followRip = ctx.requestedFollowRip;
         const bool followStopCurrent = snap.state == DbgState::Paused && !snap.cleanupOnly && snap.registersValid &&
             snap.activeTid == ctx.requestedFollowRipTid && snap.stopGeneration == ctx.requestedFollowRipStop &&
@@ -27652,9 +27883,12 @@ void BinaryViewTab::render(AppContext& ctx) {
         } else {
             if (mainView_ == 4) mainView_ = 0;   // leave the live view to show the static address
             if (ctx.staticArch() == Arch::THUMB) g &= ~uint64_t{1};
-            navigateTo(ds::ImageVA{g});
+            if (viewRequested && requestedView != DocumentView::LiveAssembly)
+                navigateToStaticView(ds::ImageVA{g}, requestedView);
+            else navigateTo(ds::ImageVA{g});
         }
     }
+    consumeNativeStringLink(ctx);
 
     // A view selector is presentation state, not address-space provenance.
     // Reconcile before any viewport consumes cursorVA_, including same-frame

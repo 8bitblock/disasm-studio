@@ -2114,6 +2114,7 @@ int main() {
              : marker[0] == 'D' ? exitMetadataDebuggeeMain()
              : marker[0] == 'E' ? peerExitDebuggeeMain()
              : marker[0] == 'F' ? pauseSelectionDebuggeeMain()
+             : marker[0] == 'G' ? directSyscallDebuggeeMain()
                                 : debuggeeMain();
 
     std::setvbuf(stdout, nullptr, _IONBF, 0); // retain useful diagnostics if a live check stalls

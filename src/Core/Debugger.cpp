@@ -20,6 +20,7 @@
 #include <windows.h>
 #include <dbghelp.h>          // StackWalk64 + Sym* callbacks for real call-stack unwinding
 #include <tlhelp32.h>         // authoritative target heap-list provenance
+#include "WindowsPrivilege.h"
 
 #include <algorithm>          // std::sort / std::lower_bound (breakpoint-address cache)
 #include <cctype>
@@ -171,6 +172,32 @@ static bool sameWindowsPath(const std::string& a, const std::string& b) {
     const std::wstring left = normalizedWindowsPath(a);
     const std::wstring right = normalizedWindowsPath(b);
     return !left.empty() && !right.empty() && left == right;
+}
+
+static uint32_t lookupSessionExplorerPid() noexcept {
+    DWORD mySession = 0;
+    const bool haveSession = ProcessIdToSessionId(GetCurrentProcessId(), &mySession) != FALSE;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    uint32_t found = 0;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0 && pe.th32ProcessID != 0) {
+                DWORD candSession = 0;
+                if (!haveSession ||
+                    (ProcessIdToSessionId(pe.th32ProcessID, &candSession) &&
+                     candSession == mySession)) {
+                    found = pe.th32ProcessID;
+                    break;
+                }
+                if (!found) found = pe.th32ProcessID;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
 }
 
 static bool isTrustedSystemNtdllPath(const std::string& utf8Path, bool wow64Target) {
@@ -480,7 +507,8 @@ void Debugger::lifecycleWorkerLoop() {
                         succeeded = launchAndAttach(launch->executable, error,
                             launch->breakAtEntry, launch->containedJob,
                             launch->authorizationPlan ? &*launch->authorizationPlan : nullptr,
-                            launch->authorizationOptions, launch->prelaunchNetworkObservation);
+                            launch->authorizationOptions, launch->prelaunchNetworkObservation,
+                            launch->runAsInvoker, launch->runFreely);
                     } else if (request.command == DbgLifecycleCommand::LaunchDll && dllLaunch) {
                         attemptedAttach = true;
                         succeeded = launchAndAttachDll(*dllLaunch, error);
@@ -714,7 +742,9 @@ bool Debugger::launchAndAttach(const std::string& exePath, std::string& err,
                                bool breakAtEntry, bool containedJob,
                                const AuthorizationWatchPlan* authorizationPlan,
                                AuthorizationWatchOptions authorizationOptions,
-                               bool prelaunchNetworkObservation) {
+                               bool prelaunchNetworkObservation,
+                               bool runAsInvoker,
+                               bool runFreely) {
     std::unique_lock ownerLock(lifecycleOwnerMtx_, std::try_to_lock);
     if (!ownerLock.owns_lock()) { err = "debugger lifecycle is busy"; return false; }
     {
@@ -765,9 +795,9 @@ bool Debugger::launchAndAttach(const std::string& exePath, std::string& err,
     networkObservationWant_.store(prelaunchNetworkObservation);
     const std::wstring commandLine = quotedArgv0(wpath);
     try {
-        thread_ = std::thread([this, wpath, commandLine, breakAtEntry, containedJob, controlEpoch] {
+        thread_ = std::thread([this, wpath, commandLine, breakAtEntry, containedJob, controlEpoch, runAsInvoker, runFreely] {
             threadEntry(0, /*launch=*/true, wpath, commandLine, breakAtEntry, std::nullopt,
-                        containedJob, controlEpoch);
+                        containedJob, controlEpoch, runAsInvoker, runFreely);
         });
     } catch (const std::exception& e) {
         networkObservationWant_.store(false);
@@ -1598,8 +1628,23 @@ bool Debugger::requestTraceSyncBreak(DebugTargetIdentity expected, bool userPaus
     {
         std::lock_guard<std::mutex> lk(hProcMtx_);
         void* h = hProcessShared_.load();
-        if (h && DebugTargetIdentityMatches(hProcessIdentity_, expected))
+        if (h && DebugTargetIdentityMatches(hProcessIdentity_, expected)) {
+            // Windows ntdll!DbgUiRemoteBreakin checks PEB->BeingDebugged before
+            // issuing DbgBreakPoint. Temporarily expose 1 across the wake window;
+            // the event owner re-conceals 0 once the wake settles.
+            if (concealedBeingDebuggedCount_ > 0) {
+                const uint8_t one = 1;
+                for (size_t i = 0; i < concealedBeingDebuggedCount_; ++i)
+                    (void)writeByteRPM((HANDLE)h, concealedBeingDebuggedAddrs_[i], one);
+                wakeExposedBeingDebugged_.store(true, std::memory_order_release);
+            }
             injected = DebugBreakProcess((HANDLE)h) != FALSE;
+            if (!injected && wakeExposedBeingDebugged_.exchange(false, std::memory_order_acq_rel)) {
+                const uint8_t zero = 0;
+                for (size_t i = 0; i < concealedBeingDebuggedCount_; ++i)
+                    (void)writeByteRPM((HANDLE)h, concealedBeingDebuggedAddrs_[i], zero);
+            }
+        }
     }
     if (!injected) {
         std::lock_guard lock(mtx_);
@@ -2004,9 +2049,49 @@ void Debugger::addAntiDebugWarning(std::string warning) {
 }
 
 static size_t readProcessMemoryFromHandle(HANDLE h, uint64_t va, void* out, size_t n) {
+    if (!h || !out || !n) return 0;
     SIZE_T got = 0;
-    ReadProcessMemory(h, (LPCVOID)va, out, n, &got);
-    return (size_t)got;
+    if (ReadProcessMemory(h, (LPCVOID)va, out, n, &got) || got > 0)
+        return (size_t)got;
+
+    // On x64 Windows, ReadProcessMemory returns FALSE with got == 0 when a
+    // multi-page span crosses into an unmapped or PAGE_NOACCESS page. Read the
+    // contiguous readable prefix page-by-page without zero-filling unread pages.
+    constexpr uint64_t kPageSize = 4096;
+    if (n <= 1 || (n - 1) > (std::numeric_limits<uint64_t>::max)() - va ||
+        (va >> 12) == ((va + (n - 1)) >> 12)) {
+        return 0;
+    }
+
+    uint8_t* dst = static_cast<uint8_t*>(out);
+    size_t total = 0;
+    while (total < n) {
+        const uint64_t cur = va + total;
+        const size_t rem = n - total;
+        const size_t toPageEnd = static_cast<size_t>(kPageSize - (cur & (kPageSize - 1)));
+        const size_t step = (total == 0)
+            ? (std::min)(rem, toPageEnd)
+            : (rem >= 65536 && (cur & (kPageSize - 1)) == 0
+                   ? size_t{65536}
+                   : (std::min)(rem, static_cast<size_t>(kPageSize)));
+        SIZE_T chunkGot = 0;
+        if (!ReadProcessMemory(h, (LPCVOID)cur, dst + total, step, &chunkGot) || chunkGot == 0) {
+            if (step > kPageSize && chunkGot == 0) {
+                const size_t singlePage = (std::min)(rem, static_cast<size_t>(kPageSize));
+                chunkGot = 0;
+                if (ReadProcessMemory(h, (LPCVOID)cur, dst + total, singlePage, &chunkGot) && chunkGot > 0) {
+                    total += static_cast<size_t>(chunkGot);
+                    if (chunkGot < singlePage) break;
+                    continue;
+                }
+            }
+            if (chunkGot > 0) total += static_cast<size_t>(chunkGot);
+            break;
+        }
+        total += static_cast<size_t>(chunkGot);
+        if (chunkGot < step) break;
+    }
+    return total;
 }
 
 static bool processHandleMatchesIdentity(HANDLE h, DebugTargetIdentity current,
@@ -2409,7 +2494,7 @@ DbgSnapshot Debugger::snapshot() {
                                   false, bp.error, false,bp.id,bp.binding,bp.configurationRevision,bp.mappingRetired });
     for (const auto& [address,bp]:failedSoftwareBps_)
         s.breakpoints.push_back({address,bp.cond,bp.hits,bp.stops,bp.everyN,false,bp.error,bp.enabledIntent,bp.id,bp.binding,bp.configurationRevision,bp.mappingRetired});
-    for (auto& hs : hwSlots_) if (hs.used && !hs.actionOwner) s.hwBreakpoints.push_back({ hs.addr, hs.kind, hs.size, hs.id, hs.configurationRevision, hs.binding, hs.mappingRetired });
+    for (auto& hs : hwSlots_) if (hs.used && !hs.actionOwner && !hs.internalEntryOwner && !hs.internalSyscallOwner) s.hwBreakpoints.push_back({ hs.addr, hs.kind, hs.size, hs.id, hs.configurationRevision, hs.binding, hs.mappingRetired });
     s.threads = threadList_;
     for (auto& t : s.threads) {
         t.suspended = suspended_.count(t.tid) != 0;
@@ -2842,9 +2927,24 @@ std::shared_ptr<const debugger_detail::HeapInventoryEvidence> debugger_detail::C
     }
 }
 
+void Debugger::reConcealWakeBeingDebugged() {
+    if (!wakeExposedBeingDebugged_.exchange(false, std::memory_order_acq_rel)) return;
+    std::lock_guard<std::mutex> lk(hProcMtx_);
+    HANDLE h = static_cast<HANDLE>(hProcess_);
+    if (!h) return;
+    const uint8_t zero = 0;
+    for (size_t i = 0; i < concealedBeingDebuggedCount_; ++i) {
+        if (concealedBeingDebuggedAddrs_[i])
+            (void)replaceByteIfEqual(h, concealedBeingDebuggedAddrs_[i], 1, zero);
+    }
+}
+
 bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning,
-                    const debugger_detail::HeapInventoryEvidence* heapInventory) {
+                    const debugger_detail::HeapInventoryEvidence* heapInventory,
+                    bool allowHideBeingDebugged,
+                    bool allowLaunchPebHeapFallback) {
     if (!hProcess_ || (!activeAntiDebugPolicy_.normalizePeb &&
+                       !activeAntiDebugPolicy_.hideBeingDebugged &&
                        !activeAntiDebugPolicy_.normalizeProcessHeap))
         return true;
 
@@ -2856,20 +2956,23 @@ bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning,
         return true; // a loader retry cannot make the debugger's own ntdll export appear
     }
 
+    struct BasicInfo {
+        PVOID reserved1;
+        PVOID pebBase;
+        PVOID reserved2[2];
+        ULONG_PTR processId;
+        PVOID reserved3;
+    } bi{};
+    uint64_t nativePeb = 0;
+    if (ntQuery((HANDLE)hProcess_, 0, &bi, sizeof(bi), nullptr) >= 0)
+        nativePeb = (uint64_t)(uintptr_t)bi.pebBase;
+
     uint64_t peb = 0;
     if (isWow64_.load()) {
         ULONG_PTR wowPeb = 0;
         if (ntQuery((HANDLE)hProcess_, 26, &wowPeb, sizeof(wowPeb), nullptr) >= 0) peb = wowPeb;
     } else {
-        struct BasicInfo {
-            PVOID reserved1;
-            PVOID pebBase;
-            PVOID reserved2[2];
-            ULONG_PTR processId;
-            PVOID reserved3;
-        } bi{};
-        if (ntQuery((HANDLE)hProcess_, 0, &bi, sizeof(bi), nullptr) >= 0)
-            peb = (uint64_t)(uintptr_t)bi.pebBase;
+        peb = nativePeb;
     }
     if (!peb) {
         if (!deferHeapUnavailableWarning)
@@ -2918,12 +3021,34 @@ bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning,
         return true;
     };
 
+    if (activeAntiDebugPolicy_.hideBeingDebugged && allowHideBeingDebugged) {
+        auto concealBeingDebuggedAt = [&](uint64_t targetPeb, const char* label) {
+            if (!targetPeb) return;
+            const uint64_t addr = targetPeb + 2u;
+            const uint8_t zero = 0;
+            if (patchBytes(addr, &zero, sizeof(zero), label)) {
+                std::lock_guard<std::mutex> lk(hProcMtx_);
+                bool known = false;
+                for (size_t i = 0; i < concealedBeingDebuggedCount_; ++i)
+                    if (concealedBeingDebuggedAddrs_[i] == addr) known = true;
+                if (!known && concealedBeingDebuggedCount_ < concealedBeingDebuggedAddrs_.size())
+                    concealedBeingDebuggedAddrs_[concealedBeingDebuggedCount_++] = addr;
+            } else {
+                complete = false;
+            }
+        };
+        concealBeingDebuggedAt(peb, "PEB.BeingDebugged");
+        if (isWow64_.load() && nativePeb && nativePeb != peb)
+            concealBeingDebuggedAt(nativePeb, "PEB64.BeingDebugged");
+    }
+
     if (activeAntiDebugPolicy_.normalizePeb) {
-        // Windows' standard attach/break helper may omit its INT3 when this
-        // flag is clear. Leave it intact so initial stops, Pause, queued
-        // mutations, and running Detach remain usable without custom helpers.
-        addAntiDebugWarning(
-            "PEB.BeingDebugged was left unchanged to preserve Windows initial breaks, Pause, and Detach");
+        if (!activeAntiDebugPolicy_.hideBeingDebugged) {
+            // Windows' standard attach/break helper may omit its INT3 when this
+            // flag is clear. Leave it intact when hideBeingDebugged is not selected.
+            addAntiDebugWarning(
+                "PEB.BeingDebugged was left unchanged to preserve Windows initial breaks, Pause, and Detach");
+        }
         const uint64_t ntGlobalAddress = peb + (isWow64_.load() ? 0x68u : 0xBCu);
         uint32_t pristine = 0;
         if (readRemoteExact((HANDLE)hProcess_, ntGlobalAddress, &pristine, sizeof(pristine))) {
@@ -2934,28 +3059,70 @@ bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning,
             reportPatchFailure("PEB.NtGlobalFlag", "read failed");
             complete = false;
         }
+        if (isWow64_.load() && nativePeb && nativePeb != peb) {
+            const uint64_t ntGlobal64 = nativePeb + 0xBCu;
+            uint32_t pristine64 = 0;
+            if (readRemoteExact((HANDLE)hProcess_, ntGlobal64, &pristine64, sizeof(pristine64))) {
+                const uint32_t normalized64 = NormalizeNtGlobalFlag(pristine64);
+                complete = patchBytes(ntGlobal64, &normalized64, sizeof(normalized64),
+                                      "PEB64.NtGlobalFlag") && complete;
+            }
+        }
     }
 
     if (activeAntiDebugPolicy_.normalizeProcessHeap) {
         // Inventory must finish while an attach target is runnable. Launches
         // already own a stopped CREATE_PROCESS event, and a late/timed-out job
-        // grants no authority to this or a later debugger session.
-        if (!heapInventory || !heapInventory->unavailable.empty()) {
-            addAntiDebugWarning((heapInventory ? heapInventory->unavailable :
-                "OS heap inventory is unavailable while the launch debug event is held") +
-                std::string("; heap fields were left untouched"));
-            return complete;
-        }
-        if (heapInventory->pid != pid_ || GetProcessId((HANDLE)hProcess_) != heapInventory->pid ||
-            heapInventoryCreationTime((HANDLE)hProcess_) != heapInventory->creationTime) {
-            addAntiDebugWarning("OS heap inventory belongs to a different process instance; heap fields were left untouched");
-            return complete;
+        // grants no authority to this or a later debugger session. On stealth
+        // launches (hideBeingDebugged), validate PEB.ProcessHeap directly against
+        // the kernel-populated PEB.ProcessHeaps array once LdrpInitializeProcess
+        // creates the process heap (before any TLS callback executes).
+        const bool useLaunchPebFallback =
+            (!heapInventory || !heapInventory->unavailable.empty()) && allowLaunchPebHeapFallback;
+        if (!useLaunchPebFallback) {
+            if (!heapInventory || !heapInventory->unavailable.empty()) {
+                addAntiDebugWarning((heapInventory ? heapInventory->unavailable :
+                    "OS heap inventory is unavailable while the launch debug event is held") +
+                    std::string("; heap fields were left untouched"));
+                return complete;
+            }
+            if (heapInventory->pid != pid_ || GetProcessId((HANDLE)hProcess_) != heapInventory->pid ||
+                heapInventoryCreationTime((HANDLE)hProcess_) != heapInventory->creationTime) {
+                addAntiDebugWarning("OS heap inventory belongs to a different process instance; heap fields were left untouched");
+                return complete;
+            }
         }
         const uint64_t heapPtrAddress = peb + (isWow64_.load() ? 0x18u : 0x30u);
         uint64_t heap = 0;
         const size_t ptrSize = isWow64_.load() ? 4u : 8u;
         if (readRemoteExact((HANDLE)hProcess_, heapPtrAddress, &heap, ptrSize) && heap) {
-            if (!std::binary_search(heapInventory->heaps.begin(), heapInventory->heaps.end(), heap)) {
+            if (useLaunchPebFallback) {
+                uint32_t numHeaps = 0;
+                uint64_t heapsArrayVa = 0;
+                const uint64_t numHeapsAddr = peb + (isWow64_.load() ? 0x88u : 0xE8u);
+                const uint64_t heapsArrayAddr = peb + (isWow64_.load() ? 0x90u : 0xF0u);
+                bool listedInPeb = false;
+                if (readRemoteExact((HANDLE)hProcess_, numHeapsAddr, &numHeaps, sizeof(numHeaps)) &&
+                    numHeaps >= 1u && numHeaps <= 512u &&
+                    readRemoteExact((HANDLE)hProcess_, heapsArrayAddr, &heapsArrayVa, ptrSize) &&
+                    heapsArrayVa != 0) {
+                    for (uint32_t hi = 0; hi < numHeaps; ++hi) {
+                        uint64_t entry = 0;
+                        if (!readRemoteExact((HANDLE)hProcess_, heapsArrayVa + uint64_t{hi} * ptrSize,
+                                             &entry, ptrSize))
+                            break;
+                        if (entry == heap) {
+                            listedInPeb = true;
+                            break;
+                        }
+                    }
+                }
+                if (!listedInPeb) {
+                    if (!deferHeapUnavailableWarning)
+                        addAntiDebugWarning("PEB.ProcessHeap did not match PEB.ProcessHeaps; heap fields were left untouched");
+                    return false;
+                }
+            } else if (!std::binary_search(heapInventory->heaps.begin(), heapInventory->heaps.end(), heap)) {
                 addAntiDebugWarning("PEB.ProcessHeap did not match the OS heap list; heap fields were left untouched");
                 return complete;
             }
@@ -3006,11 +3173,12 @@ bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning,
             }
             if (!readRemoteExact((HANDLE)hProcess_, signatureAddress, &signature, sizeof(signature)) ||
                 signature != 0xEEFFEEFFu) {
-                // Segment heaps and future layouts do not share the legacy
-                // _HEAP Flags/ForceFlags offsets.  Refuse to guess and corrupt
-                // them; PEB concealment remains active independently.
-                addAntiDebugWarning(
-                    "process heap is not a validated legacy NT heap; heap fields were left untouched");
+                // Segment heaps (0xDDEEDDEE) and future layouts do not share legacy
+                // _HEAP Flags/ForceFlags offsets. Refuse to guess and corrupt them.
+                if (signature != 0xDDEEDDEEu || !useLaunchPebFallback) {
+                    addAntiDebugWarning(
+                        "process heap is not a validated legacy NT heap; heap fields were left untouched");
+                }
                 return complete;
             }
             uint32_t flags = 0;
@@ -3044,8 +3212,10 @@ bool Debugger::normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning,
 void Debugger::armAntiDebugForImage(uint64_t base, uint64_t size, bool mainImage,
                                     const std::string& moduleName,
                                     const std::string& modulePath,
-                                    bool modulePathTrusted) {
-    if (!hProcess_ || !activeAntiDebugPolicy_.enabled() || !base) return;
+                                    bool modulePathTrusted,
+                                    uint64_t moduleGen) {
+    if (!hProcess_ || !activeAntiDebugPolicy_.enabled() || !base)
+        return;
     IMAGE_DOS_HEADER architectureDos{};
     uint32_t architectureSignature = 0;
     IMAGE_FILE_HEADER architectureFile{};
@@ -3077,8 +3247,57 @@ void Debugger::armAntiDebugForImage(uint64_t base, uint64_t size, bool mainImage
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     // moduleName is the basename derived from the loader's trusted file handle.
     // Require an exact match: suffix matching would instrument evilntdll.dll.
-    const bool ntdll = modulePathTrusted && lower == "ntdll.dll" &&
-                       isTrustedSystemNtdllPath(modulePath, isWow64_.load());
+    // Protectors like VMProtect also map temporary secondary SEC_IMAGE views of
+    // C:\Windows\System32\ntdll.dll via NtMapViewOfSection to inspect clean bytes:
+    // lock onto the primary KnownDlls ntdll mapping so secondary views never
+    // overwrite antiDebugNtdllBase_ or kiUserExceptionDispatcherVa_.
+    const uint64_t localSystemNtdllBase = !isWow64_.load()
+        ? reinterpret_cast<uint64_t>(GetModuleHandleW(L"ntdll.dll"))
+        : 0;
+    const bool ntdllPathMatch = modulePathTrusted && lower == "ntdll.dll" &&
+                                isTrustedSystemNtdllPath(modulePath, isWow64_.load());
+    const bool ntdll = ntdllPathMatch &&
+                       (antiDebugNtdllBase_ == 0 || antiDebugNtdllBase_ == base) &&
+                       (isWow64_.load() || !localSystemNtdllBase || base == localSystemNtdllBase);
+
+    // Byte-clean direct-syscall (`0F 05`) guarding operates without writing any
+    // 0xCC bytes into ntdll.dll or target code, so it runs even when
+    // preserveCodeIntegrity is enabled.
+    if (!isWow64_.load() && activeAntiDebugPolicy_.usesDirectSyscallMediation()) {
+        // On Attach to an already-running protected process, pre-existing threads
+        // may already have kernel ThreadHideFromDebugger set; any NX fault or #DB
+        // on such a thread causes ntoskrnl to immediately terminate the process
+        // with 0xC0000005 / 0x80000004 instead of notifying the debugger.
+        const size_t hiddenThreads = countHiddenFromDebuggerThreads();
+        if (hiddenThreads > 0) {
+            addAntiDebugWarning(
+                std::to_string(hiddenThreads) +
+                " thread(s) already had ThreadHideFromDebugger set before attach; skipped NX/DR traps to prevent kernel 0xC0000005 termination");
+        } else {
+            if (ntdll) {
+                populateDirectSyscallSsns(base, size);
+                if (activeAntiDebugPolicy_.byteCleanNtdllDrHooks &&
+                    !activeAntiDebugPolicy_.requiresNtdllHooks()) {
+                    prepareByteCleanNtdllSyscallDrs(base, size, moduleGen);
+                    armByteCleanNtdllSyscallDrs();
+                }
+            }
+            if (mainImage) {
+                antiDebugMainImageBase_ = base;
+                antiDebugMainImageSize_ = size;
+                armPinnedDirectSyscallsForMainImage(base, size, moduleGen);
+                if (activeAntiDebugPolicy_.interceptDirectSyscalls)
+                    armDirectSyscallGuardForMainImage(base, size, moduleGen);
+                if (activeAntiDebugPolicy_.byteCleanNtdllDrHooks &&
+                    !activeAntiDebugPolicy_.requiresNtdllHooks()) {
+                    armByteCleanNtdllSyscallDrs();
+                }
+            }
+        }
+    }
+
+    if (activeAntiDebugPolicy_.preserveCodeIntegrity)
+        return;
     if (antiDebugCallHooksAllowed_ && activeAntiDebugPolicy_.requiresNtdllHooks() &&
         lower == "ntdll.dll" && !ntdll) {
         addAntiDebugWarning(modulePathTrusted
@@ -3686,8 +3905,1337 @@ bool Debugger::handleAntiTrap(uint64_t va, uint32_t tid) {
     return true;
 }
 
+void Debugger::populateDirectSyscallSsns(uint64_t ntdllBase, uint64_t ntdllSize) {
+    if (isWow64_.load()) return;
+    const struct ExportSpec { const char* name; AntiDebugCall call; } specs[] = {
+        { "NtQueryInformationProcess", AntiDebugCall::NtQueryInformationProcess },
+        { "NtQuerySystemInformation",  AntiDebugCall::NtQuerySystemInformation },
+        { "NtQueryInformationThread",  AntiDebugCall::NtQueryInformationThread },
+        { "NtSetInformationThread",    AntiDebugCall::NtSetInformationThread },
+        { "NtClose",                   AntiDebugCall::NtClose },
+        { "NtGetContextThread",        AntiDebugCall::NtGetContextThread },
+        { "NtSetContextThread",        AntiDebugCall::NtSetContextThread },
+        { "NtContinue",                AntiDebugCall::NtContinue },
+        { "NtContinueEx",              AntiDebugCall::NtContinue },
+        { "NtQueryObject",             AntiDebugCall::NtQueryObject },
+        { "NtQueryPerformanceCounter", AntiDebugCall::NtQueryPerformanceCounter },
+        { "NtQuerySystemTime",         AntiDebugCall::NtQuerySystemTime },
+    };
+    HMODULE localNtdll = GetModuleHandleW(L"ntdll.dll");
+    const uint64_t localNtdllBase = reinterpret_cast<uint64_t>(localNtdll);
+    const bool matchesPrimaryNtdll = hProcess_ && ntdllBase && ntdllSize &&
+                                     (!localNtdllBase || ntdllBase == localNtdllBase);
+    if (!kiUserExceptionDispatcherVa_ && matchesPrimaryNtdll) {
+        if (const uint64_t kiVa = resolveMappedExport(ntdllBase, ntdllSize, "KiUserExceptionDispatcher")) {
+            uint8_t firstByte = 0;
+            // Windows kernel enters KiUserExceptionDispatcher with RFLAGS.RF=1, which
+            // suppresses hardware execute traps on byte +0 (`0xFC` = `cld`). Byte +1
+            // executes immediately after `cld` clears RF, with RSP still pointing at CONTEXT.
+            if (readRemoteExact((HANDLE)hProcess_, kiVa, &firstByte, 1) && firstByte == 0xFCu)
+                kiUserExceptionDispatcherVa_ = kiVa + 1u;
+            else
+                kiUserExceptionDispatcherVa_ = kiVa;
+        }
+    }
+    if (!kiUserExceptionDispatcherVa_ && localNtdll) {
+        if (const auto* fn = reinterpret_cast<const uint8_t*>(
+                GetProcAddress(localNtdll, "KiUserExceptionDispatcher"))) {
+            kiUserExceptionDispatcherVa_ = (*fn == 0xFCu)
+                ? (reinterpret_cast<uint64_t>(fn) + 1u)
+                : reinterpret_cast<uint64_t>(fn);
+        }
+    }
+    if (!ntdllContinueSyscallVa_ && matchesPrimaryNtdll) {
+        const uint64_t contExport = resolveMappedExport(ntdllBase, ntdllSize, "NtContinue");
+        uint8_t stub[32]{};
+        if (contExport && readRemoteExact((HANDLE)hProcess_, contExport, stub, sizeof(stub))) {
+            if (const auto off = FindX64NtdllSyscallOffset(stub, sizeof(stub)))
+                ntdllContinueSyscallVa_ = contExport + *off;
+        }
+    }
+    if (!ntdllContinueSyscallVa_ && localNtdll) {
+        if (const auto* fn = reinterpret_cast<const uint8_t*>(GetProcAddress(localNtdll, "NtContinue"))) {
+            uint8_t stub[32]{};
+            SIZE_T got = 0;
+            if (ReadProcessMemory(GetCurrentProcess(), fn, stub, sizeof(stub), &got) && got >= 10) {
+                if (const auto off = FindX64NtdllSyscallOffset(stub, static_cast<size_t>(got)))
+                    ntdllContinueSyscallVa_ = reinterpret_cast<uint64_t>(fn) + *off;
+            }
+        }
+    }
+    if (!rtlRestoreContextVa_ && matchesPrimaryNtdll) {
+        rtlRestoreContextVa_ = resolveMappedExport(ntdllBase, ntdllSize, "RtlUnwindEx");
+    }
+    if (!rtlRestoreContextVa_ && localNtdll) {
+        rtlRestoreContextVa_ = reinterpret_cast<uint64_t>(
+            GetProcAddress(localNtdll, "RtlUnwindEx"));
+    }
+    for (const ExportSpec& spec : specs) {
+        std::optional<uint32_t> ssn;
+        if (hProcess_ && ntdllBase && ntdllSize) {
+            const uint64_t va = resolveMappedExport(ntdllBase, ntdllSize, spec.name);
+            uint8_t stub[32]{};
+            if (va && readRemoteExact((HANDLE)hProcess_, va, stub, sizeof(stub)))
+                ssn = ParseX64NtdllSyscallNumber(stub, sizeof(stub));
+        }
+        if (!ssn && localNtdll) {
+            if (const auto* fn = reinterpret_cast<const uint8_t*>(GetProcAddress(localNtdll, spec.name))) {
+                uint8_t stub[32]{};
+                SIZE_T got = 0;
+                if (ReadProcessMemory(GetCurrentProcess(), fn, stub, sizeof(stub), &got) && got >= 10)
+                    ssn = ParseX64NtdllSyscallNumber(stub, static_cast<size_t>(got));
+            }
+        }
+        if (ssn) directSyscallSsns_[*ssn] = spec.call;
+    }
+}
+
+size_t Debugger::countHiddenFromDebuggerThreads() const noexcept {
+    if (threads_.empty()) return 0;
+    HMODULE localNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (!localNtdll) return 0;
+    using NtQueryInfoThreadFn = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    const auto queryThread = reinterpret_cast<NtQueryInfoThreadFn>(
+        GetProcAddress(localNtdll, "NtQueryInformationThread"));
+    if (!queryThread) return 0;
+    size_t hiddenCount = 0;
+    for (const auto& [tid, rawHandle] : threads_) {
+        (void)tid;
+        if (!rawHandle) continue;
+        uint8_t hidden = 0;
+        ULONG retLen = 0;
+        if (queryThread(static_cast<HANDLE>(rawHandle), 17u /*ThreadHideFromDebugger*/,
+                        &hidden, sizeof(hidden), &retLen) >= 0 &&
+            hidden != 0) {
+            ++hiddenCount;
+        }
+    }
+    return hiddenCount;
+}
+
+void Debugger::prepareByteCleanNtdllSyscallDrs(uint64_t ntdllBase, uint64_t ntdllSize, uint64_t ntdllGen) {
+    if (!hProcess_ || isWow64_.load() || !ntdllBase || !ntdllSize) return;
+    antiDebugNtdllBase_ = ntdllBase;
+    antiDebugNtdllSize_ = ntdllSize;
+    antiDebugNtdllGen_ = ntdllGen;
+    pendingNtdllSyscallDrs_.clear();
+    // Priority order fits the 4 core protector anti-debug exports into DR0-DR3 without
+    // writing a single 0xCC byte into ntdll.dll (while KiUserExceptionDispatcher + 1
+    // dynamically chains into NtContinue across exceptions):
+    //   1. NtQueryInformationProcess (ProcessDebugPort / ObjectHandle / Flags / ParentPID)
+    //   2. NtSetInformationThread    (blocks ThreadHideFromDebugger before thread hides)
+    //   3. NtGetContextThread        (hides DR0-DR3 from GetThreadContext)
+    //   4. NtQueryObject             (scrubs DebugObject kernel object counts)
+    //   5. NtQuerySystemInformation  (kernel debugger query when a slot is free)
+    //   6. NtContinue                (also chained dynamically during SEH/VEH dispatch)
+    const struct TargetExport { const char* name; bool enabled; } targets[] = {
+        { "NtQueryInformationProcess", activeAntiDebugPolicy_.hideProcessDebugQueries },
+        { "NtSetInformationThread",    activeAntiDebugPolicy_.acceptThreadHideRequests },
+        { "NtGetContextThread",        activeAntiDebugPolicy_.maskDebugRegisters },
+        { "NtQueryObject",             activeAntiDebugPolicy_.hideProcessDebugQueries },
+        { "NtQuerySystemInformation",  activeAntiDebugPolicy_.hideKernelDebuggerQuery },
+        { "NtContinue",                activeAntiDebugPolicy_.maskDebugRegisters },
+    };
+    for (const TargetExport& t : targets) {
+        if (!t.enabled) continue;
+        const uint64_t exportVa = resolveMappedExport(ntdllBase, ntdllSize, t.name);
+        uint8_t stub[32]{};
+        if (!exportVa || !readRemoteExact((HANDLE)hProcess_, exportVa, stub, sizeof(stub))) continue;
+        const auto off = FindX64NtdllSyscallOffset(stub, sizeof(stub));
+        if (!off) continue;
+        const uint64_t syscallVa = exportVa + *off;
+        if (std::find(pendingNtdllSyscallDrs_.begin(), pendingNtdllSyscallDrs_.end(), syscallVa) ==
+            pendingNtdllSyscallDrs_.end()) {
+            pendingNtdllSyscallDrs_.push_back(syscallVa);
+        }
+    }
+}
+
+void Debugger::armByteCleanNtdllSyscallDrs() {
+    if (!hProcess_ || isWow64_.load() || !antiDebugNtdllBase_ ||
+        !activeAntiDebugPolicy_.byteCleanNtdllDrHooks ||
+        activeAntiDebugPolicy_.requiresNtdllHooks() ||
+        pendingNtdllSyscallDrs_.empty() ||
+        countHiddenFromDebuggerThreads() > 0)
+        return;
+    const size_t maxNtdllDrs = kDirectSyscallMaxDrSlots;
+    size_t currentNtdllArmed = 0;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        currentNtdllArmed = static_cast<size_t>(antiDebugStats_.directSyscallNtdllDrsArmed);
+    }
+    uint64_t newlyArmed = 0;
+    for (auto it = pendingNtdllSyscallDrs_.begin();
+         it != pendingNtdllSyscallDrs_.end() && currentNtdllArmed + newlyArmed < maxNtdllDrs; ) {
+        const uint64_t syscallVa = *it;
+        if (promotedSyscallAddrs_.count(syscallVa) != 0) {
+            it = pendingNtdllSyscallDrs_.erase(it);
+            continue;
+        }
+        // Keep the 4th ntdll DR slot evictable (`speculative=true, pinned=false`) when
+        // NX direct-syscall discovery is also active, so a confirmed main-image `0F 05`
+        // can promote into DR3 while all 4 slots stay productive from OEP onward.
+        const bool evictableFourthSlot = activeAntiDebugPolicy_.interceptDirectSyscalls &&
+                                         (currentNtdllArmed + newlyArmed >= 3u);
+        if (armInternalSyscallHardwareBp(syscallVa, antiDebugNtdllBase_, antiDebugNtdllSize_,
+                                         antiDebugNtdllGen_,
+                                         /*speculative=*/evictableFourthSlot,
+                                         /*pinned=*/!evictableFourthSlot)) {
+            promotedSyscallAddrs_.insert(syscallVa);
+            ++newlyArmed;
+            it = pendingNtdllSyscallDrs_.erase(it);
+        } else {
+            // Remaining DR slots are currently occupied (e.g. temporary entry HW BP);
+            // keep remaining ntdll targets queued until a slot frees at entry point.
+            break;
+        }
+    }
+    if (newlyArmed) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        antiDebugStats_.directSyscallNtdllDrsArmed += newlyArmed;
+    }
+}
+
+void Debugger::armPinnedDirectSyscallsForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen) {
+    if (!hProcess_ || isWow64_.load() || !base ||
+        activeAntiDebugPolicy_.pinnedDirectSyscallRvas.empty())
+        return;
+    if (directSyscallSsns_.empty()) populateDirectSyscallSsns(0, 0);
+    if (directSyscallSsns_.empty()) {
+        addAntiDebugWarning("pinned direct-syscall DR trap could not resolve ntdll SSNs");
+        return;
+    }
+    uint64_t armedCount = 0;
+    for (uint64_t rva : activeAntiDebugPolicy_.pinnedDirectSyscallRvas) {
+        if (!rva || (size && rva >= size) || rva > UINT64_MAX - base) {
+            addAntiDebugWarning("pinned direct-syscall RVA was outside main image bounds; skipped");
+            continue;
+        }
+        const uint64_t va = base + rva;
+        if (armInternalSyscallHardwareBp(va, base, size, moduleGen,
+                                         /*speculative=*/false, /*pinned=*/true)) {
+            promotedSyscallAddrs_.insert(va);
+            ++armedCount;
+        } else {
+            addAntiDebugWarning(
+                "could not arm pinned direct-syscall DR execute slot (all internal DR slots busy)");
+        }
+    }
+    if (armedCount) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        antiDebugStats_.directSyscallPinnedArmed += armedCount;
+    }
+}
+
+void Debugger::armDirectSyscallGuardForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen) {
+    if (!hProcess_ || isWow64_.load() || !base ||
+        !activeAntiDebugPolicy_.interceptDirectSyscalls ||
+        !activeAntiDebugPolicy_.mediatesCalls())
+        return;
+    if (directSyscallSsns_.empty()) populateDirectSyscallSsns(0, 0);
+    if (directSyscallSsns_.empty()) {
+        addAntiDebugWarning("direct-syscall guard could not resolve ntdll SSNs; skipped");
+        return;
+    }
+
+    HANDLE hp = (HANDLE)hProcess_;
+    IMAGE_DOS_HEADER dos{};
+    uint32_t signature = 0;
+    IMAGE_FILE_HEADER file{};
+    if (!readRemoteExact(hp, base, &dos, sizeof(dos)) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x100000 ||
+        !readRemoteExact(hp, base + dos.e_lfanew, &signature, 4) ||
+        signature != IMAGE_NT_SIGNATURE ||
+        !readRemoteExact(hp, base + dos.e_lfanew + 4, &file, sizeof(file)) ||
+        !file.NumberOfSections || file.NumberOfSections > 96)
+        return;
+
+    const uint64_t optionalOffset = static_cast<uint32_t>(dos.e_lfanew) + 24u;
+    if (size && (optionalOffset > size || file.SizeOfOptionalHeader > size - optionalOffset))
+        return;
+    const uint64_t sectionsOffset = optionalOffset + file.SizeOfOptionalHeader;
+    const uint64_t sectionBytes = uint64_t{file.NumberOfSections} * sizeof(IMAGE_SECTION_HEADER);
+    if (size && (sectionsOffset > size || sectionBytes > size - sectionsOffset))
+        return;
+    std::vector<IMAGE_SECTION_HEADER> sections(file.NumberOfSections);
+    if (!readRemoteExact(hp, base + sectionsOffset, sections.data(),
+                         sections.size() * sizeof(IMAGE_SECTION_HEADER)))
+        return;
+
+    auto isPlausiblePostSyscallMnemonic = [](const std::string& m) -> bool {
+        if (m.empty()) return false;
+        static const std::unordered_set<std::string_view> kRejected = {
+            "hlt", "in", "out", "insb", "insw", "insd", "outsb", "outsw", "outsd",
+            "cli", "sti", "iret", "iretd", "iretq", "ud0", "ud1", "ud2",
+            "int", "int1", "int3", "into", "syscall", "sysenter", "sysexit", "sysret",
+            "wrmsr", "rdmsr", "lgdt", "lidt", "lldt", "ltr", "invd", "wbinvd", "invlpg",
+            "arpl", "bound", "aaa", "aad", "aam", "aas", "daa", "das",
+            "rsm", "vmcall", "vmlaunch", "vmresume", "vmxoff", "vmxon",
+            "xsetbv", "swapgs", "clts", "invalid",
+        };
+        return kRejected.count(m) == 0;
+    };
+
+    IDisassembler* decoder = ownDis_.get();
+    std::unordered_map<uint64_t, std::vector<uint64_t>> pageCandidates;
+    uint64_t totalCandidates = 0;
+    bool pageCapHit = false;
+    constexpr size_t kChunkBytes = 256u * 1024u;
+    constexpr size_t kMaxCandidatesPerImage = 4096u;
+
+    for (const auto& section : sections) {
+        if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        uint64_t span = std::max<uint32_t>(section.Misc.VirtualSize, section.SizeOfRawData);
+        if (size && section.VirtualAddress >= size) continue;
+        if (size) span = std::min<uint64_t>(span, size - section.VirtualAddress);
+        if (!span || base > UINT64_MAX - section.VirtualAddress) continue;
+        const uint64_t secBegin = base + section.VirtualAddress;
+        if (span > UINT64_MAX - secBegin) continue;
+        const uint64_t secEnd = secBegin + span;
+
+        uint64_t cursor = secBegin & ~uint64_t{0xFFFull};
+        while (cursor < secEnd && totalCandidates < kMaxCandidatesPerImage) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQueryEx(hp, reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi)) ||
+                !mbi.RegionSize) {
+                cursor += 0x1000u;
+                continue;
+            }
+            const uint64_t regBase = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+            const uint64_t regEnd = regBase > UINT64_MAX - mbi.RegionSize
+                                  ? UINT64_MAX : regBase + mbi.RegionSize;
+            const uint64_t walkEnd = std::min<uint64_t>(regEnd, secEnd);
+            if (mbi.State == MEM_COMMIT && StripExecutePageProtect(mbi.Protect) != 0) {
+                uint64_t chunkStart = std::max<uint64_t>(cursor, secBegin);
+                std::vector<uint8_t> buf;
+                while (chunkStart < walkEnd && totalCandidates < kMaxCandidatesPerImage) {
+                    const size_t chunkLen = static_cast<size_t>(
+                        std::min<uint64_t>(walkEnd - chunkStart, kChunkBytes));
+                    // Read up to 16 trailing bytes so follow-instruction decoding works at chunk edges.
+                    const size_t readLen = static_cast<size_t>(
+                        std::min<uint64_t>(walkEnd - chunkStart, chunkLen + 16u));
+                    buf.resize(readLen);
+                    SIZE_T got = 0;
+                    if (!ReadProcessMemory(hp, reinterpret_cast<LPCVOID>(chunkStart),
+                                           buf.data(), buf.size(), &got) || got < 3) {
+                        chunkStart += chunkLen;
+                        continue;
+                    }
+                    buf.resize(static_cast<size_t>(got));
+                    const size_t scanLen = std::min<size_t>(buf.size(), chunkLen + 2u);
+                    const auto matches = FindDirectSyscallCandidates(
+                        chunkStart, buf.data(), scanLen, kMaxCandidatesPerImage - totalCandidates);
+                    for (uint64_t va : matches) {
+                        if (va >= chunkStart + chunkLen) continue;
+                        const size_t relAfter = static_cast<size_t>((va - chunkStart) + 2u);
+                        if (relAfter >= buf.size()) continue;
+                        if (decoder) {
+                            Instruction nextIns;
+                            const size_t avail = std::min<size_t>(15u, buf.size() - relAfter);
+                            if (!decoder->decodeOne(buf.data() + relAfter, avail, va + 2u, nextIns) ||
+                                !nextIns.length || nextIns.length > 15 ||
+                                !isPlausiblePostSyscallMnemonic(nextIns.mnemonic))
+                                continue;
+                        }
+                        if (promotedSyscallAddrs_.count(va) != 0) continue;
+                        const uint64_t pageBase = va & ~uint64_t{0xFFFull};
+                        if (nxSyscallPages_.count(pageBase)) continue;
+                        auto it = pageCandidates.find(pageBase);
+                        if (it == pageCandidates.end()) {
+                            if (nxSyscallPages_.size() + pageCandidates.size() >= kDirectSyscallMaxGuardedPages) {
+                                pageCapHit = true;
+                                continue;
+                            }
+                            it = pageCandidates.emplace(pageBase, std::vector<uint64_t>{}).first;
+                        }
+                        if (std::find(it->second.begin(), it->second.end(), va) == it->second.end()) {
+                            it->second.push_back(va);
+                            ++totalCandidates;
+                        }
+                    }
+                    chunkStart += chunkLen;
+                }
+            }
+            if (regEnd <= cursor) break;
+            cursor = regEnd;
+        }
+    }
+
+    // High-entropy packed/virtualized executables (e.g. VMProtect) contain hundreds of
+    // random `0F 05` byte pairs across encrypted VM sections. Demoting >32 pages to NX
+    // alters section page protections (visible to VirtualQuery) and trap-steps VM
+    // handlers where `pushfq` detects RFLAGS.TF=1. Keep byte-clean ntdll/pinned DRs only.
+    if (pageCandidates.size() > 32u && activeAntiDebugPolicy_.byteCleanNtdllDrHooks) {
+        addAntiDebugWarning(
+            "skipped bulk NX page demotion on high-density packed image to preserve page protections and avoid TF exposure; ntdll/pinned DR0-DR3 traps remain active");
+        return;
+    }
+
+    uint64_t pagesArmed = 0;
+    uint64_t sitesArmed = 0;
+    for (auto& [pageBase, candidates] : pageCandidates) {
+        if (candidates.empty()) continue;
+        std::sort(candidates.begin(), candidates.end());
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQueryEx(hp, reinterpret_cast<LPCVOID>(pageBase), &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT)
+            continue;
+        const uint32_t demoted = StripExecutePageProtect(mbi.Protect);
+        if (!demoted) continue;
+        DWORD oldProt = 0;
+        if (!VirtualProtectEx(hp, reinterpret_cast<LPVOID>(pageBase), 0x1000u, demoted, &oldProt))
+            continue;
+        NxSyscallPage page;
+        page.pageBase = pageBase;
+        page.ownerImageBase = base;
+        page.ownerImageSize = size;
+        page.ownerModuleGen = moduleGen;
+        page.originalProtect = oldProt;
+        page.demotedProtect = demoted;
+        page.armed = true;
+        page.retired = false;
+        page.candidates = std::move(candidates);
+        sitesArmed += page.candidates.size();
+        nxSyscallPages_.emplace(pageBase, std::move(page));
+        ++pagesArmed;
+    }
+
+    if (pagesArmed || sitesArmed) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        antiDebugStats_.directSyscallCandidateSites += sitesArmed;
+        antiDebugStats_.directSyscallPagesArmed += pagesArmed;
+    }
+    if (pageCapHit) {
+        addAntiDebugWarning(
+            "direct-syscall NX page cap reached; additional candidate pages were not guarded");
+    }
+}
+
+bool Debugger::handleDirectSyscall(uint64_t va, uint32_t tid, bool viaDr) {
+    if (!hProcess_ || isWow64_.load()) return false;
+    auto thread = threads_.find(tid);
+    if (thread == threads_.end()) return false;
+    Registers regs;
+    if (!ctxReadFull(thread->second, regs)) return false;
+
+    const uint32_t ssn = static_cast<uint32_t>(regs.rax);
+    const uint64_t rva = (antiDebugMainImageBase_ && va >= antiDebugMainImageBase_ &&
+                          (!antiDebugMainImageSize_ || va - antiDebugMainImageBase_ < antiDebugMainImageSize_))
+                       ? (va - antiDebugMainImageBase_) : 0;
+    const bool inNtdll = antiDebugNtdllBase_ && antiDebugNtdllSize_ &&
+                         va >= antiDebugNtdllBase_ && va - antiDebugNtdllBase_ < antiDebugNtdllSize_;
+    auto callDisplayName = [&](AntiDebugCall c) -> std::string {
+        const char* base = "NtUnknown";
+        switch (c) {
+            case AntiDebugCall::NtQueryInformationProcess: base = "NtQueryInformationProcess"; break;
+            case AntiDebugCall::NtQuerySystemInformation:  base = "NtQuerySystemInformation"; break;
+            case AntiDebugCall::NtQueryInformationThread:  base = "NtQueryInformationThread"; break;
+            case AntiDebugCall::NtSetInformationThread:    base = "NtSetInformationThread"; break;
+            case AntiDebugCall::NtClose:                   base = "NtClose"; break;
+            case AntiDebugCall::NtGetContextThread:        base = "NtGetContextThread"; break;
+            case AntiDebugCall::NtSetContextThread:        base = "NtSetContextThread"; break;
+            case AntiDebugCall::NtContinue:                base = "NtContinue"; break;
+            case AntiDebugCall::NtQueryObject:             base = "NtQueryObject"; break;
+            case AntiDebugCall::NtQueryPerformanceCounter: base = "NtQueryPerformanceCounter"; break;
+            case AntiDebugCall::NtQuerySystemTime:         base = "NtQuerySystemTime"; break;
+        }
+        return inNtdll ? (std::string("ntdll!") + base) : std::string(base);
+    };
+    auto recordObserved = [&](std::string name, uint32_t cls, bool concealed, const char* reason) {
+        DirectSyscallEventSummary ev;
+        ev.va = va;
+        ev.rva = rva;
+        ev.ssn = ssn;
+        ev.infoClass = cls;
+        ev.callName = std::move(name);
+        ev.reason = reason ? reason : "";
+        ev.concealed = concealed;
+        ev.viaDr = viaDr;
+        std::lock_guard<std::mutex> lk(mtx_);
+        RecordDirectSyscallEvent(antiDebugStats_, std::move(ev));
+    };
+
+    const auto ssnIt = directSyscallSsns_.find(ssn);
+    if (ssnIt == directSyscallSsns_.end()) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "SSN 0x%X", ssn);
+        recordObserved(buf, 0, false, "pass through (untracked SSN)");
+        return false;
+    }
+    const AntiDebugCall call = ssnIt->second;
+
+    HANDLE hp = (HANDLE)hProcess_;
+    // At x64 Windows `syscall` (`0F 05`), the kernel reads arg0 from R10
+    // (because `syscall` saves return RIP into RCX), arg1..3 from RDX/R8/R9,
+    // and arg4+ from [RSP + 0x28 + (i-4)*8].
+    const uint64_t arg0 = regs.r10;
+    const uint64_t arg1 = regs.rdx;
+    const uint64_t arg2 = regs.r8;
+    const uint64_t arg3 = regs.r9;
+    uint64_t arg4 = 0;
+    if (call == AntiDebugCall::NtQueryInformationProcess ||
+        call == AntiDebugCall::NtQueryInformationThread ||
+        call == AntiDebugCall::NtQueryObject) {
+        if (!readRemoteExact(hp, regs.rsp + 0x28u, &arg4, sizeof(arg4))) {
+            recordObserved(callDisplayName(call), static_cast<uint32_t>(arg1), false,
+                           "pass through (stack arg4 unreadable)");
+            return false;
+        }
+    }
+
+    constexpr uint64_t kCurrentProcess = UINT64_MAX;
+    constexpr uint64_t kCurrentThread = UINT64_MAX - 1;
+    using CompareObjectHandlesFn = BOOL (WINAPI*)(HANDLE, HANDLE);
+    auto compareObjectHandles = reinterpret_cast<CompareObjectHandlesFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CompareObjectHandles"));
+    if (!compareObjectHandles) {
+        compareObjectHandles = reinterpret_cast<CompareObjectHandlesFn>(
+            GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles"));
+    }
+    auto sameProcessHandle = [&](uint64_t raw) -> bool {
+        if (raw == kCurrentProcess) return true;
+        if (!raw) return false;
+        HANDLE duplicate = nullptr;
+        if (!DuplicateHandle(hp, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(raw)),
+                             GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            return false;
+        const bool sameObject = compareObjectHandles &&
+                                compareObjectHandles(duplicate, hp) != FALSE;
+        const DWORD owner = sameObject ? pid_ : GetProcessId(duplicate);
+        CloseHandle(duplicate);
+        return owner != 0 && owner == pid_;
+    };
+    auto sameThreadHandle = [&](uint64_t raw) -> bool {
+        if (raw == kCurrentThread) return true;
+        if (!raw) return false;
+        HANDLE duplicate = nullptr;
+        if (!DuplicateHandle(hp, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(raw)),
+                             GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            return false;
+        bool sameObject = false;
+        if (compareObjectHandles) {
+            for (const auto& [knownTid, knownHandle] : threads_) {
+                (void)knownTid;
+                if (compareObjectHandles(duplicate, static_cast<HANDLE>(knownHandle))) {
+                    sameObject = true;
+                    break;
+                }
+            }
+        }
+        const DWORD owner = sameObject ? pid_ : GetProcessIdOfThread(duplicate);
+        CloseHandle(duplicate);
+        return owner != 0 && owner == pid_;
+    };
+
+    uint32_t infoClass = 0;
+    size_t outputLength = 0;
+    uint64_t output = 0;
+    bool invalidHandle = false;
+    bool sameTargetHandle = true;
+    bool informationBufferPresent = true;
+
+    switch (call) {
+        case AntiDebugCall::NtQueryInformationProcess:
+            infoClass = static_cast<uint32_t>(arg1);
+            output = arg2;
+            outputLength = static_cast<size_t>(arg3);
+            sameTargetHandle = sameProcessHandle(arg0);
+            informationBufferPresent = output != 0;
+            break;
+        case AntiDebugCall::NtQuerySystemInformation:
+            infoClass = static_cast<uint32_t>(arg0);
+            output = arg1;
+            outputLength = static_cast<size_t>(arg2);
+            informationBufferPresent = output != 0;
+            break;
+        case AntiDebugCall::NtQueryInformationThread:
+            infoClass = static_cast<uint32_t>(arg1);
+            output = arg2;
+            outputLength = static_cast<size_t>(arg3);
+            sameTargetHandle = sameThreadHandle(arg0);
+            informationBufferPresent = output != 0;
+            break;
+        case AntiDebugCall::NtSetInformationThread:
+            infoClass = static_cast<uint32_t>(arg1);
+            output = arg2;
+            outputLength = static_cast<size_t>(arg3);
+            sameTargetHandle = sameThreadHandle(arg0);
+            informationBufferPresent = output != 0;
+            break;
+        case AntiDebugCall::NtClose:
+            if (arg0 != kCurrentProcess && arg0 != kCurrentThread) {
+                HANDLE duplicate = nullptr;
+                if (!arg0) invalidHandle = true;
+                else if (DuplicateHandle(hp, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(arg0)),
+                                         GetCurrentProcess(), &duplicate, 0, FALSE,
+                                         DUPLICATE_SAME_ACCESS)) {
+                    CloseHandle(duplicate);
+                } else {
+                    invalidHandle = GetLastError() == ERROR_INVALID_HANDLE;
+                }
+            }
+            break;
+        case AntiDebugCall::NtGetContextThread:
+        case AntiDebugCall::NtSetContextThread:
+            sameTargetHandle = sameThreadHandle(arg0);
+            informationBufferPresent = arg1 != 0;
+            break;
+        case AntiDebugCall::NtContinue:
+            sameTargetHandle = true;
+            informationBufferPresent = arg0 != 0;
+            break;
+        case AntiDebugCall::NtQueryObject:
+            infoClass = static_cast<uint32_t>(arg1);
+            output = arg2;
+            outputLength = static_cast<size_t>(arg3);
+            informationBufferPresent = output != 0;
+            break;
+        case AntiDebugCall::NtQueryPerformanceCounter:
+        case AntiDebugCall::NtQuerySystemTime:
+            break;
+    }
+
+    const AntiDebugDecision decision = DecideAntiDebugCall(
+        activeAntiDebugPolicy_, call, infoClass, outputLength, invalidHandle,
+        8, sameTargetHandle, informationBufferPresent);
+    if (!decision.intercept) {
+        // On stealth launches, VMProtect/protectors query ProcessBasicInformation (cls=0)
+        // to inspect InheritedFromUniqueProcessId and flag debugger parent processes.
+        // Run the real syscall once and replace our debugger PID with explorer.exe's PID.
+        if (sessionIsLaunch_ &&
+            activeAntiDebugPolicy_.hideBeingDebugged &&
+            activeAntiDebugPolicy_.hideProcessDebugQueries &&
+            call == AntiDebugCall::NtQueryInformationProcess &&
+            sameTargetHandle && infoClass == 0u &&
+            informationBufferPresent && outputLength == 48u) {
+            const DWORD explorerPid = antiDebugExplorerPid_;
+            if (explorerPid != 0 && explorerPid != pid_ &&
+                explorerPid != GetCurrentProcessId() && setTrapFlag(tid, true)) {
+                pendingNtQueryObjectFilters_[tid] = { output, outputLength, arg4, infoClass, explorerPid };
+                recordObserved(callDisplayName(call), infoClass, true,
+                               "ProcessBasicInformation parent PID concealed");
+                std::lock_guard<std::mutex> lk(mtx_);
+                ++antiDebugStats_.queryCallsConcealed;
+                ++antiDebugStats_.directSyscallsConcealed;
+                return false;
+            }
+        }
+        recordObserved(callDisplayName(call), infoClass, false, decision.reason);
+        return false;
+    }
+
+    auto advancePastSyscall = [&](uint32_t status) -> bool {
+        // Match x64 hardware `syscall` / `sysret` semantics without popping RSP
+        // or requiring a trailing `ret` (safe under CET and inside VM handlers).
+        regs.rax = status;
+        regs.rip = va + 2u;
+        regs.rcx = va + 2u;
+        regs.r11 = regs.rflags;
+        return ctxWriteFull(thread->second, regs);
+    };
+    auto publishConcealed = [&](uint64_t AntiDebugSessionStats::*counter) {
+        recordObserved(callDisplayName(call), infoClass, true, decision.reason);
+        std::lock_guard<std::mutex> lk(mtx_);
+        ++(antiDebugStats_.*counter);
+        ++antiDebugStats_.directSyscallsConcealed;
+    };
+
+    if (call == AntiDebugCall::NtContinue) {
+        // Prevent SEH/VEH handlers (e.g. VMProtect) from wiping CPU DR0-DR3 via
+        // NtContinue(ContextRecord, ...) while letting the real NtContinue restore
+        // RIP/RSP/GPRs/XMMs/CET shadow-stack state natively.
+        uint32_t ctxFlags = 0;
+        if (arg0 && readRemoteExact(hp, arg0 + offsetof(CONTEXT, ContextFlags),
+                                    &ctxFlags, sizeof(ctxFlags)) &&
+            (ctxFlags & 0x100010u) == 0x100010u) {
+            ctxFlags &= ~uint32_t{0x10u};
+            if (writeRemoteExact(hp, arg0 + offsetof(CONTEXT, ContextFlags),
+                                 &ctxFlags, sizeof(ctxFlags))) {
+                publishConcealed(&AntiDebugSessionStats::contextCallsMediated);
+                return false; // execute real NtContinue via RF=1 with DR overwrite stripped
+            }
+        }
+        recordObserved(callDisplayName(call), 0, false, "pass through (no DR group)");
+        return false;
+    }
+
+    if (call == AntiDebugCall::NtQueryObject) {
+        // Post-syscall scrub: run the real NtQueryObject once via RF=1 + TF=1, then
+        // zero DebugObject counts inside the output buffer on the immediate #DB.
+        if (outputLength <= (4u * 1024u * 1024u) && setTrapFlag(tid, true)) {
+            pendingNtQueryObjectFilters_[tid] = { output, outputLength, arg4, infoClass };
+            publishConcealed(&AntiDebugSessionStats::queryCallsConcealed);
+            return false;
+        }
+        recordObserved(callDisplayName(call), infoClass, false, "pass through (buffer too large)");
+        return false;
+    }
+
+    if (call == AntiDebugCall::NtGetContextThread || call == AntiDebugCall::NtSetContextThread) {
+        HANDLE target = nullptr, duplicate = nullptr;
+        bool targetsEventThread = false;
+        if (arg0 == kCurrentThread) {
+            target = static_cast<HANDLE>(thread->second);
+            targetsEventThread = true;
+        } else if (DuplicateHandle(hp, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(arg0)),
+                                   GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            target = duplicate;
+            targetsEventThread = compareObjectHandles
+                ? compareObjectHandles(duplicate, static_cast<HANDLE>(thread->second)) != FALSE
+                : GetThreadId(duplicate) == tid;
+        }
+        bool mediated = false;
+        if (target && call == AntiDebugCall::NtSetContextThread) {
+            bool owned = false;
+            { std::lock_guard<std::mutex> lk(mtx_); owned = hardwareThreadIdentityLocked(target).has_value(); }
+            if (!owned) {
+                if (duplicate) CloseHandle(duplicate);
+                return false;
+            }
+        }
+        if (target && arg1) {
+            CONTEXT context{};
+            if (readRemoteExact(hp, arg1, &context, sizeof(context))) {
+                if (call == AntiDebugCall::NtGetContextThread) {
+                    if (GetThreadContext(target, &context)) {
+                        context.Dr0 = context.Dr1 = context.Dr2 = context.Dr3 = 0;
+                        context.Dr6 = context.Dr7 = 0;
+                        mediated = writeRemoteExact(hp, arg1, &context, sizeof(context));
+                    }
+                } else {
+                    if (!CanMediateSetContext(targetsEventThread, context.ContextFlags)) {
+                        addAntiDebugWarning(
+                            "direct-syscall self NtSetContextThread requested non-DR groups; call passed through");
+                    } else {
+                        context.ContextFlags &= ~DWORD{0x10};
+                        const DWORD groups = context.ContextFlags & 0xFFFFu;
+                        mediated = !groups || SetThreadContext(target, &context) != 0;
+                        if (mediated && !applyHwToThread(target))
+                            recordExecutionFailure("anti-debug hardware reapply failed; original-thread repair retained");
+                    }
+                }
+            }
+        }
+        if (duplicate) CloseHandle(duplicate);
+        if (!mediated || !advancePastSyscall(0)) return false;
+        publishConcealed(&AntiDebugSessionStats::contextCallsMediated);
+        return true;
+    }
+
+    if (call == AntiDebugCall::NtQueryPerformanceCounter) {
+        const int64_t counter = static_cast<int64_t>(antiDebugClock_.nextQpc());
+        const int64_t frequency = static_cast<int64_t>(antiDebugClock_.qpcFrequency());
+        if (!arg0 || !writeRemoteExact(hp, arg0, &counter, sizeof(counter)) ||
+            (arg1 && !writeRemoteExact(hp, arg1, &frequency, sizeof(frequency))) ||
+            !advancePastSyscall(0))
+            return false;
+        publishConcealed(&AntiDebugSessionStats::clockCallsSynthesized);
+        return true;
+    }
+    if (call == AntiDebugCall::NtQuerySystemTime) {
+        const int64_t time = static_cast<int64_t>(antiDebugClock_.nextSystemTime100ns());
+        if (!arg0 || !writeRemoteExact(hp, arg0, &time, sizeof(time)) || !advancePastSyscall(0))
+            return false;
+        publishConcealed(&AntiDebugSessionStats::clockCallsSynthesized);
+        return true;
+    }
+
+    bool wroteOutput = false;
+    switch (decision.output) {
+        case AntiDebugOutput::None: wroteOutput = true; break;
+        case AntiDebugOutput::ZeroPointer: {
+            const uint64_t zero = 0;
+            wroteOutput = output && writeRemoteExact(hp, output, &zero, sizeof(zero));
+            break;
+        }
+        case AntiDebugOutput::OneU32: {
+            const uint32_t one = 1;
+            wroteOutput = output && writeRemoteExact(hp, output, &one, sizeof(one));
+            break;
+        }
+        case AntiDebugOutput::KernelDebuggerInfo: {
+            const uint8_t value[2] = { 0, 1 };
+            wroteOutput = output && writeRemoteExact(hp, output, value, sizeof(value));
+            break;
+        }
+        case AntiDebugOutput::FalseByte: {
+            const uint8_t zero = 0;
+            wroteOutput = output && writeRemoteExact(hp, output, &zero, sizeof(zero));
+            break;
+        }
+    }
+    if (!wroteOutput) return false;
+    uint64_t returnLength = 0;
+    if (call == AntiDebugCall::NtQueryInformationProcess ||
+        call == AntiDebugCall::NtQueryInformationThread)
+        returnLength = arg4;
+    else if (call == AntiDebugCall::NtQuerySystemInformation)
+        returnLength = arg3;
+    if (returnLength && decision.requiredOutputBytes) {
+        const uint32_t length = static_cast<uint32_t>(decision.requiredOutputBytes);
+        if (!writeRemoteExact(hp, returnLength, &length, sizeof(length))) return false;
+    }
+    if (!advancePastSyscall(decision.status)) return false;
+    publishConcealed(&AntiDebugSessionStats::queryCallsConcealed);
+    return true;
+}
+
+bool Debugger::tryHandleNxDirectSyscallFault(uint32_t tid, uint64_t faultAddr, uint64_t rip,
+                                             bool& needPause) {
+    needPause = false;
+    if (!hProcess_ || isWow64_.load() || nxSyscallPages_.empty()) return false;
+    const uint64_t pageBase = faultAddr & ~uint64_t{0xFFFull};
+    auto it = nxSyscallPages_.find(pageBase);
+    if (it == nxSyscallPages_.end()) return false;
+    NxSyscallPage& page = it->second;
+
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        ++antiDebugStats_.directSyscallNxExecFaults;
+    }
+
+    HANDLE hp = (HANDLE)hProcess_;
+    auto isSyscallAt = [&](uint64_t va) -> bool {
+        uint8_t op[2]{};
+        return readRemoteExact(hp, va, op, sizeof(op)) && op[0] == 0x0Fu && op[1] == 0x05u;
+    };
+    auto restorePageExecute = [&]() -> bool {
+        if (!page.armed) return true;
+        DWORD oldProt = 0;
+        if (!VirtualProtectEx(hp, reinterpret_cast<LPVOID>(page.pageBase), 0x1000u,
+                              page.originalProtect, &oldProt))
+            return false;
+        page.armed = false;
+        return true;
+    };
+    auto retirePagePermanently = [&](bool pruned) -> bool {
+        const bool ok = restorePageExecute();
+        page.retired = true;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (pruned) ++antiDebugStats_.directSyscallPagesPruned;
+        else ++antiDebugStats_.directSyscallPagesRetired;
+        return ok;
+    };
+    auto pruneStaleCandidates = [&]() {
+        page.candidates.erase(
+            std::remove_if(page.candidates.begin(), page.candidates.end(),
+                           [&](uint64_t va) {
+                               return promotedSyscallAddrs_.count(va) != 0 || !isSyscallAt(va);
+                           }),
+            page.candidates.end());
+    };
+
+    // Another thread may have already promoted/pruned/retired this page while
+    // this thread's DEP exception was queued on another core. Never forward a
+    // stale NX fault to the target as an unhandled access violation.
+    if (page.retired) {
+        if (isSyscallAt(rip) && promotedSyscallAddrs_.count(rip) == 0) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                ++antiDebugStats_.directSyscallsObserved;
+            }
+            (void)handleDirectSyscall(rip, tid, /*viaDr=*/false);
+        }
+        return true;
+    }
+
+    if (isSyscallAt(rip)) {
+        ++page.syscallHits;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ++antiDebugStats_.directSyscallsObserved;
+        }
+        const bool concealed = handleDirectSyscall(rip, tid, /*viaDr=*/false);
+
+        uint64_t evictedSpeculative = 0;
+        const bool promoted = armInternalSyscallHardwareBp(
+            rip, page.ownerImageBase, page.ownerImageSize, page.ownerModuleGen,
+            /*speculative=*/false, /*pinned=*/false, &evictedSpeculative);
+        if (evictedSpeculative) promotedSyscallAddrs_.erase(evictedSpeculative);
+        if (promoted && promotedSyscallAddrs_.insert(rip).second) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ++antiDebugStats_.directSyscallDrPromotions;
+        }
+        pruneStaleCandidates();
+
+        if (promoted && page.candidates.empty()) {
+            // Every active syscall on this page is now covered by DR0-DR3:
+            // permanently restore EXECUTE so this page never faults again.
+            if (!retirePagePermanently(/*pruned=*/false)) {
+                addAntiDebugWarning("could not restore EXECUTE on promoted direct-syscall page");
+                needPause = true;
+                return true;
+            }
+            if (!concealed) (void)setResumeFlag(tid);
+            return true;
+        }
+
+        // Either DR slots are full or additional candidates remain on this page:
+        // temporarily restore EXECUTE for one instruction, then re-strip on #DB.
+        if (!restorePageExecute()) {
+            addAntiDebugWarning("could not expose NX direct-syscall page for single-step");
+            needPause = true;
+            return true;
+        }
+        if (promoted && !concealed) (void)setResumeFlag(tid);
+        if (!pendingNxRearms_.begin(tid, page.pageBase, page.ownerImageBase) ||
+            !setTrapFlag(tid, true)) {
+            (void)pendingNxRearms_.take(tid);
+            page.retired = true;
+            addAntiDebugWarning("direct-syscall NX step-off failed; retired page to fail open");
+        }
+        return true;
+    }
+
+    // Non-syscall instruction fetch on an NX-guarded page.
+    ++page.nonSyscallExecFaults;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        ++antiDebugStats_.directSyscallNonSyscallFaults;
+    }
+
+    if (page.nonSyscallExecFaults == kDirectSyscallSpeculativePromoteFaults ||
+        (page.nonSyscallExecFaults > kDirectSyscallSpeculativePromoteFaults &&
+         page.nonSyscallExecFaults % 16u == 0u)) {
+        pruneStaleCandidates();
+        if (page.candidates.empty()) {
+            if (!retirePagePermanently(/*pruned=*/false)) needPause = true;
+            return true;
+        }
+        // If this hot page has only 1-2 surviving candidates and enough free
+        // speculative DR slots exist, offload them to DRs and restore EXECUTE
+        // permanently so the hot loop runs at native speed.
+        size_t freeSpecSlots = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            size_t totalSyscall = 0, specCount = 0, freeRaw = 0;
+            for (const auto& slot : hwSlots_) {
+                if (!slot.used) ++freeRaw;
+                else if (slot.internalSyscallOwner) {
+                    ++totalSyscall;
+                    if (slot.internalSyscallSpeculative) ++specCount;
+                }
+            }
+            const size_t specCap = specCount < kDirectSyscallMaxSpeculativeDrSlots
+                ? kDirectSyscallMaxSpeculativeDrSlots - specCount : 0;
+            const size_t totalCap = totalSyscall < kDirectSyscallMaxDrSlots
+                ? kDirectSyscallMaxDrSlots - totalSyscall : 0;
+            freeSpecSlots = std::min<size_t>(freeRaw, std::min<size_t>(specCap, totalCap));
+        }
+        if (page.candidates.size() <= freeSpecSlots) {
+            std::vector<uint64_t> offloaded;
+            bool allOffloaded = true;
+            for (uint64_t cand : page.candidates) {
+                if (armInternalSyscallHardwareBp(cand, page.ownerImageBase, page.ownerImageSize,
+                                                 page.ownerModuleGen, /*speculative=*/true)) {
+                    offloaded.push_back(cand);
+                } else {
+                    allOffloaded = false;
+                    break;
+                }
+            }
+            if (allOffloaded) {
+                uint64_t added = 0;
+                for (uint64_t cand : offloaded)
+                    if (promotedSyscallAddrs_.insert(cand).second) ++added;
+                if (added) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    antiDebugStats_.directSyscallDrPromotions += added;
+                }
+                page.candidates.clear();
+                if (!retirePagePermanently(/*pruned=*/false)) needPause = true;
+                return true;
+            } else {
+                for (uint64_t cand : offloaded) (void)clearInternalSyscallHardwareBp(cand);
+            }
+        }
+    }
+
+    if (page.nonSyscallExecFaults >= kDirectSyscallHotPagePruneFaults && page.syscallHits == 0) {
+        if (!retirePagePermanently(/*pruned=*/true)) needPause = true;
+        return true;
+    }
+
+    if (!restorePageExecute()) {
+        addAntiDebugWarning("could not expose NX direct-syscall page for single-step");
+        needPause = true;
+        return true;
+    }
+    if (!pendingNxRearms_.begin(tid, page.pageBase, page.ownerImageBase) ||
+        !setTrapFlag(tid, true)) {
+        (void)pendingNxRearms_.take(tid);
+        page.retired = true;
+        addAntiDebugWarning("direct-syscall NX step-off failed; retired page to fail open");
+    }
+    return true;
+}
+
+bool Debugger::handleNxRearmSingleStep(uint32_t tid) {
+    const auto completed = pendingNxRearms_.take(tid);
+    if (!completed) return false;
+    if (!hProcess_ || pendingNxRearms_.hasPage(completed->pageBase)) return true;
+    auto it = nxSyscallPages_.find(completed->pageBase);
+    if (it == nxSyscallPages_.end() || it->second.retired || it->second.armed) return true;
+    NxSyscallPage& page = it->second;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQueryEx((HANDLE)hProcess_, reinterpret_cast<LPCVOID>(page.pageBase),
+                        &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT || mbi.Protect != page.originalProtect) {
+        // Target modified this page's protection itself; respect its ownership and retire.
+        page.retired = true;
+        return true;
+    }
+    DWORD oldProt = 0;
+    if (VirtualProtectEx((HANDLE)hProcess_, reinterpret_cast<LPVOID>(page.pageBase),
+                         0x1000u, page.demotedProtect, &oldProt)) {
+        page.armed = true;
+    } else {
+        page.retired = true;
+        addAntiDebugWarning("could not re-arm NX direct-syscall page; page retired");
+    }
+    return true;
+}
+
+void Debugger::releaseNxRearmForExitingThread(uint32_t tid) {
+    (void)handleNxRearmSingleStep(tid);
+}
+
+bool Debugger::handlePromotedDirectSyscallHit(uint32_t tid, uint8_t syscallSlots,
+                                              bool willPause, bool& needResumeFlag) {
+    if (!hProcess_ || !syscallSlots) return false;
+    auto thread = threads_.find(tid);
+    if (thread == threads_.end()) return false;
+    const uint64_t rip = ctxReadRip(thread->second);
+    if (!rip) return false;
+
+    uint64_t matchedSlotAddr = 0;
+    bool matchedSpeculative = false;
+    bool matchedPinned = false;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (size_t i = 0; i < hwSlots_.size(); ++i) {
+            if (!((syscallSlots >> i) & 1u)) continue;
+            if (hwSlots_[i].used && hwSlots_[i].internalSyscallOwner && hwSlots_[i].addr == rip) {
+                matchedSlotAddr = hwSlots_[i].addr;
+                matchedSpeculative = hwSlots_[i].internalSyscallSpeculative;
+                matchedPinned = hwSlots_[i].internalSyscallPinned;
+                break;
+            }
+        }
+    }
+    if (!matchedSlotAddr) return false;
+
+    if (kiUserExceptionDispatcherVa_ && matchedSlotAddr == kiUserExceptionDispatcherVa_) {
+        // Hit on byte +1 of ntdll!KiUserExceptionDispatcher: [RSP] holds the
+        // kernel-populated user CONTEXT. Zero Dr0-Dr7 on the user stack so SEH/VEH
+        // handlers see all-zero debug registers, then chain this borrowed DR slot
+        // onto ntdll!NtContinue (preserving genuine ContextFlags on the stack!).
+        const bool chainedToContinue =
+            ntdllContinueSyscallVa_ != 0 &&
+            transitionInternalKiExceptionToContinueHardwareBp(
+                ntdllContinueSyscallVa_, rtlRestoreContextVa_, antiDebugNtdllBase_,
+                antiDebugNtdllSize_, antiDebugNtdllGen_);
+        Registers regs;
+        if (ctxReadFull(thread->second, regs) && regs.rsp) {
+            uint32_t ctxFlags = 0;
+            if (readRemoteExact((HANDLE)hProcess_, regs.rsp + offsetof(CONTEXT, ContextFlags),
+                                &ctxFlags, sizeof(ctxFlags)) &&
+                (ctxFlags & 0x100000u) == 0x100000u) {
+                if (!chainedToContinue) {
+                    const uint32_t strippedFlags = ctxFlags & ~uint32_t{0x10u};
+                    (void)writeRemoteExact((HANDLE)hProcess_, regs.rsp + offsetof(CONTEXT, ContextFlags),
+                                           &strippedFlags, sizeof(strippedFlags));
+                }
+                const uint64_t zeros[6]{};
+                if (writeRemoteExact((HANDLE)hProcess_, regs.rsp + offsetof(CONTEXT, Dr0),
+                                     zeros, sizeof(zeros))) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    ++antiDebugStats_.exceptionContextsMasked;
+                    ++antiDebugStats_.contextCallsMediated;
+                }
+            }
+        }
+        if (!chainedToContinue) {
+            (void)restoreInternalKiExceptionHardwareBp();
+        }
+        pendingKiExceptionMaskTid_ = 0;
+        return true;
+    }
+
+    if (rtlRestoreContextVa_ && matchedSlotAddr == rtlRestoreContextVa_) {
+        // Phase-2 SEH/C++ unwind entry (`ntdll!RtlUnwindEx`): the exception filter has
+        // already inspected the masked ContextRecord, and RtlUnwindEx unwinds in user
+        // mode without calling ZwContinue. Strip any DR bit on OriginalContext ([R9+...],
+        // fifth/sixth arg at [RSP+0x28]) and restore all 4 permanent DRs immediately.
+        Registers regs;
+        if (ctxReadFull(thread->second, regs) && regs.rsp) {
+            uint64_t origCtxVa = 0;
+            if (readRemoteExact((HANDLE)hProcess_, regs.rsp + 0x28u, &origCtxVa, sizeof(origCtxVa)) &&
+                origCtxVa) {
+                uint32_t ctxFlags = 0;
+                if (readRemoteExact((HANDLE)hProcess_, origCtxVa + offsetof(CONTEXT, ContextFlags),
+                                    &ctxFlags, sizeof(ctxFlags)) &&
+                    (ctxFlags & 0x100010u) == 0x100010u) {
+                    const uint32_t stripped = ctxFlags & ~uint32_t{0x10u};
+                    (void)writeRemoteExact((HANDLE)hProcess_, origCtxVa + offsetof(CONTEXT, ContextFlags),
+                                           &stripped, sizeof(stripped));
+                }
+            }
+        }
+        (void)restoreInternalKiExceptionHardwareBp();
+        if (willPause) needResumeFlag = true;
+        else (void)setResumeFlag(tid);
+        return true;
+    }
+
+    uint8_t op[2]{};
+    if (!readRemoteExact((HANDLE)hProcess_, rip, op, sizeof(op)) ||
+        op[0] != 0x0Fu || op[1] != 0x05u) {
+        if (matchedPinned) {
+            // A pinned RVA may execute before unpacking/decryption writes `0F 05`.
+            // Keep the DR armed and resume past this instruction with EFLAGS.RF=1.
+            if (willPause) needResumeFlag = true;
+            else (void)setResumeFlag(tid);
+            return true;
+        }
+        // Code at an auto-promoted/speculative slot is no longer `0F 05`; release the slot.
+        (void)clearInternalSyscallHardwareBp(matchedSlotAddr);
+        promotedSyscallAddrs_.erase(matchedSlotAddr);
+        return true;
+    }
+
+    if (matchedSpeculative) (void)confirmInternalSyscallHardwareBp(matchedSlotAddr);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        ++antiDebugStats_.directSyscallDrHits;
+        ++antiDebugStats_.directSyscallsObserved;
+    }
+    const bool concealed = handleDirectSyscall(rip, tid, /*viaDr=*/true);
+    if (ntdllContinueSyscallVa_ && matchedSlotAddr == ntdllContinueSyscallVa_ &&
+        hasSavedKiExceptionSlot_ && activeExceptionMaskVa_ == ntdllContinueSyscallVa_) {
+        (void)restoreInternalKiExceptionHardwareBp();
+    }
+    if (!concealed) {
+        // Pass-through syscall: set EFLAGS.RF=1 so the CPU executes this `0F 05`
+        // once without re-triggering the execute DR breakpoint (zero extra #DB).
+        if (willPause) needResumeFlag = true;
+        else (void)setResumeFlag(tid);
+    }
+    return true;
+}
+
+bool Debugger::completePendingNtQueryObjectFilter(uint32_t tid) {
+    auto it = pendingNtQueryObjectFilters_.find(tid);
+    if (it == pendingNtQueryObjectFilters_.end()) return false;
+    const PendingNtQueryObjectFilter pending = it->second;
+    pendingNtQueryObjectFilters_.erase(it);
+    if (!hProcess_ || isWow64_.load()) return true;
+    auto thread = threads_.find(tid);
+    if (thread == threads_.end()) return true;
+    Registers regs;
+    if (!ctxReadFull(thread->second, regs)) return true;
+    if ((regs.r11 & TRAP_FLAG) != 0) {
+        // `syscall` copies RFLAGS (including our temporary TF) into R11; scrub TF
+        // from R11 immediately so post-syscall inspection sees clean R11 even on error.
+        regs.r11 &= ~uint64_t{TRAP_FLAG};
+        (void)ctxWriteFull(thread->second, regs);
+    }
+    if (static_cast<int32_t>(regs.rax) < 0) return true;
+
+    HANDLE hp = (HANDLE)hProcess_;
+    if (pending.spoofParentPid != 0) {
+        if (pending.bufferLen >= 48u) {
+            uint64_t parentField = 0;
+            if (readRemoteExact(hp, pending.bufferVa + 40u, &parentField, sizeof(parentField)) &&
+                parentField == static_cast<uint64_t>(GetCurrentProcessId())) {
+                const uint64_t spoofed = static_cast<uint64_t>(pending.spoofParentPid);
+                (void)writeRemoteExact(hp, pending.bufferVa + 40u, &spoofed, sizeof(spoofed));
+            }
+        }
+        return true;
+    }
+    size_t readBytes = std::min<size_t>(pending.bufferLen, 512u * 1024u);
+    if (pending.returnLengthVa) {
+        uint32_t retLen = 0;
+        if (readRemoteExact(hp, pending.returnLengthVa, &retLen, sizeof(retLen)) &&
+            retLen >= 104u && retLen <= readBytes) {
+            readBytes = retLen;
+        }
+    }
+    if (readBytes < 104u) return true;
+    std::vector<uint8_t> buf(readBytes);
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(hp, reinterpret_cast<LPCVOID>(pending.bufferVa),
+                           buf.data(), buf.size(), &got) || got < 104u)
+        return true;
+    const size_t scrubbed = ScrubX64DebugObjectTypesBuffer(
+        buf.data(), static_cast<size_t>(got), pending.infoClass);
+    if (scrubbed > 0 && writeRemoteExact(hp, pending.bufferVa, buf.data(), static_cast<size_t>(got))) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        antiDebugStats_.debugObjectQueriesScrubbed += scrubbed;
+    }
+    return true;
+}
+
+void Debugger::writeAntiDebugDiagnosticLog(const char* phase, uint32_t excCode, uint64_t excVa) {
+    if (!activeAntiDebugPolicy_.enabled()) return;
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD n = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    std::wstring path(exePath, n);
+    // Only emit the diagnostic log from the GUI workbench (DisasmStudio.exe), never test binaries.
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring baseName = slash == std::wstring::npos ? path : path.substr(slash + 1);
+    if (_wcsicmp(baseName.c_str(), L"DisasmStudio.exe") != 0) return;
+    const std::wstring logPath = (slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash + 1)) +
+                                 L"hide_debugger_diag.txt";
+
+    const bool isSessionEnd = phase && std::strcmp(phase, "session_end") == 0;
+    if (excCode != 0) {
+        if (antiDebugDiagEvents_.size() >= 48) return;
+        char line[160]{};
+        const uint64_t rva = (antiDebugMainImageBase_ && excVa >= antiDebugMainImageBase_ &&
+                              (!antiDebugMainImageSize_ || excVa - antiDebugMainImageBase_ < antiDebugMainImageSize_))
+                           ? (excVa - antiDebugMainImageBase_) : 0;
+        if (rva) {
+            std::snprintf(line, sizeof(line), "%s exc=0x%08X at main+0x%llX (0x%llX)",
+                          phase ? phase : "event", excCode,
+                          static_cast<unsigned long long>(rva),
+                          static_cast<unsigned long long>(excVa));
+        } else {
+            std::snprintf(line, sizeof(line), "%s exc=0x%08X at 0x%llX",
+                          phase ? phase : "event", excCode,
+                          static_cast<unsigned long long>(excVa));
+        }
+        if (!antiDebugDiagEvents_.empty() && antiDebugDiagEvents_.back() == line) return;
+        antiDebugDiagEvents_.emplace_back(line);
+        if (!isSessionEnd && antiDebugDiagEvents_.size() > 4) return;
+    }
+
+    AntiDebugSessionStats s;
+    DebugProcessExitSnapshot exitSnap;
+    std::string lastEv;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        s = antiDebugStats_;
+        exitSnap = processExit_;
+        lastEv = lastEvent_;
+    }
+
+    std::string text;
+    text.reserve(2048);
+    char hdr[512]{};
+    std::snprintf(hdr, sizeof(hdr),
+        "phase=%s pid=%u lastEvent=\"%s\" exited=%d exitCode=0x%08X\n"
+        "policy: preserveInt=%d hideBeingDbg=%d ntdllDr=%d nxDirect=%d pinned=%zu maskDr=%d\n"
+        "stats: fieldsNorm=%llu queryConcealed=%llu ctxMediated=%llu excCtxMasked=%llu dbgObjScrubbed=%llu\n"
+        "syscall: ntdllDrArmed=%llu pinnedArmed=%llu nxSites=%llu nxPages=%llu nxFaults=%llu nonSyscall=%llu drPromo=%llu drHits=%llu retired=%llu pruned=%llu obs=%llu concealed=%llu\n",
+        phase ? phase : "", pid_, lastEv.c_str(),
+        exitSnap.observed ? 1 : 0, exitSnap.code,
+        s.policy.preserveCodeIntegrity ? 1 : 0,
+        s.policy.hideBeingDebugged ? 1 : 0,
+        s.policy.byteCleanNtdllDrHooks ? 1 : 0,
+        s.policy.interceptDirectSyscalls ? 1 : 0,
+        s.policy.pinnedDirectSyscallRvas.size(),
+        s.policy.maskDebugRegisters ? 1 : 0,
+        static_cast<unsigned long long>(s.memoryFieldsNormalized),
+        static_cast<unsigned long long>(s.queryCallsConcealed),
+        static_cast<unsigned long long>(s.contextCallsMediated),
+        static_cast<unsigned long long>(s.exceptionContextsMasked),
+        static_cast<unsigned long long>(s.debugObjectQueriesScrubbed),
+        static_cast<unsigned long long>(s.directSyscallNtdllDrsArmed),
+        static_cast<unsigned long long>(s.directSyscallPinnedArmed),
+        static_cast<unsigned long long>(s.directSyscallCandidateSites),
+        static_cast<unsigned long long>(s.directSyscallPagesArmed),
+        static_cast<unsigned long long>(s.directSyscallNxExecFaults),
+        static_cast<unsigned long long>(s.directSyscallNonSyscallFaults),
+        static_cast<unsigned long long>(s.directSyscallDrPromotions),
+        static_cast<unsigned long long>(s.directSyscallDrHits),
+        static_cast<unsigned long long>(s.directSyscallPagesRetired),
+        static_cast<unsigned long long>(s.directSyscallPagesPruned),
+        static_cast<unsigned long long>(s.directSyscallsObserved),
+        static_cast<unsigned long long>(s.directSyscallsConcealed));
+    text += hdr;
+    if (!s.recentDirectSyscalls.empty()) {
+        text += "recentDirectSyscalls:\n";
+        for (const auto& ev : s.recentDirectSyscalls) {
+            char row[200]{};
+            std::snprintf(row, sizeof(row),
+                "  va=0x%llX rva=0x%llX ssn=0x%X %s cls=%u %s (%s) x%llu %s\n",
+                static_cast<unsigned long long>(ev.va),
+                static_cast<unsigned long long>(ev.rva),
+                ev.ssn, ev.callName.c_str(), ev.infoClass,
+                ev.concealed ? "CONCEALED" : "pass-through",
+                ev.viaDr ? "DR" : "NX",
+                static_cast<unsigned long long>(ev.count),
+                ev.reason.c_str());
+            text += row;
+        }
+    }
+    if (!antiDebugDiagEvents_.empty()) {
+        text += "exceptions:\n";
+        for (const auto& e : antiDebugDiagEvents_) {
+            text += "  " + e + "\n";
+        }
+    }
+    if (!s.warnings.empty()) {
+        text += "warnings:\n";
+        for (const auto& w : s.warnings) text += "  " + w + "\n";
+    }
+    text += "------------------------------------------------------------\n";
+
+    // Preserve a rolling multi-session history (up to ~64 KiB) on session_end so
+    // testing Launch and then Attach keeps both complete traces in the file.
+    std::string existing;
+    if (phase && std::strcmp(phase, "session_end") == 0) {
+        HANDLE rf = CreateFileW(logPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (rf != INVALID_HANDLE_VALUE) {
+            DWORD sz = GetFileSize(rf, nullptr);
+            if (sz > 0 && sz != INVALID_FILE_SIZE) {
+                const DWORD keep = std::min<DWORD>(sz, 48u * 1024u);
+                if (sz > keep) (void)SetFilePointer(rf, static_cast<LONG>(sz - keep), nullptr, FILE_BEGIN);
+                existing.resize(keep);
+                DWORD got = 0;
+                if (ReadFile(rf, existing.data(), keep, &got, nullptr)) existing.resize(got);
+                else existing.clear();
+            }
+            CloseHandle(rf);
+        }
+    } else {
+        // Don't overwrite previous session_end logs with mid-session snapshots if a log already exists;
+        // write mid-session snapshots to hide_debugger_live.txt and append completed sessions to hide_debugger_diag.txt.
+        const std::wstring livePath = (slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash + 1)) +
+                                      L"hide_debugger_live.txt";
+        HANDLE lf = CreateFileW(livePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (lf != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            (void)WriteFile(lf, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+            CloseHandle(lf);
+        }
+        return;
+    }
+
+    const std::string combined = existing + text;
+    HANDLE f = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        (void)WriteFile(f, combined.data(), static_cast<DWORD>(combined.size()), &written, nullptr);
+        CloseHandle(f);
+    }
+}
+
 void Debugger::restoreAntiDebugState(bool targetAlive) {
     if (!hProcess_) return;
+    if (targetAlive) reConcealWakeBeingDebugged();
+    {
+        std::lock_guard<std::mutex> lk(hProcMtx_);
+        concealedBeingDebuggedAddrs_ = {};
+        concealedBeingDebuggedCount_ = 0;
+        wakeExposedBeingDebugged_.store(false, std::memory_order_release);
+    }
     std::vector<std::pair<uint64_t, AntiTrap>> traps;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -3724,6 +5272,19 @@ void Debugger::restoreAntiDebugState(bool targetAlive) {
                 ++memoryRestoreFailures;
             }
         }
+        for (const auto& [pageBase, page] : nxSyscallPages_) {
+            if (!page.armed || page.retired) continue;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQueryEx((HANDLE)hProcess_, reinterpret_cast<LPCVOID>(pageBase),
+                               &mbi, sizeof(mbi)) &&
+                mbi.State == MEM_COMMIT && mbi.Protect == page.demotedProtect) {
+                DWORD oldProt = 0;
+                if (!VirtualProtectEx((HANDLE)hProcess_, reinterpret_cast<LPVOID>(pageBase),
+                                      0x1000u, page.originalProtect, &oldProt))
+                    ++trapRestoreFailures;
+            }
+        }
+        (void)clearAllInternalSyscallHardwareBps();
     }
     if (trapRestoreFailures || memoryRestoreFailures) {
         {
@@ -3737,6 +5298,30 @@ void Debugger::restoreAntiDebugState(bool targetAlive) {
             addAntiDebugWarning("one or more PEB/heap fields could not be restored");
     }
     antiDebugPatches_.clear();
+    directSyscallSsns_.clear();
+    nxSyscallPages_.clear();
+    promotedSyscallAddrs_.clear();
+    pendingNxRearms_.clear();
+    antiDebugMainImageBase_ = 0;
+    antiDebugMainImageSize_ = 0;
+    antiDebugNtdllBase_ = 0;
+    antiDebugNtdllSize_ = 0;
+    antiDebugNtdllGen_ = 0;
+    kiUserExceptionDispatcherVa_ = 0;
+    ntdllContinueSyscallVa_ = 0;
+    rtlRestoreContextVa_ = 0;
+    activeExceptionMaskVa_ = 0;
+    activeExceptionUnwindVa_ = 0;
+    pendingKiExceptionMaskTid_ = 0;
+    savedKiExceptionSlot_ = {};
+    savedKiExceptionUnwindSlot_ = {};
+    hasSavedKiExceptionSlot_ = false;
+    hasSavedKiExceptionUnwindSlot_ = false;
+    sessionIsLaunch_ = false;
+    antiDebugExplorerPid_ = 0;
+    pendingNtQueryObjectFilters_.clear();
+    antiDebugDiagEvents_.clear();
+    pendingNtdllSyscallDrs_.clear();
     antiDebugCallHooksAllowed_ = true;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -3750,6 +5335,11 @@ void Debugger::restoreAntiDebugState(bool targetAlive) {
 
 void Debugger::retireAntiDebugImage(uint64_t imageBase) {
     if (!imageBase) return;
+    for (auto it = nxSyscallPages_.begin(); it != nxSyscallPages_.end(); ) {
+        if (it->second.ownerImageBase == imageBase) it = nxSyscallPages_.erase(it);
+        else ++it;
+    }
+    while (pendingNxRearms_.takeOwner(imageBase)) {}
     std::lock_guard<std::mutex> lk(mtx_);
     for (auto it = antiTraps_.begin(); it != antiTraps_.end(); ) {
         if (it->second.ownerImageBase == imageBase) it = antiTraps_.erase(it);
@@ -3918,10 +5508,12 @@ void Debugger::unwindStack(uint32_t tid) {
 void Debugger::threadEntry(uint32_t pid, bool launch, std::wstring applicationPath,
                            std::wstring commandLine, bool breakAtEntry,
                            std::optional<DllDebugLaunchPlan> dllPlan,
-                           bool containedJob, uint64_t controlEpoch) noexcept {
+                           bool containedJob, uint64_t controlEpoch,
+                           bool runAsInvoker, bool runFreely) noexcept {
     try {
         threadMain(pid, launch, std::move(applicationPath), std::move(commandLine),
-                   breakAtEntry, std::move(dllPlan), containedJob, controlEpoch);
+                   breakAtEntry, std::move(dllPlan), containedJob, controlEpoch,
+                   runAsInvoker, runFreely);
     } catch (const std::exception& e) {
         emergencyThreadCleanup("debugger worker initialization exception; cleanup required");
         (void)e;
@@ -3937,6 +5529,9 @@ void Debugger::hideProcessHandleForCleanup() {
     // Public reads lose their handle immediately; the exact allocation ledger
     // owner survives until retained native repair and final close finish.
     hProcessShared_ = nullptr;
+    concealedBeingDebuggedAddrs_ = {};
+    concealedBeingDebuggedCount_ = 0;
+    wakeExposedBeingDebugged_.store(false, std::memory_order_release);
 }
 
 void Debugger::emergencyThreadCleanup(const char* reason) noexcept {
@@ -4013,7 +5608,8 @@ void Debugger::emergencyThreadCleanup(const char* reason) noexcept {
 void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPath,
                           std::wstring commandLine, bool breakAtEntry,
                           std::optional<DllDebugLaunchPlan> dllPlan,
-                          bool containedJob, uint64_t controlEpoch) {
+                          bool containedJob, uint64_t controlEpoch,
+                          bool runAsInvoker, bool runFreely) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (controlEpoch != controlEpoch_ || quit_.load() ||
@@ -4031,6 +5627,33 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
         antiTraps_.clear();
         antiTrapAddrs_.clear();
     }
+    directSyscallSsns_.clear();
+    nxSyscallPages_.clear();
+    promotedSyscallAddrs_.clear();
+    pendingNxRearms_.clear();
+    antiDebugMainImageBase_ = 0;
+    antiDebugMainImageSize_ = 0;
+    antiDebugNtdllBase_ = 0;
+    antiDebugNtdllSize_ = 0;
+    antiDebugNtdllGen_ = 0;
+    kiUserExceptionDispatcherVa_ = 0;
+    ntdllContinueSyscallVa_ = 0;
+    rtlRestoreContextVa_ = 0;
+    activeExceptionMaskVa_ = 0;
+    activeExceptionUnwindVa_ = 0;
+    pendingKiExceptionMaskTid_ = 0;
+    savedKiExceptionSlot_ = {};
+    savedKiExceptionUnwindSlot_ = {};
+    hasSavedKiExceptionSlot_ = false;
+    hasSavedKiExceptionUnwindSlot_ = false;
+    sessionIsLaunch_ = launch;
+    antiDebugExplorerPid_ = (launch && activeAntiDebugPolicy_.hideBeingDebugged &&
+                             activeAntiDebugPolicy_.hideProcessDebugQueries)
+                          ? lookupSessionExplorerPid()
+                          : 0;
+    pendingNtQueryObjectFilters_.clear();
+    antiDebugDiagEvents_.clear();
+    pendingNtdllSyscallDrs_.clear();
     antiDebugRdtscBudgetRemaining_ =
         activeAntiDebugPolicy_.rdtsc == RdtscInterception::Off
         ? 0 : kAntiDebugRdtscSessionBudget;
@@ -4064,6 +5687,7 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
         return;
     }
     HANDLE sandboxJob = nullptr;
+    (void)EnableCurrentProcessDebugPrivilege();
     if (launch) {
         // The thread that creates a DEBUG-flagged process must be the same one that
         // pumps WaitForDebugEvent, so the process is created here on the debug thread.
@@ -4076,16 +5700,34 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
                                                        : executableDirectory(applicationPath);
         DWORD creationFlags = DEBUG_ONLY_THIS_PROCESS | CREATE_NEW_CONSOLE;
         if (containedJob) creationFlags |= CREATE_SUSPENDED;
+        std::vector<wchar_t> customEnv;
+        if (runAsInvoker) {
+            if (LPWCH envBlock = GetEnvironmentStringsW()) {
+                const wchar_t* cur = envBlock;
+                while (*cur) {
+                    const size_t len = std::wcslen(cur);
+                    if (_wcsnicmp(cur, L"__COMPAT_LAYER=", 15) != 0) {
+                        customEnv.insert(customEnv.end(), cur, cur + len + 1);
+                    }
+                    cur += len + 1;
+                }
+                FreeEnvironmentStringsW(envBlock);
+            }
+            const wchar_t compat[] = L"__COMPAT_LAYER=RunAsInvoker";
+            customEnv.insert(customEnv.end(), compat, compat + std::size(compat));
+            customEnv.push_back(L'\0');
+            creationFlags |= CREATE_UNICODE_ENVIRONMENT;
+        }
         BOOL ok = CreateProcessW(applicationPath.c_str(), cmd.data(), nullptr, nullptr, FALSE,
                                  creationFlags,
-                                 nullptr,
+                                 customEnv.empty() ? nullptr : customEnv.data(),
                                  workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
                                  &si, &pi);
         if (!ok) {
             const DWORD error = GetLastError();
             std::lock_guard<std::mutex> lk(mtx_);
             startupErr_ = error == ERROR_ELEVATION_REQUIRED
-                ? "This executable requires administrator rights (Windows error 740). Restart DisasmStudio as administrator, then retry the launch."
+                ? "This executable requires administrator rights (Windows error 740). Restart DisasmStudio as administrator, or retry with Launch as Invoker."
                 : "CreateProcess failed (err " + std::to_string(error) +
                   ") - check the path / bitness, or run as Administrator.";
             startupOk_ = false; startupDone_ = true; cmdCv_.notify_all();
@@ -4096,7 +5738,9 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
             limits.BasicLimitInformation.LimitFlags =
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-            limits.BasicLimitInformation.ActiveProcessLimit = 1;
+            // Allow helper/updater/conhost child processes spawned during unpack
+            // startup while still bounding the job and killing all on close.
+            limits.BasicLimitInformation.ActiveProcessLimit = 32;
             if (!sandboxJob ||
                 !SetInformationJobObject(sandboxJob, JobObjectExtendedLimitInformation,
                                          &limits, sizeof(limits)) ||
@@ -4192,7 +5836,7 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
     // Launch + break-at-entry: don't stop on the loader breakpoint; instead arm a
     // one-shot breakpoint at the program entry and continue, landing the user on
     // the first instruction of their code. Captured on CREATE_PROCESS_DEBUG_EVENT.
-    bool     wantEntryBreak = launch && breakAtEntry;
+    bool     wantEntryBreak = launch && breakAtEntry && !runFreely;
     uint64_t entryAddr      = 0;
 
     // --- parked on a user breakpoint (byte restored, RIP backed up) ---
@@ -4373,6 +6017,13 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
     std::string mainImageName, mainImagePath;
     bool mainAntiDebugArmed = false;
     bool antiDebugHeapRetryPending = false;
+    std::vector<HANDLE> attachFrozenThreads;
+    auto resumeAttachFrozenThreads = [&]() {
+        for (HANDLE h : attachFrozenThreads) {
+            if (h) (void)ResumeThread(h);
+        }
+        attachFrozenThreads.clear();
+    };
 
     // --- JVM awareness (Java EXEs) ---
     // The VM module's mapped range, captured from its LOAD_DLL event; bounds
@@ -5995,6 +7646,10 @@ ownerEventPump:
         const bool hardwareStepEvent=ev.dwDebugEventCode==EXCEPTION_DEBUG_EVENT&&
             (ev.u.Exception.ExceptionRecord.ExceptionCode==EXCEPTION_SINGLE_STEP||
              ev.u.Exception.ExceptionRecord.ExceptionCode==kStatusWx86SingleStep);
+        if (pendingKiExceptionMaskTid_ == ev.dwThreadId && !hardwareStepEvent) {
+            (void)restoreInternalKiExceptionHardwareBp();
+            pendingKiExceptionMaskTid_ = 0;
+        }
         if(!hardwareStepEvent&&ev.dwDebugEventCode!=EXIT_THREAD_DEBUG_EVENT&&ev.dwDebugEventCode!=EXIT_PROCESS_DEBUG_EVENT) {
             std::lock_guard lock(mtx_);
             for(const auto& thread:threadHandles_)if(thread.first==ev.dwThreadId) {
@@ -6181,20 +7836,82 @@ ownerEventPump:
                     // A freshly created process can report PEB.ProcessHeap == 0
                     // at CREATE_PROCESS. Defer that warning and retry exactly once
                     // at the loader breakpoint, after ntdll initialized the heap.
-                    antiDebugHeapRetryPending = !normalizeAntiDebugEnvironment(true, heapInventory.get());
+                    // On Attach (!launch), defer BeingDebugged concealment until
+                    // DbgUiRemoteBreakin delivers the initial break.
+                    const bool stealthLaunchHeapFallback =
+                        launch && activeAntiDebugPolicy_.hideBeingDebugged;
+                    antiDebugHeapRetryPending = !normalizeAntiDebugEnvironment(
+                        true, heapInventory.get(), /*allowHideBeingDebugged=*/launch,
+                        stealthLaunchHeapFallback);
                     mainImageBase = main.base;
                     mainImageSize = main.size;
                     mainImageName = main.name;
                     mainImagePath = main.path;
                     mainImageLoadGeneration = main.loadGeneration;
-                    std::lock_guard<std::mutex> lk(mtx_);
-                    retireCallStackLocked();
-                    if (dbgModules_.size() < kMaxDbgModules) dbgModules_.push_back(std::move(main));
-                    // Async Attach completes only when the bitness and main
-                    // mapping are ready; otherwise a WOW64 target could open a
-                    // transient x64 live view before this first event arrived.
-                    initialProcessEventReady_ = true;
-                    cmdCv_.notify_all();
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        retireCallStackLocked();
+                        if (dbgModules_.size() < kMaxDbgModules) dbgModules_.push_back(std::move(main));
+                        // Async Attach completes only when the bitness and main
+                        // mapping are ready; otherwise a WOW64 target could open a
+                        // transient x64 live view before this first event arrived.
+                        initialProcessEventReady_ = true;
+                        cmdCv_.notify_all();
+                    }
+                    // When BeingDebugged is cleared at CREATE_PROCESS on Launch,
+                    // ntdll skips the optional loader DbgBreakPoint. Arm the
+                    // requested entry breakpoint and main-image anti-debug here
+                    // so TLS callbacks run concealed and execution stops at OEP/entry.
+                    if (launch && wantEntryBreak && entryAddr && !dllPlan &&
+                        activeAntiDebugPolicy_.hideBeingDebugged && !pause) {
+                        wantEntryBreak = false;
+                        bool entryArmed = false;
+                        if (activeAntiDebugPolicy_.hardwareEntryBreakpoint) {
+                            entryArmed = armInternalEntryHardwareBp(
+                                entryAddr, mainImageBase, mainImageSize, mainImageLoadGeneration);
+                        }
+                        if (!entryArmed && !temporary &&
+                            !activeAntiDebugPolicy_.preserveCodeIntegrity) {
+                            entryArmed = setTempBp(entryAddr, TempKind::EntryPoint, mainTid);
+                        }
+                        if (!entryArmed) {
+                            if (activeAntiDebugPolicy_.preserveCodeIntegrity) {
+                                addAntiDebugWarning(
+                                    "entry hardware breakpoint was unavailable; skipped software INT3 to preserve protector code integrity");
+                            } else {
+                                char message[192]{};
+                                std::snprintf(message, sizeof(message),
+                                    "entry breakpoint could not be armed at 0x%llX; "
+                                    "target remains paused at the current debug event",
+                                    static_cast<unsigned long long>(entryAddr));
+                                recordExecutionFailure(message);
+                                pause = true;
+                                preserveLoaderPhaseOnPause = true;
+                            }
+                        } else if (!mainAntiDebugArmed && mainImageBase) {
+                            armAntiDebugForImage(mainImageBase, mainImageSize, true,
+                                                 mainImageName, mainImagePath, false,
+                                                 mainImageLoadGeneration);
+                            mainAntiDebugArmed = true;
+                        }
+                    }
+                    if (launch && activeAntiDebugPolicy_.hideBeingDebugged &&
+                        !mainAntiDebugArmed && mainImageBase &&
+                        (!wantEntryBreak || activeAntiDebugPolicy_.preserveCodeIntegrity)) {
+                        armAntiDebugForImage(mainImageBase, mainImageSize, true,
+                                             mainImageName, mainImagePath, false,
+                                             mainImageLoadGeneration);
+                        mainAntiDebugArmed = true;
+                    }
+                    // On Attach (!launch) with BeingDebugged concealment, freeze
+                    // pre-existing target threads during the LOAD_DLL burst until
+                    // DbgUiRemoteBreakin delivers the initial break and BeingDebugged
+                    // is cleared, preventing anti-debug watchdog threads from seeing
+                    // BeingDebugged==1 and self-terminating (e.g. 0xDEADC0DE).
+                    if (!launch && activeAntiDebugPolicy_.hideBeingDebugged && initialThread) {
+                        if (SuspendThread(initialThread) != static_cast<DWORD>(-1))
+                            attachFrozenThreads.push_back(initialThread);
+                    }
                 }
                 if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
                 // Clearing BeingDebugged before the loader runs can suppress
@@ -6204,8 +7921,9 @@ ownerEventPump:
                 // normalization, before a TLS callback can execute. Use the
                 // ordinary paused control epoch; never fabricate an entry RIP
                 // or plant a code breakpoint in an unpacked/empty destination.
-                if (launch && !breakAtEntry && !dllPlan &&
-                    activeAntiDebugPolicy_.normalizePeb && !pause) {
+                if (launch && !breakAtEntry && !runFreely && !dllPlan &&
+                    (activeAntiDebugPolicy_.normalizePeb || activeAntiDebugPolicy_.hideBeingDebugged) &&
+                    !pause) {
                     const auto watch = authorizationWatch_.snapshot();
                     if (!watch.active && !watch.sourceValidationFailed) {
                         heldPreTlsInitialStop = true;
@@ -6238,6 +7956,43 @@ ownerEventPump:
                   if (nextThreadIncarnation_ == UINT64_MAX) throw std::overflow_error("thread incarnation exhausted");
                   threadHandles_.push_back({ ev.dwThreadId, thread, ++nextThreadIncarnation_ }); }
                 captureInternalWakeThread(ev.dwThreadId,RuntimeVA{reinterpret_cast<uint64_t>(ev.u.CreateThread.lpStartAddress)});
+                if (activeAntiDebugPolicy_.hideBeingDebugged) {
+                    const uint64_t startVa = reinterpret_cast<uint64_t>(ev.u.CreateThread.lpStartAddress);
+                    HMODULE localNtdll = GetModuleHandleW(L"ntdll.dll");
+                    const uint64_t localBreakin = localNtdll
+                        ? reinterpret_cast<uint64_t>(GetProcAddress(localNtdll, "DbgUiRemoteBreakin")) : 0;
+                    const uint64_t localBreakPt = localNtdll
+                        ? reinterpret_cast<uint64_t>(GetProcAddress(localNtdll, "DbgBreakPoint")) : 0;
+                    if (localBreakin && startVa == localBreakin) {
+                        // Injected attach or Pause/Detach wake thread: check whether the target
+                        // patched ntdll!DbgUiRemoteBreakin (anti-attach -> ExitProcess(0xDEADC0DE)).
+                        uint8_t remoteBytes[16]{}, localBytes[16]{};
+                        SIZE_T gotLocal = 0;
+                        if (!isWow64_.load() && localBreakPt &&
+                            readRemoteExact((HANDLE)hProcess_, localBreakin, remoteBytes, sizeof(remoteBytes)) &&
+                            ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(localBreakin),
+                                              localBytes, sizeof(localBytes), &gotLocal) &&
+                            gotLocal == sizeof(localBytes) &&
+                            !std::equal(std::begin(remoteBytes), std::end(remoteBytes), std::begin(localBytes))) {
+                            uint8_t bpBytes[2]{};
+                            if (readRemoteExact((HANDLE)hProcess_, localBreakPt, bpBytes, sizeof(bpBytes)) &&
+                                bpBytes[0] == 0xCCu && bpBytes[1] == 0xC3u) {
+                                Registers r;
+                                if (ctxReadFull(thread, r)) {
+                                    if (r.rcx == localBreakin) r.rcx = localBreakPt;
+                                    if (r.rip == localBreakin) r.rip = localBreakPt;
+                                    if (ctxWriteFull(thread, r)) {
+                                        addAntiDebugWarning(
+                                            "neutralized patched ntdll!DbgUiRemoteBreakin anti-attach stub");
+                                    }
+                                }
+                            }
+                        }
+                    } else if (!launch && firstBreakpoint &&
+                               SuspendThread(thread) != static_cast<DWORD>(-1)) {
+                        attachFrozenThreads.push_back(thread);
+                    }
+                }
                 if (!applyHwToThread(thread)) {
                     recordExecutionFailure("hardware breakpoint inheritance failed; required installation retained");
                     pause = true;
@@ -6375,6 +8130,8 @@ ownerEventPump:
                             "a thread exited before its Hide Debugger hook could be re-armed; hook retired");
                     }
                 }
+                releaseNxRearmForExitingThread(ev.dwThreadId);
+                pendingNtQueryObjectFilters_.erase(ev.dwThreadId);
                 if (auto it = threads_.find(ev.dwThreadId); it != threads_.end()) {
                     {   // Drop the UI-visible copy under mtx_ BEFORE closing the handle, so a
                         // concurrent native command admission can never resolve a
@@ -6393,8 +8150,17 @@ ownerEventPump:
                             else ++i;
                         if (activeTid_ == ev.dwThreadId) {
                             registersOwner_ = {};
-                            if (++stopGeneration_ == 0) ++stopGeneration_;
-                            activeTid_ = threadHandles_.empty() ? 0 : threadHandles_.front().first;
+                            if (state_ == DbgState::Paused) {
+                                if (++stopGeneration_ == 0) ++stopGeneration_;
+                            }
+                            uint32_t nextTid = 0;
+                            if (mainTid) {
+                                for (const auto& t : threadHandles_)
+                                    if (t.first == mainTid) { nextTid = mainTid; break; }
+                            }
+                            if (!nextTid && !threadHandles_.empty())
+                                nextTid = threadHandles_.front().first;
+                            activeTid_ = nextTid;
                             if (tid_ == ev.dwThreadId) tid_ = activeTid_;
                         }
                         suspended_.erase(ev.dwThreadId);   // a frozen thread that exits is no longer frozen
@@ -6524,8 +8290,17 @@ ownerEventPump:
                     jvmLoaded_ = true;
                     if (jvmPath_.empty()) jvmPath_ = m.path.empty() ? m.name : m.path;
                 }
+                if (launch && loaderPhase && antiDebugHeapRetryPending &&
+                    activeAntiDebugPolicy_.hideBeingDebugged) {
+                    if (normalizeAntiDebugEnvironment(/*deferHeapUnavailableWarning=*/true,
+                                                      heapInventory.get(),
+                                                      /*allowHideBeingDebugged=*/true,
+                                                      /*allowLaunchPebHeapFallback=*/true)) {
+                        antiDebugHeapRetryPending = false;
+                    }
+                }
                 armAntiDebugForImage(m.base, m.size, false, m.name, m.path,
-                                     modulePathTrusted);
+                                     modulePathTrusted, m.loadGeneration);
                 rememberInternalWakeModule(m,modulePathTrusted);
                 {   // Publish to the UI-visible list (bounded against load/unload churn).
                     std::lock_guard<std::mutex> lk(mtx_);
@@ -6743,6 +8518,23 @@ ownerEventPump:
                     setEvent("GML instruction breakpoint / step");
                     break;
                 }
+                if (er.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+                    ev.u.Exception.dwFirstChance != 0 &&
+                    er.NumberParameters >= 2 &&
+                    er.ExceptionInformation[0] == 8u) {
+                    bool nxNeedPause = false;
+                    if (tryHandleNxDirectSyscallFault(
+                            ev.dwThreadId,
+                            static_cast<uint64_t>(er.ExceptionInformation[1]),
+                            addr, nxNeedPause)) {
+                        contStatus = rememberDisposition(DBG_CONTINUE);
+                        if (nxNeedPause) {
+                            pause = true;
+                            setEvent("Hide Debugger NX direct-syscall guard fault");
+                        }
+                        break;
+                    }
+                }
                 // WOW64 reports 32-bit int3/single-step under WX86 status codes.
                 const bool isBpExc = er.ExceptionCode == EXCEPTION_BREAKPOINT ||
                                      er.ExceptionCode == kStatusWx86Breakpoint;
@@ -6789,7 +8581,12 @@ ownerEventPump:
                     // their own meaning and clear their request flags first.
                     bool redundantLoaderBreak = false;
                     bool knownInitialMainLoaderBreak = false;
-                    if (heldPreTlsInitialStop && firstBreakpoint && !knownAntiTrap &&
+                    const bool entryHwPending = [&]() {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        return std::any_of(hwSlots_.begin(), hwSlots_.end(),
+                            [](const auto& slot) { return slot.used && slot.internalEntryOwner; });
+                    }();
+                    if ((heldPreTlsInitialStop || entryHwPending) && firstBreakpoint && !knownAntiTrap &&
                         !breakRequested_.load() && !traceSyncBreakRequested_.load() ||
                         firstBreakpoint && !knownAntiTrap && (wantEntryBreak || breakRequested_.load())) {
                         const auto modules = snapshot().modules;
@@ -6816,7 +8613,10 @@ ownerEventPump:
                         firstBreakpoint = false;
                         if (wantEntryBreak && entryAddr && !temporary) {
                             wantEntryBreak = false;
-                            if (!setTempBp(entryAddr,TempKind::EntryPoint,mainTid))
+                            const bool armed = (activeAntiDebugPolicy_.hardwareEntryBreakpoint &&
+                                armInternalEntryHardwareBp(entryAddr, mainImageBase, mainImageSize, mainImageLoadGeneration)) ||
+                                setTempBp(entryAddr,TempKind::EntryPoint,mainTid);
+                            if (!armed)
                                 recordExecutionFailure("entry breakpoint could not be armed during early Pause");
                         }
                         pause = true; breakDisplayTid = mainTid;
@@ -6830,12 +8630,17 @@ ownerEventPump:
                         // positional `firstBreakpoint` so a stray early int3 (TLS callback /
                         // static initializer) can't consume the chance to arm it.
                         if (antiDebugHeapRetryPending) {
-                            (void)normalizeAntiDebugEnvironment(false, heapInventory.get());
+                            (void)normalizeAntiDebugEnvironment(
+                                false, heapInventory.get(), true,
+                                launch && activeAntiDebugPolicy_.hideBeingDebugged);
                             antiDebugHeapRetryPending = false;
                         }
                         firstBreakpoint = false;
                         wantEntryBreak = false;
-                        if (!setTempBp(entryAddr, TempKind::EntryPoint, mainTid)) {
+                        const bool entryArmed = (activeAntiDebugPolicy_.hardwareEntryBreakpoint &&
+                            armInternalEntryHardwareBp(entryAddr, mainImageBase, mainImageSize, mainImageLoadGeneration)) ||
+                            setTempBp(entryAddr, TempKind::EntryPoint, mainTid);
+                        if (!entryArmed) {
                             char message[192]{};
                             std::snprintf(message, sizeof(message),
                                 "entry breakpoint could not be armed at 0x%llX; "
@@ -6855,7 +8660,8 @@ ownerEventPump:
                             // scanner then sees that byte as owned and skips it,
                             // preserving break-at-entry semantics.
                             armAntiDebugForImage(mainImageBase, mainImageSize, true,
-                                                 mainImageName, mainImagePath, false);
+                                                 mainImageName, mainImagePath, false,
+                                                 mainImageLoadGeneration);
                             mainAntiDebugArmed = true;
                         }
                         setEvent("launching");
@@ -6865,17 +8671,21 @@ ownerEventPump:
                                (!heldPreTlsInitialStop || redundantLoaderBreak)) {
                         firstBreakpoint = false; // initial system breakpoint (loader)
                         initialBreakpointForTest = true;
-                        if (antiDebugHeapRetryPending) {
-                            (void)normalizeAntiDebugEnvironment(false, heapInventory.get());
+                        if (antiDebugHeapRetryPending || (!launch && activeAntiDebugPolicy_.hideBeingDebugged)) {
+                            (void)normalizeAntiDebugEnvironment(
+                                false, heapInventory.get(), true,
+                                launch && activeAntiDebugPolicy_.hideBeingDebugged);
                             antiDebugHeapRetryPending = false;
                         }
                         if (!mainAntiDebugArmed && mainImageBase) {
                             armAntiDebugForImage(mainImageBase, mainImageSize, true,
-                                                 mainImageName, mainImagePath, false);
+                                                 mainImageName, mainImagePath, false,
+                                                 mainImageLoadGeneration);
                             mainAntiDebugArmed = true;
                         }
-                        if (heldPreTlsInitialStop) {
-                            setEvent("loader breakpoint after pre-TLS initial stop");
+                        resumeAttachFrozenThreads();
+                        if (heldPreTlsInitialStop || (entryHwPending && redundantLoaderBreak)) {
+                            setEvent(entryHwPending ? "launching" : "loader breakpoint after pre-TLS initial stop");
                         } else if (dllPlan) {
                             // Hosted-DLL launches are goal-directed: run through
                             // the host's loader break and stop at DllMain/export.
@@ -6900,6 +8710,9 @@ ownerEventPump:
                                 // through the loader break without requiring a manual
                                 // Continue before startup/TLS authorization code runs.
                                 setEvent("authorization watch running");
+                            } else if (runFreely) {
+                                loaderPhase = false;
+                                setEvent("running");
                             } else {
                                 pause = true;
                                 setEvent("initial break");
@@ -7473,14 +9286,22 @@ ownerEventPump:
                         setEvent("could not read/clear hardware-breakpoint state");
                     }
                     if(dr6ReadOk)(void)captureActionHardwareHits(hardwareCause.actionSlots,ev.dwThreadId);
-                    const bool hwHit = hardwareCause.userSlots || hardwareCause.unmatched() || hardwareCause.retained.has_value();
+                    const bool entryHwHit = dr6ReadOk && hardwareCause.entrySlots != 0;
+                    const bool syscallHwHit = dr6ReadOk && hardwareCause.syscallSlots != 0;
+                    const bool hwHit = entryHwHit || hardwareCause.userSlots || hardwareCause.unmatched() || hardwareCause.retained.has_value();
+                    const bool completedObjFilter = completePendingNtQueryObjectFilter(ev.dwThreadId);
                     if (dr6ReadOk) captureMemoryAccessHit(ev.dwThreadId, hardwareCause.userSlots);
                     else memoryAccessStep_ = {};
-                    Registers returned;
-                    const auto returnThread = threads_.find(ev.dwThreadId);
-                    const bool observedReturn = dr6ReadOk && !hwHit && returnThread != threads_.end() &&
-                        ctxReadFull(returnThread->second,returned);
-                    { std::lock_guard lock(mtx_); returnHistory_.complete(ev.dwThreadId,returned.rip,returned.rsp,observedReturn); }
+                    bool pendingReturn = false;
+                    { std::lock_guard lock(mtx_); pendingReturn = returnHistory_.hasPending(); }
+                    if (pendingReturn) {
+                        Registers returned;
+                        const auto returnThread = threads_.find(ev.dwThreadId);
+                        const bool observedReturn = dr6ReadOk && !hwHit && !syscallHwHit && returnThread != threads_.end() &&
+                            ctxReadFull(returnThread->second,returned);
+                        std::lock_guard lock(mtx_);
+                        returnHistory_.complete(ev.dwThreadId,returned.rip,returned.rsp,observedReturn);
+                    }
 
                     // Windows can omit DR6.BS from the exposed context. Use the
                     // exact thread-bound TF command/re-arm owner that this loop
@@ -7522,6 +9343,90 @@ ownerEventPump:
                         }
                     } else if (traceFreeStep) {
                         setTrapFlag(ev.dwThreadId, false);
+                    } else if (completedObjFilter && !pendingNxRearms_.find(ev.dwThreadId) &&
+                               !syscallHwHit && !antiRearms.find(ev.dwThreadId)) {
+                        const bool singleStepStop = stepExecution.single() &&
+                            stepExecution.matches(stepThreadIdentity(ev.dwThreadId));
+                        if (hwHit) {
+                            const bool tempCleared = clearTempBp();
+                            const bool entryCleared = !entryHwHit || clearInternalEntryHardwareBp();
+                            if (entryHwHit) { firstBreakpoint = false; loaderPhase = false; if (entryCleared) armByteCleanNtdllSyscallDrs(); }
+                            setTrapFlag(ev.dwThreadId, false);
+                            stepExecution.cancel();
+                            if (!entryCleared) needResumeFlag = true;
+                            for (int i = 0; i < 4; ++i)
+                                if (((hardwareCause.userSlots >> i) & 1) && hwSlots_[i].used &&
+                                    hwSlots_[i].kind == HwKind::Execute)
+                                    needResumeFlag = true;
+                            pause = true;
+                            if (tempCleared) setEvent(entryHwHit && !hardwareCause.userSlots ? "entry point" : "hw breakpoint");
+                        } else if (singleStepStop) {
+                            (void)stepExecution.completeSingle(stepThreadIdentity(ev.dwThreadId));
+                            setTrapFlag(ev.dwThreadId, false);
+                            pause = true; setEvent("step");
+                        } else if (stepExecution.seeking() && stepExecution.matches(stepThreadIdentity(ev.dwThreadId))) {
+                            if (stepOutStep(ev.dwThreadId)) pause = true;
+                        } else {
+                            setTrapFlag(ev.dwThreadId, false);
+                        }
+                    } else if (pendingNxRearms_.find(ev.dwThreadId)) {
+                        (void)handleNxRearmSingleStep(ev.dwThreadId);
+                        const bool singleStepStop = stepExecution.single() &&
+                            stepExecution.matches(stepThreadIdentity(ev.dwThreadId));
+                        if (syscallHwHit) {
+                            (void)handlePromotedDirectSyscallHit(
+                                ev.dwThreadId, hardwareCause.syscallSlots,
+                                hwHit || singleStepStop, needResumeFlag);
+                        }
+                        if (hwHit) {
+                            const bool tempCleared = clearTempBp();
+                            const bool entryCleared = !entryHwHit || clearInternalEntryHardwareBp();
+                            if (entryHwHit) { firstBreakpoint = false; loaderPhase = false; if (entryCleared) armByteCleanNtdllSyscallDrs(); }
+                            setTrapFlag(ev.dwThreadId, false);
+                            stepExecution.cancel();
+                            if (!entryCleared) needResumeFlag = true;
+                            for (int i = 0; i < 4; ++i)
+                                if (((hardwareCause.userSlots >> i) & 1) && hwSlots_[i].used &&
+                                    hwSlots_[i].kind == HwKind::Execute)
+                                    needResumeFlag = true;
+                            pause = true;
+                            if (tempCleared) setEvent(entryHwHit && !hardwareCause.userSlots ? "entry point" : "hw breakpoint");
+                        } else if (singleStepStop) {
+                            (void)stepExecution.completeSingle(stepThreadIdentity(ev.dwThreadId));
+                            setTrapFlag(ev.dwThreadId, false);
+                            pause = true; setEvent("step");
+                        } else if (stepExecution.seeking() && stepExecution.matches(stepThreadIdentity(ev.dwThreadId))) {
+                            if (stepOutStep(ev.dwThreadId)) pause = true;
+                        } else {
+                            setTrapFlag(ev.dwThreadId, false);
+                        }
+                    } else if (syscallHwHit && !antiRearms.find(ev.dwThreadId) &&
+                               !(stepOff && !stepOff.recoveryRequired() &&
+                                 stepOff.matchesThread(stepThreadIdentity(ev.dwThreadId)))) {
+                        const bool singleStepStop = stepExecution.single() &&
+                            stepExecution.matches(stepThreadIdentity(ev.dwThreadId));
+                        (void)handlePromotedDirectSyscallHit(
+                            ev.dwThreadId, hardwareCause.syscallSlots,
+                            hwHit || singleStepStop, needResumeFlag);
+                        if (hwHit) {
+                            const bool tempCleared = clearTempBp();
+                            const bool entryCleared = !entryHwHit || clearInternalEntryHardwareBp();
+                            if (entryHwHit) { firstBreakpoint = false; loaderPhase = false; if (entryCleared) armByteCleanNtdllSyscallDrs(); }
+                            stepExecution.cancel();
+                            if (!entryCleared) needResumeFlag = true;
+                            for (int i = 0; i < 4; ++i)
+                                if (((hardwareCause.userSlots >> i) & 1) && hwSlots_[i].used &&
+                                    hwSlots_[i].kind == HwKind::Execute)
+                                    needResumeFlag = true;
+                            pause = true;
+                            if (tempCleared) setEvent(entryHwHit && !hardwareCause.userSlots ? "entry point" : "hw breakpoint");
+                        } else if (singleStepStop) {
+                            (void)stepExecution.completeSingle(stepThreadIdentity(ev.dwThreadId));
+                            setTrapFlag(ev.dwThreadId, false);
+                            pause = true; setEvent("step");
+                        } else if (stepExecution.seeking() && stepExecution.matches(stepThreadIdentity(ev.dwThreadId))) {
+                            if (stepOutStep(ev.dwThreadId)) pause = true;
+                        }
                     } else if (antiRearms.find(ev.dwThreadId)) {
                         // Finish the one-instruction pass-through window for an
                         // unselected ntdll information class and close the race as
@@ -7570,13 +9475,16 @@ ownerEventPump:
                             }
                         } else if (hwHit) {
                             const bool tempCleared = clearTempBp();
+                            const bool entryCleared = !entryHwHit || clearInternalEntryHardwareBp();
+                            if (entryHwHit) { firstBreakpoint = false; loaderPhase = false; if (entryCleared) armByteCleanNtdllSyscallDrs(); }
                             stepExecution.cancel();
+                            if (!entryCleared) needResumeFlag = true;
                             for (int i = 0; i < 4; ++i)
                                 if (((hardwareCause.userSlots >> i) & 1) && hwSlots_[i].used &&
                                     hwSlots_[i].kind == HwKind::Execute)
                                     needResumeFlag = true;
                             pause = true;
-                            if (tempCleared) setEvent("hw breakpoint");
+                            if (tempCleared) setEvent(entryHwHit && !hardwareCause.userSlots ? "entry point" : "hw breakpoint");
                         } else if (stepExecution.single() && stepExecution.matches(stepThreadIdentity(ev.dwThreadId))) {
                             (void)stepExecution.completeSingle(stepThreadIdentity(ev.dwThreadId));
                             setTrapFlag(ev.dwThreadId, false);
@@ -7629,12 +9537,15 @@ ownerEventPump:
                             pause = true;
                         } else if (hwHit) {
                             const bool tempCleared = clearTempBp();
+                            const bool entryCleared = !entryHwHit || clearInternalEntryHardwareBp();
+                            if (entryHwHit) { firstBreakpoint = false; loaderPhase = false; if (entryCleared) armByteCleanNtdllSyscallDrs(); }
                             setTrapFlag(ev.dwThreadId,false);
                             stepExecution.cancel();
+                            if (!entryCleared) needResumeFlag = true;
                             for (int i = 0; i < 4; ++i)
                                 if (((hardwareCause.userSlots >> i) & 1) && hwSlots_[i].used && hwSlots_[i].kind == HwKind::Execute) needResumeFlag = true;
                             pause = true;
-                            if (tempCleared) setEvent("hw breakpoint");
+                            if (tempCleared) setEvent(entryHwHit && !hardwareCause.userSlots ? "entry point" : "hw breakpoint");
                         } else switch (after) {
                             case AfterReArm::Pause:
                                 pause = true; setEvent(label);
@@ -7652,11 +9563,14 @@ ownerEventPump:
                         }
                     } else if (hwHit) {
                         const bool tempCleared = clearTempBp(); // abandon any outstanding step-over/step-out temp bp
+                        const bool entryCleared = !entryHwHit || clearInternalEntryHardwareBp();
+                        if (entryHwHit) { firstBreakpoint = false; loaderPhase = false; if (entryCleared) armByteCleanNtdllSyscallDrs(); }
                         stepExecution.cancel();
+                        if (!entryCleared) needResumeFlag = true;
                         for (int i = 0; i < 4; ++i)
                             if (((hardwareCause.userSlots >> i) & 1) && hwSlots_[i].used && hwSlots_[i].kind == HwKind::Execute) needResumeFlag = true;
                         pause = true;
-                        if (tempCleared) setEvent("hw breakpoint");
+                        if (tempCleared) setEvent(entryHwHit && !hardwareCause.userSlots ? "entry point" : "hw breakpoint");
                     } else if (stepExecution.returning() && stepExecution.matches(stepThreadIdentity(ev.dwThreadId))) {
                         // A ret just executed. Only stop if RSP actually rose above the
                         // step-out anchor (we truly left the frame); a stack-neutral
@@ -7699,24 +9613,53 @@ ownerEventPump:
                     bool whitelisted = false;
                     { std::lock_guard<std::mutex> lk(mtx_); whitelisted = fcWhitelist_.count(code) != 0; }
                     if (ev.u.Exception.dwFirstChance &&
-                        IsJvmInternalException(code, addr, jvmBase, jvmSize) && !whitelisted) {
-                        std::lock_guard<std::mutex> lk(mtx_);
-                        ++jvmExceptionsPassed_;
-                    } else if (ev.u.Exception.dwFirstChance &&
-                               (breakOnFirstChance_.load() || whitelisted)) {
-                        char lbl[128];
-                        std::snprintf(lbl, sizeof(lbl), "first-chance %s at 0x%llX",
-                                      ExceptionCodeLabel(code).c_str(), (unsigned long long)addr);
-                        setEvent(lbl);
-                        pause = true;
-                    } else if (!ev.u.Exception.dwFirstChance) {
-                        char lbl[128];
-                        std::snprintf(lbl, sizeof(lbl), "unhandled %s at 0x%llX",
-                                      ExceptionCodeLabel(code).c_str(), (unsigned long long)addr);
-                        setEvent(lbl);
-                        pause = true;
+                        code == 0xC0000008u &&
+                        activeAntiDebugPolicy_.neutralizeInvalidHandleClose &&
+                        !whitelisted && !breakOnFirstChance_.load()) {
+                        // Direct-syscall NtClose(invalid) bypasses ntdll!NtClose
+                        // software hooks; under a kernel debug port it raises a
+                        // first-chance STATUS_INVALID_HANDLE in KiRaiseUserExceptionDispatcher.
+                        // Returning DBG_CONTINUE resumes after RtlRaiseException
+                        // without entering the target's SEH debugger-detection handler.
+                        {
+                            std::lock_guard<std::mutex> lk(mtx_);
+                            ++antiDebugStats_.queryCallsConcealed;
+                        }
+                        contStatus = rememberDisposition(DBG_CONTINUE);
+                    } else {
+                        if (ev.u.Exception.dwFirstChance &&
+                            IsJvmInternalException(code, addr, jvmBase, jvmSize) && !whitelisted) {
+                            std::lock_guard<std::mutex> lk(mtx_);
+                            ++jvmExceptionsPassed_;
+                        } else if (ev.u.Exception.dwFirstChance &&
+                                   (breakOnFirstChance_.load() || whitelisted)) {
+                            char lbl[128];
+                            std::snprintf(lbl, sizeof(lbl), "first-chance %s at 0x%llX",
+                                          ExceptionCodeLabel(code).c_str(), (unsigned long long)addr);
+                            setEvent(lbl);
+                            pause = true;
+                        } else if (!ev.u.Exception.dwFirstChance) {
+                            char lbl[128];
+                            std::snprintf(lbl, sizeof(lbl), "unhandled %s at 0x%llX",
+                                          ExceptionCodeLabel(code).c_str(), (unsigned long long)addr);
+                            setEvent(lbl);
+                            pause = true;
+                        }
+                        contStatus = rememberDisposition(DBG_EXCEPTION_NOT_HANDLED); // real exception -> let app handle
+                        if (ev.u.Exception.dwFirstChance) {
+                            writeAntiDebugDiagnosticLog("first_chance", code, addr);
+                            if (!pause && !isWow64_.load() &&
+                                activeAntiDebugPolicy_.maskDebugRegisters &&
+                                kiUserExceptionDispatcherVa_ != 0 &&
+                                pendingKiExceptionMaskTid_ == 0) {
+                                if (armInternalKiExceptionHardwareBp(
+                                        kiUserExceptionDispatcherVa_, antiDebugNtdllBase_,
+                                        antiDebugNtdllSize_, antiDebugNtdllGen_)) {
+                                    pendingKiExceptionMaskTid_ = ev.dwThreadId;
+                                }
+                            }
+                        }
                     }
-                    contStatus = rememberDisposition(DBG_EXCEPTION_NOT_HANDLED); // real exception -> let app handle
                 }
                 break;
             }
@@ -7728,6 +9671,8 @@ ownerEventPump:
             setEvent("Retained hardware cause did not match the next thread event; target remains paused");
         }
 
+        if (alive && !traceSyncBreakRequested_.load(std::memory_order_acquire))
+            reConcealWakeBeingDebugged();
         // We are stopped at an event here, so it's safe to touch debuggee memory.
         if (pause) {
             std::lock_guard lock(mtx_);
@@ -8348,6 +10293,7 @@ ownerEventPump:
             // hook must retain TF until the hook's first original instruction has
             // executed and the internal int3 is re-armed.
             if (antiRearms.find(tid)) setTrapFlag(tid, true);
+            if (pendingNxRearms_.find(tid)) setTrapFlag(tid, true);
             reportNativeMutationFailure();
             if (!executionFailure_.empty()) {
                 if (recordingPath) finishRecordingPath(executionFailure_);
@@ -8487,6 +10433,8 @@ ownerEventPump:
     }
 
 ownerCleanup:
+    resumeAttachFrozenThreads();
+    writeAntiDebugDiagnosticLog("session_end");
     // Cleanup has the same event owner as execution. A failed attempt publishes
     // completion to the lifecycle worker but retains every handle and restoration
     // record, so Retry Detach cannot accidentally release an uncertain target.
@@ -8653,6 +10601,22 @@ ownerCleanup:
                         }
                     }
                 }
+                for (auto& [pageBase, page] : nxSyscallPages_) {
+                    if (!page.armed || page.retired) continue;
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (VirtualQueryEx((HANDLE)hProcess_, reinterpret_cast<LPCVOID>(pageBase),
+                                       &mbi, sizeof(mbi)) &&
+                        mbi.State == MEM_COMMIT && mbi.Protect == page.demotedProtect) {
+                        DWORD oldProt = 0;
+                        if (VirtualProtectEx((HANDLE)hProcess_, reinterpret_cast<LPVOID>(pageBase),
+                                             0x1000u, page.originalProtect, &oldProt))
+                            page.armed = false;
+                        else
+                            complete = false;
+                    } else {
+                        page.armed = false;
+                    }
+                }
                 complete = clearHardwareForCleanup() && complete;
                 for (const auto& [tid, handle] : threads_) {
                     if (threadExited(tid)) continue;
@@ -8802,7 +10766,32 @@ ownerCleanup:
         if (state_ != DbgState::Terminated) state_ = DbgState::Detached;
         lastEvent_ = processExit_.observed ? processExitMessage(processExit_)
                    : alive ? "Detached after verified cleanup" : "Target exited";
+        antiDebugStats_.active = false;
     }
+    directSyscallSsns_.clear();
+    nxSyscallPages_.clear();
+    promotedSyscallAddrs_.clear();
+    pendingNxRearms_.clear();
+    antiDebugMainImageBase_ = 0;
+    antiDebugMainImageSize_ = 0;
+    antiDebugNtdllBase_ = 0;
+    antiDebugNtdllSize_ = 0;
+    antiDebugNtdllGen_ = 0;
+    kiUserExceptionDispatcherVa_ = 0;
+    ntdllContinueSyscallVa_ = 0;
+    rtlRestoreContextVa_ = 0;
+    activeExceptionMaskVa_ = 0;
+    activeExceptionUnwindVa_ = 0;
+    pendingKiExceptionMaskTid_ = 0;
+    savedKiExceptionSlot_ = {};
+    savedKiExceptionUnwindSlot_ = {};
+    hasSavedKiExceptionSlot_ = false;
+    hasSavedKiExceptionUnwindSlot_ = false;
+    sessionIsLaunch_ = false;
+    antiDebugExplorerPid_ = 0;
+    pendingNtQueryObjectFilters_.clear();
+    antiDebugDiagEvents_.clear();
+    pendingNtdllSyscallDrs_.clear();
     for (auto& [tid, handle] : threads_) if (handle) CloseHandle((HANDLE)handle);
     threads_.clear();
     {

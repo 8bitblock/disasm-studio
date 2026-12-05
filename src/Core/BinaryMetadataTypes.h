@@ -64,11 +64,25 @@ enum class BinaryLoadError : uint8_t {
 // accepting an arbitrarily large allocation would make a hostile header a
 // process-wide availability bug. The shell can also provide a cancellation
 // predicate; the reader checks it between bounded chunks.
+// Optional platform reader used when std::ifstream cannot open a running or
+// delete-shared file, or when a 0-byte Windows AppExecLink reparse stub names
+// a real target binary. Kept Win32-free in Foundation via callback injection.
+using BinarySharedFileReader = std::function<bool(
+    const std::string& utf8Path,
+    uint64_t maxBytes,
+    size_t readChunkBytes,
+    const std::function<bool()>& cancelled,
+    std::vector<uint8_t>& bytesOut,
+    std::string& resolvedUtf8PathOut,
+    BinaryLoadError& errorOut,
+    std::string& errorTextOut)>;
+
 struct BinaryLoadOptions {
     static constexpr uint64_t kDefaultMaxBytes = 1ull * 1024ull * 1024ull * 1024ull;
     uint64_t maxBytes = kDefaultMaxBytes;
     size_t readChunkBytes = 4ull * 1024ull * 1024ull;
     std::function<bool()> cancelled;
+    BinarySharedFileReader sharedFileFallback;
 };
 
 // The CPU the image targets, recovered from the format header so the UI can

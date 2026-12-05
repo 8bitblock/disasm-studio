@@ -31,6 +31,10 @@ necessary when changing the native family.
 Hardware cause-clear tests must distinguish an observed positive native cause from
 zero-cause and deterministic coverage.
 
+Adaptive/passive unpack reconstruction changes also run `upx_live_unpack_test` with
+`-RequireLiveDebugTests`: it executes only the repository's own UPX ground-truth fixtures, and
+the rebuilt dump must run to a normal exit.
+
 ## Typed output
 
 The typed presentation corpus tests inclusive 128-block/8,192-operation bounds, eight regions/depth

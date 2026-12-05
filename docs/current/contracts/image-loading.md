@@ -13,6 +13,14 @@ Read only the sections needed for the change. [Task routes](../SOURCE_MAP.md) id
   Snapshots share immutable metadata; Raw metadata edits prepare a private replacement.
   Allocation exceptions reach the existing checked image load path. GML cancellation
   remains distinct from malformed input, including a one-shot cancellation predicate.
+- **Shared-file fallback and shortcut/reparse discovery.** `BinaryLoadOptions::sharedFileFallback`
+  lets callers supply a Win32-free byte reader (such as `ReadWindowsFileShared` with
+  `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) when `std::ifstream` cannot open a
+  running or self-updating executable. `ResolveOpenBinaryPath` resolves Windows `.lnk` Shell Link
+  files (`[MS-SHLLINK]` binary parser plus COM `IShellLinkW` fallback) and `IO_REPARSE_TAG_APPEXECLINK`
+  (`0x8000001B`) execution-alias reparse stubs before image opening. `InstalledAppCatalog` enumerates
+  running processes, Start Menu/Desktop shortcuts, `%LOCALAPPDATA%` app roots, and `Uninstall`
+  registry entries on a background thread without blocking UI frames.
 - **ELF/Mach-O** keep `imageBase_ = 0` and store the absolute VM address in `Section::virtualAddress`,
   so the shared `ptrFromVA`/`vaToOffset` (rva = va - imageBase) math works uniformly with PE.
 - **ELF `ET_REL` is the exception to literal section addresses.** Multiple `SHF_ALLOC` sections commonly have

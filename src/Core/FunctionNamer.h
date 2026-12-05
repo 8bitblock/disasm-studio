@@ -12,6 +12,10 @@
 //   - imported calls and exact terminal API transfers   -> a semantic verb
 //                                                          (read_file, net_send,
 //                                                           inject_thread, ...)
+//   - exact HTTP stages / JSON library operations       -> send_http_request,
+//                                                          parse_json, ...
+//   - co-occurring JSON + HTTP payload operations        -> explicitly tentative
+//                                                          *_candidate names
 //   - strong subject text + a complete operation         -> a contextual intent
 //                                                          (licenseHashing,
 //                                                           configDecryption, ...)
@@ -64,7 +68,8 @@ inline const char* NameConfidenceLabel(NameConfidence confidence) {
 
 enum class NameEvidenceKind {
     AnalysisRoot, ImportCall, TailCall, StringReference,
-    ResultCheck, ResultReturn, StoredOperation, ReturnShape, ScalarOperation
+    ResultCheck, ResultReturn, StoredOperation, ReturnShape, ScalarOperation,
+    SourceLocation
 };
 inline const char* NameEvidenceKindLabel(NameEvidenceKind kind) {
     switch (kind) {
@@ -77,6 +82,7 @@ inline const char* NameEvidenceKindLabel(NameEvidenceKind kind) {
     case NameEvidenceKind::StoredOperation: return "stored operation";
     case NameEvidenceKind::ReturnShape: return "return shape";
     case NameEvidenceKind::ScalarOperation: return "scalar operation";
+    case NameEvidenceKind::SourceLocation: return "source location";
     }
     return "observation";
 }
@@ -169,6 +175,24 @@ struct ScalarFunctionEvidence {
     bool complete = false; // every reachable path and full return width checked
 };
 
+enum class StartupLandmarkKind : uint8_t {
+    None,
+    SecurityInitCookie,
+    ScrtCommonMainSeh,
+    NativeMain,
+    RustMain,
+    RustLangStart,
+    TlsCallback,
+};
+
+struct SourceLocationEvidence {
+    std::string file;
+    uint32_t line = 0;
+    uint32_t column = 0;
+    uint64_t instructionVA = 0;
+    uint64_t descriptorVA = 0;
+};
+
 // Evidence gathered about one function body. Kept deliberately small and free of
 // engine types so the synthesis below is pure and testable.
 struct FuncEvidence {
@@ -182,6 +206,8 @@ struct FuncEvidence {
     std::vector<StringActionNameEvidence> stringActions; // bounded string + stored-operation evidence
     std::vector<BehaviorNameEvidence> behaviors; // separately grounded entity + exact field behavior
     ScalarFunctionEvidence scalarFunction;
+    StartupLandmarkKind startupLandmark = StartupLandmarkKind::None;
+    std::vector<SourceLocationEvidence> sourceLocations; // bounded source-location descriptors/slices
     bool isThunk      = false;          // body is essentially one jmp to a single target
     std::string thunkApi;               // API a thunk tail-jumps to ("" if its target isn't an API)
     bool selfRecursive = false;

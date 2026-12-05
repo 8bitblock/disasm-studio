@@ -300,6 +300,88 @@ int main() {
     CHECK_EQ(GuessFromEvidence(apis({"printf"})).name, "print_output");
     CHECK_EQ(GuessFromEvidence(apis({"mmap"})).name, "map_memory");
     CHECK_EQ(GuessFromEvidence(apis({"EVP_DigestUpdate"})).name, "hash_data");
+
+    // Exact protocol operations give a useful stage-specific name. Status and
+    // header APIs stay distinct from payload reads; WinINet/libcurl alone do
+    // not establish HTTP because both also support other protocols.
+    CHECK_EQ(GuessFromEvidence(apis({"WinHttpSendRequest"})).name, "send_http_request");
+    CHECK_EQ(GuessFromEvidence(apis({"winhttp.dll!__imp__WinHttpReadData@16"})).name, "read_http_response");
+    CHECK_EQ(GuessFromEvidence(apis({"WinHttpWriteData"})).name, "write_http_request_body");
+    CHECK_EQ(GuessFromEvidence(apis({"WinHttpReceiveResponse"})).name, "receive_http_response");
+    CHECK_EQ(GuessFromEvidence(apis({"WinHttpQueryHeaders"})).name, "query_http_headers");
+    CHECK_EQ(GuessFromEvidence(apis({"HttpQueryInfoW"})).name, "query_http_headers");
+    CHECK_EQ(GuessFromEvidence(apis({"WinHttpSendRequest", "WinHttpQueryHeaders"})).name, "send_http_request");
+    CHECK_EQ(GuessFromEvidence(apis({"WinHttpOpenRequest", "WinHttpAddRequestHeaders"})).name, "build_http_request");
+    CHECK_EQ(GuessFromEvidence(apis({"HttpAddRequestHeadersA"})).name, "configure_http_request_headers");
+    CHECK_EQ(GuessFromEvidence(apis({"WinHttpSetCredentials"})).name, "set_http_credentials");
+    CHECK_EQ(GuessFromEvidence(apis({"WinHttpConnect"})).name, "open_http_connection");
+    CHECK_EQ(GuessFromEvidence(apis({"WinHttpOpen"})).name, "open_http_session");
+    {
+        FuncEvidence e = apis({"WinHttpSendRequest", "WinHttpReadData"}, 24, 2);
+        const auto guess = GuessFromEvidence(e);
+        CHECK_EQ(guess.name, "http_request_response_candidate");
+        CHECK(guess.evidence.confidence == NameConfidence::Low);
+        CHECK(guess.reason.find("shared handles") != std::string::npos);
+        CHECK(guess.reason.find("unproven") != std::string::npos);
+        CHECK(guess.reason.find("JSON") == std::string::npos);
+        e.bodySampled = true;
+        CHECK_EQ(GuessFromEvidence(e).name, "http_io");
+        e.bodySampled = false; e.evidenceTruncated = true;
+        CHECK_EQ(GuessFromEvidence(e).name, "http_io");
+    }
+    CHECK_EQ(GuessFromEvidence(apis({"InternetReadFile"})).name, "read_internet_data");
+    CHECK_EQ(GuessFromEvidence(apis({"InternetWriteFile"})).name, "write_internet_data");
+    CHECK_EQ(GuessFromEvidence(apis({"HttpOpenRequestW", "InternetReadFile"})).name, "read_http_response");
+    CHECK_EQ(GuessFromEvidence(apis({"InternetOpenUrlA"})).name, "open_internet_url");
+    CHECK_EQ(GuessFromEvidence(apis({"InternetConnectW"})).name, "open_internet_connection");
+    CHECK_EQ(GuessFromEvidence(apis({"curl_easy_perform"})).name, "perform_url_transfer");
+
+    for (const char* parser : {"cJSON_Parse", "cjson.dll!__imp__cJSON_ParseWithLength@8",
+             "json_loads", "json_loadb", "json_tokener_parse_ex", "yyjson_read_opts"}) {
+        CHECK_EQ(GuessFromEvidence(apis({parser})).name, "parse_json");
+        FuncEvidence e = apis({"WinHttpReadData", parser}, 24, 2);
+        const auto guess = GuessFromEvidence(e);
+        CHECK_EQ(guess.name, "parse_json_http_response_candidate");
+        CHECK(guess.guessed && guess.evidence.confidence == NameConfidence::Low);
+        CHECK(guess.reason.find("shared payload") != std::string::npos);
+        CHECK(guess.reason.find("unproven") != std::string::npos);
+    }
+    for (const char* serializer : {"cJSON_PrintUnformatted", "cJSON_PrintPreallocated",
+             "json_dumps", "json_object_to_json_string_ext", "yyjson_mut_write"}) {
+        CHECK_EQ(GuessFromEvidence(apis({serializer})).name, "serialize_json");
+        CHECK_EQ(GuessFromEvidence(apis({serializer, "HttpSendRequestW"}, 20, 2)).name,
+                 "send_json_http_request_candidate");
+    }
+    CHECK_EQ(GuessFromEvidence(apis({"cJSON_Parse", "cJSON_Print"})).name, "process_json");
+    CHECK_EQ(GuessFromEvidence(apis({"json_load_file"})).name, "read_json_file");
+    CHECK_EQ(GuessFromEvidence(apis({"json_dump_file"})).name, "write_json_file");
+    CHECK_EQ(GuessFromEvidence(apis({"cJSON_AddStringToObject"})).name, "build_json");
+    CHECK_EQ(GuessFromEvidence(apis({"cJSON_GetObjectItemCaseSensitive"})).name, "read_json_field");
+    CHECK(!GuessFromEvidence(apis({"json_object_get"}, 80, 1)).guessed); // json-c reference retain, not field lookup
+    CHECK_EQ(GuessFromEvidence(apis({"cJSON_Print", "WinHttpSendRequest", "WinHttpReadData", "cJSON_Parse"})).name,
+             "json_http_exchange_candidate");
+
+    // Wrong direction, status-only checks, file JSON and incomplete/large
+    // bodies cannot become a specific JSON request/response candidate.
+    CHECK_EQ(GuessFromEvidence(apis({"cJSON_Parse", "WinHttpSendRequest"})).name, "send_http_request");
+    CHECK_EQ(GuessFromEvidence(apis({"cJSON_Print", "WinHttpReadData"})).name, "read_http_response");
+    CHECK_EQ(GuessFromEvidence(apis({"cJSON_Parse", "WinHttpReceiveResponse"})).name, "receive_http_response");
+    CHECK_EQ(GuessFromEvidence(apis({"cJSON_Parse", "WinHttpQueryHeaders"})).name, "query_http_headers");
+    CHECK_EQ(GuessFromEvidence(apis({"json_load_file", "WinHttpReadData"})).name, "read_http_response");
+    CHECK_EQ(GuessFromEvidence(apis({"cJSON_Parse", "json_load_file", "WinHttpReadData"})).name, "read_http_response");
+    for (int incomplete = 0; incomplete < 4; ++incomplete) {
+        FuncEvidence e = apis({"WinHttpReadData", "cJSON_Parse"}, 24, 2);
+        if (incomplete == 0) e.bodySampled = true;
+        if (incomplete == 1) e.evidenceTruncated = true;
+        if (incomplete == 2) e.instrCount = 193;
+        if (incomplete == 3) e.callCount = 17;
+        CHECK_EQ(GuessFromEvidence(e).name, "read_http_response");
+    }
+    for (const char* lookalike : {"cJSON_ParseFake", "my_json_loads", "jsonloads", "json_loadsW",
+             "WinHttpReadDataW", "Win_Http_Send_Request", "WinHttpSendRequestLogger",
+             "json_object_to_json_string_suffix", "curl_easy_perform_worker"}) {
+        CHECK(!GuessFromEvidence(apis({lookalike}, 80, 1)).guessed);
+    }
     {
         FuncEvidence e = apis({"InternetGetConnectedState"}, 4, 1);
         e.connectivityResultReturned = true; e.bodySampled = true;
@@ -677,6 +759,57 @@ int main() {
         g = GuessFromEvidence(e);
         CHECK(g.evidence.observations.size() == 32);
         CHECK(g.evidence.evidenceTruncated);
+    }
+
+    // ---- startup chain landmarks, DMA/Win32 APIs, module paths, source locations ----
+    {
+        FuncEvidence e; e.instrCount = 40;
+        e.startupLandmark = StartupLandmarkKind::NativeMain;
+        e.bodySampled = true;
+        const auto g = GuessFromEvidence(e);
+        CHECK(g.guessed);
+        CHECK_EQ(g.name, "main");
+        CHECK(g.evidence.confidence == NameConfidence::High);
+
+        e.startupLandmark = StartupLandmarkKind::RustMain;
+        CHECK_EQ(GuessFromEvidence(e).name, "rust_main");
+        e.startupLandmark = StartupLandmarkKind::RustLangStart;
+        CHECK_EQ(GuessFromEvidence(e).name, "rust_lang_start");
+        e.startupLandmark = StartupLandmarkKind::TlsCallback;
+        CHECK_EQ(GuessFromEvidence(e).name, "tls_callback");
+    }
+    CHECK_EQ(GuessFromEvidence(apis({"VMMDLL_MemReadEx"})).name, "dma_read_memory");
+    CHECK_EQ(GuessFromEvidence(apis({"LcWrite"})).name, "dma_write_memory");
+    CHECK_EQ(GuessFromEvidence(apis({"VMMDLL_PidGetFromName"})).name, "dma_find_process");
+    CHECK_EQ(GuessFromEvidence(apis({"VMMDLL_Initialize"})).name, "init_dma_vmm");
+    CHECK_EQ(GuessFromEvidence(apis({"VirtualQueryEx"})).name, "query_virtual_memory");
+    CHECK_EQ(GuessFromEvidence(apis({"DeviceIoControl"})).name, "device_io_control");
+    CHECK_EQ(GuessFromEvidence(apis({"MiniDumpWriteDump"})).name, "write_minidump");
+    {
+        FuncEvidence e; e.instrCount = 45;
+        e.strings = {"Option::unwrap", "usize::MAX"};
+        CHECK(!GuessFromEvidence(e).guessed); // stdlib/primitive panic fragments are not caller names
+
+        e.strings = {"cheatgear::pages::unreal::target_picker"};
+        const auto modGuess = GuessFromEvidence(e);
+        CHECK(modGuess.guessed);
+        CHECK_EQ(modGuess.name, "cheatgear_unreal_target_picker");
+        CHECK(modGuess.evidence.confidence == NameConfidence::Low);
+
+        e.strings.clear();
+        e.sourceLocations.push_back({"crates/corelib/src/plugin_manager.rs", 745, 9, 0x1000, 0x2000});
+        const auto locGuess = GuessFromEvidence(e);
+        CHECK(locGuess.guessed);
+        CHECK_EQ(locGuess.name, "corelib_plugin_manager_L745");
+        CHECK(locGuess.evidence.confidence == NameConfidence::Low);
+        CHECK(!locGuess.evidence.observations.empty());
+        CHECK(locGuess.evidence.observations.front().kind == NameEvidenceKind::SourceLocation);
+
+        e.sourceLocations = {{"C:\\Users\\build\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\tiny_http-0.12.0\\src\\request.rs", 438, 5, 0, 0}};
+        CHECK_EQ(GuessFromEvidence(e).name, "tiny_http_request_L438");
+
+        e.sourceLocations = {{"/rustc/12345/library/std/src/sync/once.rs", 149, 9, 0, 0}};
+        CHECK_EQ(GuessFromEvidence(e).name, "rust_std_sync_once_L149");
     }
 
     if (g_fail == 0) std::printf("function_namer_test: ALL PASS\n");

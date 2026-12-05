@@ -134,6 +134,156 @@ static void importTests() {
     {auto result=run();CHECK(result.retired&&result.readAttempts==0&&result.imports.empty());}
 }
 
+// Minimal PE32+ export image: named direct exports and forwarders. The export
+// directory spans 0x200..0x400 so forwarder strings at 0x240+ are inside it.
+struct FixtureExport { std::string name; uint32_t rva = 0; std::string forwarder; };
+static std::vector<uint8_t> exportModule(const std::vector<FixtureExport>& exports) {
+    std::vector<uint8_t> bytes(0x2000);
+    put<uint16_t>(bytes,0,0x5a4d); put<uint32_t>(bytes,60,0x80);
+    put<uint32_t>(bytes,0x80,0x4550); put<uint16_t>(bytes,0x98,0x20b);
+    put<uint32_t>(bytes,0x98+112,0x200); put<uint32_t>(bytes,0x98+116,0x200);
+    const auto count=static_cast<uint32_t>(exports.size());
+    put<uint32_t>(bytes,0x210,1); put<uint32_t>(bytes,0x214,count); put<uint32_t>(bytes,0x218,count);
+    put<uint32_t>(bytes,0x21c,0x400); put<uint32_t>(bytes,0x220,0x500); put<uint32_t>(bytes,0x224,0x580);
+    size_t forwarderText=0x240, nameText=0x600;
+    for(uint32_t i=0;i<count;++i) {
+        const auto& item=exports[i];
+        uint32_t target=item.rva;
+        if(!item.forwarder.empty()) {
+            target=static_cast<uint32_t>(forwarderText);
+            std::memcpy(bytes.data()+forwarderText,item.forwarder.c_str(),item.forwarder.size()+1);
+            forwarderText+=item.forwarder.size()+1;
+        }
+        put<uint32_t>(bytes,0x400+i*4,target);
+        put<uint32_t>(bytes,0x500+i*4,static_cast<uint32_t>(nameText)); put<uint16_t>(bytes,0x580+i*2,static_cast<uint16_t>(i));
+        std::memcpy(bytes.data()+nameText,item.name.c_str(),item.name.size()+1);
+        nameText+=item.name.size()+1;
+    }
+    return bytes;
+}
+
+static void forwarderAndStubTests() {
+    UnpackLimits limits; auto ledger=MakeUnpackStorageLedger(limits); std::atomic_bool cancel{false};
+    AdaptiveUnpackService projection;
+    UnpackCapturedSource source; source.identity=owner(); source.file=projection.captureFile(BinaryFile{});
+    source.imageRange={RuntimeVA{0},8192};
+    constexpr uint64_t k32=0x20000, nt=0x40000, kb=0x60000, stubs=0x900000;
+    struct Image { uint64_t base; std::vector<uint8_t> bytes; };
+    std::vector<Image> images{
+        {k32,exportModule({{"CreateFileA",0x1100,{}},{"HeapAlloc",0,"NTDLL.RtlAllocateHeap"},
+                           {"HeapFree",0,"NTDLL.RtlFreeHeap"},{"CloseHandle",0,"api-ms-win-core-handle-l1-1-0.CloseHandle"},
+                           {"LocalFree",0,"KERNELBASE.LocalFree"}})},
+        {nt,exportModule({{"RtlAllocateHeap",0x1000,{}},{"RtlFreeHeap",0x1010,{}},{"NtClose",0x1020,{}},{"RtlLocalFree",0x1030,{}}})},
+        {kb,exportModule({{"CloseHandle",0x1000,{}},{"LocalFree",0,"NTDLL.RtlLocalFree"}})},
+    };
+    std::vector<uint8_t> stubBytes(0x1000);
+    // jmp rel32 -> NTDLL!NtClose
+    stubBytes[0]=0xE9; put<int32_t>(stubBytes,1,static_cast<int32_t>(int64_t(nt+0x1020)-int64_t(stubs+5)));
+    // mov rax, imm64; jmp rax -> KERNEL32!CreateFileA
+    stubBytes[0x10]=0x48; stubBytes[0x11]=0xB8; put<uint64_t>(stubBytes,0x12,k32+0x1100); stubBytes[0x1a]=0xFF; stubBytes[0x1b]=0xE0;
+    // push lo; mov dword [rsp+4], hi; ret -> NTDLL!RtlFreeHeap
+    stubBytes[0x20]=0x68; put<uint32_t>(stubBytes,0x21,static_cast<uint32_t>(nt+0x1010));
+    stubBytes[0x25]=0xC7; stubBytes[0x26]=0x44; stubBytes[0x27]=0x24; stubBytes[0x28]=0x04;
+    put<uint32_t>(stubBytes,0x29,static_cast<uint32_t>((nt+0x1010)>>32)); stubBytes[0x2d]=0xC3;
+    // jmp [rip+disp] -> pointer at 0x100 -> NTDLL!RtlAllocateHeap
+    stubBytes[0x30]=0xFF; stubBytes[0x31]=0x25; put<int32_t>(stubBytes,0x32,0x100-0x36); put<uint64_t>(stubBytes,0x100,nt+0x1000);
+    // endbr64; nop; REX.W jmp [rip+disp] -> pointer at 0x108 -> NTDLL!NtClose
+    stubBytes[0x40]=0xF3; stubBytes[0x41]=0x0F; stubBytes[0x42]=0x1E; stubBytes[0x43]=0xFA; stubBytes[0x44]=0x90;
+    stubBytes[0x45]=0x48; stubBytes[0x46]=0xFF; stubBytes[0x47]=0x25; put<int32_t>(stubBytes,0x48,0x108-0x4C); put<uint64_t>(stubBytes,0x108,nt+0x1020);
+    // mov r10, imm64; jmp r10 -> KERNEL32!CreateFileA
+    stubBytes[0x50]=0x49; stubBytes[0x51]=0xBA; put<uint64_t>(stubBytes,0x52,k32+0x1100); stubBytes[0x5A]=0x41; stubBytes[0x5B]=0xFF; stubBytes[0x5C]=0xE2;
+    images.push_back({stubs,stubBytes});
+    std::vector<UnpackModule> modules{
+        {{source.identity.module.target,RuntimeVA{nt},0x2000,81},"ntdll.dll"},
+        {{source.identity.module.target,RuntimeVA{k32},0x2000,82},"KERNEL32.DLL"},
+        {{source.identity.module.target,RuntimeVA{kb},0x2000,83},"KERNELBASE.dll"},
+    };
+    bool mapCurrent=true;
+    Provider provider; auto native=provider.reader();
+    native.read=[&](auto,RuntimeVA at,std::span<uint8_t> out,bool) {
+        for(const auto& image:images) {
+            if(at.value()<image.base||at.value()-image.base>=image.bytes.size())continue;
+            const auto offset=static_cast<size_t>(at.value()-image.base);
+            const auto got=(std::min)(out.size(),image.bytes.size()-offset);
+            std::memcpy(out.data(),image.bytes.data()+offset,got);return got;
+        }
+        return size_t{0};
+    };
+    native.query=[&](auto) {
+        UnpackMemoryMap map; map.current=mapCurrent; map.complete=true;
+        for(uint64_t base:{nt,k32,kb}) { auto r=region(base,0x2000); r.imageBacked=true; map.regions.push_back(r); }
+        auto privateCode=region(stubs,0x1000); privateCode.privateMemory=true; map.regions.push_back(privateCode);
+        auto heap=region(0x700000,0x1000); heap.executable=false; heap.privateMemory=true; map.regions.push_back(heap);
+        return map;
+    };
+    DebugPauseIdentity pause{{11,12},1,2,3,0};
+    auto slots=[](UnpackSparseCapture& capture,std::initializer_list<uint64_t> values) {
+        capture.range={RuntimeVA{0},values.size()*8}; capture.bytes.resize(values.size()*8);
+        capture.observed={{0,capture.bytes.size()}};
+        size_t i=0; for(auto value:values) put<uint64_t>(capture.bytes,8*i++,value);
+    };
+    auto find=[](const UnpackImportRecovery& result,uint64_t slot)->const PeUnpackImport*{
+        for(const auto& value:result.imports) if(value.slotVA==slot) return &value;
+        return nullptr;
+    };
+    {
+        // A KERNEL32 descriptor whose slots resolve into NTDLL stays one run;
+        // a real NTDLL run with no common forwarding module stays NTDLL.
+        UnpackSparseCapture capture; slots(capture,{k32+0x1100,nt+0x1000,nt+0x1010,0,nt+0x1020,nt+0x1000,0,kb+0x1000,k32+0x1100,0,nt+0x1030,k32+0x1100});
+        auto result=RecoverUnpackImports(source,capture,modules,false,pause,native,limits,ledger,cancel);
+        CHECK(result.complete&&!result.retired&&!result.overloaded);
+        CHECK(result.forwarderAliases==5&&result.apiSetAliases==1&&result.unresolvedForwarders==0);
+        CHECK(result.imports.size()==9);
+        const auto* heapAlloc=find(result,8); const auto* heapFree=find(result,16);
+        CHECK(find(result,0)&&find(result,0)->dll=="KERNEL32.DLL"&&find(result,0)->name=="CreateFileA");
+        CHECK(heapAlloc&&heapAlloc->dll=="KERNEL32.DLL"&&heapAlloc->name=="HeapAlloc"&&heapAlloc->resolvedVA==nt+0x1000);
+        CHECK(heapFree&&heapFree->dll=="KERNEL32.DLL"&&heapFree->name=="HeapFree");
+        CHECK(find(result,32)&&find(result,32)->dll=="ntdll.dll"&&find(result,32)->name=="NtClose");
+        CHECK(find(result,40)&&find(result,40)->dll=="ntdll.dll"&&find(result,40)->name=="RtlAllocateHeap");
+        // API-set forwarder resolved through the unique direct CloseHandle host.
+        CHECK(find(result,56)&&find(result,56)->dll=="KERNEL32.DLL"&&find(result,56)->name=="CloseHandle");
+        // Chained KERNEL32 -> KERNELBASE -> NTDLL forwarder keeps the KERNEL32 identity.
+        CHECK(find(result,80)&&find(result,80)->dll=="KERNEL32.DLL"&&find(result,80)->name=="LocalFree");
+        CHECK(result.redirectedSlots==0&&result.stubReads==0);
+    }
+    {
+        // Redirection stubs in private executable memory resolve to exports;
+        // a non-executable heap pointer is never read as code.
+        UnpackSparseCapture capture; slots(capture,{stubs+0x10,stubs+0x30,stubs+0x20,0,stubs,nt+0x1020,0,0x700000,0x700008});
+        auto result=RecoverUnpackImports(source,capture,modules,false,pause,native,limits,ledger,cancel);
+        CHECK(result.complete&&!result.retired);
+        // Four emitted redirected slots; the jmp [rip] stub needs a second read.
+        CHECK(result.redirectedSlots==4&&result.stubReads==5&&!result.stubBudgetExhausted&&!result.stubMapUnavailable);
+        CHECK(find(result,0)&&find(result,0)->dll=="KERNEL32.DLL"&&find(result,0)->name=="CreateFileA"&&find(result,0)->resolvedVA==k32+0x1100);
+        CHECK(find(result,8)&&find(result,8)->name=="HeapAlloc"&&find(result,8)->resolvedVA==nt+0x1000);
+        CHECK(find(result,16)&&find(result,16)->name=="HeapFree");
+        CHECK(find(result,32)&&find(result,32)->dll=="ntdll.dll"&&find(result,32)->name=="NtClose");
+        CHECK(!find(result,56)&&!find(result,64));
+    }
+    {
+        // CET endbr64/nop + REX.W jmp [rip+disp] and r10 trampoline stubs resolve cleanly.
+        UnpackSparseCapture capture; slots(capture,{stubs+0x40,nt+0x1020,0,stubs+0x50,k32+0x1100,0});
+        auto result=RecoverUnpackImports(source,capture,modules,false,pause,native,limits,ledger,cancel);
+        CHECK(result.complete&&result.redirectedSlots==2&&result.imports.size()==4);
+        CHECK(find(result,0)&&find(result,0)->name=="NtClose");
+        CHECK(find(result,24)&&find(result,24)->name=="CreateFileA");
+    }
+    {
+        UnpackSparseCapture capture; slots(capture,{stubs+0x10,stubs+0x30,stubs+0x20});
+        UnpackLimits tight=limits; tight.stubReads=1;
+        auto bounded=RecoverUnpackImports(source,capture,modules,false,pause,native,tight,ledger,cancel);
+        CHECK(!bounded.overloaded&&bounded.stubBudgetExhausted&&bounded.stubReads==1&&!bounded.retired);
+        CHECK(bounded.imports.empty()); // one resolved slot alone is not an IAT run
+    }
+    {
+        UnpackSparseCapture capture; slots(capture,{stubs+0x10,stubs+0x30,stubs+0x20});
+        mapCurrent=false;
+        auto unmapped=RecoverUnpackImports(source,capture,modules,false,pause,native,limits,ledger,cancel);
+        CHECK(!unmapped.overloaded&&unmapped.stubMapUnavailable&&unmapped.redirectedSlots==0&&unmapped.stubReads==0);
+        mapCurrent=true;
+    }
+}
+
 static void serviceRebuildTests() {
     Provider provider; std::vector<uint8_t> image(0x3000);
     put<uint16_t>(image,0,0x5a4d);put<uint32_t>(image,60,0x80);put<uint32_t>(image,0x80,0x4550);
@@ -379,6 +529,7 @@ int main() {
         gate.release();closer.join();CHECK(closed);
     }
     importTests();
+    forwarderAndStubTests();
     serviceRebuildTests();
     std::printf("adaptive_unpack_test: %d failures\n", failures);
     return failures ? 1 : 0;

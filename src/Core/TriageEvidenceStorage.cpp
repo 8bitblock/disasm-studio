@@ -57,7 +57,7 @@ static_assert(FieldCount<ValueProvenanceHop>()==11,"update complete triage retai
 static_assert(FieldCount<AuthorizationPathInput>()==4,"update complete triage retained model for AuthorizationPathInput");
 static_assert(FieldCount<PersistentStateOperationInput>()==15,"update complete triage retained model for PersistentStateOperationInput");
 static_assert(FieldCount<AuthorizationDecisionInput>()==21,"update complete triage retained model for AuthorizationDecisionInput");
-static_assert(FieldCount<CrackmeTriageApiArgumentInput>()==11,"update complete triage retained model for CrackmeTriageApiArgumentInput");
+static_assert(FieldCount<CrackmeTriageApiArgumentInput>()==12,"update complete triage retained model for CrackmeTriageApiArgumentInput");
 static_assert(FieldCount<CrackmeTriageReplyDecisionInput>()==26,"update complete triage retained model for CrackmeTriageReplyDecisionInput");
 static_assert(FieldCount<CrackmeTriageApiCallInput>()==36,"update complete triage retained model for CrackmeTriageApiCallInput");
 static_assert(FieldCount<TriageScalarCallEvidence>()==5,"update complete triage retained model for TriageScalarCallEvidence");

@@ -1335,6 +1335,145 @@ int main(int argc, char** argv) {
         CHECK(!names[0].guessed);
     }
 
+    // HTTP/JSON naming consumes the actual bounded collector, with source
+    // observations retained. Unreachable imports and adjacent functions must
+    // not donate a JSON operation to an HTTP worker.
+    {
+        const uint64_t worker = base + 0xc00;
+        const uint64_t readSlot = base + 0xe00, parseSlot = base + 0xe08;
+        const uint64_t sendSlot = base + 0xe10, printSlot = base + 0xe18;
+        const auto protocolImport = [&](uint64_t address) -> std::string {
+            if (address == readSlot) return "winhttp.dll!__imp__WinHttpReadData@16";
+            if (address == parseSlot) return "cjson.dll!__imp__cJSON_Parse@4";
+            if (address == sendSlot) return "WINHTTP.WinHttpSendRequest";
+            if (address == printSlot) return "cJSON.cJSON_PrintUnformatted";
+            return {};
+        };
+        dis.bodies[worker] = {callMem(worker, readSlot), callMem(worker + 1, parseSlot), ret(worker + 2)};
+        std::vector<NamerInput> inputs = {{worker, 8, false, "sub_100C00"}};
+        FunctionNamer namer;
+        auto names = namer.name(bin, dis, inputs, 0, protocolImport, {});
+        CHECK_EQ(names[0].name, "parse_json_http_response_candidate");
+        CHECK(names[0].evidence.confidence == NameConfidence::Low);
+        CHECK(names[0].evidence.observations.size() >= 2);
+        if (names[0].evidence.observations.size() >= 2) {
+            CHECK(names[0].evidence.observations[0].instructionVAValid);
+            CHECK(names[0].evidence.observations[0].instructionVA == worker);
+            CHECK(names[0].evidence.observations[1].instructionVA == worker + 1);
+        }
+        inputs[0].ownershipIncomplete = true;
+        names = namer.name(bin, dis, inputs, 0, protocolImport, {});
+        CHECK_EQ(names[0].name, "read_http_response");
+        CHECK(names[0].evidence.bodySampled);
+        inputs[0].ownershipIncomplete = false;
+        inputs[0].name = "AnalystReplyParser";
+        names = namer.name(bin, dis, inputs, 0, protocolImport, {});
+        CHECK_EQ(names[0].name, "AnalystReplyParser"); CHECK(!names[0].guessed);
+        inputs[0].name = "sub_100C00";
+
+        dis.bodies[worker] = {callMem(worker, readSlot), ret(worker + 1),
+                             callMem(worker + 2, parseSlot), ret(worker + 3)};
+        names = namer.name(bin, dis, inputs, 0, protocolImport, {});
+        CHECK_EQ(names[0].name, "read_http_response");
+
+        dis.bodies[worker] = {callMem(worker, readSlot), callMem(worker + 1, parseSlot), ret(worker + 2)};
+        dis.bodies[worker + 1] = {callMem(worker + 1, parseSlot), ret(worker + 2)};
+        inputs.push_back({worker + 1, 4, false, "sub_100C01"});
+        names = namer.name(bin, dis, inputs, 0, protocolImport, {});
+        CHECK_EQ(names[0].name, "read_http_response");
+        CHECK(names[0].evidence.bodySampled);
+        CHECK_EQ(names[1].name, "parse_json");
+        inputs.resize(1);
+
+        dis.bodies[worker] = {callMem(worker, printSlot), callMem(worker + 1, sendSlot), ret(worker + 2)};
+        names = namer.name(bin, dis, inputs, 0, protocolImport, {});
+        CHECK_EQ(names[0].name, "send_json_http_request_candidate");
+        // This classifier is evidence-only: cancellation never publishes the
+        // partly collected protocol name into a replacement analysis owner.
+        names = namer.name(bin, dis, inputs, 0, protocolImport, {}, [] { return true; });
+        CHECK(names.empty()); CHECK(namer.guessedCount() == 0);
+    }
+
+    // Source-location descriptors in non-executable data, paired slice-length
+    // clamping on concatenated Rust strings, and binary-wide specificity ranking
+    // (rare workspace site beats repeatedly inlined helper location).
+    {
+        std::vector<uint8_t> peBytes(0x3000, 0);
+        auto put16 = [&](size_t off, uint16_t v) { std::memcpy(peBytes.data() + off, &v, 2); };
+        auto put32 = [&](size_t off, uint32_t v) { std::memcpy(peBytes.data() + off, &v, 4); };
+        auto put64 = [&](size_t off, uint64_t v) { std::memcpy(peBytes.data() + off, &v, 8); };
+        put16(0, 0x5A4D);
+        put32(0x3C, 0x80);
+        put32(0x80, 0x00004550u);
+        put16(0x84, 0x8664u);
+        put16(0x86, 2);
+        put16(0x94, 0xF0);
+        put16(0x96, 0x22);
+        put16(0x98, 0x20Bu);
+        put32(0x98 + 16, 0x1000u);
+        put64(0x98 + 24, 0x140000000ull);
+        put32(0x98 + 32, 0x1000u);
+        put32(0x98 + 36, 0x200u);
+        put32(0x98 + 56, 0x3000u);
+        put32(0x98 + 60, 0x400u);
+        put32(0x98 + 108, 16u);
+        std::memcpy(peBytes.data() + 0x188, ".text", 5);
+        put32(0x188 + 8, 0x1000u); put32(0x188 + 12, 0x1000u);
+        put32(0x188 + 16, 0x1000u); put32(0x188 + 20, 0x1000u);
+        put32(0x188 + 36, 0x60000020u);
+        std::memcpy(peBytes.data() + 0x188 + 40, ".rdata", 6);
+        put32(0x188 + 40 + 8, 0x1000u); put32(0x188 + 40 + 12, 0x2000u);
+        put32(0x188 + 40 + 16, 0x1000u); put32(0x188 + 40 + 20, 0x2000u);
+        put32(0x188 + 40 + 36, 0x40000040u);
+
+        const std::string commonPath = "crates/ui/gui/src/page.rs";
+        const std::string specificPath = "crates/ui/gui/src/router.rs";
+        const std::string concatBlob = "cheatgear::pages::unreal::target_pickercrates/ui/gui/src/page.rs";
+        std::memcpy(peBytes.data() + 0x2000, commonPath.data(), commonPath.size());
+        std::memcpy(peBytes.data() + 0x2040, specificPath.data(), specificPath.size());
+        std::memcpy(peBytes.data() + 0x2080, concatBlob.data(), concatBlob.size());
+        // Location 1 at 0x140002100 -> page.rs:48:9
+        put64(0x2100, 0x140002000ull); put64(0x2108, commonPath.size());
+        put32(0x2110, 48u); put32(0x2114, 9u);
+        // Location 2 at 0x140002120 -> router.rs:157:13
+        put64(0x2120, 0x140002040ull); put64(0x2128, specificPath.size());
+        put32(0x2130, 157u); put32(0x2134, 13u);
+
+        BinaryFile rustPe;
+        CHECK(rustPe.loadFromMemory(peBytes, 0x140000000ull, "rust_loc_fixture.exe"));
+        ScriptDisasm rdis;
+        const uint64_t fnA = 0x140001020ull, fnB = 0x140001060ull, fnC = 0x1400010A0ull, fnD = 0x1400010E0ull;
+        rdis.bodies[fnA] = {dataRef(fnA, 0x140002100ull), ret(fnA + 1)};
+        rdis.bodies[fnB] = {dataRef(fnB, 0x140002100ull), ret(fnB + 1)};
+        // fnC references both the common inlined page.rs:48 location AND router.rs:157.
+        rdis.bodies[fnC] = {dataRef(fnC, 0x140002100ull), dataRef(fnC + 1, 0x140002120ull), ret(fnC + 2)};
+        // fnD loads concatenated &str at 0x140002080 paired with immediate slice len 39.
+        Instruction movLen = op(fnD + 1, "mov", "edx, 39");
+        TypedOperand dstReg{}; dstReg.kind = OperandKind::Register; dstReg.registerName = "edx"; dstReg.access = OperandAccess::Write; dstReg.widthBits = 32;
+        TypedOperand srcImm{}; srcImm.kind = OperandKind::Immediate; srcImm.immediate = 39; srcImm.access = OperandAccess::Read; srcImm.widthBits = 32;
+        movLen.typedOperands = {dstReg, srcImm};
+        rdis.bodies[fnD] = {dataRef(fnD, 0x140002080ull), movLen, ret(fnD + 2)};
+
+        std::vector<NamerInput> rfuncs = {
+            {fnA, 16, false, "sub_140001020"},
+            {fnB, 16, false, "sub_140001060"},
+            {fnC, 16, false, "sub_1400010A0"},
+            {fnD, 16, false, "sub_1400010E0"},
+        };
+        FunctionNamer rnamer;
+        const auto rnames = rnamer.name(rustPe, rdis, rfuncs, 0, false, false, {},
+            [&](uint64_t va) -> std::string {
+                return va == 0x140002080ull ? concatBlob : std::string();
+            });
+        CHECK(rnames.size() == 4);
+        if (rnames.size() == 4) {
+            CHECK_EQ(rnames[0].name, "gui_page_L48");
+            CHECK_EQ(rnames[1].name, "gui_page_L48_1");
+            CHECK_EQ(rnames[2].name, "gui_router_L157");
+            CHECK_EQ(rnames[3].name, "cheatgear_unreal_target_picker");
+        }
+    }
+
     const bool benchmark = argc > 1 && std::string(argv[1]) == "--benchmark";
     checkLargeNamingBatches(benchmark ? 16384 : 1024, benchmark);
 

@@ -13,8 +13,8 @@ int failures = 0;
 }
 
 int main() {
-    CHECK(kAnalysisSchemaVersion == 11,
-          "consolidated typed decompiler, state naming and annotations use analysis schema version 11");
+    CHECK(kAnalysisSchemaVersion == 13,
+          "data-prioritized string scan and startup/module/location naming retire earlier derived analysis with schema version 13");
     // Patch history order is semantic: later overlapping writes win. The digest
     // must distinguish the same records in the opposite application order.
     PjPatch first{ 0x1000, { 0x10, 0x11 }, { 0xA0, 0xA1 } };

@@ -8,11 +8,58 @@
 #include "../Ui/Widgets.h"
 #include "../Ui/Splitter.h"
 #include "imgui.h"
+#include "../Core/ArtifactWrite.h"
+#include "../Core/PayloadCarve.h"
 #include <algorithm>
 #include <cctype>
 #include <exception>
+#include <filesystem>
+#include <windows.h>
+#include <commdlg.h>
 
 namespace ds {
+
+namespace {
+bool payloadSaveDialog(const std::string& sourcePath, const EmbeddedPayload& payload,
+                       std::filesystem::path& destination) {
+    const std::filesystem::path source(std::u8string(reinterpret_cast<const char8_t*>(sourcePath.data()), sourcePath.size()));
+    char suffix[64];
+    std::snprintf(suffix, sizeof(suffix), ".payload-%llx%s", static_cast<unsigned long long>(payload.offset),
+                  payload.isDll ? ".dll" : ".exe");
+    const std::wstring name = source.filename().wstring() + std::filesystem::path(suffix).wstring();
+    const std::wstring directory = source.parent_path().wstring();
+    std::vector<wchar_t> file(32768, L'\0');
+    wcsncpy_s(file.data(), file.size(), name.c_str(), _TRUNCATE);
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = GetActiveWindow();
+    dialog.lpstrFilter = L"Portable executable\0*.exe;*.dll;*.bin\0All files\0*.*\0";
+    dialog.lpstrFile = file.data();
+    dialog.nMaxFile = static_cast<DWORD>(file.size());
+    dialog.lpstrInitialDir = directory.empty() ? nullptr : directory.c_str();
+    dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
+    if (!GetSaveFileNameW(&dialog)) return false;
+    destination = std::filesystem::path(file.data());
+    return true;
+}
+} // namespace
+
+void BinaryTechTab::savePayload(AppContext& ctx, const EmbeddedPayload& payload) {
+    const BinaryFile& binary = ctx.staticBinary();
+    auto bytes = binary.ownedBytes();
+    if (!bytes) { ui::Toast(ui::ToastKind::Error, "The image bytes are unavailable."); return; }
+    std::filesystem::path destination;
+    if (!payloadSaveDialog(binary.path(), payload, destination)) return;
+    std::string message;
+    const bool queued = ctx.queueArtifactWrite([bytes, payload, destination] {
+        ArtifactWriteResult result;
+        result.path = destination;
+        std::vector<uint8_t> decoded;
+        if (!ExtractEmbeddedPayload(*bytes, payload, decoded, 512u << 20, result.error)) return result;
+        return WriteArtifactBytes(destination, decoded);
+    }, message);
+    ui::Toast(queued ? ui::ToastKind::Info : ui::ToastKind::Error, message);
+}
 
 static DocumentResultIdentity currentTechIdentity(const AppContext& ctx) {
     const BinaryFile& binary = ctx.staticBinary();
@@ -367,6 +414,19 @@ void BinaryTechTab::render(AppContext& ctx) {
             ui::SameLineIfFits(ImGui::CalcTextSize("Open network trail").x + ImGui::GetStyle().FramePadding.x * 2);
             if (ImGui::SmallButton("Open network trail"))
                 ctx.openCrackmeTriage(TriageWorkspaceView::NetworkTrail);
+        }
+        if (c.payload) {
+            ui::KeyValueRow("File offset", "0x%llX", static_cast<unsigned long long>(c.payload->offset));
+            // The decode re-runs on the artifact worker over the document's
+            // immutable byte snapshot; a result from another image is refused.
+            const bool current = owner_ && SameDocumentResultImage(owner_, currentIdentity);
+            ImGui::BeginDisabled(!current || ctx.artifactWrites.pending());
+            if (ImGui::SmallButton("Save decoded payload...")) savePayload(ctx, *c.payload);
+            ImGui::EndDisabled();
+            if (!c.payload->complete) {
+                ImGui::SameLine();
+                ImGui::TextColored(theme::col::warn(), "truncated: only the decodable prefix is saved");
+            }
         }
         ui::PanelHeader("Evidence", c.analyzer.empty() ? nullptr : c.analyzer.c_str());
         ImGui::TextWrapped("%s", c.detail.c_str());

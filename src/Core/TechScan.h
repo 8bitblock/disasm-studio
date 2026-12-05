@@ -7,8 +7,12 @@
 // stub, AES S-box, SHA-256 constants). Pure logic over BinaryFile so it is
 // unit-testable; the Binary Tech tab renders the result.
 //
+#include "PackerDetect.h"
+#include "PayloadCarve.h"
+
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -31,7 +35,19 @@ struct Capability {
     std::vector<uint64_t> addresses;
     size_t                hitCount = 0;
     bool                  addressValid = false;
+    // Category "payload": the validated decode descriptor, so the payload can
+    // be re-decoded from the same image bytes and saved for analysis.
+    std::shared_ptr<const EmbeddedPayload> payload;
 };
+
+// Convert a packer triage report into Binary Tech capabilities: identified
+// families ("UPX packer"), an unidentified packed/suspicious verdict, and each
+// static tail-jump OEP hint (category "unpack", addressed at the jump site).
+std::vector<Capability> PackerCapabilities(const PackerReport& packer);
+
+// Convert carved embedded-PE payloads (category "payload"). File-only hits
+// (overlay) keep addressValid false rather than inventing a VA.
+std::vector<Capability> PayloadCapabilities(const BinaryFile& bin, const PayloadScanResult& payloads);
 
 // Detect capabilities in the loaded image. Returns an empty list for a clean /
 // trivial binary (no fabricated results). Sorted by descending confidence.

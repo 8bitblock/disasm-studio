@@ -39,7 +39,7 @@ Read only the sections needed for the change. [Task routes](../SOURCE_MAP.md) id
   `ListingTopologyController` separately owns descriptor/index publication, page retention, prefix/root
   authority, regions, targets and viewport anchors. UI adapters expose current facts through bounded
   callbacks and const views. Replacement prepares its index/roots before publication. Retained limits
-  are 1,048,576 descriptors, 65,536 checkpoints, 262,144 targets, 256 MiB topology, 96 decoded pages,
+  are 2,097,152 descriptors, 262,144 checkpoints, 262,144 targets, 512 MiB topology, 96 decoded pages,
   16 MiB per page and 64 MiB decoded cache, charging nested capacities and node allowances.
   Prefix requests carry exact owner, request ID, layout/topology generation and code-only read span;
   success/failure cannot retire another request. Read spans participate in worker cache identity and
@@ -69,6 +69,8 @@ Read only the sections needed for the change. [Task routes](../SOURCE_MAP.md) id
   Arithmetic, including the delivery envelope, saturates on overflow; saturated or oversized
   results cannot displace a valid cache entry. This does not bound temporary worker storage or RSS.
 ### Triage evidence owners
+
+  See [HTTP/JSON evidence](http-json-triage.md) for payload and transport safeguards.
 
   `TriageImageEvidence` owns image candidates; `TriageFunctionEvidence` owns graphs,
   annotations and calls. Immutable source/producer/row identities pin prerequisites and

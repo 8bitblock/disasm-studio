@@ -1,9 +1,10 @@
 #pragma once
 //
 // StaticUnpack.h
-// Bounded, dependency-light static recovery of packed PE payloads.  The
-// primary strategy recognises the VMProtect-style PACKER_INFO layout used by
-// its loader: one {SrcRVA,DstRVA} LZMA-properties record followed by one
+// Bounded, dependency-light static recovery of packed PE payloads.  The UPX
+// strategy restores UPX-packed PE images exactly from their checksummed
+// metadata (Core/UpxUnpack). The PACKER_INFO strategy recognises the
+// VMProtect-style layout used by its loader: one {SrcRVA,DstRVA} LZMA-properties record followed by one
 // record for each virtual-only non-BSS destination section.  A conservative
 // LZMA-alone fallback and explicit/manual stored blocks are also supported.
 //
@@ -31,7 +32,11 @@ enum class StaticUnpackStrategy : uint8_t {
     Auto = 0,
     VmprotectPackerInfo,
     EmbeddedLzmaAlone,
-    ManualBlocks
+    ManualBlocks,
+    // UPX win32/win64 PE: checksummed pack header, NRV2B/D/E or LZMA, filters,
+    // and the original header/imports/relocations/exports/resources restored
+    // as `upx -d` does (Core/UpxUnpack). Appended to keep stored enum values.
+    Upx
 };
 
 enum class StaticUnpackCodec : uint8_t { Lzma1 = 0, Stored };
@@ -130,6 +135,12 @@ struct StaticUnpackOptions {
     // If a complete standalone PE is decoded, its own preferred image base is
     // authoritative instead; the outer packed image base is never reused.
     bool hasOep = false;
+    // Auto Unpack: when no explicit OEP is given and entry-candidate recovery
+    // returns exactly one supported, unambiguous, non-truncated candidate inside
+    // an executable decoded section, apply it as the OEP in the same pass so the
+    // reconstructed image already points at the recovered original entry. Entry
+    // validation still does not verify runtime startup.
+    bool autoApplyRecoveredOep = false;
 };
 
 struct StaticUnpackProgress {
@@ -171,6 +182,13 @@ struct StaticUnpackResult {
 
 using StaticUnpackCancelFn = std::function<bool()>;
 using StaticUnpackProgressFn = std::function<void(const StaticUnpackProgress&)>;
+
+// Raw LZMA1 stream with explicit literal/position parameters and no
+// LZMA-alone header, decoded to exactly expectedSize bytes using the bounded
+// in-tree decoder. Shared with UPX static recovery (Core/UpxUnpack).
+bool DecodeRawLzma1(const uint8_t* input, size_t inputSize, unsigned lc, unsigned lp, unsigned pb,
+                    size_t expectedSize, std::vector<uint8_t>& output, std::string& error,
+                    const StaticUnpackCancelFn& cancelled = {});
 
 // Probe only; does no decompression.  All searches and result vectors obey the
 // supplied caps.  The cancellation callback is checked during large scans.

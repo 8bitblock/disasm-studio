@@ -62,6 +62,11 @@ enum class NetworkArtifactKind : uint8_t {
     Failure,
     ReplyMarker,
     Algorithm,
+    JsonPayload,
+    JsonRequestBody,
+    HttpMethod,
+    HttpRequest,
+    HttpResponse,
 };
 
 // What the bounded function annotation pass observed the caller doing with a
@@ -173,6 +178,7 @@ struct CrackmeTriageApiArgumentInput {
     bool fileOffsetValid = false;
     CrackmeLiteralEncoding encoding = CrackmeLiteralEncoding::Ascii;
     bool encodingValid = false;
+    bool literalTruncated = false;
 };
 
 enum class NetworkReplyDecisionKind : uint8_t {

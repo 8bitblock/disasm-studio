@@ -90,6 +90,8 @@
     <DsRuntimeSource Include="src\Core\SignatureScanService.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\SignatureScanNative.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\TechScan.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PackerDetect.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\PayloadCarve.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\ResourceDecode.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\JavaScan.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\Inflate.cpp" Component="Foundation" />
@@ -136,6 +138,7 @@
     <DsRuntimeSource Include="src\Core\AdaptiveUnpackImports.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\AdaptiveUnpackService.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\StaticUnpack.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\UpxUnpack.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\PassiveDump.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\AntiDebug.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\LivePseudocodeController.cpp" Component="WindowsServices" />

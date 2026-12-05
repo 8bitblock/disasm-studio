@@ -619,6 +619,508 @@ private:
     std::string topLabel_;
 };
 
+static DemangleResult demangleRustLegacy(std::string_view raw) {
+    DemangleResult unchanged;
+    unchanged.text.assign(raw);
+    unchanged.label = unchanged.text;
+
+    std::string_view s = raw;
+    bool importThunk = false;
+    if (s.starts_with("__imp_")) { s.remove_prefix(6); importThunk = true; }
+    if (!s.starts_with("_ZN") || s.size() < 24) return unchanged;
+
+    size_t pos = 3;
+    std::vector<std::string_view> rawParts;
+    while (pos < s.size() && s[pos] != 'E') {
+        if (!std::isdigit((unsigned char)s[pos]) || rawParts.size() >= kMaxComponents)
+            return unchanged;
+        size_t len = 0;
+        const size_t digits = pos;
+        while (pos < s.size() && std::isdigit((unsigned char)s[pos])) {
+            const unsigned d = (unsigned)(s[pos++] - '0');
+            if (len > (kMaxInput - d) / 10) return unchanged;
+            len = len * 10 + d;
+        }
+        if (pos == digits || !len || len > s.size() - pos) return unchanged;
+        rawParts.push_back(s.substr(pos, len));
+        pos += len;
+    }
+    if (pos >= s.size() || s[pos] != 'E' || rawParts.size() < 2) return unchanged;
+    ++pos;
+
+    std::string_view suffix;
+    if (pos < s.size()) {
+        suffix = s.substr(pos);
+        if (suffix[0] != '.' && suffix[0] != '@') return unchanged;
+    }
+
+    // Rust legacy symbols always end with a 17-byte `h<16-hex-digits>` hash component.
+    const std::string_view hashPart = rawParts.back();
+    if (hashPart.size() != 17 || hashPart[0] != 'h') return unchanged;
+    for (size_t i = 1; i < 17; ++i)
+        if (!std::isxdigit((unsigned char)hashPart[i])) return unchanged;
+    rawParts.pop_back();
+
+    std::vector<std::string> decoded;
+    decoded.reserve(rawParts.size());
+    for (std::string_view part : rawParts) {
+        if (part.starts_with("_$")) part.remove_prefix(1);
+        std::string out;
+        out.reserve(part.size());
+        for (size_t i = 0; i < part.size();) {
+            if (part.substr(i).starts_with("..")) {
+                out += "::";
+                i += 2;
+            } else if (part[i] == '$') {
+                const size_t end = part.find('$', i + 1);
+                if (end == std::string_view::npos) { out.push_back(part[i++]); continue; }
+                const std::string_view esc = part.substr(i + 1, end - i - 1);
+                if (esc == "LT") out.push_back('<');
+                else if (esc == "GT") out.push_back('>');
+                else if (esc == "LP") out.push_back('(');
+                else if (esc == "RP") out.push_back(')');
+                else if (esc == "C") out.push_back(',');
+                else if (esc == "SP") out.push_back('@');
+                else if (esc == "BP") out.push_back('*');
+                else if (esc == "RF") out.push_back('&');
+                else if (esc.size() >= 2 && esc[0] == 'u' && esc.size() <= 7) {
+                    uint32_t cp = 0;
+                    bool hexOk = true;
+                    for (size_t k = 1; k < esc.size(); ++k) {
+                        const unsigned char c = (unsigned char)esc[k];
+                        if (!std::isxdigit(c)) { hexOk = false; break; }
+                        const uint32_t d = std::isdigit(c) ? (c - '0')
+                                         : (std::tolower(c) - 'a' + 10);
+                        cp = (cp << 4) | d;
+                    }
+                    if (hexOk && cp >= 0x20 && cp <= 0x7E) out.push_back((char)cp);
+                    else out.append(part.substr(i, end - i + 1));
+                } else {
+                    out.append(part.substr(i, end - i + 1));
+                }
+                i = end + 1;
+            } else {
+                out.push_back(part[i++]);
+            }
+            if (out.size() > kMaxOutput) return unchanged;
+        }
+        decoded.push_back(std::move(out));
+    }
+
+    std::string full = join(decoded, "::");
+    if (full.empty() || full.size() > kMaxOutput) return unchanged;
+    std::string label = full;
+    if (!suffix.empty()) {
+        if (full.size() + 1 + suffix.size() > kMaxOutput) return unchanged;
+        full.push_back(' ');
+        full.append(suffix);
+        label.push_back(' ');
+        label.append(suffix);
+    }
+    if (importThunk) {
+        full = "import thunk for " + full;
+        label = "import thunk for " + label;
+    }
+
+    DemangleResult r;
+    r.text = std::move(full);
+    r.label = std::move(label);
+    r.scheme = DemangleScheme::Rust;
+    r.complete = true;
+    return r;
+}
+
+class RustV0Parser {
+public:
+    explicit RustV0Parser(std::string_view raw) : raw_(raw) {}
+
+    DemangleResult run() {
+        DemangleResult unchanged;
+        unchanged.text.assign(raw_);
+        unchanged.label = unchanged.text;
+
+        std::string_view s = raw_;
+        bool importThunk = false;
+        if (s.starts_with("__imp_")) { s.remove_prefix(6); importThunk = true; }
+        if (!s.starts_with("_R") || s.size() < 4) return unchanged;
+        s_ = s.substr(2); // backref offsets are zero-based after "_R"
+        // RFC 2603 reserves a leading decimal version digit after _R for future versions.
+        if (std::isdigit((unsigned char)peek())) return unchanged;
+
+        std::string path;
+        if (!parsePath(path, false) || path.empty() || path.size() > kMaxOutput)
+            return unchanged;
+
+        // Optional instantiating crate path.
+        if (!atEnd() && peek() != '.' && peek() != '@') {
+            std::string cratePath;
+            if (!parsePath(cratePath, false)) return unchanged;
+        }
+
+        std::string_view suffix;
+        if (!atEnd()) {
+            suffix = s_.substr(pos_);
+            if (suffix[0] != '.' && suffix[0] != '@') return unchanged;
+        }
+
+        std::string label = path;
+        if (!suffix.empty()) {
+            if (path.size() + 1 + suffix.size() > kMaxOutput) return unchanged;
+            path.push_back(' ');
+            path.append(suffix);
+            label.push_back(' ');
+            label.append(suffix);
+        }
+        if (importThunk) {
+            path = "import thunk for " + path;
+            label = "import thunk for " + label;
+        }
+
+        DemangleResult r;
+        r.text = std::move(path);
+        r.label = std::move(label);
+        r.scheme = DemangleScheme::Rust;
+        r.complete = true;
+        return r;
+    }
+
+private:
+    struct DepthGuard {
+        RustV0Parser& p;
+        bool ok = false;
+        explicit DepthGuard(RustV0Parser& parser) : p(parser) {
+            if (p.depth_ < kMaxDepth) { ++p.depth_; ok = true; }
+        }
+        ~DepthGuard() { if (ok) --p.depth_; }
+    };
+
+    bool atEnd() const { return pos_ >= s_.size(); }
+    char peek(size_t n = 0) const { return pos_ + n < s_.size() ? s_[pos_ + n] : '\0'; }
+    bool take(char c) { if (peek() != c) return false; ++pos_; return true; }
+
+    bool parseBase62(uint64_t& out) {
+        if (take('_')) { out = 0; return true; }
+        uint64_t val = 0;
+        const size_t start = pos_;
+        while (!atEnd() && s_[pos_] != '_') {
+            const unsigned char c = (unsigned char)s_[pos_++];
+            uint64_t d = 0;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'Z') d = c - 'A' + 36;
+            else return false;
+            if (val > (UINT64_MAX - d) / 62) return false;
+            val = val * 62 + d;
+        }
+        if (pos_ == start || !take('_') || val == UINT64_MAX) return false;
+        out = val + 1;
+        return true;
+    }
+
+    bool skipOptionalDisambiguator(uint64_t* out = nullptr) {
+        if (out) *out = 0;
+        if (!take('s')) return true;
+        uint64_t v = 0;
+        if (!parseBase62(v)) return false;
+        if (out) *out = v;
+        return true;
+    }
+
+    bool parseIdentifier(std::string& out) {
+        const bool punycode = take('u');
+        if (!std::isdigit((unsigned char)peek())) return false;
+        size_t len = 0;
+        const size_t digits = pos_;
+        if (peek() == '0') {
+            ++pos_;
+            if (std::isdigit((unsigned char)peek())) return false;
+        } else {
+            while (std::isdigit((unsigned char)peek())) {
+                const unsigned d = (unsigned)(s_[pos_++] - '0');
+                if (len > (kMaxInput - d) / 10) return false;
+                len = len * 10 + d;
+            }
+        }
+        if (pos_ == digits) return false;
+        take('_'); // optional separator before digits/underscore-prefixed bytes
+        if (len > s_.size() - pos_) return false;
+        const std::string_view bytes = s_.substr(pos_, len);
+        pos_ += len;
+        for (unsigned char c : bytes)
+            if (c < 0x20 || c == 0x7F) return false;
+        (void)punycode;
+        out.assign(bytes);
+        return out.size() <= kMaxOutput;
+    }
+
+    template <typename ParseFn>
+    bool parseBackref(size_t itemStart, std::string& out, ParseFn&& fn) {
+        uint64_t target = 0;
+        if (!parseBase62(target) || target >= itemStart) return false;
+        const size_t saved = pos_;
+        pos_ = static_cast<size_t>(target);
+        const bool ok = fn(out);
+        pos_ = saved;
+        return ok;
+    }
+
+    bool parsePath(std::string& out, bool inType) {
+        DepthGuard guard(*this);
+        if (!guard.ok || atEnd()) return false;
+        const size_t start = pos_;
+        const char tag = s_[pos_++];
+        switch (tag) {
+        case 'C': {
+            if (!skipOptionalDisambiguator()) return false;
+            return parseIdentifier(out) && !out.empty();
+        }
+        case 'M': {
+            if (!skipOptionalDisambiguator()) return false;
+            std::string implPath;
+            if (!parsePath(implPath, false)) return false;
+            return parseType(out);
+        }
+        case 'X': {
+            if (!skipOptionalDisambiguator()) return false;
+            std::string implPath, selfType, traitPath;
+            if (!parsePath(implPath, false) || !parseType(selfType) || !parsePath(traitPath, true))
+                return false;
+            out = "<" + selfType + " as " + traitPath + ">";
+            return out.size() <= kMaxOutput;
+        }
+        case 'Y': {
+            std::string selfType, traitPath;
+            if (!parseType(selfType) || !parsePath(traitPath, true)) return false;
+            out = "<" + selfType + " as " + traitPath + ">";
+            return out.size() <= kMaxOutput;
+        }
+        case 'N': {
+            if (atEnd()) return false;
+            const char ns = s_[pos_++];
+            if (!std::isalnum((unsigned char)ns)) return false;
+            std::string parent, ident;
+            uint64_t disambig = 0;
+            const bool hadDisambig = peek() == 's';
+            if (!parsePath(parent, inType) || !skipOptionalDisambiguator(&disambig) ||
+                !parseIdentifier(ident))
+                return false;
+            if (ns == 'C') {
+                std::string closure = "{closure";
+                if (!ident.empty()) closure += ":" + ident;
+                else if (hadDisambig) closure += "#" + std::to_string(disambig);
+                closure += "}";
+                out = parent + "::" + closure;
+            } else if (ns == 'S') {
+                out = parent + "::{shim:" + ident + "}";
+            } else if (!ident.empty()) {
+                out = parent + "::" + ident;
+            } else {
+                out = std::move(parent);
+            }
+            return out.size() <= kMaxOutput;
+        }
+        case 'I': {
+            std::string base;
+            if (!parsePath(base, inType)) return false;
+            std::vector<std::string> args;
+            while (!atEnd() && peek() != 'E') {
+                if (args.size() >= kMaxComponents) return false;
+                std::string arg;
+                if (!parseGenericArg(arg)) return false;
+                if (!arg.empty()) args.push_back(std::move(arg));
+            }
+            if (!take('E')) return false;
+            if (args.empty()) { out = std::move(base); return true; }
+            const std::string joined = join(args, ", ");
+            if (joined.empty()) return false;
+            out = base + (inType ? "<" : "::<") + joined + ">";
+            return out.size() <= kMaxOutput;
+        }
+        case 'B':
+            return parseBackref(start, out, [&](std::string& v) { return parsePath(v, inType); });
+        default:
+            return false;
+        }
+    }
+
+    bool parseLifetime(std::string& out) {
+        if (!take('L')) return false;
+        uint64_t idx = 0;
+        if (!parseBase62(idx)) return false;
+        out = idx == 0 ? std::string("'_") : std::string("'");
+        if (idx > 0) out.push_back((char)('a' + (idx - 1) % 26));
+        return true;
+    }
+
+    bool parseGenericArg(std::string& out) {
+        DepthGuard guard(*this);
+        if (!guard.ok || atEnd()) return false;
+        if (peek() == 'L') {
+            std::string lt;
+            if (!parseLifetime(lt)) return false;
+            out = (lt == "'_") ? std::string() : lt;
+            return true;
+        }
+        if (take('K')) return parseConst(out);
+        return parseType(out);
+    }
+
+    bool parseConst(std::string& out) {
+        DepthGuard guard(*this);
+        if (!guard.ok || atEnd()) return false;
+        const size_t start = pos_;
+        if (take('p')) { out = "_"; return true; }
+        if (take('B')) return parseBackref(start, out, [&](std::string& v) { return parseConst(v); });
+        std::string ty;
+        if (!parseType(ty)) return false;
+        const bool neg = take('n');
+        const size_t hexStart = pos_;
+        uint64_t val = 0;
+        bool fitsU64 = true;
+        while (!atEnd() && s_[pos_] != '_') {
+            const unsigned char c = (unsigned char)s_[pos_++];
+            if (!std::isxdigit(c)) return false;
+            const uint64_t d = std::isdigit(c) ? (c - '0') : (std::tolower(c) - 'a' + 10);
+            if (fitsU64) {
+                if (val > (UINT64_MAX - d) / 16) fitsU64 = false;
+                else val = (val << 4) | d;
+            }
+        }
+        const size_t hexLen = pos_ - hexStart;
+        if (!take('_')) return false;
+        if (ty == "bool" && !neg && fitsU64) out = val ? "true" : "false";
+        else if (fitsU64) out = (neg ? "-" : "") + std::to_string(val);
+        else out = std::string(neg ? "-0x" : "0x") + std::string(s_.substr(hexStart, hexLen));
+        return out.size() <= kMaxOutput;
+    }
+
+    bool parseType(std::string& out) {
+        DepthGuard guard(*this);
+        if (!guard.ok || atEnd()) return false;
+        const size_t start = pos_;
+        const char c = s_[pos_++];
+        switch (c) {
+        case 'a': out = "i8"; return true;
+        case 'b': out = "bool"; return true;
+        case 'c': out = "char"; return true;
+        case 'd': out = "f64"; return true;
+        case 'e': out = "str"; return true;
+        case 'f': out = "f32"; return true;
+        case 'h': out = "u8"; return true;
+        case 'i': out = "isize"; return true;
+        case 'j': out = "usize"; return true;
+        case 'l': out = "i32"; return true;
+        case 'm': out = "u32"; return true;
+        case 'n': out = "i128"; return true;
+        case 'o': out = "u128"; return true;
+        case 's': out = "i16"; return true;
+        case 't': out = "u16"; return true;
+        case 'u': out = "()"; return true;
+        case 'v': out = "..."; return true;
+        case 'x': out = "i64"; return true;
+        case 'y': out = "u64"; return true;
+        case 'z': out = "!"; return true;
+        case 'p': out = "_"; return true;
+        case 'A': {
+            std::string elem, len;
+            if (!parseType(elem) || !parseConst(len)) return false;
+            out = "[" + elem + "; " + len + "]";
+            return out.size() <= kMaxOutput;
+        }
+        case 'S': {
+            std::string elem;
+            if (!parseType(elem)) return false;
+            out = "[" + elem + "]";
+            return out.size() <= kMaxOutput;
+        }
+        case 'T': {
+            std::vector<std::string> elems;
+            while (!atEnd() && peek() != 'E') {
+                if (elems.size() >= kMaxComponents) return false;
+                std::string t;
+                if (!parseType(t)) return false;
+                elems.push_back(std::move(t));
+            }
+            if (!take('E')) return false;
+            if (elems.size() == 1) out = "(" + elems[0] + ",)";
+            else out = "(" + join(elems, ", ") + ")";
+            return out.size() <= kMaxOutput;
+        }
+        case 'R':
+        case 'Q': {
+            std::string lt;
+            if (peek() == 'L' && !parseLifetime(lt)) return false;
+            std::string inner;
+            if (!parseType(inner)) return false;
+            out = (c == 'Q') ? ("&mut " + inner) : ("&" + inner);
+            return out.size() <= kMaxOutput;
+        }
+        case 'P':
+        case 'O': {
+            std::string inner;
+            if (!parseType(inner)) return false;
+            out = (c == 'O') ? ("*mut " + inner) : ("*const " + inner);
+            return out.size() <= kMaxOutput;
+        }
+        case 'F': {
+            if (peek() == 'G') { ++pos_; uint64_t binders = 0; if (!parseBase62(binders)) return false; }
+            const bool isUnsafe = take('U');
+            std::string abi;
+            if (take('K')) {
+                if (take('C')) abi = "C";
+                else if (!parseIdentifier(abi)) return false;
+            }
+            std::vector<std::string> params;
+            while (!atEnd() && peek() != 'E') {
+                if (params.size() >= kMaxComponents) return false;
+                std::string p;
+                if (!parseType(p)) return false;
+                params.push_back(std::move(p));
+            }
+            if (!take('E')) return false;
+            std::string ret;
+            if (!parseType(ret)) return false;
+            out = isUnsafe ? "unsafe " : "";
+            if (!abi.empty()) out += "extern \"" + abi + "\" ";
+            out += "fn(" + join(params, ", ") + ")";
+            if (ret != "()") out += " -> " + ret;
+            return out.size() <= kMaxOutput;
+        }
+        case 'D': {
+            if (peek() == 'G') { ++pos_; uint64_t binders = 0; if (!parseBase62(binders)) return false; }
+            std::vector<std::string> traits;
+            while (!atEnd() && peek() != 'E') {
+                if (traits.size() >= kMaxComponents) return false;
+                if (take('p')) {
+                    std::string assocName, assocTy;
+                    if (!parseIdentifier(assocName) || !parseType(assocTy)) return false;
+                    if (!traits.empty()) traits.back() += "<" + assocName + " = " + assocTy + ">";
+                } else {
+                    std::string tr;
+                    if (!parsePath(tr, true)) return false;
+                    traits.push_back(std::move(tr));
+                }
+            }
+            if (!take('E')) return false;
+            std::string lt;
+            if (!parseLifetime(lt)) return false;
+            out = "dyn " + join(traits, " + ");
+            return out.size() <= kMaxOutput;
+        }
+        case 'B':
+            return parseBackref(start, out, [&](std::string& v) { return parseType(v); });
+        default:
+            --pos_;
+            return parsePath(out, true);
+        }
+    }
+
+    std::string_view raw_;
+    std::string_view s_;
+    size_t pos_ = 0;
+    size_t depth_ = 0;
+};
+
 static DemangleResult demangleMicrosoft(std::string_view raw) {
     DemangleResult r;
     r.text.assign(raw);
@@ -708,6 +1210,15 @@ DemangleResult DemangleSymbol(std::string_view raw) {
     if (raw.empty() || raw.size() > kMaxInput || raw.find('\0') != std::string_view::npos)
         return unchanged;
 
+    if (raw.starts_with("_R") || raw.starts_with("__imp__R")) {
+        RustV0Parser parser(raw);
+        DemangleResult result = parser.run();
+        if (result.scheme != DemangleScheme::None) return result;
+    }
+    if (raw.starts_with("_ZN") || raw.starts_with("__imp__ZN")) {
+        DemangleResult rust = demangleRustLegacy(raw);
+        if (rust.scheme != DemangleScheme::None) return rust;
+    }
     if (raw.starts_with("_Z")) {
         ItaniumParser parser(raw);
         DemangleResult result = parser.run();

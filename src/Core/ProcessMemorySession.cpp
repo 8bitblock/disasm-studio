@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include "WindowsPrivilege.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -208,6 +209,7 @@ bool ProcessMemorySession::open(uint32_t pid, ProcessMemoryOpenOptions options,
     };
 
     if (!pid) return publishFailure("cannot open process PID 0");
+    (void)EnableCurrentProcessDebugPrivilege();
 
     constexpr DWORD kReadAccess = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE;
     constexpr DWORD kWriteAccess = PROCESS_VM_WRITE | PROCESS_VM_OPERATION;

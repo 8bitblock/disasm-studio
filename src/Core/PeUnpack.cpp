@@ -1193,7 +1193,9 @@ std::string makeReport(const PeUnpackResult& r) {
       << "observed imports rebuilt: " << r.repairs.importsRebuilt << " in "
       << r.repairs.importRunsRebuilt << " run(s)\n"
       << "load-config pointers repaired/cleared: " << r.repairs.loadConfigPointersRepaired
-      << "/" << r.repairs.loadConfigPointersCleared << "\n";
+      << "/" << r.repairs.loadConfigPointersCleared << "\n"
+      << "FILE-declared section write bits restored: " << r.repairs.sectionWriteRestored << "\n"
+      << "relocations stripped (table covered only the loader): " << (r.repairs.relocationsStripped ? "yes" : "no") << "\n";
     for (const auto& i : r.issues) {
         const char* sev = i.severity == PeUnpackSeverity::Error ? "error" :
                           i.severity == PeUnpackSeverity::Warning ? "warning" : "info";
@@ -1238,6 +1240,29 @@ PeUnpackResult RebuildMappedPe(const std::vector<uint8_t>& mappedImage,
     put<uint32_t>(work, h.is64 ? h.opt + 108 : h.opt + 92, h.numberDirs);
     std::vector<Sec> secs = parseSections(work, h, r);
     if (secs.size() != h.sectionCount) { r.report = makeReport(r); return r; }
+    if (!options.fileSections.empty()) {
+        constexpr uint32_t write = 0x80000000u;
+        bool sameLayout = options.fileSections.size() == secs.size();
+        for (size_t i = 0; sameLayout && i < secs.size(); ++i)
+            sameLayout = options.fileSections[i].rva == secs[i].rva &&
+                         options.fileSections[i].virtualSize == secs[i].virtualSize;
+        if (!sameLayout) {
+            issue(r, PeUnpackSeverity::Info, "file-sections-differ",
+                  "The captured section table differs from the on-disk table; runtime section characteristics were kept.");
+        } else {
+            for (size_t i = 0; i < secs.size(); ++i) {
+                const uint32_t declared = options.fileSections[i].characteristics;
+                if (!(declared & write) || (secs[i].characteristics & write) ||
+                    (secs[i].characteristics | write) != declared) continue;
+                secs[i].characteristics = declared;
+                put<uint32_t>(work, secs[i].headerOff + 36, declared);
+                ++r.repairs.sectionWriteRestored;
+                issue(r, PeUnpackSeverity::Info, "section-write-restored",
+                      std::string("Restored IMAGE_SCN_MEM_WRITE on section ") + secs[i].name +
+                      " as declared by the on-disk header; the runtime image had cleared only that bit.");
+            }
+        }
+    }
 
     uint32_t headerEntry = 0;
     if (!get(work, h.opt + 16, headerEntry)) {
@@ -1283,7 +1308,51 @@ PeUnpackResult RebuildMappedPe(const std::vector<uint8_t>& mappedImage,
 
     bool normalized = false;
     LoadConfigRelocationProof loadConfigProof;
-    if (options.normalizeRelocations) {
+    bool loaderOnlyRelocations = false;
+    // The Windows loader rewrites the mapped header's ImageBase to the actual
+    // load address, so a live capture usually reports preferred == runtime. The
+    // coverage question is independent of that: a stub-only table must not let
+    // the loader rebase runtime-relocated code.
+    if (options.entryRelocationCoverageRequired) {
+        const auto entrySection = std::find_if(secs.begin(), secs.end(), [&](const Sec& s) {
+            return r.entryRVA >= s.rva && static_cast<uint64_t>(r.entryRVA) - s.rva < std::max(s.copySize, s.virtualSize);
+        });
+        uint32_t rrva = 0, rsize = 0;
+        bool covered = false;
+        if (entrySection != secs.end() && dataDir(work, h, 5, rrva, rsize) && rrva && rsize >= 8 &&
+            rrva < h.sizeImage && rsize <= h.sizeImage - rrva && mappedSpan(work, rrva, rsize)) {
+            const uint64_t begin = entrySection->rva;
+            const uint64_t end = begin + std::max(entrySection->copySize, entrySection->virtualSize);
+            for (uint32_t off = 0; !covered && off + 8 <= rsize;) {
+                uint32_t page = 0, blockSize = 0;
+                get(work, static_cast<uint64_t>(rrva) + off, page);
+                get(work, static_cast<uint64_t>(rrva) + off + 4, blockSize);
+                if (blockSize < 8 || blockSize > rsize - off) break;
+                for (uint32_t e = 8; e + 2 <= blockSize; e += 2) {
+                    uint16_t value = 0;
+                    get(work, static_cast<uint64_t>(rrva) + off + e, value);
+                    const uint64_t target = static_cast<uint64_t>(page) + (value & 0xFFFu);
+                    if ((value >> 12) && target >= begin && target < end) { covered = true; break; }
+                }
+                off += blockSize;
+            }
+        }
+        if (!covered) {
+            loaderOnlyRelocations = true;
+            clearDir(work, h, 5);
+            uint16_t fileCharacteristics = 0;
+            if (get(work, h.coff + 18, fileCharacteristics))
+                put<uint16_t>(work, h.coff + 18, static_cast<uint16_t>(fileCharacteristics | 0x0001u));
+            uint16_t dllCharacteristics = 0;
+            if (get(work, h.opt + 70, dllCharacteristics)) // no DYNAMICBASE without relocations
+                put<uint16_t>(work, h.opt + 70, static_cast<uint16_t>(dllCharacteristics & ~0x0040u));
+            r.repairs.relocationsStripped = true;
+            issue(r, PeUnpackSeverity::Warning, "relocs-loader-only",
+                  "The relocation directory has no target inside the runtime-written entry section, so it describes only the "
+                  "unpacking stub. The dump keeps the captured runtime base with relocations stripped instead of a partial rebase.");
+        }
+    }
+    if (options.normalizeRelocations && !loaderOnlyRelocations) {
         if (options.runtimeImageBase == h.preferredBase) {
             // No relocation mutation is required, so avoid an image-sized
             // transactional copy merely to discover a zero delta.

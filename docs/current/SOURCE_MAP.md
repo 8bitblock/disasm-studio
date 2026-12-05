@@ -7,7 +7,7 @@ routes refuse. Exact cpp/method pairs receive bounded textual checks, not parsin
 Paths are relative; [tests.manifest](../../tests/tests.manifest) owns test inventory.
 Read [prerequisites](VALIDATION.md#before-running-checks) and linked Checks. Add
 `-Ownership` for [image/job/publication boundaries](OWNERSHIP.md). Other links are
-conditional further reads, not an automatic transitive dependency graph.
+conditional further reads, not transitive dependencies.
 
 ## Core and document
 
@@ -48,7 +48,7 @@ conditional further reads, not an automatic transitive dependency graph.
 | Passive scans and memory tables | `src/Core/ProcessMemorySession.cpp`: `ProcessMemorySession::read`, `ProcessMemorySession::committedRegions`; `LiveScanService.*`, `MemoryScan.*`, `MemoryTable.*` | [Memory Tools](contracts/memory-tools.md) | `process_memory_session_test`, `memory_scan_test`, `memory_table_test`, `memory_pointer_test` |
 | Text search and captured native reads | `src/Core/Debugger.cpp`: `Debugger::readMemory`, `Debugger::readMemoryMasked`; search methods in `src/Tabs/BinaryViewTab.cpp` | [Code search](contracts/code-search.md), [Read ownership](contracts/native-execution.md#captured-native-memory-reads), [Checks](validation/DOMAIN_CHECKS.md#native-inspection-and-debugger-changes) | `native_text_search_ui_test`, `debugger_lifecycle_test` |
 | Scanner and live exports | `src/Core/SignatureScanService.cpp`: `SignatureScanService::submit`; `src/Core/LiveExportCatalog.cpp`: `LiveExportService::request`; `OwnedModuleRead.h` | [Scanner](contracts/scanner.md), [Exports](contracts/live-exports.md) | `signature_scan_service_test`, `owned_module_read_test`, `live_export_catalog_test` |
-| Adaptive unpack and execution samples | `src/Core/AdaptiveUnpackService.cpp`: `AdaptiveUnpackService::begin`; `src/Core/Debugger.cpp`: `Debugger::sampleExecutionContexts` | [Unpack](contracts/adaptive-unpack.md), [Sampling](contracts/native-execution.md#bounded-execution-sampling) | `adaptive_unpack_test`, `pe_unpack_test`, `debugger_lifecycle_test`, `feature_tabs_ui_test` |
+| Adaptive unpack and execution samples | `src/Core/AdaptiveUnpackService.cpp`: `AdaptiveUnpackService::begin`; `PackerDetect.*`, `PayloadCarve.*`, `UpxUnpack.*`; `src/Core/Debugger.cpp`: `Debugger::sampleExecutionContexts` | [Unpack](contracts/adaptive-unpack.md), [Sampling](contracts/native-execution.md#bounded-execution-sampling) | `adaptive_unpack_test`, `upx_unpack_test`, `packer_detect_test`, `payload_carve_test`, `pe_unpack_test`, `debugger_lifecycle_test`, `feature_tabs_ui_test` |
 | Trace, recorded history and backtrace | `src/Core/TraceCoverage.*`; trace/record/stack methods in `Debugger.cpp`; `src/Core/SymbolService.cpp`: `SymbolService::lookupAddress` | [Tracing](contracts/tracing.md), [Recording](contracts/execution-history.md), [Backtrace](contracts/backtrace.md) | `trace_coverage_test`, `trace_plan_test`, `backtrace_test`, `debugger_command_test` |
 
 ## Workbench and language integrations
@@ -71,6 +71,5 @@ Use `rg -n "Class::method" src/Core/Owner.cpp` for a known owner. For discovery:
 rg --files src tests docs tools
 ```
 
-`tools/check_context_discovery.ps1` checks this literal command. `.rgignore` excludes
-history, graphs, additions and the generated overview. Use `rg --no-ignore pattern
-docs/history` deliberately. Search exclusions do not change tracking or instruction loading.
+`tools/check_context_discovery.ps1` checks this literal command; AGENTS.md lists the
+`.rgignore` exclusions. Use `rg --no-ignore pattern docs/history` deliberately.

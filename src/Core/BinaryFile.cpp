@@ -146,48 +146,84 @@ bool BinaryFile::load(const std::string& path, const BinaryLoadOptions& options)
     // file names on Windows instead of sending UTF-8 bytes through the active
     // ANSI codepage.
     const std::filesystem::path fsPath = PathFromUtf8(path);
-    std::ifstream f(fsPath, std::ios::binary | std::ios::ate);
-    if (!f) return rejectLoad(BinaryLoadError::OpenFailed, "could not open file");
-    const std::streampos end = f.tellg();
-    if (end <= std::streampos(0))
-        return rejectLoad(BinaryLoadError::EmptyFile, "file is empty or its size is unavailable");
-    const uintmax_t fileSize = static_cast<uintmax_t>(static_cast<std::streamoff>(end));
-    if ((options.maxBytes && fileSize > options.maxBytes) ||
-        fileSize > static_cast<uintmax_t>((std::numeric_limits<size_t>::max)()) ||
-        fileSize > static_cast<uintmax_t>(data_.max_size()) ||
-        fileSize > static_cast<uintmax_t>((std::numeric_limits<std::streamsize>::max)()))
-        return rejectLoad(BinaryLoadError::FileTooLarge,
-                          "file exceeds the configured in-memory load admission limit");
-    if (options.cancelled && options.cancelled())
-        return rejectLoad(BinaryLoadError::Cancelled, "binary load cancelled");
-    const size_t byteCount = static_cast<size_t>(fileSize);
-    try {
-        data_.resize(byteCount);
-    } catch (const std::bad_alloc&) {
-        return rejectLoad(BinaryLoadError::AllocationFailed,
-                          "not enough memory to load file");
-    } catch (const std::length_error&) {
-        return rejectLoad(BinaryLoadError::FileTooLarge,
-                          "file size exceeds the in-memory image limit");
-    }
-    f.seekg(0);
-    if (!f) return rejectLoad(BinaryLoadError::ReadFailed, "could not seek to file start");
     const size_t chunkBytes = std::clamp<size_t>(
         options.readChunkBytes ? options.readChunkBytes : 1,
         64ull * 1024ull, 64ull * 1024ull * 1024ull);
-    size_t offset = 0;
-    while (offset < byteCount) {
+    std::ifstream f(fsPath, std::ios::binary | std::ios::ate);
+    const bool streamOpen = static_cast<bool>(f);
+    const std::streampos end = streamOpen ? f.tellg() : std::streampos(-1);
+    if (!streamOpen || end <= std::streampos(0)) {
+        if (options.sharedFileFallback) {
+            std::vector<uint8_t> fallbackBytes;
+            std::string resolvedPath;
+            BinaryLoadError fallbackErr = BinaryLoadError::None;
+            std::string fallbackMsg;
+            if (options.sharedFileFallback(path, options.maxBytes, chunkBytes,
+                                           options.cancelled, fallbackBytes,
+                                           resolvedPath, fallbackErr, fallbackMsg) &&
+                !fallbackBytes.empty()) {
+                data_ = std::move(fallbackBytes);
+                path_ = DurableUtf8Path(
+                    resolvedPath.empty() ? fsPath : PathFromUtf8(resolvedPath));
+            } else if (fallbackErr == BinaryLoadError::Cancelled) {
+                return rejectLoad(BinaryLoadError::Cancelled,
+                                  fallbackMsg.empty() ? "binary load cancelled"
+                                                      : fallbackMsg.c_str());
+            } else if (!streamOpen) {
+                return rejectLoad(fallbackErr != BinaryLoadError::None
+                                      ? fallbackErr : BinaryLoadError::OpenFailed,
+                                  fallbackMsg.empty() ? "could not open file"
+                                                      : fallbackMsg.c_str());
+            } else {
+                return rejectLoad(fallbackErr != BinaryLoadError::None &&
+                                          fallbackErr != BinaryLoadError::OpenFailed
+                                      ? fallbackErr : BinaryLoadError::EmptyFile,
+                                  fallbackMsg.empty()
+                                      ? "file is empty or its size is unavailable"
+                                      : fallbackMsg.c_str());
+            }
+        } else if (!streamOpen) {
+            return rejectLoad(BinaryLoadError::OpenFailed, "could not open file");
+        } else {
+            return rejectLoad(BinaryLoadError::EmptyFile,
+                              "file is empty or its size is unavailable");
+        }
+    } else {
+        const uintmax_t fileSize = static_cast<uintmax_t>(static_cast<std::streamoff>(end));
+        if ((options.maxBytes && fileSize > options.maxBytes) ||
+            fileSize > static_cast<uintmax_t>((std::numeric_limits<size_t>::max)()) ||
+            fileSize > static_cast<uintmax_t>(data_.max_size()) ||
+            fileSize > static_cast<uintmax_t>((std::numeric_limits<std::streamsize>::max)()))
+            return rejectLoad(BinaryLoadError::FileTooLarge,
+                              "file exceeds the configured in-memory load admission limit");
         if (options.cancelled && options.cancelled())
             return rejectLoad(BinaryLoadError::Cancelled, "binary load cancelled");
-        const size_t chunk = std::min(chunkBytes, byteCount - offset);
-        if (!f.read(reinterpret_cast<char*>(data_.mutableData() + offset),
-                    static_cast<std::streamsize>(chunk)))
-            return rejectLoad(BinaryLoadError::ReadFailed, "could not read complete file");
-        offset += chunk;
+        const size_t byteCount = static_cast<size_t>(fileSize);
+        try {
+            data_.resize(byteCount);
+        } catch (const std::bad_alloc&) {
+            return rejectLoad(BinaryLoadError::AllocationFailed,
+                              "not enough memory to load file");
+        } catch (const std::length_error&) {
+            return rejectLoad(BinaryLoadError::FileTooLarge,
+                              "file size exceeds the in-memory image limit");
+        }
+        f.seekg(0);
+        if (!f) return rejectLoad(BinaryLoadError::ReadFailed, "could not seek to file start");
+        size_t offset = 0;
+        while (offset < byteCount) {
+            if (options.cancelled && options.cancelled())
+                return rejectLoad(BinaryLoadError::Cancelled, "binary load cancelled");
+            const size_t chunk = std::min(chunkBytes, byteCount - offset);
+            if (!f.read(reinterpret_cast<char*>(data_.mutableData() + offset),
+                        static_cast<std::streamsize>(chunk)))
+                return rejectLoad(BinaryLoadError::ReadFailed, "could not read complete file");
+            offset += chunk;
+        }
+        if (options.cancelled && options.cancelled())
+            return rejectLoad(BinaryLoadError::Cancelled, "binary load cancelled");
+        path_ = DurableUtf8Path(fsPath);
     }
-    if (options.cancelled && options.cancelled())
-        return rejectLoad(BinaryLoadError::Cancelled, "binary load cancelled");
-    path_ = DurableUtf8Path(fsPath);
 
     uint32_t magic = 0;
     if (data_.size() >= 4) std::memcpy(&magic, data_.data(), 4);
@@ -293,54 +329,89 @@ bool BinaryFile::loadRaw(const std::string& path, uint64_t base,
     clear();
     try {
     const std::filesystem::path fsPath = PathFromUtf8(path);
-    std::ifstream f(fsPath, std::ios::binary | std::ios::ate);
-    if (!f) return rejectLoad(BinaryLoadError::OpenFailed, "could not open raw file");
-    const std::streampos end = f.tellg();
-    if (end <= std::streampos(0))
-        return rejectLoad(BinaryLoadError::EmptyFile,
-                          "raw file is empty or its size is unavailable");
-    const uintmax_t fileSize = static_cast<uintmax_t>(static_cast<std::streamoff>(end));
-    if ((options.maxBytes && fileSize > options.maxBytes) ||
-        fileSize > static_cast<uintmax_t>((std::numeric_limits<size_t>::max)()) ||
-        fileSize > static_cast<uintmax_t>(data_.max_size()) ||
-        fileSize > static_cast<uintmax_t>((std::numeric_limits<std::streamsize>::max)()))
-        return rejectLoad(BinaryLoadError::FileTooLarge,
-                          "raw file exceeds the configured in-memory load admission limit");
-    if (options.cancelled && options.cancelled())
-        return rejectLoad(BinaryLoadError::Cancelled, "raw binary load cancelled");
-    const size_t byteCount = static_cast<size_t>(fileSize);
-    try {
-        data_.resize(byteCount);
-    } catch (const std::bad_alloc&) {
-        return rejectLoad(BinaryLoadError::AllocationFailed,
-                          "not enough memory to load raw file");
-    } catch (const std::length_error&) {
-        return rejectLoad(BinaryLoadError::FileTooLarge,
-                          "raw file size exceeds the in-memory image limit");
-    }
-    f.seekg(0);
-    if (!f) return rejectLoad(BinaryLoadError::ReadFailed,
-                              "could not seek to raw file start");
     const size_t chunkBytes = std::clamp<size_t>(
         options.readChunkBytes ? options.readChunkBytes : 1,
         64ull * 1024ull, 64ull * 1024ull * 1024ull);
-    size_t offset = 0;
-    while (offset < byteCount) {
+    std::filesystem::path effectiveFsPath = fsPath;
+    std::ifstream f(fsPath, std::ios::binary | std::ios::ate);
+    const bool streamOpen = static_cast<bool>(f);
+    const std::streampos end = streamOpen ? f.tellg() : std::streampos(-1);
+    if (!streamOpen || end <= std::streampos(0)) {
+        if (options.sharedFileFallback) {
+            std::vector<uint8_t> fallbackBytes;
+            std::string resolvedPath;
+            BinaryLoadError fallbackErr = BinaryLoadError::None;
+            std::string fallbackMsg;
+            if (options.sharedFileFallback(path, options.maxBytes, chunkBytes,
+                                           options.cancelled, fallbackBytes,
+                                           resolvedPath, fallbackErr, fallbackMsg) &&
+                !fallbackBytes.empty()) {
+                data_ = std::move(fallbackBytes);
+                if (!resolvedPath.empty()) effectiveFsPath = PathFromUtf8(resolvedPath);
+            } else if (fallbackErr == BinaryLoadError::Cancelled) {
+                return rejectLoad(BinaryLoadError::Cancelled,
+                                  fallbackMsg.empty() ? "raw binary load cancelled"
+                                                      : fallbackMsg.c_str());
+            } else if (!streamOpen) {
+                return rejectLoad(fallbackErr != BinaryLoadError::None
+                                      ? fallbackErr : BinaryLoadError::OpenFailed,
+                                  fallbackMsg.empty() ? "could not open raw file"
+                                                      : fallbackMsg.c_str());
+            } else {
+                return rejectLoad(fallbackErr != BinaryLoadError::None &&
+                                          fallbackErr != BinaryLoadError::OpenFailed
+                                      ? fallbackErr : BinaryLoadError::EmptyFile,
+                                  fallbackMsg.empty()
+                                      ? "raw file is empty or its size is unavailable"
+                                      : fallbackMsg.c_str());
+            }
+        } else if (!streamOpen) {
+            return rejectLoad(BinaryLoadError::OpenFailed, "could not open raw file");
+        } else {
+            return rejectLoad(BinaryLoadError::EmptyFile,
+                              "raw file is empty or its size is unavailable");
+        }
+    } else {
+        const uintmax_t fileSize = static_cast<uintmax_t>(static_cast<std::streamoff>(end));
+        if ((options.maxBytes && fileSize > options.maxBytes) ||
+            fileSize > static_cast<uintmax_t>((std::numeric_limits<size_t>::max)()) ||
+            fileSize > static_cast<uintmax_t>(data_.max_size()) ||
+            fileSize > static_cast<uintmax_t>((std::numeric_limits<std::streamsize>::max)()))
+            return rejectLoad(BinaryLoadError::FileTooLarge,
+                              "raw file exceeds the configured in-memory load admission limit");
         if (options.cancelled && options.cancelled())
             return rejectLoad(BinaryLoadError::Cancelled, "raw binary load cancelled");
-        const size_t chunk = std::min(chunkBytes, byteCount - offset);
-        if (!f.read(reinterpret_cast<char*>(data_.mutableData() + offset),
-                    static_cast<std::streamsize>(chunk)))
-            return rejectLoad(BinaryLoadError::ReadFailed,
-                              "could not read complete raw file");
-        offset += chunk;
+        const size_t byteCount = static_cast<size_t>(fileSize);
+        try {
+            data_.resize(byteCount);
+        } catch (const std::bad_alloc&) {
+            return rejectLoad(BinaryLoadError::AllocationFailed,
+                              "not enough memory to load raw file");
+        } catch (const std::length_error&) {
+            return rejectLoad(BinaryLoadError::FileTooLarge,
+                              "raw file size exceeds the in-memory image limit");
+        }
+        f.seekg(0);
+        if (!f) return rejectLoad(BinaryLoadError::ReadFailed,
+                                  "could not seek to raw file start");
+        size_t offset = 0;
+        while (offset < byteCount) {
+            if (options.cancelled && options.cancelled())
+                return rejectLoad(BinaryLoadError::Cancelled, "raw binary load cancelled");
+            const size_t chunk = std::min(chunkBytes, byteCount - offset);
+            if (!f.read(reinterpret_cast<char*>(data_.mutableData() + offset),
+                        static_cast<std::streamsize>(chunk)))
+                return rejectLoad(BinaryLoadError::ReadFailed,
+                                  "could not read complete raw file");
+            offset += chunk;
+        }
+        if (options.cancelled && options.cancelled())
+            return rejectLoad(BinaryLoadError::Cancelled, "raw binary load cancelled");
     }
-    if (options.cancelled && options.cancelled())
-        return rejectLoad(BinaryLoadError::Cancelled, "raw binary load cancelled");
     if (!initializeRawLayout(base))
         return rejectLoad(BinaryLoadError::InvalidRawMapping,
                           "raw mapping exceeds the address space");
-    path_ = DurableUtf8Path(fsPath);
+    path_ = DurableUtf8Path(effectiveFsPath);
     return true;
     } catch (const std::bad_alloc&) {
         return rejectLoad(BinaryLoadError::AllocationFailed,

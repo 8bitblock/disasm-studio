@@ -25,9 +25,11 @@ bool WriteHardwareContext(void* handle,const HardwareContext& value) noexcept {
     return SetThreadContext(static_cast<HANDLE>(handle),&context)!=FALSE;
 }
 bool HardwareProcessExited(void* handle) noexcept {
-    DWORD code=STILL_ACTIVE;
-    return WaitForSingleObject(static_cast<HANDLE>(handle),0)==WAIT_OBJECT_0 ||
-        (GetExitCodeProcess(static_cast<HANDLE>(handle),&code)&&code!=STILL_ACTIVE);
+    // Only WAIT_OBJECT_0 proves process termination. During RtlExitUserProcess,
+    // NtTerminateProcess(NULL, code) sets EPROCESS.ExitStatus before LdrShutdownProcess
+    // finishes running on the main thread, so GetExitCodeProcess != STILL_ACTIVE
+    // falsely classifies a still-executing main thread as exited.
+    return WaitForSingleObject(static_cast<HANDLE>(handle), 0) == WAIT_OBJECT_0;
 }
 NativeHardwareApi HardwareApi(const NativeHardwareApi* supplied) noexcept {
     auto api=supplied?*supplied:NativeHardwareApi{};
@@ -73,10 +75,12 @@ DebugHardwareCause Debugger::captureHardwareCauseLocked(DebugThreadIdentity thre
         captured.specification={RuntimeVA{slot.addr},slot.binding,slot.kind,slot.size};
         captured.breakpoint=slot.id;captured.configurationRevision=slot.configurationRevision;
         captured.actionOwner=slot.actionOwner;
+        captured.internalEntryOwner=slot.internalEntryOwner;
+        captured.internalSyscallOwner=slot.internalSyscallOwner;
         captured.actionGeneration=slot.actionOwner?actionCapture_.generation:0;
         captured.known=slot.used&&!slot.mappingRetired&&nativeMatches&&
             softwareBreakpointBindingCurrentLocked(slot.binding)&&
-            (slot.actionOwner?captured.actionGeneration!=0:slot.id.valid());
+            ((slot.internalEntryOwner||slot.internalSyscallOwner)?true:(slot.actionOwner?captured.actionGeneration!=0:slot.id.valid()));
     }
     return cause;
 }
@@ -154,12 +158,17 @@ void Debugger::consumeHardwareCauseLocked(DebugThreadIdentity thread,
         if(!captured.known){evidence.unknownSlots|=bit;continue;}
         const auto& slot=hwSlots_[i];
         const bool same=slot.used&&!slot.mappingRetired&&slot.actionOwner==captured.actionOwner&&
+            slot.internalEntryOwner==captured.internalEntryOwner&&
+            slot.internalSyscallOwner==captured.internalSyscallOwner&&
             slot.id==captured.breakpoint&&slot.configurationRevision==captured.configurationRevision&&
             DebugHardwareBreakpointSpec{RuntimeVA{slot.addr},slot.binding,slot.kind,slot.size}==captured.specification&&
             softwareBreakpointBindingCurrentLocked(slot.binding)&&
             (!slot.actionOwner||(actionCapture_.active&&actionCapture_.generation==captured.actionGeneration));
         if(!same){evidence.retiredSlots|=bit;continue;}
-        if(slot.actionOwner)evidence.actionSlots|=bit;else evidence.userSlots|=bit;
+        if(slot.internalEntryOwner)evidence.entrySlots|=bit;
+        else if(slot.internalSyscallOwner)evidence.syscallSlots|=bit;
+        else if(slot.actionOwner)evidence.actionSlots|=bit;
+        else evidence.userSlots|=bit;
     }
     // A retained BS cannot complete a newly issued step. BD/BT have no owned
     // command interpretation here and always remain explicit unmatched stops.
@@ -177,7 +186,7 @@ bool Debugger::retireHardwareCauseAtOtherEventLocked(DebugThreadIdentity thread)
     DebugHardwareEventEvidence evidence;
     consumeHardwareCauseLocked(thread,{},evidence);
     if(!evidence.retained)return false;
-    evidence.complete=false;evidence.unmatchedStatus=true;evidence.actionSlots=0;evidence.userSlots=0;
+    evidence.complete=false;evidence.unmatchedStatus=true;evidence.actionSlots=0;evidence.userSlots=0;evidence.entrySlots=0;evidence.syscallSlots=0;
     hardwareEvent_=evidence;return true;
 }
 
@@ -239,7 +248,7 @@ bool Debugger::reconcileHardwareEventClearLocked(bool eventHeld) {
             // A later read repairs this failed event; it cannot retroactively
             // dispatch ActionCapture hits or complete a step.
             work.evidence.unmatchedStatus=true;
-            work.evidence.userSlots=work.evidence.actionSlots=0;
+            work.evidence.userSlots=work.evidence.actionSlots=work.evidence.entrySlots=work.evidence.syscallSlots=0;
         }
         hardwareEvent_=work.evidence;
     }
@@ -253,7 +262,7 @@ bool Debugger::readDr6Clear(uint32_t tid,uint64_t& dr6,DebugHardwareEventEvidenc
     dr6=0;evidence={};
     const auto found=threads_.find(tid);
     if(hardwareEventClear_)return false; // no second dispatch may replace current-event repair
-    const auto thread=found==threads_.end()?std::optional<DebugThreadIdentity>{}:hardwareThreadIdentityLocked(found->second);
+    const auto thread=found==threads_.end()?std::optional<DebugThreadIdentity>{}:hardwareThreadIdentityLocked(found->second,supplied==nullptr);
     auto& work=hardwareEventClear_.emplace();
     work.native=HardwareApi(supplied);work.session={{pid_,sessionGeneration_},controlEpoch_};
     // Unknown incarnation grants no native thread access and cannot be rebound
@@ -633,7 +642,7 @@ void Debugger::serviceHardwareBreakpointCommands(uint64_t epoch,const NativeHard
             slot=std::find_if(desired.begin(),desired.end(),[](const auto& value){return !value.used;});
             if(slot==desired.end())return DebugCommandError::HardwareSlotsFull;
         }else {
-            slot=std::find_if(desired.begin(),desired.end(),[&](const auto& value){return value.used&&!value.actionOwner&&value.id==edit.breakpoint;});
+            slot=std::find_if(desired.begin(),desired.end(),[&](const auto& value){return value.used&&!value.actionOwner&&!value.internalEntryOwner&&!value.internalSyscallOwner&&value.id==edit.breakpoint;});
             if(slot==desired.end()||slot->configurationRevision!=edit.configurationRevision)return DebugCommandError::OriginalMismatch;
             report.present=true;report.configurationRevision=slot->configurationRevision;
             report.specification={RuntimeVA{slot->addr},slot->binding,slot->kind,slot->size};
@@ -704,12 +713,19 @@ bool Debugger::applyHwAllThreads() {
     if(hardwareMutation_||requiredHardware_)return reconcileHardwareLocked(error);
     return true;
 }
-std::optional<DebugThreadIdentity> Debugger::hardwareThreadIdentityLocked(void* handle) const noexcept {
-    using CompareFn=BOOL(WINAPI*)(HANDLE,HANDLE);
-    static const auto compare=reinterpret_cast<CompareFn>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),"CompareObjectHandles"));
-    const auto found=std::find_if(threadHandles_.begin(),threadHandles_.end(),[&](const auto& thread) {
-        return thread.second==handle||(compare&&compare(static_cast<HANDLE>(thread.second),static_cast<HANDLE>(handle)));
+std::optional<DebugThreadIdentity> Debugger::hardwareThreadIdentityLocked(void* handle,bool allowKernelCompare) const noexcept {
+    auto found=std::find_if(threadHandles_.begin(),threadHandles_.end(),[&](const auto& thread) {
+        return thread.second==handle;
     });
+    if(found==threadHandles_.end()&&allowKernelCompare&&handle) {
+        using CompareFn=BOOL(WINAPI*)(HANDLE,HANDLE);
+        static const auto compare=reinterpret_cast<CompareFn>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),"CompareObjectHandles"));
+        if(compare) {
+            found=std::find_if(threadHandles_.begin(),threadHandles_.end(),[&](const auto& thread) {
+                return thread.second&&compare(static_cast<HANDLE>(thread.second),static_cast<HANDLE>(handle));
+            });
+        }
+    }
     if(found==threadHandles_.end()||!found->incarnation)return {};
     return DebugThreadIdentity{{pid_,sessionGeneration_},found->first,found->incarnation};
 }
@@ -719,6 +735,350 @@ bool Debugger::applyHwToThread(void* handle) {
     const auto thread=hardwareThreadIdentityLocked(handle);
     if(!thread)return false;
     return applyHardwareConfigurationLocked(hwSlots_,true,*thread,error);
+}
+bool Debugger::armInternalEntryHardwareBp(uint64_t addr,uint64_t moduleBase,
+                                          uint64_t moduleSize,uint64_t moduleGen) {
+    if(!addr)return false;
+    std::lock_guard lock(mtx_);
+    if(hardwareMutation_||requiredHardware_||hardwareEventClear_)return false;
+    if(!debugger_detail::ValidHardwareBreakpoint(addr,true,1,isWow64_.load()))return false;
+    HardwareSlots desired=hwSlots_;
+    auto slot=std::find_if(desired.begin(),desired.end(),[](const auto& value){return !value.used;});
+    if(slot==desired.end())return false;
+    if(std::any_of(desired.begin(),desired.end(),[&](const auto& value){return value.used&&value.addr==addr;}))
+        return false;
+    const uint64_t revision=slot->configurationRevision==UINT64_MAX?1:slot->configurationRevision+1;
+    DebugBreakpointBinding binding{DebugBreakpointProcessAddress{}};
+    if(moduleBase&&moduleSize&&moduleGen&&addr>=moduleBase&&addr-moduleBase<moduleSize)
+        binding=DebugBreakpointModule{RuntimeVA{moduleBase},moduleSize,moduleGen};
+    *slot={true,addr,HwKind::Execute,1,false,{},revision,binding,false,true};
+    DebugCommandError error=DebugCommandError::None;
+    return applyHardwareConfigurationLocked(desired,false,{},error);
+}
+bool Debugger::clearInternalEntryHardwareBp() {
+    std::lock_guard lock(mtx_);
+    bool any=false;
+    HardwareSlots desired=hwSlots_;
+    for(auto& slot:desired) {
+        if(slot.used&&slot.internalEntryOwner){slot={};any=true;}
+    }
+    if(!any)return true;
+    DebugCommandError error=DebugCommandError::None;
+    return applyHardwareConfigurationLocked(desired,true,{},error);
+}
+bool Debugger::armInternalSyscallHardwareBp(uint64_t addr,uint64_t moduleBase,
+                                            uint64_t moduleSize,uint64_t moduleGen,
+                                            bool speculative,
+                                            bool pinned,
+                                            uint64_t* evictedSpeculativeAddr) {
+    if(evictedSpeculativeAddr)*evictedSpeculativeAddr=0;
+    if(!addr||isWow64_.load())return false;
+    if(pinned)speculative=false;
+    std::lock_guard lock(mtx_);
+    if(hardwareMutation_||requiredHardware_||hardwareEventClear_)return false;
+    if(!debugger_detail::ValidHardwareBreakpoint(addr,true,1,false))return false;
+    // Already covered? Upgrade speculative -> confirmed/pinned in place without touching DRs.
+    for(auto& slot:hwSlots_) {
+        if(!slot.used||slot.addr!=addr)continue;
+        if(slot.internalSyscallOwner) {
+            if(!speculative&&slot.internalSyscallSpeculative)
+                slot.internalSyscallSpeculative=false;
+            if(pinned)slot.internalSyscallPinned=true;
+            return true;
+        }
+        return false; // occupied by user/entry/action slot
+    }
+    size_t syscallCount=0, speculativeCount=0;
+    for(const auto& slot:hwSlots_) {
+        if(slot.used&&slot.internalSyscallOwner) {
+            ++syscallCount;
+            if(slot.internalSyscallSpeculative)++speculativeCount;
+        }
+    }
+    HardwareSlots desired=hwSlots_;
+    auto target=desired.end();
+    if(speculative) {
+        if(speculativeCount>=kDirectSyscallMaxSpeculativeDrSlots||
+           syscallCount>=kDirectSyscallMaxDrSlots)
+            return false;
+        target=std::find_if(desired.begin(),desired.end(),[](const auto& value){return !value.used;});
+    } else {
+        if(syscallCount<kDirectSyscallMaxDrSlots) {
+            target=std::find_if(desired.begin(),desired.end(),[](const auto& value){return !value.used;});
+        }
+        if(target==desired.end()) {
+            // Confirmed/pinned syscall may evict a speculative hot-page slot, never a user/entry/action/confirmed slot.
+            target=std::find_if(desired.begin(),desired.end(),[](const auto& value) {
+                return value.used&&value.internalSyscallOwner&&value.internalSyscallSpeculative&&!value.internalSyscallPinned;
+            });
+            if(target!=desired.end()&&evictedSpeculativeAddr)
+                *evictedSpeculativeAddr=target->addr;
+        }
+    }
+    if(target==desired.end())return false;
+    const uint64_t revision=target->configurationRevision==UINT64_MAX?1:target->configurationRevision+1;
+    DebugBreakpointBinding binding{DebugBreakpointProcessAddress{}};
+    if(moduleBase&&moduleSize&&moduleGen&&addr>=moduleBase&&addr-moduleBase<moduleSize)
+        binding=DebugBreakpointModule{RuntimeVA{moduleBase},moduleSize,moduleGen};
+    *target={true,addr,HwKind::Execute,1,false,{},revision,binding,false,false,true,speculative,pinned};
+    DebugCommandError error=DebugCommandError::None;
+    return applyHardwareConfigurationLocked(desired,false,{},error);
+}
+bool Debugger::confirmInternalSyscallHardwareBp(uint64_t addr) {
+    if(!addr)return false;
+    std::lock_guard lock(mtx_);
+    for(auto& slot:hwSlots_) {
+        if(slot.used&&slot.internalSyscallOwner&&slot.addr==addr) {
+            slot.internalSyscallSpeculative=false;
+            return true;
+        }
+    }
+    return false;
+}
+bool Debugger::clearInternalSyscallHardwareBp(uint64_t addr) {
+    if(!addr)return true;
+    std::lock_guard lock(mtx_);
+    bool any=false;
+    HardwareSlots desired=hwSlots_;
+    for(auto& slot:desired) {
+        if(slot.used&&slot.internalSyscallOwner&&slot.addr==addr){slot={};any=true;}
+    }
+    if(!any)return true;
+    DebugCommandError error=DebugCommandError::None;
+    return applyHardwareConfigurationLocked(desired,true,{},error);
+}
+bool Debugger::clearAllInternalSyscallHardwareBps() {
+    std::lock_guard lock(mtx_);
+    hasSavedKiExceptionSlot_=false;
+    hasSavedKiExceptionUnwindSlot_=false;
+    savedKiExceptionSlot_={};
+    savedKiExceptionUnwindSlot_={};
+    activeExceptionMaskVa_=0;
+    activeExceptionUnwindVa_=0;
+    bool any=false;
+    HardwareSlots desired=hwSlots_;
+    for(auto& slot:desired) {
+        if(slot.used&&slot.internalSyscallOwner){slot={};any=true;}
+    }
+    if(!any)return true;
+    DebugCommandError error=DebugCommandError::None;
+    return applyHardwareConfigurationLocked(desired,true,{},error);
+}
+bool Debugger::anyHardwareSlotUsedLocked() const noexcept {
+    return std::any_of(hwSlots_.begin(),hwSlots_.end(),[](const auto& slot){return slot.used;});
+}
+bool Debugger::armInternalKiExceptionHardwareBp(uint64_t addr,uint64_t moduleBase,
+                                                uint64_t moduleSize,uint64_t moduleGen) {
+    if(!addr||isWow64_.load())return false;
+    std::lock_guard lock(mtx_);
+    if(hardwareMutation_||requiredHardware_||hardwareEventClear_)return false;
+    if(!anyHardwareSlotUsedLocked())return false; // DR0-DR7 already zero; nothing to mask
+    if(!debugger_detail::ValidHardwareBreakpoint(addr,true,1,false))return false;
+    DebugBreakpointBinding binding{DebugBreakpointProcessAddress{}};
+    if(moduleBase&&moduleSize&&moduleGen&&addr>=moduleBase&&addr-moduleBase<moduleSize)
+        binding=DebugBreakpointModule{RuntimeVA{moduleBase},moduleSize,moduleGen};
+
+    if(hasSavedKiExceptionSlot_) {
+        HardwareSlots desired=hwSlots_;
+        if(hasSavedKiExceptionUnwindSlot_) {
+            for(size_t j=0;j<desired.size();++j) {
+                if(desired[j].used&&desired[j].internalSyscallOwner&&
+                   (desired[j].addr==activeExceptionUnwindVa_||
+                    (rtlRestoreContextVa_&&desired[j].addr==rtlRestoreContextVa_))) {
+                    HwSlot restoredUnwind=savedKiExceptionUnwindSlot_;
+                    if(restoredUnwind.used) {
+                        restoredUnwind.configurationRevision=
+                            desired[j].configurationRevision==UINT64_MAX?1:desired[j].configurationRevision+1;
+                    }
+                    desired[j]=restoredUnwind;
+                    break;
+                }
+            }
+        }
+        for(size_t i=0;i<desired.size();++i) {
+            if(desired[i].used&&desired[i].internalSyscallOwner&&
+               (desired[i].addr==activeExceptionMaskVa_||
+                desired[i].addr==kiUserExceptionDispatcherVa_||
+                (ntdllContinueSyscallVa_&&desired[i].addr==ntdllContinueSyscallVa_))) {
+                if(desired[i].addr==addr&&!hasSavedKiExceptionUnwindSlot_) {
+                    activeExceptionMaskVa_=addr;
+                    return true;
+                }
+                const uint64_t revision=desired[i].configurationRevision==UINT64_MAX?1:desired[i].configurationRevision+1;
+                desired[i]={true,addr,HwKind::Execute,1,false,{},revision,binding,false,false,true,false,true};
+                DebugCommandError error=DebugCommandError::None;
+                if(!applyHardwareConfigurationLocked(desired,false,{},error))return false;
+                activeExceptionMaskVa_=addr;
+                hasSavedKiExceptionUnwindSlot_=false;
+                savedKiExceptionUnwindSlot_={};
+                activeExceptionUnwindVa_=0;
+                return true;
+            }
+        }
+        hasSavedKiExceptionSlot_=false;
+        hasSavedKiExceptionUnwindSlot_=false;
+        savedKiExceptionSlot_={};
+        savedKiExceptionUnwindSlot_={};
+        activeExceptionMaskVa_=0;
+        activeExceptionUnwindVa_=0;
+    }
+
+    // Prefer a free slot; otherwise borrow the last internalSyscallOwner slot (never user/entry/action).
+    size_t idx=hwSlots_.size();
+    for(size_t i=0;i<hwSlots_.size();++i) {
+        if(!hwSlots_[i].used){idx=i;break;}
+    }
+    if(idx==hwSlots_.size()) {
+        for(size_t i=hwSlots_.size();i-- > 0;) {
+            if(hwSlots_[i].used&&hwSlots_[i].internalSyscallOwner){idx=i;break;}
+        }
+    }
+    if(idx==hwSlots_.size())return false;
+    HardwareSlots desired=hwSlots_;
+    savedKiExceptionSlot_=hwSlots_[idx];
+    const uint64_t revision=desired[idx].configurationRevision==UINT64_MAX?1:desired[idx].configurationRevision+1;
+    desired[idx]={true,addr,HwKind::Execute,1,false,{},revision,binding,false,false,true,false,true};
+    DebugCommandError error=DebugCommandError::None;
+    if(!applyHardwareConfigurationLocked(desired,false,{},error)) {
+        savedKiExceptionSlot_={};
+        return false;
+    }
+    hasSavedKiExceptionSlot_=true;
+    activeExceptionMaskVa_=addr;
+    return true;
+}
+bool Debugger::transitionInternalKiExceptionToContinueHardwareBp(uint64_t continueVa,
+                                                                 uint64_t unwindVa,
+                                                                 uint64_t moduleBase,
+                                                                 uint64_t moduleSize,
+                                                                 uint64_t moduleGen) {
+    if(!continueVa||isWow64_.load())return false;
+    std::lock_guard lock(mtx_);
+    if(!hasSavedKiExceptionSlot_||hardwareMutation_||requiredHardware_||hardwareEventClear_)return false;
+    if(!debugger_detail::ValidHardwareBreakpoint(continueVa,true,1,false))return false;
+
+    size_t borrowedIdx=hwSlots_.size();
+    bool alreadyCoveredElsewhere=false;
+    for(size_t i=0;i<hwSlots_.size();++i) {
+        if(!hwSlots_[i].used||!hwSlots_[i].internalSyscallOwner)continue;
+        if(borrowedIdx==hwSlots_.size()&&
+           (hwSlots_[i].addr==activeExceptionMaskVa_||hwSlots_[i].addr==kiUserExceptionDispatcherVa_)) {
+            borrowedIdx=i;
+        } else if(hwSlots_[i].addr==continueVa) {
+            alreadyCoveredElsewhere=true;
+        }
+    }
+    if(borrowedIdx==hwSlots_.size())return false;
+
+    HardwareSlots desired=hwSlots_;
+    if(alreadyCoveredElsewhere&&!unwindVa) {
+        HwSlot restored=savedKiExceptionSlot_;
+        if(restored.used) {
+            restored.configurationRevision=
+                desired[borrowedIdx].configurationRevision==UINT64_MAX?1:desired[borrowedIdx].configurationRevision+1;
+        }
+        desired[borrowedIdx]=restored;
+        DebugCommandError error=DebugCommandError::None;
+        if(!applyHardwareConfigurationLocked(desired,true,{},error))return false;
+        hasSavedKiExceptionSlot_=false;
+        savedKiExceptionSlot_={};
+        activeExceptionMaskVa_=0;
+        return true;
+    }
+
+    auto moduleBindFor=[&](uint64_t va)->DebugBreakpointBinding {
+        if(moduleBase&&moduleSize&&moduleGen&&va>=moduleBase&&va-moduleBase<moduleSize)
+            return DebugBreakpointModule{RuntimeVA{moduleBase},moduleSize,moduleGen};
+        return DebugBreakpointProcessAddress{};
+    };
+
+    const uint64_t revision=desired[borrowedIdx].configurationRevision==UINT64_MAX?1:desired[borrowedIdx].configurationRevision+1;
+    desired[borrowedIdx]={true,continueVa,HwKind::Execute,1,false,{},revision,moduleBindFor(continueVa),false,false,true,false,true};
+
+    bool armedUnwind=false;
+    HwSlot candidateSavedUnwind{};
+    if(unwindVa&&unwindVa!=continueVa&&debugger_detail::ValidHardwareBreakpoint(unwindVa,true,1,false)&&!hasSavedKiExceptionUnwindSlot_) {
+        size_t unwindIdx=desired.size();
+        for(size_t i=0;i<desired.size();++i) {
+            if(i!=borrowedIdx&&!desired[i].used){unwindIdx=i;break;}
+        }
+        // If all 4 slots are used, prefer borrowing slot 1 (NtSetInformationThread) so
+        // slot 0 (NtQueryInformationProcess) and slot 2 (NtGetContextThread) remain live
+        // even inside the VEH/SEH filter before RtlRestoreContext / NtContinue runs.
+        if(unwindIdx==desired.size()&&1u<desired.size()&&1u!=borrowedIdx&&
+           desired[1].used&&desired[1].internalSyscallOwner) {
+            unwindIdx=1u;
+        }
+        if(unwindIdx==desired.size()) {
+            for(size_t i=desired.size();i-- > 0;) {
+                if(i!=borrowedIdx&&desired[i].used&&desired[i].internalSyscallOwner){unwindIdx=i;break;}
+            }
+        }
+        if(unwindIdx<desired.size()) {
+            candidateSavedUnwind=desired[unwindIdx];
+            const uint64_t urev=desired[unwindIdx].configurationRevision==UINT64_MAX?1:desired[unwindIdx].configurationRevision+1;
+            desired[unwindIdx]={true,unwindVa,HwKind::Execute,1,false,{},urev,moduleBindFor(unwindVa),false,false,true,false,true};
+            armedUnwind=true;
+        }
+    }
+
+    DebugCommandError error=DebugCommandError::None;
+    if(!applyHardwareConfigurationLocked(desired,true,{},error))return false;
+    activeExceptionMaskVa_=continueVa;
+    if(armedUnwind) {
+        savedKiExceptionUnwindSlot_=candidateSavedUnwind;
+        hasSavedKiExceptionUnwindSlot_=true;
+        activeExceptionUnwindVa_=unwindVa;
+    }
+    return true;
+}
+bool Debugger::restoreInternalKiExceptionHardwareBp() {
+    std::lock_guard lock(mtx_);
+    if(!hasSavedKiExceptionSlot_&&!hasSavedKiExceptionUnwindSlot_)return true;
+    HardwareSlots desired=hwSlots_;
+    bool found=false;
+    if(hasSavedKiExceptionSlot_) {
+        for(size_t i=0;i<desired.size();++i) {
+            if(desired[i].used&&desired[i].internalSyscallOwner&&
+               (desired[i].addr==activeExceptionMaskVa_||
+                desired[i].addr==kiUserExceptionDispatcherVa_||
+                (ntdllContinueSyscallVa_&&desired[i].addr==ntdllContinueSyscallVa_))) {
+                HwSlot restored=savedKiExceptionSlot_;
+                if(restored.used) {
+                    restored.configurationRevision=
+                        desired[i].configurationRevision==UINT64_MAX?1:desired[i].configurationRevision+1;
+                }
+                desired[i]=restored;
+                found=true;
+                break;
+            }
+        }
+    }
+    if(hasSavedKiExceptionUnwindSlot_) {
+        for(size_t i=0;i<desired.size();++i) {
+            if(desired[i].used&&desired[i].internalSyscallOwner&&
+               (desired[i].addr==activeExceptionUnwindVa_||
+                (rtlRestoreContextVa_&&desired[i].addr==rtlRestoreContextVa_))) {
+                HwSlot restored=savedKiExceptionUnwindSlot_;
+                if(restored.used) {
+                    restored.configurationRevision=
+                        desired[i].configurationRevision==UINT64_MAX?1:desired[i].configurationRevision+1;
+                }
+                desired[i]=restored;
+                found=true;
+                break;
+            }
+        }
+    }
+    hasSavedKiExceptionSlot_=false;
+    hasSavedKiExceptionUnwindSlot_=false;
+    savedKiExceptionSlot_={};
+    savedKiExceptionUnwindSlot_={};
+    activeExceptionMaskVa_=0;
+    activeExceptionUnwindVa_=0;
+    if(!found)return true;
+    DebugCommandError error=DebugCommandError::None;
+    return applyHardwareConfigurationLocked(desired,true,{},error);
 }
 bool Debugger::clearHardwareForCleanup(const NativeHardwareApi* native) {
     std::lock_guard lock(mtx_);DebugCommandError error;

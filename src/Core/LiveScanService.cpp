@@ -1084,4 +1084,310 @@ void LiveScanService::runJob(const Job& job) {
     publish(std::move(res)); // don't deliver a result a detach/reload superseded
 }
 
+namespace {
+
+enum class PeSecKind : uint8_t { Data, TableNoise, Code, Packer };
+
+struct PeSecSpan {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    PeSecKind kind = PeSecKind::Data;
+};
+
+uint16_t readLe16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t readLe32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool isPackerSectionName(std::string_view lower) noexcept {
+    static constexpr std::string_view kPrefixes[] = {
+        ".vmp", "vmp0", "vmp1", "vmp2", ".themida", ".winlice",
+        ".enigma", ".upx", "upx0", "upx1", ".nsp", ".packed",
+        ".petite", ".aspack", ".mpress", ".vm"
+    };
+    for (std::string_view pfx : kPrefixes) {
+        if (lower.size() >= pfx.size() && lower.substr(0, pfx.size()) == pfx)
+            return true;
+    }
+    return false;
+}
+
+std::vector<PeSecSpan> parseLivePeSections(uint64_t modBase, uint64_t modSize,
+                                           const MemReader& reader) {
+    std::vector<PeSecSpan> out;
+    if (!reader || !modBase) return out;
+    uint8_t dos[64]{};
+    if (reader(modBase, dos, sizeof(dos)) != sizeof(dos)) return out;
+    if (readLe16(dos) != 0x5A4Du) return out;
+    const uint32_t lfanew = readLe32(dos + 0x3C);
+    if (lfanew < 0x40u || lfanew > 0x100000u) return out;
+    if (modSize && static_cast<uint64_t>(lfanew) + 24u > modSize) return out;
+    if (modBase > UINT64_MAX - lfanew - 24u) return out;
+
+    uint8_t nt[24]{};
+    if (reader(modBase + lfanew, nt, sizeof(nt)) != sizeof(nt)) return out;
+    if (readLe32(nt) != 0x00004550u) return out;
+    const uint16_t numSec = readLe16(nt + 6);
+    const uint16_t optSize = readLe16(nt + 20);
+    if (numSec == 0 || numSec > 96u || optSize > 4096u) return out;
+
+    const uint64_t secOff = static_cast<uint64_t>(lfanew) + 24u + optSize;
+    const size_t secBytes = static_cast<size_t>(numSec) * 40u;
+    if (modSize && secOff + secBytes > modSize) return out;
+    if (modBase > UINT64_MAX - secOff - secBytes) return out;
+
+    std::vector<uint8_t> secBuf(secBytes);
+    if (reader(modBase + secOff, secBuf.data(), secBytes) != secBytes) return out;
+
+    out.reserve(numSec);
+    for (uint16_t i = 0; i < numSec; ++i) {
+        const uint8_t* s = secBuf.data() + static_cast<size_t>(i) * 40u;
+        std::string name;
+        name.reserve(8);
+        for (size_t c = 0; c < 8 && s[c] != 0; ++c) {
+            unsigned char ch = s[c];
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<unsigned char>(ch - 'A' + 'a');
+            name.push_back(static_cast<char>(ch));
+        }
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+
+        const uint32_t vsize = readLe32(s + 8);
+        const uint32_t rva   = readLe32(s + 12);
+        const uint32_t rsize = readLe32(s + 16);
+        const uint32_t chars = readLe32(s + 36);
+        uint64_t len = vsize ? vsize : rsize;
+        if (!len || (modSize && rva >= modSize) || modBase > UINT64_MAX - rva) continue;
+        if (modSize && len > modSize - rva) len = modSize - rva;
+        const uint64_t start = modBase + rva;
+        if (start > UINT64_MAX - len) continue;
+
+        PeSecKind kind = PeSecKind::Data;
+        if (isPackerSectionName(name)) {
+            kind = PeSecKind::Packer;
+        } else if (name == ".pdata" || name == ".reloc") {
+            kind = PeSecKind::TableNoise;
+        } else if ((chars & 0x20000000u) != 0 || name == ".text" || name == "code") {
+            kind = PeSecKind::Code;
+        }
+        out.push_back({start, start + len, kind});
+    }
+
+    std::sort(out.begin(), out.end(), [](const PeSecSpan& a, const PeSecSpan& b) {
+        return a.start != b.start ? a.start < b.start : a.end < b.end;
+    });
+    // Normalize overlapping section spans so interval splitting stays strictly monotonic.
+    std::vector<PeSecSpan> disjoint;
+    disjoint.reserve(out.size());
+    uint64_t covered = 0;
+    for (PeSecSpan sp : out) {
+        if (sp.end <= covered) continue;
+        if (sp.start < covered) sp.start = covered;
+        if (sp.start < sp.end) {
+            covered = sp.end;
+            disjoint.push_back(sp);
+        }
+    }
+    return disjoint;
+}
+
+void appendCoalesced(std::vector<LiveRange>& dst, uint64_t base, uint64_t size) {
+    if (!size || base > UINT64_MAX - size) return;
+    if (!dst.empty() && dst.back().base <= UINT64_MAX - dst.back().size &&
+        dst.back().base + dst.back().size == base) {
+        dst.back().size += size;
+    } else {
+        dst.push_back({base, size});
+    }
+}
+
+void routeModuleSubspan(uint64_t segStart, uint64_t segEnd, uint64_t modBase,
+                        const std::vector<PeSecSpan>& sections, bool regionExec,
+                        std::vector<LiveRange>& dataBucket,
+                        std::vector<LiveRange>& codeBucket,
+                        std::vector<LiveRange>& packerBucket) {
+    if (segStart >= segEnd) return;
+    if (sections.empty()) {
+        appendCoalesced(regionExec ? codeBucket : dataBucket, segStart, segEnd - segStart);
+        return;
+    }
+    const uint64_t firstSecStart = sections.front().start;
+    uint64_t cur = segStart;
+    for (const PeSecSpan& sec : sections) {
+        if (sec.end <= cur) continue;
+        if (sec.start >= segEnd) break;
+        if (cur < sec.start) {
+            const uint64_t gapEnd = (std::min)(segEnd, sec.start);
+            const bool isPeHeaderGap = (cur >= modBase && gapEnd <= firstSecStart);
+            appendCoalesced((isPeHeaderGap || regionExec) ? codeBucket : dataBucket,
+                            cur, gapEnd - cur);
+            cur = gapEnd;
+        }
+        const uint64_t ovEnd = (std::min)(segEnd, sec.end);
+        if (cur < ovEnd) {
+            std::vector<LiveRange>& target =
+                sec.kind == PeSecKind::Packer ? packerBucket :
+                (sec.kind == PeSecKind::Code || sec.kind == PeSecKind::TableNoise) ? codeBucket :
+                dataBucket;
+            appendCoalesced(target, cur, ovEnd - cur);
+            cur = ovEnd;
+        }
+    }
+    if (cur < segEnd) {
+        const bool isPeHeaderGap = (cur >= modBase && segEnd <= firstSecStart);
+        appendCoalesced((isPeHeaderGap || regionExec) ? codeBucket : dataBucket,
+                        cur, segEnd - cur);
+    }
+}
+
+} // namespace
+
+std::vector<LiveRange> BuildPrioritizedLiveStringRanges(
+    uint64_t mainBase, uint64_t mainSize,
+    std::span<const LiveModuleSpan> modules,
+    std::span<const LiveMemoryRegion> regions,
+    const MemReader& headerReader,
+    const LiveStringScanOptions& options) {
+    struct ModEntry {
+        uint64_t base = 0;
+        uint64_t end = 0;
+        bool isMain = false;
+        bool isSystem = false;
+        bool sectionsParsed = false;
+        std::vector<PeSecSpan> sections;
+    };
+
+    std::vector<ModEntry> mods;
+    mods.reserve(modules.size() + 1);
+    bool sawMain = false;
+    for (const LiveModuleSpan& m : modules) {
+        if (!m.base || !m.size || m.base > UINT64_MAX - m.size) continue;
+        const bool isMain = (mainBase != 0 && m.base == mainBase);
+        if (isMain) {
+            sawMain = true;
+            if (!mainSize) mainSize = m.size;
+        }
+        mods.push_back({m.base, m.base + m.size, isMain, isMain ? false : m.isSystemModule, false, {}});
+    }
+    if (!sawMain && mainBase && mainSize && mainBase <= UINT64_MAX - mainSize) {
+        mods.push_back({mainBase, mainBase + mainSize, true, false, false, {}});
+    }
+    std::sort(mods.begin(), mods.end(), [](const ModEntry& a, const ModEntry& b) {
+        return a.base != b.base ? a.base < b.base : a.end < b.end;
+    });
+    // Deduplicate identical module bases.
+    mods.erase(std::unique(mods.begin(), mods.end(), [](const ModEntry& a, const ModEntry& b) {
+        return a.base == b.base;
+    }), mods.end());
+
+    auto ensureSections = [&](ModEntry& m) -> const std::vector<PeSecSpan>& {
+        if (!m.sectionsParsed) {
+            m.sectionsParsed = true;
+            m.sections = parseLivePeSections(m.base, m.end - m.base, headerReader);
+        }
+        return m.sections;
+    };
+
+    std::vector<LiveRange> tier1MainData;
+    std::vector<LiveRange> tier2AppData;
+    std::vector<LiveRange> tier3PrivateData;
+    std::vector<LiveRange> tier4MainCode;
+    std::vector<LiveRange> tier4AppCode;
+    std::vector<LiveRange> tier5SysData;
+    std::vector<LiveRange> tier5SysCode;
+    std::vector<LiveRange> tier5Packer;
+
+    uint64_t privateBytes = 0;
+    constexpr uint32_t kMemCommit = 0x1000u;
+    constexpr uint32_t kMemPrivate = 0x20000u;
+    constexpr uint32_t kNoAccessOrGuard = 0x101u;
+
+    for (const LiveMemoryRegion& rg : regions) {
+        if (!rg.size || rg.base > UINT64_MAX - rg.size) continue;
+        if (rg.state != kMemCommit || !rg.readable || (rg.protect & kNoAccessOrGuard) != 0)
+            continue;
+        const uint64_t rgEnd = rg.base + rg.size;
+        uint64_t cur = rg.base;
+
+        for (ModEntry& m : mods) {
+            if (m.end <= cur) continue;
+            if (m.base >= rgEnd) break;
+            if (cur < m.base) {
+                const uint64_t gapEnd = (std::min)(rgEnd, m.base);
+                const uint64_t gapLen = gapEnd - cur;
+                if (options.includePrivateMemory && rg.type == kMemPrivate && !rg.executable &&
+                    gapLen <= options.maxPrivateRegionBytes &&
+                    gapLen <= options.maxTotalPrivateBytes - privateBytes) {
+                    privateBytes += gapLen;
+                    appendCoalesced(tier3PrivateData, cur, gapLen);
+                }
+                cur = gapEnd;
+            }
+            const uint64_t ovEnd = (std::min)(rgEnd, m.end);
+            if (cur < ovEnd) {
+                if (m.isMain) {
+                    routeModuleSubspan(cur, ovEnd, m.base, ensureSections(m), rg.executable,
+                                       tier1MainData, tier4MainCode, tier5Packer);
+                } else if (!m.isSystem) {
+                    routeModuleSubspan(cur, ovEnd, m.base, ensureSections(m), rg.executable,
+                                       tier2AppData, tier4AppCode, tier5Packer);
+                } else if (options.includeSystemModules) {
+                    appendCoalesced(rg.executable ? tier5SysCode : tier5SysData, cur, ovEnd - cur);
+                }
+                cur = ovEnd;
+            }
+        }
+        if (cur < rgEnd) {
+            const uint64_t tailLen = rgEnd - cur;
+            if (options.includePrivateMemory && rg.type == kMemPrivate && !rg.executable &&
+                tailLen <= options.maxPrivateRegionBytes &&
+                tailLen <= options.maxTotalPrivateBytes - privateBytes) {
+                privateBytes += tailLen;
+                appendCoalesced(tier3PrivateData, cur, tailLen);
+            }
+        }
+    }
+
+    const bool anyFromRegions =
+        !tier1MainData.empty() || !tier2AppData.empty() || !tier3PrivateData.empty() ||
+        !tier4MainCode.empty() || !tier4AppCode.empty() ||
+        !tier5SysData.empty() || !tier5SysCode.empty() || !tier5Packer.empty();
+
+    if (!anyFromRegions && !mods.empty()) {
+        for (ModEntry& m : mods) {
+            if (m.isMain) {
+                routeModuleSubspan(m.base, m.end, m.base, ensureSections(m), false,
+                                   tier1MainData, tier4MainCode, tier5Packer);
+            } else if (!m.isSystem) {
+                routeModuleSubspan(m.base, m.end, m.base, ensureSections(m), false,
+                                   tier2AppData, tier4AppCode, tier5Packer);
+            } else if (options.includeSystemModules) {
+                appendCoalesced(tier5SysData, m.base, m.end - m.base);
+            }
+        }
+    }
+
+    std::vector<LiveRange> ordered;
+    ordered.reserve(tier1MainData.size() + tier2AppData.size() + tier3PrivateData.size() +
+                    tier4MainCode.size() + tier4AppCode.size() +
+                    tier5SysData.size() + tier5SysCode.size() + tier5Packer.size());
+    auto appendAll = [&](const std::vector<LiveRange>& src) {
+        ordered.insert(ordered.end(), src.begin(), src.end());
+    };
+    appendAll(tier1MainData);
+    appendAll(tier2AppData);
+    appendAll(tier3PrivateData);
+    appendAll(tier4MainCode);
+    appendAll(tier4AppCode);
+    appendAll(tier5SysData);
+    appendAll(tier5SysCode);
+    appendAll(tier5Packer);
+    return ordered;
+}
+
 } // namespace ds

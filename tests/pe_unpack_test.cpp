@@ -641,7 +641,63 @@ static void testObservedImportIdentities() {
     }
 }
 
+// Loader stubs rewrite their own in-memory headers (UPX clears the write bit
+// after unpacking) and their relocation tables can describe only the stub.
+static void testFileSectionDeclarationsAndLoaderOnlyRelocations() {
+    const uint32_t dataHeader = 0x188 + 3 * 40 + 36;
+    {
+        auto fixture = buildMappedPe64();
+        put<uint32_t>(fixture.mapped, dataHeader, 0x40000040u); // runtime cleared .data write
+        PeUnpackOptions options;
+        options.runtimeImageBase = fixture.runtimeBase;
+        options.hasOep = true;
+        options.oepVA = fixture.runtimeBase + 0x1050;
+        options.fileSections = { {0x1000, 0x600, 0x60000020u}, {0x2000, 0x800, 0x40000040u},
+                                 {0x3000, 0x200, 0x42000040u}, {0x4000, 0x200, 0xc0000040u} };
+        auto result = RebuildMappedPe(fixture.mapped, options);
+        CHECK(result.success && result.repairs.sectionWriteRestored == 1 && hasIssue(result, "section-write-restored"));
+        CHECK(result.success && (get<uint32_t>(result.image, dataHeader) & 0x80000000u));
+        CHECK(result.report.find("write bits restored: 1") != std::string::npos);
+        options.fileSections[3].rva = 0x4800; // a different layout is never adopted
+        result = RebuildMappedPe(fixture.mapped, options);
+        CHECK(result.success && result.repairs.sectionWriteRestored == 0 && hasIssue(result, "file-sections-differ"));
+        options.fileSections[3] = {0x4000, 0x200, 0xe0000040u}; // more than the write bit differs
+        result = RebuildMappedPe(fixture.mapped, options);
+        CHECK(result.success && result.repairs.sectionWriteRestored == 0);
+    }
+    {
+        auto fixture = buildMappedPe64();
+        PeUnpackOptions options;
+        options.runtimeImageBase = fixture.runtimeBase;
+        options.hasOep = true;
+        options.oepVA = fixture.runtimeBase + 0x1050;
+        options.entryRelocationCoverageRequired = true;
+        auto result = RebuildMappedPe(fixture.mapped, options);
+        // The DIR64 at .text+0x100 covers the entry section: normal behavior.
+        CHECK(result.success && !result.repairs.relocationsStripped);
+        CHECK(result.outputImageBase == fixture.preferredBase && result.repairs.relocationEntriesNormalized == 1);
+        // Move the only relocation into .data: the table now describes none of
+        // the runtime-written entry section.
+        put<uint32_t>(fixture.mapped, 0x3000, 0x4000);
+        put<uint16_t>(fixture.mapped, 0x3008, static_cast<uint16_t>((10u << 12) | 0x180));
+        put<uint64_t>(fixture.mapped, 0x4180, fixture.runtimeBase + 0x4000);
+        result = RebuildMappedPe(fixture.mapped, options);
+        CHECK(result.success && result.repairs.relocationsStripped && hasIssue(result, "relocs-loader-only"));
+        CHECK(result.outputImageBase == fixture.runtimeBase && result.repairs.relocationEntriesNormalized == 0);
+        CHECK(get<uint32_t>(result.image, fixture.opt + 112 + 5 * 8) == 0 &&
+              get<uint32_t>(result.image, fixture.opt + 112 + 5 * 8 + 4) == 0);
+        CHECK(get<uint16_t>(result.image, fixture.pe + 4 + 18) & 0x0001u);   // RELOCS_STRIPPED
+        CHECK(!(get<uint16_t>(result.image, fixture.opt + 70) & 0x0040u));  // no DYNAMIC_BASE
+        CHECK(get<uint64_t>(result.image, fixture.opt + 24) == fixture.runtimeBase);
+        // Without the requirement the historical normalization is unchanged.
+        options.entryRelocationCoverageRequired = false;
+        result = RebuildMappedPe(fixture.mapped, options);
+        CHECK(result.success && !result.repairs.relocationsStripped && result.outputImageBase == fixture.preferredBase);
+    }
+}
+
 int main() {
+    testFileSectionDeclarationsAndLoaderOnlyRelocations();
     // Runtime base zero is explicit captured address evidence, not an absent
     // value. Normal PE shape/coverage/architecture checks still apply.
     {

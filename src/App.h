@@ -39,6 +39,7 @@
 #include "Core/PassiveDump.h"
 #include "Core/PeUnpack.h"
 #include "Core/Preferences.h"
+#include "Core/ProcessManager.h"
 #include "Core/Project.h"
 #include "Core/RuntimeScan.h"
 #include "Core/StaticUnpack.h"
@@ -170,6 +171,30 @@ struct AppContext {
         requestedSourcePath = std::move(path);
         requestedTab = "Sources";
     }
+    // Sources -> Binary View: a source token found in native bytes. A hit in
+    // the active image carries that image's identity; a hit in a module that
+    // is not open carries its path and waits for that load. Either way the
+    // consumer re-checks that `expected` is still at `fileOffset` before it
+    // navigates, so text never becomes an address without byte evidence.
+    struct NativeStringLink {
+        bool pending = false;
+        std::string path;
+        DocumentResultIdentity owner;
+        uint64_t fileOffset = 0;
+        std::string expected;
+        bool findUses = false; // Also list the code that references the string.
+    };
+    NativeStringLink               requestedNativeLink;
+    void openNativeString(NativeStringLink link) {
+        link.pending = true;
+        requestedNativeLink = std::move(link);
+        requestedTab = "Binary View";
+    }
+    DocumentResultIdentity staticResultIdentity() const {
+        return MakeDocumentResultIdentity(staticDocumentId(), staticImageGeneration(), staticBinary().loaded(),
+            staticBinary().loaded() ? staticBinary().contentHash() : 0,
+            staticBinary().loaded() ? staticBinary().imageRevision() : 0);
+    }
     bool openSourceDialog();
     // FILE Cortex handoffs capture the exact image and decoder. The consumer
     // retires them after replacement, edits or decoder changes.
@@ -228,6 +253,10 @@ struct AppContext {
     // selected PID without coupling that tab to file dialogs or worker lifetime.
     bool                           requestedPassiveDump   = false;
     uint32_t                       requestedPassiveDumpPid = 0;
+    bool                           requestedOpenAppDialog = false;
+    bool                           requestedAntiDebugPopup = false;
+    bool                           requestedAutoUnpack    = false;
+    bool                           requestedAdaptiveUnpack = false;
     // The Binary View builds trace breakpoint sites in small bounded slices from
     // its already-indexed listing. These mirrors let the global status bar expose
     // that pre-planting phase without reaching into tab-private state.
@@ -238,6 +267,8 @@ struct AppContext {
     bool                           binaryJustLoaded      = false; // set on load, consumed by Binary View
     DocumentResultIdentity         requestedFileOffsetOwner;
     DocumentLocation               requestedGoto;                // typed cross-tab address, validity and LIVE owner
+    DocumentView                   requestedGotoView = DocumentView::Assembly; // honoured only with requestedGotoViewValid
+    bool                           requestedGotoViewValid = false;
     bool                           requestedFollowRip = false;
     uint32_t                       requestedFollowRipTid = 0;
     uint64_t                       requestedFollowRipStop = 0;
@@ -303,8 +334,16 @@ struct AppContext {
     // to the Binary View tab.
     void gotoAddress(ImageVA va) {
         requestedFollowRip = false;
+        requestedGotoViewValid = false;
         requestedGoto = DocumentLocation{va};
         requestedTab = "Binary View";
+    }
+    // Like gotoAddress, and also selects the representation (for example the
+    // pseudocode of the function containing a referencing instruction).
+    void gotoAddressView(ImageVA va, DocumentView view) {
+        gotoAddress(va);
+        requestedGotoView = view;
+        requestedGotoViewValid = true;
     }
 
     // Like gotoAddress, but `va` is a live (ASLR-relocated) runtime address — e.g. a
@@ -314,6 +353,7 @@ struct AppContext {
     void gotoAddressLive(RuntimeVA va, DebugTargetIdentity target) {
         if (!target.valid()) return;
         requestedFollowRip = false;
+        requestedGotoViewValid = false;
         requestedGoto = DocumentLocation{va, target};
         requestedTab = "Binary View";
     }
@@ -323,6 +363,7 @@ struct AppContext {
             staticBinary().loaded(), staticBinary().contentHash(), staticBinary().imageRevision());
         if (!SameDocumentResultImage(owner, current)) return;
         requestedFollowRip = false;
+        requestedGotoViewValid = false;
         requestedFileOffsetOwner = owner;
         requestedGoto = DocumentLocation{offset};
         requestedTab = "Binary View";
@@ -584,6 +625,7 @@ public:
         bool success = false; // candidate was staged as a document command
         bool cancelled = false;
         bool offerRaw = false;
+        bool redirectToSources = false;
         std::string path;
         std::string error;
         DocumentCommandOutcome liveOutcome; // originating live handoff, including worker failure
@@ -757,14 +799,23 @@ public:
     uint64_t debugLaunchRequest = 0;
     DocumentId debugLaunchDocument{};
     uint64_t debugLaunchImageGeneration = 0;
+    std::string lastDebugLaunchExecutable;
+    bool lastDebugLaunchBreakAtEntry = true;
+    bool lastDebugLaunchRunFreely = false;
 
     uint64_t requestDebugLaunch(DbgLaunchRequest request, std::string& err) {
         if (managedDebugActive()) { err = "Disconnect the .NET / C# session before starting native debugging."; return 0; }
+        const std::string launchedExe = request.executable;
+        const bool launchedBreakAtEntry = request.breakAtEntry;
+        const bool launchedRunFreely = request.runFreely;
         const uint64_t id = debug.requestLaunch(std::move(request), &err);
         if (id) {
             debugLaunchRequest = id;
             debugLaunchDocument = staticDocumentId();
             debugLaunchImageGeneration = staticImageGeneration();
+            lastDebugLaunchExecutable = launchedExe;
+            lastDebugLaunchBreakAtEntry = launchedBreakAtEntry;
+            lastDebugLaunchRunFreely = launchedRunFreely;
         }
         return id;
     }
@@ -784,20 +835,14 @@ public:
             debugLaunchImageGeneration == staticImageGeneration();
     }
 
+    // If the active image is a static-recovered residual-protector artifact
+    // (e.g. foo.static-unpacked.exe), locate the original packed sibling foo.exe.
+    std::string findOriginalPackedExecutable() const;
+
     // Shared toolbar / command palette / Binary View Run path. True means queued.
     // The default runs to the PE entry; false retains the initial system stop.
-    bool launchAndDebug(std::string& err, bool breakAtEntry = true) {
-        if (!binaryLaunchable()) {
-            err = staticBinary().loaded() && !binaryDebugArchitectureMatches()
-                ? std::string("the Win32 debugger requires a matching x86/x64 PE machine and decoder mode; active architecture is ") + ArchName(staticArch())
-                : "the active image is not a launchable on-disk PE executable";
-            return false;
-        }
-        DbgLaunchRequest request;
-        request.executable = staticBinary().path();
-        request.breakAtEntry = breakAtEntry;
-        return requestDebugLaunch(std::move(request), err) != 0;
-    }
+    bool launchAndDebug(std::string& err, bool breakAtEntry = true,
+                        bool runAsInvoker = false, bool runFreely = false);
 
     // Opens a Win32 file dialog and loads the chosen binary. Returns true on
     // success. Defined in App.cpp (uses commdlg). Callable from any tab.
@@ -953,6 +998,7 @@ private:
         bool keptFile = false;
         bool cancelled = false;
         bool offerRaw = false;
+        bool redirectToSources = false;
         std::string path;
         std::string error;
         BinaryFile image;
@@ -1030,6 +1076,7 @@ private:
 
 class App {
     friend struct AdaptiveUnpackUiTestAccess;
+    friend struct UnpackEvidenceUiFixtureAccess;
     friend struct AppExitTestAccess;
     friend struct AxiomShellTestAccess;
     friend struct LiveModuleLoadTestAccess;
@@ -1125,6 +1172,9 @@ private:
     void browsePassiveExecutable();
     bool savePassiveDumpArtifacts(bool loadAfterSave);
     void renderAntiDebugPopup();
+    void renderOpenAppPopup();
+    void renderElevationPromptPopup();
+    void relaunchAsAdministrator();
     void renderSymbolSettingsPopup();
     void browseDllCustomHost();
     void saveBinaryAs();        // splice accumulated patches into a copy on disk (result -> toast)
@@ -1359,7 +1409,24 @@ private:
 
     bool                               antiDebugPopupOpen_ = false;
     AntiDebugPolicy                    antiDebugDraft_{};
+    std::array<char, 128>              antiDebugPinnedRvasBuf_{};
     std::string                        antiDebugError_;
+
+    struct OpenAppPopupState {
+        bool open = false;
+        bool armRecommendedHideDebugger = true;
+        int selected = -1;
+        char filter[160] = {};
+        std::vector<InstalledAppInfo> apps;
+        std::string status;
+        std::string error;
+    };
+    OpenAppPopupState                  openAppPopup_;
+    InstalledAppCatalog                installedAppCatalog_;
+    bool                               elevationPromptOpen_ = false;
+    std::string                        elevationPromptExecutable_;
+    bool                               elevationPromptBreakAtEntry_ = true;
+    bool                               elevationPromptRunFreely_ = false;
 
     bool                               symbolSettingsOpen_ = false;
     bool                               symbolNetworkDraft_ = false;

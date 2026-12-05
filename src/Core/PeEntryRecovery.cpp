@@ -189,6 +189,121 @@ std::string hex(uint32_t value) {
     return out.str();
 }
 
+void recognizeFollowOnMain(const std::vector<uint8_t>& bytes, const Image& image,
+                           const Function& crt, PeEntryCandidate& candidate) {
+    // Standard MSVC x64 UCRT invoke_main() inside __scrt_common_main_seh:
+    //   call _get_initial_{narrow,wide}_environment; mov rdi, rax
+    //   call __p___{argv,wargv}; mov rbx, [rax]
+    //   call __p___argc; mov r8, rdi; mov rdx, rbx; mov ecx, [rax]; call main; mov ebx, eax
+    const uint32_t crtSpan = crt.end - crt.begin;
+    if (crtSpan < 64 || crtSpan > 1024) return;
+    uint32_t foundMain = 0;
+    for (uint32_t off = 33; off + 36 <= crtSpan; ++off) {
+        const uint32_t at = crt.begin + off;
+        if (bytes[at] != 0xe8 ||
+            bytes[at + 5] != 0x48 || bytes[at + 6] != 0x8b || bytes[at + 7] != 0xf8 ||
+            bytes[at + 8] != 0xe8 ||
+            bytes[at + 13] != 0x48 || bytes[at + 14] != 0x8b || bytes[at + 15] != 0x18 ||
+            bytes[at + 16] != 0xe8 ||
+            bytes[at + 21] != 0x4c || bytes[at + 22] != 0x8b || bytes[at + 23] != 0xc7 ||
+            bytes[at + 24] != 0x48 || bytes[at + 25] != 0x8b || bytes[at + 26] != 0xd3 ||
+            bytes[at + 27] != 0x8b || bytes[at + 28] != 0x08 ||
+            bytes[at + 29] != 0xe8) continue;
+        const bool savesIntResult =
+            (bytes[at + 34] == 0x8b && bytes[at + 35] == 0xd8) ||
+            (at + 37 <= crt.end && bytes[at + 34] == 0x48 && bytes[at + 35] == 0x63 && bytes[at + 36] == 0xd8);
+        if (!savesIntResult) continue;
+        uint32_t target = 0;
+        if (!relative(bytes, at + 30, at + 34, target) || target == crt.begin) continue;
+        const Function* mainFn = functionAt(image, target);
+        if (mainFn) {
+            if (mainFn == &crt || !directUnwind(bytes, image, *mainFn)) continue;
+        } else if (!owned(image, target, 28, true)) {
+            continue;
+        }
+        if (foundMain && foundMain != target) return; // ambiguous
+        foundMain = target;
+    }
+    if (!foundMain) return;
+    candidate.mainRva = foundMain;
+
+    // Optional Rust C-entry shim: `main` packages `fn() -> ()` (`rust_main`) and
+    // calls `std::rt::lang_start_internal` (or `std::rt::lang_start`). LLVM/rustc
+    // sometimes omits `main` from `.pdata` while keeping `rust_main` and `lang_start`.
+    const Function* mainFn = functionAt(image, foundMain);
+    uint32_t mBegin = foundMain;
+    uint32_t mSpan = 64;
+    if (mainFn) {
+        mSpan = mainFn->end - mainFn->begin;
+    } else {
+        const auto nextIt = std::upper_bound(image.functions.begin(), image.functions.end(), foundMain,
+            [](uint32_t addr, const Function& f) { return addr < f.begin; });
+        if (nextIt != image.functions.end())
+            mSpan = std::min<uint32_t>(mSpan, nextIt->begin - foundMain);
+    }
+    if (mSpan < 24 || mSpan > 96 || !owned(image, mBegin, mSpan, true)) return;
+
+    const bool movR9Rdx =
+        (bytes[mBegin + 4] == 0x4c && bytes[mBegin + 5] == 0x8b && bytes[mBegin + 6] == 0xca) ||
+        (bytes[mBegin + 4] == 0x49 && bytes[mBegin + 5] == 0x89 && bytes[mBegin + 6] == 0xd1);
+    const bool movR8Rdx =
+        (bytes[mBegin + 4] == 0x4c && bytes[mBegin + 5] == 0x8b && bytes[mBegin + 6] == 0xc2) ||
+        (bytes[mBegin + 4] == 0x49 && bytes[mBegin + 5] == 0x89 && bytes[mBegin + 6] == 0xd0);
+
+    // Shape 1: sub rsp, imm8; mov r9, rdx; movsxd r8, ecx; lea rax, [rip+rust_main] ... call lang_start_internal
+    if (bytes[mBegin] == 0x48 && bytes[mBegin + 1] == 0x83 && bytes[mBegin + 2] == 0xec &&
+        movR9Rdx &&
+        bytes[mBegin + 7] == 0x4c && bytes[mBegin + 8] == 0x63 && bytes[mBegin + 9] == 0xc1 &&
+        bytes[mBegin + 10] == 0x48 && bytes[mBegin + 11] == 0x8d && bytes[mBegin + 12] == 0x05) {
+        const uint8_t frameImm = bytes[mBegin + 3];
+        uint32_t rustMain = 0;
+        if (!relative(bytes, mBegin + 13, mBegin + 17, rustMain) || rustMain == foundMain) return;
+        const Function* rustFn = functionAt(image, rustMain);
+        if (!rustFn) return;
+        uint32_t langStart = 0;
+        for (uint32_t p = 17; p + 10 <= mSpan; ++p) {
+            const uint32_t at = mBegin + p;
+            if (bytes[at] == 0xe8 &&
+                bytes[at + 5] == 0x48 && bytes[at + 6] == 0x83 && bytes[at + 7] == 0xc4 &&
+                bytes[at + 8] == frameImm && bytes[at + 9] == 0xc3) {
+                uint32_t callTarget = 0;
+                if (relative(bytes, at + 1, at + 5, callTarget) && callTarget != foundMain) {
+                    const Function* rtFn = functionAt(image, callTarget);
+                    if (rtFn && rtFn != rustFn) langStart = callTarget;
+                }
+                break;
+            }
+        }
+        if (langStart) {
+            candidate.rustMainRva = rustMain;
+            candidate.rustLangStartRva = langStart;
+        }
+        return;
+    }
+
+    // Shape 2: sub rsp, 0x28; mov r8, rdx; movsxd rdx, ecx; lea rcx, [rip+rust_main]; call lang_start
+    if (mSpan >= 28 &&
+        bytes[mBegin] == 0x48 && bytes[mBegin + 1] == 0x83 && bytes[mBegin + 2] == 0xec &&
+        movR8Rdx &&
+        bytes[mBegin + 7] == 0x48 && bytes[mBegin + 8] == 0x63 && bytes[mBegin + 9] == 0xd1 &&
+        bytes[mBegin + 10] == 0x48 && bytes[mBegin + 11] == 0x8d && bytes[mBegin + 12] == 0x0d &&
+        bytes[mBegin + 17] == 0xe8 &&
+        bytes[mBegin + 22] == 0x48 && bytes[mBegin + 23] == 0x83 && bytes[mBegin + 24] == 0xc4 &&
+        bytes[mBegin + 25] == bytes[mBegin + 3] && bytes[mBegin + 26] == 0xc3) {
+        uint32_t rustMain = 0, langStart = 0;
+        if (relative(bytes, mBegin + 13, mBegin + 17, rustMain) &&
+            relative(bytes, mBegin + 18, mBegin + 22, langStart) &&
+            rustMain != foundMain && langStart != foundMain) {
+            const Function* rustFn = functionAt(image, rustMain);
+            const Function* rtFn = functionAt(image, langStart);
+            if (rustFn && rtFn && rustFn != rtFn) {
+                candidate.rustMainRva = rustMain;
+                candidate.rustLangStartRva = langStart;
+            }
+        }
+    }
+}
+
 bool recognize(const std::vector<uint8_t>& bytes, const Image& image,
                const Function& entry, PeEntryCandidate& candidate) {
     constexpr uint8_t wrapper[] = { 0x48, 0x83, 0xec, 0x28, 0xe8 };
@@ -245,12 +360,19 @@ bool recognize(const std::vector<uint8_t>& bytes, const Image& image,
     candidate.crtRuntimeFunctionRecordRva = crt->record;
     candidate.cookieLoadRva = cookieInit + 13;
     candidate.cookieCompareRva = cookieInit + 30;
-    candidate.confidence = 0.90f;
+    recognizeFollowOnMain(bytes, image, *crt, candidate);
+    candidate.confidence = 0.90f +
+        (candidate.mainRva != 0 ? 0.04f : 0.0f) +
+        (candidate.rustMainRva != 0 ? 0.03f : 0.0f);
     candidate.evidence = "Static x64 CRT entry candidate at RVA " + hex(entry.begin) +
         "; exact 18-byte wrapper and active runtime-function record " + hex(entry.record) +
         "; cookie initialization " + hex(cookieInit) + " reads load-config cookie " + hex(image.cookie) +
-        " and compares the MSVC initial cookie; tail branch reaches CRT initialization " + hex(crtMain) +
-        ". Loader handoff, TLS/import readiness, and runnable output are not established.";
+        " and compares the MSVC initial cookie; tail branch reaches CRT initialization " + hex(crtMain);
+    if (candidate.mainRva)
+        candidate.evidence += "; UCRT invoke_main calls main at " + hex(candidate.mainRva);
+    if (candidate.rustMainRva)
+        candidate.evidence += " (Rust lang_start shim -> rust_main at " + hex(candidate.rustMainRva) + ")";
+    candidate.evidence += ". Loader handoff, TLS/import readiness, and runnable output are not established.";
     return true;
 }
 

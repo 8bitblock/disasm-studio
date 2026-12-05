@@ -1,9 +1,11 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [string]$BundleDirectory = (Join-Path $PSScriptRoot '../build/managed-adapter/3.2.0-1092')
+    [string]$BundleDirectory
 )
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in param defaults.
+if (!$BundleDirectory) { $BundleDirectory = Join-Path $PSScriptRoot '../build/managed-adapter/3.2.0-1092' }
 $imagePath = (Resolve-Path -LiteralPath $Executable).Path
 $names = @('dbgshim.dll', 'ManagedPart.dll', 'Microsoft.CodeAnalysis.CSharp.dll',
     'Microsoft.CodeAnalysis.CSharp.Scripting.dll', 'Microsoft.CodeAnalysis.dll',

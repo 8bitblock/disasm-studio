@@ -46,6 +46,15 @@ struct PeUnpackImport {
     bool alternativesComplete = true;
 };
 
+// FILE-declared section header facts for a captured image. Loader stubs can
+// rewrite their own in-memory section headers (UPX's DEP hardening clears
+// IMAGE_SCN_MEM_WRITE once unpacking finishes).
+struct PeUnpackFileSection {
+    uint32_t rva = 0;
+    uint32_t virtualSize = 0;
+    uint32_t characteristics = 0;
+};
+
 struct PeUnpackOptions {
     uint64_t runtimeImageBase = 0;
     uint64_t oepVA = 0;
@@ -59,6 +68,16 @@ struct PeUnpackOptions {
     // useful failure-artifact copy to avoid another image-sized allocation.
     bool     retainRawMappedImage = true;
     std::vector<PeUnpackImport> observedImports;
+    // When supplied with the same count, RVAs and virtual sizes as the
+    // captured table, a write bit that the FILE declared and the runtime
+    // header removed is restored (and reported). Nothing else is adopted.
+    std::vector<PeUnpackFileSection> fileSections;
+    // Set when the entry section was produced at runtime (a packer's
+    // virtual-only section). Its absolute pointers were relocated by the stub
+    // with data the captured relocation directory may not describe. Without at
+    // least one relocation target inside the entry section, the dump keeps its
+    // runtime base with relocations stripped instead of a partial rebase.
+    bool entryRelocationCoverageRequired = false;
 };
 
 struct PeUnpackRepairs {
@@ -69,6 +88,8 @@ struct PeUnpackRepairs {
     uint32_t importRunsRebuilt = 0;
     uint32_t loadConfigPointersRepaired = 0;
     uint32_t loadConfigPointersCleared = 0;
+    uint32_t sectionWriteRestored = 0;
+    bool relocationsStripped = false;
     bool entryPointChanged = false;
     bool imageBaseChanged = false;
     bool securityDirectoryCleared = false;

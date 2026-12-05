@@ -141,6 +141,7 @@ public:
     }
     const std::vector<ReturnObservation>& entries() const { return entries_; }
     const std::vector<CallObservation>& calls() const { return calls_; }
+    bool hasPending() const noexcept { return pending_.has_value(); }
 private:
     struct Pending {
         uint32_t tid = 0;

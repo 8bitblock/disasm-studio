@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include "FirmwareSniffer.h"
 #include "JavaScan.h"
+#include "PackerDetect.h"
 #include "Project.h"
 #include "RuntimeScan.h"
 #include "XrefIndex.h"
@@ -99,6 +100,9 @@ struct DocumentRuntimeMetadata {
     JavaScanResult    java;
     RuntimeScanResult runtime;
     FirmwareDetection firmware;
+    // Load-time packer/protector triage of the pristine file image. Scored
+    // hypotheses only; later patches do not refresh it.
+    PackerReport      packer;
 };
 
 enum class DocumentSaveState : uint8_t { Clean = 0, Dirty, Saving, Failed };

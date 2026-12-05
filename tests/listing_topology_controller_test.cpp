@@ -175,4 +175,20 @@ static void reviewedFailureEdges() {
     CHECK(bounded.controller.completePrefix(ticket,&result));
     page=bounded.controller.ensurePage(bounded.access(),5);CHECK(page&&page->boundaryExact&&!page->insns.empty());
 }
-int main(){reviewedFailureEdges();rootsPatchesAndTerminalFailures();prefixes();publication();dataAndLongInstructions();budgetsAndAnchors();std::printf("listing topology: %d failures\n",failures);return failures?1:0;}
+static void largeBinaryRootScaling() {
+    // Unpacked large Rust/C++ binaries (e.g. 33k+ .pdata functions + separated
+    // chunks) can publish >65k authoritative roots. Default topology limits must
+    // accept 70k+ roots while retaining browse checkpoint headroom.
+    Fixture f(256);
+    CHECK(f.controller.rootLimit() >= 262144);
+    CHECK(f.controller.descriptorLimit() >= 2097152);
+    auto rows = f.rows(256);
+    std::vector<uint64_t> roots;
+    roots.reserve(70000);
+    for (size_t i = 0; i < 70000; ++i)
+        roots.push_back((i * 12) % (256 * 4096));
+    CHECK(f.install(std::move(rows), std::move(roots)));
+    auto* page = f.controller.ensurePage(f.access(), 200);
+    CHECK(page && page->boundaryExact);
+}
+int main(){largeBinaryRootScaling();reviewedFailureEdges();rootsPatchesAndTerminalFailures();prefixes();publication();dataAndLongInstructions();budgetsAndAnchors();std::printf("listing topology: %d failures\n",failures);return failures?1:0;}

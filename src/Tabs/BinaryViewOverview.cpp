@@ -45,6 +45,81 @@ void BinaryViewTab::renderOverview(AppContext& ctx) {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", path.c_str());
     ImGui::TextDisabled("%zu sections | %zu imports | %zu exports / symbols",
                         binary.sections().size(), binary.imports().size(), binary.exports().size());
+    // Packing changes how everything below should be read, so it leads the page.
+    const auto& packer = ctx.staticRuntimeMetadata().packer;
+    const bool hasResidualProtector = std::any_of(
+        packer.evidence.begin(), packer.evidence.end(),
+        [](const PackerEvidence& ev) { return ev.code == "residual-protector-sections"; });
+    if (packer.applicable && (packer.verdict != PackerVerdict::NotIndicated || !packer.families.empty())) {
+        ImGui::TextColored(packer.verdict == PackerVerdict::Packed ? theme::col::warn() : theme::col::secondaryText(),
+                           "Packing: %s", packer.summary.c_str());
+        if (!packer.routeAdvice.empty())
+            ImGui::TextWrapped("Suggested route (%s): %s", PackerRouteName(packer.route), packer.routeAdvice.c_str());
+        if (!packer.oepHints.empty()) {
+            const auto& hint = packer.oepHints.front();
+            ImGui::TextWrapped("Static tail jump %s at 0x%llx -> 0x%llx (%s). Hypothesis: verify before dumping.",
+                               hint.pattern.c_str(), static_cast<unsigned long long>(hint.sourceVA),
+                               static_cast<unsigned long long>(hint.targetVA), hint.targetSection.c_str());
+        }
+        if (hasResidualProtector) {
+            ImGui::TextColored(theme::col::warn(),
+                "Static-recovered protector artifact: the entry was moved past the outer stub, so protector-wrapped imports remain uninitialized on disk. For live debugging, launch the original packed executable with Byte-Clean Hide Debugger, or use Passive Process Dump.");
+            const DbgSnapshot resSnap = ctx.frameDebugSnapshot ? *ctx.frameDebugSnapshot : ctx.debug.snapshot();
+            const std::string origPacked = ctx.findOriginalPackedExecutable();
+            if (!resSnap.attached() && !origPacked.empty()) {
+                if (ImGui::SmallButton("Hide & Debug Original Packed EXE")) {
+                    const auto cur = ctx.debug.antiDebugPolicy();
+                    if (!cur.enabled() || cur.requiresNtdllHooks())
+                        (void)ctx.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+                    std::string err;
+                    if (ctx.launchAndDebug(err)) runErr_.clear();
+                    else runErr_ = "Launch failed: " + err;
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Launch %s with Byte-Clean Hide Debugger instead of this non-runnable static artifact.", origPacked.c_str());
+            }
+        }
+        const DbgSnapshot fallbackSnap = ctx.frameDebugSnapshot ? DbgSnapshot{} : ctx.debug.snapshot();
+        const DbgSnapshot& dbgSnap = ctx.frameDebugSnapshot ? *ctx.frameDebugSnapshot : fallbackSnap;
+        const bool canStaticUnpack = !binary.isMappedImage() &&
+            (binary.format() == BinFormat::PE32 || binary.format() == BinFormat::PE32Plus);
+        if (packer.verdict == PackerVerdict::Packed && canStaticUnpack) {
+            auto packWrap = [&](const char* label) {
+                const float w = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
+                ui::SameLineIfFits(w);
+            };
+            if (ImGui::SmallButton("Auto Unpack...")) ctx.requestedAutoUnpack = true;
+            if (!dbgSnap.attached() && ctx.binaryLaunchable()) {
+                packWrap("Hide Debugger & Run");
+                if (ImGui::SmallButton("Hide Debugger & Run")) {
+                    const auto cur = ctx.debug.antiDebugPolicy();
+                    if (!cur.enabled() || cur.requiresNtdllHooks())
+                        (void)ctx.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+                    std::string err;
+                    if (ctx.launchAndDebug(err, /*breakAtEntry=*/false, /*runAsInvoker=*/false, /*runFreely=*/true))
+                        runErr_.clear();
+                    else
+                        runErr_ = "Launch failed: " + err;
+                }
+            }
+            if (ctx.binaryLaunchable()) {
+                packWrap("Adaptive Unpack...");
+                if (ImGui::SmallButton("Adaptive Unpack...")) ctx.requestedAdaptiveUnpack = true;
+            }
+            packWrap("Passive Process Dump...");
+            if (ImGui::SmallButton("Passive Process Dump...")) ctx.requestedPassiveDump = true;
+            if (dbgSnap.attached() && !dbgSnap.modules.empty() && !ctx.documentCommandPending()) {
+                packWrap("Open Live Module");
+                if (ImGui::SmallButton("Open Live Module")) {
+                    (void)ctx.loadLiveModule({dbgSnap.pid, dbgSnap.sessionGeneration},
+                                             dbgSnap.modules.front());
+                }
+            }
+        }
+        ImGui::TextDisabled("Packer indicators are scored static hypotheses, not proof; Binary Tech lists the evidence.");
+    } else if (packer.applicable) {
+        ImGui::TextColored(theme::col::good(), "Packing: %s", packer.summary.c_str());
+    }
 
     auto sideAction = [&](int which) {
         sideAdvancedMode_ = false;

@@ -1,4 +1,5 @@
 #include "PassiveDump.h"
+#include "PeEntryRecovery.h"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,7 @@
 #  endif
 #  include <Windows.h>
 #  include <TlHelp32.h>
+#  include "WindowsPrivilege.h"
 #endif
 
 namespace ds {
@@ -522,6 +524,38 @@ bool readFileAt(HANDLE file, uint64_t offset, void* out, size_t size) {
     return true;
 }
 
+// On-disk section declarations for the captured module, only when its PE
+// identity and section geometry match the capture. Characteristics may differ
+// (stubs rewrite their own headers); PeUnpack adopts only a cleared write bit.
+std::vector<PeUnpackFileSection> diskSectionDeclarations(const PassiveCapture& capture,
+                                                         const std::wstring& modulePath,
+                                                         std::vector<uint32_t>& rawSizes) {
+    rawSizes.clear();
+    if (capture.bytes.empty() || modulePath.empty()) return {};
+    PeView live;
+    if (!parsePeView(capture.bytes, live, false)) return {};
+    Handle file(CreateFileW(modulePath.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    LARGE_INTEGER fileSize{};
+    if (!file || !GetFileSizeEx(file.get(), &fileSize) || fileSize.QuadPart <= 0) return {};
+    const size_t headerSize = static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(fileSize.QuadPart), 1u << 20));
+    std::vector<uint8_t> diskHeader(headerSize);
+    if (!readFileAt(file.get(), 0, diskHeader.data(), diskHeader.size())) return {};
+    PeView disk;
+    if (!parsePeView(diskHeader, disk, false) || live.is64 != disk.is64 || live.timestamp != disk.timestamp ||
+        live.sizeImage != disk.sizeImage || live.sections.size() != disk.sections.size()) return {};
+    std::vector<PeUnpackFileSection> out;
+    for (size_t i = 0; i < disk.sections.size(); ++i) {
+        const auto& a = live.sections[i];
+        const auto& b = disk.sections[i];
+        if (a.name != b.name || a.va != b.va || a.virtualSize != b.virtualSize || a.rawSize != b.rawSize) return {};
+        out.push_back({ static_cast<uint32_t>(b.va), static_cast<uint32_t>(b.virtualSize), b.characteristics });
+        rawSizes.push_back(static_cast<uint32_t>(b.rawSize));
+    }
+    return out;
+}
+
 void backfillDiscardablePages(PassiveCapture& capture, const std::wstring& modulePath,
                               std::vector<uint8_t>& reconstruction,
                               std::vector<std::string>& warnings) {
@@ -922,6 +956,16 @@ std::string buildReport(const PassiveDumpResult& r) {
            : r.importObservationCoherent ? "remote exports captured in the final suspension window"
                                           : "best-effort live remote export snapshot") << "\n"
        << "Entry validation: " << oepTrustName(r.oep.trust) << "\n"
+       << "Recovered entry candidate: "
+       << (!r.recoveredEntry.attempted ? "not attempted"
+           : r.recoveredEntry.unique ? "unique" : r.recoveredEntry.ambiguous ? "ambiguous (not surfaced)" : "none")
+       << (r.recoveredEntry.unique ? " RVA 0x" : "") << std::hex
+       << (r.recoveredEntry.unique ? r.recoveredEntry.entryRva : 0u) << std::dec
+       << (r.recoveredEntry.unique
+           ? (r.recoveredEntry.validatesAgainstCapture
+               ? " (section-backed executable page; re-dump with this OEP to validate the entry)"
+               : " (does not validate against the capture)")
+           : "") << "\n"
        << "Artifact assessment: " << artifactName(r.artifactAssessment) << "\n"
        << "Runtime startup: UNVERIFIED (capture and reconstruction do not verify a fresh launch)\n"
        << "Estimated aggregate peak / budget: " << r.memory.estimatedPeakBytes
@@ -1341,6 +1385,7 @@ PassiveSettleDecision PassiveSettleTracker::observe(const PassiveSampleMetrics& 
 std::vector<PassiveProcessInfo> EnumeratePassiveProcesses(size_t cap) {
     std::vector<PassiveProcessInfo> out;
 #ifdef _WIN32
+    (void)EnableCurrentProcessDebugPrivilege();
     cap = std::min<size_t>(cap, 16384);
     Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     if (!snap) return out;
@@ -1420,6 +1465,159 @@ bool PassiveDumpService::start(PassiveDumpRequest request, std::string* error) {
             }
         });
     } catch (...) {
+        busy_.store(false, std::memory_order_release);
+        if (error) *error = "The passive-dump worker thread could not be created.";
+        return false;
+    }
+    return true;
+}
+
+PassiveDumpResult RebuildPassiveDumpFromCapture(PassiveDumpResult result,
+                                                uint64_t manualOepVA,
+                                                bool normalizeRelocations) {
+    result.error.clear();
+    result.rebuilt = {};
+    if (result.capture.bytes.empty()) {
+        result.error = "No captured process image is available to rebuild.";
+        result.report = buildReport(result);
+        return result;
+    }
+#ifdef _WIN32
+    std::vector<uint8_t> reconstructionBytes;
+    std::vector<std::string> backfillWarnings;
+    backfillDiscardablePages(result.capture, result.module.path, reconstructionBytes, backfillWarnings);
+    validateCoverage(result.capture);
+    if (!result.capture.completeForDiskRebuild)
+        std::vector<uint8_t>().swap(reconstructionBytes);
+#else
+    std::vector<uint8_t> reconstructionBytes;
+#endif
+    result.oep = AssessPassiveOep(result.capture, true, manualOepVA);
+    if (!result.capture.completeForDiskRebuild) {
+        result.rebuilt.repairs.failureArtifactOnly = true;
+        result.rebuilt.issues.push_back({ PeUnpackSeverity::Error, "partial-passive-capture",
+            "One or more required PE pages were unreadable; the exact raw capture remains in PassiveCapture without an image-sized duplicate." });
+        result.rebuilt.report = "Passive PE reconstruction refused incomplete required-page coverage; use the retained PassiveCapture bytes as an analysis artifact.";
+        result.error = "The mapped image has unreadable file-backed pages; a reconstructed PE was not emitted.";
+        result.artifactAssessment = PassiveArtifactAssessment::RawCaptureOnly;
+        result.report = buildReport(result);
+        return result;
+    }
+    PeUnpackOptions options;
+    options.runtimeImageBase = result.module.base;
+    const bool trustedManualOep = result.oep.trust == PassiveOepTrust::ManualOepValidated;
+    options.hasOep = trustedManualOep;
+    options.oepVA = manualOepVA;
+    options.normalizeRelocations = normalizeRelocations;
+    options.restoreIntactImports = true;
+    options.rebuildObservedImports = result.importObservationRequested;
+    options.observedImports = result.observedImports;
+#ifdef _WIN32
+    std::vector<uint32_t> diskRawSizes;
+    options.fileSections = diskSectionDeclarations(result.capture, result.module.path, diskRawSizes);
+    if (trustedManualOep && manualOepVA >= result.module.base) {
+        const uint64_t oepRva = manualOepVA - result.module.base;
+        for (size_t i = 0; i < options.fileSections.size(); ++i) {
+            const auto& s = options.fileSections[i];
+            if (oepRva >= s.rva && oepRva - s.rva < s.virtualSize && diskRawSizes[i] == 0)
+                options.entryRelocationCoverageRequired = true;
+        }
+    }
+#endif
+    options.retainRawMappedImage = false;
+    const std::vector<uint8_t>& rebuildInput = reconstructionBytes.empty()
+        ? result.capture.bytes : reconstructionBytes;
+    result.rebuilt = RebuildMappedPe(rebuildInput, options);
+    const bool usedDiskBackfill = std::find(result.capture.pageBackfilled.begin(),
+        result.capture.pageBackfilled.end(), uint8_t{1}) != result.capture.pageBackfilled.end();
+    result.artifactAssessment = AssessPassiveArtifact(
+        result.rebuilt.success, result.oep.trust, usedDiskBackfill);
+    if (result.rebuilt.success) {
+        result.success = true;
+        if (trustedManualOep) {
+            result.rebuilt.issues.push_back({ PeUnpackSeverity::Info, "manual-oep-validated",
+                usedDiskBackfill
+                    ? "The analyst OEP is section-backed and its exact captured page was executable; disk-backfilled bytes still make the rebuilt PE analysis-only."
+                    : "The analyst OEP is section-backed and its exact captured page was executable; no disk backfill was used. Runtime startup remains unverified." });
+            result.rebuilt.report += usedDiskBackfill
+                ? "info [manual-oep-validated]: entry validation retained; disk backfill keeps the artifact analysis-only. Runtime startup remains unverified.\n"
+                : "info [manual-oep-validated]: exact captured executable page and PE section containment validated; no disk backfill used. Runtime startup remains unverified.\n";
+        } else {
+            const char* code = "manual-oep-rejected";
+            const char* message = "The supplied OEP was not backed by an exact captured executable page; it was not written and the unchanged header entry remains analysis-only.";
+            result.rebuilt.issues.push_back({ PeUnpackSeverity::Warning, code, message });
+            result.rebuilt.report += std::string("warning [") + code + "]: " + message + "\n";
+        }
+        if (usedDiskBackfill) {
+            constexpr const char* message =
+                "One or more discardable pages came from a best-effort current-path disk correlation rather than the remote capture; the rebuilt PE is analysis-only.";
+            result.rebuilt.issues.push_back({ PeUnpackSeverity::Warning,
+                "disk-backfill-best-effort", message });
+            result.rebuilt.report += std::string("warning [disk-backfill-best-effort]: ") +
+                                     message + "\n";
+        }
+    } else {
+        result.error = "Local PE reconstruction failed on the retained capture.";
+    }
+    result.report = buildReport(result);
+    return result;
+}
+
+bool PassiveDumpService::rebuildFromCapture(PassiveDumpResult& captured,
+                                            uint64_t manualOepVA,
+                                            bool normalizeRelocations,
+                                            std::string* error) {
+    if (captured.capture.bytes.empty()) {
+        if (error) *error = "No captured process image is available to rebuild.";
+        return false;
+    }
+    bool expected = false;
+    if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        if (error) *error = "A passive dump is already running.";
+        return false;
+    }
+    std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
+    if (worker_.joinable()) worker_.join();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        progress_ = {};
+        progress_.phase = PassiveDumpPhase::Rebuilding;
+        progress_.pid = captured.pid;
+        progress_.moduleBase = captured.module.base;
+        progress_.moduleSize = captured.module.size;
+        progress_.readablePages = captured.capture.readablePages;
+        progress_.totalPages = static_cast<uint32_t>(captured.capture.pageValid.size());
+        progress_.status = "Rebuilding captured image with selected OEP...";
+        results_.clear();
+    }
+    emergencyFailure_.store(PassiveWorkerFailure::None, std::memory_order_release);
+    cancel_.store(false, std::memory_order_release);
+    manualCapture_.store(false, std::memory_order_release);
+    PassiveDumpResult owned = std::move(captured);
+    try {
+        worker_ = std::thread([this, owned = std::move(owned), manualOepVA, normalizeRelocations]() mutable noexcept {
+            try {
+                PassiveDumpResult out = RebuildPassiveDumpFromCapture(
+                    std::move(owned), manualOepVA, normalizeRelocations);
+                const PassiveDumpPhase phase = out.error.empty() && out.rebuilt.success
+                    ? PassiveDumpPhase::Complete : PassiveDumpPhase::Failed;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    progress_.phase = phase;
+                    progress_.status = out.error.empty() ? "Captured image rebuilt with OEP." : out.error;
+                    results_.clear();
+                    results_.push_back(std::move(out));
+                }
+                busy_.store(false, std::memory_order_release);
+                cv_.notify_all();
+            } catch (const std::bad_alloc&) {
+                failWorkerNoexcept(PassiveWorkerFailure::OutOfMemory, false);
+            } catch (...) {
+                failWorkerNoexcept(PassiveWorkerFailure::Unexpected, false);
+            }
+        });
+    } catch (...) {
+        captured = std::move(owned);
         busy_.store(false, std::memory_order_release);
         if (error) *error = "The passive-dump worker thread could not be created.";
         return false;
@@ -1575,7 +1773,9 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
                                                   JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        // Allow helper/updater/conhost child processes spawned during startup
+        // while still bounding the job and terminating all processes on close.
+        limits.BasicLimitInformation.ActiveProcessLimit = 32;
         if (!job || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
                                               &limits, sizeof(limits)) ||
             !AssignProcessToJobObject(job.get(), child.get())) {
@@ -1612,6 +1812,7 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
     if (launchedProcess) {
         process = std::move(launchedProcess);
     } else {
+        (void)EnableCurrentProcessDebugPrivilege();
         process.reset(OpenProcess(access | (suspendRight ? kSuspendResume : 0), FALSE, pid));
         if (!process && suspendRight) {
             result.warnings.push_back("PROCESS_SUSPEND_RESUME was denied; final capture will remain unsuspended.");
@@ -1620,7 +1821,11 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
         }
     }
     if (!process) {
-        result.error = winError("OpenProcess"); finish(PassiveDumpPhase::Failed); return;
+        const DWORD err = GetLastError();
+        result.error = winError("OpenProcess");
+        if (err == ERROR_ACCESS_DENIED && !IsCurrentProcessElevated())
+            result.error += " Restart DisasmStudio as Administrator to snapshot elevated or DACL-restricted processes.";
+        finish(PassiveDumpPhase::Failed); return;
     }
     if (pid == GetCurrentProcessId() && suspendRight) {
         suspendRight = false;
@@ -1786,6 +1991,30 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
     if (!result.capture.completeForDiskRebuild)
         std::vector<uint8_t>().swap(reconstructionBytes);
     result.oep = AssessPassiveOep(result.capture, request.hasManualOep, request.manualOepVA);
+    // Surface a static CRT entry candidate recovered from the capture. It is not
+    // adopted automatically: the dump stays conservative, but for a packed
+    // target (VMProtect etc.) the header entry is the stub and this candidate is
+    // the real OEP, so the analyst can re-dump with it as the manual OEP.
+    if (!result.capture.bytes.empty()) {
+        result.recoveredEntry.attempted = true;
+        PeEntryRecoveryOptions entryOptions;
+        const auto recovery = RecoverPeEntryCandidates(result.capture.bytes, entryOptions,
+            [this] { return cancel_.load(std::memory_order_acquire); });
+        if (recovery.candidates.size() == 1 && !recovery.ambiguous && !recovery.cancelled) {
+            result.recoveredEntry.unique = true;
+            result.recoveredEntry.entryRva = recovery.candidates.front().entryRva;
+            result.recoveredEntry.confidence = recovery.candidates.front().confidence;
+            result.recoveredEntry.evidence = recovery.candidates.front().evidence;
+            if (result.module.base <= UINT64_MAX - result.recoveredEntry.entryRva) {
+                const auto probe = AssessPassiveOep(result.capture, true,
+                    result.module.base + result.recoveredEntry.entryRva);
+                result.recoveredEntry.validatesAgainstCapture =
+                    probe.trust == PassiveOepTrust::ManualOepValidated;
+            }
+        } else if (recovery.ambiguous) {
+            result.recoveredEntry.ambiguous = true;
+        }
+    }
     auto finalFp = FingerprintPassivePages(result.capture.bytes, result.capture.pageValid);
     result.finalSample = ComparePassiveSamples(havePrevious ? &previous : nullptr, finalFp, nowMs());
     if (result.sampleHistory.empty() ||
@@ -1838,6 +2067,18 @@ void PassiveDumpService::workerMain(PassiveDumpRequest request) {
             options.restoreIntactImports = true;
             options.rebuildObservedImports = request.observeExactExportImports;
             options.observedImports = result.observedImports;
+            std::vector<uint32_t> diskRawSizes;
+            options.fileSections = diskSectionDeclarations(result.capture, result.module.path, diskRawSizes);
+            // An approved OEP in a section with no file bytes runs code the stub
+            // wrote and relocated; require relocation evidence for it.
+            if (trustedManualOep && request.manualOepVA >= result.module.base) {
+                const uint64_t oepRva = request.manualOepVA - result.module.base;
+                for (size_t i = 0; i < options.fileSections.size(); ++i) {
+                    const auto& s = options.fileSections[i];
+                    if (oepRva >= s.rva && oepRva - s.rva < s.virtualSize && diskRawSizes[i] == 0)
+                        options.entryRelocationCoverageRequired = true;
+                }
+            }
             // PassiveCapture already retains the exact remote bytes and page
             // provenance, so PeUnpack must not duplicate another image-sized raw
             // failure vector inside the same result.

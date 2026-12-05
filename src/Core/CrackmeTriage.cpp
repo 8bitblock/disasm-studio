@@ -2,6 +2,7 @@
 #include "CrackmeTriage.h"
 
 #include "XrefIndex.h"
+#include "Json.h"
 
 #include <algorithm>
 #include <array>
@@ -60,7 +61,9 @@ static std::string lower(std::string_view value) {
     return out;
 }
 
-static bool isAsciiPrintable(uint8_t c) { return c >= 0x20 && c <= 0x7e; }
+static bool isAsciiPrintable(uint8_t c) {
+    return (c >= 0x20 && c <= 0x7e) || c == '\r' || c == '\n' || c == '\t';
+}
 static bool isHostChar(char c) {
     const unsigned char u = static_cast<unsigned char>(c);
     return std::isalnum(u) || c == '.' || c == '-' || c == ':' || c == '[' || c == ']';
@@ -429,6 +432,80 @@ static std::optional<ParsedHeader> parseHttpHeader(std::string_view text) {
     return header;
 }
 
+static std::string_view trimText(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
+        text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+        text.remove_suffix(1);
+    return text;
+}
+
+static bool httpMethod(std::string_view text) {
+    for (const auto method : { "GET", "POST", "PUT", "PATCH", "DELETE",
+                               "HEAD", "OPTIONS", "CONNECT", "TRACE" })
+        if (text == method) return true;
+    return false;
+}
+
+static bool httpVersion(std::string_view text) {
+    return text == "HTTP/1.0" || text == "HTTP/1.1" || text == "HTTP/2" ||
+           text == "HTTP/2.0" || text == "HTTP/3";
+}
+
+static bool httpRequestLine(std::string_view text) {
+    const size_t first = text.find(' '), last = text.rfind(' ');
+    if (first == std::string_view::npos || first == last ||
+        !httpMethod(text.substr(0, first)) || !httpVersion(text.substr(last + 1)))
+        return false;
+    const auto target = text.substr(first + 1, last - first - 1);
+    return !target.empty() && target.find_first_of(" \t\r\n") == std::string_view::npos &&
+           (target.front() == '/' || target == "*" || target.starts_with("http://") ||
+            target.starts_with("https://") || text.starts_with("CONNECT "));
+}
+
+static bool httpResponseLine(std::string_view text) {
+    const size_t space = text.find(' ');
+    if (space == std::string_view::npos || !httpVersion(text.substr(0, space)))
+        return false;
+    const auto status = text.substr(space + 1);
+    return status.size() >= 3 && status[0] >= '1' && status[0] <= '5' &&
+           status[1] >= '0' && status[1] <= '9' && status[2] >= '0' && status[2] <= '9' &&
+           (status.size() == 3 || status[3] == ' ');
+}
+
+// Preserve each header's offset in a multi-line literal for exact ASCII/wide
+// navigation. A blank line ends headers; JSON body fields are never headers.
+static std::vector<ParsedHeader> parseHttpHeaders(std::string_view text) {
+    std::vector<ParsedHeader> headers;
+    for (size_t start = 0; start < text.size();) {
+        const size_t newline = text.find('\n', start);
+        const size_t end = newline == std::string_view::npos ? text.size() : newline;
+        const auto line = text.substr(start, end - start);
+        if (trimText(line).empty()) break;
+        if (auto header = parseHttpHeader(line)) {
+            header->offset += start;
+            header->valueOffset += start;
+            headers.push_back(std::move(*header));
+        }
+        if (newline == std::string_view::npos) break;
+        start = newline + 1;
+    }
+    return headers;
+}
+
+static bool jsonContainerLiteral(std::string_view text) {
+    text = trimText(text);
+    if (text.empty() || (text.front() != '{' && text.front() != '[')) return false;
+    json::JsonParseLimits limits;
+    limits.maxDepth = 32;
+    limits.maxNodes = text.size();
+    limits.maxStringBytes = text.size();
+    limits.maxStringTokenBytes = text.size();
+    limits.maxContainerEntries = text.size();
+    json::Value value;
+    return json::Parse(std::string(text), value, limits) && (value.isObj() || value.isArr());
+}
+
 static CrackmeEndpointScope classifyIPv4Scope(const std::array<uint8_t, 4>& o) {
     if (o[0] == 127) return CrackmeEndpointScope::Loopback;
     if (o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) ||
@@ -688,7 +765,8 @@ static bool interestingRoute(std::string_view path) {
     return false;
 }
 
-static std::vector<std::pair<std::string, size_t>> parseRoutes(std::string_view text) {
+static std::vector<std::pair<std::string, size_t>> parseRoutes(std::string_view text,
+                                                             bool relevantOnly = true) {
     std::vector<std::pair<std::string, size_t>> out;
     for (size_t pos = 0; pos < text.size();) {
         const size_t slash = text.find('/', pos);
@@ -718,7 +796,7 @@ static std::vector<std::pair<std::string, size_t>> parseRoutes(std::string_view 
         size_t end = slash + 1;
         while (end < text.size() && !urlTerminator(text[end])) ++end;
         const std::string path = cleanPath(text.substr(slash, end - slash));
-        if (interestingRoute(path)) out.emplace_back(path, slash);
+        if (!relevantOnly || interestingRoute(path)) out.emplace_back(path, slash);
         pos = end > slash ? end : slash + 1;
     }
     return out;
@@ -762,6 +840,7 @@ static CrackmeTriageLiteralSource makeTypedArgumentSource(
                                              : CrackmeLiteralEncoding::Ascii;
     source.literal = std::move(literal);
     source.address = argument.address;
+    source.textTruncated = argument.literalTruncated;
     source.addressValid = argument.addressValid;
     source.fileOffset = argument.fileOffset;
     source.fileOffsetValid = false;
@@ -1146,6 +1225,11 @@ const char* NetworkArtifactKindText(NetworkArtifactKind kind) {
     case NetworkArtifactKind::Failure:        return "Failure";
     case NetworkArtifactKind::ReplyMarker:    return "Reply marker";
     case NetworkArtifactKind::Algorithm:      return "Algorithm";
+    case NetworkArtifactKind::JsonPayload:    return "JSON literal";
+    case NetworkArtifactKind::JsonRequestBody:return "JSON request body";
+    case NetworkArtifactKind::HttpMethod:     return "HTTP method";
+    case NetworkArtifactKind::HttpRequest:    return "HTTP request line";
+    case NetworkArtifactKind::HttpResponse:   return "HTTP response status";
     }
     return "Unknown";
 }
@@ -1208,6 +1292,9 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
     auto automaticArtifactPriority = [](const NetworkArtifact& artifact) {
         switch (artifact.kind) {
         case NetworkArtifactKind::ReplyMarker: return 90;
+        case NetworkArtifactKind::JsonPayload:
+        case NetworkArtifactKind::HttpRequest:
+        case NetworkArtifactKind::HttpResponse: return 85;
         case NetworkArtifactKind::Validation:  return 80;
         case NetworkArtifactKind::Success:
         case NetworkArtifactKind::Failure:     return 70;
@@ -1299,6 +1386,50 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
             return result;
         }
         const ExtractedString& text = strings[stringIndex];
+        const auto firstLine = trimText(std::string_view(text.text).substr(0, text.text.find('\n')));
+        const bool requestLine = httpRequestLine(firstLine);
+        const bool responseLine = httpResponseLine(firstLine);
+        std::string_view jsonText = trimText(text.text);
+        size_t transportTextEnd = text.text.size();
+        if (requestLine || responseLine) {
+            size_t separator = text.text.find("\r\n\r\n");
+            size_t separatorSize = 4;
+            if (separator == std::string::npos) {
+                separator = text.text.find("\n\n");
+                separatorSize = 2;
+            }
+            jsonText = separator == std::string::npos ? std::string_view{} :
+                trimText(std::string_view(text.text).substr(separator + separatorSize));
+            if (separator != std::string::npos) transportTextEnd = separator;
+        }
+        const bool jsonPayload = !text.truncated && jsonContainerLiteral(jsonText);
+        const auto trimmedText = trimText(text.text);
+        const bool structuredText = !trimmedText.empty() &&
+            (trimmedText.front() == '{' || trimmedText.front() == '[');
+        auto literalArtifact = [&](NetworkArtifactKind kind, std::string_view value,
+                                   const char* evidence) {
+            NetworkArtifact artifact;
+            artifact.kind = kind;
+            artifact.value = value;
+            const size_t offset = static_cast<size_t>(value.data() - text.text.data());
+            artifact.sources.push_back(makeSource(input, text, CrackmeLiteralRole::Evidence,
+                                                   std::string(value), offset));
+            artifact.decisionEligible = false;
+            artifact.confidenceLabel = CrackmeTriageConfidenceText(artifact.confidence);
+            artifact.honestyLabel = evidence;
+            retainSemanticArtifact(std::move(artifact));
+        };
+        if (requestLine)
+            literalArtifact(NetworkArtifactKind::HttpRequest, firstLine,
+                "embedded HTTP request template; runtime transmission is unproven");
+        if (responseLine)
+            literalArtifact(NetworkArtifactKind::HttpResponse, firstLine,
+                "embedded HTTP response status template; no server response was observed");
+        if (jsonPayload)
+            literalArtifact(NetworkArtifactKind::JsonPayload, jsonText,
+                responseLine ? "JSON in an embedded HTTP response template; runtime receipt and parsing are unproven" :
+                requestLine ? "JSON in an embedded HTTP request template; runtime transmission is unproven" :
+                "syntactically valid embedded JSON object/array; request/response direction and runtime use are unknown");
         for (NetworkArtifactKind kind : semanticArtifactKinds(text.text)) {
             NetworkArtifact artifact;
             artifact.kind = kind;
@@ -1312,6 +1443,7 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
             // required before this automatic text evidence may support the
             // Decision stage.
             artifact.decisionEligible =
+                !text.truncated && !structuredText && !requestLine && !responseLine &&
                 kind != NetworkArtifactKind::Authentication &&
                 kind != NetworkArtifactKind::License;
             artifact.confidenceLabel = CrackmeTriageConfidenceText(artifact.confidence);
@@ -1319,8 +1451,9 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
                 "embedded validation/authentication text; execution and relation to a server reply are unproven";
             retainSemanticArtifact(std::move(artifact));
         }
-        const std::optional<ParsedHeader> header = parseHttpHeader(text.text);
-        if (header) {
+        const auto headers = parseHttpHeaders(text.text);
+        for (const auto& parsedHeader : headers) {
+            const auto* header = &parsedHeader;
             NetworkArtifact artifact;
             artifact.kind = NetworkArtifactKind::Header;
             artifact.value = header->name + ": " + header->value;
@@ -1335,8 +1468,14 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
             retainSemanticArtifact(std::move(artifact));
         }
 
-        std::vector<ParsedEndpoint> parsedEndpoints = parseEndpoints(text.text);
-        if (header && header->name == "host") {
+        // JSON URLs are values, not transport destinations. HTTP body URLs
+        // likewise cannot acquire endpoint authority from same-function xrefs.
+        std::vector<ParsedEndpoint> parsedEndpoints = structuredText
+            ? std::vector<ParsedEndpoint>{}
+            : parseEndpoints(std::string_view(text.text).substr(0, transportTextEnd));
+        for (const auto& parsedHeader : headers) {
+            const auto* header = &parsedHeader;
+            if (header->name != "host") continue;
             ParsedEndpoint parsed;
             parsed.offset = header->valueOffset;
             parsed.length = header->value.size();
@@ -1399,7 +1538,8 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
             }
         }
 
-        for (auto& parsedRoute : parseRoutes(text.text)) {
+        for (auto& parsedRoute : parseRoutes(structuredText ? std::string_view{} :
+                 std::string_view(text.text).substr(0, transportTextEnd))) {
             const std::string key = lower(parsedRoute.first);
             auto found = routeByKey.find(key);
             size_t index = kNoIndex;
@@ -1513,7 +1653,7 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
             const auto& argument = call.arguments[argumentIndex];
             const size_t literalBytes = (std::min)(argument.literal.size(),
                                                    input.limits.maxStringBytes);
-            if (literalBytes != argument.literal.size()) {
+            if (literalBytes != argument.literal.size() || argument.literalTruncated) {
                 result.completeness.sourcesTruncated = true;
                 markIncomplete(result.completeness, CrackmeTriageStopReason::SourceLimit,
                                "typed argument literal byte cap was reached");
@@ -1533,50 +1673,74 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
                 const bool userAgentArgument =
                     (api == "winhttpopen" || api == "internetopen") &&
                     argument.ordinal == 0;
-                if (routeArgument) {
-                    for (const auto& route : parseRoutes(literal)) {
-                        NetworkArtifact artifact;
-                        artifact.kind = NetworkArtifactKind::Route;
-                        artifact.value = route.first;
-                        artifact.sources.push_back(makeTypedArgumentSource(
-                            argument, CrackmeLiteralRole::Route,
-                            route.first, route.second));
-                        artifact.functionAddress = call.functionAddress;
-                        artifact.functionAddressValid = call.functionAddressValid;
-                        artifact.decisionEligible = false;
-                        artifact.confidence = CrackmeTriageConfidence::High;
-                        artifact.confidenceLabel =
-                            CrackmeTriageConfidenceText(artifact.confidence);
-                        artifact.honestyLabel =
-                            "typed request-path argument; server association and runtime transmission are unproven";
-                        retainTypedRequestArtifact(std::move(artifact));
+                const bool methodArgument =
+                    (api == "winhttpopenrequest" || api == "httpopenrequest") &&
+                    argument.ordinal == 1;
+                const bool bodyArgument =
+                    ((api == "winhttpsendrequest" || api == "httpsendrequest") &&
+                     argument.ordinal == 3) ||
+                    (api == "winhttpwritedata" && argument.ordinal == 1);
+                auto requestArtifact = [&](NetworkArtifactKind kind, std::string value,
+                                           std::string_view sourceText, size_t offset,
+                                           const char* evidence) {
+                    NetworkArtifact artifact;
+                    artifact.kind = kind;
+                    artifact.value = std::move(value);
+                    artifact.sources.push_back(makeTypedArgumentSource(argument,
+                        kind == NetworkArtifactKind::Route ? CrackmeLiteralRole::Route :
+                                                             CrackmeLiteralRole::Evidence,
+                        std::string(sourceText), offset));
+                    artifact.sources.back().textTruncated |= literalBytes != argument.literal.size();
+                    artifact.functionAddress = call.functionAddress;
+                    artifact.functionAddressValid = call.functionAddressValid;
+                    artifact.decisionEligible = false;
+                    artifact.confidence = CrackmeTriageConfidence::High;
+                    artifact.confidenceLabel = CrackmeTriageConfidenceText(artifact.confidence);
+                    artifact.honestyLabel = evidence;
+                    retainTypedRequestArtifact(std::move(artifact));
+                };
+                if (methodArgument && !argument.literalTruncated &&
+                    literalBytes == argument.literal.size() && httpMethod(literal))
+                    requestArtifact(NetworkArtifactKind::HttpMethod, std::string(literal), literal, 0,
+                        "typed HTTP method argument; request execution is unproven");
+                if (bodyArgument && !argument.literalTruncated &&
+                    literalBytes == argument.literal.size()) {
+                    std::string_view body = literal;
+                    bool spanAvailable = true;
+                    // These APIs take the payload byte count immediately after
+                    // its pointer. A known zero/short count must not promote the
+                    // entire referenced literal into a JSON request body.
+                    for (size_t i = 0; i < argumentCount; ++i) {
+                        const auto& length = call.arguments[i];
+                        if (length.ordinal != argument.ordinal + 1 || !length.immediateValid) continue;
+                        const size_t stride = argument.encodingValid &&
+                            argument.encoding == CrackmeLiteralEncoding::Utf16Le ? 2 : 1;
+                        if (length.immediate % stride || length.immediate / stride > body.size())
+                            spanAvailable = false;
+                        else body = body.substr(0, static_cast<size_t>(length.immediate / stride));
+                        break;
                     }
+                    if (spanAvailable && jsonContainerLiteral(body))
+                        requestArtifact(NetworkArtifactKind::JsonRequestBody, std::string(body), body, 0,
+                            "JSON literal supplied to an exact HTTP payload argument; runtime transmission and server acceptance are unproven");
+                }
+                if (routeArgument) {
+                    auto routes = parseRoutes(literal, false);
+                    if (literal.starts_with('/') && literal.find_first_of(" \r\n\t") == std::string_view::npos)
+                        routes = {{ std::string(literal), 0 }};
+                    for (const auto& route : routes)
+                        requestArtifact(NetworkArtifactKind::Route, route.first, route.first, route.second,
+                            "typed request-path argument; server association and runtime transmission are unproven");
                 }
                 if (headerArgument || userAgentArgument) {
-                    const std::optional<ParsedHeader> header =
-                        headerArgument ? parseHttpHeader(literal) : std::nullopt;
-                    if (header || userAgentArgument) {
-                        NetworkArtifact artifact;
-                        artifact.kind = NetworkArtifactKind::Header;
-                        artifact.value = header
-                            ? header->name + ": " + header->value
-                            : "user-agent: " + std::string(literal);
-                        artifact.sources.push_back(makeTypedArgumentSource(
-                            argument, CrackmeLiteralRole::Evidence,
-                            header ? std::string(literal.substr(header->offset,
-                                                                 header->length))
-                                   : std::string(literal),
-                            header ? header->offset : 0));
-                        artifact.functionAddress = call.functionAddress;
-                        artifact.functionAddressValid = call.functionAddressValid;
-                        artifact.decisionEligible = false;
-                        artifact.confidence = CrackmeTriageConfidence::High;
-                        artifact.confidenceLabel =
-                            CrackmeTriageConfidenceText(artifact.confidence);
-                        artifact.honestyLabel =
-                            "typed request-header argument; target host and runtime transmission are unproven";
-                        retainTypedRequestArtifact(std::move(artifact));
-                    }
+                    if (headerArgument)
+                        for (const auto& header : parseHttpHeaders(literal))
+                            requestArtifact(NetworkArtifactKind::Header, header.name + ": " + header.value,
+                                literal.substr(header.offset, header.length), header.offset,
+                                "typed request-header argument; target host and runtime transmission are unproven");
+                    else if (!literal.empty())
+                        requestArtifact(NetworkArtifactKind::Header, "user-agent: " + std::string(literal),
+                            literal, 0, "typed user-agent argument; target host and runtime transmission are unproven");
                 }
                 continue;
             }
@@ -2171,8 +2335,14 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
                     result.artifacts[i].confidence = CrackmeTriageConfidence::Medium;
                 result.artifacts[i].confidenceLabel =
                     CrackmeTriageConfidenceText(result.artifacts[i].confidence);
-                result.artifacts[i].honestyLabel =
-                    "semantic string is referenced by code; relation to a network reply is not proven";
+                if (result.artifacts[i].kind == NetworkArtifactKind::JsonPayload ||
+                    result.artifacts[i].kind == NetworkArtifactKind::HttpRequest ||
+                    result.artifacts[i].kind == NetworkArtifactKind::HttpResponse)
+                    result.artifacts[i].honestyLabel +=
+                        "; string is referenced by code; relation to a network reply is not proven";
+                else
+                    result.artifacts[i].honestyLabel =
+                        "semantic string is referenced by code; relation to a network reply is not proven";
             }
         }
     }
@@ -2767,6 +2937,9 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
 
             const bool requestArtifact =
                 artifact.kind == NetworkArtifactKind::Header ||
+                artifact.kind == NetworkArtifactKind::JsonRequestBody ||
+                artifact.kind == NetworkArtifactKind::HttpMethod ||
+                artifact.kind == NetworkArtifactKind::HttpRequest ||
                 artifact.kind == NetworkArtifactKind::Authentication ||
                 artifact.kind == NetworkArtifactKind::License;
             const size_t requestDepth = requestArtifact && !artifactOwners.empty()
@@ -2774,6 +2947,17 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
                                       : kNoIndex;
             if (result.completeness.cancelled) return result;
             const bool requestLink = requestDepth != kNoIndex;
+            const bool jsonRequestContext = !artifactOwners.empty() &&
+                artifact.kind == NetworkArtifactKind::JsonPayload &&
+                nearestStageDepth(NetworkTrailStage::Request) != kNoIndex;
+            if (result.completeness.cancelled) return result;
+            // JSON literals and response templates may be near receive code,
+            // but that is context only: no reply-buffer lineage is established.
+            const bool replyContext = !artifactOwners.empty() &&
+                (artifact.kind == NetworkArtifactKind::JsonPayload ||
+                 artifact.kind == NetworkArtifactKind::HttpResponse) &&
+                nearestStageDepth(NetworkTrailStage::Reply) != kNoIndex;
+            if (result.completeness.cancelled) return result;
 
             bool decisionLink = false;
             size_t decisionDepth = kNoIndex;
@@ -2793,7 +2977,7 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
                 if (result.completeness.cancelled) return result;
                 decisionLink = decisionDepth != kNoIndex;
             }
-            attach = attach || requestLink || decisionLink;
+            attach = attach || requestLink || jsonRequestContext || replyContext || decisionLink;
             bool retainedArtifact = false;
             if (attach) {
                 if (retainedEvidenceRows < input.limits.maxEvidenceRows) {
@@ -2810,9 +2994,17 @@ CrackmeTriageResult RunCrackmeTriage(const CrackmeTriageInput& input) {
                 if (confidenceRank(confidence) > confidenceRank(request.confidence))
                     request.confidence = confidence;
                 request.confidenceLabel = CrackmeTriageConfidenceText(request.confidence);
-                request.honestyLabel = requestDepth == 0
-                    ? "request API and header/auth/license evidence share a function; argument flow and transmission are unproven"
-                    : "request API and header/auth/license evidence share a bounded call neighborhood; argument flow and transmission are unproven";
+                const bool httpArtifact = artifact.kind == NetworkArtifactKind::JsonRequestBody ||
+                    artifact.kind == NetworkArtifactKind::HttpMethod ||
+                    artifact.kind == NetworkArtifactKind::HttpRequest;
+                if (httpArtifact)
+                    request.honestyLabel = requestDepth == 0
+                        ? "request API and HTTP/JSON request evidence share a function; runtime transmission is unproven"
+                        : "request API and HTTP/JSON request evidence share a bounded call neighborhood; runtime transmission is unproven";
+                else
+                    request.honestyLabel = requestDepth == 0
+                        ? "request API and header/auth/license evidence share a function; argument flow and transmission are unproven"
+                        : "request API and header/auth/license evidence share a bounded call neighborhood; argument flow and transmission are unproven";
             }
             if (decisionLink && retainedArtifact) {
                 auto& decision = trail.stages[static_cast<size_t>(NetworkTrailStage::Decision)];

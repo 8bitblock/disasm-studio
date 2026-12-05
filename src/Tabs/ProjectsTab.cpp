@@ -102,6 +102,11 @@ void ProjectsTab::render(AppContext& ctx) {
                          "Pick a binary to analyze (Ctrl+O)")) {
         if (ctx.openBinaryDialog()) ctx.requestedTab = "Binary View";
     }
+    ui::SameLineIfFits(115.0f * scale);
+    if (ui::ToolbarIconButton(DS_ICON_SEARCH, "Open App...",
+                              "Browse running processes and installed applications, including %LOCALAPPDATA% tools (Ctrl+Shift+O)")) {
+        ctx.requestedOpenAppDialog = true;
+    }
     ui::SameLineIfFits(100.0f * scale);
     if (ui::ToolbarIconButton(DS_ICON_REFRESH, "Refresh", "Re-read the recent projects index")) {
         refresh();

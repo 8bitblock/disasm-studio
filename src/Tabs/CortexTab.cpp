@@ -495,7 +495,7 @@ void CortexTab::AsyncState::run(Request request) {
         if (stopIfCancelled()) return;
 
         setPhase(Phase::Capabilities);
-        out.caps = ScanCapabilities(bin);
+        out.caps = ScanCapabilities(bin, [this] { return cancelled(); });
         if (stopIfCancelled()) return;
 
         setPhase(Phase::Algorithms);

@@ -2,6 +2,7 @@
 #include "../App.h"
 #include "imgui.h"
 #include <algorithm>
+#include <chrono>
 
 namespace ds {
 LiveListingScope BinaryViewTab::liveListingScope(AppContext& ctx,const DbgSnapshot& snap,
@@ -44,7 +45,7 @@ bool BinaryViewTab::prepareLiveListing(AppContext& ctx,const DbgSnapshot& snap,u
         if(!frame.valid()){liveListing_.retire();liveListingIntentValid_=false;ImGui::TextDisabled("LIVE listing observation is unavailable.");return false;}
         const auto probe=ctx.debug.inspectLiveListingObservation(frame.read);
         if(probe==LiveCodeObservationState::Busy){ctx.wantContinuousRedraw=true;ImGui::TextDisabled("Checking LIVE listing ownership...");return false;}
-        if(probe!=LiveCodeObservationState::Current){liveListing_.retire();liveListingIntentValid_=false;return false;}
+        if(probe!=LiveCodeObservationState::Current){ctx.wantContinuousRedraw=true;liveListing_.retire();liveListingIntentValid_=false;return false;}
         auto previous=liveListing_.geometry();
         if(previous && !CompatibleLiveListingGeometry(previous->scope,frame)) {
             liveListing_.retire();previous.reset();liveListingIntentValid_=false;
@@ -71,15 +72,33 @@ bool BinaryViewTab::prepareLiveListing(AppContext& ctx,const DbgSnapshot& snap,u
         auto scope=liveListingScope(ctx,snap,envelope,bytes);
         if(!scope.valid()){liveListing_.retire();return false;}
         liveListing_.observe(scope,ctx.livescan.epoch());
-        size_t budget=512;
+        const auto metadataDeadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
+        size_t totalBudget=131072;
         auto entry=[&](size_t i){
             const auto& f=functions_[i];size_t available=0;
             const bool mapped=ctx.staticBinary().ptrFromVA(f.address,available)&&available;
             return LiveListingFunction{f.address,f.size,f.chunks.size(),mapped};
         };
         auto chunk=[&](size_t i,size_t j){const auto& c=functions_[i].chunks[j];return LiveListingChunk{c.address,c.size};};
-        if(!liveListingAnchor_.complete())budget-=liveListingAnchor_.step(scope.source,entry,chunk,budget);
-        if(!liveListingAnchor_.complete()){ctx.wantContinuousRedraw=true;ImGui::TextDisabled("Preparing LIVE function boundary...");return false;}
+        auto stepMetadata=[&](LiveListingMetadata& meta){
+            while(!meta.complete() && totalBudget>=512){
+                const size_t used=meta.step(scope.source,entry,chunk,512);
+                totalBudget-=(std::min)(totalBudget,used?used:size_t{512});
+                if(std::chrono::steady_clock::now()>=metadataDeadline)break;
+            }
+        };
+        if(!liveListingAnchor_.complete())stepMetadata(liveListingAnchor_);
+        if(!liveListingAnchor_.complete()){
+            ctx.wantContinuousRedraw=true;
+            if(const auto current=liveListing_.current();current && !liveListing_.rows().empty()){
+                const auto ownership=ctx.debug.inspectLiveListingObservation(current->scope.read);
+                if(ownership==LiveCodeObservationState::Current)return true;
+                if(ownership==LiveCodeObservationState::Retired)liveListing_.retire();
+                return false;
+            }
+            ImGui::TextDisabled("Preparing LIVE function boundary...");
+            return false;
+        }
         auto anchor=liveListingAnchor_.anchor();
         if(anchor && anchor->value()<=focus && focus-anchor->value()<=128)liveListingIntent_.anchor=anchor;
         if(liveListing_.token() && !liveListing_.prepared()) {
@@ -97,10 +116,10 @@ bool BinaryViewTab::prepareLiveListing(AppContext& ctx,const DbgSnapshot& snap,u
             }
         }
         if(liveListing_.prepared()) {
-            budget-=liveListingDividers_.step(scope.source,entry,chunk,budget);
+            stepMetadata(liveListingDividers_);
             if(liveListingDividers_.complete()) {
                 const auto ownership=ctx.debug.inspectLiveListingObservation(scope.read);
-                if(ownership==LiveCodeObservationState::Retired){liveListing_.retire();return false;}
+                if(ownership==LiveCodeObservationState::Retired){ctx.wantContinuousRedraw=true;liveListing_.retire();return false;}
                 if(ownership==LiveCodeObservationState::Current) {
                     std::unordered_set<uint64_t> dividers;
                     dividers.reserve(liveListing_.prepared()->window->rows.size());
@@ -135,7 +154,7 @@ bool BinaryViewTab::prepareLiveListing(AppContext& ctx,const DbgSnapshot& snap,u
         if(!current){ImGui::TextDisabled("%s",liveListing_.diagnostic());return false;}
         const auto ownership=ctx.debug.inspectLiveListingObservation(current->scope.read);
         if(ownership==LiveCodeObservationState::Busy){ctx.wantContinuousRedraw=true;return false;}
-        if(ownership!=LiveCodeObservationState::Current){liveListing_.retire();return false;}
+        if(ownership!=LiveCodeObservationState::Current){ctx.wantContinuousRedraw=true;liveListing_.retire();return false;}
         return true;
     }catch(...){return fail();}
 }

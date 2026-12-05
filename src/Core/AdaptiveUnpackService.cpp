@@ -85,6 +85,10 @@ std::string artifactReport(const UnpackArtifact& artifact, const UnpackReport& t
         << "\nimport budget exhausted: " << (imports.overloaded ? "yes" : "no")
         << "\nimport read attempts: " << imports.readAttempts
         << "\nunknown export names/rejected ordinals: " << imports.unknownNames << "/" << imports.rejectedOrdinals
+        << "\nforwarded-export aliases (API-set by unique name)/unresolved forwarders: " << imports.forwarderAliases
+        << " (" << imports.apiSetAliases << ")/" << imports.unresolvedForwarders
+        << "\nredirected import slots via stubs: " << imports.redirectedSlots << " (stub reads " << imports.stubReads
+        << (imports.stubBudgetExhausted ? ", budget exhausted" : "") << (imports.stubMapUnavailable ? ", memory map unavailable" : "") << ")"
         << "\ntelemetry samples: " << telemetry.status.totalSamples
         << "\nretained/dropped/rejected samples: " << telemetry.status.retainedSamples << "/" << telemetry.status.droppedSamples << "/" << telemetry.status.rejectedSamples
         << "\nOEP candidates: " << telemetry.candidates.size()
@@ -128,7 +132,7 @@ std::shared_ptr<const UnpackFileMetadata> AdaptiveUnpackService::captureFile(con
     file->path_ = image.path(); file->base_ = image.imageBase(); file->revision_ = image.imageRevision();
     file->machine_ = image.machine(); file->is64_ = image.is64Bit();
     file->sections_.reserve(image.sections().size()); file->iatRvas_.reserve(image.imports().size());
-    for (const auto& section : image.sections()) file->sections_.push_back({section.virtualAddress,section.virtualSize,section.rawSize});
+    for (const auto& section : image.sections()) file->sections_.push_back({section.virtualAddress,section.virtualSize,section.rawSize,section.characteristics});
     for (const auto& item : image.imports()) if (item.addressKnown && item.iatVA >= image.imageBase())
         file->iatRvas_.push_back(item.iatVA - image.imageBase());
     // The worker builds its sorted lookup. Capture performs only the bounded
@@ -336,6 +340,20 @@ bool AdaptiveUnpackService::rebuild(DebugPauseIdentity pause, RuntimeVA oep, boo
             PeUnpackOptions options;
             options.runtimeImageBase = capture->range.base.value(); options.oepVA = oep.value(); options.hasOep = hasOep;
             options.retainRawMappedImage = false; options.observedImports = std::move(imports.imports);
+            // The FILE header is authoritative for an original-layout dump; a
+            // stub may clear write bits on its own section headers after unpacking.
+            if (!external) for (const auto& section : source.file->sections())
+                if (section.rva <= UINT32_MAX && section.virtualSize <= UINT32_MAX)
+                    options.fileSections.push_back({static_cast<uint32_t>(section.rva),
+                        static_cast<uint32_t>(section.virtualSize), section.characteristics});
+            // An OEP inside a section with no FILE bytes runs code the stub wrote
+            // and relocated itself; require relocation evidence for that section.
+            if (!external && hasOep && oep.value() >= capture->range.base.value()) {
+                const uint64_t oepRva = oep.value() - capture->range.base.value();
+                for (const auto& section : source.file->sections())
+                    if (oepRva >= section.rva && oepRva - section.rva < (std::max)(section.virtualSize, section.rawSize) &&
+                        section.rawSize == 0) options.entryRelocationCoverageRequired = true;
+            }
             artifact->rebuilt = RebuildMappedPe(capture->bytes, options);
             artifact->importCoverageComplete = imports.complete;
             std::string reason;

@@ -18,12 +18,14 @@ namespace ds {
 class BinaryTechTab final : public ITab {
     friend struct ComparisonUiFixtureAccess;
     friend struct AnalysisCaptureUiFixtureAccess;
+    friend struct UnpackEvidenceUiFixtureAccess;
 public:
     const char* name() const override { return "Binary Tech"; }
     void render(AppContext& ctx) override;
 
 private:
     void runTechScan(AppContext& ctx);
+    void savePayload(AppContext& ctx, const EmbeddedPayload& payload);
     void pollTechScan(const DocumentResultIdentity& currentIdentity);
     void cancelTechScan(const char* status);
 

@@ -1099,6 +1099,106 @@ int main() {
         CHECK(!svc.busy(), "not busy after cancelAndWaitIdle");
     }
 
+    // ---- Prioritized live string ranges (.rdata + MEM_PRIVATE before .text + .vmp0) ----
+    {
+        const uint64_t packedBase = 0x7FF600000000ull;
+        const size_t packedSize = 0x30000;
+        std::vector<uint8_t> packedImg(packedSize, 0);
+        // Minimal PE64 header with 3 sections: .text (+0x1000..+0x10000), .rdata (+0x10000..+0x20000), .vmp0 (+0x20000..+0x30000)
+        packedImg[0] = 'M'; packedImg[1] = 'Z';
+        const uint32_t lfanew = 0x80;
+        std::memcpy(packedImg.data() + 0x3C, &lfanew, 4);
+        packedImg[lfanew + 0] = 'P'; packedImg[lfanew + 1] = 'E';
+        const uint16_t numSec = 3;
+        const uint16_t optSize = 0xF0;
+        std::memcpy(packedImg.data() + lfanew + 6, &numSec, 2);
+        std::memcpy(packedImg.data() + lfanew + 20, &optSize, 2);
+        auto writeSec = [&](size_t idx, const char* name, uint32_t rva, uint32_t vsz, uint32_t chars) {
+            uint8_t* s = packedImg.data() + lfanew + 24 + optSize + idx * 40;
+            std::memcpy(s, name, std::min<size_t>(8, std::strlen(name)));
+            std::memcpy(s + 8, &vsz, 4);
+            std::memcpy(s + 12, &rva, 4);
+            std::memcpy(s + 16, &vsz, 4);
+            std::memcpy(s + 36, &chars, 4);
+        };
+        writeSec(0, ".text",  0x01000, 0x0F000, 0x60000020u);
+        writeSec(1, ".rdata", 0x10000, 0x10000, 0x40000040u);
+        writeSec(2, ".vmp0",  0x20000, 0x10000, 0x40000040u);
+
+        // Fill .text and .vmp0 with dozens of 6-char ASCII opcode/stub noise runs.
+        for (size_t i = 0; i < 60; ++i) {
+            char noise[16]{};
+            std::snprintf(noise, sizeof(noise), "OPNO%02zu", i);
+            std::memcpy(packedImg.data() + 0x1000 + i * 16, noise, std::strlen(noise));
+            std::snprintf(noise, sizeof(noise), "VMNO%02zu", i);
+            std::memcpy(packedImg.data() + 0x20000 + i * 16, noise, std::strlen(noise));
+        }
+        const char* rdataStr = "RealUnpackedRdataString";
+        std::memcpy(packedImg.data() + 0x10040, rdataStr, std::strlen(rdataStr));
+
+        const uint64_t heapBase = 0x22000000000ull;
+        std::vector<uint8_t> heapMem(0x1000, 0);
+        const char* heapStr = "DynamicHeapPayloadString";
+        std::memcpy(heapMem.data() + 0x80, heapStr, std::strlen(heapStr));
+
+        const uint64_t sysBase = 0x7FFE00000000ull;
+        std::vector<uint8_t> sysMem(0x2000, 0);
+        const char* sysStr = "SystemDllNoiseString";
+        std::memcpy(sysMem.data() + 0x40, sysStr, std::strlen(sysStr));
+
+        MemReader packedReader = [&](uint64_t va, void* out, size_t n) -> size_t {
+            if (va >= packedBase && va - packedBase < packedImg.size()) {
+                const size_t off = static_cast<size_t>(va - packedBase);
+                const size_t k = std::min(n, packedImg.size() - off);
+                std::memcpy(out, packedImg.data() + off, k);
+                return k;
+            }
+            if (va >= heapBase && va - heapBase < heapMem.size()) {
+                const size_t off = static_cast<size_t>(va - heapBase);
+                const size_t k = std::min(n, heapMem.size() - off);
+                std::memcpy(out, heapMem.data() + off, k);
+                return k;
+            }
+            if (va >= sysBase && va - sysBase < sysMem.size()) {
+                const size_t off = static_cast<size_t>(va - sysBase);
+                const size_t k = std::min(n, sysMem.size() - off);
+                std::memcpy(out, sysMem.data() + off, k);
+                return k;
+            }
+            return 0;
+        };
+
+        std::vector<LiveModuleSpan> mods = {
+            { packedBase, packedSize, false },
+            { sysBase, sysMem.size(), true }
+        };
+        // Even if a packer mapped the entire main image as one RWX region, PE section
+        // splitting still isolates .rdata ahead of .text and .vmp0.
+        std::vector<LiveMemoryRegion> regs = {
+            { heapBase, heapMem.size(), 0x1000u, 0x04u, 0x20000u, true, false },
+            { packedBase, packedSize,   0x1000u, 0x40u, 0x1000000u, true, true },
+            { sysBase, sysMem.size(),   0x1000u, 0x02u, 0x1000000u, true, false }
+        };
+
+        const auto prioritized = BuildPrioritizedLiveStringRanges(
+            packedBase, packedSize, mods, regs, packedReader);
+        CHECK(!prioritized.empty() && prioritized.front().base == packedBase + 0x10000,
+              "main .rdata section is placed first in live string scan priority");
+
+        // Tight cap = 3: must still capture both .rdata and MEM_PRIVATE strings before .text/.vmp0 noise!
+        const uint64_t tok = svc.requestStrings(prioritized, packedReader, svc.epoch(), 3);
+        LiveScanResult got;
+        CHECK(collect(3000, tok, got), "prioritized packed-image string scan completed");
+        bool sawRdata = false, sawHeap = false, sawSys = false;
+        for (const auto& s : got.strings) {
+            if (s.text == rdataStr && s.address == packedBase + 0x10040) sawRdata = true;
+            if (s.text == heapStr && s.address == heapBase + 0x80) sawHeap = true;
+            if (s.text == sysStr) sawSys = true;
+        }
+        CHECK(sawRdata && sawHeap, "unpacked .rdata and MEM_PRIVATE heap strings survive .text/.vmp0 opcode noise");
+        CHECK(!sawSys, "Windows system DLL strings are excluded by default");
+    }
+
     // The historical two-argument factory remains source compatible.
     {
         LiveScanService legacy([](Engine, Arch) -> std::unique_ptr<IDisassembler> {

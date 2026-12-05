@@ -5,8 +5,60 @@
 #include "imgui.h"
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
+#include <system_error>
 
 namespace ds {
+namespace {
+std::filesystem::path utf8Path(const std::string& text) {
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
+}
+}
+
+void BinaryViewTab::consumeNativeStringLink(AppContext& ctx) {
+    auto& link = ctx.requestedNativeLink;
+    if (!link.pending) return;
+    if (!link.path.empty()) {
+        // A module chosen in Sources: wait for its checked load, then accept
+        // only that file and only if the searched bytes are still there.
+        if (ctx.binaryLoadPending() || ctx.documentCommandPending()) return;
+        std::error_code error;
+        const bool opened = ctx.staticBinary().loaded() && !ctx.staticBinary().isMappedImage() &&
+            std::filesystem::equivalent(utf8Path(link.path), utf8Path(ctx.staticBinary().path()), error) && !error;
+        if (!opened) {
+            link = {};
+            ui::Toast(ui::ToastKind::Warn, "The native module did not open, so the source string was not located.");
+            return;
+        }
+        link.owner = ctx.staticResultIdentity();
+    }
+    const auto request = std::move(link);
+    link = {};
+    if (!SameDocumentResultImage(request.owner, ctx.staticResultIdentity())) {
+        ui::Toast(ui::ToastKind::Warn, "Binary View changed after the search. Search the binaries again.");
+        return;
+    }
+    const auto& bytes = ctx.staticBinary().bytes();
+    const bool present = !request.expected.empty() && request.fileOffset <= bytes.size() &&
+        request.expected.size() <= bytes.size() - request.fileOffset &&
+        std::equal(request.expected.begin(), request.expected.end(), bytes.begin() + static_cast<std::ptrdiff_t>(request.fileOffset),
+                   [](char a, uint8_t b) { return static_cast<uint8_t>(a) == b; });
+    if (!present) {
+        ui::Toast(ui::ToastKind::Warn, "The searched string is no longer at that file offset.");
+        return;
+    }
+    uint64_t va = 0;
+    if (!ctx.staticBinary().offsetToVA(request.fileOffset, va)) {
+        navigateToFileOffset(ctx, FileOffset{request.fileOffset});
+        if (request.findUses)
+            ui::Toast(ui::ToastKind::Info, "This string is outside the mapped image, so code cannot reference it directly. It is shown in Hex.");
+        return;
+    }
+    // A string is data: keep Hex if it is open, otherwise show the listing.
+    if (mainView_ != 0 && mainView_ != 2) mainView_ = 0;
+    navigateTo(ds::ImageVA{va});
+    if (request.findUses) startXrefSearch(ctx, va, false);
+}
 bool BinaryViewTab::stringTraceCurrent(AppContext& ctx) const {
     if (!ctx.staticBinary().loaded() || functionsDirty_ || patchRefresh_.pending() ||
         stringTrace_.imageSerial != investigationImageSerial_ ||

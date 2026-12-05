@@ -17,6 +17,7 @@ enum class DemangleScheme {
     None,
     Microsoft,
     Itanium,
+    Rust,
     CDecoration,
 };
 
