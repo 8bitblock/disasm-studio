@@ -1,0 +1,8 @@
+{
+  "name": "DisasmStudio",
+  "description": "Interactive reverse-engineering workbench combining PE/ELF/Mach-O static binary analysis, x86/x64 disassembly, pseudocode decompilation, hex patching, signature scanning, binary diffing, and deterministic triage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

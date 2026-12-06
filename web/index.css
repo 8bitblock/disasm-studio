@@ -1,0 +1,571 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   DisasmStudio Native Dear ImGui Palette & Metric System
+   Ported directly from src/Ui/Theme.cpp (PaletteFor + WorkbenchFor)
+   ============================================================================ */
+
+:root,
+[data-theme="Midnight"] {
+  --ds-bg0: #111316;
+  --ds-bg1: #181b1f;
+  --ds-bg2: #23272d;
+  --ds-bg3: #31363d;
+  --ds-panel: #0f131b;
+  --ds-code: #090c12;
+  --ds-chrome: #0f131b;
+  --ds-popup: #161a21;
+  --ds-table-header: #0c1016;
+  --ds-line: #1c2331;
+  --ds-line-soft: #1a202c;
+  --ds-text: #dde4ee;
+  --ds-secondary: #8c97a9;
+  --ds-faint: #5b6575;
+  --ds-accent: #0e8de3;
+  --ds-accent-soft: rgba(14, 141, 227, 0.16);
+  --ds-good: #4dc56b;
+  --ds-good-soft: rgba(77, 197, 107, 0.14);
+  --ds-warn: #f1b040;
+  --ds-warn-soft: rgba(241, 176, 64, 0.14);
+  --ds-bad: #f64b43;
+  --ds-bad-soft: rgba(246, 75, 67, 0.14);
+  --ds-call: #9c8ce0;
+  --ds-branch: #e0a94a;
+  --ds-return: #d9737c;
+  --ds-jump: #b074f0;
+  --ds-link: #4fa3d1;
+  --ds-string: #7fb069;
+  --ds-byte: #4e596b;
+  --ds-comment: #606b7a;
+  --ds-reg: #aeb8c6;
+  --ds-num: #98a2b1;
+  --ds-ins: #b9c2d0;
+  --ds-sel: rgba(79, 163, 209, 0.17);
+  --ds-sel-edge: rgba(79, 163, 209, 0.45);
+  --ds-pause-surface: #231e14;
+  color-scheme: dark;
+}
+
+[data-theme="Axiom"] {
+  --ds-bg0: #0e141d;
+  --ds-bg1: #151d28;
+  --ds-bg2: #1a2738;
+  --ds-bg3: #23354a;
+  --ds-panel: #0d131b;
+  --ds-code: #0b1017;
+  --ds-chrome: #0e141d;
+  --ds-popup: #111821;
+  --ds-table-header: #0d131b;
+  --ds-line: #1c2634;
+  --ds-line-soft: #182230;
+  --ds-text: #e6edf7;
+  --ds-secondary: #91a4bc;
+  --ds-faint: #5e728b;
+  --ds-accent: #7db8ff;
+  --ds-accent-soft: rgba(125, 184, 255, 0.16);
+  --ds-good: #56ddbb;
+  --ds-good-soft: rgba(86, 221, 187, 0.14);
+  --ds-warn: #f6c453;
+  --ds-warn-soft: rgba(246, 196, 83, 0.14);
+  --ds-bad: #ff6078;
+  --ds-bad-soft: rgba(255, 96, 120, 0.15);
+  --ds-call: #6bd9ea;
+  --ds-branch: #bfa0ff;
+  --ds-return: #ff6078;
+  --ds-jump: #b190f2;
+  --ds-link: #7db8ff;
+  --ds-string: #56ddbb;
+  --ds-byte: #5c6f86;
+  --ds-comment: #6d8099;
+  --ds-reg: #9bd8e8;
+  --ds-num: #f6c453;
+  --ds-ins: #dce6f4;
+  --ds-sel: rgba(125, 184, 255, 0.18);
+  --ds-sel-edge: rgba(125, 184, 255, 0.48);
+  --ds-pause-surface: #251e10;
+  color-scheme: dark;
+}
+
+[data-theme="Slate"] {
+  --ds-bg0: #1c1e21;
+  --ds-bg1: #26292c;
+  --ds-bg2: #303337;
+  --ds-bg3: #3d4044;
+  --ds-panel: #212326;
+  --ds-code: #181a1d;
+  --ds-chrome: #212326;
+  --ds-popup: #191b1d;
+  --ds-table-header: #1e2023;
+  --ds-line: #373a3e;
+  --ds-line-soft: #2e3135;
+  --ds-text: #e0e3e6;
+  --ds-secondary: #8c9199;
+  --ds-faint: #676c74;
+  --ds-accent: #4dbdb8;
+  --ds-accent-soft: rgba(77, 189, 184, 0.16);
+  --ds-good: #73d185;
+  --ds-good-soft: rgba(115, 209, 133, 0.15);
+  --ds-warn: #ebba5c;
+  --ds-warn-soft: rgba(235, 186, 92, 0.15);
+  --ds-bad: #e67575;
+  --ds-bad-soft: rgba(230, 117, 117, 0.15);
+  --ds-call: #73ccc7;
+  --ds-branch: #edc26b;
+  --ds-return: #e67575;
+  --ds-jump: #c28feb;
+  --ds-link: #5ec7c2;
+  --ds-string: #73d185;
+  --ds-byte: #6f747c;
+  --ds-comment: #7b8088;
+  --ds-reg: #9ad4d1;
+  --ds-num: #ebba5c;
+  --ds-ins: #d8dce0;
+  --ds-sel: rgba(77, 189, 184, 0.18);
+  --ds-sel-edge: rgba(77, 189, 184, 0.45);
+  --ds-pause-surface: #2d281c;
+  color-scheme: dark;
+}
+
+[data-theme="Light"] {
+  --ds-bg0: #eef1f5;
+  --ds-bg1: #fbfcff;
+  --ds-bg2: #e6ebf2;
+  --ds-bg3: #d1dceb;
+  --ds-panel: #f6f9fc;
+  --ds-code: #ffffff;
+  --ds-chrome: #e8ecf3;
+  --ds-popup: #ffffff;
+  --ds-table-header: #edf1f7;
+  --ds-line: #c7d0de;
+  --ds-line-soft: #d5dce8;
+  --ds-text: #1f242e;
+  --ds-secondary: #58606e;
+  --ds-faint: #788292;
+  --ds-accent: #1a63bf;
+  --ds-accent-soft: rgba(26, 99, 191, 0.13);
+  --ds-good: #1f6e3b;
+  --ds-good-soft: rgba(31, 110, 59, 0.12);
+  --ds-warn: #915c0a;
+  --ds-warn-soft: rgba(145, 92, 10, 0.12);
+  --ds-bad: #d14040;
+  --ds-bad-soft: rgba(209, 64, 64, 0.12);
+  --ds-call: #2170d6;
+  --ds-branch: #a8700f;
+  --ds-return: #c23030;
+  --ds-jump: #8538c7;
+  --ds-link: #1659b0;
+  --ds-string: #1f6e3b;
+  --ds-byte: #788292;
+  --ds-comment: #6c7687;
+  --ds-reg: #2c4c7e;
+  --ds-num: #8f5708;
+  --ds-ins: #1f242e;
+  --ds-sel: rgba(26, 99, 191, 0.14);
+  --ds-sel-edge: rgba(26, 99, 191, 0.42);
+  --ds-pause-surface: #faefd9;
+  color-scheme: light;
+}
+
+[data-theme="Paper"] {
+  --ds-bg0: #eceae4;
+  --ds-bg1: #efede8;
+  --ds-bg2: #e7e4dd;
+  --ds-bg3: #dcd9d0;
+  --ds-panel: #f8f6f2;
+  --ds-code: #fcfbf8;
+  --ds-chrome: #efede8;
+  --ds-popup: #fbfaf6;
+  --ds-table-header: #eae7df;
+  --ds-line: #c4bfb2;
+  --ds-line-soft: #d4cfc3;
+  --ds-text: #3e3b33;
+  --ds-secondary: #757066;
+  --ds-faint: #918b7e;
+  --ds-accent: #df9038;
+  --ds-accent-soft: rgba(223, 144, 56, 0.16);
+  --ds-good: #458f4d;
+  --ds-good-soft: rgba(69, 143, 77, 0.14);
+  --ds-warn: #c28517;
+  --ds-warn-soft: rgba(194, 133, 23, 0.14);
+  --ds-bad: #c7453b;
+  --ds-bad-soft: rgba(199, 69, 59, 0.14);
+  --ds-call: #3b6eb3;
+  --ds-branch: #b37517;
+  --ds-return: #c7453b;
+  --ds-jump: #874ab3;
+  --ds-link: #2f62a6;
+  --ds-string: #3c7d43;
+  --ds-byte: #8a8477;
+  --ds-comment: #7d776b;
+  --ds-reg: #495d78;
+  --ds-num: #a86b14;
+  --ds-ins: #3e3b33;
+  --ds-sel: rgba(223, 144, 56, 0.17);
+  --ds-sel-edge: rgba(223, 144, 56, 0.48);
+  --ds-pause-surface: #f5ead4;
+  color-scheme: light;
+}
+
+[data-theme="Monokai"] {
+  --ds-bg0: #282823;
+  --ds-bg1: #33332d;
+  --ds-bg2: #3e3e36;
+  --ds-bg3: #4c4c42;
+  --ds-panel: #2d2d27;
+  --ds-code: #22221e;
+  --ds-chrome: #30302a;
+  --ds-popup: #23231e;
+  --ds-table-header: #282823;
+  --ds-line: #46463d;
+  --ds-line-soft: #3c3c34;
+  --ds-text: #f2f2e6;
+  --ds-secondary: #9c9c8f;
+  --ds-faint: #75756a;
+  --ds-accent: #a6e22e;
+  --ds-accent-soft: rgba(166, 226, 46, 0.16);
+  --ds-good: #a6e22e;
+  --ds-good-soft: rgba(166, 226, 46, 0.14);
+  --ds-warn: #fd971f;
+  --ds-warn-soft: rgba(253, 151, 31, 0.15);
+  --ds-bad: #f92672;
+  --ds-bad-soft: rgba(249, 38, 114, 0.16);
+  --ds-call: #66d9ef;
+  --ds-branch: #fce65c;
+  --ds-return: #f92672;
+  --ds-jump: #ae81ff;
+  --ds-link: #66d9ef;
+  --ds-string: #e6db74;
+  --ds-byte: #75715e;
+  --ds-comment: #85816e;
+  --ds-reg: #fd971f;
+  --ds-num: #ae81ff;
+  --ds-ins: #f8f8f2;
+  --ds-sel: rgba(166, 226, 46, 0.16);
+  --ds-sel-edge: rgba(166, 226, 46, 0.44);
+  --ds-pause-surface: #382e1e;
+  color-scheme: dark;
+}
+
+[data-theme="Solarized Dark"] {
+  --ds-bg0: #002b36;
+  --ds-bg1: #073642;
+  --ds-bg2: #10424f;
+  --ds-bg3: #1a4f5c;
+  --ds-panel: #03303c;
+  --ds-code: #00252f;
+  --ds-chrome: #073642;
+  --ds-popup: #002630;
+  --ds-table-header: #042e39;
+  --ds-line: #164b59;
+  --ds-line-soft: #10404d;
+  --ds-text: #93a1a1;
+  --ds-secondary: #6c8287;
+  --ds-faint: #526a70;
+  --ds-accent: #268bd2;
+  --ds-accent-soft: rgba(38, 139, 210, 0.18);
+  --ds-good: #859900;
+  --ds-good-soft: rgba(133, 153, 0, 0.16);
+  --ds-warn: #b58900;
+  --ds-warn-soft: rgba(181, 137, 0, 0.16);
+  --ds-bad: #dc322f;
+  --ds-bad-soft: rgba(220, 50, 47, 0.16);
+  --ds-call: #2aa198;
+  --ds-branch: #d33682;
+  --ds-return: #dc322f;
+  --ds-jump: #6c71c4;
+  --ds-link: #268bd2;
+  --ds-string: #2aa198;
+  --ds-byte: #586e75;
+  --ds-comment: #657b83;
+  --ds-reg: #93a1a1;
+  --ds-num: #cb4b16;
+  --ds-ins: #93a1a1;
+  --ds-sel: rgba(38, 139, 210, 0.18);
+  --ds-sel-edge: rgba(38, 139, 210, 0.48);
+  --ds-pause-surface: #24331d;
+  color-scheme: dark;
+}
+
+[data-theme="Dracula"] {
+  --ds-bg0: #282a36;
+  --ds-bg1: #323546;
+  --ds-bg2: #3d4054;
+  --ds-bg3: #4a4f68;
+  --ds-panel: #2d2f3e;
+  --ds-code: #21222c;
+  --ds-chrome: #303344;
+  --ds-popup: #232530;
+  --ds-table-header: #262835;
+  --ds-line: #44475a;
+  --ds-line-soft: #3a3d4f;
+  --ds-text: #f8f8f2;
+  --ds-secondary: #989ab5;
+  --ds-faint: #6272a4;
+  --ds-accent: #bd93f9;
+  --ds-accent-soft: rgba(189, 147, 249, 0.18);
+  --ds-good: #50fa7b;
+  --ds-good-soft: rgba(80, 250, 123, 0.14);
+  --ds-warn: #f1fa8c;
+  --ds-warn-soft: rgba(241, 250, 140, 0.15);
+  --ds-bad: #ff5555;
+  --ds-bad-soft: rgba(255, 85, 85, 0.16);
+  --ds-call: #8be9fd;
+  --ds-branch: #ffb86c;
+  --ds-return: #ff5555;
+  --ds-jump: #ff79c6;
+  --ds-link: #8be9fd;
+  --ds-string: #50fa7b;
+  --ds-byte: #6272a4;
+  --ds-comment: #7686b8;
+  --ds-reg: #bd93f9;
+  --ds-num: #ffb86c;
+  --ds-ins: #f8f8f2;
+  --ds-sel: rgba(189, 147, 249, 0.18);
+  --ds-sel-edge: rgba(189, 147, 249, 0.48);
+  --ds-pause-surface: #363328;
+  color-scheme: dark;
+}
+
+[data-theme="Nord"] {
+  --ds-bg0: #2e3440;
+  --ds-bg1: #3b4252;
+  --ds-bg2: #434c5e;
+  --ds-bg3: #4c566a;
+  --ds-panel: #343b48;
+  --ds-code: #292e39;
+  --ds-chrome: #383f4f;
+  --ds-popup: #282d3a;
+  --ds-table-header: #2e3440;
+  --ds-line: #4c566a;
+  --ds-line-soft: #434c5e;
+  --ds-text: #eceff4;
+  --ds-secondary: #9aa5b8;
+  --ds-faint: #6f7c91;
+  --ds-accent: #81a1c1;
+  --ds-accent-soft: rgba(129, 161, 193, 0.18);
+  --ds-good: #a3be8c;
+  --ds-good-soft: rgba(163, 190, 140, 0.16);
+  --ds-warn: #ebcb8b;
+  --ds-warn-soft: rgba(235, 203, 139, 0.16);
+  --ds-bad: #bf616a;
+  --ds-bad-soft: rgba(191, 97, 106, 0.18);
+  --ds-call: #8fbcbb;
+  --ds-branch: #d08770;
+  --ds-return: #bf616a;
+  --ds-jump: #b48ead;
+  --ds-link: #88c0d0;
+  --ds-string: #a3be8c;
+  --ds-byte: #616e88;
+  --ds-comment: #7b88a1;
+  --ds-reg: #88c0d0;
+  --ds-num: #ebcb8b;
+  --ds-ins: #e5e9f0;
+  --ds-sel: rgba(129, 161, 193, 0.18);
+  --ds-sel-edge: rgba(129, 161, 193, 0.46);
+  --ds-pause-surface: #3d382e;
+  color-scheme: dark;
+}
+
+[data-theme="Matrix"] {
+  --ds-bg0: #050a05;
+  --ds-bg1: #0a120a;
+  --ds-bg2: #0f1c0f;
+  --ds-bg3: #172917;
+  --ds-panel: #080d08;
+  --ds-code: #040804;
+  --ds-chrome: #0a140a;
+  --ds-popup: #050b05;
+  --ds-table-header: #070e07;
+  --ds-line: #1f4d24;
+  --ds-line-soft: #16381a;
+  --ds-text: #66f273;
+  --ds-secondary: #4d8c52;
+  --ds-faint: #336637;
+  --ds-accent: #33e64d;
+  --ds-accent-soft: rgba(51, 230, 77, 0.16);
+  --ds-good: #4df266;
+  --ds-good-soft: rgba(77, 242, 102, 0.14);
+  --ds-warn: #d9f24d;
+  --ds-warn-soft: rgba(217, 242, 77, 0.14);
+  --ds-bad: #f2734d;
+  --ds-bad-soft: rgba(242, 115, 77, 0.16);
+  --ds-call: #66f28c;
+  --ds-branch: #b3f266;
+  --ds-return: #f2734d;
+  --ds-jump: #59e6cc;
+  --ds-link: #59e699;
+  --ds-string: #4df266;
+  --ds-byte: #2d5930;
+  --ds-comment: #3d7541;
+  --ds-reg: #80f28c;
+  --ds-num: #d9f24d;
+  --ds-ins: #66f273;
+  --ds-sel: rgba(51, 230, 77, 0.16);
+  --ds-sel-edge: rgba(51, 230, 77, 0.45);
+  --ds-pause-surface: #1b210b;
+  color-scheme: dark;
+}
+
+@layer base {
+  body {
+    font-family: "Segoe UI", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    background-color: var(--ds-code);
+    color: var(--ds-text);
+    margin: 0;
+    padding: 0;
+    letter-spacing: -0.005em;
+  }
+
+  code,
+  pre,
+  .font-mono-code {
+    font-family: Consolas, "Cascadia Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1, "zero" 1;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ds-bg3) var(--ds-bg0);
+  }
+}
+
+/* Native UI Zoom scaling (View > UI Zoom: 75% - 150%) */
+[data-zoom="75"] { font-size: 12px; }
+[data-zoom="80"] { font-size: 12.8px; }
+[data-zoom="85"] { font-size: 13.6px; }
+[data-zoom="90"] { font-size: 14.4px; }
+[data-zoom="95"] { font-size: 15.2px; }
+[data-zoom="100"] { font-size: 16px; }
+[data-zoom="110"] { font-size: 17.6px; }
+[data-zoom="125"] { font-size: 19px; }
+[data-zoom="150"] { font-size: 21px; }
+
+/* Density row heights (View > Density: Compact / Comfortable / Spacious) */
+[data-density="Compact"] {
+  --ds-row-h: 21px;
+  --ds-cell-py: 1px;
+}
+[data-density="Comfortable"] {
+  --ds-row-h: 25px;
+  --ds-cell-py: 3px;
+}
+[data-density="Spacious"] {
+  --ds-row-h: 29px;
+  --ds-cell-py: 5px;
+}
+
+.ds-asm-row {
+  min-height: var(--ds-row-h, 21px);
+  padding-top: var(--ds-cell-py, 1px);
+  padding-bottom: var(--ds-cell-py, 1px);
+}
+
+/* Dear ImGui / Axiom structural helpers */
+.ds-shell {
+  background-color: var(--ds-code);
+  color: var(--ds-text);
+}
+
+.ds-chrome {
+  background-color: var(--ds-chrome);
+  border-color: var(--ds-line);
+}
+
+.ds-panel {
+  background-color: var(--ds-panel);
+  border-color: var(--ds-line);
+}
+
+.ds-code-surface {
+  background-color: var(--ds-code);
+  border-color: var(--ds-line);
+}
+
+.ds-table-header {
+  background-color: var(--ds-table-header);
+  border-color: var(--ds-line);
+}
+
+.ds-popup {
+  background-color: var(--ds-popup);
+  border: 1px solid var(--ds-line);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+}
+
+.ds-input {
+  background-color: var(--ds-bg1);
+  border: 1px solid var(--ds-line-soft);
+  color: var(--ds-text);
+  border-radius: 5px;
+}
+
+.ds-input:focus {
+  border-color: var(--ds-accent);
+  outline: none;
+}
+
+.ds-btn {
+  background-color: var(--ds-bg1);
+  border: 1px solid var(--ds-line-soft);
+  color: var(--ds-text);
+  border-radius: 5px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.ds-btn:hover:not(:disabled) {
+  background-color: var(--ds-bg2);
+  border-color: var(--ds-line);
+}
+
+.ds-btn:active:not(:disabled) {
+  background-color: var(--ds-bg3);
+}
+
+.ds-btn-accent {
+  background-color: var(--ds-accent-soft);
+  border: 1px solid var(--ds-sel-edge);
+  color: var(--ds-text);
+  border-radius: 5px;
+}
+
+.ds-btn-accent:hover:not(:disabled) {
+  background-color: var(--ds-sel);
+}
+
+.ds-row-selected {
+  background-color: var(--ds-sel);
+  box-shadow:
+    inset 2px 0 0 var(--ds-accent),
+    inset 0 1px 0 var(--ds-sel-edge),
+    inset 0 -1px 0 var(--ds-sel-edge);
+}
+
+.ds-row-rip {
+  background-color: var(--ds-good-soft);
+  box-shadow:
+    inset 2px 0 0 var(--ds-good),
+    inset 0 1px 0 rgba(77, 197, 107, 0.35),
+    inset 0 -1px 0 rgba(77, 197, 107, 0.35);
+}
+
+.ds-row-jump-target {
+  background-color: rgba(176, 116, 240, 0.13);
+  box-shadow: inset 2px 0 0 var(--ds-jump);
+}
+
+.ds-row-bp-active {
+  background-color: var(--ds-bad-soft);
+}
+
+.ds-row-trace {
+  background-color: var(--ds-good-soft);
+}
+
+.ds-data-row:nth-child(even) {
+  background-color: rgba(128, 128, 128, 0.025);
+}
+
+.ds-writing-vertical {
+  writing-mode: vertical-rl;
+}

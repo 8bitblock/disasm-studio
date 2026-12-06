@@ -40,3 +40,8 @@ dissassembler_partupdate/
 # Accidentally committed nested checkout (was a gitlink with no .gitmodules,
 # which made every actions/checkout post-job cleanup fail with git exit 128).
 Rookspell.github.io/
+
+# Web workbench dependencies and build output
+node_modules/
+dist/
+
