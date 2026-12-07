@@ -400,12 +400,87 @@ bool CompileVirtualPatchRule(uint32_t rva,
         break;
     }
 
+    // Optional post-GPR modifiers (`movzx reg, reg_lo` after `setcc`, `inc reg` after `xor reg, reg`,
+    // and positive `add esp/rsp, imm8/imm32` stack cleanup for stdcall call-site replacements).
+    bool hasStackAdjust = false;
+    while (pos < patchedBytes.size()) {
+        skipNops();
+        if (pos >= patchedBytes.size()) break;
+        const std::span<const uint8_t> cur = patchedBytes.subspan(pos);
+
+        size_t p = 0;
+        bool hasRex = false;
+        bool rexR = false, rexB = false;
+        if (is64 && (cur[0] & 0xF0u) == 0x40u) {
+            hasRex = true;
+            rexR = (cur[0] & 0x04u) != 0;
+            rexB = (cur[0] & 0x01u) != 0;
+            p = 1;
+            if (p >= cur.size()) break;
+        }
+        const uint8_t op = cur[p];
+
+        // movzx r32/r64, r8 (0F B6 /r, mod==3) widening the just-written setcc byte register
+        if (out.writeSetcc && out.regWidth == 1 &&
+            op == 0x0Fu && p + 3 <= cur.size() && cur[p + 1] == 0xB6u) {
+            const uint8_t modrm = cur[p + 2];
+            const uint8_t mod = (modrm >> 6) & 3u;
+            const uint8_t reg = static_cast<uint8_t>(((modrm >> 3) & 7u) | (rexR ? 8u : 0u));
+            const uint8_t rm  = static_cast<uint8_t>((modrm & 7u) | (rexB ? 8u : 0u));
+            if (mod == 3u && reg == out.regIndex && rm == out.regIndex && (hasRex || rm < 4u)) {
+                out.regWidth = 8;
+                pos += p + 3;
+                continue;
+            }
+        }
+
+        // inc r32/r64 (`FF /0` or x86 `40+rd`) immediately following `xor reg, reg` (`immValue == 0`)
+        if (out.writeRax && out.regWidth == 8 && out.immValue == 0) {
+            if (!is64 && !hasRex && op >= 0x40u && op <= 0x47u && (op - 0x40u) == out.regIndex) {
+                out.immValue = 1;
+                pos += 1;
+                continue;
+            }
+            if (op == 0xFFu && p + 2 <= cur.size()) {
+                const uint8_t modrm = cur[p + 1];
+                const uint8_t mod = (modrm >> 6) & 3u;
+                const uint8_t subop = (modrm >> 3) & 7u;
+                const uint8_t rm = static_cast<uint8_t>((modrm & 7u) | (rexB ? 8u : 0u));
+                if (mod == 3u && subop == 0u && rm == out.regIndex) {
+                    out.immValue = 1;
+                    pos += p + 2;
+                    continue;
+                }
+            }
+        }
+
+        // add esp/rsp, imm8 (`83 C4 ib`, positive imm8) or imm32 (`81 C4 id`, <= 0xFFFF)
+        if (!hasStackAdjust && !rexB) {
+            if (op == 0x83u && p + 3 <= cur.size() && cur[p + 1] == 0xC4u && cur[p + 2] <= 0x7Fu) {
+                out.stackPopExtra = cur[p + 2];
+                hasStackAdjust = true;
+                pos += p + 3;
+                continue;
+            }
+            if (op == 0x81u && p + 6 <= cur.size() && cur[p + 1] == 0xC4u) {
+                const uint32_t imm = readU32Le(cur.data() + p + 2);
+                if (imm <= 0xFFFFu) {
+                    out.stackPopExtra = static_cast<uint16_t>(imm);
+                    hasStackAdjust = true;
+                    pos += p + 6;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
     skipNops();
     const uint32_t restRva = rva + static_cast<uint32_t>(pos);
     const std::span<const uint8_t> rest = patchedBytes.subspan(pos);
 
     if (rest.empty()) {
-        if (out.writeRax || out.writeSetcc || out.writeCarryFlag) {
+        if (out.writeRax || out.writeSetcc || out.writeCarryFlag || out.stackPopExtra != 0) {
             out.kind = VirtualPatchKind::WriteRaxAndAdvance;
             out.targetRva = spanEndRva;
             return true;
@@ -414,6 +489,11 @@ bool CompileVirtualPatchRule(uint32_t rva,
         out.targetRva = spanEndRva;
         return true;
     }
+
+    // If `add esp/rsp` was already consumed as an inline adjustment, disallow also combining `ret imm16`
+    // because both share `stackPopExtra`.
+    if (hasStackAdjust && !rest.empty() && (rest[0] == 0xC2u || rest[0] == 0xC3u))
+        return fail("Cannot combine explicit stack adjustment with RET in one virtual patch rule.");
 
     // Unconditional JMP rel8 (EB) or JMP rel32 (E9) + trailing canonical NOPs.
     if (rest.size() >= 2 && rest[0] == 0xEBu && allCanonicalNops(rest.subspan(2))) {

@@ -2729,10 +2729,85 @@ void App::saveBinaryAs() {
         ui::Toast(ui::ToastKind::Error, "A file save is still pending; wait for its result.");
         return;
     }
+
+    const bool isOnDiskPe = !ctx_.staticBinary().isMappedImage() &&
+        (ctx_.staticBinary().format() == BinFormat::PE32 ||
+         ctx_.staticBinary().format() == BinFormat::PE32Plus);
+    bool hasEnabledBytePatches = false;
+    {
+        const auto& proj = ctx_.staticProject();
+        for (const auto& p : proj.patches) {
+            if (p.orig == p.bytes) continue;
+            bool enabled = true;
+            if (p.patchSetId) {
+                for (const auto& s : proj.patchSets) {
+                    if (s.id == p.patchSetId) { enabled = s.enabled; break; }
+                }
+            }
+            if (enabled) {
+                hasEnabledBytePatches = true;
+                break;
+            }
+        }
+    }
+
+    bool warnIntegrityOnRawSave = false;
+    bool hasTamperStringOrSelfCrc = false;
+    if (isOnDiskPe) {
+        const auto& pk = ctx_.staticRuntimeMetadata().packer;
+        if (pk.applicable && pk.verdict == PackerVerdict::Packed) warnIntegrityOnRawSave = true;
+        for (const auto& s : ctx_.staticBinary().sections()) {
+            if (s.name.rfind(".vmp", 0) == 0 || s.name.rfind(".themida", 0) == 0 ||
+                s.name.rfind(".winlic", 0) == 0 || s.name.rfind(".enigma", 0) == 0 ||
+                s.name.rfind(".aspack", 0) == 0 || s.name == ".adata" ||
+                s.name.rfind(".petite", 0) == 0 || s.name.rfind(".mpress", 0) == 0) {
+                warnIntegrityOnRawSave = true;
+                hasTamperStringOrSelfCrc = true;
+                break;
+            }
+        }
+        if (hasEnabledBytePatches) {
+            const auto integrityReport = ScanPeIntegrityChecks(
+                ctx_.staticBinary(), ctx_.staticDisassembler(), pk);
+            if (integrityReport.hasVirtualizedSelfCrc) {
+                warnIntegrityOnRawSave = true;
+                hasTamperStringOrSelfCrc = true;
+            }
+            for (const auto& f : integrityReport.findings) {
+                if (f.kind == IntegritySanitizeKind::TamperStringBranch ||
+                    f.kind == IntegritySanitizeKind::VirtualizedSelfCrcAdvisory) {
+                    hasTamperStringOrSelfCrc = true;
+                    warnIntegrityOnRawSave = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    const HWND ownerHwnd = ::GetActiveWindow();
+    if (isOnDiskPe && hasEnabledBytePatches && (warnIntegrityOnRawSave || hasTamperStringOrSelfCrc)) {
+        const int modeChoice = ::MessageBoxW(
+            ownerHwnd,
+            L"This executable contains packer or self-integrity checks (which commonly display "
+            L"'The file is corrupted / This program has been manipulated' if any byte of the .exe is modified on disk).\n\n"
+            L"How would you like to save your patches?\n\n"
+            L"Yes (Recommended): Save a Patch Launcher (.cmd + .dspatch) that keeps the original .exe "
+            L"100% unmodified on disk (and restores it if previously overwritten) while applying your patches at runtime.\n\n"
+            L"No: Save a modified .exe directly to disk with PE CheckSum & invalidated Authenticode headers repaired.\n\n"
+            L"Cancel: Do not save.",
+            L"Self-Integrity / Packed Executable Detected",
+            MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+        if (modeChoice == IDCANCEL) return;
+        if (modeChoice == IDYES) {
+            (void)savePatchLauncher(false);
+            return;
+        }
+    }
+
     std::vector<wchar_t> file(kDialogPathChars, L'\0');
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner   = ::GetActiveWindow();
+    ofn.hwndOwner   = ownerHwnd;
     ofn.lpstrFilter = L"All Files\0*.*\0";
     ofn.lpstrFile   = file.data();
     ofn.nMaxFile    = static_cast<DWORD>(file.size());
@@ -2790,24 +2865,12 @@ void App::saveBinaryAs() {
         auto patches = ctx_.staticProject().patches;
         auto sets = ctx_.staticProject().patchSets;
         auto annotations = copyAnnotations ? ctx_.staticProject() : ProjectState{};
-        bool warnIntegrityOnRawSave = false;
-        if (ctx_.staticBinary().format() == BinFormat::PE32 ||
-            ctx_.staticBinary().format() == BinFormat::PE32Plus) {
-            const auto& pk = ctx_.staticRuntimeMetadata().packer;
-            if (pk.applicable && pk.verdict == PackerVerdict::Packed) warnIntegrityOnRawSave = true;
-            for (const auto& s : ctx_.staticBinary().sections()) {
-                if (s.name.rfind(".vmp", 0) == 0 || s.name.rfind(".themida", 0) == 0 ||
-                    s.name.rfind(".winlic", 0) == 0 || s.name.rfind(".enigma", 0) == 0) {
-                    warnIntegrityOnRawSave = true;
-                    break;
-                }
-            }
-        }
+        const bool repairPeHeaders = isOnDiskPe && hasEnabledBytePatches;
         std::string message;
         const bool queued = ctx_.queueArtifactWrite(
             [image = std::move(image), patches = std::move(patches),
              sets = std::move(sets), annotations = std::move(annotations),
-             copyAnnotations, destination] {
+             copyAnnotations, repairPeHeaders, destination] {
                 auto built = BuildPatchSetImageForSelection(image, patches, sets, {},
                     PatchSetImageSource::CurrentEnabledSets);
                 if (!built.success) {
@@ -2820,7 +2883,11 @@ void App::saveBinaryAs() {
                         result.error += ": " + std::string(PjPatchSetPlanErrorText(plan.error));
                     return result;
                 }
-                auto result = WriteArtifactBytes(destination, built.image);
+                std::vector<uint8_t> outputBytes = std::move(built.image);
+                if (repairPeHeaders) {
+                    (void)RepairPatchedPeIntegrityHeadersInPlace(outputBytes, /*binaryWasPatched=*/true, /*stripInvalidatedAuthenticode=*/true);
+                }
+                auto result = WriteArtifactBytes(destination, outputBytes);
                 if (!result.success || !copyAnnotations) return result;
                 // Reopening validates header edits too. Copying the in-memory
                 // loader model would incorrectly bless a changed VA mapping.
@@ -2837,7 +2904,7 @@ void App::saveBinaryAs() {
                     if (loaded && image.format() == BinFormat::Raw)
                         loaded = output.remapRaw(image.imageBase(), image.entryPointVA(),
                                                  image.rawEntryExplicit(), image.analysisLandmarks());
-                    if (!loaded || output.bytes() != built.image ||
+                    if (!loaded || output.bytes() != outputBytes ||
                         !PatchedOutputMappingMatches(image, output)) {
                         result.warning = "Binary saved; annotations were not copied because the output's address mapping or bytes changed. Original analysis was preserved.";
                         return result;
@@ -2859,13 +2926,237 @@ void App::saveBinaryAs() {
             [warnIntegrityOnRawSave](const ArtifactWriteResult& saved) {
                 if (saved.success && warnIntegrityOnRawSave) {
                     ui::Toast(ui::ToastKind::Warn,
-                        "Note: Packed/protected PE modified on disk. If launching reports 'File corrupted!', open File > Repack & Continue Testing (Ctrl+Shift+R) for CheckSum/Authenticode repair or Untouched Live Memory Patching.");
+                        "Note: Protected PE modified on disk (PE CheckSum & Authenticode updated). If launching still reports 'File corrupted / manipulated', use File > Save Patch Launcher (.cmd)... to run against the untouched original .exe.");
                 }
             });
         ui::Toast(queued ? ui::ToastKind::Info : ui::ToastKind::Error, message);
     } catch (const std::exception& error) {
         ui::Toast(ui::ToastKind::Error, std::string("Could not capture save inputs: ") + error.what());
     }
+}
+
+bool App::savePatchLauncher(bool immediateMode) {
+    repackPopup_.error.clear();
+    const BinaryFile& bin = ctx_.staticBinary();
+    if (!bin.loaded() || bin.isMappedImage() ||
+        (bin.format() != BinFormat::PE32 && bin.format() != BinFormat::PE32Plus)) {
+        repackPopup_.error = "Load an on-disk PE32 or PE32+ executable first.";
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return false;
+    }
+    const ProjectState& proj = ctx_.staticProject();
+    if (proj.patchRecoveryPending) {
+        repackPopup_.error = "Save blocked: resolve saved-patch recovery in Patches first.";
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return false;
+    }
+    if (ctx_.artifactWrites.pending()) {
+        repackPopup_.error = "A file save is still pending; wait for its result.";
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return false;
+    }
+
+    const auto activeBuilt = BuildPatchSetImageForSelection(
+        bin, proj.patches, proj.patchSets, {}, PatchSetImageSource::CurrentEnabledSets);
+    if (!activeBuilt.success) {
+        repackPopup_.error = std::string("Patch composition failed: ") + PatchSetImageErrorText(activeBuilt.error);
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return false;
+    }
+    std::vector<uint8_t> pristineBytes = activeBuilt.image;
+    for (size_t i = proj.patches.size(); i-- > 0;) {
+        const auto& p = proj.patches[i];
+        if (p.orig.empty()) continue;
+        uint64_t off = 0;
+        if (bin.vaToOffset(p.address, off) && off <= pristineBytes.size() &&
+            p.orig.size() <= pristineBytes.size() - static_cast<size_t>(off)) {
+            std::memcpy(pristineBytes.data() + static_cast<size_t>(off), p.orig.data(), p.orig.size());
+        }
+    }
+
+    PatchLauncherManifest manifest;
+    manifest.targetIs64 = bin.is64Bit();
+    manifest.immediateDebugLaunch = immediateMode;
+    manifest.settleDelayMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveSettleDelayMs, 0, 30000));
+    manifest.timeoutMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveTimeoutMs, 1000, 60000));
+    manifest.pinnedRvas = ctx_.debug.antiDebugPolicy().pinnedDirectSyscallRvas;
+
+    std::string targetExe = ctx_.findOriginalPackedExecutable();
+    const bool usingPackedSibling = !targetExe.empty();
+    if (targetExe.empty()) targetExe = bin.path();
+    if (targetExe.empty()) {
+        repackPopup_.error = "Target executable path is empty.";
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return false;
+    }
+    manifest.targetFallbackPath = targetExe;
+    {
+        const size_t slash = targetExe.find_last_of("/\\");
+        manifest.targetFileName = slash == std::string::npos ? targetExe : targetExe.substr(slash + 1);
+    }
+
+    std::string drCompileErr;
+    if (!compileActiveVirtualPatchRules(manifest.virtualRules, drCompileErr)) {
+        // Fall back to untouched-disk runtime memory patch spans when > 4 spans or data bytes are patched.
+        std::vector<VirtualPatchInputRange> inputRanges;
+        for (const auto& p : proj.patches) {
+            bool enabled = true;
+            if (p.patchSetId) {
+                for (const auto& s : proj.patchSets)
+                    if (s.id == p.patchSetId) { enabled = s.enabled; break; }
+            }
+            if (!enabled) continue;
+            const size_t len = (std::max)(p.orig.size(), p.bytes.size());
+            if (len > 0) inputRanges.push_back({ p.address, static_cast<uint32_t>(len) });
+        }
+        manifest.memoryWriteSpans = BuildInstructionAlignedPatchSpans(
+            bin, activeBuilt.image, pristineBytes, inputRanges, ctx_.staticDisassembler());
+        if (manifest.memoryWriteSpans.empty()) {
+            PeRepackOptions probeOpt;
+            probeOpt.mode = PeRepackSourceMode::ActivePatched;
+            probeOpt.strategy = PeRepackStrategy::InPlaceChecksumRepair;
+            probeOpt.embedContext = false;
+            PeRepackResult probe = BuildRepackedUpxPe(activeBuilt.image, pristineBytes, probeOpt);
+            if (probe.ok) manifest.memoryWriteSpans = std::move(probe.mappedPatchSpans);
+        }
+        if (manifest.memoryWriteSpans.empty()) {
+            repackPopup_.error = drCompileErr.empty()
+                ? "No enabled byte patches exist in mapped sections to export."
+                : drCompileErr;
+            ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+            return false;
+        }
+        manifest.useMemoryWriteFallback = true;
+    }
+
+    if (!usingPackedSibling) {
+        for (const auto& p : proj.patches) {
+            if (p.orig.empty() || p.orig == p.bytes) continue;
+            uint64_t off = 0;
+            if (bin.vaToOffset(p.address, off)) {
+                manifest.baselineSpans.push_back({ off, p.orig });
+            }
+        }
+    }
+
+    const HWND ownerHwnd = ::GetActiveWindow();
+    bool restoreBaselineToTarget = false;
+    if (!usingPackedSibling && !manifest.baselineSpans.empty()) {
+        std::ifstream diskIn(pathFromUtf8(targetExe), std::ios::binary);
+        if (diskIn) {
+            bool diskModified = false;
+            for (const auto& bs : manifest.baselineSpans) {
+                std::vector<uint8_t> cur(bs.pristineBytes.size(), 0);
+                diskIn.seekg(static_cast<std::streamoff>(bs.fileOffset));
+                if (diskIn.read(reinterpret_cast<char*>(cur.data()), static_cast<std::streamsize>(cur.size())) &&
+                    cur != bs.pristineBytes) {
+                    diskModified = true;
+                    break;
+                }
+            }
+            if (diskModified) {
+                const int fixChoice = ::MessageBoxW(
+                    ownerHwnd,
+                    L"The target .exe on disk currently contains modified patch bytes from an earlier save, "
+                    L"which causes self-integrity checks ('The file is corrupted / This program has been manipulated') to fail.\n\n"
+                    L"Restore the untouched original baseline bytes back to the target .exe now before writing the Patch Launcher?",
+                    L"Restore Untouched Original .exe?",
+                    MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+                if (fixChoice == IDCANCEL) return false;
+                restoreBaselineToTarget = (fixChoice == IDYES);
+            }
+        }
+    }
+
+    std::string stem = targetExe;
+    {
+        const size_t dot = stem.find_last_of('.');
+        const size_t slash = stem.find_last_of("/\\");
+        if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+            stem.resize(dot);
+    }
+    const std::string defaultCmdPath = stem + "_patched.cmd";
+    std::wstring defWide;
+    if (!wideFromUtf8(defaultCmdPath, defWide)) defWide = L"patched_launcher.cmd";
+
+    std::vector<wchar_t> file(kDialogPathChars, L'\0');
+    wcsncpy_s(file.data(), file.size(), defWide.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = ownerHwnd;
+    ofn.lpstrFilter = L"Patch Launcher Script (*.cmd)\0*.cmd\0All Files\0*.*\0";
+    ofn.lpstrFile = file.data();
+    ofn.nMaxFile = static_cast<DWORD>(file.size());
+    ofn.lpstrDefExt = L"cmd";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return false;
+
+    std::filesystem::path cmdDest(file.data());
+    std::filesystem::path manifestDest = cmdDest;
+    manifestDest.replace_extension(L".dspatch");
+
+    std::string manifestLeafUtf8;
+    if (!utf8FromWide(manifestDest.filename().c_str(), manifestLeafUtf8) || manifestLeafUtf8.empty()) {
+        repackPopup_.error = "Could not encode manifest filename as UTF-8.";
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return false;
+    }
+
+    std::vector<wchar_t> hostBuf(kDialogPathChars, L'\0');
+    const DWORD hostLen = ::GetModuleFileNameW(nullptr, hostBuf.data(), static_cast<DWORD>(hostBuf.size()));
+    std::string hostUtf8;
+    if (hostLen > 0 && hostLen < hostBuf.size())
+        (void)utf8FromWide(hostBuf.data(), hostUtf8);
+    if (hostUtf8.empty()) hostUtf8 = "DisasmStudio.exe";
+
+    std::vector<uint8_t> manifestBytes;
+    std::string serErr;
+    if (!SerializePatchLauncherManifest(manifest, manifestBytes, &serErr)) {
+        repackPopup_.error = "Could not serialize patch manifest: " + serErr;
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return false;
+    }
+    const std::string cmdScript = BuildPatchLauncherBatchScript(hostUtf8, manifestLeafUtf8);
+    std::vector<uint8_t> cmdBytes(cmdScript.begin(), cmdScript.end());
+
+    const std::filesystem::path targetPathFs = pathFromUtf8(targetExe);
+    const bool usedRamFallback = manifest.useMemoryWriteFallback;
+    const size_t patchCount = usedRamFallback ? manifest.memoryWriteSpans.size() : manifest.virtualRules.size();
+
+    std::string message;
+    const bool queued = ctx_.queueArtifactWrite(
+        [cmdDest, manifestDest, targetPathFs, restoreBaselineToTarget,
+         pristine = std::move(pristineBytes),
+         manifestBytes = std::move(manifestBytes),
+         cmdBytes = std::move(cmdBytes)] {
+            if (restoreBaselineToTarget) {
+                auto restored = WriteArtifactBytes(targetPathFs, pristine);
+                if (!restored.success) {
+                    restored.error = "Could not restore untouched baseline .exe: " + restored.error;
+                    return restored;
+                }
+            }
+            auto manRes = WriteArtifactBytes(manifestDest, manifestBytes);
+            if (!manRes.success) return manRes;
+            return WriteArtifactBytes(cmdDest, cmdBytes);
+        },
+        message,
+        [usedRamFallback, patchCount, restoreBaselineToTarget](const ArtifactWriteResult& saved) {
+            if (!saved.success) return;
+            std::string note = restoreBaselineToTarget
+                ? "Restored untouched original .exe and saved Patch Launcher ("
+                : "Saved Patch Launcher (";
+            note += std::to_string(patchCount);
+            note += usedRamFallback
+                ? " runtime memory span(s); disk .exe stays untouched)."
+                : " zero-byte hardware DR rule(s); 0 bytes modified on disk or in RAM).";
+            ui::Toast(ui::ToastKind::Success, note);
+        });
+    if (!queued && !message.empty()) {
+        repackPopup_.error = message;
+        ui::Toast(ui::ToastKind::Error, message);
+    }
+    return queued;
 }
 
 // Carve the detected embedded JAR/ZIP (ctx_.javaInfo's [jarOffset, +jarSize)
@@ -3596,9 +3887,13 @@ void App::renderMenuBar() {
             if (ImGui::MenuItem("Save Binary As...", nullptr, false, ctx_.staticBinary().loaded()))
                 saveBinaryAs();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("Write a copy of the loaded file with the currently enabled patch-set selection applied.");
+                ImGui::SetTooltip("Write a copy of the loaded file with enabled patches applied (repairs PE CheckSum & invalidated Authenticode, or offers non-destructive Patch Launcher on self-checking PEs).");
             const bool canRepackPe = ctx_.staticBinary().loaded() && !ctx_.staticBinary().isMappedImage() &&
                 (ctx_.staticBinary().format() == BinFormat::PE32 || ctx_.staticBinary().format() == BinFormat::PE32Plus);
+            if (ImGui::MenuItem("Save Patch Launcher (.cmd)...", nullptr, false, canRepackPe))
+                (void)savePatchLauncher(false);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Save a runnable .cmd + .dspatch launcher that keeps the original .exe 100%% unmodified on disk so self-integrity checks ('file is corrupted / manipulated') pass.");
             if (ImGui::MenuItem("Repack & Continue Testing...", "Ctrl+Shift+R", false, canRepackPe))
                 repackPopup_.open = true;
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -5875,6 +6170,13 @@ void App::renderRepackPopup() {
         saveUntouchedPristineBaseline();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("If you previously overwrote the .exe via Save Binary As (causing 'File corrupted!'), save the reconstructed untouched original executable back to disk.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(enabledPatches == 0);
+    if (ImGui::Button("Save Patch Launcher (.cmd)..."))
+        (void)savePatchLauncher(false);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Export a double-clickable .cmd + .dspatch launcher so you can run the patched app anytime from Explorer while keeping the original .exe 100%% untouched on disk.");
     ImGui::SameLine();
     if (ImGui::Button("Unpack via Passive Process Dump..."))
         openPassiveDumpForCurrentTarget();
@@ -10011,6 +10313,11 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
             "startup prerequisites login name date license validator smoke test abi guide gates");
         if (!ctx_.staticBinary().isMappedImage() &&
             (ctx_.staticBinary().format() == BinFormat::PE32 || ctx_.staticBinary().format() == BinFormat::PE32Plus)) {
+            add(DS_ICON_SAVE, "Save Patch Launcher (.cmd)...",
+                "keep .exe untouched on disk (self-integrity safe)", [this] {
+                    (void)savePatchLauncher(false);
+                },
+                "save patch launcher cmd dspatch untouched corrupted manipulated integrity crc");
             add(DS_ICON_SAVE, "Repack & Continue Testing...",
                 "Ctrl+Shift+R  runnable UPX0/UPX1 container", [this] {
                     repackPopup_.open = true;

@@ -1,9 +1,13 @@
 #include "Core/AntiDebug.h"
 #include "Core/BinaryFile.h"
+#include "Core/PeRepack.h"
+#include "Core/StartupRequirements.h"
 #include "Core/VerificationTargets.h"
+#include "Disasm/IDisassembler.h"
 
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -608,6 +612,399 @@ int main() {
                             static_cast<uint8_t>(step0->stepsOnPage + 1u)));
         const auto step1 = rearms.take(101u);
         assert(step1.has_value() && step1->stepsOnPage == 1u);
+    }
+
+    // 14. Extended CompileVirtualPatchRule patterns (add esp/rsp, movzx widening, inc reg)
+    //     and rejection of simultaneous add esp + ret.
+    {
+        VirtualPatchRule rule;
+        std::string reason;
+
+        // x86 stdcall WinVerifyTrust sanitization: `31 C0 83 C4 0C 90` (xor eax, eax; add esp, 12; nop)
+        const uint8_t origStdCall6[6] = { 0xFF, 0x15, 0x30, 0x20, 0x40, 0x00 };
+        const uint8_t xorAddEsp6[6]   = { 0x31, 0xC0, 0x83, 0xC4, 0x0C, 0x90 };
+        assert(CompileVirtualPatchRule(0x1100, origStdCall6, xorAddEsp6, false, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::WriteRaxAndAdvance &&
+               rule.writeRax && rule.regIndex == 0 && rule.immValue == 0 &&
+               rule.stackPopExtra == 12 && rule.targetRva == 0x1106);
+
+        // Standalone `81 C4 20 00 00 00` (add esp, 0x20) -> WriteRaxAndAdvance with stackPopExtra = 0x20.
+        const uint8_t orig6[6]      = { 0x8B, 0x45, 0x08, 0x8B, 0x4D, 0x0C };
+        const uint8_t addEsp32[6]   = { 0x81, 0xC4, 0x20, 0x00, 0x00, 0x00 };
+        assert(CompileVirtualPatchRule(0x1200, orig6, addEsp32, false, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::WriteRaxAndAdvance && !rule.writeRax &&
+               rule.stackPopExtra == 0x20 && rule.targetRva == 0x1206);
+
+        // `83 C4 08 EB 10` (add esp, 8; jmp +0x10) -> RedirectRip with stackPopExtra = 8.
+        const uint8_t origJmp5[5]     = { 0xE8, 0x10, 0x20, 0x00, 0x00 };
+        const uint8_t addEspJmp5[5]   = { 0x83, 0xC4, 0x08, 0xEB, 0x10 };
+        assert(CompileVirtualPatchRule(0x1250, origJmp5, addEspJmp5, false, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::RedirectRip && !rule.writeRax &&
+               rule.stackPopExtra == 8 && rule.targetRva == 0x1265);
+
+        // `0F 94 C0 0F B6 C0 C3` (sete al; movzx eax, al; ret) -> ReturnImm with regWidth = 8.
+        const uint8_t orig7[7]        = { 0x48, 0x83, 0xEC, 0x28, 0x33, 0xC0, 0xC3 };
+        const uint8_t seteMovzxRet[7] = { 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3 };
+        assert(CompileVirtualPatchRule(0x1300, orig7, seteMovzxRet, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ReturnImm && rule.writeSetcc &&
+               rule.setccCondition == 0x4 && rule.regIndex == 0 && rule.regWidth == 8);
+
+        // `31 C0 FF C0 C3` (xor eax, eax; inc eax; ret) -> ReturnImm with immValue = 1.
+        const uint8_t orig5[5]      = { 0x55, 0x48, 0x89, 0xE5, 0xC3 };
+        const uint8_t xorIncRet[5]  = { 0x31, 0xC0, 0xFF, 0xC0, 0xC3 };
+        assert(CompileVirtualPatchRule(0x1400, orig5, xorIncRet, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ReturnImm && rule.writeRax &&
+               rule.regIndex == 0 && rule.immValue == 1);
+
+        // 32-bit `31 C0 40 C3` (xor eax, eax; inc eax; ret) -> ReturnImm with immValue = 1.
+        const uint8_t orig4[4]        = { 0x55, 0x8B, 0xEC, 0xC3 };
+        const uint8_t xorInc32Ret[4]  = { 0x31, 0xC0, 0x40, 0xC3 };
+        assert(CompileVirtualPatchRule(0x1500, orig4, xorInc32Ret, false, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ReturnImm && rule.writeRax &&
+               rule.regIndex == 0 && rule.immValue == 1);
+
+        // Reject simultaneous `add esp, 4` + `ret` (`83 C4 04 C3`).
+        const uint8_t addEspAndRet[4] = { 0x83, 0xC4, 0x04, 0xC3 };
+        assert(!CompileVirtualPatchRule(0x1600, orig4, addEspAndRet, false, rule, &reason));
+    }
+
+    // 15. RepairPatchedPeIntegrityHeadersInPlace on PE32/PE32+ images and
+    //     PatchLauncherManifest round-trip + tamper rejection.
+    {
+        auto buildMinimalPe = [](bool is64,
+                                 uint32_t initialCheckSum,
+                                 bool withForceIntegrity,
+                                 bool withTrailingCert,
+                                 std::span<const uint8_t> textBytes,
+                                 std::span<const uint8_t> rdataBytes = {}) -> std::vector<uint8_t> {
+            const uint16_t numSecs = rdataBytes.empty() ? 1u : 2u;
+            const size_t peOff = 0x80u;
+            const uint16_t optSize = is64 ? 0xF0u : 0xE0u;
+            const size_t headersRaw = 0x200u;
+            const size_t sec1Off = 0x200u;
+            const size_t sec1Raw = 0x200u;
+            const size_t sec2Off = rdataBytes.empty() ? 0u : 0x400u;
+            const size_t sec2Raw = rdataBytes.empty() ? 0u : 0x200u;
+            const size_t baseLen = rdataBytes.empty() ? 0x400u : 0x600u;
+            const size_t certLen = withTrailingCert ? 0x40u : 0u;
+            std::vector<uint8_t> pe(baseLen + certLen, 0u);
+
+            auto w16 = [&](size_t o, uint16_t v) {
+                pe[o + 0] = static_cast<uint8_t>(v & 0xFFu);
+                pe[o + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            };
+            auto w32 = [&](size_t o, uint32_t v) {
+                pe[o + 0] = static_cast<uint8_t>(v & 0xFFu);
+                pe[o + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                pe[o + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                pe[o + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            };
+            auto w64 = [&](size_t o, uint64_t v) {
+                w32(o, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+                w32(o + 4, static_cast<uint32_t>(v >> 32));
+            };
+            auto r32 = [&](size_t o) -> uint32_t {
+                return static_cast<uint32_t>(pe[o]) |
+                       (static_cast<uint32_t>(pe[o + 1]) << 8) |
+                       (static_cast<uint32_t>(pe[o + 2]) << 16) |
+                       (static_cast<uint32_t>(pe[o + 3]) << 24);
+            };
+            (void)r32;
+
+            w16(0x00, 0x5A4Du); // MZ
+            w32(0x3C, static_cast<uint32_t>(peOff));
+            w32(peOff + 0, 0x00004550u); // PE\0\0
+            w16(peOff + 4, is64 ? 0x8664u : 0x014Cu);
+            w16(peOff + 6, numSecs);
+            w16(peOff + 20, optSize);
+            w16(peOff + 22, is64 ? 0x0022u : 0x0102u);
+
+            const size_t opt = peOff + 24u;
+            w16(opt + 0, is64 ? 0x020Bu : 0x010Bu);
+            w32(opt + 16, 0x1000u); // AddressOfEntryPoint
+            w32(opt + 20, 0x1000u); // BaseOfCode
+            if (is64) {
+                w64(opt + 24, 0x140000000ULL);
+            } else {
+                w32(opt + 24, 0x2000u);
+                w32(opt + 28, 0x00400000u);
+            }
+            w32(opt + 32, 0x1000u); // SectionAlignment
+            w32(opt + 36, 0x0200u); // FileAlignment
+            w16(opt + 40, 6u);
+            w16(opt + 48, 6u);
+            w32(opt + 56, rdataBytes.empty() ? 0x2000u : 0x3000u); // SizeOfImage
+            w32(opt + 60, static_cast<uint32_t>(headersRaw));      // SizeOfHeaders
+            w32(opt + 64, initialCheckSum);                        // CheckSum
+            w16(opt + 68, 3u);                                     // CONSOLE
+            w16(opt + 70, withForceIntegrity ? 0x0080u : 0x0000u); // DllCharacteristics
+            const size_t ddCountOff = is64 ? (opt + 108u) : (opt + 92u);
+            w32(ddCountOff, 16u);
+            if (withTrailingCert) {
+                const size_t secDirOff = (ddCountOff + 4u) + 4u * 8u;
+                w32(secDirOff + 0, static_cast<uint32_t>(baseLen));
+                w32(secDirOff + 4, static_cast<uint32_t>(certLen));
+                for (size_t i = 0; i < certLen; ++i)
+                    pe[baseLen + i] = static_cast<uint8_t>(0xA0u + (i & 0x1Fu));
+            }
+
+            const size_t sh1 = opt + optSize;
+            std::memcpy(pe.data() + sh1, ".text\0\0\0", 8);
+            w32(sh1 + 8, 0x200u);
+            w32(sh1 + 12, 0x1000u);
+            w32(sh1 + 16, static_cast<uint32_t>(sec1Raw));
+            w32(sh1 + 20, static_cast<uint32_t>(sec1Off));
+            w32(sh1 + 36, 0x60000020u);
+            if (!textBytes.empty()) {
+                const size_t n = (std::min)(textBytes.size(), sec1Raw);
+                std::memcpy(pe.data() + sec1Off, textBytes.data(), n);
+            }
+
+            if (!rdataBytes.empty()) {
+                const size_t sh2 = sh1 + 40u;
+                std::memcpy(pe.data() + sh2, ".rdata\0\0", 8);
+                w32(sh2 + 8, 0x200u);
+                w32(sh2 + 12, 0x2000u);
+                w32(sh2 + 16, static_cast<uint32_t>(sec2Raw));
+                w32(sh2 + 20, static_cast<uint32_t>(sec2Off));
+                w32(sh2 + 36, 0x40000040u);
+                const size_t n = (std::min)(rdataBytes.size(), sec2Raw);
+                std::memcpy(pe.data() + sec2Off, rdataBytes.data(), n);
+            }
+            return pe;
+        };
+
+        const uint8_t codeSample[] = { 0x31, 0xC0, 0xC3 };
+        for (bool is64 : { true, false }) {
+            auto signedPe = buildMinimalPe(is64, 0xDEADBEEFu, true, true, codeSample);
+            const size_t origSize = signedPe.size();
+            const auto noopRes = RepairPatchedPeIntegrityHeadersInPlace(signedPe, false, true);
+            assert(!noopRes.modified && signedPe.size() == origSize);
+
+            const auto repRes = RepairPatchedPeIntegrityHeadersInPlace(signedPe, true, true);
+            assert(repRes.isPe && repRes.modified && repRes.authenticodeCleared &&
+                   repRes.clearedCertBytes == 0x40u && repRes.forceIntegrityCleared &&
+                   repRes.checkSumUpdated && repRes.newCheckSum != 0u &&
+                   repRes.newCheckSum != 0xDEADBEEFu);
+            assert(signedPe.size() == origSize - 0x40u);
+
+            // Second run after repair has nothing left to strip and checksum already matches.
+            const auto idemp = RepairPatchedPeIntegrityHeadersInPlace(signedPe, true, true);
+            assert(idemp.isPe && !idemp.authenticodeCleared && !idemp.forceIntegrityCleared &&
+                   idemp.newCheckSum == repRes.newCheckSum && !idemp.modified);
+
+            // Unsigned PE with CheckSum == 0 stays CheckSum == 0 unless originally non-zero.
+            auto unsignedZero = buildMinimalPe(is64, 0u, false, false, codeSample);
+            const auto zeroRes = RepairPatchedPeIntegrityHeadersInPlace(unsignedZero, true, true);
+            assert(zeroRes.isPe && !zeroRes.modified && !zeroRes.checkSumUpdated);
+        }
+
+        // PatchLauncherManifest serialization + FNV-1a integrity verification + batch script.
+        PatchLauncherManifest manIn;
+        manIn.targetFileName = "app.exe";
+        manIn.targetFallbackPath = "C:\\Games\\App\\app.exe";
+        manIn.targetIs64 = false;
+        manIn.immediateDebugLaunch = false;
+        manIn.useMemoryWriteFallback = false;
+        manIn.settleDelayMs = 1750;
+        manIn.timeoutMs = 25000;
+        manIn.pinnedRvas = { 0x2FF2313ULL };
+
+        VirtualPatchRule vr;
+        vr.rva = 0x1100;
+        vr.kind = VirtualPatchKind::WriteRaxAndAdvance;
+        vr.targetRva = 0x1106;
+        vr.writeRax = true;
+        vr.regIndex = 0;
+        vr.regWidth = 4;
+        vr.immValue = 0;
+        vr.stackPopExtra = 12;
+        vr.origBytes = { 0xFF, 0x15, 0x30, 0x20, 0x40, 0x00 };
+        manIn.virtualRules.push_back(vr);
+        manIn.baselineSpans.push_back({ 0x200ULL, { 0xFF, 0x15, 0x30, 0x20, 0x40, 0x00 } });
+
+        std::vector<uint8_t> manBytes;
+        std::string manErr;
+        assert(SerializePatchLauncherManifest(manIn, manBytes, &manErr) && !manBytes.empty());
+
+        PatchLauncherManifest manOut;
+        assert(ParsePatchLauncherManifest(manBytes, manOut, &manErr));
+        assert(manOut.targetFileName == manIn.targetFileName &&
+               manOut.targetFallbackPath == manIn.targetFallbackPath &&
+               manOut.targetIs64 == manIn.targetIs64 &&
+               manOut.settleDelayMs == 1750u && manOut.timeoutMs == 25000u &&
+               manOut.pinnedRvas == manIn.pinnedRvas &&
+               manOut.virtualRules.size() == 1u &&
+               manOut.virtualRules[0].rva == 0x1100u &&
+               manOut.virtualRules[0].stackPopExtra == 12u &&
+               manOut.virtualRules[0].origBytes == vr.origBytes &&
+               manOut.baselineSpans.size() == 1u &&
+               manOut.baselineSpans[0].fileOffset == 0x200ULL &&
+               manOut.baselineSpans[0].pristineBytes == vr.origBytes);
+
+        // Corrupting a payload byte must fail ParsePatchLauncherManifest checksum check.
+        std::vector<uint8_t> tampered = manBytes;
+        tampered[20] ^= 0xFFu;
+        assert(!ParsePatchLauncherManifest(tampered, manOut, &manErr));
+
+        // Truncation must fail cleanly.
+        std::vector<uint8_t> truncated(manBytes.begin(), manBytes.begin() + 12);
+        assert(!ParsePatchLauncherManifest(truncated, manOut, &manErr));
+
+        const std::string batch = BuildPatchLauncherBatchScript(
+            "C:\\Tools\\DisasmStudio\\DisasmStudio.exe", "app_patched.dspatch");
+        assert(batch.find("--run-patch-manifest") != std::string::npos);
+        assert(batch.find("app_patched.dspatch") != std::string::npos);
+        assert(batch.find("-- %*") != std::string::npos);
+
+        // 16. ScanPeIntegrityChecks detects "The file is corrupted. This program has been manipulated"
+        //     tamper-string branches on BOTH 64-bit PE32+ and 32-bit PE32 binaries.
+        struct MiniTamperTestDecoder final : IDisassembler {
+            bool is64 = true;
+            explicit MiniTamperTestDecoder(bool x64) : is64(x64) {}
+            Engine engine() const override { return Engine::Zydis; }
+            const char* engineName() const override { return "MiniTamperTestDecoder"; }
+            bool decodeOne(const uint8_t* data, size_t size, uint64_t va, Instruction& out) override {
+                out = Instruction{};
+                if (!data || size == 0) return false;
+                out.address = va;
+                if (size >= 2 && data[0] == 0x85 && data[1] == 0xC0) {
+                    out.length = 2;
+                    out.mnemonic = "test";
+                    return true;
+                }
+                if (size >= 2 && data[0] >= 0x70 && data[0] <= 0x7F) {
+                    out.length = 2;
+                    out.mnemonic = (data[0] == 0x75) ? "jnz" : "jcc";
+                    out.isBranch = true;
+                    out.branchTargetValid = true;
+                    out.branchTarget = static_cast<uint64_t>(
+                        static_cast<int64_t>(va + 2) + static_cast<int8_t>(data[1]));
+                    return true;
+                }
+                if (size >= 2 && data[0] == 0xEB) {
+                    out.length = 2;
+                    out.mnemonic = "jmp";
+                    out.isBranch = true;
+                    out.branchTargetValid = true;
+                    out.branchTarget = static_cast<uint64_t>(
+                        static_cast<int64_t>(va + 2) + static_cast<int8_t>(data[1]));
+                    return true;
+                }
+                if (is64 && size >= 7 && (data[0] == 0x48 || data[0] == 0x4C) &&
+                    data[1] == 0x8D && (data[2] & 0xC7) == 0x05) {
+                    out.length = 7;
+                    out.mnemonic = "lea";
+                    return true;
+                }
+                if (!is64 && size >= 5 && data[0] == 0x68) {
+                    out.length = 5;
+                    out.mnemonic = "push";
+                    return true;
+                }
+                if (size >= 2 && data[0] == 0x31 && data[1] == 0xC0) {
+                    out.length = 2;
+                    out.mnemonic = "xor";
+                    return true;
+                }
+                if (data[0] == 0xC3) {
+                    out.length = 1;
+                    out.mnemonic = "ret";
+                    out.isRet = true;
+                    return true;
+                }
+                out.length = 1;
+                out.mnemonic = "nop";
+                return true;
+            }
+            std::vector<Instruction> disassemble(const uint8_t* data, size_t size,
+                                                 uint64_t va, size_t maxInsns = 0) override {
+                std::vector<Instruction> res;
+                size_t off = 0;
+                while (off < size && (maxInsns == 0 || res.size() < maxInsns)) {
+                    Instruction ins;
+                    if (!decodeOne(data + off, size - off, va + off, ins) || ins.length == 0)
+                        break;
+                    res.push_back(ins);
+                    off += ins.length;
+                }
+                return res;
+            }
+        };
+
+        const char kManipMsg[] = "The file is corrupted. This program has been manipulated!";
+        std::vector<uint8_t> rdata(reinterpret_cast<const uint8_t*>(kManipMsg),
+                                   reinterpret_cast<const uint8_t*>(kManipMsg) + sizeof(kManipMsg));
+
+        // x64 .text at VA 0x140001000, .rdata string at VA 0x140002000:
+        //   0x1000: 85 C0                   test eax, eax
+        //   0x1002: 75 09                   jnz +9 (skip error path to 0x100D)
+        //   0x1004: 48 8D 0D F5 0F 00 00    lea rcx, [rip + 0xFF5] -> 0x100B + 0xFF5 = 0x2000
+        //   0x100B: EB FE                   jmp $
+        //   0x100D: 31 C0 C3                xor eax, eax; ret
+        const uint8_t x64TamperCode[] = {
+            0x85, 0xC0,
+            0x75, 0x09,
+            0x48, 0x8D, 0x0D, 0xF5, 0x0F, 0x00, 0x00,
+            0xEB, 0xFE,
+            0x31, 0xC0, 0xC3
+        };
+        {
+            const auto pe64 = buildMinimalPe(true, 0u, false, false, x64TamperCode, rdata);
+            const auto tmp64 = std::filesystem::temp_directory_path() / "ds_tamper_scan_pe64_test.exe";
+            struct Guard { std::filesystem::path p; ~Guard() { std::error_code ec; std::filesystem::remove(p, ec); } } g64{ tmp64 };
+            {
+                std::ofstream ofs(tmp64, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(pe64.data()), static_cast<std::streamsize>(pe64.size()));
+            }
+            BinaryFile bin64;
+            assert(bin64.load(tmp64.string()));
+            MiniTamperTestDecoder dis64(true);
+            const auto rep64 = ScanPeIntegrityChecks(bin64, &dis64, PackerReport{});
+            bool foundTamper64 = false;
+            for (const auto& f : rep64.findings) {
+                if (f.kind == IntegritySanitizeKind::TamperStringBranch && f.canAutoPatch &&
+                    f.va == 0x140001002ULL && !f.sanitizedBytes.empty()) {
+                    foundTamper64 = true;
+                }
+            }
+            assert(foundTamper64);
+        }
+
+        // x86 (32-bit PE32) .text at VA 0x00401000, .rdata string at VA 0x00402000:
+        //   0x401000: 85 C0                test eax, eax
+        //   0x401002: 75 07                jnz +7 (skip error path to 0x40100B)
+        //   0x401004: 68 00 20 40 00       push 0x00402000
+        //   0x401009: EB FE                jmp $
+        //   0x40100B: 31 C0 C3             xor eax, eax; ret
+        const uint8_t x86TamperCode[] = {
+            0x85, 0xC0,
+            0x75, 0x07,
+            0x68, 0x00, 0x20, 0x40, 0x00,
+            0xEB, 0xFE,
+            0x31, 0xC0, 0xC3
+        };
+        {
+            const auto pe32 = buildMinimalPe(false, 0u, false, false, x86TamperCode, rdata);
+            const auto tmp32 = std::filesystem::temp_directory_path() / "ds_tamper_scan_pe32_test.exe";
+            struct Guard { std::filesystem::path p; ~Guard() { std::error_code ec; std::filesystem::remove(p, ec); } } g32{ tmp32 };
+            {
+                std::ofstream ofs(tmp32, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(pe32.data()), static_cast<std::streamsize>(pe32.size()));
+            }
+            BinaryFile bin32;
+            assert(bin32.load(tmp32.string()));
+            MiniTamperTestDecoder dis32(false);
+            const auto rep32 = ScanPeIntegrityChecks(bin32, &dis32, PackerReport{});
+            bool foundTamper32 = false;
+            for (const auto& f : rep32.findings) {
+                if (f.kind == IntegritySanitizeKind::TamperStringBranch && f.canAutoPatch &&
+                    f.va == 0x00401002ULL && !f.sanitizedBytes.empty()) {
+                    foundTamper32 = true;
+                }
+            }
+            assert(foundTamper32);
+        }
     }
 
     std::cout << "anti_debug_test: ok\n";

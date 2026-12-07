@@ -1195,6 +1195,7 @@ private:
     void renderSymbolSettingsPopup();
     void browseDllCustomHost();
     void saveBinaryAs();        // splice accumulated patches into a copy on disk (result -> toast)
+    bool savePatchLauncher(bool immediateMode = false); // export .cmd + .dspatch keeping target .exe untouched
     void extractEmbeddedJar();  // carve ctx_.javaInfo's jar/zip span to a file (result -> toast)
     void openArchiveBrowser();  // snapshot ctx_.javaInfo's archive into archiveBrowser_ + open the popup
     void renderArchiveBrowser(); // "Archive Entries" modal: list / open-as-binary / extract one entry

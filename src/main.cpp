@@ -5,6 +5,9 @@
 // docking + 3D-accelerated (hardware) rendering enabled.
 //
 #include "App.h"
+#include "Core/PeRepack.h"
+#include "Core/ProcessManager.h"
+#include "Core/ProcessMemorySession.h"
 #include "Ui/Fonts.h"
 #include "resource.h"
 
@@ -15,11 +18,15 @@
 #include <d3d11.h>
 #include <dwmapi.h>
 #include <windows.h>
+#include <tlhelp32.h>
 #include <windowsx.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <cwchar>
 #include <exception>
+#include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tchar.h>
@@ -103,12 +110,481 @@ static std::wstring WideFromUtf8(const std::string& text) {
     return out;
 }
 
+static std::wstring QuoteWin32CommandArg(const wchar_t* arg) {
+    if (!arg || !*arg) return L"\"\"";
+    bool needsQuotes = false;
+    for (const wchar_t* p = arg; *p; ++p) {
+        if (*p == L' ' || *p == L'\t' || *p == L'"') {
+            needsQuotes = true;
+            break;
+        }
+    }
+    if (!needsQuotes) return std::wstring(arg);
+    std::wstring out = L"\"";
+    size_t backslashes = 0;
+    for (const wchar_t* p = arg; *p; ++p) {
+        if (*p == L'\\') {
+            ++backslashes;
+        } else if (*p == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(*p);
+            backslashes = 0;
+        }
+    }
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+static bool TargetHasHiddenThread(uint32_t pid) noexcept {
+    if (!pid) return false;
+    using NtQueryInformationThreadFn = long(WINAPI*)(HANDLE, uint32_t, void*, uint32_t, ULONG*);
+    static NtQueryInformationThreadFn queryThread = []() -> NtQueryInformationThreadFn {
+        if (const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll")) {
+            return reinterpret_cast<NtQueryInformationThreadFn>(
+                ::GetProcAddress(ntdll, "NtQueryInformationThread"));
+        }
+        return nullptr;
+    }();
+    if (!queryThread) return false;
+    const HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    bool anyHidden = false;
+    if (::Thread32First(snap, &te)) {
+        do {
+            if (te.dwSize >= offsetof(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID) &&
+                te.th32OwnerProcessID == pid) {
+                if (const HANDLE th = ::OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID)) {
+                    uint8_t hidden = 0;
+                    ULONG retLen = 0;
+                    if (queryThread(th, 17u, &hidden, sizeof(hidden), &retLen) >= 0 && hidden != 0)
+                        anyHidden = true;
+                    ::CloseHandle(th);
+                    if (anyHidden) break;
+                }
+            }
+            te.dwSize = sizeof(te);
+        } while (::Thread32Next(snap, &te));
+    }
+    ::CloseHandle(snap);
+    return anyHidden;
+}
+
+static void TerminateProcessMatchingCreationTime(uint32_t pid, uint64_t expectedCreationTime100ns) noexcept {
+    if (!pid || !expectedCreationTime100ns) return;
+    const HANDLE hp = ::OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return;
+    FILETIME createFt{}, exitFt{}, kernelFt{}, userFt{};
+    if (::GetProcessTimes(hp, &createFt, &exitFt, &kernelFt, &userFt)) {
+        const uint64_t actualCreate =
+            (static_cast<uint64_t>(createFt.dwHighDateTime) << 32) |
+            static_cast<uint64_t>(createFt.dwLowDateTime);
+        if (actualCreate == expectedCreationTime100ns)
+            (void)::TerminateProcess(hp, 0);
+    }
+    ::CloseHandle(hp);
+}
+
+static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
+                                           const std::wstring& forwardedArgsW) {
+    const std::filesystem::path manifestFs(manifestPathW);
+    std::ifstream in(manifestFs, std::ios::binary | std::ios::ate);
+    if (!in) {
+        std::wstring msg = L"Could not open patch manifest:\n" + manifestPathW;
+        ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    const std::streamsize fileLen = in.tellg();
+    if (fileLen <= 0 || fileLen > 64 * 1024 * 1024) {
+        ::MessageBoxW(nullptr, L"Patch manifest is empty or exceeds the maximum supported size.",
+                      L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    std::vector<uint8_t> rawBytes(static_cast<size_t>(fileLen));
+    in.seekg(0, std::ios::beg);
+    if (!in.read(reinterpret_cast<char*>(rawBytes.data()), fileLen)) {
+        ::MessageBoxW(nullptr, L"Could not read patch manifest bytes.",
+                      L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    in.close();
+
+    ds::PatchLauncherManifest manifest;
+    std::string parseErr;
+    if (!ds::ParsePatchLauncherManifest(rawBytes, manifest, &parseErr)) {
+        std::wstring msg = L"Invalid patch manifest:\n" + WideFromUtf8(parseErr);
+        ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    std::filesystem::path targetFs;
+    std::error_code ec;
+    if (!manifest.targetFileName.empty()) {
+        const std::filesystem::path sibling = manifestFs.parent_path() / WideFromUtf8(manifest.targetFileName);
+        if (std::filesystem::exists(sibling, ec) && !ec) targetFs = sibling;
+    }
+    if (targetFs.empty() && !manifest.targetFallbackPath.empty()) {
+        ec.clear();
+        const std::filesystem::path fallback(WideFromUtf8(manifest.targetFallbackPath));
+        if (std::filesystem::exists(fallback, ec) && !ec) targetFs = fallback;
+    }
+    if (targetFs.empty()) {
+        std::wstring msg = L"Could not locate target executable '" +
+                           WideFromUtf8(manifest.targetFileName) +
+                           L"' next to the manifest or at its original path.";
+        ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    if (!manifest.baselineSpans.empty()) {
+        std::ifstream diskIn(targetFs, std::ios::binary);
+        if (!diskIn) {
+            std::wstring msg = L"Could not open target executable to verify baseline integrity:\n" + targetFs.wstring();
+            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            return 1;
+        }
+        for (const auto& bs : manifest.baselineSpans) {
+            if (bs.pristineBytes.empty()) continue;
+            std::vector<uint8_t> cur(bs.pristineBytes.size(), 0);
+            diskIn.seekg(static_cast<std::streamoff>(bs.fileOffset));
+            if (!diskIn.read(reinterpret_cast<char*>(cur.data()), static_cast<std::streamsize>(cur.size())) ||
+                cur != bs.pristineBytes) {
+                std::wostringstream oss;
+                oss << L"The on-disk executable contains modified bytes at file offset 0x"
+                    << std::hex << bs.fileOffset
+                    << L", which causes self-integrity checks ('file is corrupted / manipulated') to fail.\n\n"
+                    << L"Re-save the Patch Launcher in DisasmStudio (File > Save Patch Launcher) and choose "
+                    << L"'Yes' when asked to restore the untouched baseline .exe.";
+                ::MessageBoxW(nullptr, oss.str().c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONWARNING);
+                return 1;
+            }
+        }
+    }
+
+    const std::wstring targetW = targetFs.wstring();
+    const std::string targetUtf8 = Utf8FromWide(targetW.c_str());
+    const std::wstring workDirW = targetFs.parent_path().wstring();
+    const uint32_t settleDelayMs = std::clamp<uint32_t>(manifest.settleDelayMs, 0u, 60000u);
+    const uint32_t timeoutMs = std::clamp<uint32_t>(manifest.timeoutMs, 1000u, 120000u);
+
+    auto launchUntouchedChild = [&](uint32_t& childPidOut) -> bool {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::wstring cmdLine = L"\"" + targetW + L"\"";
+        if (!forwardedArgsW.empty()) {
+            cmdLine.push_back(L' ');
+            cmdLine += forwardedArgsW;
+        }
+        if (!::CreateProcessW(targetW.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                              workDirW.empty() ? nullptr : workDirW.c_str(), &si, &pi)) {
+            const DWORD err = ::GetLastError();
+            std::wstring msg = L"Failed to launch target executable (Win32 error " +
+                               std::to_wstring(err) + L"):\n" + targetW;
+            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            return false;
+        }
+        childPidOut = pi.dwProcessId;
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+        return true;
+    };
+
+    if (manifest.useMemoryWriteFallback) {
+        if (manifest.memoryWriteSpans.empty()) {
+            ::MessageBoxW(nullptr, L"Patch manifest contains no runtime memory patch spans.",
+                          L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            return 1;
+        }
+        uint32_t childPid = 0;
+        if (!launchUntouchedChild(childPid)) return 1;
+
+        ds::ProcessMemorySession session;
+        ds::ProcessMemoryOpenOptions openOpts;
+        openOpts.requestWrite = true;
+        openOpts.allowReadOnlyFallback = false;
+        std::string openErr;
+        if (!session.open(childPid, openOpts, &openErr)) {
+            std::wstring msg = L"Could not open target process memory for runtime patching:\n" +
+                               WideFromUtf8(openErr);
+            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            return 1;
+        }
+        const auto id = session.snapshot().identity;
+        const uint64_t startMs = ::GetTickCount64();
+        uint64_t matchedMs = 0;
+        uint64_t moduleBase = 0;
+        ds::ProcessManager pm;
+
+        for (;;) {
+            const auto snap = session.snapshot();
+            if (!snap.open || !snap.alive) return 1;
+            if (moduleBase == 0) {
+                const auto mods = pm.modules(childPid);
+                if (!mods.empty() && mods.front().base != 0)
+                    moduleBase = mods.front().base;
+            }
+            bool allMatched = false;
+            if (moduleBase != 0) {
+                allMatched = true;
+                std::vector<uint8_t> buf;
+                for (const auto& sp : manifest.memoryWriteSpans) {
+                    buf.assign(sp.origBytes.size(), 0);
+                    const size_t got = session.read(id, moduleBase + sp.rva, buf.data(), buf.size());
+                    if (got != buf.size() || (buf != sp.origBytes && buf != sp.patchedBytes)) {
+                        allMatched = false;
+                        break;
+                    }
+                }
+            }
+            const uint64_t nowMs = ::GetTickCount64();
+            if (allMatched) {
+                if (matchedMs == 0) matchedMs = nowMs;
+            } else {
+                matchedMs = 0;
+            }
+
+            const bool settled = matchedMs != 0 && (nowMs - matchedMs >= settleDelayMs);
+            const bool timedOut = (nowMs - startMs >= timeoutMs);
+            if (settled || (timedOut && allMatched)) {
+                ds::ProcessMemoryWriteOptions writeOpts;
+                writeOpts.allowProtectionChange = true;
+                for (const auto& sp : manifest.memoryWriteSpans) {
+                    std::vector<uint8_t> cur(sp.patchedBytes.size(), 0);
+                    const size_t got = session.read(id, moduleBase + sp.rva, cur.data(), cur.size());
+                    if (got == cur.size() && cur == sp.patchedBytes) continue;
+                    const auto res = session.write(id, moduleBase + sp.rva,
+                                                   sp.patchedBytes.data(), sp.patchedBytes.size(),
+                                                   writeOpts);
+                    if (!res.ok()) {
+                        session.close();
+                        std::wstring msg = L"Runtime memory patch failed:\n" + WideFromUtf8(res.error);
+                        ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+                        return 1;
+                    }
+                }
+                session.close();
+                return 0;
+            }
+            if (timedOut) {
+                session.close();
+                ::MessageBoxW(nullptr, L"Timed out waiting for unpacked target bytes in memory.",
+                              L"DisasmStudio Patch Launcher", MB_OK | MB_ICONWARNING);
+                return 1;
+            }
+            ::Sleep(25);
+        }
+    }
+
+    if (manifest.virtualRules.empty()) {
+        ::MessageBoxW(nullptr, L"Patch manifest contains no virtual patch rules.",
+                      L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    ds::Debugger dbg;
+    ds::AntiDebugPolicy pol = ds::RecommendedAntiDebugPolicy();
+    pol.pinnedDirectSyscallRvas = manifest.pinnedRvas;
+    pol.virtualPatchRules = manifest.virtualRules;
+
+    auto startDirectSessionLaunch = [&]() -> bool {
+        std::string polErr;
+        if (!dbg.setAntiDebugPolicy(pol, &polErr)) {
+            std::wstring msg = L"Could not configure virtual patch session:\n" + WideFromUtf8(polErr);
+            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            return false;
+        }
+        ds::DbgLaunchRequest req;
+        req.executable = targetUtf8;
+        req.breakAtEntry = false;
+        req.runFreely = true;
+        std::string launchErr;
+        if (dbg.requestLaunch(std::move(req), &launchErr) == 0) {
+            std::wstring msg = L"Could not start target session:\n" + WideFromUtf8(launchErr);
+            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            return false;
+        }
+        while (dbg.lifecycleSnapshot().busy) ::Sleep(20);
+        const auto ls = dbg.lifecycleSnapshot();
+        if (!ls.succeeded) {
+            std::wstring msg = L"Target launch failed:\n" + WideFromUtf8(ls.error);
+            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            return false;
+        }
+        return true;
+    };
+
+    if (manifest.immediateDebugLaunch) {
+        if (!startDirectSessionLaunch()) return 1;
+    } else {
+        uint32_t childPid = 0;
+        if (!launchUntouchedChild(childPid)) return 1;
+
+        ds::ProcessMemorySession session;
+        ds::ProcessMemoryOpenOptions openOpts;
+        openOpts.requestWrite = false;
+        openOpts.allowReadOnlyFallback = true;
+        std::string openErr;
+        if (!session.open(childPid, openOpts, &openErr)) {
+            std::wstring msg = L"Could not open target process for unpack readiness check:\n" +
+                               WideFromUtf8(openErr);
+            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            return 1;
+        }
+        const auto id = session.snapshot().identity;
+        const uint64_t startMs = ::GetTickCount64();
+        uint64_t matchedMs = 0;
+        uint64_t moduleBase = 0;
+        ds::ProcessManager pm;
+
+        for (;;) {
+            const auto snap = session.snapshot();
+            if (!snap.open || !snap.alive) {
+                session.close();
+                return 0;
+            }
+            if (TargetHasHiddenThread(childPid)) {
+                session.close();
+                TerminateProcessMatchingCreationTime(childPid, id.creationTime100ns);
+                if (!startDirectSessionLaunch()) return 1;
+                break;
+            }
+            if (moduleBase == 0) {
+                const auto mods = pm.modules(childPid);
+                if (!mods.empty() && mods.front().base != 0)
+                    moduleBase = mods.front().base;
+            }
+            bool unpackedMatched = false;
+            if (moduleBase != 0) {
+                unpackedMatched = true;
+                std::vector<uint8_t> buf;
+                for (const auto& rule : manifest.virtualRules) {
+                    buf.assign(rule.origBytes.size(), 0);
+                    const size_t got = session.read(id, moduleBase + rule.rva, buf.data(), buf.size());
+                    if (got != buf.size() || buf != rule.origBytes) {
+                        unpackedMatched = false;
+                        break;
+                    }
+                }
+            }
+            const uint64_t nowMs = ::GetTickCount64();
+            if (unpackedMatched) {
+                if (matchedMs == 0) matchedMs = nowMs;
+            } else {
+                matchedMs = 0;
+            }
+
+            const bool settled = matchedMs != 0 && (nowMs - matchedMs >= settleDelayMs);
+            const bool timedOut = (nowMs - startMs >= timeoutMs);
+            if (settled || (timedOut && unpackedMatched)) {
+                session.close();
+                std::string polErr;
+                if (!dbg.setAntiDebugPolicy(pol, &polErr)) {
+                    std::wstring msg = L"Could not configure virtual patch rules:\n" + WideFromUtf8(polErr);
+                    ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+                    return 1;
+                }
+                if (dbg.requestAttach(childPid, id.creationTime100ns, /*runFreely=*/true) == 0) {
+                    ::MessageBoxW(nullptr, L"Could not queue register virtual patch attach.",
+                                  L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+                    return 1;
+                }
+                while (dbg.lifecycleSnapshot().busy) ::Sleep(20);
+                const auto ls = dbg.lifecycleSnapshot();
+                if (!ls.succeeded) {
+                    std::wstring msg = L"Could not attach virtual patch session:\n" + WideFromUtf8(ls.error);
+                    ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+                    return 1;
+                }
+                break;
+            }
+            if (timedOut) {
+                session.close();
+                ::MessageBoxW(nullptr, L"Timed out waiting for unpacked target bytes before virtual patch attach.",
+                              L"DisasmStudio Patch Launcher", MB_OK | MB_ICONWARNING);
+                return 1;
+            }
+            ::Sleep(25);
+        }
+    }
+
+    const size_t expectedArmed = (std::min)(manifest.virtualRules.size(), ds::kDirectSyscallMaxDrSlots);
+    uint64_t unpackedObservedTickMs = 0;
+    bool syncRequested = false;
+    bool detachRequested = false;
+
+    while (dbg.snapshot().attached() || dbg.lifecycleSnapshot().busy) {
+        const auto snap = dbg.snapshot();
+        if (snap.attached()) {
+            const auto targetId = snap.targetIdentity();
+            if (snap.state == ds::DbgState::Paused && !detachRequested && targetId.valid()) {
+                detachRequested = (dbg.requestDetach(targetId) != 0);
+            } else if (!syncRequested &&
+                       snap.antiDebug.virtualPatchesArmed < expectedArmed &&
+                       !snap.modules.empty() &&
+                       targetId.valid()) {
+                const uint64_t base = snap.modules.front().base;
+                if (base != 0) {
+                    bool allUnpacked = true;
+                    std::vector<uint8_t> buf;
+                    for (size_t i = 0; i < expectedArmed; ++i) {
+                        const auto& rule = manifest.virtualRules[i];
+                        buf.assign(rule.origBytes.size(), 0);
+                        const size_t got = dbg.readMemory(
+                            targetId, ds::RuntimeVA{base + rule.rva},
+                            std::span<uint8_t>(buf.data(), buf.size()));
+                        if (got != buf.size() || buf != rule.origBytes) {
+                            allUnpacked = false;
+                            break;
+                        }
+                    }
+                    if (allUnpacked) {
+                        const uint64_t nowMs = ::GetTickCount64();
+                        if (unpackedObservedTickMs == 0) {
+                            unpackedObservedTickMs = nowMs;
+                        } else if (nowMs - unpackedObservedTickMs >= 1500) {
+                            syncRequested = dbg.requestVirtualPatchSync(targetId);
+                        }
+                    } else {
+                        unpackedObservedTickMs = 0;
+                    }
+                }
+            }
+        }
+        ::Sleep(40);
+    }
+    return 0;
+}
+
 static int RunApplication(HINSTANCE hInstance) {
     std::vector<std::string> startupPaths;
     size_t omittedStartupPaths = 0;
+    bool runManifestMode = false;
+    std::wstring manifestPathW;
+    std::wstring forwardedArgsW;
     int argc = 0;
     if (wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc)) {
         for (int i = 1; i < argc; ++i) {
+            if (std::wcscmp(argv[i], L"--run-patch-manifest") == 0) {
+                runManifestMode = true;
+                if (i + 1 < argc) {
+                    manifestPathW = argv[i + 1];
+                    int nextIdx = i + 2;
+                    if (nextIdx < argc && std::wcscmp(argv[nextIdx], L"--") == 0)
+                        ++nextIdx;
+                    for (int j = nextIdx; j < argc; ++j) {
+                        if (!forwardedArgsW.empty()) forwardedArgsW.push_back(L' ');
+                        forwardedArgsW += QuoteWin32CommandArg(argv[j]);
+                    }
+                }
+                break;
+            }
             if (startupPaths.size() == ds::DocumentManager::kMaxDocuments) {
                 ++omittedStartupPaths;
                 continue;
@@ -118,6 +594,16 @@ static int RunApplication(HINSTANCE hInstance) {
             else startupPaths.push_back(std::move(path));
         }
         ::LocalFree(argv);
+    }
+
+    if (runManifestMode) {
+        if (manifestPathW.empty()) {
+            ::MessageBoxW(nullptr,
+                          L"Usage: DisasmStudio.exe --run-patch-manifest <path.dspatch> [-- <target args...>]",
+                          L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            return 1;
+        }
+        return RunPatchLauncherManifestSession(manifestPathW, forwardedArgsW);
     }
 
     // Per-monitor DPI awareness BEFORE any window exists, so Windows hands us

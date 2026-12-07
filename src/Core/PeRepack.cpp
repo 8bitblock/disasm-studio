@@ -2034,4 +2034,331 @@ PeRepackResult BuildRepackedUpxPe(std::span<const uint8_t> sourcePe,
     return res;
 }
 
+PeInPlaceIntegrityRepairResult RepairPatchedPeIntegrityHeadersInPlace(
+    std::vector<uint8_t>& peBytes,
+    bool binaryWasPatched,
+    bool stripInvalidatedAuthenticode) {
+    PeInPlaceIntegrityRepairResult out;
+    ParsedPeInfo pe;
+    if (!parseDiskPeBasic(peBytes, pe, nullptr))
+        return out;
+    out.isPe = true;
+
+    const size_t optOff = static_cast<size_t>(pe.peOffset) + 24u;
+    const size_t csFieldOff = optOff + 64u;
+    const size_t ddOff = optOff + (pe.is64 ? 112u : 96u);
+    (void)readLe(std::span<const uint8_t>(peBytes), csFieldOff, out.oldCheckSum);
+    out.newCheckSum = out.oldCheckSum;
+
+    if (!binaryWasPatched)
+        return out;
+
+    size_t maxSectionRawEnd = std::min<size_t>(pe.sizeOfHeaders, peBytes.size());
+    for (const auto& s : pe.sections) {
+        if (s.rawSize > 0)
+            maxSectionRawEnd = std::max<size_t>(maxSectionRawEnd, static_cast<size_t>(s.rawOffset) + s.rawSize);
+    }
+
+    if (stripInvalidatedAuthenticode) {
+        if (pe.certFileOff != 0 || pe.certSize != 0) {
+            if (pe.certFileOff != 0 && pe.certSize != 0 &&
+                static_cast<uint64_t>(pe.certFileOff) + pe.certSize == peBytes.size() &&
+                pe.certFileOff >= maxSectionRawEnd) {
+                peBytes.resize(pe.certFileOff);
+            }
+            if (ddOff + 5u * 8u <= optOff + pe.optSize) {
+                putLe<uint32_t>(peBytes, ddOff + 4u * 8u + 0u, 0u);
+                putLe<uint32_t>(peBytes, ddOff + 4u * 8u + 4u, 0u);
+                out.authenticodeCleared = true;
+                out.clearedCertBytes = pe.certSize;
+                out.modified = true;
+            }
+        }
+        if ((pe.dllCharacteristics & kDllForceInteg) != 0) {
+            const uint16_t cleaned = static_cast<uint16_t>(pe.dllCharacteristics & ~kDllForceInteg);
+            putLe<uint16_t>(peBytes, optOff + 70u, cleaned);
+            out.forceIntegrityCleared = true;
+            out.modified = true;
+        }
+    }
+
+    size_t computedOff = 0;
+    const uint32_t computed = ComputePeFileCheckSum(peBytes, &computedOff);
+    if (computedOff != 0 &&
+        (out.oldCheckSum != 0 || out.authenticodeCleared || out.forceIntegrityCleared)) {
+        if (computed != out.oldCheckSum) {
+            putLe<uint32_t>(peBytes, computedOff, computed);
+            out.checkSumUpdated = true;
+            out.modified = true;
+        }
+        out.newCheckSum = computed;
+    }
+    return out;
+}
+
+namespace {
+
+constexpr uint64_t kPatchManifestMagic = 0x314D505344534400ULL; // "\0DSDSPM1"
+constexpr uint32_t kPatchManifestVersion = 1u;
+constexpr size_t   kMaxManifestStringLen = 32768u;
+constexpr size_t   kMaxManifestRules = 16u;
+constexpr size_t   kMaxManifestSpans = 4096u;
+constexpr size_t   kMaxManifestSpanBytes = 1024u * 1024u;
+
+uint64_t fnv1a64(std::span<const uint8_t> bytes) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint8_t b : bytes) {
+        h ^= b;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+bool appendManifestStr(std::vector<uint8_t>& buf, const std::string& s) {
+    if (s.size() > kMaxManifestStringLen) return false;
+    appendLe<uint32_t>(buf, static_cast<uint32_t>(s.size()));
+    buf.insert(buf.end(), s.begin(), s.end());
+    return true;
+}
+
+bool readManifestStr(std::span<const uint8_t> buf, size_t& cursor, std::string& out) {
+    uint32_t len = 0;
+    if (!readLe(buf, cursor, len) || len > kMaxManifestStringLen) return false;
+    cursor += sizeof(uint32_t);
+    if (len > buf.size() - cursor) return false;
+    out.assign(reinterpret_cast<const char*>(buf.data() + cursor), len);
+    cursor += len;
+    return true;
+}
+
+bool appendManifestVec(std::vector<uint8_t>& buf, const std::vector<uint8_t>& v) {
+    if (v.size() > kMaxManifestSpanBytes) return false;
+    appendLe<uint32_t>(buf, static_cast<uint32_t>(v.size()));
+    buf.insert(buf.end(), v.begin(), v.end());
+    return true;
+}
+
+bool readManifestVec(std::span<const uint8_t> buf, size_t& cursor, std::vector<uint8_t>& out) {
+    uint32_t len = 0;
+    if (!readLe(buf, cursor, len) || len > kMaxManifestSpanBytes) return false;
+    cursor += sizeof(uint32_t);
+    if (len > buf.size() - cursor) return false;
+    out.assign(buf.begin() + static_cast<std::ptrdiff_t>(cursor),
+               buf.begin() + static_cast<std::ptrdiff_t>(cursor + len));
+    cursor += len;
+    return true;
+}
+
+} // namespace
+
+bool SerializePatchLauncherManifest(const PatchLauncherManifest& manifest,
+                                    std::vector<uint8_t>& bytesOut,
+                                    std::string* errorOut) {
+    bytesOut.clear();
+    auto fail = [&](std::string msg) {
+        if (errorOut) *errorOut = std::move(msg);
+        bytesOut.clear();
+        return false;
+    };
+    if (manifest.targetFileName.empty() && manifest.targetFallbackPath.empty())
+        return fail("Target executable name cannot be empty.");
+    if (!manifest.useMemoryWriteFallback && manifest.virtualRules.empty())
+        return fail("At least one register patch rule is required.");
+    if (manifest.useMemoryWriteFallback && manifest.memoryWriteSpans.empty())
+        return fail("At least one memory patch span is required.");
+    if (manifest.virtualRules.size() > kMaxManifestRules ||
+        manifest.memoryWriteSpans.size() > kMaxManifestSpans ||
+        manifest.baselineSpans.size() > kMaxManifestSpans ||
+        manifest.pinnedRvas.size() > kMaxManifestRules)
+        return fail("Patch manifest exceeds supported rule or span count limits.");
+
+    std::vector<uint8_t> body;
+    body.reserve(512);
+    appendLe<uint64_t>(body, kPatchManifestMagic);
+    appendLe<uint32_t>(body, kPatchManifestVersion);
+
+    uint32_t flags = 0;
+    if (manifest.targetIs64) flags |= 1u;
+    if (manifest.immediateDebugLaunch) flags |= 2u;
+    if (manifest.useMemoryWriteFallback) flags |= 4u;
+    appendLe<uint32_t>(body, flags);
+    appendLe<uint32_t>(body, manifest.settleDelayMs);
+    appendLe<uint32_t>(body, manifest.timeoutMs);
+
+    if (!appendManifestStr(body, manifest.targetFileName) ||
+        !appendManifestStr(body, manifest.targetFallbackPath))
+        return fail("Target executable path exceeds manifest string limit.");
+
+    appendLe<uint32_t>(body, static_cast<uint32_t>(manifest.pinnedRvas.size()));
+    for (uint64_t rva : manifest.pinnedRvas)
+        appendLe<uint64_t>(body, rva);
+
+    appendLe<uint32_t>(body, static_cast<uint32_t>(manifest.virtualRules.size()));
+    for (const auto& r : manifest.virtualRules) {
+        appendLe<uint32_t>(body, r.rva);
+        appendLe<uint8_t>(body, static_cast<uint8_t>(r.kind));
+        appendLe<uint32_t>(body, r.targetRva);
+        appendLe<uint32_t>(body, r.fallthroughRva);
+        appendLe<uint8_t>(body, r.jccCondition);
+        appendLe<uint8_t>(body, r.regIndex);
+        appendLe<uint8_t>(body, r.regWidth);
+        uint8_t rFlags = 0;
+        if (r.writeRax) rFlags |= 1u;
+        if (r.writeSetcc) rFlags |= 2u;
+        if (r.writeCarryFlag) rFlags |= 4u;
+        if (r.carryFlagValue) rFlags |= 8u;
+        appendLe<uint8_t>(body, rFlags);
+        appendLe<uint8_t>(body, r.setccCondition);
+        appendLe<uint16_t>(body, r.stackPopExtra);
+        appendLe<uint64_t>(body, r.immValue);
+        if (!appendManifestVec(body, r.origBytes))
+            return fail("Rule original bytes exceed manifest span limit.");
+    }
+
+    appendLe<uint32_t>(body, static_cast<uint32_t>(manifest.memoryWriteSpans.size()));
+    for (const auto& sp : manifest.memoryWriteSpans) {
+        appendLe<uint32_t>(body, sp.rva);
+        if (!appendManifestVec(body, sp.origBytes) ||
+            !appendManifestVec(body, sp.patchedBytes))
+            return fail("Memory patch span exceeds manifest span limit.");
+    }
+
+    appendLe<uint32_t>(body, static_cast<uint32_t>(manifest.baselineSpans.size()));
+    for (const auto& bs : manifest.baselineSpans) {
+        appendLe<uint64_t>(body, bs.fileOffset);
+        if (!appendManifestVec(body, bs.pristineBytes))
+            return fail("Baseline verification span exceeds manifest span limit.");
+    }
+
+    const uint64_t digest = fnv1a64(body);
+    appendLe<uint64_t>(body, digest);
+    bytesOut = std::move(body);
+    return true;
+}
+
+bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
+                                PatchLauncherManifest& manifestOut,
+                                std::string* errorOut) {
+    manifestOut = {};
+    auto fail = [&](std::string msg) {
+        if (errorOut) *errorOut = std::move(msg);
+        manifestOut = {};
+        return false;
+    };
+    if (bytes.size() < 32u)
+        return fail("Patch manifest is truncated.");
+
+    const std::span<const uint8_t> payload = bytes.subspan(0, bytes.size() - sizeof(uint64_t));
+    uint64_t storedDigest = 0;
+    if (!readLe(bytes, bytes.size() - sizeof(uint64_t), storedDigest) ||
+        storedDigest != fnv1a64(payload))
+        return fail("Patch manifest checksum mismatch (corrupted manifest file).");
+
+    size_t cur = 0;
+    auto take = [&](auto& dst) -> bool {
+        if (!readLe(payload, cur, dst)) return false;
+        cur += sizeof(dst);
+        return true;
+    };
+
+    uint64_t magic = 0;
+    uint32_t version = 0, flags = 0;
+    if (!take(magic) || magic != kPatchManifestMagic)
+        return fail("Invalid patch manifest header magic.");
+    if (!take(version) || version != kPatchManifestVersion)
+        return fail("Unsupported patch manifest version.");
+    if (!take(flags) || !take(manifestOut.settleDelayMs) || !take(manifestOut.timeoutMs))
+        return fail("Truncated patch manifest header fields.");
+
+    manifestOut.targetIs64 = (flags & 1u) != 0;
+    manifestOut.immediateDebugLaunch = (flags & 2u) != 0;
+    manifestOut.useMemoryWriteFallback = (flags & 4u) != 0;
+
+    if (!readManifestStr(payload, cur, manifestOut.targetFileName) ||
+        !readManifestStr(payload, cur, manifestOut.targetFallbackPath))
+        return fail("Malformed target path in patch manifest.");
+
+    uint32_t pinnedCount = 0;
+    if (!take(pinnedCount) || pinnedCount > kMaxManifestRules)
+        return fail("Invalid pinned RVA count in patch manifest.");
+    manifestOut.pinnedRvas.resize(pinnedCount);
+    for (uint32_t i = 0; i < pinnedCount; ++i) {
+        if (!take(manifestOut.pinnedRvas[i]))
+            return fail("Truncated pinned RVA table in patch manifest.");
+    }
+
+    uint32_t ruleCount = 0;
+    if (!take(ruleCount) || ruleCount > kMaxManifestRules)
+        return fail("Invalid register patch rule count in patch manifest.");
+    manifestOut.virtualRules.resize(ruleCount);
+    for (uint32_t i = 0; i < ruleCount; ++i) {
+        auto& r = manifestOut.virtualRules[i];
+        uint8_t kindU8 = 0, rFlags = 0;
+        if (!take(r.rva) || !take(kindU8) || !take(r.targetRva) || !take(r.fallthroughRva) ||
+            !take(r.jccCondition) || !take(r.regIndex) || !take(r.regWidth) ||
+            !take(rFlags) || !take(r.setccCondition) || !take(r.stackPopExtra) ||
+            !take(r.immValue) || !readManifestVec(payload, cur, r.origBytes))
+            return fail("Malformed register patch rule entry in patch manifest.");
+        if (kindU8 > static_cast<uint8_t>(VirtualPatchKind::ReturnImm))
+            return fail("Unknown register patch rule kind in patch manifest.");
+        r.kind = static_cast<VirtualPatchKind>(kindU8);
+        r.writeRax = (rFlags & 1u) != 0;
+        r.writeSetcc = (rFlags & 2u) != 0;
+        r.writeCarryFlag = (rFlags & 4u) != 0;
+        r.carryFlagValue = (rFlags & 8u) != 0;
+    }
+
+    uint32_t spanCount = 0;
+    if (!take(spanCount) || spanCount > kMaxManifestSpans)
+        return fail("Invalid memory patch span count in patch manifest.");
+    manifestOut.memoryWriteSpans.resize(spanCount);
+    for (uint32_t i = 0; i < spanCount; ++i) {
+        auto& sp = manifestOut.memoryWriteSpans[i];
+        if (!take(sp.rva) ||
+            !readManifestVec(payload, cur, sp.origBytes) ||
+            !readManifestVec(payload, cur, sp.patchedBytes))
+            return fail("Malformed memory patch span in patch manifest.");
+    }
+
+    uint32_t baseCount = 0;
+    if (!take(baseCount) || baseCount > kMaxManifestSpans)
+        return fail("Invalid baseline span count in patch manifest.");
+    manifestOut.baselineSpans.resize(baseCount);
+    for (uint32_t i = 0; i < baseCount; ++i) {
+        auto& bs = manifestOut.baselineSpans[i];
+        if (!take(bs.fileOffset) || !readManifestVec(payload, cur, bs.pristineBytes))
+            return fail("Malformed baseline span in patch manifest.");
+    }
+
+    if (cur != payload.size())
+        return fail("Unexpected trailing bytes in patch manifest.");
+    if (!manifestOut.useMemoryWriteFallback && manifestOut.virtualRules.empty())
+        return fail("Patch manifest has zero register patch rules.");
+    if (manifestOut.useMemoryWriteFallback && manifestOut.memoryWriteSpans.empty())
+        return fail("Patch manifest has zero memory patch spans.");
+    return true;
+}
+
+std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExePath,
+                                          const std::string& manifestFileName) {
+    std::string out;
+    out += "@echo off\r\n";
+    out += "setlocal\r\n";
+    out += "set \"DS_HOST=" + hostDisasmStudioExePath + "\"\r\n";
+    out += "set \"DS_MANIFEST=%~dp0" + manifestFileName + "\"\r\n";
+    out += "if exist \"%DS_HOST%\" (\r\n";
+    out += "    start \"\" \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\" -- %*\r\n";
+    out += "    exit /b 0\r\n";
+    out += ")\r\n";
+    out += "where DisasmStudio.exe >nul 2>nul\r\n";
+    out += "if %ERRORLEVEL% EQU 0 (\r\n";
+    out += "    start \"\" DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\" -- %*\r\n";
+    out += "    exit /b 0\r\n";
+    out += ")\r\n";
+    out += "echo DisasmStudio.exe was not found at \"%DS_HOST%\" or in PATH.\r\n";
+    out += "pause\r\n";
+    out += "exit /b 1\r\n";
+    return out;
+}
+
 } // namespace ds

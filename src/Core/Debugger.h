@@ -368,6 +368,9 @@ struct DbgSnapshot {
     bool                     containedJob = false; // kill-on-close, one-process unpack containment
     AntiDebugSessionStats    antiDebug;       // opt-in concealment coverage/telemetry
     bool                     attached() const { return state != DbgState::Detached; }
+    DebugTargetIdentity targetIdentity() const noexcept {
+        return attached() ? DebugTargetIdentity{pid, sessionGeneration} : DebugTargetIdentity{};
+    }
     DebugHeldStopIdentity heldStopIdentity() const {
         if (state != DbgState::Paused || cleanupOnly) return {};
         const uint32_t selected = activeTid ? activeTid : tid;

@@ -1506,12 +1506,14 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
         }
     }
 
-    // 2. Virtualized protector self-CRC advisory (VMProtect / Themida / Enigma).
+    // 2. Virtualized protector self-CRC advisory (VMProtect / Themida / Enigma / ASPack).
     std::string protectorSections;
     for (const auto& sec : binary.sections()) {
         const std::string ln = toLower(sec.name);
         if (ln.rfind(".vmp", 0) == 0 || ln.rfind(".themida", 0) == 0 ||
-            ln.rfind(".winlic", 0) == 0 || ln.rfind(".enigma", 0) == 0) {
+            ln.rfind(".winlic", 0) == 0 || ln.rfind(".enigma", 0) == 0 ||
+            ln.rfind(".aspack", 0) == 0 || ln == ".adata" ||
+            ln.rfind(".petite", 0) == 0 || ln.rfind(".mpress", 0) == 0) {
             if (!protectorSections.empty()) protectorSections += ", ";
             protectorSections += sec.name;
         }
@@ -1522,7 +1524,8 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
             const std::string c = toLower(ev.code);
             return c == "residual-protector-sections" ||
                    c.find("vmprotect") != std::string::npos ||
-                   c.find("themida") != std::string::npos;
+                   c.find("themida") != std::string::npos ||
+                   c.find("enigma") != std::string::npos;
         });
     if (!protectorSections.empty() || residualProtector) {
         report.hasVirtualizedSelfCrc = true;
@@ -1533,8 +1536,8 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
         f.title = "Commercial protector in-VM memory & disk self-CRC detected (" +
                   (protectorSections.empty() ? std::string("protector") : protectorSections) + ")";
         f.detail = "Protectors such as VMProtect/Themida verify both on-disk bytes and live in-memory .text pages "
-                   "inside virtualized bytecode ('File corrupted!'). Keep the .exe 100% untouched on disk and use "
-                   "'Launch Untouched -> Settle -> Zero-Byte DR Patches' above (0 bytes written to disk or RAM).";
+                   "inside virtualized bytecode ('File corrupted! This program has been manipulated'). Keep the .exe "
+                   "100% untouched on disk and use Zero-Byte DR Virtual Patching or Save Patch Launcher.";
         report.findings.push_back(std::move(f));
     }
 
@@ -1632,7 +1635,7 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
                 f.canAutoPatch = false;
                 f.defaultSelected = false;
                 f.title = "Imported " + info.name + " call at " + hexVa(callVa);
-                f.detail = "Imagehlp PE checksum verification call site (inspect surrounding comparison branch).";
+                f.detail = "Imagehlp PE checksum verification call site (recomputing OptionalHeader.CheckSum on save satisfies header-sum checks automatically).";
             }
             report.findings.push_back(std::move(f));
         };
@@ -1678,12 +1681,15 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
         }
     }
 
-    // 4. Candidate tamper error string -> guarding Jcc branch scan (x64, explicit opt-in).
-    if (decoder && binary.is64Bit()) {
+    // 4. Candidate tamper error string -> guarding Jcc branch scan (x86 & x64, explicit opt-in).
+    if (decoder) {
+        const bool is64 = binary.is64Bit();
         static constexpr const char* kTamperNeedles[] = {
             "file corrupted",
             "is corrupted",
             "file has been manipulated",
+            "program has been manipulated",
+            "been manipulated",
             "has been tampered",
             "integrity check failed",
         };
@@ -1691,7 +1697,7 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
 
         size_t dataScanned = 0;
         for (const auto& sec : binary.sections()) {
-            if (sec.executable || sec.rawSize < 12 || sec.rawOffset >= bytes.size()) continue;
+            if (sec.rawSize < 12 || sec.rawOffset >= bytes.size()) continue;
             const size_t avail = std::min<size_t>(static_cast<size_t>(sec.rawSize),
                                                   bytes.size() - static_cast<size_t>(sec.rawOffset));
             const size_t limit = std::min(avail, kMaxScanBytes - std::min(dataScanned, kMaxScanBytes));
@@ -1708,7 +1714,7 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
             for (const char* needle : kTamperNeedles) {
                 const size_t nlen = std::strlen(needle);
                 size_t pos = 0;
-                while (tamperStringVas.size() < 16u &&
+                while (tamperStringVas.size() < 24u &&
                        (pos = lowerBuf.find(needle, pos)) != std::string::npos) {
                     size_t start = pos;
                     size_t walk = 0;
@@ -1731,7 +1737,7 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
             for (const char* needle : kTamperNeedles) {
                 const size_t nlen = std::strlen(needle);
                 const size_t wbytes = nlen * 2u;
-                for (size_t i = 0; tamperStringVas.size() < 16u && i + wbytes <= limit; ++i) {
+                for (size_t i = 0; tamperStringVas.size() < 24u && i + wbytes <= limit; ++i) {
                     bool match = true;
                     for (size_t k = 0; k < nlen; ++k) {
                         const uint8_t lo = p[i + k * 2u];
@@ -1760,31 +1766,52 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
             }
 
             dataScanned += limit;
-            if (dataScanned >= kMaxScanBytes || tamperStringVas.size() >= 16u) break;
+            if (dataScanned >= kMaxScanBytes || tamperStringVas.size() >= 24u) break;
         }
 
         if (!tamperStringVas.empty()) {
             size_t codeScanned = 0;
+            const size_t minRefInsnLen = is64 ? 7u : 5u;
             for (const auto& sec : binary.sections()) {
-                if (!sec.executable || sec.rawSize < 7 || sec.rawOffset >= bytes.size()) continue;
+                if (!sec.executable || sec.rawSize < minRefInsnLen || sec.rawOffset >= bytes.size()) continue;
                 const size_t avail = std::min<size_t>(static_cast<size_t>(sec.rawSize),
                                                       bytes.size() - static_cast<size_t>(sec.rawOffset));
                 const size_t limit = std::min(avail, kMaxScanBytes - std::min(codeScanned, kMaxScanBytes));
-                if (limit < 7) break;
+                if (limit < minRefInsnLen) break;
                 const uint8_t* p = bytes.data() + static_cast<size_t>(sec.rawOffset);
                 const uint64_t secBaseVa = imgBase + sec.virtualAddress;
 
-                for (size_t i = 0; i + 7 <= limit && report.findings.size() < 48u; ++i) {
-                    if ((p[i] != 0x48u && p[i] != 0x4Cu) || p[i + 1] != 0x8Du || (p[i + 2] & 0xC7u) != 0x05u)
-                        continue;
-                    int32_t disp = 0;
-                    std::memcpy(&disp, p + i + 3, 4);
-                    const uint64_t leaVa = secBaseVa + i;
-                    const uint64_t strVa = static_cast<uint64_t>(static_cast<int64_t>(leaVa + 7) + disp);
+                for (size_t i = 0; i + minRefInsnLen <= limit && report.findings.size() < 48u; ++i) {
+                    uint64_t refVa = 0;
+                    uint64_t strVa = 0;
+                    if (is64) {
+                        if (i + 7 > limit) break;
+                        if ((p[i] != 0x48u && p[i] != 0x4Cu) || p[i + 1] != 0x8Du || (p[i + 2] & 0xC7u) != 0x05u)
+                            continue;
+                        int32_t disp = 0;
+                        std::memcpy(&disp, p + i + 3, 4);
+                        refVa = secBaseVa + i;
+                        strVa = static_cast<uint64_t>(static_cast<int64_t>(refVa + 7) + disp);
+                    } else {
+                        // PE32 (x86): `push imm32` (68 id), `mov r32, imm32` (B8..BF id), or `lea r32, [disp32]` (8D /r, mod=0, rm=5)
+                        if (p[i] == 0x68u || (p[i] >= 0xB8u && p[i] <= 0xBFu)) {
+                            uint32_t imm32 = 0;
+                            std::memcpy(&imm32, p + i + 1, 4);
+                            refVa = secBaseVa + i;
+                            strVa = imm32;
+                        } else if (i + 6 <= limit && p[i] == 0x8Du && (p[i + 1] & 0xC7u) == 0x05u) {
+                            uint32_t disp32 = 0;
+                            std::memcpy(&disp32, p + i + 2, 4);
+                            refVa = secBaseVa + i;
+                            strVa = disp32;
+                        } else {
+                            continue;
+                        }
+                    }
                     auto sit = tamperStringVas.find(strVa);
                     if (sit == tamperStringVas.end()) continue;
 
-                    // Decode preceding up to 64 bytes, aligning cleanly so an instruction ends at `leaVa`.
+                    // Decode preceding up to 64 bytes, aligning cleanly so an instruction ends at `refVa`.
                     const size_t backMax = std::min<size_t>(i, 64u);
                     std::vector<Instruction> alignedInsns;
                     for (size_t skip = 0; skip < backMax && skip < 16u; ++skip) {
@@ -1793,7 +1820,7 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
                         std::vector<Instruction> decoded = decoder->disassemble(
                             p + winOff, winLen, secBaseVa + winOff, 24);
                         if (!decoded.empty() &&
-                            decoded.back().address + decoded.back().length == leaVa) {
+                            decoded.back().address + decoded.back().length == refVa) {
                             alignedInsns = std::move(decoded);
                             break;
                         }
@@ -1816,7 +1843,7 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
 
                         std::vector<uint8_t> patchBytes;
                         std::string actionDesc;
-                        if (branchTarget > leaVa) {
+                        if (branchTarget > refVa) {
                             // Branch skips past error string -> force unconditional JMP past error block.
                             if (isShortJcc) {
                                 patchBytes = { 0xEBu, p[jOff + 1] };
@@ -1837,7 +1864,7 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
                                     actionDesc = "Force unconditional near JMP past tamper-error block.";
                                 }
                             }
-                        } else if (branchTarget >= ins.address + ins.length && branchTarget <= leaVa) {
+                        } else if (branchTarget >= ins.address + ins.length && branchTarget <= refVa) {
                             // Branch jumps into tamper error block -> NOP it out.
                             patchBytes.assign(ins.length, 0x90u);
                             actionDesc = "NOP conditional jump into tamper-error block.";
@@ -1855,7 +1882,7 @@ IntegritySanitizeReport ScanPeIntegrityChecks(
                         f.sanitizedBytes = std::move(patchBytes);
                         f.title = "Candidate tamper guard `" + ins.mnemonic + "` at " + hexVa(ins.address) +
                                   " -> \"" + sit->second + "\"";
-                        f.detail = actionDesc + " Guard precedes LEA of tamper string at " + hexVa(leaVa) +
+                        f.detail = actionDesc + " Guard precedes reference to tamper string at " + hexVa(refVa) +
                                    " (verify before applying).";
                         report.findings.push_back(std::move(f));
                         break;

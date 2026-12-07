@@ -5740,7 +5740,11 @@ bool Debugger::handlePromotedDirectSyscallHit(uint32_t tid, uint8_t syscallSlots
                     if (uint64_t* dst = gprSlot(matchedRule->regIndex)) {
                         const uint64_t bit = EvaluateX86Jcc(
                             matchedRule->setccCondition, static_cast<uint32_t>(regs.rflags)) ? 1u : 0u;
-                        *dst = (*dst & ~uint64_t{0xFFu}) | bit;
+                        if (matchedRule->regWidth == 8) {
+                            *dst = bit;
+                        } else {
+                            *dst = (*dst & ~uint64_t{0xFFu}) | bit;
+                        }
                     }
                 } else if (matchedRule->writeRax) {
                     if (uint64_t* dst = gprSlot(matchedRule->regIndex)) {
@@ -5752,16 +5756,24 @@ bool Debugger::handlePromotedDirectSyscallHit(uint32_t tid, uint8_t syscallSlots
                     }
                 }
             };
+            auto applyInlineStackAdjust = [&]() {
+                if (matchedRule->stackPopExtra != 0) {
+                    const uint64_t nextSp = regs.rsp + uint64_t{matchedRule->stackPopExtra};
+                    regs.rsp = wow64 ? static_cast<uint32_t>(nextSp) : nextSp;
+                }
+            };
 
             bool applied = false;
             switch (matchedRule->kind) {
             case VirtualPatchKind::RedirectRip:
                 applyStateWrites();
+                applyInlineStackAdjust();
                 regs.rip = antiDebugMainImageBase_ + matchedRule->targetRva;
                 applied = true;
                 break;
             case VirtualPatchKind::ConditionalRip: {
                 applyStateWrites();
+                applyInlineStackAdjust();
                 const bool taken = EvaluateX86Jcc(
                     matchedRule->jccCondition, static_cast<uint32_t>(regs.rflags));
                 regs.rip = antiDebugMainImageBase_ +
@@ -5771,6 +5783,7 @@ bool Debugger::handlePromotedDirectSyscallHit(uint32_t tid, uint8_t syscallSlots
             }
             case VirtualPatchKind::WriteRaxAndAdvance:
                 applyStateWrites();
+                applyInlineStackAdjust();
                 regs.rip = antiDebugMainImageBase_ + matchedRule->targetRva;
                 applied = true;
                 break;

@@ -10,6 +10,8 @@
 //
 // Pure C++20: no Win32, filesystem, or UI dependencies.
 //
+#include "AntiDebug.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -93,6 +95,60 @@ struct PeRepackResult {
 // sum skipping the 4-byte CheckSum field, plus total file byte length). Returns 0 if `peBytes`
 // does not have a valid PE32/PE32+ optional header CheckSum field.
 uint32_t ComputePeFileCheckSum(std::span<const uint8_t> peBytes, size_t* checkSumOffsetOut = nullptr);
+
+struct PeInPlaceIntegrityRepairResult {
+    bool isPe = false;
+    bool modified = false;
+    bool checkSumUpdated = false;
+    bool authenticodeCleared = false;
+    bool forceIntegrityCleared = false;
+    uint32_t oldCheckSum = 0;
+    uint32_t newCheckSum = 0;
+    uint32_t clearedCertBytes = 0;
+};
+
+// Repair PE32/PE32+ header integrity fields in-place after byte patches have been applied:
+// clears invalidated Authenticode DataDirectory[4] + trailing EOF WIN_CERTIFICATE bytes and
+// IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY when `stripInvalidatedAuthenticode` is true, and
+// recalculates OptionalHeader.CheckSum whenever a non-zero CheckSum or signature was present.
+PeInPlaceIntegrityRepairResult RepairPatchedPeIntegrityHeadersInPlace(
+    std::vector<uint8_t>& peBytes,
+    bool binaryWasPatched,
+    bool stripInvalidatedAuthenticode = true);
+
+struct PatchSessionBaselineSpan {
+    uint64_t fileOffset = 0;
+    std::vector<uint8_t> pristineBytes;
+};
+
+struct PatchLauncherManifest {
+    std::string targetFileName;
+    std::string targetFallbackPath;
+    bool targetIs64 = true;
+    bool immediateDebugLaunch = false;
+    bool useMemoryWriteFallback = false;
+    uint32_t settleDelayMs = 1500;
+    uint32_t timeoutMs = 20000;
+    std::vector<uint64_t> pinnedRvas;
+    std::vector<VirtualPatchRule> virtualRules;
+    std::vector<PeRepackPatchSpan> memoryWriteSpans;
+    std::vector<PatchSessionBaselineSpan> baselineSpans;
+};
+
+// Serialize/deserialize a `.dspatch` binary manifest for running an unmodified baseline
+// executable under DisasmStudio's non-destructive register/memory patch session runner.
+bool SerializePatchLauncherManifest(const PatchLauncherManifest& manifest,
+                                    std::vector<uint8_t>& bytesOut,
+                                    std::string* errorOut = nullptr);
+
+bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
+                                PatchLauncherManifest& manifestOut,
+                                std::string* errorOut = nullptr);
+
+// Build a companion `.cmd` launcher script that invokes `DisasmStudio.exe --run-patch-manifest`
+// with the saved `.dspatch` manifest and forwards command-line arguments.
+std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExePath,
+                                          const std::string& manifestFileName);
 
 // Build a runnable UPX0/UPX1 PE32 or PE32+ container from `sourcePe` (or
 // `pristinePe` when options.mode == PristineBaseline) and immediately verify
