@@ -1479,6 +1479,7 @@ private:
         bool active = false;
         uint64_t startTickMs = 0;
         uint64_t lastPollTickMs = 0;
+        uint64_t unpackedObservedTickMs = 0;
         uint32_t timeoutMs = 20000;
         bool syncRequested = false;
         std::vector<VirtualPatchRule> rules;

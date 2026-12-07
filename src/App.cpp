@@ -5192,6 +5192,7 @@ bool App::launchUntouchedWithZeroByteDrPatches(bool immediateAttach) {
         }
         stealthVirtualPatchSync_.startTickMs = ::GetTickCount64();
         stealthVirtualPatchSync_.lastPollTickMs = 0;
+        stealthVirtualPatchSync_.unpackedObservedTickMs = 0;
         stealthVirtualPatchSync_.timeoutMs =
             static_cast<uint32_t>(std::clamp(repackPopup_.liveTimeoutMs, 1000, 60000));
         stealthVirtualPatchSync_.syncRequested = false;
@@ -5522,6 +5523,7 @@ void App::pollRepackLivePatch() {
                     if (ctx_.requestDebugLaunch(std::move(req), launchErr) != 0) {
                         stealthVirtualPatchSync_.startTickMs = nowMs;
                         stealthVirtualPatchSync_.lastPollTickMs = 0;
+                        stealthVirtualPatchSync_.unpackedObservedTickMs = 0;
                         stealthVirtualPatchSync_.timeoutMs = timeoutMs;
                         stealthVirtualPatchSync_.syncRequested = false;
                         stealthVirtualPatchSync_.rules = std::move(rules);
@@ -5655,8 +5657,17 @@ void App::pollRepackLivePatch() {
                         }
                     }
                     if (allUnpacked) {
-                        stealthVirtualPatchSync_.syncRequested =
-                            ctx_.debug.requestVirtualPatchSync(targetId);
+                        // Let natural debug events (ntdll DR hits, DLL loads, thread events)
+                        // arm DR0-DR3 virtual patches with ZERO remote-thread injection; only
+                        // fall back to DebugBreakProcess if 1500 ms pass with no organic event.
+                        if (stealthVirtualPatchSync_.unpackedObservedTickMs == 0) {
+                            stealthVirtualPatchSync_.unpackedObservedTickMs = nowMs;
+                        } else if (nowMs - stealthVirtualPatchSync_.unpackedObservedTickMs >= 1500) {
+                            stealthVirtualPatchSync_.syncRequested =
+                                ctx_.debug.requestVirtualPatchSync(targetId);
+                        }
+                    } else {
+                        stealthVirtualPatchSync_.unpackedObservedTickMs = 0;
                     }
                 }
             }
@@ -5826,8 +5837,8 @@ void App::renderRepackPopup() {
     ImGui::SeparatorText("1. Zero-Byte Hardware Virtual Patching (Defeats Disk & In-Memory 'File corrupted!' CRCs)");
     ImGui::TextWrapped("Keeps the original .exe 100%% untouched on disk AND writes 0 bytes to RAM. Compiles up to 4 control-flow/return patches into CPU DR0-DR3 CONTEXT rules so continuous VMProtect/Themida memory CRC checks see pristine bytes.");
     if (enabledPatches >= 4) {
-        ImGui::TextColored(theme::col::warn(),
-            "DR0-DR3 budget note: 4+ patches use all 4 CPU debug registers once unpacked, leaving 0 DR slots for runtime syscall concealment. Keep <= 2-3 patches enabled when testing targets with active runtime debugger checks.");
+        ImGui::TextColored(theme::col::secondaryText(),
+            "DR0-DR3 budget note: 4 patches occupy all 4 CPU debug registers once unpacked (extra patches beyond 4 are skipped); evicted ntdll anti-debug syscalls automatically fall back to byte-clean ntdll syscall-page NX mediation.");
     }
     ImGui::SetNextItemWidth(110.0f * k);
     ImGui::InputInt("Post-unpack settle (ms)", &repackPopup_.liveSettleDelayMs, 100, 500);
@@ -5837,18 +5848,19 @@ void App::renderRepackPopup() {
     ImGui::InputInt("Timeout (ms)", &repackPopup_.liveTimeoutMs, 1000, 5000);
     repackPopup_.liveTimeoutMs = std::clamp(repackPopup_.liveTimeoutMs, 1000, 60000);
 
-    const bool debugBusy = ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy;
+    const auto liveDbgSnap = ctx_.debug.snapshot();
+    const bool debugBusy = liveDbgSnap.attached() || ctx_.debug.lifecycleSnapshot().busy;
     ImGui::BeginDisabled(enabledPatches == 0 || delayedStealthAttach_.active || repackLivePatch_.active || debugBusy);
     if (ImGui::Button("Launch Untouched -> Settle -> Zero-Byte DR Patches (Recommended)"))
         launchUntouchedWithZeroByteDrPatches(false);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Launches untouched .exe with ZERO debug flags so startup CRCs & syscall timing loops run natively, waits the settle delay, then stealth-attaches and enforces your patches via DR0-DR3 without touching RAM bytes.");
+        ImGui::SetTooltip("Launches untouched .exe with ZERO debug flags so startup CRCs & syscall timing loops run natively, automatically pivots to Stealth Launch if ThreadHideFromDebugger is detected, or stealth-attaches post-settle with DR0-DR3 virtual patches.");
     }
     ImGui::SameLine();
     if (ImGui::Button("Immediate Stealth Launch + Zero-Byte DR Patches"))
         launchUntouchedWithZeroByteDrPatches(true);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Use for early OEP checks that execute before the settle delay. Runs immediately under Byte-Clean Hide Debugger with DR0-DR3 virtual patches (0 bytes modified in RAM).");
+        ImGui::SetTooltip("Use for early OEP checks that execute before the settle delay. Runs immediately under Byte-Clean Hide Debugger, keeping all 4 DRs on ntdll during TLS/unpack and arming DR0-DR3 virtual patches + byte-clean ntdll NX backing post-unpack.");
     }
     ImGui::EndDisabled();
 
@@ -5871,6 +5883,18 @@ void App::renderRepackPopup() {
     if (!delayedStealthAttach_.status.empty()) {
         ImGui::TextColored(delayedStealthAttach_.active ? theme::col::accent() : theme::col::good(),
                            "%s", delayedStealthAttach_.status.c_str());
+    }
+    if (liveDbgSnap.antiDebug.active && !liveDbgSnap.antiDebug.policy.virtualPatchRules.empty()) {
+        const auto& ad = liveDbgSnap.antiDebug;
+        ImGui::TextColored(ad.virtualPatchesArmed > 0 ? theme::col::good() : theme::col::accent(),
+            "Live Stealth Session (PID %u): DR virtual patches armed %llu/%zu | Patch hits: %llu | Concealed queries: %llu | Contexts masked: %llu | ntdll NX backing pages: %llu",
+            liveDbgSnap.pid,
+            static_cast<unsigned long long>(ad.virtualPatchesArmed),
+            (std::min)(ad.policy.virtualPatchRules.size(), kDirectSyscallMaxDrSlots),
+            static_cast<unsigned long long>(ad.virtualPatchHits),
+            static_cast<unsigned long long>(ad.queryCallsConcealed),
+            static_cast<unsigned long long>(ad.contextCallsMediated),
+            static_cast<unsigned long long>(ad.directSyscallPagesArmed));
     }
     if (!repackLivePatch_.status.empty()) {
         ImGui::TextColored(repackLivePatch_.active ? theme::col::accent() : theme::col::secondaryText(),

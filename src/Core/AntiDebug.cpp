@@ -549,12 +549,16 @@ AntiDebugDecision DecideAntiDebugCall(const AntiDebugPolicy& p,
                       "synthetic monotonic clock" };
             }
             break;
+        case AntiDebugCall::NtQueryVirtualMemory:
+            break;
     }
     return d;
 }
 
 size_t AntiDebugX86StackArgumentBytes(AntiDebugCall call) {
     switch (call) {
+        case AntiDebugCall::NtQueryVirtualMemory:
+            return 24;
         case AntiDebugCall::NtQueryInformationProcess:
         case AntiDebugCall::NtQueryInformationThread:
         case AntiDebugCall::NtQueryObject:
@@ -791,6 +795,19 @@ std::optional<size_t> FindX64NtdllSyscallOffset(const uint8_t* bytes, size_t len
         if (bytes[i] == 0x0Fu && bytes[i + 1] == 0x05u) return i;
     }
     return std::nullopt;
+}
+
+size_t CountX64NtdllSyscallStubsOnPage(const uint8_t* pageBytes, size_t len) noexcept {
+    if (!pageBytes || len < 16) return 0;
+    size_t count = 0;
+    for (size_t off = 0; off + 16 <= len; off += 16) {
+        const size_t rem = std::min<size_t>(32, len - off);
+        if (ParseX64NtdllSyscallNumber(pageBytes + off, rem) &&
+            FindX64NtdllSyscallOffset(pageBytes + off, rem)) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 size_t ScrubX64DebugObjectTypesBuffer(uint8_t* buffer, size_t bytesWritten, uint32_t infoClass) noexcept {
@@ -1400,11 +1417,12 @@ std::vector<HighConfidenceDirectSyscall> FindHighConfidenceDirectSyscalls(
 }
 
 bool NxPageRearmState::begin(uint32_t tid, uint64_t pageBase,
-                             uint64_t ownerImageBase) noexcept {
+                             uint64_t ownerImageBase,
+                             uint8_t stepsOnPage) noexcept {
     constexpr size_t kPendingThreadCap = 4096;
     if (!tid || !pageBase || find(tid) || pending_.size() >= kPendingThreadCap) return false;
     try {
-        pending_.push_back({ tid, pageBase, ownerImageBase });
+        pending_.push_back({ tid, pageBase, ownerImageBase, stepsOnPage });
         return true;
     } catch (...) {
         return false;

@@ -974,6 +974,9 @@ private:
     void   armVirtualPatchDrsForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
     void   tryArmPendingVirtualPatchDrs();
     void   pollRetiredNtdllSyscallCooldowns();
+    bool   exceptionDrMaskInFlight() const noexcept;
+    void   syncEvictedNtdllSyscallNxPages();
+    void   redirectInjectedBreakinThreadToKernelExit(uint32_t tid);
     bool   isVirtualPatchVaLocked(uint64_t va) const noexcept;
     void   armDirectSyscallGuardForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
     bool   handleDirectSyscall(uint64_t va, uint32_t tid, bool viaDr, Registers* preReadRegs = nullptr);
@@ -1445,8 +1448,12 @@ private:
         uint32_t demotedProtect = 0;
         bool armed = false;
         bool retired = false;
+        bool persistentNtdllPage = false;
         uint32_t nonSyscallExecFaults = 0;
         uint32_t syscallHits = 0;
+        uint64_t cooldownUntilTickMs = 0;
+        uint64_t burstWindowStartMs = 0;
+        uint32_t burstPassThroughCount = 0;
         std::vector<uint64_t> candidates;
     };
     std::unordered_map<uint32_t, AntiDebugCall> directSyscallSsns_;
@@ -1473,15 +1480,24 @@ private:
     bool                                        hasSavedKiExceptionUnwindSlot_ = false;
     bool                                        sessionIsLaunch_ = false;
     uint32_t                                    antiDebugExplorerPid_ = 0;
+    enum class PostSyscallFilterKind : uint8_t {
+        DebugObjectTypes = 0,
+        ParentPid = 1,
+        ThreadWin32StartAddress = 2,
+        VirtualMemoryProtect = 3,
+    };
     struct PendingNtQueryObjectFilter {
+        PostSyscallFilterKind kind = PostSyscallFilterKind::DebugObjectTypes;
         uint64_t bufferVa = 0;
         size_t   bufferLen = 0;
         uint64_t returnLengthVa = 0;
         uint32_t infoClass = 0;
-        uint32_t spoofParentPid = 0; // non-zero => NtQueryInformationProcess(ProcessBasicInformation)
+        uint32_t spoofParentPid = 0;
+        uint64_t targetPageBase = 0;
     };
     std::unordered_map<uint32_t, PendingNtQueryObjectFilter> pendingNtQueryObjectFilters_;
     std::vector<std::string>                    antiDebugDiagEvents_;
+    std::vector<uint64_t>                       coreNtdllSyscallVas_;
     std::vector<uint64_t>                       pendingNtdllSyscallDrs_;
     std::vector<size_t>                         pendingVirtualPatchIndices_;
     uint64_t                                    lastPendingVirtualPatchCheckMs_ = 0;
@@ -1491,6 +1507,7 @@ private:
         uint32_t rearmCount = 0;
     };
     std::vector<RetiredNtdllSyscallCooldown>    retiredNtdllSyscalls_;
+    std::unordered_set<uint32_t>                injectedBreakinTids_;
     uint64_t                                    syscallBurstSlotAddr_ = 0;
     uint64_t                                    syscallBurstStartTickMs_ = 0;
     uint32_t                                    syscallBurstPassThroughCount_ = 0;

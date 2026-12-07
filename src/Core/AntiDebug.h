@@ -104,6 +104,7 @@ enum class AntiDebugCall : uint8_t {
     NtSetContextThread,
     NtContinue,
     NtQueryObject,
+    NtQueryVirtualMemory,
     NtQueryPerformanceCounter,
     NtQuerySystemTime,
 };
@@ -212,6 +213,7 @@ bool IsExecutablePageProtect(uint32_t protect) noexcept;
 uint32_t StripExecutePageProtect(uint32_t protect) noexcept;
 std::optional<uint32_t> ParseX64NtdllSyscallNumber(const uint8_t* bytes, size_t len) noexcept;
 std::optional<size_t> FindX64NtdllSyscallOffset(const uint8_t* bytes, size_t len) noexcept;
+size_t CountX64NtdllSyscallStubsOnPage(const uint8_t* pageBytes, size_t len) noexcept;
 bool LooksLikeDirectSyscallFollowBytes(const uint8_t* afterSyscall, size_t len) noexcept;
 std::vector<uint64_t> FindDirectSyscallCandidates(uint64_t baseVa,
                                                   const uint8_t* bytes,
@@ -272,6 +274,7 @@ struct PendingNxPageRearm {
     uint32_t tid = 0;
     uint64_t pageBase = 0;
     uint64_t ownerImageBase = 0;
+    uint8_t  stepsOnPage = 0;
 };
 
 // Multi-thread lease tracker for temporarily-executable NX direct-syscall pages.
@@ -279,7 +282,8 @@ struct PendingNxPageRearm {
 // last thread to finish its single-step owns re-stripping EXECUTE.
 class NxPageRearmState {
 public:
-    bool begin(uint32_t tid, uint64_t pageBase, uint64_t ownerImageBase) noexcept;
+    bool begin(uint32_t tid, uint64_t pageBase, uint64_t ownerImageBase,
+               uint8_t stepsOnPage = 0) noexcept;
     const PendingNxPageRearm* find(uint32_t tid) const noexcept;
     bool hasPage(uint64_t pageBase) const noexcept;
     std::optional<PendingNxPageRearm> take(uint32_t tid) noexcept;

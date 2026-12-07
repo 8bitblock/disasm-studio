@@ -569,6 +569,48 @@ int main() {
         assert(vmHits.size() == 1 && vmHits[0].va == 0x14201230CULL && vmHits[0].score >= 85u);
     }
 
+    // 13. Pure ntdll syscall-page validator (`CountX64NtdllSyscallStubsOnPage`),
+    //     `NtQueryVirtualMemory` call metadata, and multi-step `NxPageRearmState` tracking.
+    {
+        std::vector<uint8_t> ntdllPage(4096u, 0xCCu);
+        assert(CountX64NtdllSyscallStubsOnPage(ntdllPage.data(), ntdllPage.size()) == 0u);
+
+        // Populate 20 canonical 32-byte x64 ntdll stubs (16-byte aligned) on the page.
+        for (uint32_t idx = 0; idx < 20u; ++idx) {
+            const uint8_t stub[24] = {
+                0x4C, 0x8B, 0xD1,                               // mov r10, rcx
+                0xB8, static_cast<uint8_t>(0x10u + idx), 0, 0, 0, // mov eax, ssn
+                0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, // test byte ptr [7FFE0308h], 1
+                0x75, 0x03,                                     // jnz +3
+                0x0F, 0x05,                                     // syscall
+                0xC3,                                           // ret
+                0x0F, 0x1F, 0x00                                // nop
+            };
+            std::copy(std::begin(stub), std::end(stub), ntdllPage.begin() + idx * 32u);
+        }
+        assert(CountX64NtdllSyscallStubsOnPage(ntdllPage.data(), ntdllPage.size()) == 20u);
+        // A software hook (`E9`) at stub #0 reduces the clean stub count by 1.
+        ntdllPage[0] = 0xE9u;
+        assert(CountX64NtdllSyscallStubsOnPage(ntdllPage.data(), ntdllPage.size()) == 19u);
+
+        const AntiDebugPolicy pol = RecommendedAntiDebugPolicy();
+        const auto vmDec = DecideAntiDebugCall(
+            pol, AntiDebugCall::NtQueryVirtualMemory, 0u, 48u, false, 8u, true, true);
+        assert(!vmDec.intercept);
+        assert(AntiDebugX86StackArgumentBytes(AntiDebugCall::NtQueryVirtualMemory) == 24u);
+
+        NxPageRearmState rearms;
+        assert(rearms.begin(101u, 0x7FF800010000ULL, 0x7FF800000000ULL, 0u));
+        assert(rearms.find(101u) && rearms.find(101u)->stepsOnPage == 0u);
+        const auto step0 = rearms.take(101u);
+        assert(step0.has_value() && step0->stepsOnPage == 0u);
+        assert(rearms.begin(101u, step0->pageBase, step0->ownerImageBase,
+                            static_cast<uint8_t>(step0->stepsOnPage + 1u)));
+        const auto step1 = rearms.take(101u);
+        assert(step1.has_value() && step1->stepsOnPage == 1u);
+    }
+
     std::cout << "anti_debug_test: ok\n";
     return 0;
 }
+
