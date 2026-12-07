@@ -948,6 +948,110 @@ size_t ScrubX64DebugObjectTypesBuffer(uint8_t* buffer, size_t bytesWritten, uint
     return scrubbed;
 }
 
+std::optional<uint32_t> ParseX86NtdllSyscallNumber(const uint8_t* bytes, size_t len) noexcept {
+    if (!bytes || len < 7) return std::nullopt;
+    if (bytes[0] == 0xE9u || bytes[0] == 0xEBu || bytes[0] == 0xCCu ||
+        (bytes[0] == 0xFFu && bytes[1] == 0x25u))
+        return std::nullopt;
+    if (bytes[0] != 0xB8u) return std::nullopt;
+    const uint32_t ssn = uint32_t{bytes[1]} |
+                         (uint32_t{bytes[2]} << 8) |
+                         (uint32_t{bytes[3]} << 16) |
+                         (uint32_t{bytes[4]} << 24);
+    if (ssn >= 0x1000u) return std::nullopt;
+    const size_t scanLimit = std::min<size_t>(len, 32);
+    // Win10/11 WOW64 / native x86 stub: B8 <ssn:u32> BA <thunk:u32> FF D2 (or FF 12)
+    if (scanLimit >= 12 && bytes[5] == 0xBAu &&
+        bytes[10] == 0xFFu && (bytes[11] == 0xD2u || bytes[11] == 0x12u)) {
+        return ssn;
+    }
+    for (size_t i = 5; i + 1 < scanLimit; ++i) {
+        // sysenter (0F 34) or int 2Eh (CD 2E)
+        if ((bytes[i] == 0x0Fu && bytes[i + 1] == 0x34u) ||
+            (bytes[i] == 0xCDu && bytes[i + 1] == 0x2Eu)) {
+            return ssn;
+        }
+        // Win7/8 WOW64: call dword ptr fs:[0xC0] (64 FF 15 C0 00 00 00)
+        if (i + 6 < scanLimit &&
+            bytes[i] == 0x64u && bytes[i + 1] == 0xFFu && bytes[i + 2] == 0x15u &&
+            bytes[i + 3] == 0xC0u && bytes[i + 4] == 0x00u &&
+            bytes[i + 5] == 0x00u && bytes[i + 6] == 0x00u) {
+            return ssn;
+        }
+    }
+    return std::nullopt;
+}
+
+size_t ScrubX86DebugObjectTypesBuffer(uint8_t* buffer, size_t bytesWritten, uint32_t infoClass) noexcept {
+    // 32-bit OBJECT_TYPE_INFORMATION header is 96 bytes before inline TypeName string;
+    // TypeName is UNICODE_STRING32 { USHORT Length; USHORT MaximumLength; ULONG Buffer; }.
+    if (!buffer || bytesWritten < 96) return 0;
+    static constexpr uint8_t kDebugObjectUtf16[22] = {
+        'D',0, 'e',0, 'b',0, 'u',0, 'g',0, 'O',0, 'b',0, 'j',0, 'e',0, 'c',0, 't',0
+    };
+    auto readU16 = [&](size_t off) -> uint16_t {
+        return static_cast<uint16_t>(buffer[off] | (uint16_t{buffer[off + 1]} << 8));
+    };
+    auto readU32 = [&](size_t off) -> uint32_t {
+        return uint32_t{buffer[off]} |
+               (uint32_t{buffer[off + 1]} << 8) |
+               (uint32_t{buffer[off + 2]} << 16) |
+               (uint32_t{buffer[off + 3]} << 24);
+    };
+    auto zeroEntryCounts = [&](size_t hdrOff) {
+        // Zero TotalNumberOfObjects/Handles, pool/handle-table usage, and HighWaterObjects/Handles (+8..+36).
+        for (size_t field : { size_t{8}, size_t{12}, size_t{16}, size_t{20},
+                              size_t{24}, size_t{28}, size_t{32}, size_t{36} }) {
+            if (hdrOff + field + 4 <= bytesWritten) {
+                buffer[hdrOff + field + 0] = 0;
+                buffer[hdrOff + field + 1] = 0;
+                buffer[hdrOff + field + 2] = 0;
+                buffer[hdrOff + field + 3] = 0;
+            }
+        }
+    };
+    size_t scrubbed = 0;
+    if (infoClass == 2) {
+        const uint16_t nameBytes = readU16(0);
+        if (nameBytes == sizeof(kDebugObjectUtf16) && 96 + nameBytes <= bytesWritten &&
+            std::equal(std::begin(kDebugObjectUtf16), std::end(kDebugObjectUtf16), buffer + 96)) {
+            zeroEntryCounts(0);
+            ++scrubbed;
+        }
+        return scrubbed;
+    }
+    if (infoClass != 3 || bytesWritten < 4 + 96) return 0;
+    const uint32_t count = readU32(0);
+    size_t off = 4;
+    if ((readU16(4) == 0 || readU16(6) < readU16(4)) &&
+        bytesWritten >= 8 + 96 && readU16(8) != 0 && readU16(10) >= readU16(8)) {
+        off = 8;
+    }
+    for (uint32_t i = 0; i < count && i < 512 && off + 96 <= bytesWritten; ++i) {
+        const uint16_t nameBytes = readU16(off);
+        const uint16_t maxBytes = readU16(off + 2);
+        if (maxBytes < nameBytes || off + 96 + maxBytes > bytesWritten) break;
+        if (nameBytes == sizeof(kDebugObjectUtf16) &&
+            std::equal(std::begin(kDebugObjectUtf16), std::end(kDebugObjectUtf16), buffer + off + 96)) {
+            zeroEntryCounts(off);
+            ++scrubbed;
+        }
+        const size_t step4 = 96 + ((static_cast<size_t>(maxBytes) + 3u) & ~size_t{3u});
+        const size_t step8 = 96 + ((static_cast<size_t>(maxBytes) + 7u) & ~size_t{7u});
+        size_t step = step4;
+        const uint32_t curBufPtr = readU32(off + 4);
+        if (curBufPtr != 0 && step8 != step4 && off + step8 + 96 <= bytesWritten) {
+            if (readU32(off + step4 + 4) != curBufPtr + static_cast<uint32_t>(step4) &&
+                readU32(off + step8 + 4) == curBufPtr + static_cast<uint32_t>(step8)) {
+                step = step8;
+            }
+        }
+        if (step > bytesWritten - off) break;
+        off += step;
+    }
+    return scrubbed;
+}
+
 namespace {
 bool isPlausibleTwoByte0FOpcode(uint8_t b1) noexcept {
     if (b1 >= 0x80u && b1 <= 0x8Fu) return true; // jcc rel32

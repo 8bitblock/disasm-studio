@@ -191,8 +191,80 @@ static void TerminateProcessMatchingCreationTime(uint32_t pid, uint64_t expected
     ::CloseHandle(hp);
 }
 
+static bool PromptCloseActiveDebuggerToolsIfPresent() {
+    ds::ProcessManager pm;
+    const auto procs = pm.enumerate();
+    const uint32_t selfPid = ::GetCurrentProcessId();
+    static const char* const kKnownTools[] = {
+        "disasmstudio.exe", "x64dbg.exe", "x32dbg.exe", "ollydbg.exe",
+        "windbg.exe", "windbgx.exe", "ida.exe", "ida64.exe"
+    };
+    std::vector<uint32_t> toolPids;
+    std::wstring summary;
+    for (const auto& p : procs) {
+        if (p.pid == 0 || p.pid == selfPid || p.name.empty()) continue;
+        std::string lower = p.name;
+        for (char& ch : lower) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        bool matched = false;
+        for (const char* tool : kKnownTools) {
+            if (lower == tool) { matched = true; break; }
+        }
+        if (!matched) continue;
+        toolPids.push_back(p.pid);
+        if (toolPids.size() <= 6) {
+            summary += L"  - " + WideFromUtf8(p.name) + L" (PID " + std::to_wstring(p.pid) + L")\n";
+        }
+    }
+    if (toolPids.empty()) return true;
+
+    std::wstring msg =
+        L"The following reverse-engineering / debugger process(es) are currently open in memory:\n\n" +
+        summary +
+        L"\nProtectors that scan running processes will display 'A debugger has been found running in your system' "
+        L"while these tools remain open.\n\n"
+        L"Request graceful close of these window(s) before launching the target?\n"
+        L"(Choose No to launch anyway, or Cancel to abort.)";
+    const int choice = ::MessageBoxW(nullptr, msg.c_str(), L"Patch Launcher",
+                                     MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+    if (choice == IDCANCEL) return false;
+    if (choice == IDYES) {
+        struct CloseCtx { const std::vector<uint32_t>* pids; } closeCtx{ &toolPids };
+        ::EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            const auto* ctx = reinterpret_cast<const CloseCtx*>(lp);
+            DWORD winPid = 0;
+            ::GetWindowThreadProcessId(hwnd, &winPid);
+            for (uint32_t pid : *ctx->pids) {
+                if (pid == winPid && ::GetWindow(hwnd, GW_OWNER) == nullptr) {
+                    ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    break;
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&closeCtx));
+
+        const uint64_t waitStart = ::GetTickCount64();
+        while (::GetTickCount64() - waitStart < 4000u) {
+            bool anyAlive = false;
+            for (uint32_t pid : toolPids) {
+                if (HANDLE hp = ::OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                    const DWORD wr = ::WaitForSingleObject(hp, 50);
+                    ::CloseHandle(hp);
+                    if (wr == WAIT_TIMEOUT) anyAlive = true;
+                }
+            }
+            if (!anyAlive) break;
+            ::Sleep(80);
+        }
+    }
+    return true;
+}
+
 static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
-                                           const std::wstring& forwardedArgsW) {
+                                           const std::wstring& forwardedArgsW,
+                                           bool forceDrMode,
+                                           bool skipProcCheck) {
     const std::filesystem::path manifestFs(manifestPathW);
     std::ifstream in(manifestFs, std::ios::binary | std::ios::ate);
     if (!in) {
@@ -273,6 +345,9 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
     const uint32_t settleDelayMs = std::clamp<uint32_t>(manifest.settleDelayMs, 0u, 60000u);
     const uint32_t timeoutMs = std::clamp<uint32_t>(manifest.timeoutMs, 1000u, 120000u);
 
+    if (!skipProcCheck && !PromptCloseActiveDebuggerToolsIfPresent())
+        return 0;
+
     auto launchUntouchedChild = [&](uint32_t& childPidOut) -> bool {
         STARTUPINFOW si{};
         si.cb = sizeof(si);
@@ -287,7 +362,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             const DWORD err = ::GetLastError();
             std::wstring msg = L"Failed to launch target executable (Win32 error " +
                                std::to_wstring(err) + L"):\n" + targetW;
-            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+            ::MessageBoxW(nullptr, msg.c_str(), L"Patch Launcher", MB_OK | MB_ICONERROR);
             return false;
         }
         childPidOut = pi.dwProcessId;
@@ -296,90 +371,127 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         return true;
     };
 
-    if (manifest.useMemoryWriteFallback) {
+    const bool useNonDebugRamMode =
+        !forceDrMode &&
+        (manifest.useMemoryWriteFallback ||
+         (!manifest.immediateDebugLaunch && !manifest.memoryWriteSpans.empty()));
+
+    if (useNonDebugRamMode) {
         if (manifest.memoryWriteSpans.empty()) {
             ::MessageBoxW(nullptr, L"Patch manifest contains no runtime memory patch spans.",
-                          L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+                          L"Patch Launcher", MB_OK | MB_ICONERROR);
             return 1;
         }
-        uint32_t childPid = 0;
-        if (!launchUntouchedChild(childPid)) return 1;
+        uint32_t effectiveSettleMs = settleDelayMs;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            uint32_t childPid = 0;
+            if (!launchUntouchedChild(childPid)) return 1;
 
-        ds::ProcessMemorySession session;
-        ds::ProcessMemoryOpenOptions openOpts;
-        openOpts.requestWrite = true;
-        openOpts.allowReadOnlyFallback = false;
-        std::string openErr;
-        if (!session.open(childPid, openOpts, &openErr)) {
-            std::wstring msg = L"Could not open target process memory for runtime patching:\n" +
-                               WideFromUtf8(openErr);
-            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
-            return 1;
-        }
-        const auto id = session.snapshot().identity;
-        const uint64_t startMs = ::GetTickCount64();
-        uint64_t matchedMs = 0;
-        uint64_t moduleBase = 0;
-        ds::ProcessManager pm;
-
-        for (;;) {
-            const auto snap = session.snapshot();
-            if (!snap.open || !snap.alive) return 1;
-            if (moduleBase == 0) {
-                const auto mods = pm.modules(childPid);
-                if (!mods.empty() && mods.front().base != 0)
-                    moduleBase = mods.front().base;
-            }
-            bool allMatched = false;
-            if (moduleBase != 0) {
-                allMatched = true;
-                std::vector<uint8_t> buf;
-                for (const auto& sp : manifest.memoryWriteSpans) {
-                    buf.assign(sp.origBytes.size(), 0);
-                    const size_t got = session.read(id, moduleBase + sp.rva, buf.data(), buf.size());
-                    if (got != buf.size() || (buf != sp.origBytes && buf != sp.patchedBytes)) {
-                        allMatched = false;
-                        break;
-                    }
-                }
-            }
-            const uint64_t nowMs = ::GetTickCount64();
-            if (allMatched) {
-                if (matchedMs == 0) matchedMs = nowMs;
-            } else {
-                matchedMs = 0;
-            }
-
-            const bool settled = matchedMs != 0 && (nowMs - matchedMs >= settleDelayMs);
-            const bool timedOut = (nowMs - startMs >= timeoutMs);
-            if (settled || (timedOut && allMatched)) {
-                ds::ProcessMemoryWriteOptions writeOpts;
-                writeOpts.allowProtectionChange = true;
-                for (const auto& sp : manifest.memoryWriteSpans) {
-                    std::vector<uint8_t> cur(sp.patchedBytes.size(), 0);
-                    const size_t got = session.read(id, moduleBase + sp.rva, cur.data(), cur.size());
-                    if (got == cur.size() && cur == sp.patchedBytes) continue;
-                    const auto res = session.write(id, moduleBase + sp.rva,
-                                                   sp.patchedBytes.data(), sp.patchedBytes.size(),
-                                                   writeOpts);
-                    if (!res.ok()) {
-                        session.close();
-                        std::wstring msg = L"Runtime memory patch failed:\n" + WideFromUtf8(res.error);
-                        ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
-                        return 1;
-                    }
-                }
-                session.close();
-                return 0;
-            }
-            if (timedOut) {
-                session.close();
-                ::MessageBoxW(nullptr, L"Timed out waiting for unpacked target bytes in memory.",
-                              L"DisasmStudio Patch Launcher", MB_OK | MB_ICONWARNING);
+            ds::ProcessMemorySession session;
+            ds::ProcessMemoryOpenOptions openOpts;
+            openOpts.requestWrite = false;
+            openOpts.allowReadOnlyFallback = true;
+            std::string openErr;
+            if (!session.open(childPid, openOpts, &openErr)) {
+                std::wstring msg = L"Could not open target process for unpack readiness check:\n" +
+                                   WideFromUtf8(openErr);
+                ::MessageBoxW(nullptr, msg.c_str(), L"Patch Launcher", MB_OK | MB_ICONERROR);
                 return 1;
             }
-            ::Sleep(25);
+            const auto id = session.snapshot().identity;
+            const uint64_t startMs = ::GetTickCount64();
+            uint64_t matchedMs = 0;
+            bool matchedEver = false;
+            uint64_t moduleBase = 0;
+            ds::ProcessManager pm;
+            bool retryImmediate = false;
+
+            for (;;) {
+                const auto snap = session.snapshot();
+                if (!snap.open || !snap.alive) {
+                    session.close();
+                    if (attempt == 0 && matchedEver && effectiveSettleMs > 0) {
+                        // Target unpacked and exited during settleDelayMs before spans were applied;
+                        // retry once with 0 ms settle for early startup checks.
+                        effectiveSettleMs = 0;
+                        retryImmediate = true;
+                        break;
+                    }
+                    return 1;
+                }
+                if (moduleBase == 0) {
+                    const auto mods = pm.modules(childPid);
+                    if (!mods.empty() && mods.front().base != 0)
+                        moduleBase = mods.front().base;
+                }
+                bool allMatched = false;
+                if (moduleBase != 0) {
+                    allMatched = true;
+                    std::vector<uint8_t> buf;
+                    for (const auto& sp : manifest.memoryWriteSpans) {
+                        buf.assign(sp.origBytes.size(), 0);
+                        const size_t got = session.read(id, moduleBase + sp.rva, buf.data(), buf.size());
+                        if (got != buf.size() || (buf != sp.origBytes && buf != sp.patchedBytes)) {
+                            allMatched = false;
+                            break;
+                        }
+                    }
+                }
+                const uint64_t nowMs = ::GetTickCount64();
+                if (allMatched) {
+                    matchedEver = true;
+                    if (matchedMs == 0) matchedMs = nowMs;
+                } else {
+                    matchedMs = 0;
+                }
+
+                const bool settled = matchedMs != 0 && (nowMs - matchedMs >= effectiveSettleMs);
+                const bool timedOut = (nowMs - startMs >= timeoutMs);
+                if (settled || (timedOut && allMatched)) {
+                    session.close();
+
+                    ds::ProcessMemorySession writeSession;
+                    ds::ProcessMemoryOpenOptions writeOpenOpts;
+                    writeOpenOpts.requestWrite = true;
+                    writeOpenOpts.allowReadOnlyFallback = false;
+                    if (!writeSession.open(childPid, writeOpenOpts, &openErr) ||
+                        writeSession.snapshot().identity != id) {
+                        writeSession.close();
+                        std::wstring msg = L"Could not open target process memory for runtime patching:\n" +
+                                           WideFromUtf8(openErr);
+                        ::MessageBoxW(nullptr, msg.c_str(), L"Patch Launcher", MB_OK | MB_ICONERROR);
+                        return 1;
+                    }
+                    ds::ProcessMemoryWriteOptions writeOpts;
+                    writeOpts.allowProtectionChange = true;
+                    for (const auto& sp : manifest.memoryWriteSpans) {
+                        std::vector<uint8_t> cur(sp.patchedBytes.size(), 0);
+                        const size_t got = writeSession.read(id, moduleBase + sp.rva, cur.data(), cur.size());
+                        if (got == cur.size() && cur == sp.patchedBytes) continue;
+                        const auto res = writeSession.write(id, moduleBase + sp.rva,
+                                                            sp.patchedBytes.data(), sp.patchedBytes.size(),
+                                                            writeOpts);
+                        if (!res.ok()) {
+                            writeSession.close();
+                            std::wstring msg = L"Runtime memory patch failed:\n" + WideFromUtf8(res.error);
+                            ::MessageBoxW(nullptr, msg.c_str(), L"Patch Launcher", MB_OK | MB_ICONERROR);
+                            return 1;
+                        }
+                    }
+                    writeSession.close();
+                    return 0;
+                }
+                if (timedOut) {
+                    session.close();
+                    ::MessageBoxW(nullptr, L"Timed out waiting for unpacked target bytes in memory.",
+                                  L"Patch Launcher", MB_OK | MB_ICONWARNING);
+                    return 1;
+                }
+                ::Sleep(20);
+            }
+            if (!retryImmediate) break;
         }
+        return 1;
     }
 
     if (manifest.virtualRules.empty()) {
@@ -566,6 +678,8 @@ static int RunApplication(HINSTANCE hInstance) {
     std::vector<std::string> startupPaths;
     size_t omittedStartupPaths = 0;
     bool runManifestMode = false;
+    bool manifestForceDrMode = false;
+    bool manifestSkipProcCheck = false;
     std::wstring manifestPathW;
     std::wstring forwardedArgsW;
     int argc = 0;
@@ -579,6 +693,14 @@ static int RunApplication(HINSTANCE hInstance) {
                     if (nextIdx < argc && std::wcscmp(argv[nextIdx], L"--") == 0)
                         ++nextIdx;
                     for (int j = nextIdx; j < argc; ++j) {
+                        if (std::wcscmp(argv[j], L"--dr") == 0) {
+                            manifestForceDrMode = true;
+                            continue;
+                        }
+                        if (std::wcscmp(argv[j], L"--no-proc-check") == 0) {
+                            manifestSkipProcCheck = true;
+                            continue;
+                        }
                         if (!forwardedArgsW.empty()) forwardedArgsW.push_back(L' ');
                         forwardedArgsW += QuoteWin32CommandArg(argv[j]);
                     }
@@ -599,11 +721,12 @@ static int RunApplication(HINSTANCE hInstance) {
     if (runManifestMode) {
         if (manifestPathW.empty()) {
             ::MessageBoxW(nullptr,
-                          L"Usage: DisasmStudio.exe --run-patch-manifest <path.dspatch> [-- <target args...>]",
-                          L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+                          L"Usage: DisasmStudio.exe --run-patch-manifest <path.dspatch> [-- [--dr] [--no-proc-check] <target args...>]",
+                          L"Patch Launcher", MB_OK | MB_ICONERROR);
             return 1;
         }
-        return RunPatchLauncherManifestSession(manifestPathW, forwardedArgsW);
+        return RunPatchLauncherManifestSession(manifestPathW, forwardedArgsW,
+                                               manifestForceDrMode, manifestSkipProcCheck);
     }
 
     // Per-monitor DPI awareness BEFORE any window exists, so Windows hands us
@@ -614,7 +737,7 @@ static int RunApplication(HINSTANCE hInstance) {
     WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L,
                        hInstance, nullptr, nullptr,
                        (HBRUSH)::GetStockObject(BLACK_BRUSH), nullptr,
-                       L"DisasmStudioWnd", nullptr };
+                       L"StudioWorkspaceWnd", nullptr };
     // Application icon (embedded via app.rc): large for alt-tab/taskbar, small
     // for the window caption. Loaded from the multi-resolution app.ico.
     wc.hIcon   = (HICON)::LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
@@ -623,17 +746,17 @@ static int RunApplication(HINSTANCE hInstance) {
                                      ::GetSystemMetrics(SM_CXSMICON),
                                      ::GetSystemMetrics(SM_CYSMICON), LR_SHARED);
     if (!::RegisterClassExW(&wc)) {
-        ::MessageBoxW(nullptr, L"Could not register the DisasmStudio window class.",
-                      L"DisasmStudio startup failed", MB_OK | MB_ICONERROR);
+        ::MessageBoxW(nullptr, L"Could not register the application window class.",
+                      L"Startup failed", MB_OK | MB_ICONERROR);
         return 1;
     }
-    HWND hwnd = ::CreateWindowW(wc.lpszClassName, L"DisasmStudio",
+    HWND hwnd = ::CreateWindowW(wc.lpszClassName, L"Studio Workspace",
                                 WS_OVERLAPPEDWINDOW, 100, 100, 1600, 960,
                                 nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {
         ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
-        ::MessageBoxW(nullptr, L"Could not create the DisasmStudio window.",
-                      L"DisasmStudio startup failed", MB_OK | MB_ICONERROR);
+        ::MessageBoxW(nullptr, L"Could not create the application window.",
+                      L"Startup failed", MB_OK | MB_ICONERROR);
         return 1;
     }
     g_MainWindow = hwnd;

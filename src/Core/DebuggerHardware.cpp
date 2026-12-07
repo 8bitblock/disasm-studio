@@ -902,7 +902,7 @@ bool Debugger::armInternalSyscallHardwareBp(uint64_t addr,uint64_t moduleBase,
                                             bool pinned,
                                             uint64_t* evictedSpeculativeAddr) {
     if(evictedSpeculativeAddr)*evictedSpeculativeAddr=0;
-    if(!addr||(isWow64_.load()&&!pinned))return false;
+    if(!addr)return false;
     if(pinned)speculative=false;
     std::lock_guard lock(mtx_);
     if(hardwareMutation_||requiredHardware_||hardwareEventClear_)return false;

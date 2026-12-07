@@ -3315,11 +3315,23 @@ void Debugger::armAntiDebugForImage(uint64_t base, uint64_t size, bool mainImage
                 armByteCleanNtdllSyscallDrs();
             }
         }
-    } else if (isWow64_.load() && mainImage && !activeAntiDebugPolicy_.virtualPatchRules.empty()) {
-        antiDebugMainImageBase_ = base;
-        antiDebugMainImageSize_ = size;
-        antiDebugMainImageGen_ = moduleGen;
-        armVirtualPatchDrsForMainImage(base, size, moduleGen);
+    } else if (isWow64_.load()) {
+        if (ntdll && activeAntiDebugPolicy_.byteCleanNtdllDrHooks &&
+            !activeAntiDebugPolicy_.requiresNtdllHooks()) {
+            prepareByteCleanNtdllSyscallDrs(base, size, moduleGen);
+            armByteCleanNtdllSyscallDrs();
+        }
+        if (mainImage) {
+            antiDebugMainImageBase_ = base;
+            antiDebugMainImageSize_ = size;
+            antiDebugMainImageGen_ = moduleGen;
+            if (!activeAntiDebugPolicy_.virtualPatchRules.empty())
+                armVirtualPatchDrsForMainImage(base, size, moduleGen);
+            if (activeAntiDebugPolicy_.byteCleanNtdllDrHooks &&
+                !activeAntiDebugPolicy_.requiresNtdllHooks()) {
+                armByteCleanNtdllSyscallDrs();
+            }
+        }
     }
 
     if (activeAntiDebugPolicy_.preserveCodeIntegrity)
@@ -3603,6 +3615,10 @@ bool Debugger::handleAntiTrap(uint64_t va, uint32_t tid) {
         if (it == antiTraps_.end()) return false;
         trap = it->second;
     }
+    return handleAntiTrapDescriptor(va, trap, tid);
+}
+
+bool Debugger::handleAntiTrapDescriptor(uint64_t va, const AntiTrap& trap, uint32_t tid) {
     auto thread = threads_.find(tid);
     if (thread == threads_.end()) return false;
     Registers regs;
@@ -3821,6 +3837,56 @@ bool Debugger::handleAntiTrap(uint64_t va, uint32_t tid) {
                                                             sameTargetHandle,
                                                             informationBufferPresent);
     x86StackArgumentBytes = AntiDebugX86StackArgumentBytes(call);
+    if (!decision.intercept && wow64 &&
+        trap.kind == AntiTrapKind::QueryProcess && infoClass == 0u &&
+        activeAntiDebugPolicy_.hideProcessDebugQueries &&
+        sessionIsLaunch_ && antiDebugExplorerPid_ != 0 &&
+        sameTargetHandle && informationBufferPresent && outputLength == 24u &&
+        returnAddress()) {
+        using NtQueryInformationProcessFn = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+        if (auto ntQuery = reinterpret_cast<NtQueryInformationProcessFn>(
+                GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"))) {
+            struct NativePbi {
+                LONG_PTR exitStatus;
+                PVOID    pebBase;
+                ULONG_PTR affinityMask;
+                LONG_PTR basePriority;
+                ULONG_PTR uniqueProcessId;
+                ULONG_PTR inheritedFromPid;
+            } pbi{};
+            ULONG_PTR wowPeb = 0;
+            if (ntQuery(hp, 0, &pbi, sizeof(pbi), nullptr) >= 0 &&
+                ntQuery(hp, 26, &wowPeb, sizeof(wowPeb), nullptr) >= 0 && wowPeb != 0) {
+                uint32_t parentPid32 = static_cast<uint32_t>(pbi.inheritedFromPid);
+                if (parentPid32 == GetCurrentProcessId())
+                    parentPid32 = antiDebugExplorerPid_;
+                struct WowPbi32 {
+                    uint32_t exitStatus;
+                    uint32_t pebBaseAddress;
+                    uint32_t affinityMask;
+                    uint32_t basePriority;
+                    uint32_t uniqueProcessId;
+                    uint32_t inheritedFromUniqueProcessId;
+                } out32{
+                    static_cast<uint32_t>(pbi.exitStatus),
+                    static_cast<uint32_t>(wowPeb),
+                    static_cast<uint32_t>(pbi.affinityMask),
+                    static_cast<uint32_t>(pbi.basePriority),
+                    static_cast<uint32_t>(pbi.uniqueProcessId),
+                    parentPid32
+                };
+                if (writeRemoteExact(hp, output, &out32, sizeof(out32))) {
+                    const uint32_t retLen32 = sizeof(out32);
+                    if (!arg4 || writeRemoteExact(hp, arg4, &retLen32, sizeof(retLen32))) {
+                        if (skipFunction(0)) {
+                            publishConcealed(&AntiDebugSessionStats::queryCallsConcealed);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (!decision.intercept || !returnAddress()) return false;
 
     if (trap.kind == AntiTrapKind::GetContext || trap.kind == AntiTrapKind::SetContext) {
@@ -4062,7 +4128,7 @@ size_t Debugger::countHiddenFromDebuggerThreads() const noexcept {
 }
 
 void Debugger::prepareByteCleanNtdllSyscallDrs(uint64_t ntdllBase, uint64_t ntdllSize, uint64_t ntdllGen) {
-    if (!hProcess_ || isWow64_.load() || !ntdllBase || !ntdllSize) return;
+    if (!hProcess_ || !ntdllBase || !ntdllSize) return;
     antiDebugNtdllBase_ = ntdllBase;
     antiDebugNtdllSize_ = ntdllSize;
     antiDebugNtdllGen_ = ntdllGen;
@@ -4070,6 +4136,37 @@ void Debugger::prepareByteCleanNtdllSyscallDrs(uint64_t ntdllBase, uint64_t ntdl
     ntdllGetContextThreadVa_ = 0;
     coreNtdllSyscallVas_.clear();
     pendingNtdllSyscallDrs_.clear();
+    wow64ByteCleanDrTraps_.clear();
+
+    if (isWow64_.load()) {
+        const struct WowTarget { const char* name; AntiTrapKind kind; bool enabled; } wowTargets[] = {
+            { "NtQueryInformationProcess", AntiTrapKind::QueryProcess, activeAntiDebugPolicy_.hideProcessDebugQueries },
+            { "NtSetInformationThread",    AntiTrapKind::SetThread,    activeAntiDebugPolicy_.acceptThreadHideRequests },
+            { "NtGetContextThread",        AntiTrapKind::GetContext,   activeAntiDebugPolicy_.maskDebugRegisters },
+            { "NtQuerySystemInformation",  AntiTrapKind::QuerySystem,  activeAntiDebugPolicy_.hideKernelDebuggerQuery },
+            { "NtClose",                   AntiTrapKind::CloseHandle,  activeAntiDebugPolicy_.neutralizeInvalidHandleClose },
+        };
+        for (const WowTarget& t : wowTargets) {
+            if (!t.enabled) continue;
+            const uint64_t exportVa = resolveMappedExport(ntdllBase, ntdllSize, t.name);
+            uint8_t stub[32]{};
+            if (!exportVa || exportVa > 0xFFFFFFFFULL ||
+                !readRemoteExact((HANDLE)hProcess_, exportVa, stub, sizeof(stub)))
+                continue;
+            if (!ParseX86NtdllSyscallNumber(stub, sizeof(stub))) continue;
+            if (std::strcmp(t.name, "NtQueryInformationProcess") == 0)
+                ntdllQueryInfoProcessVa_ = exportVa;
+            else if (std::strcmp(t.name, "NtGetContextThread") == 0)
+                ntdllGetContextThreadVa_ = exportVa;
+            wow64ByteCleanDrTraps_[exportVa] = AntiTrap{ stub[0], t.kind, 1, ntdllBase, ntdllSize };
+            if (std::find(pendingNtdllSyscallDrs_.begin(), pendingNtdllSyscallDrs_.end(), exportVa) ==
+                pendingNtdllSyscallDrs_.end()) {
+                pendingNtdllSyscallDrs_.push_back(exportVa);
+            }
+        }
+        return;
+    }
+
     // Priority order fits the 4 core protector anti-debug exports into DR0-DR3 without
     // writing a single 0xCC byte into ntdll.dll (while KiUserExceptionDispatcher + 1
     // dynamically chains into NtContinue across exceptions):
@@ -4112,7 +4209,7 @@ void Debugger::prepareByteCleanNtdllSyscallDrs(uint64_t ntdllBase, uint64_t ntdl
 }
 
 void Debugger::armByteCleanNtdllSyscallDrs() {
-    if (!hProcess_ || isWow64_.load() || !antiDebugNtdllBase_ ||
+    if (!hProcess_ || !antiDebugNtdllBase_ ||
         !activeAntiDebugPolicy_.byteCleanNtdllDrHooks ||
         activeAntiDebugPolicy_.requiresNtdllHooks() ||
         exceptionDrMaskInFlight() ||
@@ -4401,7 +4498,7 @@ void Debugger::tryArmPendingVirtualPatchDrs() {
 }
 
 void Debugger::pollRetiredNtdllSyscallCooldowns() {
-    if (!hProcess_ || isWow64_.load() ||
+    if (!hProcess_ ||
         !antiDebugNtdllBase_ || !activeAntiDebugPolicy_.byteCleanNtdllDrHooks ||
         activeAntiDebugPolicy_.requiresNtdllHooks() ||
         exceptionDrMaskInFlight())
@@ -5825,8 +5922,68 @@ bool Debugger::handlePromotedDirectSyscallHit(uint32_t tid, uint8_t syscallSlots
         }
     }
 
-    if (isWow64_.load())
-        return false;
+    if (isWow64_.load()) {
+        auto wowIt = wow64ByteCleanDrTraps_.find(matchedSlotAddr);
+        if (wowIt == wow64ByteCleanDrTraps_.end() || rip != matchedSlotAddr)
+            return false;
+        if (matchedSpeculative) (void)confirmInternalSyscallHardwareBp(matchedSlotAddr);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ++antiDebugStats_.directSyscallDrHits;
+            ++antiDebugStats_.directSyscallsObserved;
+        }
+        const bool concealed = handleAntiTrapDescriptor(rip, wowIt->second, tid);
+        if (concealed) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                ++antiDebugStats_.directSyscallsConcealed;
+            }
+            syscallBurstSlotAddr_ = 0;
+            syscallBurstStartTickMs_ = 0;
+            syscallBurstPassThroughCount_ = 0;
+        } else {
+            const uint64_t nowMs = GetTickCount64();
+            if (syscallBurstSlotAddr_ != matchedSlotAddr ||
+                nowMs - syscallBurstStartTickMs_ > 250u) {
+                syscallBurstSlotAddr_ = matchedSlotAddr;
+                syscallBurstStartTickMs_ = nowMs;
+                syscallBurstPassThroughCount_ = 1;
+            } else if (++syscallBurstPassThroughCount_ >= 96u) {
+                (void)clearInternalSyscallHardwareBp(matchedSlotAddr);
+                promotedSyscallAddrs_.erase(matchedSlotAddr);
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (antiDebugStats_.directSyscallNtdllDrsArmed > 0)
+                        --antiDebugStats_.directSyscallNtdllDrsArmed;
+                }
+                auto existing = std::find_if(retiredNtdllSyscalls_.begin(),
+                                             retiredNtdllSyscalls_.end(),
+                                             [&](const auto& e) { return e.va == matchedSlotAddr; });
+                if (existing == retiredNtdllSyscalls_.end()) {
+                    retiredNtdllSyscalls_.push_back({ matchedSlotAddr, nowMs, 0 });
+                } else if (existing->rearmCount < 2u) {
+                    existing->retiredTickMs = nowMs;
+                }
+                syscallBurstSlotAddr_ = 0;
+                syscallBurstStartTickMs_ = 0;
+                syscallBurstPassThroughCount_ = 0;
+            }
+        }
+        if (!pendingVirtualPatchIndices_.empty() || !retiredNtdllSyscalls_.empty()) {
+            const uint64_t nowMs = GetTickCount64();
+            if (lastPendingVirtualPatchCheckMs_ == 0 ||
+                nowMs - lastPendingVirtualPatchCheckMs_ >= 15u) {
+                lastPendingVirtualPatchCheckMs_ = nowMs;
+                pollRetiredNtdllSyscallCooldowns();
+                tryArmPendingVirtualPatchDrs();
+            }
+        }
+        if (!concealed) {
+            if (willPause) needResumeFlag = true;
+            else (void)setResumeFlag(tid);
+        }
+        return true;
+    }
 
     const bool knownImmutableNtdllSyscall =
         antiDebugNtdllBase_ && antiDebugNtdllSize_ &&
@@ -6259,6 +6416,7 @@ void Debugger::restoreAntiDebugState(bool targetAlive) {
     antiDebugDiagEvents_.clear();
     coreNtdllSyscallVas_.clear();
     pendingNtdllSyscallDrs_.clear();
+    wow64ByteCleanDrTraps_.clear();
     pendingVirtualPatchIndices_.clear();
     lastPendingVirtualPatchCheckMs_ = 0;
     retiredNtdllSyscalls_.clear();
@@ -6317,6 +6475,10 @@ void Debugger::retireAntiDebugImage(uint64_t imageBase) {
         else ++it;
     }
     while (pendingNxRearms_.takeOwner(imageBase)) {}
+    for (auto it = wow64ByteCleanDrTraps_.begin(); it != wow64ByteCleanDrTraps_.end(); ) {
+        if (it->second.ownerImageBase == imageBase) it = wow64ByteCleanDrTraps_.erase(it);
+        else ++it;
+    }
     std::lock_guard<std::mutex> lk(mtx_);
     for (auto it = antiTraps_.begin(); it != antiTraps_.end(); ) {
         if (it->second.ownerImageBase == imageBase) it = antiTraps_.erase(it);
@@ -6635,6 +6797,7 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
     antiDebugDiagEvents_.clear();
     coreNtdllSyscallVas_.clear();
     pendingNtdllSyscallDrs_.clear();
+    wow64ByteCleanDrTraps_.clear();
     pendingVirtualPatchIndices_.clear();
     lastPendingVirtualPatchCheckMs_ = 0;
     retiredNtdllSyscalls_.clear();
@@ -11813,6 +11976,7 @@ ownerCleanup:
     antiDebugDiagEvents_.clear();
     coreNtdllSyscallVas_.clear();
     pendingNtdllSyscallDrs_.clear();
+    wow64ByteCleanDrTraps_.clear();
     pendingVirtualPatchIndices_.clear();
     lastPendingVirtualPatchCheckMs_ = 0;
     retiredNtdllSyscalls_.clear();

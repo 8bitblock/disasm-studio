@@ -212,6 +212,7 @@ private:
 bool IsExecutablePageProtect(uint32_t protect) noexcept;
 uint32_t StripExecutePageProtect(uint32_t protect) noexcept;
 std::optional<uint32_t> ParseX64NtdllSyscallNumber(const uint8_t* bytes, size_t len) noexcept;
+std::optional<uint32_t> ParseX86NtdllSyscallNumber(const uint8_t* bytes, size_t len) noexcept;
 std::optional<size_t> FindX64NtdllSyscallOffset(const uint8_t* bytes, size_t len) noexcept;
 size_t CountX64NtdllSyscallStubsOnPage(const uint8_t* pageBytes, size_t len) noexcept;
 bool LooksLikeDirectSyscallFollowBytes(const uint8_t* afterSyscall, size_t len) noexcept;
@@ -240,9 +241,10 @@ std::vector<HighConfidenceDirectSyscall> FindHighConfidenceDirectSyscalls(
     size_t maxResults = 8);
 
 // Zero TotalNumberOfObjects/Handles and HighWaterNumberOfObjects/Handles for any
-// "DebugObject" entry inside an x64 NtQueryObject(ObjectType[s]Information) buffer.
+// "DebugObject" entry inside an x64 or x86 NtQueryObject(ObjectType[s]Information) buffer.
 // Returns the number of DebugObject entries scrubbed in-place.
 size_t ScrubX64DebugObjectTypesBuffer(uint8_t* buffer, size_t bytesWritten, uint32_t infoClass) noexcept;
+size_t ScrubX86DebugObjectTypesBuffer(uint8_t* buffer, size_t bytesWritten, uint32_t infoClass) noexcept;
 
 inline constexpr uint32_t kDirectSyscallSpeculativePromoteFaults = 8;
 inline constexpr uint32_t kDirectSyscallHotPagePruneFaults = 64;

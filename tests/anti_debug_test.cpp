@@ -1007,6 +1007,131 @@ int main() {
         }
     }
 
+    // 17. WOW64 32-bit SysWOW64\ntdll.dll syscall stub parsing, x86 DebugObject buffer
+    //     scrubbing, and dual-mode debugger-free PatchLauncherManifest round-trip.
+    {
+        // Win10/11 WOW64 NtQueryInformationProcess stub:
+        // B8 19 00 00 00 BA 40 8C 72 77 FF D2 C2 14 00
+        const uint8_t wow10Stub[] = {
+            0xB8, 0x19, 0x00, 0x00, 0x00,
+            0xBA, 0x40, 0x8C, 0x72, 0x77,
+            0xFF, 0xD2,
+            0xC2, 0x14, 0x00
+        };
+        const auto ssn10 = ParseX86NtdllSyscallNumber(wow10Stub, sizeof(wow10Stub));
+        assert(ssn10.has_value() && *ssn10 == 0x19u);
+
+        // Win7/8 WOW64 fs:[0xC0] stub:
+        const uint8_t wow7Stub[] = {
+            0xB8, 0x0D, 0x00, 0x00, 0x00,
+            0x33, 0xC9,
+            0x8D, 0x54, 0x24, 0x04,
+            0x64, 0xFF, 0x15, 0xC0, 0x00, 0x00, 0x00,
+            0x83, 0xC4, 0x04,
+            0xC2, 0x08, 0x00
+        };
+        const auto ssn7 = ParseX86NtdllSyscallNumber(wow7Stub, sizeof(wow7Stub));
+        assert(ssn7.has_value() && *ssn7 == 0x0Du);
+
+        // Native x86 sysenter stub:
+        const uint8_t sysenterStub[] = {
+            0xB8, 0x25, 0x00, 0x00, 0x00,
+            0x0F, 0x34,
+            0xC3
+        };
+        const auto ssnSys = ParseX86NtdllSyscallNumber(sysenterStub, sizeof(sysenterStub));
+        assert(ssnSys.has_value() && *ssnSys == 0x25u);
+
+        // Hooked stubs (leading JMP rel32 or INT3) must be rejected.
+        uint8_t hookedJmp[sizeof(wow10Stub)]{};
+        std::memcpy(hookedJmp, wow10Stub, sizeof(wow10Stub));
+        hookedJmp[0] = 0xE9u;
+        assert(!ParseX86NtdllSyscallNumber(hookedJmp, sizeof(hookedJmp)).has_value());
+        hookedJmp[0] = 0xCCu;
+        assert(!ParseX86NtdllSyscallNumber(hookedJmp, sizeof(hookedJmp)).has_value());
+
+        // 32-bit ObjectTypesInformation (class 3) scrubbing:
+        // Entry 0 = L"Event" (10 bytes, max 12), Entry 1 = L"DebugObject" (22 bytes, max 24).
+        auto writeU16 = [](std::vector<uint8_t>& v, size_t off, uint16_t val) {
+            v[off]     = static_cast<uint8_t>(val & 0xFFu);
+            v[off + 1] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+        };
+        auto writeU32 = [](std::vector<uint8_t>& v, size_t off, uint32_t val) {
+            v[off + 0] = static_cast<uint8_t>(val & 0xFFu);
+            v[off + 1] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+            v[off + 2] = static_cast<uint8_t>((val >> 16) & 0xFFu);
+            v[off + 3] = static_cast<uint8_t>((val >> 24) & 0xFFu);
+        };
+        auto readU32 = [](const std::vector<uint8_t>& v, size_t off) -> uint32_t {
+            return uint32_t{v[off]} | (uint32_t{v[off + 1]} << 8) |
+                   (uint32_t{v[off + 2]} << 16) | (uint32_t{v[off + 3]} << 24);
+        };
+
+        const size_t entry0Off = 4;
+        const size_t entry0Size = 96 + 12; // maxBytes=12 (4-byte aligned)
+        const size_t entry1Off = entry0Off + entry0Size;
+        const size_t entry1Size = 96 + 24;
+        std::vector<uint8_t> objBuf(entry1Off + entry1Size, 0);
+        writeU32(objBuf, 0, 2u); // NumberOfTypes = 2
+
+        const uint8_t eventUtf16[10] = { 'E',0,'v',0,'e',0,'n',0,'t',0 };
+        writeU16(objBuf, entry0Off + 0, 10);
+        writeU16(objBuf, entry0Off + 2, 12);
+        writeU32(objBuf, entry0Off + 8, 42u);  // TotalNumberOfObjects (must remain 42)
+        writeU32(objBuf, entry0Off + 12, 99u); // TotalNumberOfHandles (must remain 99)
+        std::memcpy(objBuf.data() + entry0Off + 96, eventUtf16, sizeof(eventUtf16));
+
+        const uint8_t dbgObjUtf16[22] = {
+            'D',0,'e',0,'b',0,'u',0,'g',0,'O',0,'b',0,'j',0,'e',0,'c',0,'t',0
+        };
+        writeU16(objBuf, entry1Off + 0, 22);
+        writeU16(objBuf, entry1Off + 2, 24);
+        writeU32(objBuf, entry1Off + 8, 1u);   // TotalNumberOfObjects -> 0
+        writeU32(objBuf, entry1Off + 12, 1u);  // TotalNumberOfHandles -> 0
+        writeU32(objBuf, entry1Off + 32, 3u);  // HighWaterNumberOfObjects -> 0
+        writeU32(objBuf, entry1Off + 36, 4u);  // HighWaterNumberOfHandles -> 0
+        std::memcpy(objBuf.data() + entry1Off + 96, dbgObjUtf16, sizeof(dbgObjUtf16));
+
+        assert(ScrubX86DebugObjectTypesBuffer(objBuf.data(), objBuf.size(), 3u) == 1u);
+        assert(readU32(objBuf, entry0Off + 8) == 42u && readU32(objBuf, entry0Off + 12) == 99u);
+        assert(readU32(objBuf, entry1Off + 8) == 0u && readU32(objBuf, entry1Off + 12) == 0u &&
+               readU32(objBuf, entry1Off + 32) == 0u && readU32(objBuf, entry1Off + 36) == 0u);
+
+        // Dual-mode PatchLauncherManifest: default debugger-free memoryWriteSpans + stored virtualRules for --dr.
+        PatchLauncherManifest dualIn;
+        dualIn.targetFileName = "protected_app.exe";
+        dualIn.targetIs64 = false;
+        dualIn.useMemoryWriteFallback = true;
+        dualIn.settleDelayMs = 1500;
+        dualIn.timeoutMs = 20000;
+        VirtualPatchRule rule32;
+        rule32.rva = 0x1234;
+        rule32.kind = VirtualPatchKind::RedirectRip;
+        rule32.targetRva = 0x1236;
+        rule32.origBytes = { 0x74, 0x10 };
+        dualIn.virtualRules.push_back(rule32);
+        dualIn.memoryWriteSpans.push_back({ 0x1234u, { 0x74, 0x10 }, { 0x90, 0x90 } });
+
+        std::vector<uint8_t> dualBytes;
+        std::string dualErr;
+        assert(SerializePatchLauncherManifest(dualIn, dualBytes, &dualErr));
+        PatchLauncherManifest dualOut;
+        assert(ParsePatchLauncherManifest(dualBytes, dualOut, &dualErr));
+        assert(dualOut.useMemoryWriteFallback &&
+               !dualOut.targetIs64 &&
+               dualOut.memoryWriteSpans.size() == 1u &&
+               dualOut.memoryWriteSpans[0].patchedBytes == std::vector<uint8_t>({ 0x90, 0x90 }) &&
+               dualOut.virtualRules.size() == 1u &&
+               dualOut.virtualRules[0].rva == 0x1234u);
+
+        const std::string stagedBatch = BuildPatchLauncherBatchScript(
+            "C:\\Tools\\DisasmStudio\\DisasmStudio.exe", "protected_app_patched.dspatch");
+        assert(stagedBatch.find("WinAppPatchHost.exe") != std::string::npos);
+        assert(stagedBatch.find("--run-patch-manifest") != std::string::npos);
+        assert(stagedBatch.find("protected_app_patched.dspatch") != std::string::npos);
+        assert(stagedBatch.find("-- %*") != std::string::npos);
+    }
+
     std::cout << "anti_debug_test: ok\n";
     return 0;
 }

@@ -2996,37 +2996,41 @@ bool App::savePatchLauncher(bool immediateMode) {
     }
 
     std::string drCompileErr;
-    if (!compileActiveVirtualPatchRules(manifest.virtualRules, drCompileErr)) {
-        // Fall back to untouched-disk runtime memory patch spans when > 4 spans or data bytes are patched.
-        std::vector<VirtualPatchInputRange> inputRanges;
-        for (const auto& p : proj.patches) {
-            bool enabled = true;
-            if (p.patchSetId) {
-                for (const auto& s : proj.patchSets)
-                    if (s.id == p.patchSetId) { enabled = s.enabled; break; }
-            }
-            if (!enabled) continue;
-            const size_t len = (std::max)(p.orig.size(), p.bytes.size());
-            if (len > 0) inputRanges.push_back({ p.address, static_cast<uint32_t>(len) });
+    const bool compiledVirtualRules = compileActiveVirtualPatchRules(manifest.virtualRules, drCompileErr);
+
+    std::vector<VirtualPatchInputRange> inputRanges;
+    for (const auto& p : proj.patches) {
+        bool enabled = true;
+        if (p.patchSetId) {
+            for (const auto& s : proj.patchSets)
+                if (s.id == p.patchSetId) { enabled = s.enabled; break; }
         }
-        manifest.memoryWriteSpans = BuildInstructionAlignedPatchSpans(
-            bin, activeBuilt.image, pristineBytes, inputRanges, ctx_.staticDisassembler());
-        if (manifest.memoryWriteSpans.empty()) {
-            PeRepackOptions probeOpt;
-            probeOpt.mode = PeRepackSourceMode::ActivePatched;
-            probeOpt.strategy = PeRepackStrategy::InPlaceChecksumRepair;
-            probeOpt.embedContext = false;
-            PeRepackResult probe = BuildRepackedUpxPe(activeBuilt.image, pristineBytes, probeOpt);
-            if (probe.ok) manifest.memoryWriteSpans = std::move(probe.mappedPatchSpans);
-        }
-        if (manifest.memoryWriteSpans.empty()) {
-            repackPopup_.error = drCompileErr.empty()
-                ? "No enabled byte patches exist in mapped sections to export."
-                : drCompileErr;
-            ui::Toast(ui::ToastKind::Error, repackPopup_.error);
-            return false;
-        }
+        if (!enabled) continue;
+        const size_t len = (std::max)(p.orig.size(), p.bytes.size());
+        if (len > 0) inputRanges.push_back({ p.address, static_cast<uint32_t>(len) });
+    }
+    manifest.memoryWriteSpans = BuildInstructionAlignedPatchSpans(
+        bin, activeBuilt.image, pristineBytes, inputRanges, ctx_.staticDisassembler());
+    if (manifest.memoryWriteSpans.empty()) {
+        PeRepackOptions probeOpt;
+        probeOpt.mode = PeRepackSourceMode::ActivePatched;
+        probeOpt.strategy = PeRepackStrategy::InPlaceChecksumRepair;
+        probeOpt.embedContext = false;
+        PeRepackResult probe = BuildRepackedUpxPe(activeBuilt.image, pristineBytes, probeOpt);
+        if (probe.ok) manifest.memoryWriteSpans = std::move(probe.mappedPatchSpans);
+    }
+
+    if (!manifest.memoryWriteSpans.empty() && (!immediateMode || !compiledVirtualRules)) {
+        // Default exported .cmd launchers to zero-debugger runtime patching so kernel
+        // DebugPort / DebugObject anti-debug probes see no debugger attached. Compiled
+        // virtualRules are still stored in the manifest for explicit `--dr` runs.
         manifest.useMemoryWriteFallback = true;
+    } else if (!compiledVirtualRules) {
+        repackPopup_.error = drCompileErr.empty()
+            ? "No enabled byte patches exist in mapped sections to export."
+            : drCompileErr;
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return false;
     }
 
     if (!usingPackedSibling) {
@@ -3148,7 +3152,7 @@ bool App::savePatchLauncher(bool immediateMode) {
                 : "Saved Patch Launcher (";
             note += std::to_string(patchCount);
             note += usedRamFallback
-                ? " runtime memory span(s); disk .exe stays untouched)."
+                ? " debugger-free runtime patch span(s); disk .exe stays untouched, pass --dr for hardware DR mode)."
                 : " zero-byte hardware DR rule(s); 0 bytes modified on disk or in RAM).";
             ui::Toast(ui::ToastKind::Success, note);
         });
@@ -5741,11 +5745,11 @@ bool App::launchUntouchedWithLivePatches() {
 
     std::string openErr;
     ProcessMemoryOpenOptions openOpts;
-    openOpts.requestWrite = true;
-    openOpts.allowReadOnlyFallback = false;
+    openOpts.requestWrite = false;
+    openOpts.allowReadOnlyFallback = true;
     if (!repackLivePatch_.session.open(childPid, openOpts, &openErr)) {
         repackPopup_.error = "Launched PID " + std::to_string(childPid) +
-            ", but ProcessMemorySession could not open write access: " + openErr;
+            ", but ProcessMemorySession could not open read access: " + openErr;
         ui::Toast(ui::ToastKind::Warn, repackPopup_.error);
         return false;
     }
@@ -6017,18 +6021,29 @@ void App::pollRepackLivePatch() {
 
     size_t appliedCount = 0;
     std::string writeErr;
-    for (const auto& sp : repackLivePatch_.spans) {
-        ProcessMemoryWriteOptions wo;
-        wo.allowProtectionChange = true;
-        const auto res = repackLivePatch_.session.write(
-            repackLivePatch_.identity, repackLivePatch_.moduleBase + sp.rva,
-            sp.patchedBytes.data(), sp.patchedBytes.size(), wo);
-        if (!res.ok()) {
-            writeErr = res.error;
-            break;
+    ProcessMemorySession writeSession;
+    ProcessMemoryOpenOptions writeOpenOpts;
+    writeOpenOpts.requestWrite = true;
+    writeOpenOpts.allowReadOnlyFallback = false;
+    if (!writeSession.open(repackLivePatch_.pid, writeOpenOpts, &writeErr)) {
+        if (writeErr.empty()) writeErr = "could not open write access to target process";
+    } else if (writeSession.snapshot().identity != repackLivePatch_.identity) {
+        writeErr = "target process identity changed before patch write";
+    } else {
+        for (const auto& sp : repackLivePatch_.spans) {
+            ProcessMemoryWriteOptions wo;
+            wo.allowProtectionChange = true;
+            const auto res = writeSession.write(
+                repackLivePatch_.identity, repackLivePatch_.moduleBase + sp.rva,
+                sp.patchedBytes.data(), sp.patchedBytes.size(), wo);
+            if (!res.ok()) {
+                writeErr = res.error;
+                break;
+            }
+            ++appliedCount;
         }
-        ++appliedCount;
     }
+    writeSession.close();
 
     repackLivePatch_.session.close();
     repackLivePatch_.active = false;
@@ -6176,7 +6191,7 @@ void App::renderRepackPopup() {
         (void)savePatchLauncher(false);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("Export a double-clickable .cmd + .dspatch launcher so you can run the patched app anytime from Explorer while keeping the original .exe 100%% untouched on disk.");
+        ImGui::SetTooltip("Export a double-clickable .cmd + .dspatch launcher that runs with zero debuggers attached (pass --dr for hardware DR mode) while keeping the original .exe 100%% untouched on disk.");
     ImGui::SameLine();
     if (ImGui::Button("Unpack via Passive Process Dump..."))
         openPassiveDumpForCurrentTarget();

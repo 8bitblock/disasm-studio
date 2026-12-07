@@ -958,6 +958,7 @@ private:
     bool   installAntiTrap(uint64_t va, AntiTrapKind kind, uint8_t instructionLength,
                            uint64_t ownerImageBase, uint64_t ownerImageSize);
     bool   handleAntiTrap(uint64_t va, uint32_t tid);
+    bool   handleAntiTrapDescriptor(uint64_t va, const AntiTrap& trap, uint32_t tid);
     bool   normalizeAntiDebugEnvironment(bool deferHeapUnavailableWarning = false,
                     const debugger_detail::HeapInventoryEvidence* heapInventory = nullptr,
                     bool allowHideBeingDebugged = true,
@@ -1502,6 +1503,7 @@ private:
     std::vector<std::string>                    antiDebugDiagEvents_;
     std::vector<uint64_t>                       coreNtdllSyscallVas_;
     std::vector<uint64_t>                       pendingNtdllSyscallDrs_;
+    std::unordered_map<uint64_t, AntiTrap>      wow64ByteCleanDrTraps_;
     std::vector<size_t>                         pendingVirtualPatchIndices_;
     uint64_t                                    lastPendingVirtualPatchCheckMs_ = 0;
     struct RetiredNtdllSyscallCooldown {
