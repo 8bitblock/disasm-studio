@@ -10,17 +10,53 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace ds {
 
+class BinaryFile;
+
 enum class RdtscInterception : uint8_t {
     Off,
     MainExecutable,
     AllExecutableImages,
 };
+
+enum class VirtualPatchKind : uint8_t {
+    RedirectRip = 0,       // Unconditional RIP = ImageBase + targetRva (NOPs, JMP rel8/rel32)
+    ConditionalRip,        // Jcc: if EvaluateX86Jcc(jccCondition, eflags) -> targetRva else fallthroughRva
+    WriteRaxAndAdvance,    // RAX/AL = immValue; RIP = ImageBase + targetRva (inline mov/xor + NOPs)
+    ReturnImm,             // [optional RAX/AL = immValue]; RIP = [RSP]; RSP += ptrSize + stackPopExtra
+};
+
+struct VirtualPatchRule {
+    uint32_t rva = 0;
+    VirtualPatchKind kind = VirtualPatchKind::RedirectRip;
+    uint32_t targetRva = 0;
+    uint32_t fallthroughRva = 0;
+    uint8_t jccCondition = 0;   // 0x0..0xF standard x86 condition code
+    uint8_t regIndex = 0;       // 0=RAX, 1=RCX, 2=RDX, 3=RBX, 5=RBP, 6=RSI, 7=RDI, 8..15=R8..R15
+    uint8_t regWidth = 8;       // 1 = low byte, 8 = full 32/64-bit GPR
+    bool writeRax = false;      // true when writing `immValue` to GPR `regIndex`
+    bool writeSetcc = false;    // true when writing EvaluateX86Jcc(setccCondition, rflags) to low byte of `regIndex`
+    uint8_t setccCondition = 0;
+    bool writeCarryFlag = false;
+    bool carryFlagValue = false;
+    uint16_t stackPopExtra = 0; // C2 imm16 extra stack pop bytes
+    uint64_t immValue = 0;
+    std::vector<uint8_t> origBytes;
+};
+
+bool EvaluateX86Jcc(uint8_t cc0to15, uint32_t eflags) noexcept;
+bool CompileVirtualPatchRule(uint32_t rva,
+                             std::span<const uint8_t> origBytes,
+                             std::span<const uint8_t> patchedBytes,
+                             bool is64,
+                             VirtualPatchRule& out,
+                             std::string* reasonOut = nullptr);
 
 // Every switch is deliberately false/off by default.  The policy is captured at
 // attach/launch time so a session cannot become half-concealed while it is running.
@@ -38,6 +74,7 @@ struct AntiDebugPolicy {
     bool byteCleanNtdllDrHooks = false;      // byte-clean DR0-DR3 traps on ntdll NtQueryInformationProcess/GetContext/SetThread/SystemInfo (0xCC-free)
     bool interceptDirectSyscalls = false;    // byte-clean NX-only page guard + DR0-DR3 promotion for direct x64 0F 05 syscalls
     std::vector<uint64_t> pinnedDirectSyscallRvas; // up to 3 main-image RVAs armed directly on DR0-DR3 (0 page faults, survives VirtualProtect)
+    std::vector<VirtualPatchRule> virtualPatchRules; // zero-byte DR0-DR3 CONTEXT-only virtual patches
     bool syntheticClock = false;             // NtQueryPerformanceCounter/SystemTime
     RdtscInterception rdtsc = RdtscInterception::Off;
 
@@ -314,6 +351,8 @@ struct AntiDebugSessionStats {
     uint64_t directSyscallsConcealed = 0;
     uint64_t exceptionContextsMasked = 0;
     uint64_t debugObjectQueriesScrubbed = 0;
+    uint64_t virtualPatchesArmed = 0;
+    uint64_t virtualPatchHits = 0;
     std::vector<DirectSyscallEventSummary> recentDirectSyscalls;
     std::vector<std::string> warnings;
     uint64_t warningsDropped = 0;       // distinct warnings rejected by the cap
@@ -326,5 +365,23 @@ bool AddAntiDebugWarning(AntiDebugSessionStats& stats, std::string warning,
 void RecordDirectSyscallEvent(AntiDebugSessionStats& stats,
                               DirectSyscallEventSummary event,
                               size_t cap = kDirectSyscallRecentEventCap);
+
+struct StaticAntiDebugFinding {
+    uint64_t va = 0;
+    bool hasVA = false;
+    std::string indicator;
+    std::string category;
+    std::string detail;
+    bool concealedByPolicy = false;
+    std::string mitigationNote;
+};
+
+// Bounded static scan of loaded binary imports and executable sections for
+// anti-debug APIs, PEB BeingDebugged/NtGlobalFlag reads, RDTSC/RDTSCP, and
+// direct x64 syscalls, evaluated against `policy`.
+std::vector<StaticAntiDebugFinding> ScanStaticAntiDebugFindings(
+    const BinaryFile& binary,
+    const AntiDebugPolicy& policy,
+    size_t maxFindings = 128);
 
 } // namespace ds

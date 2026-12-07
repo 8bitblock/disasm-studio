@@ -1,0 +1,532 @@
+#include "BinaryViewTab.h"
+#include "../Core/StartupRequirements.h"
+#include "../Ui/Theme.h"
+#include "../Ui/Fonts.h"
+#include "../Ui/Icons.h"
+#include "../Ui/Widgets.h"
+#include "imgui.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace ds {
+
+namespace {
+
+std::vector<uint8_t> reconstructPristineBytes(const BinaryFile& bin, const ProjectState& proj) {
+    // Avoid copying 80+ MB binary buffers on the UI thread when no patches exist:
+    // AnalyzeStartupRequirements treats an empty pristineBytes span as pristine.
+    if (bin.isMappedImage() || proj.patches.empty()) return {};
+    std::vector<uint8_t> pristine = bin.bytes();
+    for (const auto& p : proj.patches) {
+        if (p.orig.empty()) continue;
+        uint64_t off = 0;
+        if (bin.vaToOffset(p.address, off) && off <= pristine.size() &&
+            p.orig.size() <= pristine.size() - static_cast<size_t>(off)) {
+            std::memcpy(pristine.data() + static_cast<size_t>(off), p.orig.data(), p.orig.size());
+        }
+    }
+    return pristine;
+}
+
+const SwBreakpointInfo* findLiveBreakpoint(const DbgSnapshot& snap, uint64_t va) {
+    const auto it = std::find_if(snap.breakpoints.begin(), snap.breakpoints.end(),
+                                 [va](const SwBreakpointInfo& bp) { return bp.address == va; });
+    return it != snap.breakpoints.end() ? &(*it) : nullptr;
+}
+
+} // namespace
+
+const StartupRequirementsReport& BinaryViewTab::ensureStartupRequirements(AppContext& ctx) {
+    const BinaryFile& bin = ctx.staticBinary();
+    if (!bin.loaded()) {
+        prereqReport_ = {};
+        prereqOwner_ = {};
+        return prereqReport_;
+    }
+    const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
+    if (SameDocumentResultImage(prereqOwner_, curOwner) &&
+        prereqFunctionsGen_ == functionsGen_ &&
+        prereqImageRevision_ == bin.imageRevision()) {
+        return prereqReport_;
+    }
+
+    // Bound UI-side function-span marshalling to 128 prioritized candidates
+    // (AnalyzeStartupRequirements inspects at most 96 functions).
+    constexpr size_t kMaxPrerequisiteFunctions = 128;
+    std::vector<StartupFunctionSpan> funcSpans;
+    funcSpans.reserve(std::min<size_t>(functions_.size(), kMaxPrerequisiteFunctions));
+    const uint64_t entryVa = bin.hasEntryPoint() ? bin.entryPointVA() : 0;
+    if (entryVa) {
+        for (const auto& f : functions_) {
+            if (f.address == entryVa) {
+                const std::string custom = annName(ctx, f.address);
+                funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+                break;
+            }
+        }
+    }
+    for (const auto& f : functions_) {
+        if (funcSpans.size() >= kMaxPrerequisiteFunctions) break;
+        if (entryVa && f.address == entryVa) continue;
+        const std::string custom = annName(ctx, f.address);
+        funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+    }
+    std::vector<StartupStringRef> strRefs;
+    strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
+    for (size_t i = 0; i < strings_.size() && i < 2048; ++i) {
+        strRefs.push_back({ strings_[i].address, strings_[i].text });
+    }
+
+    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
+    prereqReport_ = AnalyzeStartupRequirements(
+        bin, ctx.staticDisassembler(), ctx.staticRuntimeMetadata().packer,
+        pristine, funcSpans, strRefs);
+    prereqOwner_ = curOwner;
+    prereqFunctionsGen_ = functionsGen_;
+    prereqImageRevision_ = bin.imageRevision();
+    prereqValidationDirty_ = true;
+    prereqSmoke_ = {};
+    return prereqReport_;
+}
+
+void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
+    const BinaryFile& bin = ctx.staticBinary();
+    if (!bin.loaded()) {
+        ui::EmptyState(DS_ICON_SEARCH, "No binary loaded",
+                       "Open an executable to analyze startup prerequisites, gates, and input constraints.");
+        return;
+    }
+
+    const float scale = theme::UiScale();
+    const StartupRequirementsReport& report = ensureStartupRequirements(ctx);
+    const auto& meta = ctx.staticRuntimeMetadata();
+    const auto& packer = meta.packer;
+    const bool validPe = !bin.isMappedImage() &&
+        (bin.format() == BinFormat::PE32 || bin.format() == BinFormat::PE32Plus);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * scale, 5.0f * scale));
+    ImGui::PushTextWrapPos(0.0f);
+
+    // Header bar
+    ui::PanelHeader("Startup Prerequisites, Gate Inspector & Input Validator", report.summary.c_str());
+    if (prerequisitesOpen_) {
+        if (ImGui::SmallButton("Back to Code View")) prerequisitesOpen_ = false;
+        ImGui::SameLine();
+    }
+    if (ImGui::SmallButton("Refresh Analysis")) {
+        prereqOwner_ = {};
+        prereqValidationDirty_ = true;
+        prereqSmoke_ = {};
+    }
+    if (validPe) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Repack & Continue Testing...")) ctx.requestedRepackPopup = true;
+    }
+    ImGui::Separator();
+
+    // Packed warning banner
+    if (packer.applicable && packer.verdict == PackerVerdict::Packed) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::panelHeader());
+        if (ImGui::BeginChild("##prereq_packed_banner", ImVec2(0, 0),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            ImGui::TextColored(theme::col::warn(), "Packed Executable Detected: %s", packer.summary.c_str());
+            ImGui::TextWrapped("%s", packer.routeAdvice.c_str());
+            if (validPe) {
+                if (ImGui::SmallButton("Static Packed-PE Recovery...")) ctx.requestedAutoUnpack = true;
+                ImGui::SameLine();
+                if (ctx.binaryLaunchable() && ImGui::SmallButton("Adaptive Unpack..."))
+                    ctx.requestedAdaptiveUnpack = true;
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    // Provenance strip (unpack / repack lineage)
+    if (meta.unpackProvenance.present || meta.repackProvenance.present) {
+        if (ImGui::BeginChild("##prereq_prov_strip", ImVec2(0, 0),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            if (meta.unpackProvenance.present) {
+                ImGui::TextColored(theme::col::good(), "Unpacked Provenance");
+                ImGui::TextWrapped("Recovered from: %s | Method: %s",
+                                   meta.unpackProvenance.sourcePath.c_str(),
+                                   meta.unpackProvenance.method.c_str());
+                if (meta.unpackProvenance.reconstructedOepVA) {
+                    char oepBtn[48];
+                    std::snprintf(oepBtn, sizeof(oepBtn), "Jump to OEP 0x%llX",
+                                  static_cast<unsigned long long>(meta.unpackProvenance.reconstructedOepVA));
+                    if (ImGui::SmallButton(oepBtn)) {
+                        prerequisitesOpen_ = false;
+                        mainView_ = 0;
+                        navigateTo(ImageVA{meta.unpackProvenance.reconstructedOepVA});
+                    }
+                }
+            }
+            if (meta.repackProvenance.present) {
+                ImGui::TextColored(meta.repackProvenance.warnings.empty() ? theme::col::accent() : theme::col::warn(),
+                                   "Repacked Provenance");
+                ImGui::TextWrapped("Parent: %s | Stub RVA 0x%08X -> OEP RVA 0x%08X | Patched bytes: %zu | Round-trip: %s",
+                                   meta.repackProvenance.parentUnpackedPath.c_str(),
+                                   meta.repackProvenance.stubEntryRva,
+                                   meta.repackProvenance.originalEntryRva,
+                                   meta.repackProvenance.appliedPatchBytes,
+                                   meta.repackProvenance.roundTripVerified ? "VERIFIED" : "unverified");
+                for (const auto& w : meta.repackProvenance.warnings) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, theme::col::warn());
+                    ImGui::Bullet();
+                    ImGui::TextWrapped("%s", w.c_str());
+                    ImGui::PopStyleColor();
+                }
+            }
+        }
+        ImGui::EndChild();
+    }
+
+    // 1. Discovered Startup Requirements table
+    ImGui::SeparatorText("Discovered Startup Prerequisites");
+    if (report.requirements.empty()) {
+        ImGui::TextDisabled("No explicit startup credential, date, license, or external environment checks detected.");
+    } else if (ui::BeginDataTable("##startup_reqs", 6,
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                                  ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 118.0f * scale);
+        ImGui::TableSetupColumn("Requirement & ABI", ImGuiTableColumnFlags_WidthStretch, 1.8f);
+        ImGui::TableSetupColumn("Expected Format", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+        ImGui::TableSetupColumn("Valid Example", ImGuiTableColumnFlags_WidthFixed, 145.0f * scale);
+        ImGui::TableSetupColumn("Gate State", ImGuiTableColumnFlags_WidthFixed, 125.0f * scale);
+        ImGui::TableSetupColumn("Navigate", ImGuiTableColumnFlags_WidthFixed, 120.0f * scale);
+        ImGui::TableHeadersRow();
+
+        for (size_t i = 0; i < report.requirements.size(); ++i) {
+            const auto& r = report.requirements[i];
+            ImGui::TableNextRow();
+            ImGui::PushID(static_cast<int>(i));
+
+            ImGui::TableSetColumnIndex(0);
+            ui::Badge(StartupReqKindName(r.kind),
+                      r.kind == StartupReqKind::PackedHidden ? theme::col::warn()
+                    : r.proven ? theme::col::good() : theme::col::accent());
+            ImGui::TextDisabled("%s (%.0f%%)", r.proven ? "Proven" : "Candidate", r.confidence * 100.0f);
+
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(r.title.c_str());
+            if (!r.parameterLocation.empty())
+                ImGui::TextDisabled("ABI: %s", r.parameterLocation.c_str());
+            ImGui::TextWrapped("%s", r.plainSummary.c_str());
+            if (ImGui::IsItemHovered() && !r.evidence.empty()) {
+                ImGui::BeginTooltip();
+                for (const auto& ev : r.evidence) ImGui::BulletText("%s", ev.c_str());
+                ImGui::EndTooltip();
+            }
+
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextWrapped("%s", r.expectedFormat.c_str());
+
+            ImGui::TableSetColumnIndex(3);
+            if (!r.validExample.empty()) {
+                ui::PushMono();
+                ImGui::TextUnformatted(r.validExample.c_str());
+                ui::PopMono();
+                if (r.kind == StartupReqKind::LoginName || r.kind == StartupReqKind::LoginDate ||
+                    r.kind == StartupReqKind::LicenseKey || r.kind == StartupReqKind::CommandLineArg) {
+                    if (ImGui::SmallButton("Use Example")) {
+                        if (r.kind == StartupReqKind::LoginName)
+                            std::snprintf(prereqLoginName_, sizeof(prereqLoginName_), "%s", r.validExample.c_str());
+                        else if (r.kind == StartupReqKind::LoginDate)
+                            std::snprintf(prereqLoginDate_, sizeof(prereqLoginDate_), "%s", r.validExample.c_str());
+                        else if (r.kind == StartupReqKind::LicenseKey)
+                            std::snprintf(prereqLicenseKey_, sizeof(prereqLicenseKey_), "%s", r.validExample.c_str());
+                        else if (r.kind == StartupReqKind::CommandLineArg)
+                            std::snprintf(prereqCmdArgs_, sizeof(prereqCmdArgs_), "%s", r.validExample.c_str());
+                        prereqValidationDirty_ = true;
+                    }
+                }
+            } else {
+                ImGui::TextDisabled("-");
+            }
+
+            ImGui::TableSetColumnIndex(4);
+            const ImVec4 gcol = r.gateMode == StartupGateMode::BypassedByPatch ? theme::col::good()
+                              : r.gateMode == StartupGateMode::InvertedByPatch || r.gateMode == StartupGateMode::ModifiedByPatch ? theme::col::warn()
+                              : r.gateMode == StartupGateMode::Enforced ? theme::col::accent()
+                              : theme::col::muted();
+            ui::Badge(StartupGateModeName(r.gateMode), gcol);
+
+            ImGui::TableSetColumnIndex(5);
+            if (r.hasCheckVA) {
+                if (ImGui::SmallButton("Check")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{r.checkVA});
+                }
+            }
+            if (r.hasGateVA) {
+                if (r.hasCheckVA) ImGui::SameLine();
+                if (ImGui::SmallButton("Gate")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{r.gateVA});
+                }
+            }
+            ImGui::PopID();
+        }
+        ui::EndDataTable();
+    }
+
+    // 2. Executable Gate State Inspector (pristine vs active patched bytes)
+    if (!report.gates.empty()) {
+        ImGui::SeparatorText("Executable Gate State Inspector (Pristine vs Active Bytes)");
+        if (ui::BeginDataTable("##startup_gates", 5,
+                               ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                               ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Gate VA", ImGuiTableColumnFlags_WidthFixed, 115.0f * scale);
+            ImGui::TableSetupColumn("Original Instruction", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGui::TableSetupColumn("Active Instruction", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 125.0f * scale);
+            ImGui::TableSetupColumn("Inspect", ImGuiTableColumnFlags_WidthFixed, 145.0f * scale);
+            ImGui::TableHeadersRow();
+
+            for (size_t i = 0; i < report.gates.size(); ++i) {
+                const auto& g = report.gates[i];
+                ImGui::TableNextRow();
+                ImGui::PushID(static_cast<int>(i));
+
+                ImGui::TableSetColumnIndex(0);
+                ui::PushMono();
+                ImGui::Text("0x%llX", static_cast<unsigned long long>(g.gateVA));
+                ui::PopMono();
+
+                ImGui::TableSetColumnIndex(1);
+                ui::PushMono();
+                ImGui::TextUnformatted(g.originalInsn.c_str());
+                ui::PopMono();
+
+                ImGui::TableSetColumnIndex(2);
+                ui::PushMono();
+                ImGui::TextColored(g.mode == StartupGateMode::Enforced ? theme::col::instructionText() : theme::col::warn(),
+                                   "%s", g.currentInsn.c_str());
+                ui::PopMono();
+
+                ImGui::TableSetColumnIndex(3);
+                ui::Badge(StartupGateModeName(g.mode),
+                          g.mode == StartupGateMode::BypassedByPatch ? theme::col::good()
+                        : g.mode == StartupGateMode::Enforced ? theme::col::accent()
+                        : theme::col::warn());
+                if (ImGui::IsItemHovered() && !g.plainImpact.empty())
+                    ImGui::SetTooltip("%s", g.plainImpact.c_str());
+
+                ImGui::TableSetColumnIndex(4);
+                if (ImGui::SmallButton("Assembly")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{g.gateVA});
+                }
+                if (ArchSupportsDecompiler(ctx.staticArch())) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Pseudo")) {
+                        prerequisitesOpen_ = false;
+                        navigateToStaticView(ImageVA{g.gateVA}, DocumentView::Pseudocode);
+                    }
+                }
+                ImGui::PopID();
+            }
+            ui::EndDataTable();
+        }
+    }
+
+    // 3. Interactive Candidate Input Validator & Static Gate Smoke Test
+    ImGui::SeparatorText("Interactive Candidate Input Validator & Static Gate Smoke Test");
+    bool edited = false;
+    ImGui::SetNextItemWidth(175.0f * scale);
+    edited |= ImGui::InputText("Login Name##pr_in", prereqLoginName_, sizeof(prereqLoginName_));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(135.0f * scale);
+    edited |= ImGui::InputText("Login Date##pr_in", prereqLoginDate_, sizeof(prereqLoginDate_));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(155.0f * scale);
+    edited |= ImGui::InputText("License Key##pr_in", prereqLicenseKey_, sizeof(prereqLicenseKey_));
+    ImGui::SetNextItemWidth(320.0f * scale);
+    edited |= ImGui::InputText("Command-Line Args##pr_in", prereqCmdArgs_, sizeof(prereqCmdArgs_));
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Fill Valid Examples")) {
+        for (const auto& r : report.requirements) {
+            if (r.validExample.empty()) continue;
+            if (r.kind == StartupReqKind::LoginName)
+                std::snprintf(prereqLoginName_, sizeof(prereqLoginName_), "%s", r.validExample.c_str());
+            else if (r.kind == StartupReqKind::LoginDate)
+                std::snprintf(prereqLoginDate_, sizeof(prereqLoginDate_), "%s", r.validExample.c_str());
+            else if (r.kind == StartupReqKind::LicenseKey)
+                std::snprintf(prereqLicenseKey_, sizeof(prereqLicenseKey_), "%s", r.validExample.c_str());
+            else if (r.kind == StartupReqKind::CommandLineArg)
+                std::snprintf(prereqCmdArgs_, sizeof(prereqCmdArgs_), "%s", r.validExample.c_str());
+        }
+        edited = true;
+    }
+    ImGui::SameLine();
+    const bool runSmoke = ImGui::SmallButton("Run Static Gate Smoke Test");
+
+    StartupCandidateInput cand;
+    cand.loginName = prereqLoginName_;
+    cand.loginDate = prereqLoginDate_;
+    cand.licenseKey = prereqLicenseKey_;
+    cand.commandLineArgs = prereqCmdArgs_;
+    if (edited || prereqValidationDirty_) {
+        prereqValidation_ = ValidateStartupCandidate(report, cand);
+        prereqValidationDirty_ = false;
+    }
+    if (runSmoke) {
+        std::vector<StartupFunctionSpan> funcSpans;
+        funcSpans.reserve(functions_.size());
+        for (const auto& f : functions_) funcSpans.push_back({ f.address, f.size, f.name });
+        std::vector<StartupStringRef> strRefs;
+        strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
+        for (size_t i = 0; i < strings_.size() && i < 2048; ++i)
+            strRefs.push_back({ strings_[i].address, strings_[i].text });
+        const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
+        prereqSmoke_ = SimulateStartupGateSmokeTest(
+            bin, ctx.staticDisassembler(), packer, pristine, cand, funcSpans, strRefs);
+    }
+
+    ImGui::TextColored(prereqValidation_.packedBlocked ? theme::col::warn()
+                     : prereqValidation_.allPassed ? theme::col::good() : theme::col::bad(),
+                       "%s", prereqValidation_.summary.c_str());
+    for (const auto& chk : prereqValidation_.checks) {
+        ImGui::Bullet();
+        ImGui::TextColored(chk.passed ? theme::col::good() : theme::col::bad(),
+                           "[%s] %s: %s",
+                           chk.bypassedByPatch ? "BYPASSED" : (chk.passed ? "PASS" : "FAIL"),
+                           chk.title.c_str(), chk.detail.c_str());
+    }
+    if (prereqSmoke_.ran) {
+        ImGui::Spacing();
+        ImGui::TextColored(prereqSmoke_.startupAllowed ? theme::col::good() : theme::col::warn(),
+                           "%s", prereqSmoke_.headline.c_str());
+        for (const auto& step : prereqSmoke_.traceSteps)
+            ImGui::TextDisabled("  %s", step.c_str());
+    }
+
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleVar();
+}
+
+void BinaryViewTab::renderBpGutterPopup(AppContext& ctx) {
+    if (!ImGui::BeginPopup("bp_gutter_ctx")) return;
+    const DbgSnapshot& snap = *frameSnap_;
+    const uint64_t va = bpGutterPopupVa_;
+    const bool live = bpGutterPopupLive_;
+    const bool hasBp = live
+        ? (findLiveBreakpoint(snap, va) != nullptr)
+        : (breakpoints_.count(va) != 0);
+    const bool disabled = !live && disabledBreakpoints_.count(va) != 0;
+
+    char hdr[64];
+    std::snprintf(hdr, sizeof(hdr), "%s Breakpoint @ 0x%llX",
+                  live ? "LIVE" : "FILE", static_cast<unsigned long long>(va));
+    ImGui::TextDisabled("%s", hdr);
+    ImGui::Separator();
+
+    if (!live) {
+        if (ImGui::MenuItem(hasBp ? "Remove breakpoint" : "Set breakpoint")) {
+            toggleBreakpoint(ctx, va);
+            ImGui::CloseCurrentPopup();
+        }
+        if (hasBp) {
+            if (ImGui::MenuItem(disabled ? "Enable (arm) breakpoint" : "Pause (disable) breakpoint")) {
+                setBreakpointEnabled(ctx, va, true, va, disabled);
+                ImGui::CloseCurrentPopup();
+            }
+            uint64_t runtimeVa = 0;
+            const bool canHw = staticBreakpointRuntimeVA(ctx, va, runtimeVa);
+            const HwBreakpointInfo* hw = nullptr;
+            if (canHw) {
+                for (const auto& h : snap.hwBreakpoints)
+                    if (h.address == runtimeVa) { hw = &h; break; }
+            }
+            if (ImGui::MenuItem(hw ? "Remove Hardware Execute BP (DR)" : "Arm Hardware Execute BP (DR0-DR3)",
+                                nullptr, hw != nullptr, canHw)) {
+                if (hw || acceptListingInstructionBoundary(ctx, va))
+                    submitHardwareBreakpointEdit(ctx, snap, hw, RuntimeVA{runtimeVa}, HwKind::Execute, 1, hw != nullptr);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::Separator();
+            ImGui::SetNextItemWidth(220.0f * theme::UiScale());
+            const bool enter = ImGui::InputTextWithHint("##bp_gutter_cond", "Condition (e.g. rax==0)",
+                                                        bpCondDraft_, sizeof(bpCondDraft_),
+                                                        ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SetNextItemWidth(100.0f * theme::UiScale());
+            ImGui::InputInt("Every N hits##bp_gutter_n", &bpEveryNDraft_, 1, 10);
+            bpEveryNDraft_ = std::clamp(bpEveryNDraft_, 1, 1000000);
+            if (ImGui::Button("Apply condition / hit rule") || enter) {
+                std::string err;
+                if (setFileBreakpointCondition(ctx, va, bpCondDraft_, false, nullptr, &err)) {
+                    (void)applyFileBreakpointEdit(ctx, SetDocumentBreakpointEveryN{ImageVA{va}, static_cast<uint32_t>(bpEveryNDraft_)},
+                                                  "breakpoint hit interval", nullptr, &err);
+                    bpGutterError_.clear();
+                    ImGui::CloseCurrentPopup();
+                } else {
+                    bpGutterError_ = err;
+                }
+            }
+            if (!bpGutterError_.empty())
+                ImGui::TextColored(theme::col::bad(), "%s", bpGutterError_.c_str());
+        }
+    } else {
+        const SwBreakpointInfo* info = findLiveBreakpoint(snap, va);
+        const HwBreakpointInfo* hw = nullptr;
+        for (const auto& h : snap.hwBreakpoints) if (h.address == va && !h.mappingRetired) { hw = &h; break; }
+        const bool preserveIntegrity = ctx.debug.antiDebugPolicy().preserveCodeIntegrity;
+        if (preserveIntegrity && !info) {
+            if (ImGui::MenuItem(hw ? "Remove live breakpoint (Stealth HW DR)" : "Set live breakpoint (Stealth HW DR)")) {
+                submitHardwareBreakpointEdit(ctx, snap, hw, RuntimeVA{va}, HwKind::Execute, 1, hw != nullptr);
+                ImGui::CloseCurrentPopup();
+            }
+        } else {
+            if (ImGui::MenuItem(info ? "Remove live breakpoint" : "Set live breakpoint")) {
+                if (info)
+                    submitSoftwareBreakpointEdit(ctx, snap, DebugSoftwareBreakpointRemove{info->id});
+                else
+                    createSoftwareBreakpoint(ctx, snap, RuntimeVA{va});
+                ImGui::CloseCurrentPopup();
+            }
+            if (info) {
+                if (ImGui::MenuItem(info->enabled ? "Pause live breakpoint" : "Enable live breakpoint")) {
+                    submitSoftwareBreakpointEdit(ctx, snap, DebugSoftwareBreakpointEnabled{info->id, !info->enabled});
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            if (ImGui::MenuItem(hw ? "Remove Hardware Execute BP (DR)" : "Arm Hardware Execute BP (DR0-DR3)",
+                                nullptr, hw != nullptr, snap.attached())) {
+                submitHardwareBreakpointEdit(ctx, snap, hw, RuntimeVA{va}, HwKind::Execute, 1, hw != nullptr);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+    }
+    ImGui::EndPopup();
+}
+
+void BinaryViewTab::renderFunctionAbiGuideSection(AppContext& ctx) {
+    if (cursorLive_ || !staticCursorValid_ || !ctx.staticBinary().loaded()) return;
+    const Func* fn = funcContaining(staticCursorVA_);
+    if (!fn) return;
+    const StartupRequirementsReport& reqRep = ensureStartupRequirements(ctx);
+    const std::string customName = annName(ctx, fn->address);
+    const PlainFunctionGuide guide = BuildPlainFunctionGuide(
+        ctx.staticBinary(), ctx.staticDisassembler(), fn->address, fn->size,
+        customName.empty() ? fn->name : customName,
+        customName.empty() && fn->guessed, &reqRep);
+
+    ImGui::Spacing();
+    ui::PaneHeading("Function ABI & Job Guide", guide.abiConvention.c_str());
+    ImGui::TextWrapped("%s", guide.jobSummary.c_str());
+    for (const auto& p : guide.parameters)
+        ImGui::BulletText("%s", p.c_str());
+    ImGui::TextDisabled("Return: %s", guide.returnContract.c_str());
+    for (const auto& c : guide.callerExpectations)
+        ImGui::TextColored(theme::col::accent(), "%s", c.c_str());
+    if (ImGui::SmallButton("Open Startup Prerequisites & Validator"))
+        prerequisitesOpen_ = true;
+}
+
+} // namespace ds

@@ -1,0 +1,119 @@
+#pragma once
+//
+// PeRepack.h
+// Pure Foundation PE32/PE32+ UPX-style container repacker and UPX1 stream
+// unpacker. Packages active (patched) or pristine PE executables into a
+// Windows-runnable UPX0/UPX1 container with a real x86/x64 decompression,
+// section-mapping, relocation, and IAT-resolution loader stub ending in a
+// standard UPX tail jump, verified by immediate byte-for-byte + Adler-32
+// round-trip recovery.
+//
+// Pure C++20: no Win32, filesystem, or UI dependencies.
+//
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace ds {
+
+enum class PeRepackSourceMode : uint8_t {
+    ActivePatched = 0,
+    PristineBaseline,
+};
+
+enum class PeRepackStrategy : uint8_t {
+    Auto = 0,               // InPlaceChecksumRepair for protector/.NET/DLL/overlay PEs, else UpxContainer
+    UpxContainer,           // Standalone UPX0/UPX1 container (.repacked.exe) with stamped PE CheckSum
+    InPlaceChecksumRepair,  // Direct byte-patched PE with recalculated OptionalHeader.CheckSum & cleaned cert header
+};
+
+struct PeRepackPatchSpan {
+    uint32_t rva = 0;
+    std::vector<uint8_t> origBytes;
+    std::vector<uint8_t> patchedBytes;
+};
+
+struct PeRepackContextItem {
+    uint64_t va = 0;
+    std::string text;
+};
+
+struct PeRepackEmbeddedContext {
+    std::string sourceName;
+    uint64_t sourceHash = 0;
+    std::vector<PeRepackContextItem> names;
+    std::vector<PeRepackContextItem> comments;
+    std::vector<PeRepackContextItem> bookmarks;
+    std::string notes;
+
+    bool empty() const noexcept {
+        return sourceName.empty() && sourceHash == 0 && names.empty() &&
+               comments.empty() && bookmarks.empty() && notes.empty();
+    }
+};
+
+struct PeRepackOptions {
+    PeRepackSourceMode mode = PeRepackSourceMode::ActivePatched;
+    PeRepackStrategy strategy = PeRepackStrategy::Auto;
+    std::optional<std::span<const uint8_t>> parentPackedPe;
+    PeRepackEmbeddedContext context;
+    bool embedContext = true;
+    bool sourceAlreadyPacked = false;
+    bool sourceHasResidualProtector = false;
+    bool sourceEntryUnverified = false;
+    std::string sourcePackerSummary;
+    bool stripInvalidatedAuthenticode = true;
+};
+
+struct PeRepackResult {
+    bool ok = false;
+    bool is64 = false;
+    bool roundTripVerified = false;
+    PeRepackStrategy strategyUsed = PeRepackStrategy::UpxContainer;
+    uint64_t imageBase = 0;
+    uint32_t originalEntryRva = 0;
+    uint32_t stubEntryRva = 0;
+    uint32_t tailJumpRva = 0;
+    uint32_t payloadSize = 0;
+    uint32_t payloadAdler32 = 0;
+    uint32_t peCheckSum = 0;
+    size_t packedSize = 0;
+    size_t appliedPatchByteCount = 0;
+    std::vector<PeRepackPatchSpan> mappedPatchSpans;
+    std::vector<uint8_t> packedPe;
+    std::vector<std::string> warnings;
+    std::vector<std::string> notes;
+    std::string error;
+};
+
+// Compute the standard Windows PE OptionalHeader.CheckSum (16-bit folding ones'-complement
+// sum skipping the 4-byte CheckSum field, plus total file byte length). Returns 0 if `peBytes`
+// does not have a valid PE32/PE32+ optional header CheckSum field.
+uint32_t ComputePeFileCheckSum(std::span<const uint8_t> peBytes, size_t* checkSumOffsetOut = nullptr);
+
+// Build a runnable UPX0/UPX1 PE32 or PE32+ container from `sourcePe` (or
+// `pristinePe` when options.mode == PristineBaseline) and immediately verify
+// exact byte-for-byte round-trip recovery.
+PeRepackResult BuildRepackedUpxPe(std::span<const uint8_t> sourcePe,
+                                  std::span<const uint8_t> pristinePe,
+                                  const PeRepackOptions& options = {});
+
+// Probe whether `file` carries a validated 0x55505831 ('UPX1') stream header
+// inside its UPX1 section.
+bool ProbeDsUpx1Stream(std::span<const uint8_t> file,
+                       uint32_t& payloadLenOut,
+                       uint32_t& adlerOut,
+                       size_t& streamFileOffsetOut,
+                       std::string* reason = nullptr);
+
+// Decode and structurally validate a 0x55505831 ('UPX1') stream container,
+// restoring the exact inner disk-layout PE and any embedded analyst context.
+bool UnpackDsUpx1Stream(std::span<const uint8_t> file,
+                        std::vector<uint8_t>& restoredPeOut,
+                        PeRepackEmbeddedContext* contextOut = nullptr,
+                        std::string* error = nullptr);
+
+} // namespace ds

@@ -549,6 +549,9 @@
     <ClInclude Include="src\Core\DebuggerThreadControl.h" />
     <ClInclude Include="src\Core\PeArtifactType.h" />
     <ClInclude Include="src\Core\PeEntryRecovery.h" />
+    <ClInclude Include="src\Core\PeRepack.h" />
     <ClInclude Include="src\Core\ReturnHistory.h" />
+    <ClInclude Include="src\Core\StartupRequirements.h" />
+    <ClInclude Include="src\Core\VerificationTargets.h" />
   </ItemGroup>
 </Project>

@@ -476,7 +476,9 @@ void CommunicationsTab::renderProcesses(AppContext& ctx) {
                     const auto cur = ctx.debug.antiDebugPolicy();
                     if (!cur.enabled() || cur.requiresNtdllHooks())
                         (void)ctx.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
-                    if (ValidateProcessSelection(p, status_) && ctx.debug.requestAttach(p.pid, p.creationTime)) status_.clear();
+                    if (ValidateProcessSelection(p, status_) &&
+                        ctx.debug.requestAttach(p.pid, p.creationTime, /*runFreely=*/true))
+                        status_.clear();
                 }
                 ui::ItemTooltip("Arm Protector-Safe Hide Debugger (freezes threads until BeingDebugged=0, bypasses patched DbgUiRemoteBreakin, masks DRs/syscalls) and attach.");
             }

@@ -103,6 +103,26 @@ struct DocumentRuntimeMetadata {
     // Load-time packer/protector triage of the pristine file image. Scored
     // hypotheses only; later patches do not refresh it.
     PackerReport      packer;
+    // Provenance carried across unpack / repack workflows (populated from
+    // project sidecar provenance lines or live workflow handoff).
+    struct UnpackProvenance {
+        bool        present = false;
+        std::string sourcePath;
+        uint64_t    sourceHash = 0;
+        std::string method;
+        uint64_t    reconstructedOepVA = 0;
+        size_t      carriedAnnotations = 0;
+    } unpackProvenance;
+    struct RepackProvenance {
+        bool        present = false;
+        std::string parentUnpackedPath;
+        uint64_t    parentHash = 0;
+        uint32_t    stubEntryRva = 0;
+        uint32_t    originalEntryRva = 0;
+        size_t      appliedPatchBytes = 0;
+        bool        roundTripVerified = false;
+        std::vector<std::string> warnings;
+    } repackProvenance;
 };
 
 enum class DocumentSaveState : uint8_t { Clean = 0, Dirty, Saving, Failed };

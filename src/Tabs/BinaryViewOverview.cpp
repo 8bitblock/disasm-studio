@@ -141,6 +141,36 @@ void BinaryViewTab::renderOverview(AppContext& ctx) {
     if (ImGui::Button("Inspect imports")) importsAction();
     wrapButton("Bookmarks");
     if (ImGui::Button("Bookmarks")) sideAction(3);
+    wrapButton("Startup Prerequisites");
+    if (ImGui::Button("Startup Prerequisites")) {
+        prerequisitesOpen_ = true;
+        behaviorGuideOpen_ = false;
+    }
+    const bool canRepackOverview = !binary.isMappedImage() &&
+        (binary.format() == BinFormat::PE32 || binary.format() == BinFormat::PE32Plus);
+    if (canRepackOverview) {
+        wrapButton("Repack & Test...");
+        if (ImGui::Button("Repack & Test...")) ctx.requestedRepackPopup = true;
+    }
+    {
+        const StartupRequirementsReport& reqs = ensureStartupRequirements(ctx);
+        const auto& meta = ctx.staticRuntimeMetadata();
+        if (reqs.applicable && (!reqs.requirements.empty() || meta.unpackProvenance.present || meta.repackProvenance.present)) {
+            ImGui::TextDisabled("Startup checks: %s", reqs.summary.c_str());
+            if (meta.unpackProvenance.present)
+                ImGui::TextColored(theme::col::good(), "Unpacked from: %s", meta.unpackProvenance.sourcePath.c_str());
+            if (meta.repackProvenance.present) {
+                ImGui::TextColored(meta.repackProvenance.warnings.empty() ? theme::col::accent() : theme::col::warn(),
+                                   "Repacked from: %s (%zu patched byte(s), round-trip %s, %zu warning(s))",
+                                   meta.repackProvenance.parentUnpackedPath.c_str(),
+                                   meta.repackProvenance.appliedPatchBytes,
+                                   meta.repackProvenance.roundTripVerified ? "verified" : "unverified",
+                                   meta.repackProvenance.warnings.size());
+                for (const auto& w : meta.repackProvenance.warnings)
+                    ImGui::TextColored(theme::col::warn(), "  ! %s", w.c_str());
+            }
+        }
+    }
     ImGui::TextDisabled("Ctrl+K searches across the investigation. X on an instruction opens references.");
 
     if (ImGui::CollapsingHeader("Choose an investigation goal", ImGuiTreeNodeFlags_DefaultOpen)) {

@@ -1198,6 +1198,36 @@ private:
     bool behaviorGuideOpen_ = false;
     bool behaviorGuideFocus_ = false;
     char behaviorGuideQuery_[96]{};
+
+    // Startup prerequisites, pristine-vs-patched gate inspector, candidate validator,
+    // and inline Column 0 right-click breakpoint popover.
+    bool prerequisitesOpen_ = false;
+    bool showBpBadges_ = false;
+    bool bpGutterPopupOpen_ = false;
+    uint64_t bpGutterPopupVa_ = 0;
+    bool bpGutterPopupLive_ = false;
+    char bpCondDraft_[256] = {};
+    int bpEveryNDraft_ = 1;
+    std::string bpGutterError_;
+
+    DocumentResultIdentity prereqOwner_;
+    uint64_t prereqFunctionsGen_ = ~0ull;
+    uint64_t prereqImageRevision_ = ~0ull;
+    StartupRequirementsReport prereqReport_;
+    char prereqLoginName_[128] = "Alice";
+    char prereqLoginDate_[64]  = "2026-01-15";
+    char prereqLicenseKey_[128] = "DS-2026-OK";
+    char prereqCmdArgs_[256]   = "";
+    StartupValidationResult prereqValidation_;
+    StartupSmokeTestResult prereqSmoke_;
+    bool prereqValidationDirty_ = true;
+
+    std::vector<std::string> decompPythonSplitLines_;
+
+    const StartupRequirementsReport& ensureStartupRequirements(AppContext& ctx);
+    void renderPrerequisites(AppContext& ctx);
+    void renderBpGutterPopup(AppContext& ctx);
+    void renderFunctionAbiGuideSection(AppContext& ctx);
     std::string behaviorGuideCachedQuery_;
     uint64_t behaviorGuideDigest_ = ~0ull;
     uint64_t behaviorGuideImage_ = ~0ull;

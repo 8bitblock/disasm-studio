@@ -685,6 +685,12 @@ static bool hasBreakpoint(const DbgSnapshot& snap, uint64_t a) {
                         [a](const SwBreakpointInfo& bp) { return bp.address == a; }) != snap.breakpoints.end();
 }
 
+static const HwBreakpointInfo* findHardwareBreakpointAt(const DbgSnapshot& snap, uint64_t a) {
+    const auto it = std::find_if(snap.hwBreakpoints.begin(), snap.hwBreakpoints.end(),
+                                 [a](const HwBreakpointInfo& hw) { return hw.address == a && !hw.mappingRetired; });
+    return it != snap.hwBreakpoints.end() ? &(*it) : nullptr;
+}
+
 static uint64_t debugModuleSignature(const DbgSnapshot& snap) {
     uint64_t sig = (uint64_t)snap.modules.size() * 0x9E3779B97F4A7C15ull;
     const size_t count = std::min<size_t>(snap.modules.size(), 4096);
@@ -1499,6 +1505,8 @@ void BinaryViewTab::renderListingToolbar(AppContext& ctx, bool live) {
             : "Stored values from FILE bytes at direct memory operands. Hover for numeric interpretations.");
         ImGui::MenuItem("Arrows", nullptr, &showJumpArrows_);
         ui::ItemTooltip("Branch arrows in the flow gutter.");
+        ImGui::MenuItem("Breakpoint status badges", nullptr, &showBpBadges_);
+        ui::ItemTooltip("Show compact inline [ARMED]/[HW]/[COND]/[PAUSED]/[SAVED] status badges next to mnemonics.");
         ImGui::EndPopup();
     }
     nextToolbarItem("More");
@@ -1521,6 +1529,18 @@ void BinaryViewTab::renderListingToolbar(AppContext& ctx, bool live) {
             if (ImGui::MenuItem("Rebuild listing")) {
                 listingTopology_.advanceLayout();
                 listingTopology_.invalidateBuild();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Startup Prerequisites & Validator")) {
+                prerequisitesOpen_ = true;
+                behaviorGuideOpen_ = false;
+            }
+            const bool canRepackPe = ctx.staticBinary().loaded() && !ctx.staticBinary().isMappedImage() &&
+                (ctx.staticBinary().format() == BinFormat::PE32 || ctx.staticBinary().format() == BinFormat::PE32Plus);
+            if (ImGui::MenuItem("Repack & Continue Testing...", "Ctrl+Shift+R", false, canRepackPe))
+                ctx.requestedRepackPopup = true;
+            if (ctx.staticRuntimeMetadata().packer.verdict == PackerVerdict::Packed && canRepackPe) {
+                if (ImGui::MenuItem("Auto Unpack...")) ctx.requestedAutoUnpack = true;
             }
             ImGui::Separator();
             ImGui::TextDisabled("%.1f MiB code / %zu functions",
@@ -7685,6 +7705,11 @@ void BinaryViewTab::renderGameContextTab(AppContext& ctx) {
             }
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("Prerequisites", nullptr,
+                                subFlags(TriageWorkspaceView::Prerequisites))) {
+            renderPrerequisites(ctx);
+            ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
     }
     ImGui::EndTabItem();
@@ -8255,6 +8280,16 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
     if (ImGui::Selectable(bp ? "*" : " ", false, ImGuiSelectableFlags_None, ImVec2(0, 0))) {
         toggleBreakpoint(ctx, in.address);
     }
+    if (!gmlInstruction && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+        bpGutterPopupVa_ = in.address;
+        bpGutterPopupLive_ = false;
+        const auto cit = condBuf_.find(in.address);
+        std::snprintf(bpCondDraft_, sizeof(bpCondDraft_), "%s", cit != condBuf_.end() ? cit->second.c_str() : "");
+        const auto eit = everyNBuf_.find(in.address);
+        bpEveryNDraft_ = (eit != everyNBuf_.end() && eit->second > 0) ? static_cast<int>(eit->second) : 1;
+        bpGutterError_.clear();
+        bpGutterPopupOpen_ = true;
+    }
     ImGui::EndDisabled();
     const SwBreakpointInfo* gutterInfo = canArmStaticBp ? breakpointInfo(snap, runtimeBpVA) : nullptr;
     drawBreakpointGutter(bp, gutterInfo && gutterInfo->armed && gutterInfo->error.empty(),
@@ -8613,6 +8648,16 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
                 : in.isBranch ? theme::col::branchText()
                               : theme::col::instructionText();
     ImGui::BeginGroup();
+    if (showBpBadges_ && (bp || hwbp)) {
+        const bool pausedBp = bp && disabledBreakpoints_.count(in.address) != 0;
+        const bool condBp = bp && condBuf_.count(in.address) && !condBuf_[in.address].empty();
+        const bool armedBp = bp && gutterInfo && gutterInfo->armed && gutterInfo->error.empty();
+        const char* badgeTxt = hwbp ? "[HW]" : pausedBp ? "[PAUSED]" : condBp ? "[COND]" : armedBp ? "[ARMED]" : "[SAVED]";
+        const ImVec4 badgeCol = hwbp ? theme::col::accent() : pausedBp ? theme::col::muted()
+                              : condBp ? theme::col::warn() : armedBp ? theme::col::bad() : theme::col::secondaryText();
+        ImGui::TextColored(badgeCol, "%s ", badgeTxt);
+        ImGui::SameLine(0, 0);
+    }
     {
         const std::string opcode = readableGml ? gmlText.operation : instructionOpcodeText(in);
         ImVec2 cp = ImGui::GetCursorScreenPos();
@@ -13547,16 +13592,34 @@ void BinaryViewTab::toggleBreakpoint(AppContext& ctx, uint64_t va) {
     // through the verified module translation below.
     if (mainView_ == 4) {
         if (!frameSnap_ || !frameSnap_->attached()) return;
-        if(const auto* captured=breakpointInfo(*frameSnap_,va))
+        if(const auto* captured=breakpointInfo(*frameSnap_,va)) {
             submitSoftwareBreakpointEdit(ctx,*frameSnap_,DebugSoftwareBreakpointRemove{captured->id});
-        else createSoftwareBreakpoint(ctx,*frameSnap_,RuntimeVA{va});
+        } else if (ctx.debug.antiDebugPolicy().preserveCodeIntegrity) {
+            if (const auto* hw = findHardwareBreakpointAt(*frameSnap_, va)) {
+                submitHardwareBreakpointEdit(ctx, *frameSnap_, hw, RuntimeVA{va}, hw->kind, hw->size, true);
+            } else if (submitHardwareBreakpointEdit(ctx, *frameSnap_, nullptr, RuntimeVA{va}, HwKind::Execute, 1, false)) {
+                ui::Toast(ui::ToastKind::Info,
+                    "Armed byte-clean Hardware Execute BP (DR0-DR3) to avoid 0xCC anti-tamper crashes.");
+            }
+        } else {
+            createSoftwareBreakpoint(ctx,*frameSnap_,RuntimeVA{va});
+        }
         return;
     }
 
     if (!hasBreakpoint(breakpoints_, va) && !acceptListingInstructionBoundary(ctx, va)) return;
-    if (hasBreakpoint(breakpoints_, va))
+    if (hasBreakpoint(breakpoints_, va)) {
+        if (frameSnap_ && frameSnap_->attached() && ctx.debug.antiDebugPolicy().preserveCodeIntegrity) {
+            uint64_t runtimeVA = 0;
+            if (staticBreakpointRuntimeVA(ctx, va, runtimeVA)) {
+                if (const auto* hw = findHardwareBreakpointAt(*frameSnap_, runtimeVA))
+                    submitHardwareBreakpointEdit(ctx, *frameSnap_, hw, RuntimeVA{runtimeVA}, hw->kind, hw->size, true);
+            }
+        }
         applyFileBreakpointEdit(ctx, RemoveDocumentBreakpoint{ImageVA{va}}, "remove breakpoint intent");
-    else addFileBreakpointIntents(ctx, std::span<const uint64_t>(&va, 1));
+    } else {
+        addFileBreakpointIntents(ctx, std::span<const uint64_t>(&va, 1));
+    }
 }
 
 bool BinaryViewTab::setBreakpointEnabled(AppContext& ctx, uint64_t projectKey, bool file,
@@ -13669,6 +13732,12 @@ const char* BinaryViewTab::staticBreakpointStatus(AppContext& ctx, uint64_t file
         }
         return "armed";
     }
+    if (ctx.debug.antiDebugPolicy().preserveCodeIntegrity) {
+        if (findHardwareBreakpointAt(*frameSnap_, runtimeVA)) {
+            detail = "Byte-clean Hardware Execute BP (DR0-DR3) armed (Protector-Safe mode avoids 0xCC patches).";
+            return "armed (HW execute)";
+        }
+    }
     if (const auto condition = condBuf_.find(fileVA); condition != condBuf_.end()) {
         std::string error;
         if (!ValidateBreakpointCondition(condition->second, &error)) {
@@ -13729,6 +13798,8 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
         if (runtimeImage) { mix(runtimeBase); mix(runtimeSize); }
         // Presence/installation changes acknowledge asynchronous commands. Hit
         // counts and conditions intentionally do not restart validation sweeps.
+        const bool preserveIntegrity = ctx.debug.antiDebugPolicy().preserveCodeIntegrity;
+        mix(preserveIntegrity);
         if (attached) {
             mix(frameSnap_->breakpoints.size());
             const size_t count = std::min(frameSnap_->breakpoints.size(), kListingInstructionRecordCap);
@@ -13738,6 +13809,13 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
                 mix(bp.armed);
                 mix(bp.enabled);
                 mix(!bp.error.empty());
+            }
+            if (preserveIntegrity) {
+                mix(frameSnap_->hwBreakpoints.size());
+                for (const auto& hw : frameSnap_->hwBreakpoints) {
+                    mix(hw.address);
+                    mix(hw.mappingRetired);
+                }
             }
         }
         return result;
@@ -13872,8 +13950,40 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
         const std::string text = condition != condBuf_.end() ? condition->second : std::string();
         if (!ValidateBreakpointCondition(text, &attempt.error)) continue;
         const auto every=everyNBuf_.find(fileVA);
+        const uint32_t everyVal = every==everyNBuf_.end()?0:every->second;
+        if (ctx.debug.antiDebugPolicy().preserveCodeIntegrity) {
+            // Protector-Safe mode: never write 0xCC into target code (prevents CRC
+            // __fastfail 0xC0000409 and ThreadHideFromDebugger crashes). Route up to
+            // 3 unconditional FILE breakpoints to byte-clean DR0-DR3 execute slots.
+            if (disabledBreakpoints_.contains(fileVA)) continue;
+            if (findHardwareBreakpointAt(*frameSnap_, runtimeVA)) {
+                attempt.queued = false;
+                attempt.error.clear();
+                staticBreakpointExplicitAdds_.erase(fileVA);
+                continue;
+            }
+            if (!text.empty() || everyVal > 1) {
+                attempt.error = "Held in Protector-Safe mode: conditional/hit-interval 0xCC breakpoints are suppressed to preserve code integrity.";
+                continue;
+            }
+            if (frameSnap_->hwBreakpoints.size() >= 3) {
+                attempt.error = "Held in Protector-Safe mode: 3 byte-clean HW execute BPs are already active (1 DR slot reserved for ntdll concealment).";
+                continue;
+            }
+            const auto hwAdmitted = submitHardwareBreakpointEdit(
+                ctx, *frameSnap_, nullptr, RuntimeVA{runtimeVA}, HwKind::Execute, 1, false);
+            if (!hwAdmitted) {
+                attempt.error = "Protector-Safe HW execute breakpoint could not be queued yet; retry when paused/running.";
+                continue;
+            }
+            attempt.queued = false;
+            attempt.error.clear();
+            staticBreakpointExplicitAdds_.erase(fileVA);
+            staticBreakpointRetryPending_ = true;
+            continue;
+        }
         const auto admitted=createSoftwareBreakpoint(ctx,*frameSnap_,RuntimeVA{runtimeVA},text,
-            every==everyNBuf_.end()?0:every->second,!disabledBreakpoints_.contains(fileVA));
+            everyVal,!disabledBreakpoints_.contains(fileVA));
         if (!admitted) {
             attempt.error = "The debugger rejected the breakpoint request; the target session may have changed.";
             continue;
@@ -14138,22 +14248,40 @@ void BinaryViewTab::renderLiveListingRows(AppContext& ctx,const DbgSnapshot& sna
             // col 0: runtime breakpoints are owned only by this debugger session.
             ImGui::TableSetColumnIndex(0);
             bool bp = hasBreakpoint(snap, in.address);
+            const HwBreakpointInfo* stealthHw = ctx.debug.antiDebugPolicy().preserveCodeIntegrity
+                ? findHardwareBreakpointAt(snap, in.address) : nullptr;
+            const bool anyGutterBp = bp || stealthHw != nullptr;
             const SwBreakpointInfo* gutterInfo = breakpointInfo(snap, in.address);
             ImVec4 gutterText = gutterInfo && !gutterInfo->enabled ? theme::col::muted() : theme::col::bad();
             gutterText.w = 0.0f; // The arming ring owns the gutter presentation.
             ImGui::PushStyleColor(ImGuiCol_Text, gutterText);
-            if (ImGui::Selectable(bp ? "*" : " ", false, ImGuiSelectableFlags_None, ImVec2(0, 0))) {
+            if (ImGui::Selectable(anyGutterBp ? "*" : " ", false, ImGuiSelectableFlags_None, ImVec2(0, 0))) {
                 if (bp) {
                     if(const auto* captured=breakpointInfo(snap,in.address))
                         submitSoftwareBreakpointEdit(ctx,snap,DebugSoftwareBreakpointRemove{captured->id});
+                } else if (stealthHw) {
+                    submitHardwareBreakpointEdit(ctx, snap, stealthHw, RuntimeVA{in.address}, stealthHw->kind, stealthHw->size, true);
+                } else if (ctx.debug.antiDebugPolicy().preserveCodeIntegrity) {
+                    if (submitHardwareBreakpointEdit(ctx, snap, nullptr, RuntimeVA{in.address}, HwKind::Execute, 1, false))
+                        ui::Toast(ui::ToastKind::Info,
+                            "Armed byte-clean Hardware Execute BP (DR0-DR3) to avoid 0xCC anti-tamper crashes.");
                 } else {
                     createSoftwareBreakpoint(ctx,snap,RuntimeVA{in.address});
                 }
             }
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                bpGutterPopupVa_ = in.address;
+                bpGutterPopupLive_ = true;
+                bpCondDraft_[0] = '\0';
+                bpEveryNDraft_ = 1;
+                bpGutterError_.clear();
+                bpGutterPopupOpen_ = true;
+            }
             ImGui::PopStyleColor();
 
-            drawBreakpointGutter(bp, gutterInfo && gutterInfo->armed && gutterInfo->error.empty(),
-                                      !gutterInfo || gutterInfo->enabled);
+            drawBreakpointGutter(anyGutterBp,
+                                 (gutterInfo && gutterInfo->armed && gutterInfo->error.empty()) || stealthHw != nullptr,
+                                 !gutterInfo || gutterInfo->enabled);
             if (gutterInfo && !gutterInfo->enabled && ImGui::IsItemHovered())
                 ImGui::SetTooltip("Disabled breakpoint. Enable it in the Breakpoints drawer to stop here again.");
 
@@ -20281,9 +20409,9 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     ImGui::TextDisabled("Pseudocode");
     ui::SameLineIfFits(110.0f * theme::UiScale());
     {   // Output language. The LRU holds pseudo-C; Python is translated on display.
-        ImGui::SetNextItemWidth(110.0f * theme::UiScale());
-        const char* kLangs[] = { "Pseudo-C", "Python" };
-        if (ImGui::Combo("##declang", &pseudoLang_, kLangs, 2)) {
+        ImGui::SetNextItemWidth(160.0f * theme::UiScale());
+        const char* kLangs[] = { "Pseudo-C", "Python", "Pseudo-C + Python Split" };
+        if (ImGui::Combo("##declang", &pseudoLang_, kLangs, 3)) {
             publishStaticDecompileDisplay();
         }
     }
@@ -20292,7 +20420,7 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     renderDecompileGuidedControls(ctx);
     renderBeautifyControl();
     renderPseudocodeEvidenceControl();
-    if (pseudoLang_ == 1) renderPythonApproximationBadge();
+    if (pseudoLang_ == 1 || pseudoLang_ == 2) renderPythonApproximationBadge();
     ImGui::SameLine();
     if (ImGui::SmallButton("Refresh")) {
         retireStaticDecompilation();
@@ -20332,14 +20460,41 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     // splitter choice. Only an actual drag commits a new width.
     float visibleSplitWidth = std::clamp(decompSplitW_, minPane, maxLeft);
 
-    // ----- LEFT pane: the decompiled pseudo lines (clipper, click to navigate) -----
+    // ----- LEFT pane: the decompiled pseudo lines (or Pseudo-C + Python side-by-side split) -----
     ui::PushMono();
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
-    ImGui::BeginChild("##decleft", ImVec2(visibleSplitWidth, 0), ImGuiChildFlags_Borders,
-                      ImGuiWindowFlags_HorizontalScrollbar);
-    ImGui::PopStyleColor();
-    renderDecompileSource(ctx, true);
-    ImGui::EndChild();
+    if (pseudoLang_ == 2) {
+        const float halfW = std::max(1.0f, (visibleSplitWidth - 4.0f * kS) * 0.5f);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
+        ImGui::BeginChild("##decomp_split_c", ImVec2(halfW, 0), ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_HorizontalScrollbar);
+        ImGui::PopStyleColor();
+        ImGui::TextDisabled("Pseudo-C");
+        ImGui::Separator();
+        renderDecompileSource(ctx, true);
+        ImGui::EndChild();
+        ImGui::SameLine(0, 4.0f * kS);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
+        ImGui::BeginChild("##decomp_split_py", ImVec2(halfW, 0), ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_HorizontalScrollbar);
+        ImGui::PopStyleColor();
+        ImGui::TextDisabled("Python-like (display translation)");
+        ImGui::Separator();
+        ImGuiListClipper pyClip;
+        pyClip.Begin(static_cast<int>(decompPythonSplitLines_.size()));
+        while (pyClip.Step()) {
+            for (int r = pyClip.DisplayStart; r < pyClip.DisplayEnd; ++r) {
+                ImGui::TextUnformatted(decompPythonSplitLines_[static_cast<size_t>(r)].c_str());
+            }
+        }
+        ImGui::EndChild();
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
+        ImGui::BeginChild("##decleft", ImVec2(visibleSplitWidth, 0), ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_HorizontalScrollbar);
+        ImGui::PopStyleColor();
+        renderDecompileSource(ctx, true);
+        ImGui::EndChild();
+    }
     ui::PopMono();
 
     ds::ui::VSplitter("##dec_split", &visibleSplitWidth, minPane, minPane, splitWidth);
@@ -20361,9 +20516,21 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
 // (DecompileToPython preserves the per-line VA map), so switching languages is
 // instant and never re-decompiles.
 void BinaryViewTab::applyDecompLang(const DecompResult& c) {
-    auto display = pseudoLang_ == 1 ? DecompileToPython(c, {pseudoEvidence_}) : c;
+    const bool pythonOnly = pseudoLang_ == 1;
+    auto display = pythonOnly ? DecompileToPython(c, {pseudoEvidence_}) : c;
     display = formatDecompPresentation(std::move(display), pseudoBeautify_,
-        pseudoLang_ == 1 ? CodeFormatLanguage::Python : CodeFormatLanguage::PseudoC, &decompFormatDiagnostic_);
+        pythonOnly ? CodeFormatLanguage::Python : CodeFormatLanguage::PseudoC, &decompFormatDiagnostic_);
+    decompPythonSplitLines_.clear();
+    if (pseudoLang_ == 2) {
+        auto py = DecompileToPython(c, {pseudoEvidence_});
+        py = formatDecompPresentation(std::move(py), pseudoBeautify_, CodeFormatLanguage::Python, nullptr);
+        std::istringstream ss(py.text);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            decompPythonSplitLines_.push_back(std::move(line));
+        }
+    }
     setDecompContent(std::move(display));
 }
 
@@ -24887,8 +25054,13 @@ void BinaryViewTab::addBreakpointAtCursor(AppContext& ctx) {
     if (!cursorValid_) return;
     if (cursorLive_) {
         if (!frameSnap_ || !frameSnap_->attached() || hasBreakpoint(*frameSnap_, cursorVA_)) return;
-        if (!createSoftwareBreakpoint(ctx,*frameSnap_,RuntimeVA{cursorVA_}))
+        if (ctx.debug.antiDebugPolicy().preserveCodeIntegrity) {
+            if (findHardwareBreakpointAt(*frameSnap_, cursorVA_)) return;
+            if (!submitHardwareBreakpointEdit(ctx, *frameSnap_, nullptr, RuntimeVA{cursorVA_}, HwKind::Execute, 1, false))
+                ui::Toast(ui::ToastKind::Warn, "Hardware breakpoint request refused: check available DR0-DR3 slots.");
+        } else if (!createSoftwareBreakpoint(ctx,*frameSnap_,RuntimeVA{cursorVA_})) {
             ui::Toast(ui::ToastKind::Warn, "Breakpoint request refused: the current debugger session could not accept this address.");
+        }
     } else if (ctx.staticArch() == Arch::GML) {
         if (!hasGmlBreakpoint(ctx, cursorVA_)) toggleGmlBreakpoint(ctx, cursorVA_);
     } else if (!breakpoints_.count(cursorVA_) && acceptListingInstructionBoundary(ctx, cursorVA_)) {
@@ -26947,6 +27119,7 @@ void BinaryViewTab::renderEvidenceInspectorContent(AppContext& ctx, bool popup) 
             if (popup) ImGui::CloseCurrentPopup();
         }
         ImGui::TextWrapped("String references, branch outcomes, and permission evidence remain separate conclusions.");
+        renderFunctionAbiGuideSection(ctx);
     }
 }
 
@@ -28182,9 +28355,20 @@ void BinaryViewTab::render(AppContext& ctx) {
     renderWorkflowContext(ctx, true);
     ImGui::SetCursorScreenPos(ImVec2(afterRepresentationRail.x,
         std::max(afterRepresentationRail.y, hdr.y + 31.0f * kS)));
+    if (ctx.requestedStartupPrerequisites) {
+        ctx.requestedStartupPrerequisites = false;
+        prerequisitesOpen_ = true;
+        behaviorGuideOpen_ = false;
+    }
+    if (bpGutterPopupOpen_) {
+        bpGutterPopupOpen_ = false;
+        ImGui::OpenPopup("bp_gutter_ctx");
+    }
+    renderBpGutterPopup(ctx);
     const bool representationChanged = csel != cactive && cen[csel];
     if (representationChanged) {
         behaviorGuideOpen_ = false;
+        prerequisitesOpen_ = false;
         selectRepresentation(ctx, kCodeId[csel]);
     }
     if (mainView_ == 4) restoreLiveCursor(snap);
@@ -28358,6 +28542,7 @@ void BinaryViewTab::render(AppContext& ctx) {
                 }
             }
             if (behaviorGuideOpen_) renderBehaviorGuide(ctx);
+            else if (prerequisitesOpen_) renderPrerequisites(ctx);
             else switch (mainView_) {
                 case 0: renderAssembly(ctx); break;
                 case 1:

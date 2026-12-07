@@ -231,6 +231,7 @@ void BinaryDiffTab::openInto(bool leftSide) {
                 leftIdentity_ = identity;
             } else {
                 selectedRightPath_ = path;
+                selectedRightMemoryImage_.reset();
                 rightIdentity_ = identity;
             }
             diffError_.clear();
@@ -242,14 +243,15 @@ void BinaryDiffTab::openInto(bool leftSide) {
 }
 
 void BinaryDiffTab::computeDiff(const AppContext* ctx) {
-    if (selectedLeftPath_.empty() || selectedRightPath_.empty()) return;
+    if (selectedLeftPath_.empty() || (selectedRightPath_.empty() && !selectedRightMemoryImage_)) return;
     invalidateComparison();
 
     FileIdentity leftNow{}, rightNow{};
+    const bool rightFromMemory = static_cast<bool>(selectedRightMemoryImage_);
     if (!queryFileIdentity(selectedLeftPath_, leftNow) ||
-        !queryFileIdentity(selectedRightPath_, rightNow) ||
         !sameIdentity(leftNow, leftIdentity_) ||
-        !sameIdentity(rightNow, rightIdentity_)) {
+        (!rightFromMemory && (!queryFileIdentity(selectedRightPath_, rightNow) ||
+                              !sameIdentity(rightNow, rightIdentity_)))) {
         cancelDiff();
         diffError_ = "A source file changed on disk. Reload it before computing a diff.";
         diffPhase_.store(DiffPhase::Failed, std::memory_order_release);
@@ -261,6 +263,7 @@ void BinaryDiffTab::computeDiff(const AppContext* ctx) {
     job.epoch = desiredEpoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
     job.leftPath = selectedLeftPath_;
     job.rightPath = selectedRightPath_;
+    job.rightMemoryImage = selectedRightMemoryImage_;
     job.leftIdentity = leftIdentity_;
     job.rightIdentity = rightIdentity_;
     job.sectionAware = sectionAware_ && !semanticMode_;
@@ -460,7 +463,9 @@ void BinaryDiffTab::workerLoop(std::stop_token stop) {
         if (stale()) continue;
 
         setProgress(DiffPhase::LoadingRight, 0, 0);
-        if (!queryFileIdentity(job.rightPath, before) ||
+        if (job.rightMemoryImage) {
+            right = *job.rightMemoryImage;
+        } else if (!queryFileIdentity(job.rightPath, before) ||
             !sameIdentity(before, job.rightIdentity) || !right.load(job.rightPath, loadOptions) ||
             !queryFileIdentity(job.rightPath, after) || !sameIdentity(before, after) ||
             right.bytes().size() != after.size) {
@@ -1161,7 +1166,53 @@ void BinaryDiffTab::renderLoadZone(AppContext& ctx) {
         ui::EndDataTable();
     }
 
-    const bool ready = !selectedLeftPath_.empty() && !selectedRightPath_.empty();
+    // Quick-compare shortcuts for active patched state and original packed parent.
+    if (ctx.staticBinary().loaded() && !ctx.staticBinary().isMappedImage() && !ctx.staticBinary().path().empty()) {
+        if (ImGui::SmallButton("Compare Pristine Baseline vs Active Patched")) {
+            FileIdentity id{};
+            if (queryFileIdentity(ctx.staticBinary().path(), id)) {
+                cancelDiff();
+                invalidateComparison();
+                selectedLeftPath_ = ctx.staticBinary().path();
+                leftIdentity_ = id;
+                selectedRightMemoryImage_ = ctx.staticBinary().snapshot();
+                selectedRightPath_ = "[Active Patched] " + baseName(ctx.staticBinary().path());
+                rightIdentity_ = {};
+                rightIdentity_.size = selectedRightMemoryImage_->bytes().size();
+                rightIdentity_.valid = true;
+                sectionAware_ = false;
+                semanticMode_ = false;
+                computeDiff(&ctx);
+            } else {
+                diffError_ = "Could not inspect the on-disk baseline file.";
+            }
+        }
+        const std::string packedParent = ctx.findOriginalPackedExecutable();
+        if (!packedParent.empty()) {
+            ui::SameLineIfFits(240.0f * scale);
+            if (ImGui::SmallButton("Compare Original Packed Parent vs Current")) {
+                FileIdentity id{};
+                if (queryFileIdentity(packedParent, id)) {
+                    cancelDiff();
+                    invalidateComparison();
+                    selectedLeftPath_ = packedParent;
+                    leftIdentity_ = id;
+                    selectedRightMemoryImage_ = ctx.staticBinary().snapshot();
+                    selectedRightPath_ = "[Current] " + baseName(ctx.staticBinary().path());
+                    rightIdentity_ = {};
+                    rightIdentity_.size = selectedRightMemoryImage_->bytes().size();
+                    rightIdentity_.valid = true;
+                    sectionAware_ = false;
+                    semanticMode_ = false;
+                    computeDiff(&ctx);
+                } else {
+                    diffError_ = "Could not inspect the original packed parent executable.";
+                }
+            }
+        }
+    }
+
+    const bool ready = !selectedLeftPath_.empty() && (!selectedRightPath_.empty() || selectedRightMemoryImage_);
     const bool running = diffRunning_.load(std::memory_order_acquire);
     ui::PanelHeader("Comparison", "Choose how to compare the selected images");
     if (running) {

@@ -1,5 +1,6 @@
 #include "PackerDetect.h"
 #include "BinaryFile.h"
+#include "PeRepack.h"
 
 #include <algorithm>
 #include <array>
@@ -636,6 +637,21 @@ void Detector::analyzeMarkers() {
         };
         if (sections.size() > 1 && sections[1].rawOffset >= 64) scan(sections[1].rawOffset - 64);
         if (!upxHeaderValid_ && sections.size() > 2) scan(sections[2].rawOffset);
+        if (!upxHeaderValid_) {
+            uint32_t streamLen = 0, streamAdler = 0;
+            size_t streamOff = 0;
+            if (ProbeDsUpx1Stream(data, streamLen, streamAdler, streamOff)) {
+                upxHeaderSeen_ = true;
+                upxHeaderValid_ = true;
+                PackerEvidence e;
+                e.code = "upx1-stream-header";
+                e.detail = "Verified UPX1 (0x55505831) stream container (" + std::to_string(streamLen) +
+                           " bytes) at file offset " + hex(streamOff);
+                e.fileOffset = streamOff;
+                e.fileOffsetValid = true;
+                family("UPX", PackerClass::Compressor, 0.90f, std::move(e), "UPX1");
+            }
+        }
     }
     // UPX writes "<version>\0UPX!" into the header slack of packed PE images.
     const size_t headerEnd = std::min<size_t>(data.size(), std::max<size_t>(bin_.mappedHeaderBytes(), 0x400));

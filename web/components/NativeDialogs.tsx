@@ -542,6 +542,16 @@ export const NativeDialogs: React.FC<NativeDialogsProps> = ({
                       <div className="text-[12px] text-[var(--ds-secondary)]">
                         Rebuilds a runnable PE32+ container (<span className="font-mono-code">UPX0</span> + compressed <span className="font-mono-code">UPX1</span> + <span className="font-mono-code">.rsrc</span>) with decompression stub tail-jumping to OEP, verifies 100% byte-identical round-trip decompression, and opens the repacked build for continued live &amp; smoke testing.
                       </div>
+                      {repackOpts.includeActivePatches && activePatches.length === 0 && (
+                        <div className="text-[11.5px] text-[var(--ds-warn)] font-medium">
+                          Warning: 0 enabled byte patches are active — repacking now wraps unmodified code.
+                        </div>
+                      )}
+                      {doc.sections.some((s) => /^\.(vmp|themida|winlic)/i.test(s.name)) && (
+                        <div className="text-[11.5px] text-[var(--ds-bad)] font-medium">
+                          Warning: Residual protector sections (.vmp/.themida) detected — uninitialized virtualized imports will still fail at runtime; use native DisasmStudio.exe live post-OEP dump or direct byte save instead.
+                        </div>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-2">

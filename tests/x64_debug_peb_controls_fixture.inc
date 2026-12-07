@@ -72,6 +72,158 @@ static bool runSehAvMaskProbe() {
     return handlerRan && !detectedDr;
 }
 
+__declspec(noinline) static int stealthAttachSharedTarget(int v) {
+    volatile int local = v ^ 0x5Au;
+    return local + 1;
+}
+
+struct StealthAttachWatchdogState {
+    volatile LONG attachedPhase = 0;
+    volatile LONG stop = 0;
+    volatile LONG sawBeingDebugged = 0;
+    volatile LONG iterations = 0;
+};
+
+static DWORD WINAPI stealthAttachHiddenWatchdogThread(LPVOID param) {
+    auto* st = static_cast<StealthAttachWatchdogState*>(param);
+    using NtSetInfoThreadFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
+    if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+        if (auto setInfo = reinterpret_cast<NtSetInfoThreadFn>(
+                GetProcAddress(ntdll, "NtSetInformationThread"))) {
+            (void)setInfo(GetCurrentThread(), 17u /*ThreadHideFromDebugger*/, nullptr, 0);
+        }
+    }
+    const uint8_t* peb = reinterpret_cast<const uint8_t*>(__readgsqword(0x60));
+    while (InterlockedCompareExchange(&st->stop, 0, 0) == 0) {
+        // Execute the exact same function where the debugger will arm a user HW BP:
+        // if DR7 leaked onto this ThreadHideFromDebugger thread, ntoskrnl would kill us.
+        (void)stealthAttachSharedTarget(static_cast<int>(st->iterations));
+        if (InterlockedCompareExchange(&st->attachedPhase, 0, 0) != 0) {
+            // Spin-check PEB->BeingDebugged without sleeping so even a transient
+            // BeingDebugged=1 exposure during requestTraceSyncBreak is caught!
+            for (int spin = 0; spin < 2000; ++spin) {
+                if (peb[2] != 0) {
+                    InterlockedExchange(&st->sawBeingDebugged, 1);
+                    return 91;
+                }
+                YieldProcessor();
+            }
+        }
+        InterlockedIncrement(&st->iterations);
+        Sleep(1);
+    }
+    return 0;
+}
+
+static int stealthAttachDebuggeeMain() {
+    StealthAttachWatchdogState state{};
+    HANDLE readyEv = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, L"Local\\DsStealthAttachReady");
+    HANDLE attachedEv = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\DsStealthAttachArmed");
+    HANDLE finishEv = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\DsStealthAttachFinish");
+
+    HANDLE hiddenThread = CreateThread(nullptr, 0, stealthAttachHiddenWatchdogThread, &state, 0, nullptr);
+    if (!hiddenThread) return 80;
+    while (InterlockedCompareExchange(&state.iterations, 0, 0) < 2) Sleep(1);
+
+    if (readyEv) SetEvent(readyEv);
+    if (attachedEv) {
+        if (WaitForSingleObject(attachedEv, 8000) != WAIT_OBJECT_0) {
+            InterlockedExchange(&state.stop, 1);
+            WaitForSingleObject(hiddenThread, 2000);
+            CloseHandle(hiddenThread);
+            return 81;
+        }
+    }
+
+    // Attach has completed and session is Running: turn on continuous BeingDebugged==0
+    // spin-checking in the hidden thread BEFORE the debugger wakes to plant a breakpoint!
+    InterlockedExchange(&state.attachedPhase, 1);
+
+    BOOL remoteDbg = TRUE;
+    if (!CheckRemoteDebuggerPresent(GetCurrentProcess(), &remoteDbg) || remoteDbg != FALSE) {
+        InterlockedExchange(&state.stop, 1);
+        WaitForSingleObject(hiddenThread, 2000);
+        CloseHandle(hiddenThread);
+        return 82; // ProcessDebugPort was not concealed on normal thread!
+    }
+
+    int acc = 0;
+    for (int i = 0; i < 4000; ++i) {
+        acc += stealthAttachSharedTarget(i);
+        if (InterlockedCompareExchange(&state.sawBeingDebugged, 0, 0) != 0) {
+            InterlockedExchange(&state.stop, 1);
+            WaitForSingleObject(hiddenThread, 2000);
+            CloseHandle(hiddenThread);
+            return 83; // PEB->BeingDebugged was exposed during live breakpoint wake!
+        }
+        if (finishEv && WaitForSingleObject(finishEv, 0) == WAIT_OBJECT_0) break;
+        Sleep(2);
+    }
+
+    InterlockedExchange(&state.stop, 1);
+    WaitForSingleObject(hiddenThread, 2000);
+    DWORD hiddenExit = 0;
+    GetExitCodeThread(hiddenThread, &hiddenExit);
+    CloseHandle(hiddenThread);
+    if (readyEv) CloseHandle(readyEv);
+    if (attachedEv) CloseHandle(attachedEv);
+    if (finishEv) CloseHandle(finishEv);
+    if (hiddenExit != 0 || state.sawBeingDebugged != 0) return 84;
+    return acc == -999999 ? 1 : 0;
+}
+
+__declspec(noinline) static uint32_t virtualPatchProtectedGate(uint32_t seed) {
+    volatile uint32_t sink = seed ^ 0xA5A5A5A5u;
+    return sink == 0xFFFFFFFFu ? 99u : 0u;
+}
+
+static int virtualPatchBurstDebuggeeMain() {
+    auto fnv1a16 = [](const void* ptr) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        const auto* b = reinterpret_cast<const uint8_t*>(ptr);
+        for (size_t i = 0; i < 16; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    char hashEnv[32]{};
+    if (GetEnvironmentVariableA("DS_X64_VPATCH_HASH", hashEnv, sizeof(hashEnv)) == 0)
+        return 101;
+    const uint64_t expectedHash = std::strtoull(hashEnv, nullptr, 16);
+
+    const void* fnPtr = reinterpret_cast<const void*>(&virtualPatchProtectedGate);
+    // 1. Verify 0 bytes modified in RAM BEFORE calling the DR-virtual-patched gate!
+    if (fnv1a16(fnPtr) != expectedHash)
+        return 102;
+
+    // 2. Call gate: native code returns 0, DR0 VirtualPatchRule (`mov eax, 1; ret`) returns 1!
+    const uint32_t res1 = virtualPatchProtectedGate(42u);
+    const uint32_t res2 = virtualPatchProtectedGate(77u);
+    if (res1 != 1u || res2 != 1u)
+        return 103;
+
+    // 3. Verify 0 bytes modified in RAM AFTER DR0 virtual patch fired twice!
+    if (fnv1a16(fnPtr) != expectedHash)
+        return 104;
+
+    // 4. Hammer ntdll!NtQueryInformationProcess(ProcessTimes=4) 150 times in a tight loop
+    //    to verify the syscall timing-benchmark burst guard auto-retires cleanly.
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return 105;
+    using NtQipFn = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    const auto ntQip = reinterpret_cast<NtQipFn>(GetProcAddress(ntdll, "NtQueryInformationProcess"));
+    if (!ntQip) return 106;
+    uint64_t timesBuf[4]{};
+    for (int i = 0; i < 150; ++i) {
+        ULONG retLen = 0;
+        if (ntQip(GetCurrentProcess(), 4u /*ProcessTimes*/, timesBuf, sizeof(timesBuf), &retLen) < 0)
+            return 107;
+    }
+    return 0;
+}
+
 static void mapAndUnmapSecondaryNtdllView() {
     wchar_t sysDir[MAX_PATH]{};
     const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
@@ -710,4 +862,253 @@ static void checkPebControlCompatibility(const char* self) {
     }
     std::printf("[%s] Hide & Run free-run launch arms all 4 ntdll DRs, scrubs DebugObject, masks VEH+SEH DRs across secondary ntdll views, and conceals parent PID\n",
         hideRunBefore == g_fail ? "pass" : "fail");
+
+    // Live Hide & Attach (`requestAttach(..., runFreely=true)`) on an aggressive target
+    // with a pre-existing ThreadHideFromDebugger watchdog thread + continuous PEB->BeingDebugged
+    // spin check + live user Hardware Execute BP arming/hit/removal while Running.
+    const int hideAttachBefore = g_fail;
+    {
+        HANDLE readyEv = CreateEventW(nullptr, TRUE, FALSE, L"Local\\DsStealthAttachReady");
+        HANDLE attachedEv = CreateEventW(nullptr, TRUE, FALSE, L"Local\\DsStealthAttachArmed");
+        HANDLE finishEv = CreateEventW(nullptr, TRUE, FALSE, L"Local\\DsStealthAttachFinish");
+        CHECK(readyEv && attachedEv && finishEv);
+
+        SetEnvironmentVariableA("DS_X64_DEBUGGEE", "H");
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::string cmd = std::string("\"") + self + "\"";
+        std::vector<char> mutableCmd(cmd.begin(), cmd.end());
+        mutableCmd.push_back('\0');
+        const BOOL spawned = CreateProcessA(self, mutableCmd.data(), nullptr, nullptr, FALSE,
+                                            CREATE_NEW_CONSOLE, nullptr, nullptr, &si, &pi);
+        SetEnvironmentVariableA("DS_X64_DEBUGGEE", nullptr);
+        CHECK(spawned != FALSE);
+
+        if (spawned) {
+            CHECK(WaitForSingleObject(readyEv, 5000) == WAIT_OBJECT_0);
+            auto debuggerOwner = std::make_unique<Debugger>();
+            Debugger& debugger = *debuggerOwner;
+            std::string error;
+            CHECK(debugger.setAntiDebugPolicy(RecommendedAntiDebugPolicy(), &error));
+
+            const uint64_t attachId = debugger.requestAttach(pi.dwProcessId, 0, /*runFreely=*/true);
+            CHECK(attachId != 0);
+            bool attachedOk = false;
+            for (unsigned elapsed = 0; attachId && elapsed < 8000; elapsed += 5) {
+                const auto lc = debugger.lifecycleSnapshot();
+                if (lc.requestId == attachId && lc.completed) {
+                    attachedOk = lc.succeeded;
+                    break;
+                }
+                Sleep(5);
+            }
+            CHECK(attachedOk);
+
+            // Wait until Hide & Attach settles into free-running state (no stall at initial break).
+            bool runningObserved = false;
+            DbgSnapshot runSnap;
+            for (unsigned elapsed = 0; attachedOk && elapsed < 4000; elapsed += 5) {
+                runSnap = debugger.snapshot();
+                if (runSnap.state == DbgState::Running && runSnap.modules.size() >= 2) {
+                    runningObserved = true;
+                    break;
+                }
+                Sleep(5);
+            }
+            CHECK(runningObserved);
+
+            // Signal child to run CheckRemoteDebuggerPresent AND start continuous BeingDebugged==0 spin-check.
+            SetEvent(attachedEv);
+            Sleep(30); // let CheckRemoteDebuggerPresent execute and spin-check warm up
+
+            // Resolve stealthAttachSharedTarget VA in child (same binary image layout + ASLR base).
+            const uint64_t localBase = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+            const uint64_t fnRva = reinterpret_cast<uint64_t>(&stealthAttachSharedTarget) - localBase;
+            uint64_t childBase = 0, childSize = 0;
+            uint64_t childGen = 0;
+            runSnap = debugger.snapshot();
+            for (const auto& m : runSnap.modules) {
+                if (m.path.find("x64_debug_test") != std::string::npos || childBase == 0) {
+                    childBase = m.base;
+                    childSize = m.size;
+                    childGen = m.loadGeneration;
+                    if (m.path.find("x64_debug_test") != std::string::npos) break;
+                }
+            }
+            CHECK(childBase != 0 && childSize != 0);
+            const uint64_t targetFnVa = childBase + fnRva;
+
+            // Submit a user Hardware Execute Breakpoint WHILE RUNNING (evicts 1 ntdll DR slot,
+            // wakes via x64 DbgBreakPoint redirection with 0 BeingDebugged=1 exposure, and skips
+            // DR7 on the child's ThreadHideFromDebugger thread!).
+            DebugHardwareBreakpointRequest hwCreate{};
+            hwCreate.session = { { runSnap.pid, runSnap.sessionGeneration }, runSnap.controlEpoch };
+            hwCreate.is32 = false;
+            hwCreate.edit = DebugHardwareBreakpointCreate{
+                DebugHardwareBreakpointSpec{
+                    RuntimeVA{ targetFnVa },
+                    DebugBreakpointModule{ RuntimeVA{ childBase }, childSize, childGen },
+                    HwKind::Execute,
+                    1
+                }
+            };
+            const auto hwAdm = debugger.submit(DebugCommand{ hwCreate });
+            CHECK(static_cast<bool>(hwAdm));
+
+            const bool hitHwBp = hwAdm && waitPausedEvent(debugger, "hw breakpoint", 6000);
+            CHECK(hitHwBp);
+            if (hitHwBp) {
+                const auto pausedSnap = debugger.snapshot();
+                CHECK(pausedSnap.regs.rip == targetFnVa);
+                CHECK(!pausedSnap.hwBreakpoints.empty());
+
+                // Remove the user HW BP (refilling the ntdll syscall DR slot) and Continue!
+                const auto& installedHw = pausedSnap.hwBreakpoints.front();
+                DebugHardwareBreakpointRequest hwRemove{};
+                hwRemove.session = { { pausedSnap.pid, pausedSnap.sessionGeneration }, pausedSnap.controlEpoch };
+                hwRemove.heldStop = pausedSnap.heldStopIdentity();
+                hwRemove.is32 = false;
+                hwRemove.edit = DebugHardwareBreakpointRemove{ installedHw.id, installedHw.configurationRevision };
+                const auto remAdm = debugger.submit(DebugCommand{ hwRemove });
+                CHECK(static_cast<bool>(remAdm));
+                for (unsigned w = 0; remAdm && w < 2000; w += 5) {
+                    if (debugger.observe(remAdm.id).terminal()) break;
+                    Sleep(5);
+                }
+                const auto remReceipt = debugger.observe(remAdm.id);
+                if (remReceipt.outcome != DebugCommandOutcome::Succeeded) {
+                    std::printf("  [diag] hwRemove receipt: phase=%u outcome=%u error=%s\n",
+                                static_cast<unsigned>(remReceipt.phase),
+                                static_cast<unsigned>(remReceipt.outcome),
+                                DebugCommandErrorText(remReceipt.error));
+                }
+                CHECK(remReceipt.outcome == DebugCommandOutcome::Succeeded);
+
+                const DebugTargetIdentity target{ pausedSnap.pid, pausedSnap.sessionGeneration };
+                CHECK(ds::test::ExecuteFixture(debugger, DebugExecutionCommand::Continue, target));
+            }
+
+            SetEvent(finishEv);
+            CHECK(WaitForSingleObject(pi.hProcess, 6000) == WAIT_OBJECT_0);
+            DWORD exitCode = 999;
+            CHECK(GetExitCodeProcess(pi.hProcess, &exitCode) != FALSE);
+            if (exitCode != 0) {
+                std::printf("  [diag] Hide & Attach child exited with code 0x%X (%u)\n", exitCode, exitCode);
+            }
+            CHECK(exitCode == 0);
+
+            // Give debugger event loop a moment to observe EXIT_PROCESS.
+            for (unsigned w = 0; w < 1000; w += 10) {
+                if (debugger.snapshot().state == DbgState::Terminated) break;
+                Sleep(10);
+            }
+            const auto endSnap = debugger.snapshot();
+            CHECK(endSnap.antiDebug.queryCallsConcealed >= 1);
+            CHECK(endSnap.antiDebug.directSyscallNtdllDrsArmed == 4);
+
+            debugger.detach();
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (readyEv) CloseHandle(readyEv);
+        if (attachedEv) CloseHandle(attachedEv);
+        if (finishEv) CloseHandle(finishEv);
+    }
+    std::printf("[%s] Hide & Attach free-run + ThreadHideFromDebugger thread + zero-exposure wake + live HW BP arm/hit/remove\n",
+        hideAttachBefore == g_fail ? "pass" : "fail");
+
+    // Live Zero-Byte Hardware DR Virtual Patching + Syscall Timing-Benchmark Burst Auto-Retire.
+    const int vpatchBefore = g_fail;
+    {
+        auto fnv1a16 = [](const void* ptr) -> uint64_t {
+            uint64_t h = 14695981039346656037ULL;
+            const auto* b = reinterpret_cast<const uint8_t*>(ptr);
+            for (size_t i = 0; i < 16; ++i) {
+                h ^= b[i];
+                h *= 1099511628211ULL;
+            }
+            return h;
+        };
+
+        const uint64_t localBase = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+        const void* fnPtr = reinterpret_cast<const void*>(&virtualPatchProtectedGate);
+        const uint64_t fnRva = reinterpret_cast<uint64_t>(fnPtr) - localBase;
+        const uint64_t expectedHash = fnv1a16(fnPtr);
+
+        uint8_t orig6[6]{};
+        std::memcpy(orig6, fnPtr, sizeof(orig6));
+        const uint8_t patchMov1Ret[6] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+        VirtualPatchRule rule;
+        std::string compileReason;
+        CHECK(CompileVirtualPatchRule(static_cast<uint32_t>(fnRva), orig6, patchMov1Ret, true, rule, &compileReason));
+
+        char hashBuf[32]{};
+        std::snprintf(hashBuf, sizeof(hashBuf), "%llX", static_cast<unsigned long long>(expectedHash));
+        SetEnvironmentVariableA("DS_X64_DEBUGGEE", "I");
+        SetEnvironmentVariableA("DS_X64_VPATCH_HASH", hashBuf);
+
+        auto debuggerOwner = std::make_unique<Debugger>();
+        Debugger& debugger = *debuggerOwner;
+        AntiDebugPolicy pol = RecommendedAntiDebugPolicy();
+        pol.virtualPatchRules.push_back(rule);
+        std::string error;
+        CHECK(debugger.setAntiDebugPolicy(pol, &error));
+
+        DbgLaunchRequest req;
+        req.executable = self;
+        req.breakAtEntry = false;
+        req.runFreely = true;
+        const uint64_t launchId = debugger.requestLaunch(req, &error);
+        CHECK(launchId != 0);
+        bool launched = false;
+        for (unsigned elapsed = 0; launchId && elapsed < 8000; elapsed += 5) {
+            const auto lc = debugger.lifecycleSnapshot();
+            if (lc.requestId == launchId && lc.completed) {
+                launched = lc.succeeded;
+                break;
+            }
+            Sleep(5);
+        }
+        SetEnvironmentVariableA("DS_X64_VPATCH_HASH", nullptr);
+        SetEnvironmentVariableA("DS_X64_DEBUGGEE", nullptr);
+        CHECK(launched);
+        if (launched) {
+            bool exited = false;
+            DbgSnapshot finalSnap;
+            for (unsigned elapsed = 0; elapsed < 8000; elapsed += 10) {
+                finalSnap = debugger.snapshot();
+                if (finalSnap.state == DbgState::Terminated || finalSnap.processExit.observed) {
+                    exited = true;
+                    break;
+                }
+                if (finalSnap.state == DbgState::Paused) {
+                    std::printf("[diag] vpatch+burst child unexpectedly paused: %s at 0x%llX\n",
+                                finalSnap.lastEvent.c_str(),
+                                static_cast<unsigned long long>(finalSnap.regs.rip));
+                    break;
+                }
+                Sleep(10);
+            }
+            CHECK(exited);
+            if (exited) {
+                if (finalSnap.processExit.code != 0) {
+                    std::printf("[diag] vpatch+burst child exited with code %u\n",
+                                finalSnap.processExit.code);
+                }
+                CHECK(finalSnap.processExit.codeKnown && finalSnap.processExit.code == 0);
+                CHECK(finalSnap.antiDebug.virtualPatchesArmed == 1);
+                CHECK(finalSnap.antiDebug.virtualPatchHits >= 1);
+                bool sawBurstRetire = false;
+                for (const auto& w : finalSnap.antiDebug.warnings) {
+                    if (w.find("auto-retired ntdll syscall DR trap") != std::string::npos)
+                        sawBurstRetire = true;
+                }
+                CHECK(sawBurstRetire);
+            }
+        }
+        debugger.detach();
+    }
+    std::printf("[%s] Zero-Byte Hardware DR Virtual Patching (pristine RAM CRC) + Syscall timing-benchmark burst auto-retire\n",
+        vpatchBefore == g_fail ? "pass" : "fail");
 }

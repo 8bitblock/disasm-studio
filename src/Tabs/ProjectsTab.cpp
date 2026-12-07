@@ -1,4 +1,5 @@
 #include "ProjectsTab.h"
+#include "../Core/VerificationTargets.h"
 #include "../Ui/Icons.h"
 #include "../Ui/Theme.h"
 #include "../Ui/Widgets.h"
@@ -9,7 +10,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <string_view>
 
 namespace ds {
@@ -357,6 +360,58 @@ void ProjectsTab::render(AppContext& ctx) {
     } else {
         ui::EmptyState(DS_ICON_CODE, "No active binary",
             "Open a binary or a recent project to view its format, mappings and saved analysis.");
+    }
+
+    ImGui::Spacing();
+    ui::PanelHeader("Bundled Verification Targets", "Runnable x64 PE32+ samples for unpack, gate & repack workflows");
+    const auto targets = GetVerificationTargets();
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const auto& t = targets[i];
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::TextColored(theme::col::accent(), "%s", t.title);
+        ImGui::SameLine();
+        ui::Badge(t.category, theme::col::secondaryText());
+        ImGui::TextWrapped("%s", t.description);
+        ImGui::BeginDisabled(ctx.artifactWrites.pending() || ctx.documentCommandPending());
+        if (ImGui::SmallButton("Open Target")) {
+            std::string slug(t.slug);
+            std::string dir = ProjectsDir();
+            std::u8string u8dir(dir.size(), u8'\0');
+            if (!dir.empty()) std::memcpy(u8dir.data(), dir.data(), dir.size());
+            std::filesystem::path outPath = std::filesystem::path(u8dir) / "verification_targets" / slug;
+            std::string msg;
+            const bool queued = ctx.queueArtifactWrite(
+                [slug, outPath] {
+                    ArtifactWriteResult res;
+                    std::vector<uint8_t> bytes;
+                    if (!BuildVerificationTargetBytes(slug, bytes, &res.error)) {
+                        if (res.error.empty()) res.error = "Failed to build verification target.";
+                        return res;
+                    }
+                    std::error_code ec;
+                    std::filesystem::create_directories(outPath.parent_path(), ec);
+                    return WriteArtifactBytes(outPath, bytes);
+                },
+                msg,
+                [this, &ctx, outPath](const ArtifactWriteResult& saved) {
+                    if (!saved.success) {
+                        openError_ = "Could not materialize verification target: " + saved.error;
+                        return;
+                    }
+                    const auto u8 = outPath.u8string();
+                    const std::string utf8Path(reinterpret_cast<const char*>(u8.data()), u8.size());
+                    if (ctx.beginBinaryLoadPath(utf8Path)) {
+                        openError_.clear();
+                        ctx.requestedTab = "Binary View";
+                    } else {
+                        openError_ = ctx.documentCommandError();
+                    }
+                });
+            if (!queued && !msg.empty()) openError_ = msg;
+        }
+        ImGui::EndDisabled();
+        if (i + 1 < targets.size()) ImGui::Separator();
+        ImGui::PopID();
     }
     ImGui::EndChild();
 }
