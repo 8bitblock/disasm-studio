@@ -481,6 +481,94 @@ int main() {
         assert(vpOnly.enabled() && vpOnly.usesDirectSyscallMediation());
     }
 
+    // Extended NtQuerySystemInformation kernel-debugger concealment (classes 149 & 163).
+    {
+        auto kdEx = DecideAntiDebugCall(p, AntiDebugCall::NtQuerySystemInformation, 149, 3);
+        assert(kdEx.intercept && kdEx.status == 0 &&
+               kdEx.output == AntiDebugOutput::ZeroThreeBytes && kdEx.requiredOutputBytes == 3);
+        auto kdExPadded = DecideAntiDebugCall(p, AntiDebugCall::NtQuerySystemInformation, 149, 8);
+        assert(kdExPadded.intercept && kdExPadded.output == AntiDebugOutput::ZeroThreeBytes &&
+               kdExPadded.requiredOutputBytes == 3);
+        assert(!DecideAntiDebugCall(p, AntiDebugCall::NtQuerySystemInformation, 149, 2).intercept);
+
+        auto kdFlags = DecideAntiDebugCall(p, AntiDebugCall::NtQuerySystemInformation, 163, 1);
+        assert(kdFlags.intercept && kdFlags.status == 0 &&
+               kdFlags.output == AntiDebugOutput::FalseByte && kdFlags.requiredOutputBytes == 1);
+        assert(!DecideAntiDebugCall(p, AntiDebugCall::NtQuerySystemInformation, 163, 0).intercept);
+    }
+
+    // High-confidence direct-syscall (`0F 05`) scorer for packed/VMProtect sections.
+    {
+        // 1. Canonical MSVC/MASM direct-syscall stub (`mov r10, rcx; mov eax, 0x19; syscall; ret`).
+        const uint8_t canonicalStub[] = {
+            0x4C, 0x8B, 0xD1, 0xB8, 0x19, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3
+        };
+        assert(ScoreHighConfidenceDirectSyscallSite(canonicalStub, sizeof(canonicalStub), 8) >= 85u);
+
+        // 2. GAS/Clang direct-syscall stub (`mov r10, rcx` via 49 89 CA).
+        const uint8_t gasStub[] = {
+            0x49, 0x89, 0xCA, 0xB8, 0x07, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3
+        };
+        assert(ScoreHighConfidenceDirectSyscallSite(gasStub, sizeof(gasStub), 8) >= 85u);
+
+        // 3. Pure 256 KiB high-entropy encrypted p-code section with forced random `0F 05` pairs
+        //    must produce zero high-confidence false positives; embedding a VMProtect-style
+        //    `VMSyscall` exit/entry handler with multi-hop JMPs must pinpoint its exact VA.
+        std::vector<uint8_t> packedSection(256u * 1024u, 0);
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        for (size_t i = 0; i < packedSection.size(); ++i) {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            packedSection[i] = static_cast<uint8_t>((rng * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        // Force 64 noisy `0F 05` byte pairs scattered across >32 pages of encrypted data.
+        for (size_t page = 0; page < 64u; ++page) {
+            const size_t pos = page * 4096u + 200u;
+            packedSection[pos] = 0x0Fu;
+            packedSection[pos + 1] = 0x05u;
+        }
+        const auto noiseHits = FindHighConfidenceDirectSyscalls(
+            0x142000000ULL, packedSection.data(), packedSection.size(), 8);
+        assert(noiseHits.empty());
+
+        // Embed an obfuscated VMProtect-style VMSyscall handler at offset 0x12300:
+        //   41 5B          pop r11
+        //   41 5A          pop r10
+        //   41 59          pop r9
+        //   41 58          pop r8
+        //   5A             pop rdx
+        //   59             pop rcx
+        //   58             pop rax
+        //   9D             popfq
+        //   0F 05          syscall         (offset 0x1230C -> VA 0x14201230C)
+        //   EB 20          jmp short +0x20 (to 0x12330)
+        //   ... at 0x12330:
+        //   E9 40 00 00 00 jmp near +0x40  (to 0x12375)
+        //   ... at 0x12375:
+        //   9C             pushfq
+        //   50             push rax
+        //   51             push rcx
+        //   41 50          push r8
+        //   FF E7          jmp rdi
+        const uint8_t vmPreAndSyscall[] = {
+            0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58,
+            0x5A, 0x59, 0x58, 0x9D,
+            0x0F, 0x05,
+            0xEB, 0x20
+        };
+        std::copy(std::begin(vmPreAndSyscall), std::end(vmPreAndSyscall),
+                  packedSection.begin() + 0x12300);
+        const uint8_t vmHop1[] = { 0xE9, 0x40, 0x00, 0x00, 0x00 };
+        std::copy(std::begin(vmHop1), std::end(vmHop1), packedSection.begin() + 0x12330);
+        const uint8_t vmPost[] = { 0x9C, 0x50, 0x51, 0x41, 0x50, 0xFF, 0xE7 };
+        std::copy(std::begin(vmPost), std::end(vmPost), packedSection.begin() + 0x12375);
+
+        const auto vmHits = FindHighConfidenceDirectSyscalls(
+            0x142000000ULL, packedSection.data(), packedSection.size(), 8);
+        assert(vmHits.size() == 1 && vmHits[0].va == 0x14201230CULL && vmHits[0].score >= 85u);
+    }
+
     std::cout << "anti_debug_test: ok\n";
     return 0;
 }

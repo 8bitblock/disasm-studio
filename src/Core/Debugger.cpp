@@ -2059,6 +2059,11 @@ AntiDebugCapabilityReport Debugger::antiDebugCapabilityReport() {
     return BuildAntiDebugCapabilityReport(antiDebugPolicy());
 }
 
+bool Debugger::requestVirtualPatchSync(DebugTargetIdentity expected) {
+    if (!expected.valid()) return false;
+    return requestTraceSyncBreak(expected, /*userPause=*/false);
+}
+
 void Debugger::addAntiDebugWarning(std::string warning) {
     std::lock_guard<std::mutex> lk(mtx_);
     AddAntiDebugWarning(antiDebugStats_, std::move(warning));
@@ -3295,7 +3300,7 @@ void Debugger::armAntiDebugForImage(uint64_t base, uint64_t size, bool mainImage
         if (mainImage) {
             antiDebugMainImageBase_ = base;
             antiDebugMainImageSize_ = size;
-            armVirtualPatchDrsForMainImage(base, size, moduleGen);
+            antiDebugMainImageGen_ = moduleGen;
             armPinnedDirectSyscallsForMainImage(base, size, moduleGen);
             if (hiddenThreads > 0) {
                 addAntiDebugWarning(
@@ -3304,6 +3309,7 @@ void Debugger::armAntiDebugForImage(uint64_t base, uint64_t size, bool mainImage
             } else if (activeAntiDebugPolicy_.interceptDirectSyscalls) {
                 armDirectSyscallGuardForMainImage(base, size, moduleGen);
             }
+            armVirtualPatchDrsForMainImage(base, size, moduleGen);
             if (activeAntiDebugPolicy_.byteCleanNtdllDrHooks &&
                 !activeAntiDebugPolicy_.requiresNtdllHooks()) {
                 armByteCleanNtdllSyscallDrs();
@@ -3312,6 +3318,7 @@ void Debugger::armAntiDebugForImage(uint64_t base, uint64_t size, bool mainImage
     } else if (isWow64_.load() && mainImage && !activeAntiDebugPolicy_.virtualPatchRules.empty()) {
         antiDebugMainImageBase_ = base;
         antiDebugMainImageSize_ = size;
+        antiDebugMainImageGen_ = moduleGen;
         armVirtualPatchDrsForMainImage(base, size, moduleGen);
     }
 
@@ -3649,6 +3656,10 @@ bool Debugger::handleAntiTrap(uint64_t va, uint32_t tid) {
             case AntiDebugOutput::FalseByte: {
                 const uint8_t zero = 0;
                 return output && writeRemoteExact(hp, output, &zero, sizeof(zero));
+            }
+            case AntiDebugOutput::ZeroThreeBytes: {
+                const uint8_t zero3[3] = { 0, 0, 0 };
+                return output && writeRemoteExact(hp, output, zero3, sizeof(zero3));
             }
         }
         return false;
@@ -4147,14 +4158,31 @@ void Debugger::armPinnedDirectSyscallsForMainImage(uint64_t base, uint64_t size,
         return;
     }
     uint64_t armedCount = 0;
+    uint64_t evictedNtdllCount = 0;
     for (uint64_t rva : activeAntiDebugPolicy_.pinnedDirectSyscallRvas) {
         if (!rva || (size && rva >= size) || rva > UINT64_MAX - base) {
             addAntiDebugWarning("pinned direct-syscall RVA was outside main image bounds; skipped");
             continue;
         }
         const uint64_t va = base + rva;
+        uint64_t evictedSpeculativeVa = 0;
         if (armInternalSyscallHardwareBp(va, base, size, moduleGen,
-                                         /*speculative=*/false, /*pinned=*/true)) {
+                                         /*speculative=*/false, /*pinned=*/true,
+                                         &evictedSpeculativeVa)) {
+            if (evictedSpeculativeVa != 0) {
+                promotedSyscallAddrs_.erase(evictedSpeculativeVa);
+                if (antiDebugNtdllBase_ && antiDebugNtdllSize_ &&
+                    evictedSpeculativeVa >= antiDebugNtdllBase_ &&
+                    evictedSpeculativeVa - antiDebugNtdllBase_ < antiDebugNtdllSize_) {
+                    ++evictedNtdllCount;
+                    if (std::find(pendingNtdllSyscallDrs_.begin(),
+                                  pendingNtdllSyscallDrs_.end(),
+                                  evictedSpeculativeVa) == pendingNtdllSyscallDrs_.end()) {
+                        pendingNtdllSyscallDrs_.insert(pendingNtdllSyscallDrs_.begin(),
+                                                       evictedSpeculativeVa);
+                    }
+                }
+            }
             promotedSyscallAddrs_.insert(va);
             ++armedCount;
         } else {
@@ -4162,9 +4190,13 @@ void Debugger::armPinnedDirectSyscallsForMainImage(uint64_t base, uint64_t size,
                 "could not arm pinned direct-syscall DR execute slot (all internal DR slots busy)");
         }
     }
-    if (armedCount) {
+    if (armedCount || evictedNtdllCount) {
         std::lock_guard<std::mutex> lk(mtx_);
         antiDebugStats_.directSyscallPinnedArmed += armedCount;
+        if (antiDebugStats_.directSyscallNtdllDrsArmed >= evictedNtdllCount)
+            antiDebugStats_.directSyscallNtdllDrsArmed -= evictedNtdllCount;
+        else
+            antiDebugStats_.directSyscallNtdllDrsArmed = 0;
     }
 }
 
@@ -4172,36 +4204,83 @@ void Debugger::armVirtualPatchDrsForMainImage(uint64_t base, uint64_t size, uint
     if (!hProcess_ || !base || activeAntiDebugPolicy_.virtualPatchRules.empty())
         return;
 
+    antiDebugMainImageBase_ = base;
+    antiDebugMainImageSize_ = size;
+    antiDebugMainImageGen_ = moduleGen;
+    pendingVirtualPatchIndices_.clear();
+
     const auto& rules = activeAntiDebugPolicy_.virtualPatchRules;
     if (rules.size() > kDirectSyscallMaxDrSlots) {
         addAntiDebugWarning(
             "zero-byte DR virtual patching supports at most 4 rules (DR0-DR3); extra rules were skipped");
     }
+    if (rules.size() >= kDirectSyscallMaxDrSlots && activeAntiDebugPolicy_.usesDirectSyscallMediation()) {
+        addAntiDebugWarning(
+            "4 zero-byte DR virtual patches occupy all 4 CPU debug registers (DR0-DR3), leaving 0 DR slots for runtime syscall concealment once unpacked");
+    }
 
-    auto pickEvictableNtdllSlot = [&]() -> uint64_t {
+    const size_t limit = (std::min)(rules.size(), kDirectSyscallMaxDrSlots);
+    for (size_t i = 0; i < limit; ++i) {
+        const auto& rule = rules[i];
+        if (!rule.rva || rule.origBytes.empty() ||
+            (size && (rule.rva >= size || rule.origBytes.size() > size - rule.rva)) ||
+            rule.rva > UINT64_MAX - base) {
+            addAntiDebugWarning("zero-byte virtual patch RVA was outside main image bounds; skipped");
+            continue;
+        }
+        pendingVirtualPatchIndices_.push_back(i);
+    }
+    tryArmPendingVirtualPatchDrs();
+}
+
+void Debugger::tryArmPendingVirtualPatchDrs() {
+    if (!hProcess_ || !antiDebugMainImageBase_ || pendingVirtualPatchIndices_.empty() ||
+        activeAntiDebugPolicy_.virtualPatchRules.empty())
+        return;
+
+    const uint64_t base = antiDebugMainImageBase_;
+    const uint64_t size = antiDebugMainImageSize_;
+    const uint64_t moduleGen = antiDebugMainImageGen_;
+    const auto& rules = activeAntiDebugPolicy_.virtualPatchRules;
+
+    const auto isNtdllVa = [&](uint64_t va) noexcept {
+        return antiDebugNtdllBase_ && antiDebugNtdllSize_ &&
+               va >= antiDebugNtdllBase_ && va - antiDebugNtdllBase_ < antiDebugNtdllSize_;
+    };
+
+    auto pickEvictableInternalSlot = [&]() -> uint64_t {
         std::lock_guard<std::mutex> lk(mtx_);
-        // Evict reverse-priority ntdll internal slots first, preserving NtQueryInformationProcess
-        // and NtGetContextThread longest, and never evicting another VirtualPatchRule.
-        const auto isNtdllSlot = [&](uint64_t va) {
-            return antiDebugNtdllBase_ && antiDebugNtdllSize_ &&
-                   va >= antiDebugNtdllBase_ && va - antiDebugNtdllBase_ < antiDebugNtdllSize_;
-        };
+        // 1. Evict lower-priority ntdll internal slots first (NtContinue, NtQuerySystemInformation,
+        //    NtQueryObject, NtSetInformationThread).
         for (size_t i = hwSlots_.size(); i-- > 0;) {
             const auto& slot = hwSlots_[i];
             if (slot.used && slot.internalSyscallOwner && !isVirtualPatchVaLocked(slot.addr) &&
-                isNtdllSlot(slot.addr) &&
+                isNtdllVa(slot.addr) &&
                 slot.addr != ntdllQueryInfoProcessVa_ &&
                 slot.addr != ntdllGetContextThreadVa_) {
                 return slot.addr;
             }
         }
+        // 2. Evict ntdll!NtGetContextThread next while keeping NtQueryInformationProcess and
+        //    pinned main-image direct-syscall DRs armed.
         for (size_t i = hwSlots_.size(); i-- > 0;) {
             const auto& slot = hwSlots_[i];
             if (slot.used && slot.internalSyscallOwner && !isVirtualPatchVaLocked(slot.addr) &&
+                isNtdllVa(slot.addr) &&
                 slot.addr != ntdllQueryInfoProcessVa_) {
                 return slot.addr;
             }
         }
+        // 3. Evict ntdll!NtQueryInformationProcess before a pinned main-image direct-syscall DR
+        //    (when a packed target uses inline `.vmp` `0F 05`, its runtime debug queries bypass ntdll).
+        for (size_t i = hwSlots_.size(); i-- > 0;) {
+            const auto& slot = hwSlots_[i];
+            if (slot.used && slot.internalSyscallOwner && !isVirtualPatchVaLocked(slot.addr) &&
+                isNtdllVa(slot.addr)) {
+                return slot.addr;
+            }
+        }
+        // 4. Last resort (4 virtual patches enabled): evict any remaining internal syscall DR.
         for (size_t i = hwSlots_.size(); i-- > 0;) {
             const auto& slot = hwSlots_[i];
             if (slot.used && slot.internalSyscallOwner && !isVirtualPatchVaLocked(slot.addr)) {
@@ -4212,38 +4291,116 @@ void Debugger::armVirtualPatchDrsForMainImage(uint64_t base, uint64_t size, uint
     };
 
     uint64_t armedCount = 0;
-    const size_t limit = (std::min)(rules.size(), kDirectSyscallMaxDrSlots);
-    for (size_t i = 0; i < limit; ++i) {
-        const auto& rule = rules[i];
-        if (!rule.rva || rule.origBytes.empty() ||
-            (size && (rule.rva >= size || rule.origBytes.size() > size - rule.rva)) ||
-            rule.rva > UINT64_MAX - base) {
-            addAntiDebugWarning("zero-byte virtual patch RVA was outside main image bounds; skipped");
+    uint64_t evictedNtdllCount = 0;
+    uint64_t evictedPinnedCount = 0;
+    std::vector<uint8_t> curBytes;
+    for (auto it = pendingVirtualPatchIndices_.begin();
+         it != pendingVirtualPatchIndices_.end(); ) {
+        const size_t ruleIdx = *it;
+        if (ruleIdx >= rules.size()) {
+            it = pendingVirtualPatchIndices_.erase(it);
             continue;
         }
+        const auto& rule = rules[ruleIdx];
         const uint64_t va = base + rule.rva;
+        if (promotedSyscallAddrs_.count(va) != 0) {
+            it = pendingVirtualPatchIndices_.erase(it);
+            continue;
+        }
+        // Defer consuming a DR0-DR3 slot while `.text` is still encrypted/packed so all 4
+        // DR slots stay available for anti-debug concealment during TLS and unpacking.
+        curBytes.assign(rule.origBytes.size(), 0);
+        if (!readRemoteExact((HANDLE)hProcess_, va, curBytes.data(), curBytes.size()) ||
+            curBytes != rule.origBytes) {
+            ++it;
+            continue;
+        }
+
+        uint64_t evictedSpeculativeVa = 0;
         bool armed = armInternalSyscallHardwareBp(va, base, size, moduleGen,
-                                                  /*speculative=*/false, /*pinned=*/true);
+                                                  /*speculative=*/false, /*pinned=*/true,
+                                                  &evictedSpeculativeVa);
+        auto recordEvicted = [&](uint64_t evictedVa) {
+            if (!evictedVa) return;
+            promotedSyscallAddrs_.erase(evictedVa);
+            if (isNtdllVa(evictedVa)) {
+                ++evictedNtdllCount;
+                if (std::find(pendingNtdllSyscallDrs_.begin(),
+                              pendingNtdllSyscallDrs_.end(),
+                              evictedVa) == pendingNtdllSyscallDrs_.end()) {
+                    pendingNtdllSyscallDrs_.insert(pendingNtdllSyscallDrs_.begin(), evictedVa);
+                }
+            } else if (antiDebugMainImageBase_ && antiDebugMainImageSize_ &&
+                       evictedVa >= antiDebugMainImageBase_ &&
+                       evictedVa - antiDebugMainImageBase_ < antiDebugMainImageSize_) {
+                ++evictedPinnedCount;
+            }
+        };
+        recordEvicted(evictedSpeculativeVa);
+
         if (!armed) {
-            if (const uint64_t evictVa = pickEvictableNtdllSlot(); evictVa != 0) {
+            if (const uint64_t evictVa = pickEvictableInternalSlot(); evictVa != 0) {
                 (void)clearInternalSyscallHardwareBp(evictVa);
-                promotedSyscallAddrs_.erase(evictVa);
+                recordEvicted(evictVa);
+                evictedSpeculativeVa = 0;
                 armed = armInternalSyscallHardwareBp(va, base, size, moduleGen,
-                                                     /*speculative=*/false, /*pinned=*/true);
+                                                     /*speculative=*/false, /*pinned=*/true,
+                                                     &evictedSpeculativeVa);
+                recordEvicted(evictedSpeculativeVa);
             }
         }
         if (armed) {
             promotedSyscallAddrs_.insert(va);
             ++armedCount;
+            it = pendingVirtualPatchIndices_.erase(it);
         } else {
             addAntiDebugWarning(
                 "could not arm zero-byte DR virtual patch slot (all 4 hardware DR slots busy)");
+            ++it;
         }
     }
-    if (armedCount) {
+    if (armedCount || evictedNtdllCount || evictedPinnedCount) {
         std::lock_guard<std::mutex> lk(mtx_);
         antiDebugStats_.virtualPatchesArmed += armedCount;
+        if (antiDebugStats_.directSyscallNtdllDrsArmed >= evictedNtdllCount)
+            antiDebugStats_.directSyscallNtdllDrsArmed -= evictedNtdllCount;
+        else
+            antiDebugStats_.directSyscallNtdllDrsArmed = 0;
+        if (antiDebugStats_.directSyscallPinnedArmed >= evictedPinnedCount)
+            antiDebugStats_.directSyscallPinnedArmed -= evictedPinnedCount;
+        else
+            antiDebugStats_.directSyscallPinnedArmed = 0;
     }
+}
+
+void Debugger::pollRetiredNtdllSyscallCooldowns() {
+    if (retiredNtdllSyscalls_.empty() || !hProcess_ || isWow64_.load() ||
+        !antiDebugNtdllBase_ || !activeAntiDebugPolicy_.byteCleanNtdllDrHooks ||
+        activeAntiDebugPolicy_.requiresNtdllHooks())
+        return;
+
+    constexpr uint64_t kBurstRearmCooldownMs = 600u;
+    const uint64_t nowMs = GetTickCount64();
+    bool queuedAny = false;
+    for (auto& entry : retiredNtdllSyscalls_) {
+        if (!entry.va || entry.retiredTickMs == 0 || entry.rearmCount >= 2u) continue;
+        if (nowMs - entry.retiredTickMs < kBurstRearmCooldownMs) continue;
+        entry.retiredTickMs = 0;
+        ++entry.rearmCount;
+        if (promotedSyscallAddrs_.count(entry.va) == 0 &&
+            std::find(pendingNtdllSyscallDrs_.begin(),
+                      pendingNtdllSyscallDrs_.end(),
+                      entry.va) == pendingNtdllSyscallDrs_.end()) {
+            // Re-insert NtQueryInformationProcess at the front so post-benchmark runtime
+            // ProcessDebugPort / ProcessDebugObjectHandle queries are concealed again.
+            if (entry.va == ntdllQueryInfoProcessVa_)
+                pendingNtdllSyscallDrs_.insert(pendingNtdllSyscallDrs_.begin(), entry.va);
+            else
+                pendingNtdllSyscallDrs_.push_back(entry.va);
+            queuedAny = true;
+        }
+    }
+    if (queuedAny) armByteCleanNtdllSyscallDrs();
 }
 
 void Debugger::armDirectSyscallGuardForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen) {
@@ -4382,13 +4539,168 @@ void Debugger::armDirectSyscallGuardForMainImage(uint64_t base, uint64_t size, u
         }
     }
 
-    // High-entropy packed/virtualized executables (e.g. VMProtect) contain hundreds of
+    // High-entropy packed/virtualized executables (e.g. VMProtect/Themida) contain hundreds of
     // random `0F 05` byte pairs across encrypted VM sections. Demoting >32 pages to NX
     // alters section page protections (visible to VirtualQuery) and trap-steps VM
-    // handlers where `pushfq` detects RFLAGS.TF=1. Keep byte-clean ntdll/pinned DRs only.
+    // handlers where `pushfq` detects RFLAGS.TF=1. Instead, run a bounded byte-clean
+    // high-confidence scorer to pin the real inline `0F 05` VM/stub handler directly on a
+    // hardware DR execute slot (zero NX page edits, zero TF=1 faults; RF=1 is hardware-masked).
     if (pageCandidates.size() > 32u && activeAntiDebugPolicy_.byteCleanNtdllDrHooks) {
-        addAntiDebugWarning(
-            "skipped bulk NX page demotion on high-density packed image to preserve page protections and avoid TF exposure; ntdll/pinned DR0-DR3 traps remain active");
+        uint64_t autoPinned = 0;
+        uint64_t evictedNtdllCount = 0;
+        if (activeAntiDebugPolicy_.pinnedDirectSyscallRvas.empty()) {
+            std::vector<HighConfidenceDirectSyscall> highConf;
+            auto collectHighConfSpan = [&](uint64_t spanBegin, uint64_t spanEnd) {
+                uint64_t cur = spanBegin & ~uint64_t{0xFFFull};
+                std::vector<uint8_t> buf;
+                while (cur < spanEnd) {
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (!VirtualQueryEx(hp, reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) ||
+                        !mbi.RegionSize) {
+                        cur += 0x1000u;
+                        continue;
+                    }
+                    const uint64_t regBase = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+                    const uint64_t regEnd = regBase > UINT64_MAX - mbi.RegionSize
+                                          ? UINT64_MAX : regBase + mbi.RegionSize;
+                    const uint64_t walkEnd = std::min<uint64_t>(regEnd, spanEnd);
+                    if (mbi.State == MEM_COMMIT && IsExecutablePageProtect(mbi.Protect)) {
+                        uint64_t chunkStart = std::max<uint64_t>(cur, spanBegin);
+                        while (chunkStart < walkEnd) {
+                            const size_t chunkLen = static_cast<size_t>(
+                                std::min<uint64_t>(walkEnd - chunkStart, kChunkBytes));
+                            const size_t overlapBefore = chunkStart > spanBegin ? 32u : 0u;
+                            const uint64_t readStart = chunkStart - overlapBefore;
+                            const size_t readLen = static_cast<size_t>(
+                                std::min<uint64_t>(walkEnd - readStart,
+                                                   uint64_t{overlapBefore} + chunkLen + 256u));
+                            buf.resize(readLen);
+                            SIZE_T got = 0;
+                            if (ReadProcessMemory(hp, reinterpret_cast<LPCVOID>(readStart),
+                                                  buf.data(), buf.size(), &got) && got >= 4) {
+                                const auto localTop = FindHighConfidenceDirectSyscalls(
+                                    readStart, buf.data(), static_cast<size_t>(got), 4);
+                                for (const auto& cand : localTop) {
+                                    if (cand.va < chunkStart || cand.va >= chunkStart + chunkLen)
+                                        continue;
+                                    if (promotedSyscallAddrs_.count(cand.va) != 0)
+                                        continue;
+                                    if (decoder) {
+                                        const size_t relAfter = static_cast<size_t>((cand.va - readStart) + 2u);
+                                        if (relAfter < static_cast<size_t>(got)) {
+                                            Instruction nextIns;
+                                            const size_t avail = std::min<size_t>(15u, static_cast<size_t>(got) - relAfter);
+                                            if (!decoder->decodeOne(buf.data() + relAfter, avail, cand.va + 2u, nextIns) ||
+                                                !nextIns.length || nextIns.length > 15 ||
+                                                !isPlausiblePostSyscallMnemonic(nextIns.mnemonic))
+                                                continue;
+                                        }
+                                    }
+                                    auto dup = std::find_if(highConf.begin(), highConf.end(),
+                                        [&](const auto& x) { return x.va == cand.va; });
+                                    if (dup == highConf.end()) highConf.push_back(cand);
+                                    else if (cand.score > dup->score) dup->score = cand.score;
+                                }
+                            }
+                            chunkStart += chunkLen;
+                        }
+                    }
+                    if (regEnd <= cur) break;
+                    cur = regEnd;
+                }
+            };
+
+            for (const auto& section : sections) {
+                if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+                uint64_t span = std::max<uint32_t>(section.Misc.VirtualSize, section.SizeOfRawData);
+                if (size && section.VirtualAddress >= size) continue;
+                if (size) span = std::min<uint64_t>(span, size - section.VirtualAddress);
+                if (!span || base > UINT64_MAX - section.VirtualAddress) continue;
+                const uint64_t secBegin = base + section.VirtualAddress;
+                if (span > UINT64_MAX - secBegin) continue;
+                collectHighConfSpan(secBegin, secBegin + span);
+            }
+
+            // On Attach after unpacking, protectors may allocate small committed MEM_PRIVATE
+            // executable regions for unpacked VM/syscall thunks. Scan bounded private executable
+            // allocations (<= 4 MiB per region, <= 16 MiB total) if no in-image handler scored higher.
+            if (!sessionIsLaunch_) {
+                uint64_t privateBytesScanned = 0;
+                constexpr uint64_t kMaxPrivateRegionBytes = 4u * 1024u * 1024u;
+                constexpr uint64_t kMaxPrivateTotalBytes = 16u * 1024u * 1024u;
+                uint64_t probe = 0x10000u;
+                while (probe < 0x7FFFFFFF0000ull && privateBytesScanned < kMaxPrivateTotalBytes) {
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (!VirtualQueryEx(hp, reinterpret_cast<LPCVOID>(probe), &mbi, sizeof(mbi)) ||
+                        !mbi.RegionSize)
+                        break;
+                    const uint64_t regBase = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+                    const uint64_t regEnd = regBase > UINT64_MAX - mbi.RegionSize
+                                          ? UINT64_MAX : regBase + mbi.RegionSize;
+                    if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+                        mbi.RegionSize <= kMaxPrivateRegionBytes &&
+                        IsExecutablePageProtect(mbi.Protect)) {
+                        const uint64_t budgetLeft = kMaxPrivateTotalBytes - privateBytesScanned;
+                        const uint64_t scanSpan = std::min<uint64_t>(mbi.RegionSize, budgetLeft);
+                        collectHighConfSpan(regBase, regBase + scanSpan);
+                        privateBytesScanned += scanSpan;
+                    }
+                    if (regEnd <= probe) break;
+                    probe = regEnd;
+                }
+            }
+
+            std::sort(highConf.begin(), highConf.end(),
+                [](const HighConfidenceDirectSyscall& a, const HighConfidenceDirectSyscall& b) {
+                    if (a.score != b.score) return a.score > b.score;
+                    return a.va < b.va;
+                });
+
+            // Keep 3 DR slots free for ntdll/exception concealment by pinning at most 1
+            // high-confidence inline `0F 05` handler when byte-clean ntdll DR hooks are active.
+            const size_t maxAutoPin = 1u;
+            for (size_t i = 0; i < highConf.size() && autoPinned < maxAutoPin; ++i) {
+                const uint64_t va = highConf[i].va;
+                const bool inMainImage = size && va >= base && va - base < size;
+                uint64_t evictedSpeculativeVa = 0;
+                if (armInternalSyscallHardwareBp(va,
+                                                 inMainImage ? base : 0,
+                                                 inMainImage ? size : 0,
+                                                 inMainImage ? moduleGen : 0,
+                                                 /*speculative=*/false,
+                                                 /*pinned=*/true,
+                                                 &evictedSpeculativeVa)) {
+                    if (evictedSpeculativeVa != 0) {
+                        promotedSyscallAddrs_.erase(evictedSpeculativeVa);
+                        if (antiDebugNtdllBase_ && antiDebugNtdllSize_ &&
+                            evictedSpeculativeVa >= antiDebugNtdllBase_ &&
+                            evictedSpeculativeVa - antiDebugNtdllBase_ < antiDebugNtdllSize_) {
+                            ++evictedNtdllCount;
+                            if (std::find(pendingNtdllSyscallDrs_.begin(),
+                                          pendingNtdllSyscallDrs_.end(),
+                                          evictedSpeculativeVa) == pendingNtdllSyscallDrs_.end()) {
+                                pendingNtdllSyscallDrs_.insert(pendingNtdllSyscallDrs_.begin(),
+                                                               evictedSpeculativeVa);
+                            }
+                        }
+                    }
+                    promotedSyscallAddrs_.insert(va);
+                    ++autoPinned;
+                }
+            }
+            if (autoPinned || evictedNtdllCount) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                antiDebugStats_.directSyscallPinnedArmed += autoPinned;
+                antiDebugStats_.directSyscallCandidateSites += highConf.size();
+                if (antiDebugStats_.directSyscallNtdllDrsArmed >= evictedNtdllCount)
+                    antiDebugStats_.directSyscallNtdllDrsArmed -= evictedNtdllCount;
+                else
+                    antiDebugStats_.directSyscallNtdllDrsArmed = 0;
+            }
+        }
+        addAntiDebugWarning(autoPinned > 0
+            ? "skipped bulk NX page demotion on high-density packed image and auto-pinned high-confidence inline 0F 05 syscall handler on a byte-clean DR slot"
+            : "skipped bulk NX page demotion on high-density packed image to preserve page protections and avoid TF exposure; ntdll/pinned DR0-DR3 traps remain active");
         return;
     }
 
@@ -4629,11 +4941,11 @@ bool Debugger::handleDirectSyscall(uint64_t va, uint32_t tid, bool viaDr, Regist
         activeAntiDebugPolicy_, call, infoClass, outputLength, invalidHandle,
         8, sameTargetHandle, informationBufferPresent);
     if (!decision.intercept) {
-        // On stealth launches, VMProtect/protectors query ProcessBasicInformation (cls=0)
-        // to inspect InheritedFromUniqueProcessId and flag debugger parent processes.
-        // Run the real syscall once and replace our debugger PID with explorer.exe's PID.
-        if (sessionIsLaunch_ &&
-            activeAntiDebugPolicy_.hideBeingDebugged &&
+        // On stealth launches and untouched-launch -> settle -> attach flows, protectors
+        // query ProcessBasicInformation (cls=0) to inspect InheritedFromUniqueProcessId
+        // and flag debugger parent processes. Run the real syscall once and replace our
+        // debugger PID (when parentField == GetCurrentProcessId()) with explorer.exe's PID.
+        if (activeAntiDebugPolicy_.hideBeingDebugged &&
             activeAntiDebugPolicy_.hideProcessDebugQueries &&
             call == AntiDebugCall::NtQueryInformationProcess &&
             sameTargetHandle && infoClass == 0u &&
@@ -4791,6 +5103,11 @@ bool Debugger::handleDirectSyscall(uint64_t va, uint32_t tid, bool viaDr, Regist
         case AntiDebugOutput::FalseByte: {
             const uint8_t zero = 0;
             wroteOutput = output && writeRemoteExact(hp, output, &zero, sizeof(zero));
+            break;
+        }
+        case AntiDebugOutput::ZeroThreeBytes: {
+            const uint8_t zero3[3] = { 0, 0, 0 };
+            wroteOutput = output && writeRemoteExact(hp, output, zero3, sizeof(zero3));
             break;
         }
     }
@@ -5293,6 +5610,19 @@ bool Debugger::handlePromotedDirectSyscallHit(uint32_t tid, uint8_t syscallSlots
             } else if (++syscallBurstPassThroughCount_ >= 96u) {
                 (void)clearInternalSyscallHardwareBp(matchedSlotAddr);
                 promotedSyscallAddrs_.erase(matchedSlotAddr);
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (antiDebugStats_.directSyscallNtdllDrsArmed > 0)
+                        --antiDebugStats_.directSyscallNtdllDrsArmed;
+                }
+                auto existing = std::find_if(retiredNtdllSyscalls_.begin(),
+                                             retiredNtdllSyscalls_.end(),
+                                             [&](const auto& e) { return e.va == matchedSlotAddr; });
+                if (existing == retiredNtdllSyscalls_.end()) {
+                    retiredNtdllSyscalls_.push_back({ matchedSlotAddr, nowMs, 0 });
+                } else if (existing->rearmCount < 2u) {
+                    existing->retiredTickMs = nowMs;
+                }
                 syscallBurstSlotAddr_ = 0;
                 syscallBurstStartTickMs_ = 0;
                 syscallBurstPassThroughCount_ = 0;
@@ -5302,6 +5632,14 @@ bool Debugger::handlePromotedDirectSyscallHit(uint32_t tid, uint8_t syscallSlots
                     static_cast<unsigned long long>(matchedSlotAddr));
                 addAntiDebugWarning(msg);
             }
+        }
+    }
+    if (!pendingVirtualPatchIndices_.empty() || !retiredNtdllSyscalls_.empty()) {
+        const uint64_t nowMs = GetTickCount64();
+        if (nowMs - lastPendingVirtualPatchCheckMs_ >= 50u) {
+            lastPendingVirtualPatchCheckMs_ = nowMs;
+            pollRetiredNtdllSyscallCooldowns();
+            tryArmPendingVirtualPatchDrs();
         }
     }
     if (!concealed) {
@@ -5596,6 +5934,7 @@ void Debugger::restoreAntiDebugState(bool targetAlive) {
     pendingNxRearms_.clear();
     antiDebugMainImageBase_ = 0;
     antiDebugMainImageSize_ = 0;
+    antiDebugMainImageGen_ = 0;
     antiDebugNtdllBase_ = 0;
     antiDebugNtdllSize_ = 0;
     antiDebugNtdllGen_ = 0;
@@ -5616,6 +5955,9 @@ void Debugger::restoreAntiDebugState(bool targetAlive) {
     pendingNtQueryObjectFilters_.clear();
     antiDebugDiagEvents_.clear();
     pendingNtdllSyscallDrs_.clear();
+    pendingVirtualPatchIndices_.clear();
+    lastPendingVirtualPatchCheckMs_ = 0;
+    retiredNtdllSyscalls_.clear();
     syscallBurstSlotAddr_ = 0;
     syscallBurstStartTickMs_ = 0;
     syscallBurstPassThroughCount_ = 0;
@@ -5930,6 +6272,7 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
     pendingNxRearms_.clear();
     antiDebugMainImageBase_ = 0;
     antiDebugMainImageSize_ = 0;
+    antiDebugMainImageGen_ = 0;
     antiDebugNtdllBase_ = 0;
     antiDebugNtdllSize_ = 0;
     antiDebugNtdllGen_ = 0;
@@ -5946,13 +6289,16 @@ void Debugger::threadMain(uint32_t pid, bool launch, std::wstring applicationPat
     hasSavedKiExceptionSlot_ = false;
     hasSavedKiExceptionUnwindSlot_ = false;
     sessionIsLaunch_ = launch;
-    antiDebugExplorerPid_ = (launch && activeAntiDebugPolicy_.hideBeingDebugged &&
+    antiDebugExplorerPid_ = (activeAntiDebugPolicy_.hideBeingDebugged &&
                              activeAntiDebugPolicy_.hideProcessDebugQueries)
                           ? lookupSessionExplorerPid()
                           : 0;
     pendingNtQueryObjectFilters_.clear();
     antiDebugDiagEvents_.clear();
     pendingNtdllSyscallDrs_.clear();
+    pendingVirtualPatchIndices_.clear();
+    lastPendingVirtualPatchCheckMs_ = 0;
+    retiredNtdllSyscalls_.clear();
     antiDebugRdtscBudgetRemaining_ =
         activeAntiDebugPolicy_.rdtsc == RdtscInterception::Off
         ? 0 : kAntiDebugRdtscSessionBudget;
@@ -8136,12 +8482,30 @@ ownerEventPump:
                     // A freshly created process can report PEB.ProcessHeap == 0
                     // at CREATE_PROCESS. Defer that warning and retry exactly once
                     // at the loader breakpoint, after ntdll initialized the heap.
-                    // On Attach (!launch), defer BeingDebugged concealment until
-                    // DbgUiRemoteBreakin delivers the initial break.
+                    // On native x64 Attach (!launch && !isWow64_), CREATE_THREAD redirects
+                    // the injected DbgUiRemoteBreakin thread directly to ntdll!DbgBreakPoint
+                    // (`CC C3`), which never inspects PEB->BeingDebugged. Clear BeingDebugged
+                    // immediately at CREATE_PROCESS before any target thread can run between
+                    // synthetic attach debug events; fall back to deferred concealment only
+                    // on WOW64 or non-standard ntdll stubs.
+                    bool allowImmediateHideBeingDebugged = launch;
+                    if (!launch && !isWow64_.load() && activeAntiDebugPolicy_.hideBeingDebugged) {
+                        if (HMODULE localNtdll = GetModuleHandleW(L"ntdll.dll")) {
+                            const uint64_t localBreakPt = reinterpret_cast<uint64_t>(
+                                GetProcAddress(localNtdll, "DbgBreakPoint"));
+                            uint8_t bpBytes[2]{};
+                            if (localBreakPt &&
+                                readRemoteExact((HANDLE)hProcess_, localBreakPt, bpBytes, sizeof(bpBytes)) &&
+                                bpBytes[0] == 0xCCu && bpBytes[1] == 0xC3u) {
+                                x64DirectBreakPointWakeReady_.store(true, std::memory_order_release);
+                                allowImmediateHideBeingDebugged = true;
+                            }
+                        }
+                    }
                     const bool stealthLaunchHeapFallback =
                         launch && activeAntiDebugPolicy_.hideBeingDebugged;
                     antiDebugHeapRetryPending = !normalizeAntiDebugEnvironment(
-                        true, heapInventory.get(), /*allowHideBeingDebugged=*/launch,
+                        true, heapInventory.get(), allowImmediateHideBeingDebugged,
                         stealthLaunchHeapFallback);
                     mainImageBase = main.base;
                     mainImageSize = main.size;
@@ -9989,6 +10353,8 @@ ownerEventPump:
         serviceMemoryCommands(controlEpoch);
         serviceRegisterCommands(controlEpoch);
         serviceHardwareBreakpointCommands(controlEpoch);
+        pollRetiredNtdllSyscallCooldowns();
+        if (!pendingVirtualPatchIndices_.empty()) tryArmPendingVirtualPatchDrs();
         if (!pendingNtdllSyscallDrs_.empty()) armByteCleanNtdllSyscallDrs();
         serviceThreadCommands(controlEpoch);
         // A JNI_CreateJavaVM one-shot that was deferred because the single temp-bp

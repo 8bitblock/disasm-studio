@@ -1,16 +1,10 @@
-[
-  {
+{
+  "tree-sitter": {
     "repository": "https://github.com/tree-sitter/tree-sitter",
-    "version": "v0.25.10",
-    "commit": "da6fe9beb4f7f67beb75914ca8e0d48ae48d6406",
-    "archiveSha256": "ad5040537537012b16ef6e1210a572b927c7cdc2b99d1ee88d44a7dcdc3ff44c",
-    "archiveUrl": "https://codeload.github.com/tree-sitter/tree-sitter/tar.gz/refs/tags/v0.25.10"
+    "tag": "v0.25.10"
   },
-  {
+  "tree-sitter-javascript": {
     "repository": "https://github.com/tree-sitter/tree-sitter-javascript",
-    "version": "v0.25.0",
-    "commit": "44c892e0be055ac465d5eeddae6d3e194424e7de",
-    "archiveSha256": "9712fc283d3dc01d996d20b6392143445d05867a7aad76fdd723824468428b86",
-    "archiveUrl": "https://codeload.github.com/tree-sitter/tree-sitter-javascript/tar.gz/refs/tags/v0.25.0"
+    "branch": "master"
   }
-]
+}

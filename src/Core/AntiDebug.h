@@ -114,6 +114,7 @@ enum class AntiDebugOutput : uint8_t {
     OneU32,
     KernelDebuggerInfo, // {DebuggerEnabled=FALSE, DebuggerNotPresent=TRUE}
     FalseByte,
+    ZeroThreeBytes,     // SystemKernelDebuggerInformationEx {Allowed=0, Enabled=0, Present=0}
 };
 
 struct AntiDebugDecision {
@@ -216,6 +217,25 @@ std::vector<uint64_t> FindDirectSyscallCandidates(uint64_t baseVa,
                                                   const uint8_t* bytes,
                                                   size_t len,
                                                   size_t maxCandidates = 4096);
+
+struct HighConfidenceDirectSyscall {
+    uint64_t va = 0;
+    uint32_t score = 0;
+};
+
+// Scores a `0F 05` site at `bytes[syscallOffset]` within `[0, len)` for packed or
+// virtualized images (such as VMProtect/Themida) where high-entropy sections produce
+// >32 noisy raw `0F 05` pages. Returns 0 unless surrounding bytes match a canonical
+// x64 syscall stub (`mov r10, rcx; ...; syscall`) or a clean GPR/stack VM exit/entry
+// `syscall` handler (`pop .../mov r10,...; syscall; [in-bounds jmp ->] save rax/...`).
+uint32_t ScoreHighConfidenceDirectSyscallSite(const uint8_t* bytes,
+                                              size_t len,
+                                              size_t syscallOffset) noexcept;
+std::vector<HighConfidenceDirectSyscall> FindHighConfidenceDirectSyscalls(
+    uint64_t baseVa,
+    const uint8_t* bytes,
+    size_t len,
+    size_t maxResults = 8);
 
 // Zero TotalNumberOfObjects/Handles and HighWaterNumberOfObjects/Handles for any
 // "DebugObject" entry inside an x64 NtQueryObject(ObjectType[s]Information) buffer.

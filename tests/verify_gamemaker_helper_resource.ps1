@@ -1,67 +1,95 @@
+# Verify embedded IDR_GML_HELPER (30101, RT_RCDATA=10) in DisasmStudio.exe matches the built GameMakerHelper.dll byte-for-byte.
+[CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string] $Executable,
-    [Parameter(Mandatory = $true)][string] $HelperDll
+    [Parameter(Mandatory)]
+    [string]$Executable,
+    [Parameter(Mandatory)]
+    [string]$HelperDll
 )
 
 $ErrorActionPreference = 'Stop'
-$imagePath = (Resolve-Path -LiteralPath $Executable).Path
-$helperPath = (Resolve-Path -LiteralPath $HelperDll).Path
-$maximumHelperBytes = 32MB
-$helperInfo = Get-Item -LiteralPath $helperPath
-if ($helperInfo.Length -lt 512 -or $helperInfo.Length -gt $maximumHelperBytes) {
-    throw "GameMaker helper has an invalid resource size: $($helperInfo.Length)"
+$exePath = [IO.Path]::GetFullPath($Executable)
+$dllPath = [IO.Path]::GetFullPath($HelperDll)
+
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+    throw "Executable not found for GameMaker helper resource verification: $exePath"
+}
+if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
+    throw "GameMakerHelper.dll not found for resource freshness verification: $dllPath"
 }
 
-if (-not ('DisasmStudioHelperResource.Native' -as [type])) {
+if (-not ('DsPeResourceReader' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
-namespace DisasmStudioHelperResource {
-    public static class Native {
-        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-        public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
-        [DllImport("kernel32.dll", SetLastError=true)]
-        public static extern bool FreeLibrary(IntPtr module);
-        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-        public static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
-        [DllImport("kernel32.dll", SetLastError=true)]
-        public static extern uint SizeofResource(IntPtr module, IntPtr resource);
-        [DllImport("kernel32.dll", SetLastError=true)]
-        public static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
-        [DllImport("kernel32.dll", SetLastError=true)]
-        public static extern IntPtr LockResource(IntPtr resource);
+
+public static class DsPeResourceReader {
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+    private const uint LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x00000020;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FreeLibrary(IntPtr hLibModule);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LockResource(IntPtr hResData);
+
+    public static byte[] ReadRcData(string imagePath, int resourceId) {
+        IntPtr mod = LoadLibraryExW(imagePath, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        if (mod == IntPtr.Zero) {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "LoadLibraryExW failed for " + imagePath);
+        }
+        try {
+            IntPtr res = FindResourceW(mod, (IntPtr)resourceId, (IntPtr)10);
+            if (res == IntPtr.Zero) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Missing RCDATA resource ID " + resourceId);
+            }
+            uint size = SizeofResource(mod, res);
+            IntPtr loaded = LoadResource(mod, res);
+            IntPtr ptr = loaded != IntPtr.Zero ? LockResource(loaded) : IntPtr.Zero;
+            if (ptr == IntPtr.Zero || size == 0 || size > 32u * 1024u * 1024u) {
+                throw new InvalidOperationException("Invalid RCDATA payload for resource ID " + resourceId);
+            }
+            byte[] data = new byte[size];
+            Marshal.Copy(ptr, data, 0, (int)size);
+            return data;
+        } finally {
+            FreeLibrary(mod);
+        }
     }
 }
 '@
 }
 
-# Read the executable as a resource image. This never executes its entry point.
-$module = [DisasmStudioHelperResource.Native]::LoadLibraryExW($imagePath, [IntPtr]::Zero, 0x22)
-if ($module -eq [IntPtr]::Zero) { throw "Cannot inspect application resources: $imagePath" }
-try {
-    $resource = [DisasmStudioHelperResource.Native]::FindResourceW($module, [IntPtr]30101, [IntPtr]10)
-    if ($resource -eq [IntPtr]::Zero) { throw 'DisasmStudio is missing its embedded GameMaker helper (RCDATA 30101).' }
-    $length = [DisasmStudioHelperResource.Native]::SizeofResource($module, $resource)
-    if ($length -lt 512 -or $length -gt $maximumHelperBytes -or $length -ne $helperInfo.Length) {
-        throw "Embedded GameMaker helper size is stale or invalid: embedded $length, current DLL $($helperInfo.Length)."
-    }
-    $loaded = [DisasmStudioHelperResource.Native]::LoadResource($module, $resource)
-    $pointer = [DisasmStudioHelperResource.Native]::LockResource($loaded)
-    if ($pointer -eq [IntPtr]::Zero) { throw 'Cannot read embedded GameMaker helper bytes.' }
-    $embeddedBytes = [byte[]]::new($length)
-    [Runtime.InteropServices.Marshal]::Copy($pointer, $embeddedBytes, 0, $length)
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $embeddedHash = [BitConverter]::ToString($sha.ComputeHash($embeddedBytes)).Replace('-', '')
-        $helperStream = [IO.File]::OpenRead($helperPath)
-        try {
-            $currentHash = [BitConverter]::ToString($sha.ComputeHash($helperStream)).Replace('-', '')
-        } finally { $helperStream.Dispose() }
-    } finally { $sha.Dispose() }
-    if ($embeddedHash -ne $currentHash) {
-        throw "Embedded GameMaker helper is stale: embedded SHA256 $embeddedHash, current DLL SHA256 $currentHash."
-    }
-    Write-Host "GameMaker helper resource verified: $length bytes, SHA256 $currentHash"
-} finally {
-    [void][DisasmStudioHelperResource.Native]::FreeLibrary($module)
+$expectedLength = (Get-Item -LiteralPath $dllPath).Length
+$expectedHash = (Get-FileHash -LiteralPath $dllPath -Algorithm SHA256).Hash
+$embeddedBytes = [DsPeResourceReader]::ReadRcData($exePath, 30101)
+
+if ($embeddedBytes.LongLength -ne $expectedLength) {
+    throw "Embedded GameMakerHelper resource length ($($embeddedBytes.LongLength)) does not match '$dllPath' ($expectedLength)."
 }
+
+$sha = [Security.Cryptography.SHA256]::Create()
+try {
+    $actualHash = [BitConverter]::ToString($sha.ComputeHash($embeddedBytes)).Replace('-', '')
+} finally {
+    $sha.Dispose()
+}
+
+if ($actualHash -ine $expectedHash) {
+    throw "Embedded GameMakerHelper SHA-256 ($actualHash) is stale compared to '$dllPath' ($expectedHash)."
+}
+
+Write-Host "Verified embedded GameMakerHelper.dll freshness ($expectedLength bytes, SHA-256 $actualHash)."

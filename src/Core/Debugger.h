@@ -543,6 +543,7 @@ public:
     bool setAntiDebugPolicy(const AntiDebugPolicy& policy, std::string* error = nullptr);
     AntiDebugPolicy antiDebugPolicy();
     AntiDebugCapabilityReport antiDebugCapabilityReport();
+    bool requestVirtualPatchSync(DebugTargetIdentity expected);
 
     // Captured-target memory observation is the public boundary. Runtime address
     // zero is valid; malformed or overflowing spans refuse before touching output
@@ -971,6 +972,8 @@ private:
     void   armByteCleanNtdllSyscallDrs();
     void   armPinnedDirectSyscallsForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
     void   armVirtualPatchDrsForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
+    void   tryArmPendingVirtualPatchDrs();
+    void   pollRetiredNtdllSyscallCooldowns();
     bool   isVirtualPatchVaLocked(uint64_t va) const noexcept;
     void   armDirectSyscallGuardForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
     bool   handleDirectSyscall(uint64_t va, uint32_t tid, bool viaDr, Registers* preReadRegs = nullptr);
@@ -1452,6 +1455,7 @@ private:
     NxPageRearmState                            pendingNxRearms_;
     uint64_t                                    antiDebugMainImageBase_ = 0;
     uint64_t                                    antiDebugMainImageSize_ = 0;
+    uint64_t                                    antiDebugMainImageGen_ = 0;
     uint64_t                                    antiDebugNtdllBase_ = 0;
     uint64_t                                    antiDebugNtdllSize_ = 0;
     uint64_t                                    antiDebugNtdllGen_ = 0;
@@ -1479,6 +1483,14 @@ private:
     std::unordered_map<uint32_t, PendingNtQueryObjectFilter> pendingNtQueryObjectFilters_;
     std::vector<std::string>                    antiDebugDiagEvents_;
     std::vector<uint64_t>                       pendingNtdllSyscallDrs_;
+    std::vector<size_t>                         pendingVirtualPatchIndices_;
+    uint64_t                                    lastPendingVirtualPatchCheckMs_ = 0;
+    struct RetiredNtdllSyscallCooldown {
+        uint64_t va = 0;
+        uint64_t retiredTickMs = 0;
+        uint32_t rearmCount = 0;
+    };
+    std::vector<RetiredNtdllSyscallCooldown>    retiredNtdllSyscalls_;
     uint64_t                                    syscallBurstSlotAddr_ = 0;
     uint64_t                                    syscallBurstStartTickMs_ = 0;
     uint32_t                                    syscallBurstPassThroughCount_ = 0;

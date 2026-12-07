@@ -1461,15 +1461,29 @@ private:
         bool active = false;
         uint32_t pid = 0;
         ProcessMemoryIdentity identity{};
+        uint64_t moduleBase = 0;
         uint64_t startTickMs = 0;
         uint64_t lastPollTickMs = 0;
+        uint64_t matchedTickMs = 0;
         uint32_t settleDelayMs = 1500;
+        uint32_t timeoutMs = 20000;
+        std::string targetExe;
         std::string targetName;
         std::string status;
         std::vector<VirtualPatchRule> rules;
         ProcessMemorySession session;
     };
     DelayedStealthAttachState          delayedStealthAttach_;
+
+    struct StealthVirtualPatchSyncState {
+        bool active = false;
+        uint64_t startTickMs = 0;
+        uint64_t lastPollTickMs = 0;
+        uint32_t timeoutMs = 20000;
+        bool syncRequested = false;
+        std::vector<VirtualPatchRule> rules;
+    };
+    StealthVirtualPatchSyncState       stealthVirtualPatchSync_;
 
     struct RepackLivePatchState {
         bool active = false;

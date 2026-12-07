@@ -494,10 +494,17 @@ AntiDebugDecision DecideAntiDebugCall(const AntiDebugPolicy& p,
             }
             break;
         case AntiDebugCall::NtQuerySystemInformation:
-            if (p.hideKernelDebuggerQuery && infoClass == 35 && outputLength >= 2 &&
-                outputLength <= 1024 && informationBufferPresent) {
-                d = { true, kStatusSuccess, AntiDebugOutput::KernelDebuggerInfo, 2,
-                      "kernel debugger reported absent" };
+            if (p.hideKernelDebuggerQuery && informationBufferPresent && outputLength <= 1024) {
+                if (infoClass == 35 && outputLength >= 2) {
+                    d = { true, kStatusSuccess, AntiDebugOutput::KernelDebuggerInfo, 2,
+                          "kernel debugger reported absent" };
+                } else if (infoClass == 149 && outputLength >= 3) {
+                    d = { true, kStatusSuccess, AntiDebugOutput::ZeroThreeBytes, 3,
+                          "SystemKernelDebuggerInformationEx reported absent" };
+                } else if (infoClass == 163 && outputLength >= 1) {
+                    d = { true, kStatusSuccess, AntiDebugOutput::FalseByte, 1,
+                          "SystemKernelDebuggerFlags reported absent" };
+                }
             }
             break;
         case AntiDebugCall::NtQueryInformationThread:
@@ -931,6 +938,465 @@ std::vector<uint64_t> FindDirectSyscallCandidates(uint64_t baseVa,
         }
     }
     return out;
+}
+
+namespace {
+struct CleanX64Ins {
+    size_t len = 0;
+    bool isPush = false;
+    bool isPop = false;
+    bool isPushfq = false;
+    bool isPopfq = false;
+    bool writesR10 = false;
+    bool writesRax = false;
+    bool savesRaxToMem = false;
+    bool consumesRax = false;
+    bool isJmp = false;
+    bool isIndirectJmp = false;
+    bool isRet = false;
+    int64_t jmpDisp = 0;
+};
+
+size_t decodeCleanModRm(const uint8_t* p, size_t avail,
+                        uint8_t& mod, uint8_t& reg, uint8_t& rm) noexcept {
+    if (avail < 1) return 0;
+    mod = static_cast<uint8_t>((p[0] >> 6) & 3u);
+    reg = static_cast<uint8_t>((p[0] >> 3) & 7u);
+    rm  = static_cast<uint8_t>(p[0] & 7u);
+    if (mod == 3u) return 1;
+    size_t len = 1;
+    const bool hasSib = (rm == 4u);
+    uint8_t sibBase = 0;
+    if (hasSib) {
+        if (avail < 2) return 0;
+        sibBase = static_cast<uint8_t>(p[1] & 7u);
+        len = 2;
+    }
+    if (mod == 0u) {
+        if ((!hasSib && rm == 5u) || (hasSib && sibBase == 5u)) len += 4;
+    } else if (mod == 1u) {
+        len += 1;
+    } else {
+        len += 4;
+    }
+    return len <= avail ? len : 0;
+}
+
+uint32_t readLeU32(const uint8_t* p) noexcept {
+    return uint32_t{p[0]} |
+           (uint32_t{p[1]} << 8) |
+           (uint32_t{p[2]} << 16) |
+           (uint32_t{p[3]} << 24);
+}
+
+CleanX64Ins decodeCleanX64GprIns(const uint8_t* p, size_t avail) noexcept {
+    CleanX64Ins ins;
+    if (!p || avail == 0) return ins;
+    if (avail >= 2 && p[0] == 0x00u && p[1] == 0x00u) return ins; // zero-padding noise
+
+    // Canonical 0x66 NOPs (`66 90` or `66 0F 1F /0`)
+    if (p[0] == 0x66u) {
+        if (avail >= 2 && p[1] == 0x90u) { ins.len = 2; return ins; }
+        if (avail >= 4 && p[1] == 0x0Fu && p[2] == 0x1Fu) {
+            uint8_t mod = 0, reg = 0, rm = 0;
+            const size_t ml = decodeCleanModRm(p + 3, avail - 3, mod, reg, rm);
+            if (ml && reg == 0u) ins.len = 3 + ml;
+        }
+        return ins;
+    }
+
+    size_t pos = 0;
+    bool hasRex = false, rexW = false, rexR = false, rexB = false;
+    uint8_t rex = 0;
+    if ((p[0] & 0xF0u) == 0x40u) {
+        hasRex = true;
+        rex = p[0];
+        rexW = (rex & 0x08u) != 0;
+        rexR = (rex & 0x04u) != 0;
+        rexB = (rex & 0x01u) != 0;
+        pos = 1;
+        if (pos >= avail) return ins;
+    }
+
+    const uint8_t op = p[pos];
+    const size_t rem = avail - pos;
+
+    // Single-byte non-REX stack / flag / nop / ret instructions
+    if (op >= 0x50u && op <= 0x57u) {
+        if (hasRex && (rex & 0x0Eu) != 0) return ins; // only 0x41 is valid on push r64
+        const uint8_t regId = static_cast<uint8_t>((op - 0x50u) | (rexB ? 8u : 0u));
+        ins.len = pos + 1;
+        ins.isPush = true;
+        if (regId == 0u) ins.savesRaxToMem = true;
+        return ins;
+    }
+    if (op >= 0x58u && op <= 0x5Fu) {
+        if (hasRex && (rex & 0x0Eu) != 0) return ins; // only 0x41 is valid on pop r64
+        const uint8_t regId = static_cast<uint8_t>((op - 0x58u) | (rexB ? 8u : 0u));
+        ins.len = pos + 1;
+        ins.isPop = true;
+        if (regId == 10u) ins.writesR10 = true;
+        if (regId == 0u) ins.writesRax = true;
+        return ins;
+    }
+    if (!hasRex) {
+        if (op == 0x90u || op == 0xF5u || op == 0xF8u || op == 0xF9u || op == 0xFCu) {
+            ins.len = 1; return ins;
+        }
+        if (op == 0x9Cu) { ins.len = 1; ins.isPushfq = true; return ins; }
+        if (op == 0x9Du) { ins.len = 1; ins.isPopfq = true; return ins; }
+        if (op == 0xC3u) { ins.len = 1; ins.isRet = true; return ins; }
+        if (op == 0xC2u && rem >= 3) {
+            const uint16_t popBytes = static_cast<uint16_t>(p[pos + 1] | (uint16_t{p[pos + 2]} << 8));
+            if (popBytes <= 0x80u && (popBytes & 7u) == 0u) {
+                ins.len = 3; ins.isRet = true;
+            }
+            return ins;
+        }
+        if (op == 0xEBu && rem >= 2) {
+            ins.len = 2; ins.isJmp = true;
+            ins.jmpDisp = static_cast<int8_t>(p[pos + 1]);
+            return ins;
+        }
+        if (op == 0xE9u && rem >= 5) {
+            ins.len = 5; ins.isJmp = true;
+            ins.jmpDisp = static_cast<int32_t>(readLeU32(p + pos + 1));
+            return ins;
+        }
+        if (op >= 0x70u && op <= 0x7Fu && rem >= 2) {
+            ins.len = 2; return ins;
+        }
+        if (op == 0xE8u && rem >= 5) {
+            ins.len = 5; return ins;
+        }
+        if (op == 0xA8u && rem >= 2) {
+            ins.len = 2; ins.consumesRax = true; return ins;
+        }
+    }
+    if ((op == 0xA9u || op == 0x3Du) && rem >= 5 && (!hasRex || rex == 0x48u)) {
+        ins.len = pos + 5; ins.consumesRax = true; return ins;
+    }
+    if (op == 0x98u && rex == 0x48u) { // cdqe
+        ins.len = 2; return ins;
+    }
+
+    // mov reg, imm32/64 (B8..BF)
+    if (op >= 0xB8u && op <= 0xBFu) {
+        const size_t immLen = rexW ? 8u : 4u;
+        if (rem < 1 + immLen) return ins;
+        const uint8_t dst = static_cast<uint8_t>((op - 0xB8u) | (rexB ? 8u : 0u));
+        ins.len = pos + 1 + immLen;
+        if (dst == 10u) ins.writesR10 = true;
+        if (dst == 0u) ins.writesRax = true;
+        return ins;
+    }
+
+    // Two-byte 0F opcodes
+    if (op == 0x0Fu) {
+        if (rem < 2) return ins;
+        const uint8_t op2 = p[pos + 1];
+        if (!hasRex && op2 >= 0x80u && op2 <= 0x8Fu && rem >= 6) {
+            ins.len = 6; return ins; // jcc rel32
+        }
+        if (op2 >= 0xC8u && op2 <= 0xCFu) { // bswap
+            ins.len = pos + 2; return ins;
+        }
+        if (op2 == 0x1Fu || (op2 >= 0x40u && op2 <= 0x4Fu) ||
+            (op2 >= 0x90u && op2 <= 0x9Fu) ||
+            op2 == 0xB6u || op2 == 0xB7u || op2 == 0xBEu || op2 == 0xBFu ||
+            op2 == 0xAFu || op2 == 0xA3u || op2 == 0xABu || op2 == 0xB3u || op2 == 0xBBu) {
+            uint8_t mod = 0, reg = 0, rm = 0;
+            const size_t ml = decodeCleanModRm(p + pos + 2, rem - 2, mod, reg, rm);
+            if (!ml) return ins;
+            if (op2 == 0x1Fu && reg != 0u) return ins;
+            if (op2 >= 0x90u && op2 <= 0x9Fu && reg != 0u) return ins;
+            ins.len = pos + 2 + ml;
+            if ((op2 >= 0x40u && op2 <= 0x4Fu) ||
+                op2 == 0xB6u || op2 == 0xB7u || op2 == 0xBEu || op2 == 0xBFu) {
+                const uint8_t dst = static_cast<uint8_t>(reg | (rexR ? 8u : 0u));
+                if (dst == 10u) ins.writesR10 = true;
+                if (dst == 0u) ins.writesRax = true;
+            }
+            return ins;
+        }
+        if (op2 == 0xBAu) { // bt/bts/btr/btc imm8
+            uint8_t mod = 0, reg = 0, rm = 0;
+            const size_t ml = decodeCleanModRm(p + pos + 2, rem - 2, mod, reg, rm);
+            if (ml && reg >= 4u && rem >= 2 + ml + 1) ins.len = pos + 2 + ml + 1;
+            return ins;
+        }
+        return ins;
+    }
+
+    // Standard ModR/M GPR instructions
+    uint8_t mod = 0, reg = 0, rm = 0;
+    const size_t ml = decodeCleanModRm(p + pos + 1, rem - 1, mod, reg, rm);
+    if (!ml) return ins;
+    const uint8_t regFull = static_cast<uint8_t>(reg | (rexR ? 8u : 0u));
+    const uint8_t rmFull  = static_cast<uint8_t>(rm | (rexB ? 8u : 0u));
+
+    switch (op) {
+        case 0x89u: // mov r/m, r
+            ins.len = pos + 1 + ml;
+            if (mod == 3u) {
+                if (rmFull == 10u) ins.writesR10 = true;
+                if (rmFull == 0u) ins.writesRax = true;
+                if (regFull == 0u) ins.consumesRax = true;
+            } else if (regFull == 0u) {
+                ins.savesRaxToMem = true;
+            }
+            return ins;
+        case 0x8Bu: // mov r, r/m
+            ins.len = pos + 1 + ml;
+            if (regFull == 10u) ins.writesR10 = true;
+            if (regFull == 0u) ins.writesRax = true;
+            return ins;
+        case 0x8Du: // lea r, m
+            if (mod == 3u) return ins;
+            ins.len = pos + 1 + ml;
+            if (regFull == 10u) ins.writesR10 = true;
+            if (regFull == 0u) ins.writesRax = true;
+            return ins;
+        case 0x87u: // xchg r/m, r
+            ins.len = pos + 1 + ml;
+            if (regFull == 10u || (mod == 3u && rmFull == 10u)) ins.writesR10 = true;
+            if (regFull == 0u || (mod == 3u && rmFull == 0u)) ins.writesRax = true;
+            if (mod != 3u && regFull == 0u) ins.savesRaxToMem = true;
+            return ins;
+        case 0x63u: // movsxd
+            if (!rexW) return ins;
+            ins.len = pos + 1 + ml;
+            if (regFull == 10u) ins.writesR10 = true;
+            if (regFull == 0u) ins.writesRax = true;
+            return ins;
+        case 0x01u: case 0x09u: case 0x21u: case 0x29u: case 0x31u: // ALU r/m, r
+            ins.len = pos + 1 + ml;
+            if (mod == 3u) {
+                if (rmFull == 10u) ins.writesR10 = true;
+                if (rmFull == 0u) ins.writesRax = true;
+            }
+            return ins;
+        case 0x03u: case 0x0Bu: case 0x23u: case 0x2Bu: case 0x33u: // ALU r, r/m
+            ins.len = pos + 1 + ml;
+            if (regFull == 10u) ins.writesR10 = true;
+            if (regFull == 0u) ins.writesRax = true;
+            return ins;
+        case 0x39u: case 0x3Bu: case 0x84u: case 0x85u: // cmp / test
+            ins.len = pos + 1 + ml;
+            if (regFull == 0u || (mod == 3u && rmFull == 0u)) ins.consumesRax = true;
+            return ins;
+        case 0x81u: // ALU r/m, imm32
+            if (rem < 1 + ml + 4) return ins;
+            ins.len = pos + 1 + ml + 4;
+            if (reg == 7u && mod == 3u && rmFull == 0u) ins.consumesRax = true;
+            return ins;
+        case 0x83u: // ALU r/m, imm8
+            if (rem < 1 + ml + 1) return ins;
+            ins.len = pos + 1 + ml + 1;
+            if (reg == 7u && mod == 3u && rmFull == 0u) ins.consumesRax = true;
+            return ins;
+        case 0xC7u: // mov r/m, imm32
+            if (reg != 0u || rem < 1 + ml + 4) return ins;
+            ins.len = pos + 1 + ml + 4;
+            if (mod == 3u) {
+                if (rmFull == 10u) ins.writesR10 = true;
+                if (rmFull == 0u) ins.writesRax = true;
+            }
+            return ins;
+        case 0xC1u: // shift r/m, imm8
+            if (reg == 6u || rem < 1 + ml + 1) return ins;
+            ins.len = pos + 1 + ml + 1;
+            return ins;
+        case 0xD1u: case 0xD3u: // shift r/m, 1 / cl
+            if (reg == 6u) return ins;
+            ins.len = pos + 1 + ml;
+            return ins;
+        case 0xF7u: // not / neg / test imm32
+            if (reg == 2u || reg == 3u) { ins.len = pos + 1 + ml; return ins; }
+            if (reg == 0u && rem >= 1 + ml + 4) {
+                ins.len = pos + 1 + ml + 4;
+                if (mod == 3u && rmFull == 0u) ins.consumesRax = true;
+            }
+            return ins;
+        case 0xFFu:
+            if (reg == 0u || reg == 1u) { ins.len = pos + 1 + ml; return ins; } // inc/dec
+            if (reg == 4u && (!hasRex || (rex & 0x0Eu) == 0)) {
+                ins.len = pos + 1 + ml;
+                ins.isIndirectJmp = true;
+                return ins;
+            }
+            if (reg == 6u && (!hasRex || (rex & 0x0Eu) == 0)) {
+                ins.len = pos + 1 + ml;
+                ins.isPush = true;
+                return ins;
+            }
+            return ins;
+        default:
+            return ins;
+    }
+}
+} // namespace
+
+uint32_t ScoreHighConfidenceDirectSyscallSite(const uint8_t* bytes,
+                                              size_t len,
+                                              size_t syscallOffset) noexcept {
+    if (!bytes || syscallOffset + 2 >= len) return 0;
+    if (bytes[syscallOffset] != 0x0Fu || bytes[syscallOffset + 1] != 0x05u) return 0;
+
+    const size_t afterStart = syscallOffset + 2;
+    const uint8_t* after = bytes + afterStart;
+    const size_t afterAvail = len - afterStart;
+    if (!LooksLikeDirectSyscallFollowBytes(after, afterAvail)) return 0;
+
+    // 1. Canonical / Hell's Gate / SysWhispers / inline x64 syscall stub:
+    //    `mov r10, rcx` (`4C 8B D1` or `49 89 CA`) within 32 bytes before `0F 05`.
+    const size_t preWindowStart = syscallOffset > 32u ? (syscallOffset - 32u) : 0u;
+    bool hasMovR10Rcx = false;
+    bool hasPlausibleSsnImm = false;
+    for (size_t k = preWindowStart; k + 3 <= syscallOffset; ++k) {
+        if ((bytes[k] == 0x4Cu && bytes[k + 1] == 0x8Bu && bytes[k + 2] == 0xD1u) ||
+            (bytes[k] == 0x49u && bytes[k + 1] == 0x89u && bytes[k + 2] == 0xCAu)) {
+            hasMovR10Rcx = true;
+        }
+        if (k + 5 <= syscallOffset && bytes[k] == 0xB8u) {
+            const uint32_t imm = readLeU32(bytes + k + 1);
+            if (imm > 0u && imm < 0x0800u) hasPlausibleSsnImm = true;
+        }
+    }
+    if (hasMovR10Rcx) {
+        // Reject wild random `E9 rel32` jumps outside +/-64 MiB.
+        if (after[0] == 0xE9u) {
+            if (afterAvail < 5) return 0;
+            const int64_t rel = static_cast<int32_t>(readLeU32(after + 1));
+            if (rel < -(64LL << 20) || rel > (64LL << 20)) return 0;
+        }
+        uint32_t score = 115;
+        if (hasPlausibleSsnImm) score += 25;
+        if (after[0] == 0xC3u ||
+            (afterAvail >= 2 && after[0] == 0x85u && after[1] == 0xC0u) ||
+            (afterAvail >= 5 && after[0] == 0x48u && after[1] == 0x83u &&
+             after[2] == 0xC4u && after[4] == 0xC3u)) {
+            score += 20;
+        }
+        return score;
+    }
+
+    // 2. Obfuscated / VMProtect VMSyscall VM exit-entry handler:
+    //    Step forward from `syscallOffset + 2`, following up to 3 in-bounds `EB`/`E9`
+    //    unconditional jumps, requiring strictly clean GPR/stack x64 instructions
+    //    that save/consume `RAX` (e.g. `push rax` + VM frame pushes, `mov [rsp+..], rax`,
+    //    `test eax, eax`, or `ret`).
+    size_t cur = afterStart;
+    size_t postSteps = 0;
+    size_t jmpHops = 0;
+    size_t postPushCount = 0;
+    bool postSavesRax = false;
+    bool postConsumesRax = false;
+    bool postTerminatedCleanly = false;
+    std::array<size_t, 8> visited{};
+    size_t visitedCount = 0;
+
+    while (postSteps < 7 && cur < len) {
+        bool seen = false;
+        for (size_t v = 0; v < visitedCount; ++v)
+            if (visited[v] == cur) { seen = true; break; }
+        if (seen) break;
+        if (visitedCount < visited.size()) visited[visitedCount++] = cur;
+
+        const CleanX64Ins ins = decodeCleanX64GprIns(bytes + cur, len - cur);
+        if (ins.len == 0) return 0;
+        ++postSteps;
+        if (ins.isPush || ins.isPushfq) ++postPushCount;
+        if (ins.savesRaxToMem) postSavesRax = true;
+        if (ins.consumesRax) postConsumesRax = true;
+        if (ins.isRet) {
+            postTerminatedCleanly = true;
+            break;
+        }
+        if (ins.isIndirectJmp) {
+            postTerminatedCleanly = postSteps >= 3;
+            break;
+        }
+        if (ins.isJmp) {
+            if (++jmpHops > 3) break;
+            const int64_t nextOff = static_cast<int64_t>(cur + ins.len) + ins.jmpDisp;
+            if (nextOff < 0 || static_cast<uint64_t>(nextOff) >= len) return 0;
+            cur = static_cast<size_t>(nextOff);
+            continue;
+        }
+        cur += ins.len;
+    }
+
+    const bool postValid =
+        (postTerminatedCleanly || postSteps >= 5) &&
+        (postTerminatedCleanly || postConsumesRax ||
+         (postSavesRax && postPushCount >= 2) ||
+         (postSavesRax && postSteps >= 5));
+    if (!postValid) return 0;
+
+    // 3. Verify a clean backward-aligned GPR/stack instruction sequence landing
+    //    exact-to-byte at `syscallOffset` with explicit `R10` setup or VM register-frame pops.
+    const size_t maxBack = std::min<size_t>(syscallOffset, 24u);
+    uint32_t bestPreScore = 0;
+    for (size_t back = 4; back <= maxBack; ++back) {
+        size_t p = syscallOffset - back;
+        size_t insCount = 0;
+        size_t popCount = 0;
+        bool writesR10 = false;
+        bool writesRax = false;
+        bool sawPopfq = false;
+        bool exact = true;
+        while (p < syscallOffset) {
+            const CleanX64Ins ins = decodeCleanX64GprIns(bytes + p, syscallOffset - p);
+            if (ins.len == 0 || ins.isJmp || ins.isIndirectJmp || ins.isRet) {
+                exact = false;
+                break;
+            }
+            ++insCount;
+            if (ins.isPop) ++popCount;
+            if (ins.isPopfq) sawPopfq = true;
+            if (ins.writesR10) writesR10 = true;
+            if (ins.writesRax) writesRax = true;
+            p += ins.len;
+        }
+        if (!exact || p != syscallOffset || insCount < 3) continue;
+
+        const bool strongFrame =
+            (writesR10 && (writesRax || hasPlausibleSsnImm || popCount >= 1)) ||
+            (popCount >= 3 && (writesR10 || writesRax || sawPopfq));
+        if (strongFrame) {
+            const uint32_t sc = 85u +
+                static_cast<uint32_t>(std::min<size_t>(25u, (popCount + postPushCount) * 4u)) +
+                (writesR10 ? 12u : 0u) +
+                (postSavesRax ? 8u : 0u);
+            if (sc > bestPreScore) bestPreScore = sc;
+        }
+    }
+    return bestPreScore;
+}
+
+std::vector<HighConfidenceDirectSyscall> FindHighConfidenceDirectSyscalls(
+    uint64_t baseVa,
+    const uint8_t* bytes,
+    size_t len,
+    size_t maxResults) {
+    std::vector<HighConfidenceDirectSyscall> found;
+    if (!bytes || len < 6 || !maxResults) return found;
+    for (size_t i = 0; i + 2 < len; ++i) {
+        if (bytes[i] == 0x0Fu && bytes[i + 1] == 0x05u) {
+            const uint32_t score = ScoreHighConfidenceDirectSyscallSite(bytes, len, i);
+            if (score > 0 && i <= std::numeric_limits<uint64_t>::max() - baseVa) {
+                found.push_back({ baseVa + i, score });
+            }
+        }
+    }
+    std::stable_sort(found.begin(), found.end(),
+                     [](const HighConfidenceDirectSyscall& a,
+                        const HighConfidenceDirectSyscall& b) {
+                         return a.score > b.score;
+                     });
+    if (found.size() > maxResults) found.resize(maxResults);
+    return found;
 }
 
 bool NxPageRearmState::begin(uint32_t tid, uint64_t pageBase,

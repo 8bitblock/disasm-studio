@@ -1,38 +1,26 @@
 {
-  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
-  "name": "disasm-studio",
+  "name": "disasmstudio",
   "version": "1.0.0",
-  "builtin-baseline": "cbb38f7824373004154d678b0eb54bff4e5466ea",
-  "description": "ImGui + DirectX11 disassembler / reverse-engineering workbench.",
+  "builtin-baseline": "abb6dda5cc32914d2e64d7d72b974dc301d1fc8a",
   "dependencies": [
     {
       "name": "imgui",
       "features": [
+        "docking-experimental",
         "dx11-binding",
-        "win32-binding",
-        "docking-experimental"
+        "win32-binding"
       ]
     },
     "zydis",
-    {
-      "name": "capstone",
-      "features": [
-        "x86",
-        "arm",
-        "arm64",
-        "mips",
-        "ppc",
-        "riscv"
-      ]
-    },
+    "capstone",
     "keystone"
   ],
   "features": {
     "engines": {
-      "description": "Symbolic-execution engines (Triton + Z3) for F1 clean-room synthesis and F3 path exploration. Heavy: the first build recompiles them from source (~30+ min). Enable with the 'engines' manifest feature AND define DS_HAVE_SYMENGINE; the default build uses the stub engine + the pure DefaultSolver so it stays fast.",
+      "description": "Opt-in Triton + Z3 symbolic execution engines (DsEngines=true)",
       "dependencies": [
-        "z3",
-        "triton"
+        "triton",
+        "z3"
       ]
     }
   }

@@ -1,4 +1,4 @@
-﻿#include "App.h"
+#include "App.h"
 #include "Core/OwnedModuleRead.h"
 #include "Core/GameMakerArchive.h"
 #include "Core/JavaScriptPackage.h"
@@ -34,6 +34,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
@@ -5048,6 +5049,70 @@ bool App::compileActiveVirtualPatchRules(std::vector<VirtualPatchRule>& outRules
     return true;
 }
 
+namespace {
+
+bool processHasThreadHiddenFromDebugger(uint32_t pid) noexcept {
+    if (!pid) return false;
+    using NtQueryInfoThreadFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static const auto queryThread = reinterpret_cast<NtQueryInfoThreadFn>(
+        ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+    if (!queryThread) return false;
+
+    const HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    bool anyHidden = false;
+    if (::Thread32First(snap, &te)) {
+        do {
+            if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD) &&
+                te.th32OwnerProcessID == pid) {
+                if (const HANDLE th = ::OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID)) {
+                    uint8_t hidden = 0;
+                    ULONG retLen = 0;
+                    if (queryThread(th, 17u /*ThreadHideFromDebugger*/,
+                                    &hidden, sizeof(hidden), &retLen) >= 0 &&
+                        hidden != 0) {
+                        anyHidden = true;
+                    }
+                    ::CloseHandle(th);
+                    if (anyHidden) break;
+                }
+            }
+            te.dwSize = sizeof(te);
+        } while (::Thread32Next(snap, &te));
+    }
+    ::CloseHandle(snap);
+    return anyHidden;
+}
+
+void terminateExactProcessByCreationTime(uint32_t pid, uint64_t expectedCreationTime100ns) noexcept {
+    if (!pid || !expectedCreationTime100ns) return;
+    const HANDLE hp = ::OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return;
+    FILETIME createFt{}, exitFt{}, kernelFt{}, userFt{};
+    if (::GetProcessTimes(hp, &createFt, &exitFt, &kernelFt, &userFt)) {
+        const uint64_t actualCreate =
+            (static_cast<uint64_t>(createFt.dwHighDateTime) << 32) |
+            static_cast<uint64_t>(createFt.dwLowDateTime);
+        if (actualCreate == expectedCreationTime100ns) {
+            (void)::TerminateProcess(hp, 0);
+        }
+    }
+    ::CloseHandle(hp);
+}
+
+AntiDebugPolicy buildZeroByteDrStealthPolicy(Debugger& dbg, std::vector<VirtualPatchRule> rules) {
+    const AntiDebugPolicy prev = dbg.antiDebugPolicy();
+    AntiDebugPolicy pol = RecommendedAntiDebugPolicy();
+    pol.pinnedDirectSyscallRvas = prev.pinnedDirectSyscallRvas;
+    pol.virtualPatchRules = std::move(rules);
+    return pol;
+}
+
+} // namespace
+
 bool App::launchUntouchedWithZeroByteDrPatches(bool immediateAttach) {
     repackPopup_.error.clear();
     if (ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy) {
@@ -5104,30 +5169,43 @@ bool App::launchUntouchedWithZeroByteDrPatches(bool immediateAttach) {
 
     delayedStealthAttach_.session.close();
     delayedStealthAttach_.active = false;
+    stealthVirtualPatchSync_.active = false;
     repackLivePatch_.session.close();
     repackLivePatch_.active = false;
 
     if (immediateAttach) {
-        AntiDebugPolicy pol = RecommendedAntiDebugPolicy();
-        pol.virtualPatchRules = std::move(rules);
+        AntiDebugPolicy pol = buildZeroByteDrStealthPolicy(ctx_.debug, rules);
+        const size_t ruleCount = pol.virtualPatchRules.size();
         if (!ctx_.debug.setAntiDebugPolicy(pol)) {
             repackPopup_.error = "Could not arm Hide Debugger + Zero-Byte DR virtual patch policy (debugger busy).";
             return false;
         }
+        DbgLaunchRequest req;
+        req.executable = targetExe;
+        req.breakAtEntry = false;
+        req.runFreely = true;
+        req.runAsInvoker = false;
         std::string launchErr;
-        if (!ctx_.launchAndDebug(launchErr, /*breakAtEntry=*/false,
-                                 /*runAsInvoker=*/false, /*runFreely=*/true)) {
+        if (ctx_.requestDebugLaunch(std::move(req), launchErr) == 0) {
             repackPopup_.error = "Immediate stealth launch failed: " + launchErr;
             return false;
         }
+        stealthVirtualPatchSync_.startTickMs = ::GetTickCount64();
+        stealthVirtualPatchSync_.lastPollTickMs = 0;
+        stealthVirtualPatchSync_.timeoutMs =
+            static_cast<uint32_t>(std::clamp(repackPopup_.liveTimeoutMs, 1000, 60000));
+        stealthVirtualPatchSync_.syncRequested = false;
+        stealthVirtualPatchSync_.rules = std::move(rules);
+        stealthVirtualPatchSync_.active = true;
+
         delayedStealthAttach_.status = "Launched untouched target under Byte-Clean Hide Debugger with " +
-            std::to_string(pol.virtualPatchRules.size()) +
-            " zero-byte DR virtual patch(es) armed (0 bytes written to disk or RAM).";
+            std::to_string(ruleCount) +
+            " zero-byte DR virtual patch(es) (deferred until unpack completes; 0 bytes written to disk or RAM).";
         ui::Toast(ui::ToastKind::Success, delayedStealthAttach_.status);
         return true;
     }
 
-    // Delayed Non-Debug Launch -> Settle -> Free-Running Stealth Hide & Attach + Zero-Byte DR Patches
+    // Delayed Non-Debug Launch -> Unpack & Settle -> Free-Running Stealth Hide & Attach + Zero-Byte DR Patches
     std::wstring wideExe;
     if (!wideFromUtf8(targetExe, wideExe)) {
         repackPopup_.error = "Could not encode target executable path as UTF-16.";
@@ -5165,14 +5243,18 @@ bool App::launchUntouchedWithZeroByteDrPatches(bool immediateAttach) {
     const auto snap = delayedStealthAttach_.session.snapshot();
     delayedStealthAttach_.pid = childPid;
     delayedStealthAttach_.identity = snap.identity;
+    delayedStealthAttach_.moduleBase = 0;
     delayedStealthAttach_.startTickMs = ::GetTickCount64();
     delayedStealthAttach_.lastPollTickMs = 0;
+    delayedStealthAttach_.matchedTickMs = 0;
     delayedStealthAttach_.settleDelayMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveSettleDelayMs, 0, 30000));
+    delayedStealthAttach_.timeoutMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveTimeoutMs, 1000, 60000));
+    delayedStealthAttach_.targetExe = targetExe;
     delayedStealthAttach_.targetName = slash == std::string::npos ? targetExe : targetExe.substr(slash + 1);
     delayedStealthAttach_.rules = std::move(rules);
     delayedStealthAttach_.status = "Launched untouched " + delayedStealthAttach_.targetName +
-        " (PID " + std::to_string(childPid) + ", 0 debug flags). Settling for " +
-        std::to_string(delayedStealthAttach_.settleDelayMs) + " ms before stealth DR attach...";
+        " (PID " + std::to_string(childPid) + ", 0 debug flags). Waiting for unpacked bytes + " +
+        std::to_string(delayedStealthAttach_.settleDelayMs) + " ms settle before stealth DR attach...";
     delayedStealthAttach_.active = true;
 
     ui::Toast(ui::ToastKind::Info, delayedStealthAttach_.status);
@@ -5406,33 +5488,175 @@ void App::pollRepackLivePatch() {
                 delayedStealthAttach_.active = false;
                 delayedStealthAttach_.status = "Target exited during settle delay before stealth DR attach.";
                 ui::Toast(ui::ToastKind::Warn, delayedStealthAttach_.status);
-            } else if (nowMs - delayedStealthAttach_.startTickMs >= delayedStealthAttach_.settleDelayMs) {
-                const uint32_t targetPid = delayedStealthAttach_.pid;
-                const uint64_t targetCreateTime = delayedStealthAttach_.identity.creationTime100ns;
+            } else if (processHasThreadHiddenFromDebugger(delayedStealthAttach_.pid)) {
+                // The protector set kernel ThreadHideFromDebugger during the unmanaged settle
+                // window. Attaching DebugActiveProcess to a hidden-thread process sets kernel
+                // DebugPort != 0 while DR7 must remain 0 on the hidden thread, causing an
+                // immediate "Debugger detected" popup. Cleanly retire the probe child and
+                // relaunch under Immediate Byte-Clean Stealth Launch so ThreadHideFromDebugger
+                // is intercepted and neutralized from TLS instruction #1.
+                const uint32_t probePid = delayedStealthAttach_.pid;
+                const uint64_t probeCreateTime = delayedStealthAttach_.identity.creationTime100ns;
+                const std::string targetExe = delayedStealthAttach_.targetExe;
                 const std::string targetName = delayedStealthAttach_.targetName;
+                const uint32_t timeoutMs = delayedStealthAttach_.timeoutMs;
                 std::vector<VirtualPatchRule> rules = std::move(delayedStealthAttach_.rules);
                 delayedStealthAttach_.session.close();
                 delayedStealthAttach_.active = false;
+                terminateExactProcessByCreationTime(probePid, probeCreateTime);
 
-                if (ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy) {
-                    delayedStealthAttach_.status = "Skipped delayed stealth attach for PID " +
-                        std::to_string(targetPid) + ": debugger is busy.";
+                if (ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy || targetExe.empty()) {
+                    delayedStealthAttach_.status =
+                        "Target latched ThreadHideFromDebugger before attach, and debugger was busy for automatic Stealth Launch retry.";
                     ui::Toast(ui::ToastKind::Warn, delayedStealthAttach_.status);
                 } else {
-                    AntiDebugPolicy pol = RecommendedAntiDebugPolicy();
-                    pol.virtualPatchRules = std::move(rules);
+                    AntiDebugPolicy pol = buildZeroByteDrStealthPolicy(ctx_.debug, rules);
                     const size_t ruleCount = pol.virtualPatchRules.size();
                     (void)ctx_.debug.setAntiDebugPolicy(pol);
-                    const uint64_t reqId = ctx_.debug.requestAttach(targetPid, targetCreateTime, /*runFreely=*/true);
-                    if (reqId != 0) {
-                        delayedStealthAttach_.status = "Stealth-attached to " + targetName + " (PID " +
-                            std::to_string(targetPid) + ") with " + std::to_string(ruleCount) +
-                            " zero-byte DR virtual patch(es) armed (0 bytes modified on disk or in RAM).";
-                        ui::Toast(ui::ToastKind::Success, delayedStealthAttach_.status);
+                    DbgLaunchRequest req;
+                    req.executable = targetExe;
+                    req.breakAtEntry = false;
+                    req.runFreely = true;
+                    req.runAsInvoker = false;
+                    std::string launchErr;
+                    if (ctx_.requestDebugLaunch(std::move(req), launchErr) != 0) {
+                        stealthVirtualPatchSync_.startTickMs = nowMs;
+                        stealthVirtualPatchSync_.lastPollTickMs = 0;
+                        stealthVirtualPatchSync_.timeoutMs = timeoutMs;
+                        stealthVirtualPatchSync_.syncRequested = false;
+                        stealthVirtualPatchSync_.rules = std::move(rules);
+                        stealthVirtualPatchSync_.active = true;
+
+                        delayedStealthAttach_.status =
+                            targetName + " set kernel ThreadHideFromDebugger during untouched startup; automatically relaunched under Byte-Clean Stealth Hide Debugger to intercept ThreadHideFromDebugger and arm " +
+                            std::to_string(ruleCount) + " zero-byte DR virtual patch(es) post-unpack.";
+                        ui::Toast(ui::ToastKind::Info, delayedStealthAttach_.status);
                     } else {
-                        delayedStealthAttach_.status = "Failed to queue stealth attach to PID " +
-                            std::to_string(targetPid) + ".";
+                        delayedStealthAttach_.status =
+                            "Automatic Stealth Launch retry failed after ThreadHideFromDebugger detection: " + launchErr;
                         ui::Toast(ui::ToastKind::Error, delayedStealthAttach_.status);
+                    }
+                }
+            } else {
+                if (delayedStealthAttach_.moduleBase == 0) {
+                    ProcessManager pm;
+                    const auto mods = pm.modules(delayedStealthAttach_.pid);
+                    if (!mods.empty() && mods.front().base != 0)
+                        delayedStealthAttach_.moduleBase = mods.front().base;
+                }
+
+                bool unpackedMatched = false;
+                if (delayedStealthAttach_.moduleBase != 0) {
+                    unpackedMatched = true;
+                    std::vector<uint8_t> buf;
+                    for (const auto& rule : delayedStealthAttach_.rules) {
+                        buf.assign(rule.origBytes.size(), 0);
+                        const size_t got = delayedStealthAttach_.session.read(
+                            delayedStealthAttach_.identity,
+                            delayedStealthAttach_.moduleBase + rule.rva,
+                            buf.data(), buf.size());
+                        if (got != buf.size() || buf != rule.origBytes) {
+                            unpackedMatched = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (unpackedMatched) {
+                    if (delayedStealthAttach_.matchedTickMs == 0)
+                        delayedStealthAttach_.matchedTickMs = nowMs;
+                } else {
+                    delayedStealthAttach_.matchedTickMs = 0;
+                }
+
+                const bool settleComplete =
+                    delayedStealthAttach_.matchedTickMs != 0 &&
+                    (nowMs - delayedStealthAttach_.matchedTickMs >= delayedStealthAttach_.settleDelayMs);
+                const bool timedOut =
+                    (nowMs - delayedStealthAttach_.startTickMs >= delayedStealthAttach_.timeoutMs);
+
+                if (!settleComplete && !timedOut) {
+                    if (delayedStealthAttach_.matchedTickMs != 0) {
+                        delayedStealthAttach_.status =
+                            "Unpacked target bytes verified in PID " + std::to_string(delayedStealthAttach_.pid) +
+                            "; waiting post-unpack settle delay before stealth DR attach...";
+                    }
+                } else if (timedOut && !unpackedMatched) {
+                    delayedStealthAttach_.session.close();
+                    delayedStealthAttach_.active = false;
+                    delayedStealthAttach_.status =
+                        "Timed out waiting for unpacked target bytes in PID " +
+                        std::to_string(delayedStealthAttach_.pid) + " before stealth DR attach.";
+                    ui::Toast(ui::ToastKind::Warn, delayedStealthAttach_.status);
+                } else {
+                    const uint32_t targetPid = delayedStealthAttach_.pid;
+                    const uint64_t targetCreateTime = delayedStealthAttach_.identity.creationTime100ns;
+                    const std::string targetName = delayedStealthAttach_.targetName;
+                    std::vector<VirtualPatchRule> rules = std::move(delayedStealthAttach_.rules);
+                    delayedStealthAttach_.session.close();
+                    delayedStealthAttach_.active = false;
+
+                    if (ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy) {
+                        delayedStealthAttach_.status = "Skipped delayed stealth attach for PID " +
+                            std::to_string(targetPid) + ": debugger is busy.";
+                        ui::Toast(ui::ToastKind::Warn, delayedStealthAttach_.status);
+                    } else {
+                        AntiDebugPolicy pol = buildZeroByteDrStealthPolicy(ctx_.debug, std::move(rules));
+                        const size_t ruleCount = pol.virtualPatchRules.size();
+                        (void)ctx_.debug.setAntiDebugPolicy(pol);
+                        const uint64_t reqId = ctx_.debug.requestAttach(targetPid, targetCreateTime, /*runFreely=*/true);
+                        if (reqId != 0) {
+                            delayedStealthAttach_.status = "Stealth-attached to " + targetName + " (PID " +
+                                std::to_string(targetPid) + ") with " + std::to_string(ruleCount) +
+                                " zero-byte DR virtual patch(es) armed (0 bytes modified on disk or in RAM).";
+                            ui::Toast(ui::ToastKind::Success, delayedStealthAttach_.status);
+                        } else {
+                            delayedStealthAttach_.status = "Failed to queue stealth attach to PID " +
+                                std::to_string(targetPid) + ".";
+                            ui::Toast(ui::ToastKind::Error, delayedStealthAttach_.status);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (stealthVirtualPatchSync_.active) {
+        if (stealthVirtualPatchSync_.lastPollTickMs == 0 ||
+            nowMs - stealthVirtualPatchSync_.lastPollTickMs >= 50) {
+            stealthVirtualPatchSync_.lastPollTickMs = nowMs;
+            const auto dbgSnap = ctx_.debug.snapshot();
+            const size_t expectedArmed =
+                (std::min)(stealthVirtualPatchSync_.rules.size(), kDirectSyscallMaxDrSlots);
+            if (nowMs - stealthVirtualPatchSync_.startTickMs > stealthVirtualPatchSync_.timeoutMs) {
+                stealthVirtualPatchSync_.active = false;
+            } else if (!dbgSnap.attached()) {
+                if (!ctx_.debug.lifecycleSnapshot().busy &&
+                    nowMs - stealthVirtualPatchSync_.startTickMs > 2000) {
+                    stealthVirtualPatchSync_.active = false;
+                }
+            } else if (dbgSnap.antiDebug.virtualPatchesArmed >= expectedArmed) {
+                stealthVirtualPatchSync_.active = false;
+            } else if (!stealthVirtualPatchSync_.syncRequested && !dbgSnap.modules.empty()) {
+                const uint64_t base = dbgSnap.modules.front().base;
+                const auto targetId = dbgSnap.targetIdentity();
+                if (base != 0 && targetId.valid()) {
+                    bool allUnpacked = true;
+                    std::vector<uint8_t> buf;
+                    for (size_t i = 0; i < expectedArmed; ++i) {
+                        const auto& rule = stealthVirtualPatchSync_.rules[i];
+                        buf.assign(rule.origBytes.size(), 0);
+                        const size_t got = ctx_.debug.readMemory(
+                            targetId, RuntimeVA{base + rule.rva},
+                            std::span<uint8_t>(buf.data(), buf.size()));
+                        if (got != buf.size() || buf != rule.origBytes) {
+                            allUnpacked = false;
+                            break;
+                        }
+                    }
+                    if (allUnpacked) {
+                        stealthVirtualPatchSync_.syncRequested =
+                            ctx_.debug.requestVirtualPatchSync(targetId);
                     }
                 }
             }
@@ -5601,6 +5825,10 @@ void App::renderRepackPopup() {
     ImGui::BeginDisabled(!validPe || recoveryBlocked);
     ImGui::SeparatorText("1. Zero-Byte Hardware Virtual Patching (Defeats Disk & In-Memory 'File corrupted!' CRCs)");
     ImGui::TextWrapped("Keeps the original .exe 100%% untouched on disk AND writes 0 bytes to RAM. Compiles up to 4 control-flow/return patches into CPU DR0-DR3 CONTEXT rules so continuous VMProtect/Themida memory CRC checks see pristine bytes.");
+    if (enabledPatches >= 4) {
+        ImGui::TextColored(theme::col::warn(),
+            "DR0-DR3 budget note: 4+ patches use all 4 CPU debug registers once unpacked, leaving 0 DR slots for runtime syscall concealment. Keep <= 2-3 patches enabled when testing targets with active runtime debugger checks.");
+    }
     ImGui::SetNextItemWidth(110.0f * k);
     ImGui::InputInt("Post-unpack settle (ms)", &repackPopup_.liveSettleDelayMs, 100, 500);
     repackPopup_.liveSettleDelayMs = std::clamp(repackPopup_.liveSettleDelayMs, 0, 30000);

@@ -1,20 +1,42 @@
-# Launch the built app, wait briefly, and report whether it stayed alive.
+# Launch built DisasmStudio.exe hidden for 5 seconds and confirm it stays alive without crashing.
+[CmdletBinding()]
+param(
+    [string]$Executable,
+    [ValidateRange(1, 120)]
+    [int]$DurationSeconds = 5
+)
+
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$exe = Join-Path $root 'build\Release\DisasmStudio.exe'
-if (-not (Test-Path $exe)) { Write-Host "MISSING: $exe"; exit 1 }
-$p = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
-try {
-    Start-Sleep -Seconds 5
-    $p.Refresh()
-    if ($p.HasExited) { Write-Host "EXITED early, code=$($p.ExitCode)"; exit 1 }
-    Write-Host "ALIVE after 5s (pid $($p.Id)) - startup OK"
-    exit 0
+$repo = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Executable)) {
+    $Executable = Join-Path $repo 'build\Release\DisasmStudio.exe'
 }
-finally {
-    $p.Refresh()
-    if (-not $p.HasExited) {
-        Stop-Process -Id $p.Id -Force
-        $null = $p.WaitForExit(5000)
+$exePath = [IO.Path]::GetFullPath($Executable)
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+    throw "Release executable not found for smoke test: $exePath"
+}
+
+$profileDir = Join-Path $repo ('build\Tests\smoke-' + [Guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($profileDir) | Out-Null
+
+$oldAppData = [Environment]::GetEnvironmentVariable('APPDATA', 'Process')
+$oldLocalAppData = [Environment]::GetEnvironmentVariable('LOCALAPPDATA', 'Process')
+$proc = $null
+try {
+    [Environment]::SetEnvironmentVariable('APPDATA', $profileDir, 'Process')
+    [Environment]::SetEnvironmentVariable('LOCALAPPDATA', $profileDir, 'Process')
+    $proc = Start-Process -FilePath $exePath -WorkingDirectory $profileDir -WindowStyle Hidden -PassThru
+    Start-Sleep -Seconds $DurationSeconds
+    $proc.Refresh()
+    if ($proc.HasExited) {
+        throw "DisasmStudio.exe exited prematurely during startup smoke (exit code $($proc.ExitCode))."
+    }
+    Write-Host "Smoke check passed: $exePath stayed alive for $DurationSeconds seconds (PID $($proc.Id))."
+} finally {
+    [Environment]::SetEnvironmentVariable('APPDATA', $oldAppData, 'Process')
+    [Environment]::SetEnvironmentVariable('LOCALAPPDATA', $oldLocalAppData, 'Process')
+    if ($proc -and -not $proc.HasExited) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        $proc.WaitForExit(5000) | Out-Null
     }
 }

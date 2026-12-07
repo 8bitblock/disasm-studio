@@ -1,79 +1,249 @@
-<#
-.SYNOPSIS
-Prepare the pinned private .NET debugger resources for the single app executable.
-#>
+# Prepare pinned NetCoreDbg 3.2.0-1092 x64 resources and emit ManagedDebuggerResource.rc.
+# Must remain in step with src/Core/ManagedDebuggerPackage.cpp (resource IDs 30200..30209, RT_RCDATA=10).
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$ResourceFile,
-    [string]$CacheDirectory,
-    [switch]$Offline
+    [string]$ResourceFile,
+    [string]$CacheDir,
+    [string]$ArchivePath
 )
+
 $ErrorActionPreference = 'Stop'
-# Windows PowerShell 5.1 leaves $PSScriptRoot empty in param defaults.
-if (!$CacheDirectory) { $CacheDirectory = Join-Path $PSScriptRoot '../build/managed-adapter' }
-$version = '3.2.0-1092'
-$digest = '3c410a45fa502415203a94fcb88654af65bf8e3dac158a5527a722e7a6b9274a'
-$cache = [IO.Path]::GetFullPath($CacheDirectory)
-$resource = [IO.Path]::GetFullPath($ResourceFile)
-[IO.Directory]::CreateDirectory($cache) | Out-Null
-[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($resource)) | Out-Null
-$archive = Join-Path $cache 'netcoredbg-win64.zip'
-if (!(Test-Path -LiteralPath $archive -PathType Leaf)) {
-    if ($Offline) { throw "Pinned netcoredbg archive is missing: $archive" }
-    $temporary = Join-Path $cache ('download-' + [Guid]::NewGuid().ToString('N') + '.zip')
+$repo = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($CacheDir)) {
+    $CacheDir = Join-Path $repo 'build\int\managed-debugger\netcoredbg-3.2.0-1092-win64'
+}
+$CacheDir = [IO.Path]::GetFullPath($CacheDir)
+if ([string]::IsNullOrWhiteSpace($ResourceFile)) {
+    $ResourceFile = Join-Path $CacheDir 'ManagedDebuggerResource.rc'
+}
+$ResourceFile = [IO.Path]::GetFullPath($ResourceFile)
+
+$pinnedVersion = '3.2.0-1092'
+$pinnedUrl = 'https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/netcoredbg-win64.zip'
+$pinnedArchiveSha256 = '3C410A45FA502415203A94FCB88654AF65BF8E3DAC158A5527A722E7A6B9274A'
+
+$fixedNames = @(
+    'dbgshim.dll',
+    'ManagedPart.dll',
+    'Microsoft.CodeAnalysis.CSharp.dll',
+    'Microsoft.CodeAnalysis.CSharp.Scripting.dll',
+    'Microsoft.CodeAnalysis.dll',
+    'Microsoft.CodeAnalysis.Scripting.dll',
+    'netcoredbg.exe',
+    'NETCOREDBG-LICENSE.txt',
+    'DOTNET-LICENSE.txt',
+    'ROSLYN-LICENSE.txt'
+)
+
+$licenseTexts = @{
+    'NETCOREDBG-LICENSE.txt' = @'
+MIT License
+
+Copyright (c) 2017-2024 Samsung Electronics Co., Ltd.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+'@
+    'DOTNET-LICENSE.txt' = @'
+The MIT License (MIT)
+
+Copyright (c) .NET Foundation and Contributors
+
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+'@
+    'ROSLYN-LICENSE.txt' = @'
+The MIT License (MIT)
+
+Copyright (c) .NET Foundation and Contributors
+
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+'@
+}
+
+$payloadDir = Join-Path $CacheDir 'payload'
+$manifestPath = Join-Path $CacheDir 'manifest.json'
+$cachedZip = Join-Path $CacheDir 'netcoredbg-win64.zip'
+$utf8NoBom = New-Object Text.UTF8Encoding($false)
+
+[IO.Directory]::CreateDirectory($payloadDir) | Out-Null
+
+$cacheValid = $false
+if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
     try {
-        Invoke-WebRequest "https://github.com/Samsung/netcoredbg/releases/download/$version/netcoredbg-win64.zip" -OutFile $temporary -UseBasicParsing
-        if ((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -ne $digest) { throw 'Downloaded netcoredbg SHA256 does not match the pinned release.' }
-        Move-Item -LiteralPath $temporary -Destination $archive -Force
-    } finally {
-        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
-    }
-}
-if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $digest) { throw "Cached netcoredbg SHA256 mismatch: $archive" }
-# Read only explicitly named entries from the verified archive. Recheck every
-# cached file so modified extraction output cannot silently enter the release.
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$bundle = Join-Path $cache $version
-[IO.Directory]::CreateDirectory($bundle) | Out-Null
-$names = @('dbgshim.dll', 'ManagedPart.dll', 'Microsoft.CodeAnalysis.CSharp.dll',
-    'Microsoft.CodeAnalysis.CSharp.Scripting.dll', 'Microsoft.CodeAnalysis.dll',
-    'Microsoft.CodeAnalysis.Scripting.dll', 'netcoredbg.exe')
-$zip = [IO.Compression.ZipFile]::OpenRead($archive)
-try {
-    foreach ($name in $names) {
-        $entry = $zip.GetEntry("netcoredbg/$name")
-        if (!$entry -or $entry.Length -le 0 -or $entry.Length -gt 32MB) { throw "Invalid pinned adapter entry: $name" }
-        $memory = [IO.MemoryStream]::new()
-        $stream = $entry.Open()
-        try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
-        $bytes = $memory.ToArray()
-        $memory.Dispose()
-        $destination = Join-Path $bundle $name
-        $same = $false
-        if (Test-Path -LiteralPath $destination -PathType Leaf) {
-            $sha = [Security.Cryptography.SHA256]::Create()
-            try { $expected = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '') } finally { $sha.Dispose() }
-            $same = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -eq $expected
+        $existing = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        if ($existing.archiveSha256 -ieq $pinnedArchiveSha256 -and @($existing.files).Count -eq $fixedNames.Count) {
+            $allMatch = $true
+            for ($i = 0; $i -lt $fixedNames.Count; $i++) {
+                $rec = $existing.files[$i]
+                $expectedPath = Join-Path $payloadDir $fixedNames[$i]
+                if ($rec.name -cne $fixedNames[$i] -or $rec.id -ne (30200 + $i) -or
+                    -not (Test-Path -LiteralPath $expectedPath -PathType Leaf) -or
+                    (Get-FileHash -LiteralPath $expectedPath -Algorithm SHA256).Hash -ine $rec.sha256) {
+                    $allMatch = $false
+                    break
+                }
+            }
+            $cacheValid = $allMatch
         }
-        if (!$same) { [IO.File]::WriteAllBytes($destination, $bytes) }
+    } catch {
+        $cacheValid = $false
     }
-} finally { $zip.Dispose() }
-$licenses = @('NETCOREDBG-LICENSE.txt', 'DOTNET-LICENSE.txt', 'ROSLYN-LICENSE.txt')
-foreach ($name in $licenses) {
-    $source = Join-Path $PSScriptRoot "licenses/$name"
-    Copy-Item -LiteralPath $source -Destination (Join-Path $bundle $name) -Force
 }
-$lines = @("// netcoredbg $version; SHA256 $digest")
-$index = 0
-foreach ($name in ($names + $licenses)) {
-    $file = (Join-Path $bundle $name).Replace('\', '/')
-    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-    $lines += "// $name $hash"
-    $lines += "$((30200 + $index)) RCDATA `"$file`""
-    $index++
+
+if (-not $cacheValid) {
+    $sourceZip = $ArchivePath
+    if ([string]::IsNullOrWhiteSpace($sourceZip)) {
+        $sourceZip = [Environment]::GetEnvironmentVariable('DS_NETCOREDBG_ZIP')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($sourceZip)) {
+        if (-not (Test-Path -LiteralPath $sourceZip -PathType Leaf)) {
+            throw "Explicit NetCoreDbg archive was not found: $sourceZip"
+        }
+        if ([IO.Path]::GetFullPath($sourceZip) -ine [IO.Path]::GetFullPath($cachedZip)) {
+            Copy-Item -LiteralPath $sourceZip -Destination $cachedZip -Force
+        }
+    } elseif (-not (Test-Path -LiteralPath $cachedZip -PathType Leaf) -or
+              (Get-FileHash -LiteralPath $cachedZip -Algorithm SHA256).Hash -ine $pinnedArchiveSha256) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $tmpZip = Join-Path $CacheDir ('download-' + [Guid]::NewGuid().ToString('N') + '.zip')
+        try {
+            Write-Host "Downloading pinned NetCoreDbg $pinnedVersion archive..."
+            Invoke-WebRequest -Uri $pinnedUrl -OutFile $tmpZip -UseBasicParsing
+            $dlHash = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash
+            if ($dlHash -ine $pinnedArchiveSha256) {
+                throw "NetCoreDbg archive SHA-256 mismatch: expected $pinnedArchiveSha256, got $dlHash."
+            }
+            Move-Item -LiteralPath $tmpZip -Destination $cachedZip -Force
+        } finally {
+            if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    $zipHash = (Get-FileHash -LiteralPath $cachedZip -Algorithm SHA256).Hash
+    if ($zipHash -ine $pinnedArchiveSha256) {
+        throw "NetCoreDbg archive SHA-256 mismatch at '$cachedZip': expected $pinnedArchiveSha256, got $zipHash."
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($cachedZip)
+    try {
+        $entriesByLeaf = @{}
+        foreach ($entry in $archive.Entries) {
+            if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+            $fullEntryName = $entry.FullName -replace '\\', '/'
+            if ($fullEntryName -match '^(?:netcoredbg/)?([^/]+)$') {
+                $entriesByLeaf[$Matches[1]] = $entry
+            }
+        }
+
+        for ($i = 0; $i -lt $fixedNames.Count; $i++) {
+            $name = $fixedNames[$i]
+            $destFile = Join-Path $payloadDir $name
+            if ($entriesByLeaf.ContainsKey($name)) {
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entriesByLeaf[$name], $destFile, $true)
+            } elseif ($licenseTexts.ContainsKey($name)) {
+                [IO.File]::WriteAllText($destFile, ($licenseTexts[$name] -replace "`r?`n", "`r`n"), $utf8NoBom)
+            } else {
+                throw "Required managed debugger file '$name' was not found in NetCoreDbg $pinnedVersion archive."
+            }
+
+            $size = (Get-Item -LiteralPath $destFile).Length
+            if ($size -le 0 -or $size -gt 33554432) {
+                throw "Prepared managed debugger file '$name' has invalid size ($size bytes)."
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+
+    $manifestRecords = @()
+    for ($i = 0; $i -lt $fixedNames.Count; $i++) {
+        $name = $fixedNames[$i]
+        $destFile = Join-Path $payloadDir $name
+        $item = Get-Item -LiteralPath $destFile
+        $manifestRecords += [ordered]@{
+            id     = 30200 + $i
+            name   = $name
+            length = $item.Length
+            sha256 = (Get-FileHash -LiteralPath $destFile -Algorithm SHA256).Hash
+        }
+    }
+    $manifestObj = [ordered]@{
+        version       = $pinnedVersion
+        archiveUrl    = $pinnedUrl
+        archiveSha256 = $pinnedArchiveSha256
+        files         = $manifestRecords
+    }
+    [IO.File]::WriteAllText($manifestPath, ($manifestObj | ConvertTo-Json -Depth 5), $utf8NoBom)
 }
-$text = ($lines -join "`r`n") + "`r`n"
-if (!(Test-Path -LiteralPath $resource) -or [IO.File]::ReadAllText($resource) -ne $text) {
-    [IO.File]::WriteAllText($resource, $text, [Text.UTF8Encoding]::new($false))
+
+$rcLines = [Collections.Generic.List[string]]::new()
+$rcLines.Add("// Managed debugger resources: NetCoreDbg $pinnedVersion ($pinnedArchiveSha256)")
+for ($i = 0; $i -lt $fixedNames.Count; $i++) {
+    $id = 30200 + $i
+    $escapedPath = (Join-Path $payloadDir $fixedNames[$i]).Replace('\', '/')
+    $rcLines.Add("$id RCDATA `"$escapedPath`"")
 }
-Write-Host "Prepared netcoredbg $version resources (pinned archive verified)."
+$rcContent = ($rcLines -join [Environment]::NewLine) + [Environment]::NewLine
+
+[IO.Directory]::CreateDirectory((Split-Path -Parent $ResourceFile)) | Out-Null
+$writeRc = $true
+if (Test-Path -LiteralPath $ResourceFile -PathType Leaf) {
+    if ([IO.File]::ReadAllText($ResourceFile, $utf8NoBom) -ceq $rcContent) {
+        $writeRc = $false
+    }
+}
+if ($writeRc) {
+    [IO.File]::WriteAllText($ResourceFile, $rcContent, $utf8NoBom)
+}
