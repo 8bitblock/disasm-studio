@@ -1,4 +1,4 @@
-#include "App.h"
+﻿#include "App.h"
 #include "Core/OwnedModuleRead.h"
 #include "Core/GameMakerArchive.h"
 #include "Core/JavaScriptPackage.h"
@@ -2079,6 +2079,57 @@ bool AppContext::stageBinaryLoadCandidate(BinaryLoadCandidate candidate) {
                   ? candidate.path : candidate.path.substr(slash + 1);
     if (command.title.empty()) command.title = "Untitled";
     command.image = std::move(candidate.image);
+    // Parse carried unpack/repack provenance lines from sidecar notes so
+    // provenance survives closing and reopening recovered/repacked artifacts.
+    if (!targetProject.notes.empty()) {
+        std::istringstream ns(targetProject.notes);
+        std::string line;
+        while (std::getline(ns, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("[Provenance:Unpack] ", 0) == 0) {
+                candidate.metadata.unpackProvenance.present = true;
+                candidate.metadata.unpackProvenance.method = "Static Packed-PE Recovery";
+                const size_t sp = line.find("source=");
+                if (sp != std::string::npos) {
+                    const size_t end = line.find(" | ", sp);
+                    candidate.metadata.unpackProvenance.sourcePath =
+                        line.substr(sp + 7, end == std::string::npos ? std::string::npos : end - (sp + 7));
+                }
+                const size_t op = line.find("oep=0x");
+                if (op != std::string::npos) {
+                    candidate.metadata.unpackProvenance.reconstructedOepVA =
+                        std::strtoull(line.c_str() + op + 6, nullptr, 16);
+                }
+            } else if (line.rfind("[Provenance:Repack] ", 0) == 0) {
+                candidate.metadata.repackProvenance.present = true;
+                candidate.metadata.repackProvenance.roundTripVerified =
+                    line.find("roundtrip=verified") != std::string::npos;
+                const size_t pp = line.find("parent=");
+                if (pp != std::string::npos) {
+                    const size_t end = line.find(" | ", pp);
+                    candidate.metadata.repackProvenance.parentUnpackedPath =
+                        line.substr(pp + 7, end == std::string::npos ? std::string::npos : end - (pp + 7));
+                }
+                const size_t ep = line.find("oep_rva=0x");
+                if (ep != std::string::npos) {
+                    candidate.metadata.repackProvenance.originalEntryRva =
+                        static_cast<uint32_t>(std::strtoul(line.c_str() + ep + 10, nullptr, 16));
+                }
+                const size_t st = line.find("stub_rva=0x");
+                if (st != std::string::npos) {
+                    candidate.metadata.repackProvenance.stubEntryRva =
+                        static_cast<uint32_t>(std::strtoul(line.c_str() + st + 11, nullptr, 16));
+                }
+                const size_t pb = line.find("patch_bytes=");
+                if (pb != std::string::npos) {
+                    candidate.metadata.repackProvenance.appliedPatchBytes =
+                        static_cast<size_t>(std::strtoull(line.c_str() + pb + 12, nullptr, 10));
+                }
+            } else if (line.rfind("[Provenance:RepackWarning] ", 0) == 0) {
+                candidate.metadata.repackProvenance.warnings.push_back(line.substr(27));
+            }
+        }
+    }
     command.project = std::move(targetProject);
     command.decoder = targetDecoder;
     command.persistence = DocumentInstallPersistence::RequiresInitialSave;
@@ -2738,6 +2789,19 @@ void App::saveBinaryAs() {
         auto patches = ctx_.staticProject().patches;
         auto sets = ctx_.staticProject().patchSets;
         auto annotations = copyAnnotations ? ctx_.staticProject() : ProjectState{};
+        bool warnIntegrityOnRawSave = false;
+        if (ctx_.staticBinary().format() == BinFormat::PE32 ||
+            ctx_.staticBinary().format() == BinFormat::PE32Plus) {
+            const auto& pk = ctx_.staticRuntimeMetadata().packer;
+            if (pk.applicable && pk.verdict == PackerVerdict::Packed) warnIntegrityOnRawSave = true;
+            for (const auto& s : ctx_.staticBinary().sections()) {
+                if (s.name.rfind(".vmp", 0) == 0 || s.name.rfind(".themida", 0) == 0 ||
+                    s.name.rfind(".winlic", 0) == 0 || s.name.rfind(".enigma", 0) == 0) {
+                    warnIntegrityOnRawSave = true;
+                    break;
+                }
+            }
+        }
         std::string message;
         const bool queued = ctx_.queueArtifactWrite(
             [image = std::move(image), patches = std::move(patches),
@@ -2790,7 +2854,13 @@ void App::saveBinaryAs() {
                     result.warning = std::string("Binary saved; annotation copy failed: ") + error.what();
                 }
                 return result;
-            }, message);
+            }, message,
+            [warnIntegrityOnRawSave](const ArtifactWriteResult& saved) {
+                if (saved.success && warnIntegrityOnRawSave) {
+                    ui::Toast(ui::ToastKind::Warn,
+                        "Note: Packed/protected PE modified on disk. If launching reports 'File corrupted!', open File > Repack & Continue Testing (Ctrl+Shift+R) for CheckSum/Authenticode repair or Untouched Live Memory Patching.");
+                }
+            });
         ui::Toast(queued ? ui::ToastKind::Info : ui::ToastKind::Error, message);
     } catch (const std::exception& error) {
         ui::Toast(ui::ToastKind::Error, std::string("Could not capture save inputs: ") + error.what());
@@ -3336,6 +3406,7 @@ void App::retireActiveDocumentRequests() {
     ctx_.requestResetDockLayout = false;
     ctx_.projectAnnotationsExternallyChanged = false;
     ctx_.requestedDebugDll = false;
+    ctx_.requestedStartupPrerequisites = false;
     ctx_.requestedTraceToggle = false;
     ctx_.requestedTraceTarget = {};
     ctx_.requestedTraceClear = false;
@@ -3525,6 +3596,12 @@ void App::renderMenuBar() {
                 saveBinaryAs();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                 ImGui::SetTooltip("Write a copy of the loaded file with the currently enabled patch-set selection applied.");
+            const bool canRepackPe = ctx_.staticBinary().loaded() && !ctx_.staticBinary().isMappedImage() &&
+                (ctx_.staticBinary().format() == BinFormat::PE32 || ctx_.staticBinary().format() == BinFormat::PE32Plus);
+            if (ImGui::MenuItem("Repack & Continue Testing...", "Ctrl+Shift+R", false, canRepackPe))
+                repackPopup_.open = true;
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Package the active patched (or pristine) PE32/PE32+ image into a runnable UPX0/UPX1 container with round-trip verification and context carryover.");
             const bool canCodeExport = ctx_.staticBinary().loaded() && !ctx_.staticCodeExport().pending();
             if (ImGui::MenuItem("Save ASM...", nullptr, false, canCodeExport)) {
                 ctx_.requestedCodeExport = true;
@@ -3688,6 +3765,12 @@ void App::renderMenuBar() {
                 ImGui::EndMenu();
             }
             ImGui::Separator();
+            if (ImGui::MenuItem("Startup Prerequisites & Validator", nullptr, false, ctx_.staticBinary().loaded())) {
+                ctx_.requestedStartupPrerequisites = true;
+                ctx_.requestedTab = "Binary View";
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Inspect decoded startup checks, pristine-vs-patched gate states, and test candidate login/date/license inputs.");
             if (ImGui::MenuItem("Reset Binary View Layout"))
                 ctx_.requestResetDockLayout = true;
             if (ImGui::MenuItem("Symbol Settings..."))
@@ -3754,6 +3837,10 @@ void App::renderMenuBar() {
                     ? "Observe a live PE unpacking stub, score OEP candidates, rebuild imports/sections/metadata, and save a clean disk image."
                     : "Adaptive Unpack requires a matching x86/x64 PE machine and decoder mode (active: %s). Use Static Packed-PE Recovery otherwise.",
                     ArchName(ctx_.staticArch()));
+            if (ImGui::MenuItem("Repack & Continue Testing...", "Ctrl+Shift+R", false, canStaticUnpack))
+                repackPopup_.open = true;
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Repack the active patched (or pristine) PE into a runnable UPX0/UPX1 container to continue testing.");
             ImGui::Separator();
             const bool canDebugDll = ctx_.binaryDllDebuggable() &&
                                      (!ctx_.frameDebugSnapshot || !ctx_.frameDebugSnapshot->attached());
@@ -4062,9 +4149,93 @@ bool App::saveStaticUnpackArtifact(int artifactKind, bool loadAfterSave) {
 
     const bool trusted = result.oepTrusted;
     const bool unknownPeType = artifactKind == 0 && !loadable;
+    // Optionally build a carried ProjectState (comments, renames, bookmarks,
+    // embedded UPX1 context, OEP bookmark, and provenance header) saved via
+    // SaveProjectIfAbsentDetailed for the unpacked artifact's content hash.
+    std::optional<ProjectState> carriedProject;
+    if (artifactKind == 0 && loadable && staticUnpackPopup_.carryAnalystContext) {
+        ProjectState st;
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t b : *bytes) { h ^= b; h *= 1099511628211ull; }
+        h ^= bytes->size(); h *= 1099511628211ull;
+        st.hash = h;
+        st.arch = ArchName(ctx_.staticArch());
+        st.engine = ctx_.staticEngine() == Engine::Zydis ? "Zydis" : "Capstone";
+        const ProjectState& src = ctx_.staticProject();
+        st.comments = src.comments;
+        st.names = src.names;
+        for (const auto& bm : src.bookmarks) {
+            st.bookmarks.push_back({ bm.address, "[From packed] " + bm.label });
+        }
+        if (result.hasRecoveredContext) {
+            for (const auto& it : result.recoveredContext.names)
+                if (!it.text.empty()) st.names[it.va] = it.text;
+            for (const auto& it : result.recoveredContext.comments)
+                if (!it.text.empty()) st.comments[it.va] = it.text;
+            for (const auto& it : result.recoveredContext.bookmarks)
+                if (!it.text.empty()) st.bookmarks.push_back({ it.va, it.text });
+        }
+        const uint64_t oepVa = ctx_.staticBinary().imageBase() + result.entryRVA;
+        st.bookmarks.push_back({ oepVa, "Original Entry Point (Unpacked)" });
+        std::ostringstream notes;
+        notes << "[Provenance:Unpack] source=" << staticUnpackPopup_.sourcePath
+              << " | oep=0x" << std::hex << std::uppercase << oepVa << std::dec << "\n";
+        if (result.hasRecoveredContext && !result.recoveredContext.notes.empty())
+            notes << result.recoveredContext.notes << "\n";
+        if (!src.notes.empty()) notes << src.notes;
+        if (ProjectNotesFitPersistenceBudget(notes.str())) st.notes = notes.str();
+        carriedProject = std::move(st);
+    }
+
+    auto innerCompletion = staticUnpackSaveCompletion(loadable, loadAfterSave, trusted, unknownPeType);
     std::string message;
+    if (carriedProject) {
+        if (ctx_.artifactWrites.pending()) {
+            staticUnpackPopup_.error = "A file save is still pending; wait for its result.";
+            return false;
+        }
+        std::wstring def;
+        if (!wideFromUtf8(base + suffix, def)) def = L"unpacked.exe";
+        std::vector<wchar_t> file(kDialogPathChars, L'\0');
+        wcsncpy_s(file.data(), file.size(), def.c_str(), _TRUNCATE);
+        OPENFILENAMEW ofn = {};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = ::GetActiveWindow();
+        ofn.lpstrFilter = filter ? filter : L"All Files\0*.*\0";
+        ofn.lpstrFile = file.data();
+        ofn.nMaxFile = static_cast<DWORD>(file.size());
+        ofn.lpstrDefExt = extension;
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        if (!GetSaveFileNameW(&ofn)) return false;
+        const std::filesystem::path destination(file.data());
+        std::string utf8Dest;
+        if (utf8FromWide(file.data(), utf8Dest)) {
+            carriedProject->binaryPath = utf8Dest;
+            const size_t sl = utf8Dest.find_last_of("/\\");
+            carriedProject->name = sl == std::string::npos ? utf8Dest : utf8Dest.substr(sl + 1);
+        }
+        const bool queued = ctx_.queueArtifactWrite(
+            [destination, rawBytes = std::vector<uint8_t>(*bytes),
+             report = result.report, carried = std::move(*carriedProject)] {
+                auto written = WriteArtifactBytes(destination, rawBytes);
+                if (written.success) {
+                    auto repPath = destination;
+                    repPath += pathFromUtf8(".static-unpack-report.txt");
+                    auto repRes = WriteArtifactBytes(repPath, std::span<const uint8_t>(
+                        reinterpret_cast<const uint8_t*>(report.data()), report.size()));
+                    if (!repRes.success)
+                        written.warning = "Artifact saved, but its report failed: " + repRes.error;
+                    (void)SaveProjectIfAbsentDetailed(carried);
+                }
+                return written;
+            }, message, std::move(innerCompletion));
+        if (!queued && !message.empty()) staticUnpackPopup_.error = message;
+        if (queued) ui::Toast(ui::ToastKind::Info, message);
+        return queued;
+    }
+
     const bool queued = ctx_.saveBytesFile(base + suffix, *bytes, message, filter, extension,
-        staticUnpackSaveCompletion(loadable, loadAfterSave, trusted, unknownPeType),
+        std::move(innerCompletion),
         ".static-unpack-report.txt", result.report);
     if (!queued && !message.empty()) staticUnpackPopup_.error = message;
     if (queued) ui::Toast(ui::ToastKind::Info, message);
@@ -4404,6 +4575,12 @@ void App::renderStaticUnpackPopup() {
         ImGui::EndChild();
 
         if (result.diskImageReady && !result.image.empty()) {
+            ImGui::Checkbox("Carry analyst comments, renames, bookmarks & provenance to unpacked project",
+                            &staticUnpackPopup_.carryAnalystContext);
+            if (result.hasRecoveredContext) {
+                ImGui::SameLine();
+                ImGui::TextColored(theme::col::good(), "(embedded UPX1 context found)");
+            }
             ImGui::Checkbox("Load saved PE into analysis", &staticUnpackPopup_.loadAfterSave);
             const char* saveLabel = result.oepTrusted
                 ? "Save reconstructed PE + report"
@@ -4460,6 +4637,1206 @@ void App::renderStaticUnpackPopup() {
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndDisabled();
+    ImGui::EndPopup();
+}
+
+void App::runRepackBuild() {
+    repackPopup_.result = {};
+    repackPopup_.smokeResult = {};
+    repackPopup_.error.clear();
+
+    const BinaryFile& bin = ctx_.staticBinary();
+    if (!bin.loaded() || bin.isMappedImage() ||
+        (bin.format() != BinFormat::PE32 && bin.format() != BinFormat::PE32Plus)) {
+        repackPopup_.error = "Load an on-disk PE32 or PE32+ executable before repacking.";
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return;
+    }
+    if (ctx_.staticProject().patchRecoveryPending) {
+        repackPopup_.error = "Repack blocked: resolve saved-patch recovery in Patches first.";
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return;
+    }
+    std::string prepErr;
+    if (binaryView_ && !binaryView_->prepareDocumentTransition(
+            ctx_, ctx_.staticDocumentId(), false, prepErr)) {
+        repackPopup_.error = prepErr;
+        ui::Toast(ui::ToastKind::Error, prepErr);
+        return;
+    }
+
+    const ProjectState& proj = ctx_.staticProject();
+    const auto activeBuilt = BuildPatchSetImageForSelection(
+        bin, proj.patches, proj.patchSets, {}, PatchSetImageSource::CurrentEnabledSets);
+    if (!activeBuilt.success) {
+        repackPopup_.error = std::string("Patch composition failed: ") + PatchSetImageErrorText(activeBuilt.error);
+        if (activeBuilt.failedPatch != std::numeric_limits<size_t>::max())
+            repackPopup_.error += " at patch #" + std::to_string(activeBuilt.failedPatch + 1);
+        ui::Toast(ui::ToastKind::Error, repackPopup_.error);
+        return;
+    }
+
+    // Reconstruct canonical pristine baseline bytes by restoring validated original spans in reverse order.
+    std::vector<uint8_t> pristineBytes = activeBuilt.image;
+    for (size_t i = proj.patches.size(); i-- > 0;) {
+        const auto& p = proj.patches[i];
+        if (p.orig.empty()) continue;
+        uint64_t off = 0;
+        if (bin.vaToOffset(p.address, off) && off <= pristineBytes.size() &&
+            p.orig.size() <= pristineBytes.size() - static_cast<size_t>(off)) {
+            std::memcpy(pristineBytes.data() + static_cast<size_t>(off), p.orig.data(), p.orig.size());
+        }
+    }
+
+    const auto& meta = ctx_.staticRuntimeMetadata();
+    const auto& packer = meta.packer;
+    PeRepackOptions opt;
+    opt.mode = repackPopup_.sourceMode == 1
+        ? PeRepackSourceMode::PristineBaseline
+        : PeRepackSourceMode::ActivePatched;
+    opt.strategy = repackPopup_.strategy == 1
+        ? PeRepackStrategy::UpxContainer
+        : (repackPopup_.strategy == 2 ? PeRepackStrategy::InPlaceChecksumRepair : PeRepackStrategy::Auto);
+    opt.stripInvalidatedAuthenticode = repackPopup_.stripInvalidatedAuthenticode;
+    opt.embedContext = repackPopup_.carryContext;
+    opt.sourceAlreadyPacked = packer.applicable && packer.verdict == PackerVerdict::Packed;
+    opt.sourceHasResidualProtector = std::any_of(
+        packer.evidence.begin(), packer.evidence.end(),
+        [](const PackerEvidence& ev) { return ev.code == "residual-protector-sections"; });
+    opt.sourceEntryUnverified =
+        bin.path().find(".static-recovered-analysis.") != std::string::npos ||
+        proj.notes.find("entry unverified") != std::string::npos ||
+        proj.notes.find("Entry unverified") != std::string::npos;
+    if (!packer.summary.empty() && opt.sourceAlreadyPacked)
+        opt.sourcePackerSummary = packer.summary;
+    else if (meta.runtime.wrapperLikely && !meta.runtime.wrapperRuntime.empty())
+        opt.sourcePackerSummary = meta.runtime.wrapperRuntime;
+
+    std::vector<uint8_t> parentPackedBytes;
+    const std::string parentPackedPath = ctx_.findOriginalPackedExecutable();
+    if (!parentPackedPath.empty()) {
+        std::error_code ec;
+        const auto p = pathFromUtf8(parentPackedPath);
+        const auto sz = std::filesystem::file_size(p, ec);
+        if (!ec && sz > 0x100 && sz <= 64ull * 1024ull * 1024ull) {
+            std::ifstream in(p, std::ios::binary);
+            if (in) {
+                parentPackedBytes.resize(static_cast<size_t>(sz));
+                if (in.read(reinterpret_cast<char*>(parentPackedBytes.data()), static_cast<std::streamsize>(sz)))
+                    opt.parentPackedPe = std::span<const uint8_t>(parentPackedBytes);
+            }
+        }
+    }
+
+    if (opt.embedContext) {
+        opt.context.sourceName = proj.name.empty() ? bin.path() : proj.name;
+        opt.context.sourceHash = bin.contentHash();
+        for (const auto& [va, name] : proj.names) opt.context.names.push_back({ va, name });
+        for (const auto& [va, cmt]  : proj.comments) opt.context.comments.push_back({ va, cmt });
+        for (const auto& bm         : proj.bookmarks) opt.context.bookmarks.push_back({ bm.address, bm.label });
+        opt.context.notes = proj.notes;
+    }
+
+    repackPopup_.result = BuildRepackedUpxPe(activeBuilt.image, pristineBytes, opt);
+    if (meta.runtime.wrapperLikely && !meta.runtime.wrapperRuntime.empty() && repackPopup_.result.ok) {
+        repackPopup_.result.warnings.push_back(
+            "Source image appears to be a " + meta.runtime.wrapperRuntime +
+            " runtime wrapper; verify self-extraction or embedded runtime paths after repacking.");
+    }
+    repackPopup_.sourceDocument = ctx_.staticDocumentId();
+    repackPopup_.sourceImageGeneration = ctx_.staticImageGeneration();
+    repackPopup_.sourceImageRevision = bin.imageRevision();
+    if (!repackPopup_.result.ok) {
+        repackPopup_.error = repackPopup_.result.error;
+        ui::Toast(ui::ToastKind::Error, "Repack failed: " + repackPopup_.error);
+    } else if (!repackPopup_.result.warnings.empty()) {
+        ui::Toast(ui::ToastKind::Warn,
+            "Repacked with " + std::to_string(repackPopup_.result.warnings.size()) +
+            " warning(s): " + repackPopup_.result.warnings.front());
+    } else {
+        ui::Toast(ui::ToastKind::Success,
+            "Repack verified (100% byte-identical round-trip, " +
+            std::to_string(repackPopup_.result.appliedPatchByteCount) + " patched byte(s)).");
+    }
+}
+
+bool App::saveRepackedArtifact(bool loadAfterSave, bool launchUnderDebugger) {
+    if (!repackPopup_.result.ok || repackPopup_.result.packedPe.empty()) {
+        repackPopup_.error = "Run Repack & Verify Round-Trip first.";
+        return false;
+    }
+    if (ctx_.artifactWrites.pending()) {
+        repackPopup_.error = "A file save is still pending; wait for its result.";
+        return false;
+    }
+
+    const BinaryFile& bin = ctx_.staticBinary();
+    std::string base = bin.path();
+    const size_t slash = base.find_last_of("/\\");
+    if (slash != std::string::npos) base.erase(0, slash + 1);
+    const size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos) base.resize(dot);
+    if (base.empty()) base = "repacked-image";
+    const std::string defaultName = base + ".repacked.exe";
+
+    std::wstring def;
+    if (!wideFromUtf8(defaultName, def)) def = L"repacked.exe";
+    std::vector<wchar_t> file(kDialogPathChars, L'\0');
+    wcsncpy_s(file.data(), file.size(), def.c_str(), _TRUNCATE);
+
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = ::GetActiveWindow();
+    ofn.lpstrFilter = L"PE executable (*.exe)\0*.exe\0All Files\0*.*\0";
+    ofn.lpstrFile = file.data();
+    ofn.nMaxFile = static_cast<DWORD>(file.size());
+    ofn.lpstrDefExt = L"exe";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return false;
+
+    const std::filesystem::path destination(file.data());
+    std::string utf8Dest;
+    if (!utf8FromWide(file.data(), utf8Dest)) {
+        repackPopup_.error = "Could not encode the selected save path as UTF-8.";
+        return false;
+    }
+
+    const std::vector<std::string> repackWarnings = repackPopup_.result.warnings;
+    std::optional<ProjectState> carriedProject;
+    if (repackPopup_.carryContext || !repackWarnings.empty()) {
+        ProjectState st;
+        const auto& bytes = repackPopup_.result.packedPe;
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t b : bytes) { h ^= b; h *= 1099511628211ull; }
+        h ^= bytes.size(); h *= 1099511628211ull;
+        st.hash = h;
+        st.binaryPath = utf8Dest;
+        const size_t sl = utf8Dest.find_last_of("/\\");
+        st.name = sl == std::string::npos ? utf8Dest : utf8Dest.substr(sl + 1);
+        st.arch = repackPopup_.result.is64 ? "x64" : "x86";
+        st.engine = ctx_.staticEngine() == Engine::Zydis ? "Zydis" : "Capstone";
+        const ProjectState& src = ctx_.staticProject();
+        if (repackPopup_.carryContext) {
+            st.comments = src.comments;
+            st.names = src.names;
+            st.bookmarks = src.bookmarks;
+        }
+        const uint64_t stubVa = repackPopup_.result.imageBase + repackPopup_.result.stubEntryRva;
+        st.bookmarks.push_back({ stubVa, "Repacked UPX1 Loader Stub" });
+        std::ostringstream notes;
+        notes << "[Provenance:Repack] parent=" << bin.path()
+              << " | oep_rva=0x" << std::hex << std::uppercase << repackPopup_.result.originalEntryRva
+              << " | stub_rva=0x" << repackPopup_.result.stubEntryRva << std::dec
+              << " | patch_bytes=" << repackPopup_.result.appliedPatchByteCount
+              << " | roundtrip=" << (repackPopup_.result.roundTripVerified ? "verified" : "unverified") << "\n";
+        for (const auto& w : repackWarnings)
+            notes << "[Provenance:RepackWarning] " << w << "\n";
+        if (repackPopup_.carryContext && !src.notes.empty()) notes << src.notes;
+        if (ProjectNotesFitPersistenceBudget(notes.str())) st.notes = notes.str();
+        carriedProject = std::move(st);
+    }
+
+    std::string message;
+    const bool queued = ctx_.queueArtifactWrite(
+        [destination, bytes = repackPopup_.result.packedPe, carried = std::move(carriedProject)] {
+            auto written = WriteArtifactBytes(destination, bytes);
+            if (written.success && carried) (void)SaveProjectIfAbsentDetailed(*carried);
+            return written;
+        },
+        message,
+        [this, loadAfterSave, launchUnderDebugger, repackWarnings](const ArtifactWriteResult& saved) {
+            if (!saved.success) return;
+            if (!repackWarnings.empty()) {
+                ui::Toast(ui::ToastKind::Warn,
+                    "Saved repacked PE with " + std::to_string(repackWarnings.size()) +
+                    " warning(s): " + repackWarnings.front());
+            }
+            std::string path;
+            if (!utf8FromWide(saved.path.c_str(), path)) return;
+            if (loadAfterSave && !ctx_.binaryLoadPending()) {
+                if (ctx_.beginBinaryLoadPath(path)) ctx_.requestedTab = "Binary View";
+            }
+            if (launchUnderDebugger && !ctx_.debug.snapshot().attached() && !ctx_.debug.lifecycleSnapshot().busy) {
+                DbgLaunchRequest req;
+                req.executable = path;
+                req.breakAtEntry = true;
+                std::string launchErr;
+                if (!ctx_.requestDebugLaunch(std::move(req), launchErr))
+                    ui::Toast(ui::ToastKind::Warn, "Repacked PE saved, but debugger launch failed: " + launchErr);
+            }
+        });
+    if (!queued && !message.empty()) repackPopup_.error = message;
+    if (queued) {
+        if (!repackWarnings.empty()) {
+            ui::Toast(ui::ToastKind::Warn,
+                message + " (" + std::to_string(repackWarnings.size()) + " repack warning(s) apply)");
+        } else {
+            ui::Toast(ui::ToastKind::Info, message);
+        }
+        ImGui::CloseCurrentPopup();
+    }
+    return queued;
+}
+
+bool App::saveUntouchedPristineBaseline() {
+    repackPopup_.error.clear();
+    const BinaryFile& bin = ctx_.staticBinary();
+    if (!bin.loaded() || bin.isMappedImage()) {
+        repackPopup_.error = "Load an on-disk binary first.";
+        return false;
+    }
+    if (ctx_.artifactWrites.pending()) {
+        repackPopup_.error = "A file save is still pending; wait for its result.";
+        return false;
+    }
+    const ProjectState& proj = ctx_.staticProject();
+    if (proj.patchRecoveryPending) {
+        repackPopup_.error = "Resolve saved-patch recovery in Patches first.";
+        return false;
+    }
+    const auto activeBuilt = BuildPatchSetImageForSelection(
+        bin, proj.patches, proj.patchSets, {}, PatchSetImageSource::CurrentEnabledSets);
+    if (!activeBuilt.success) {
+        repackPopup_.error = std::string("Could not reconstruct baseline: ") + PatchSetImageErrorText(activeBuilt.error);
+        return false;
+    }
+    std::vector<uint8_t> pristineBytes = activeBuilt.image;
+    for (size_t i = proj.patches.size(); i-- > 0;) {
+        const auto& p = proj.patches[i];
+        if (p.orig.empty()) continue;
+        uint64_t off = 0;
+        if (bin.vaToOffset(p.address, off) && off <= pristineBytes.size() &&
+            p.orig.size() <= pristineBytes.size() - static_cast<size_t>(off)) {
+            std::memcpy(pristineBytes.data() + static_cast<size_t>(off), p.orig.data(), p.orig.size());
+        }
+    }
+
+    std::wstring def;
+    if (!wideFromUtf8(bin.path(), def)) def = L"pristine-baseline.exe";
+    std::vector<wchar_t> file(kDialogPathChars, L'\0');
+    wcsncpy_s(file.data(), file.size(), def.c_str(), _TRUNCATE);
+
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = ::GetActiveWindow();
+    ofn.lpstrFilter = L"PE executable (*.exe)\0*.exe\0All Files\0*.*\0";
+    ofn.lpstrFile = file.data();
+    ofn.nMaxFile = static_cast<DWORD>(file.size());
+    ofn.lpstrDefExt = L"exe";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return false;
+
+    const std::filesystem::path destination(file.data());
+    std::string message;
+    const bool queued = ctx_.queueArtifactWrite(
+        [destination, bytes = std::move(pristineBytes)] {
+            return WriteArtifactBytes(destination, bytes);
+        },
+        message,
+        [](const ArtifactWriteResult& saved) {
+            if (saved.success) {
+                ui::Toast(ui::ToastKind::Success,
+                    "Restored untouched pristine baseline executable (original signature & checksum intact).");
+            }
+        });
+    if (!queued && !message.empty()) repackPopup_.error = message;
+    return queued;
+}
+
+void App::openPassiveDumpForCurrentTarget() {
+    if (passiveDumpService_.busy()) {
+        ui::Toast(ui::ToastKind::Warn, "Passive Process Dump is already running.");
+        return;
+    }
+    std::string targetExe = ctx_.findOriginalPackedExecutable();
+    if (targetExe.empty()) targetExe = ctx_.staticBinary().path();
+    if (!targetExe.empty()) {
+        strncpy_s(passiveDumpPopup_.launchPath, targetExe.c_str(), _TRUNCATE);
+        const size_t slash = targetExe.find_last_of("/\\");
+        if (slash != std::string::npos) {
+            const std::string dir = targetExe.substr(0, slash);
+            strncpy_s(passiveDumpPopup_.workingDirectory, dir.c_str(), _TRUNCATE);
+        }
+        passiveDumpPopup_.requestLaunchMode = true;
+    }
+    passiveDumpPopup_.open = true;
+    ImGui::CloseCurrentPopup();
+}
+
+bool App::compileActiveVirtualPatchRules(std::vector<VirtualPatchRule>& outRules, std::string& outErr) {
+    outRules.clear();
+    outErr.clear();
+    const BinaryFile& bin = ctx_.staticBinary();
+    if (!bin.loaded() || bin.isMappedImage() ||
+        (bin.format() != BinFormat::PE32 && bin.format() != BinFormat::PE32Plus)) {
+        outErr = "Load an on-disk PE32 or PE32+ executable first.";
+        return false;
+    }
+    const ProjectState& proj = ctx_.staticProject();
+    if (proj.patchRecoveryPending) {
+        outErr = "Resolve saved-patch recovery in Patches first.";
+        return false;
+    }
+    const auto activeBuilt = BuildPatchSetImageForSelection(
+        bin, proj.patches, proj.patchSets, {}, PatchSetImageSource::CurrentEnabledSets);
+    if (!activeBuilt.success) {
+        outErr = std::string("Patch composition failed: ") + PatchSetImageErrorText(activeBuilt.error);
+        return false;
+    }
+    std::vector<uint8_t> pristineBytes = activeBuilt.image;
+    for (size_t i = proj.patches.size(); i-- > 0;) {
+        const auto& p = proj.patches[i];
+        if (p.orig.empty()) continue;
+        uint64_t off = 0;
+        if (bin.vaToOffset(p.address, off) && off <= pristineBytes.size() &&
+            p.orig.size() <= pristineBytes.size() - static_cast<size_t>(off)) {
+            std::memcpy(pristineBytes.data() + static_cast<size_t>(off), p.orig.data(), p.orig.size());
+        }
+    }
+
+    std::vector<VirtualPatchInputRange> inputRanges;
+    inputRanges.reserve(proj.patches.size());
+    for (const auto& p : proj.patches) {
+        bool enabled = true;
+        if (p.patchSetId) {
+            for (const auto& s : proj.patchSets)
+                if (s.id == p.patchSetId) { enabled = s.enabled; break; }
+        }
+        if (!enabled) continue;
+        const size_t len = (std::max)(p.orig.size(), p.bytes.size());
+        if (len > 0) inputRanges.push_back({ p.address, static_cast<uint32_t>(len) });
+    }
+
+    std::vector<PeRepackPatchSpan> spans = BuildInstructionAlignedPatchSpans(
+        bin, activeBuilt.image, pristineBytes, inputRanges, ctx_.staticDisassembler());
+    if (spans.empty()) {
+        PeRepackOptions probeOpt;
+        probeOpt.mode = PeRepackSourceMode::ActivePatched;
+        probeOpt.strategy = PeRepackStrategy::InPlaceChecksumRepair;
+        probeOpt.embedContext = false;
+        PeRepackResult probe = BuildRepackedUpxPe(activeBuilt.image, pristineBytes, probeOpt);
+        if (!probe.ok) {
+            outErr = probe.error;
+            return false;
+        }
+        spans = std::move(probe.mappedPatchSpans);
+    }
+    if (spans.empty()) {
+        outErr = "No enabled byte patches exist in mapped virtual sections to compile into DR virtual patch rules.";
+        return false;
+    }
+    if (spans.size() > kDirectSyscallMaxDrSlots) {
+        outErr = "Zero-byte hardware DR virtual patching supports up to 4 concurrent patch spans (DR0-DR3), but " +
+                 std::to_string(spans.size()) +
+                 " distinct spans are enabled. Disable extra patch sets or merge nearby patches into <= 4 spans.";
+        return false;
+    }
+
+    const bool is64 = bin.is64Bit();
+    for (const auto& sp : spans) {
+        VirtualPatchRule rule;
+        std::string reason;
+        if (!CompileVirtualPatchRule(sp.rva, sp.origBytes, sp.patchedBytes, is64, rule, &reason)) {
+            char rvaBuf[32]{};
+            std::snprintf(rvaBuf, sizeof(rvaBuf), "0x%X", sp.rva);
+            outErr = std::string("Patch at RVA ") + rvaBuf + " cannot run zero-byte via DR0-DR3: " + reason;
+            outRules.clear();
+            return false;
+        }
+        outRules.push_back(std::move(rule));
+    }
+    return true;
+}
+
+bool App::launchUntouchedWithZeroByteDrPatches(bool immediateAttach) {
+    repackPopup_.error.clear();
+    if (ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy) {
+        repackPopup_.error = "Detach or finish the current debug session before launching Zero-Byte DR Virtual Patching.";
+        return false;
+    }
+    std::string prepErr;
+    if (binaryView_ && !binaryView_->prepareDocumentTransition(
+            ctx_, ctx_.staticDocumentId(), false, prepErr)) {
+        repackPopup_.error = prepErr;
+        return false;
+    }
+
+    std::vector<VirtualPatchRule> rules;
+    if (!compileActiveVirtualPatchRules(rules, repackPopup_.error))
+        return false;
+
+    const BinaryFile& bin = ctx_.staticBinary();
+    const ProjectState& proj = ctx_.staticProject();
+    std::string targetExe = ctx_.findOriginalPackedExecutable();
+    const bool usingPackedSibling = !targetExe.empty();
+    if (targetExe.empty()) targetExe = bin.path();
+    if (targetExe.empty()) {
+        repackPopup_.error = "Target executable path is empty.";
+        return false;
+    }
+
+    // Verify that the on-disk target was not previously overwritten with patched bytes!
+    if (!usingPackedSibling) {
+        std::ifstream diskIn(pathFromUtf8(targetExe), std::ios::binary);
+        if (diskIn) {
+            bool diskHasPatchedBytes = false;
+            for (const auto& p : proj.patches) {
+                if (p.orig.empty() || p.orig == p.bytes) continue;
+                uint64_t off = 0;
+                if (bin.vaToOffset(p.address, off)) {
+                    std::vector<uint8_t> cur(p.orig.size(), 0);
+                    diskIn.seekg(static_cast<std::streamoff>(off));
+                    if (diskIn.read(reinterpret_cast<char*>(cur.data()), static_cast<std::streamsize>(cur.size())) &&
+                        cur != p.orig) {
+                        diskHasPatchedBytes = true;
+                        break;
+                    }
+                }
+            }
+            if (diskHasPatchedBytes) {
+                repackPopup_.error =
+                    "On-disk executable already contains modified bytes, which triggers protector 'File corrupted!' checks. Click 'Restore Untouched Baseline to Disk...' first, then launch Zero-Byte DR Virtual Patching.";
+                ui::Toast(ui::ToastKind::Warn, repackPopup_.error);
+                return false;
+            }
+        }
+    }
+
+    delayedStealthAttach_.session.close();
+    delayedStealthAttach_.active = false;
+    repackLivePatch_.session.close();
+    repackLivePatch_.active = false;
+
+    if (immediateAttach) {
+        AntiDebugPolicy pol = RecommendedAntiDebugPolicy();
+        pol.virtualPatchRules = std::move(rules);
+        if (!ctx_.debug.setAntiDebugPolicy(pol)) {
+            repackPopup_.error = "Could not arm Hide Debugger + Zero-Byte DR virtual patch policy (debugger busy).";
+            return false;
+        }
+        std::string launchErr;
+        if (!ctx_.launchAndDebug(launchErr, /*breakAtEntry=*/false,
+                                 /*runAsInvoker=*/false, /*runFreely=*/true)) {
+            repackPopup_.error = "Immediate stealth launch failed: " + launchErr;
+            return false;
+        }
+        delayedStealthAttach_.status = "Launched untouched target under Byte-Clean Hide Debugger with " +
+            std::to_string(pol.virtualPatchRules.size()) +
+            " zero-byte DR virtual patch(es) armed (0 bytes written to disk or RAM).";
+        ui::Toast(ui::ToastKind::Success, delayedStealthAttach_.status);
+        return true;
+    }
+
+    // Delayed Non-Debug Launch -> Settle -> Free-Running Stealth Hide & Attach + Zero-Byte DR Patches
+    std::wstring wideExe;
+    if (!wideFromUtf8(targetExe, wideExe)) {
+        repackPopup_.error = "Could not encode target executable path as UTF-16.";
+        return false;
+    }
+    std::wstring wideWorkDir;
+    const size_t slash = targetExe.find_last_of("/\\");
+    if (slash != std::string::npos) (void)wideFromUtf8(targetExe.substr(0, slash), wideWorkDir);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring cmdLine = L"\"" + wideExe + L"\"";
+    if (!::CreateProcessW(wideExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                          wideWorkDir.empty() ? nullptr : wideWorkDir.c_str(), &si, &pi)) {
+        const DWORD err = ::GetLastError();
+        repackPopup_.error = "Failed to launch untouched executable (Win32 error " + std::to_string(err) + ").";
+        return false;
+    }
+    const uint32_t childPid = pi.dwProcessId;
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+
+    std::string openErr;
+    ProcessMemoryOpenOptions openOpts;
+    openOpts.requestWrite = false;
+    openOpts.allowReadOnlyFallback = true;
+    if (!delayedStealthAttach_.session.open(childPid, openOpts, &openErr)) {
+        repackPopup_.error = "Launched PID " + std::to_string(childPid) +
+            ", but could not capture process identity for delayed stealth attach: " + openErr;
+        ui::Toast(ui::ToastKind::Warn, repackPopup_.error);
+        return false;
+    }
+
+    const auto snap = delayedStealthAttach_.session.snapshot();
+    delayedStealthAttach_.pid = childPid;
+    delayedStealthAttach_.identity = snap.identity;
+    delayedStealthAttach_.startTickMs = ::GetTickCount64();
+    delayedStealthAttach_.lastPollTickMs = 0;
+    delayedStealthAttach_.settleDelayMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveSettleDelayMs, 0, 30000));
+    delayedStealthAttach_.targetName = slash == std::string::npos ? targetExe : targetExe.substr(slash + 1);
+    delayedStealthAttach_.rules = std::move(rules);
+    delayedStealthAttach_.status = "Launched untouched " + delayedStealthAttach_.targetName +
+        " (PID " + std::to_string(childPid) + ", 0 debug flags). Settling for " +
+        std::to_string(delayedStealthAttach_.settleDelayMs) + " ms before stealth DR attach...";
+    delayedStealthAttach_.active = true;
+
+    ui::Toast(ui::ToastKind::Info, delayedStealthAttach_.status);
+    return true;
+}
+
+void App::runIntegritySanitizeScan() {
+    repackPopup_.error.clear();
+    repackPopup_.sanitizeReport = ScanPeIntegrityChecks(
+        ctx_.staticBinary(), ctx_.staticDisassembler(), ctx_.staticRuntimeMetadata().packer);
+    repackPopup_.sanitizeSelected.clear();
+    repackPopup_.sanitizeSelected.reserve(repackPopup_.sanitizeReport.findings.size());
+    for (const auto& f : repackPopup_.sanitizeReport.findings)
+        repackPopup_.sanitizeSelected.push_back((f.canAutoPatch && f.defaultSelected) ? 1u : 0u);
+}
+
+void App::applySelectedSanitizePatches() {
+    repackPopup_.error.clear();
+    const auto& findings = repackPopup_.sanitizeReport.findings;
+    if (findings.empty() || repackPopup_.sanitizeSelected.size() != findings.size()) {
+        repackPopup_.error = "Run 'Scan Integrity & Tamper Checks' first.";
+        return;
+    }
+    BatchDocumentPatches batch;
+    for (size_t i = 0; i < findings.size(); ++i) {
+        if (!repackPopup_.sanitizeSelected[i]) continue;
+        const auto& f = findings[i];
+        if (!f.canAutoPatch || f.va == 0 || f.sanitizedBytes.empty()) continue;
+        UpsertDocumentPatch up;
+        up.address = ImageVA{f.va};
+        up.setId = 0;
+        up.bytes = f.sanitizedBytes;
+        batch.writes.push_back(std::move(up));
+    }
+    if (batch.writes.empty()) {
+        repackPopup_.error = "Select at least one code-patchable finding to apply.";
+        return;
+    }
+    auto prepared = ctx_.prepareStaticPatchEdit(std::move(batch), "Sanitize integrity checks");
+    if (!prepared.ready()) {
+        repackPopup_.error = "Could not prepare sanitization patches: " + prepared.preview().error;
+        return;
+    }
+    const auto res = ctx_.commitStaticPatchEdit(std::move(prepared));
+    if (!res.accepted()) {
+        repackPopup_.error = "Sanitization patch commit refused: " + res.error;
+        return;
+    }
+    if (res.applied()) {
+        ctx_.notifyDocumentProjectEdited();
+        ctx_.projectAnnotationsExternallyChanged = true;
+    }
+    const uint64_t bytesChanged = res.patchTransition ? res.patchTransition->changedByteCount : 0;
+    ui::Toast(ui::ToastKind::Success,
+        "Staged sanitization patches (" + std::to_string(bytesChanged) +
+        " byte(s) updated in project patches). Run Zero-Byte DR Virtual Patching or In-Place PE Repair to test.");
+}
+
+bool App::launchUntouchedWithLivePatches() {
+    repackPopup_.error.clear();
+    const BinaryFile& bin = ctx_.staticBinary();
+    if (!bin.loaded() || bin.isMappedImage() ||
+        (bin.format() != BinFormat::PE32 && bin.format() != BinFormat::PE32Plus)) {
+        repackPopup_.error = "Load an on-disk PE32 or PE32+ executable first.";
+        return false;
+    }
+    const ProjectState& proj = ctx_.staticProject();
+    if (proj.patchRecoveryPending) {
+        repackPopup_.error = "Resolve saved-patch recovery in Patches first.";
+        return false;
+    }
+    std::string prepErr;
+    if (binaryView_ && !binaryView_->prepareDocumentTransition(
+            ctx_, ctx_.staticDocumentId(), false, prepErr)) {
+        repackPopup_.error = prepErr;
+        return false;
+    }
+
+    const auto activeBuilt = BuildPatchSetImageForSelection(
+        bin, proj.patches, proj.patchSets, {}, PatchSetImageSource::CurrentEnabledSets);
+    if (!activeBuilt.success) {
+        repackPopup_.error = std::string("Patch composition failed: ") + PatchSetImageErrorText(activeBuilt.error);
+        return false;
+    }
+    std::vector<uint8_t> pristineBytes = activeBuilt.image;
+    for (size_t i = proj.patches.size(); i-- > 0;) {
+        const auto& p = proj.patches[i];
+        if (p.orig.empty()) continue;
+        uint64_t off = 0;
+        if (bin.vaToOffset(p.address, off) && off <= pristineBytes.size() &&
+            p.orig.size() <= pristineBytes.size() - static_cast<size_t>(off)) {
+            std::memcpy(pristineBytes.data() + static_cast<size_t>(off), p.orig.data(), p.orig.size());
+        }
+    }
+
+    std::vector<VirtualPatchInputRange> inputRanges;
+    inputRanges.reserve(proj.patches.size());
+    for (const auto& p : proj.patches) {
+        bool enabled = true;
+        if (p.patchSetId) {
+            for (const auto& s : proj.patchSets)
+                if (s.id == p.patchSetId) { enabled = s.enabled; break; }
+        }
+        if (!enabled) continue;
+        const size_t len = (std::max)(p.orig.size(), p.bytes.size());
+        if (len > 0) inputRanges.push_back({ p.address, static_cast<uint32_t>(len) });
+    }
+
+    std::vector<PeRepackPatchSpan> liveSpans = BuildInstructionAlignedPatchSpans(
+        bin, activeBuilt.image, pristineBytes, inputRanges, ctx_.staticDisassembler());
+    if (liveSpans.empty()) {
+        PeRepackOptions probeOpt;
+        probeOpt.mode = PeRepackSourceMode::ActivePatched;
+        probeOpt.strategy = PeRepackStrategy::InPlaceChecksumRepair;
+        probeOpt.embedContext = false;
+        PeRepackResult probe = BuildRepackedUpxPe(activeBuilt.image, pristineBytes, probeOpt);
+        if (!probe.ok) {
+            repackPopup_.error = probe.error;
+            return false;
+        }
+        liveSpans = std::move(probe.mappedPatchSpans);
+    }
+    if (liveSpans.empty()) {
+        repackPopup_.error = "No enabled byte patches exist in mapped virtual sections to apply in memory.";
+        return false;
+    }
+
+    std::string targetExe = ctx_.findOriginalPackedExecutable();
+    const bool usingPackedSibling = !targetExe.empty();
+    if (targetExe.empty()) targetExe = bin.path();
+    if (targetExe.empty()) {
+        repackPopup_.error = "Target executable path is empty.";
+        return false;
+    }
+
+    // Verify that the on-disk target was not previously overwritten with patched bytes!
+    if (!usingPackedSibling) {
+        std::ifstream diskIn(pathFromUtf8(targetExe), std::ios::binary);
+        if (diskIn) {
+            bool diskHasPatchedBytes = false;
+            for (const auto& p : proj.patches) {
+                if (p.orig.empty() || p.orig == p.bytes) continue;
+                uint64_t off = 0;
+                if (bin.vaToOffset(p.address, off)) {
+                    std::vector<uint8_t> cur(p.orig.size(), 0);
+                    diskIn.seekg(static_cast<std::streamoff>(off));
+                    if (diskIn.read(reinterpret_cast<char*>(cur.data()), static_cast<std::streamsize>(cur.size())) &&
+                        cur != p.orig) {
+                        diskHasPatchedBytes = true;
+                        break;
+                    }
+                }
+            }
+            if (diskHasPatchedBytes) {
+                repackPopup_.error =
+                    "On-disk executable already contains modified bytes, which triggers protector 'File corrupted!' checks. Click 'Restore Untouched Baseline to Disk...' first to restore the clean executable, then click 'Launch Untouched & Apply Patches Live'.";
+                ui::Toast(ui::ToastKind::Warn, repackPopup_.error);
+                return false;
+            }
+        }
+    }
+
+    std::wstring wideExe;
+    if (!wideFromUtf8(targetExe, wideExe)) {
+        repackPopup_.error = "Could not encode target executable path as UTF-16.";
+        return false;
+    }
+    std::wstring wideWorkDir;
+    const size_t slash = targetExe.find_last_of("/\\");
+    if (slash != std::string::npos) (void)wideFromUtf8(targetExe.substr(0, slash), wideWorkDir);
+
+    repackLivePatch_.session.close();
+    repackLivePatch_.active = false;
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring cmdLine = L"\"" + wideExe + L"\"";
+    if (!::CreateProcessW(wideExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                          wideWorkDir.empty() ? nullptr : wideWorkDir.c_str(), &si, &pi)) {
+        const DWORD err = ::GetLastError();
+        repackPopup_.error = "Failed to launch target executable (Win32 error " + std::to_string(err) + ").";
+        return false;
+    }
+    const uint32_t childPid = pi.dwProcessId;
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+
+    std::string openErr;
+    ProcessMemoryOpenOptions openOpts;
+    openOpts.requestWrite = true;
+    openOpts.allowReadOnlyFallback = false;
+    if (!repackLivePatch_.session.open(childPid, openOpts, &openErr)) {
+        repackPopup_.error = "Launched PID " + std::to_string(childPid) +
+            ", but ProcessMemorySession could not open write access: " + openErr;
+        ui::Toast(ui::ToastKind::Warn, repackPopup_.error);
+        return false;
+    }
+
+    const auto snap = repackLivePatch_.session.snapshot();
+    const uint64_t nowMs = ::GetTickCount64();
+    repackLivePatch_.pid = childPid;
+    repackLivePatch_.identity = snap.identity;
+    repackLivePatch_.moduleBase = 0;
+    repackLivePatch_.startTickMs = nowMs;
+    repackLivePatch_.lastPollTickMs = 0;
+    repackLivePatch_.matchedTickMs = 0;
+    repackLivePatch_.settleDelayMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveSettleDelayMs, 0, 30000));
+    repackLivePatch_.timeoutMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveTimeoutMs, 1000, 60000));
+    repackLivePatch_.targetName = slash == std::string::npos ? targetExe : targetExe.substr(slash + 1);
+    repackLivePatch_.spans = std::move(liveSpans);
+    repackLivePatch_.status = "Waiting for unpacked target bytes in PID " + std::to_string(childPid) + "...";
+    repackLivePatch_.active = true;
+
+    ui::Toast(ui::ToastKind::Info,
+        "Launched untouched " + repackLivePatch_.targetName + " (PID " + std::to_string(childPid) +
+        ", zero debugger attach). Waiting for unpack + " + std::to_string(repackLivePatch_.settleDelayMs) +
+        " ms settle to apply " + std::to_string(repackLivePatch_.spans.size()) + " patch span(s)...");
+    return true;
+}
+
+void App::pollRepackLivePatch() {
+    const uint64_t nowMs = ::GetTickCount64();
+
+    if (delayedStealthAttach_.active) {
+        if (delayedStealthAttach_.lastPollTickMs == 0 || nowMs - delayedStealthAttach_.lastPollTickMs >= 25) {
+            delayedStealthAttach_.lastPollTickMs = nowMs;
+            const auto snap = delayedStealthAttach_.session.snapshot();
+            if (!snap.open || !snap.alive) {
+                delayedStealthAttach_.session.close();
+                delayedStealthAttach_.active = false;
+                delayedStealthAttach_.status = "Target exited during settle delay before stealth DR attach.";
+                ui::Toast(ui::ToastKind::Warn, delayedStealthAttach_.status);
+            } else if (nowMs - delayedStealthAttach_.startTickMs >= delayedStealthAttach_.settleDelayMs) {
+                const uint32_t targetPid = delayedStealthAttach_.pid;
+                const uint64_t targetCreateTime = delayedStealthAttach_.identity.creationTime100ns;
+                const std::string targetName = delayedStealthAttach_.targetName;
+                std::vector<VirtualPatchRule> rules = std::move(delayedStealthAttach_.rules);
+                delayedStealthAttach_.session.close();
+                delayedStealthAttach_.active = false;
+
+                if (ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy) {
+                    delayedStealthAttach_.status = "Skipped delayed stealth attach for PID " +
+                        std::to_string(targetPid) + ": debugger is busy.";
+                    ui::Toast(ui::ToastKind::Warn, delayedStealthAttach_.status);
+                } else {
+                    AntiDebugPolicy pol = RecommendedAntiDebugPolicy();
+                    pol.virtualPatchRules = std::move(rules);
+                    const size_t ruleCount = pol.virtualPatchRules.size();
+                    (void)ctx_.debug.setAntiDebugPolicy(pol);
+                    const uint64_t reqId = ctx_.debug.requestAttach(targetPid, targetCreateTime, /*runFreely=*/true);
+                    if (reqId != 0) {
+                        delayedStealthAttach_.status = "Stealth-attached to " + targetName + " (PID " +
+                            std::to_string(targetPid) + ") with " + std::to_string(ruleCount) +
+                            " zero-byte DR virtual patch(es) armed (0 bytes modified on disk or in RAM).";
+                        ui::Toast(ui::ToastKind::Success, delayedStealthAttach_.status);
+                    } else {
+                        delayedStealthAttach_.status = "Failed to queue stealth attach to PID " +
+                            std::to_string(targetPid) + ".";
+                        ui::Toast(ui::ToastKind::Error, delayedStealthAttach_.status);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!repackLivePatch_.active) return;
+    if (repackLivePatch_.lastPollTickMs != 0 && nowMs - repackLivePatch_.lastPollTickMs < 25) return;
+    repackLivePatch_.lastPollTickMs = nowMs;
+
+    const auto snap = repackLivePatch_.session.snapshot();
+    if (!snap.open || !snap.alive) {
+        repackLivePatch_.session.close();
+        repackLivePatch_.active = false;
+        repackLivePatch_.status = "Target exited before live patches were applied.";
+        ui::Toast(ui::ToastKind::Warn, repackLivePatch_.status);
+        return;
+    }
+    if (nowMs - repackLivePatch_.startTickMs > repackLivePatch_.timeoutMs) {
+        repackLivePatch_.session.close();
+        repackLivePatch_.active = false;
+        repackLivePatch_.status = "Timed out waiting for unpacked target bytes in PID " + std::to_string(repackLivePatch_.pid) + ".";
+        ui::Toast(ui::ToastKind::Warn, repackLivePatch_.status);
+        return;
+    }
+
+    if (repackLivePatch_.moduleBase == 0) {
+        ProcessManager pm;
+        const auto mods = pm.modules(repackLivePatch_.pid);
+        if (!mods.empty() && mods.front().base != 0)
+            repackLivePatch_.moduleBase = mods.front().base;
+        if (repackLivePatch_.moduleBase == 0) return;
+    }
+
+    std::vector<uint8_t> buf;
+    for (const auto& sp : repackLivePatch_.spans) {
+        buf.assign(sp.origBytes.size(), 0);
+        const size_t got = repackLivePatch_.session.read(
+            repackLivePatch_.identity, repackLivePatch_.moduleBase + sp.rva, buf.data(), buf.size());
+        if (got != buf.size() || (buf != sp.origBytes && buf != sp.patchedBytes)) {
+            repackLivePatch_.matchedTickMs = 0;
+            return;
+        }
+    }
+
+    if (repackLivePatch_.matchedTickMs == 0)
+        repackLivePatch_.matchedTickMs = nowMs;
+    if (nowMs - repackLivePatch_.matchedTickMs < repackLivePatch_.settleDelayMs) {
+        repackLivePatch_.status = "Unpacked target bytes matched; waiting post-unpack settle delay...";
+        return;
+    }
+
+    size_t appliedCount = 0;
+    std::string writeErr;
+    for (const auto& sp : repackLivePatch_.spans) {
+        ProcessMemoryWriteOptions wo;
+        wo.allowProtectionChange = true;
+        const auto res = repackLivePatch_.session.write(
+            repackLivePatch_.identity, repackLivePatch_.moduleBase + sp.rva,
+            sp.patchedBytes.data(), sp.patchedBytes.size(), wo);
+        if (!res.ok()) {
+            writeErr = res.error;
+            break;
+        }
+        ++appliedCount;
+    }
+
+    repackLivePatch_.session.close();
+    repackLivePatch_.active = false;
+    if (!writeErr.empty()) {
+        repackLivePatch_.status = "Live patch failed after " + std::to_string(appliedCount) + " span(s): " + writeErr;
+        ui::Toast(ui::ToastKind::Error, repackLivePatch_.status);
+    } else {
+        repackLivePatch_.status = "Applied " + std::to_string(appliedCount) +
+            " patch span(s) to live PID " + std::to_string(repackLivePatch_.pid) + " (disk .exe untouched).";
+        ui::Toast(ui::ToastKind::Success, repackLivePatch_.status);
+    }
+}
+
+void App::renderRepackPopup() {
+    if (repackPopup_.open) {
+        repackPopup_.open = false;
+        if (repackPopup_.sourceDocument != ctx_.staticDocumentId() ||
+            repackPopup_.sourceImageGeneration != ctx_.staticImageGeneration() ||
+            repackPopup_.sourceImageRevision != ctx_.staticBinary().imageRevision()) {
+            repackPopup_.result = {};
+            repackPopup_.smokeResult = {};
+            repackPopup_.sanitizeReport = {};
+            repackPopup_.sanitizeSelected.clear();
+            repackPopup_.error.clear();
+        }
+        ImGui::OpenPopup("Repack & Continue Testing");
+    }
+    prepareWorkbenchDialog(860.0f, 740.0f, ImGuiCond_FirstUseEver);
+    if (!ImGui::BeginPopupModal("Repack & Continue Testing", nullptr,
+                                ImGuiWindowFlags_NoSavedSettings)) return;
+
+    const BinaryFile& bin = ctx_.staticBinary();
+    const bool validPe = bin.loaded() && !bin.isMappedImage() &&
+        (bin.format() == BinFormat::PE32 || bin.format() == BinFormat::PE32Plus);
+    const float k = theme::UiScale();
+
+    ImGui::TextWrapped("Package patches for standard, packed, checksummed, or self-hashing protector executables (such as VMProtect / Themida). Automatic mode repairs PE header checksums & invalidated signatures in-place on protected/.NET/DLL binaries, or builds a full UPX0/UPX1 container on unpacked PEs.");
+    bool recoveryBlocked = false;
+    size_t enabledPatches = 0;
+    bool hasProtectorOrPacked = false;
+    if (validPe) {
+        const ProjectState& proj = ctx_.staticProject();
+        recoveryBlocked = proj.patchRecoveryPending;
+        for (const auto& p : proj.patches) {
+            bool enabled = true;
+            if (p.patchSetId) {
+                for (const auto& s : proj.patchSets)
+                    if (s.id == p.patchSetId) { enabled = s.enabled; break; }
+            }
+            if (enabled) ++enabledPatches;
+        }
+        ImGui::Text("Active image: %s (%s, %zu bytes, %zu enabled patch record(s))",
+                    proj.name.empty() ? bin.path().c_str() : proj.name.c_str(),
+                    bin.is64Bit() ? "PE32+ x64" : "PE32 x86",
+                    bin.bytes().size(), enabledPatches);
+        const std::string parentPacked = ctx_.findOriginalPackedExecutable();
+        if (!parentPacked.empty())
+            ImGui::TextDisabled("Original packed sibling: %s", parentPacked.c_str());
+
+        const auto& meta = ctx_.staticRuntimeMetadata();
+        const auto& packer = meta.packer;
+        const bool hasResidualProtector = std::any_of(
+            packer.evidence.begin(), packer.evidence.end(),
+            [](const PackerEvidence& ev) { return ev.code == "residual-protector-sections"; });
+        const bool alreadyPacked = packer.applicable && packer.verdict == PackerVerdict::Packed;
+        bool hasProtectorSec = hasResidualProtector;
+        for (const auto& s : bin.sections()) {
+            if (s.name.rfind(".vmp", 0) == 0 || s.name.rfind(".themida", 0) == 0 ||
+                s.name.rfind(".winlic", 0) == 0 || s.name.rfind(".enigma", 0) == 0) {
+                hasProtectorSec = true;
+                break;
+            }
+        }
+        hasProtectorOrPacked = hasProtectorSec || alreadyPacked;
+
+        if (recoveryBlocked) {
+            ImGui::TextColored(theme::col::bad(),
+                "Blocked: Saved-patch recovery is pending on this project. Resolve it in Patches before repacking.");
+        }
+        if (hasResidualProtector) {
+            ImGui::TextColored(theme::col::warn(),
+                "Static-recovered protector image (.vmp/.themida): virtualized imports are uninitialized on disk, so saved .exe files crash (0xC0000005). Use 'Launch Untouched & Apply Patches Live' below to patch the real executable in memory after unpacking, or use 'Unpack via Passive Process Dump...'.");
+        } else if (hasProtectorSec) {
+            ImGui::TextColored(theme::col::warn(),
+                "Commercial protector detected (%s): 'In-Place PE + CheckSum Repair' fixes PE CheckSum & invalidated Authenticode errors. If the protector also enforces an internal VM whole-file hash ('File corrupted!'), keep the original .exe untouched on disk and use 'Launch Untouched & Apply Patches Live' below!",
+                packer.summary.empty() ? ".vmp/.themida" : packer.summary.c_str());
+        } else if (alreadyPacked) {
+            ImGui::TextColored(theme::col::warn(),
+                "Packed binary detected (%s): prefer Static/Passive Unpack before container repacking, or use 'In-Place PE + CheckSum Repair' / 'Launch Untouched & Apply Patches Live'.",
+                packer.summary.empty() ? "packed image" : packer.summary.c_str());
+        }
+        if (repackPopup_.sourceMode == 0 && enabledPatches == 0) {
+            ImGui::TextColored(theme::col::warn(),
+                "Note: 0 enabled byte patches are currently active.");
+        }
+    } else {
+        ImGui::TextColored(theme::col::warn(), "Open an on-disk PE32 or PE32+ executable to use Repack & Continue Testing.");
+    }
+
+    ImGui::BeginDisabled(!validPe || recoveryBlocked);
+    ImGui::SeparatorText("1. Zero-Byte Hardware Virtual Patching (Defeats Disk & In-Memory 'File corrupted!' CRCs)");
+    ImGui::TextWrapped("Keeps the original .exe 100%% untouched on disk AND writes 0 bytes to RAM. Compiles up to 4 control-flow/return patches into CPU DR0-DR3 CONTEXT rules so continuous VMProtect/Themida memory CRC checks see pristine bytes.");
+    ImGui::SetNextItemWidth(110.0f * k);
+    ImGui::InputInt("Post-unpack settle (ms)", &repackPopup_.liveSettleDelayMs, 100, 500);
+    repackPopup_.liveSettleDelayMs = std::clamp(repackPopup_.liveSettleDelayMs, 0, 30000);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(110.0f * k);
+    ImGui::InputInt("Timeout (ms)", &repackPopup_.liveTimeoutMs, 1000, 5000);
+    repackPopup_.liveTimeoutMs = std::clamp(repackPopup_.liveTimeoutMs, 1000, 60000);
+
+    const bool debugBusy = ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy;
+    ImGui::BeginDisabled(enabledPatches == 0 || delayedStealthAttach_.active || repackLivePatch_.active || debugBusy);
+    if (ImGui::Button("Launch Untouched -> Settle -> Zero-Byte DR Patches (Recommended)"))
+        launchUntouchedWithZeroByteDrPatches(false);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Launches untouched .exe with ZERO debug flags so startup CRCs & syscall timing loops run natively, waits the settle delay, then stealth-attaches and enforces your patches via DR0-DR3 without touching RAM bytes.");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Immediate Stealth Launch + Zero-Byte DR Patches"))
+        launchUntouchedWithZeroByteDrPatches(true);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Use for early OEP checks that execute before the settle delay. Runs immediately under Byte-Clean Hide Debugger with DR0-DR3 virtual patches (0 bytes modified in RAM).");
+    }
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(enabledPatches == 0 || repackLivePatch_.active || delayedStealthAttach_.active);
+    if (ImGui::Button("Write Bytes to RAM (Non-CRC Apps)"))
+        launchUntouchedWithLivePatches();
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Writes patched bytes directly into live RAM with no debugger attached. Works against disk-only hash checks, but WILL trigger VMProtect/Themida continuous in-memory .text CRC ('File corrupted!').");
+    ImGui::SameLine();
+    if (ImGui::Button("Restore Untouched Baseline to Disk..."))
+        saveUntouchedPristineBaseline();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("If you previously overwrote the .exe via Save Binary As (causing 'File corrupted!'), save the reconstructed untouched original executable back to disk.");
+    ImGui::SameLine();
+    if (ImGui::Button("Unpack via Passive Process Dump..."))
+        openPassiveDumpForCurrentTarget();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Launch or observe the target without a debugger, wait for unpacking to settle, and rebuild a clean post-OEP PE.");
+    if (!delayedStealthAttach_.status.empty()) {
+        ImGui::TextColored(delayedStealthAttach_.active ? theme::col::accent() : theme::col::good(),
+                           "%s", delayedStealthAttach_.status.c_str());
+    }
+    if (!repackLivePatch_.status.empty()) {
+        ImGui::TextColored(repackLivePatch_.active ? theme::col::accent() : theme::col::secondaryText(),
+                           "%s", repackLivePatch_.status.c_str());
+    }
+
+    ImGui::SeparatorText("2. Binary Integrity & Tamper Sanitizer");
+    ImGui::TextWrapped("Scans PE headers (FORCE_INTEGRITY, Authenticode, CheckSum), imported integrity APIs (WinVerifyTrust, VMProtectIsValidImageCRC, CheckSumMappedFile), and candidate tamper-string branches. Heuristic branches are unchecked by default.");
+    if (ImGui::Button("Scan Integrity & Tamper Checks"))
+        runIntegritySanitizeScan();
+    if (repackPopup_.sanitizeReport.applicable) {
+        ImGui::SameLine();
+        bool anyCheckedPatch = false;
+        for (size_t i = 0; i < repackPopup_.sanitizeReport.findings.size() &&
+                           i < repackPopup_.sanitizeSelected.size(); ++i) {
+            if (repackPopup_.sanitizeSelected[i] && repackPopup_.sanitizeReport.findings[i].canAutoPatch) {
+                anyCheckedPatch = true;
+                break;
+            }
+        }
+        ImGui::BeginDisabled(!anyCheckedPatch);
+        if (ImGui::Button("Apply Selected Sanitizations to Patches"))
+            applySelectedSanitizePatches();
+        ImGui::EndDisabled();
+
+        ImGui::TextColored(repackPopup_.sanitizeReport.hasVirtualizedSelfCrc ? theme::col::warn() : theme::col::secondaryText(),
+                           "%s", repackPopup_.sanitizeReport.summary.c_str());
+
+        if (!repackPopup_.sanitizeReport.findings.empty()) {
+            const float tableH = std::min(180.0f * k, (28.0f + 26.0f * static_cast<float>(repackPopup_.sanitizeReport.findings.size())) * k);
+            if (ImGui::BeginTable("SanitizeFindingsTbl", 4,
+                                  ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+                                  ImVec2(0.0f, tableH))) {
+                ImGui::TableSetupColumn("Patch", ImGuiTableColumnFlags_WidthFixed, 46.0f * k);
+                ImGui::TableSetupColumn("Confidence", ImGuiTableColumnFlags_WidthFixed, 84.0f * k);
+                ImGui::TableSetupColumn("Finding & Mitigation", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Location", ImGuiTableColumnFlags_WidthFixed, 128.0f * k);
+                ImGui::TableHeadersRow();
+
+                for (size_t i = 0; i < repackPopup_.sanitizeReport.findings.size(); ++i) {
+                    const auto& f = repackPopup_.sanitizeReport.findings[i];
+                    ImGui::TableNextRow();
+                    ImGui::PushID(static_cast<int>(i));
+
+                    ImGui::TableSetColumnIndex(0);
+                    if (f.canAutoPatch && i < repackPopup_.sanitizeSelected.size()) {
+                        bool sel = repackPopup_.sanitizeSelected[i] != 0;
+                        if (ImGui::Checkbox("##sel", &sel))
+                            repackPopup_.sanitizeSelected[i] = sel ? 1u : 0u;
+                    } else if (f.headerHandledByInPlaceRepack) {
+                        ImGui::TextDisabled("Hdr");
+                    } else {
+                        ImGui::TextDisabled("-");
+                    }
+
+                    ImGui::TableSetColumnIndex(1);
+                    if (f.proven)
+                        ImGui::TextColored(theme::col::good(), "Proven");
+                    else
+                        ImGui::TextColored(theme::col::warn(), "Candidate");
+
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TextWrapped("%s", f.title.c_str());
+                    if (!f.detail.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, theme::col::secondaryText());
+                        ImGui::TextWrapped("%s", f.detail.c_str());
+                        ImGui::PopStyleColor();
+                    }
+
+                    ImGui::TableSetColumnIndex(3);
+                    if (f.va != 0) {
+                        char vaBuf[32]{};
+                        std::snprintf(vaBuf, sizeof(vaBuf), "0x%llX", static_cast<unsigned long long>(f.va));
+                        ImGui::TextUnformatted(vaBuf);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("View")) {
+                            ctx_.gotoAddress(ImageVA{f.va});
+                            ImGui::CloseCurrentPopup();
+                        }
+                    } else {
+                        ImGui::TextDisabled("PE Header");
+                    }
+
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+        }
+    }
+
+    ImGui::SeparatorText("3. On-Disk Repack Strategy & Context Carryover");
+    const char* stratItems[] = {
+        "Automatic (In-Place CheckSum Repair for protectors/.NET/DLLs, UPX0/UPX1 Container for unpacked PEs)",
+        "Standalone UPX0/UPX1 Container (loader stub, header/section restore, .pdata, TLS, .rsrc)",
+        "In-Place PE + CheckSum & Signature Repair (preserves exact layout/offsets, recalculates PE CheckSum)"
+    };
+    ImGui::SetNextItemWidth(620.0f * k);
+    ImGui::Combo("Strategy", &repackPopup_.strategy, stratItems, IM_ARRAYSIZE(stratItems));
+    ImGui::RadioButton("Active working image (include enabled byte patches)", &repackPopup_.sourceMode, 0);
+    ImGui::SameLine();
+    ImGui::RadioButton("Pristine baseline image (unpatched)", &repackPopup_.sourceMode, 1);
+    if (repackPopup_.strategy != 1) {
+        ImGui::Checkbox("Strip invalidated Authenticode signature & FORCE_INTEGRITY when patched", &repackPopup_.stripInvalidatedAuthenticode);
+    }
+    ImGui::Checkbox("Carry analyst comments, renames, bookmarks & provenance", &repackPopup_.carryContext);
+    ImGui::SameLine();
+    ImGui::Checkbox("Load saved PE into workspace", &repackPopup_.loadAfterSave);
+
+    if (ImGui::Button("Run On-Disk Repack & Verify", ImVec2(240.0f * k, 0)))
+        runRepackBuild();
+    ImGui::EndDisabled();
+
+    if (!repackPopup_.error.empty())
+        ImGui::TextColored(theme::col::bad(), "%s", repackPopup_.error.c_str());
+
+    if (repackPopup_.result.ok) {
+        const auto& r = repackPopup_.result;
+        if (!r.warnings.empty()) {
+            ImGui::SeparatorText("Repack Warnings");
+            ImGui::PushStyleColor(ImGuiCol_Text, theme::col::warn());
+            ImGui::TextWrapped("Completed with %zu warning(s) — review before running:", r.warnings.size());
+            for (const auto& warn : r.warnings) {
+                ImGui::Bullet();
+                ImGui::TextWrapped("%s", warn.c_str());
+            }
+            ImGui::PopStyleColor();
+        }
+
+        ImGui::SeparatorText("Verified On-Disk Output");
+        const char* modeLabel = r.strategyUsed == PeRepackStrategy::InPlaceChecksumRepair
+            ? "In-Place CheckSum-Repaired PE"
+            : "UPX0/UPX1 Stream Container";
+        if (r.warnings.empty()) {
+            ImGui::TextColored(theme::col::good(),
+                "%s verified (Adler-32 0x%08X, PE CheckSum 0x%08X)",
+                modeLabel, r.payloadAdler32, r.peCheckSum);
+        } else {
+            ImGui::TextColored(theme::col::warn(),
+                "%s built (Adler-32 0x%08X, PE CheckSum 0x%08X) — %zu warning(s) above",
+                modeLabel, r.payloadAdler32, r.peCheckSum, r.warnings.size());
+        }
+        ImGui::Text("Arch: %s | Input: %u bytes | Output PE: %zu bytes | Patched bytes: %zu (%zu mapped span(s))",
+                    r.is64 ? "PE32+ (x64)" : "PE32 (x86)",
+                    r.payloadSize, r.packedSize, r.appliedPatchByteCount, r.mappedPatchSpans.size());
+        if (r.strategyUsed == PeRepackStrategy::UpxContainer) {
+            ImGui::Text("Stub Entry RVA: 0x%08X | Tail Jump RVA: 0x%08X -> Original Entry RVA: 0x%08X",
+                        r.stubEntryRva, r.tailJumpRva, r.originalEntryRva);
+        }
+        for (const auto& note : r.notes)
+            ImGui::BulletText("%s", note.c_str());
+
+        ImGui::SeparatorText("Static Startup Gate Smoke Test");
+        ImGui::SetNextItemWidth(160.0f * k);
+        ImGui::InputText("Login Name##rp", repackPopup_.testLoginName, sizeof(repackPopup_.testLoginName));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(130.0f * k);
+        ImGui::InputText("Login Date##rp", repackPopup_.testLoginDate, sizeof(repackPopup_.testLoginDate));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(140.0f * k);
+        ImGui::InputText("License Key##rp", repackPopup_.testLicenseKey, sizeof(repackPopup_.testLicenseKey));
+        if (ImGui::Button("Smoke-Test Startup Gates")) {
+            StartupCandidateInput cand;
+            cand.loginName = repackPopup_.testLoginName;
+            cand.loginDate = repackPopup_.testLoginDate;
+            cand.licenseKey = repackPopup_.testLicenseKey;
+            repackPopup_.smokeResult = SimulatePackedPeBytesSmokeTest(r.packedPe, cand);
+        }
+        if (repackPopup_.smokeResult.ran) {
+            ImGui::TextColored(repackPopup_.smokeResult.startupAllowed ? theme::col::good() : theme::col::warn(),
+                               "%s", repackPopup_.smokeResult.headline.c_str());
+            for (const auto& step : repackPopup_.smokeResult.traceSteps)
+                ImGui::TextDisabled("  %s", step.c_str());
+        }
+
+        ImGui::Separator();
+        if (ImGui::Button("Save Repacked PE...", ImVec2(180.0f * k, 0)))
+            saveRepackedArtifact(repackPopup_.loadAfterSave, false);
+        ImGui::SameLine();
+        const bool canLaunchNow = !ctx_.debug.snapshot().attached() && !ctx_.debug.lifecycleSnapshot().busy;
+        ImGui::BeginDisabled(!canLaunchNow);
+        if (ImGui::Button("Save & Launch under Debugger..."))
+            saveRepackedArtifact(repackPopup_.loadAfterSave, true);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Open Startup Prerequisites")) {
+            ctx_.requestedStartupPrerequisites = true;
+            ctx_.requestedTab = "Binary View";
+            ImGui::CloseCurrentPopup();
+        }
+    }
+
+    ImGui::Separator();
+    if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
 
@@ -4586,6 +5963,74 @@ void App::renderAntiDebugPopup() {
     }
     ImGui::EndChild();
 
+    // Cached static anti-debug indicator scan for the currently loaded binary.
+    if (ctx_.staticBinary().loaded()) {
+        auto policyDigest = [](const AntiDebugPolicy& p) -> uint64_t {
+            uint64_t h = 1469598103934665603ull;
+            auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+            mix(p.normalizePeb); mix(p.hideBeingDebugged); mix(p.normalizeProcessHeap);
+            mix(p.hideProcessDebugQueries); mix(p.hideKernelDebuggerQuery);
+            mix(p.acceptThreadHideRequests); mix(p.neutralizeInvalidHandleClose);
+            mix(p.maskDebugRegisters); mix(p.hardwareEntryBreakpoint);
+            mix(p.preserveCodeIntegrity); mix(p.byteCleanNtdllDrHooks);
+            mix(p.interceptDirectSyscalls); mix(p.syntheticClock);
+            mix(static_cast<uint64_t>(p.rdtsc));
+            mix(p.pinnedDirectSyscallRvas.size());
+            return h;
+        };
+        const DocumentResultIdentity curOwner = ctx_.staticResultIdentity();
+        const uint64_t curPolicyDigest = policyDigest(antiDebugDraft_);
+        if (!SameDocumentResultImage(antiDebugFindingsOwner_, curOwner) ||
+            antiDebugFindingsPolicyDigest_ != curPolicyDigest) {
+            antiDebugFindings_ = ScanStaticAntiDebugFindings(ctx_.staticBinary(), antiDebugDraft_);
+            antiDebugFindingsOwner_ = curOwner;
+            antiDebugFindingsPolicyDigest_ = curPolicyDigest;
+        }
+        ImGui::SeparatorText("Static Anti-Debug Indicators in Loaded Binary");
+        if (antiDebugFindings_.empty()) {
+            ImGui::TextDisabled("No static anti-debug APIs, PEB reads, RDTSC, or direct syscalls detected in the loaded image.");
+        } else if (ImGui::BeginTable("##static_antidebug_tbl", 4,
+                                     ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                                     ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+                                     ImVec2(0, 120.0f * theme::UiScale()))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Indicator", ImGuiTableColumnFlags_WidthFixed, 170.0f * theme::UiScale());
+            ImGui::TableSetupColumn("Category", ImGuiTableColumnFlags_WidthFixed, 105.0f * theme::UiScale());
+            ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 115.0f * theme::UiScale());
+            ImGui::TableSetupColumn("Policy Status", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableHeadersRow();
+            for (size_t i = 0; i < antiDebugFindings_.size(); ++i) {
+                const auto& f = antiDebugFindings_[i];
+                ImGui::TableNextRow();
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(f.indicator.c_str());
+                if (ImGui::IsItemHovered() && !f.detail.empty())
+                    ImGui::SetTooltip("%s", f.detail.c_str());
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled("%s", f.category.c_str());
+                ImGui::TableSetColumnIndex(2);
+                if (f.hasVA) {
+                    char addrBuf[32];
+                    std::snprintf(addrBuf, sizeof(addrBuf), "0x%llX", static_cast<unsigned long long>(f.va));
+                    if (ImGui::SmallButton(addrBuf)) {
+                        ctx_.gotoAddress(ImageVA{f.va});
+                        ImGui::CloseCurrentPopup();
+                    }
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+                ImGui::TableSetColumnIndex(3);
+                ImGui::TextColored(f.concealedByPolicy ? theme::col::good() : theme::col::warn(),
+                                   "%s", f.concealedByPolicy ? "Concealed" : "Exposed");
+                if (ImGui::IsItemHovered() && !f.mitigationNote.empty())
+                    ImGui::SetTooltip("%s", f.mitigationNote.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+    }
+
     const AntiDebugSessionStats& s = snap.antiDebug;
     if (s.active || s.policy.enabled()) {
         ImGui::Text("%s: %llu field(s) normalized, %llu query call(s), %llu clock call(s), %llu RDTSC/RDTSCP instruction(s)",
@@ -4700,6 +6145,7 @@ std::string AppContext::findOriginalPackedExecutable() const {
         ".passive-recovered-analysis.exe",
         ".passive-reconstructed.exe",
         ".unpacked.exe",
+        ".repacked.exe",
     };
     std::string lower = path;
     std::transform(lower.begin(), lower.end(), lower.begin(),
@@ -4731,8 +6177,10 @@ bool AppContext::launchAndDebug(std::string& err, bool breakAtEntry,
         packer.evidence.begin(), packer.evidence.end(),
         [](const PackerEvidence& ev) { return ev.code == "residual-protector-sections"; });
 
+    bool isProtectorOrVm = false;
     std::string targetExe = staticBinary().path();
     if (hasResidualProtector) {
+        isProtectorOrVm = true;
         const std::string origPacked = findOriginalPackedExecutable();
         if (!origPacked.empty()) {
             targetExe = origPacked;
@@ -4745,7 +6193,7 @@ bool AppContext::launchAndDebug(std::string& err, bool breakAtEntry,
             return false;
         }
     } else if (packer.applicable && packer.verdict == PackerVerdict::Packed) {
-        const bool isProtectorOrVm = std::any_of(
+        isProtectorOrVm = std::any_of(
             packer.families.begin(), packer.families.end(),
             [](const PackerIdentification& fam) {
                 return fam.cls == PackerClass::Protector || fam.cls == PackerClass::Virtualizer;
@@ -4761,6 +6209,14 @@ bool AppContext::launchAndDebug(std::string& err, bool breakAtEntry,
                     "Active Hide Debugger policy patches ntdll/code with INT3, which can trigger 0xC0000005 in VMProtect/Themida. Switch to 'Recommended (Protector-Safe)' if startup crashes.");
             }
         }
+    }
+
+    // On protector/VM targets with Protector-Safe concealment active, run freely
+    // through startup instead of occupying DR0 with an outer packer-stub entry BP
+    // during TLS anti-debug initialization.
+    if (isProtectorOrVm && debug.antiDebugPolicy().preserveCodeIntegrity && breakAtEntry && !runFreely) {
+        runFreely = true;
+        breakAtEntry = false;
     }
 
     DbgLaunchRequest request;
@@ -5015,7 +6471,8 @@ void App::renderOpenAppPopup() {
     ImGui::BeginDisabled(!sel || !sel->running || !sel->pid || attached || lifecycle.busy || ctx_.managedDebugActive());
     if (ImGui::Button("Attach Debugger") && sel) {
         armHideIfRequested();
-        if (ctx_.debug.requestAttach(sel->pid, sel->creationTime)) {
+        if (ctx_.debug.requestAttach(sel->pid, sel->creationTime,
+                                     openAppPopup_.armRecommendedHideDebugger)) {
             openAppPopup_.error.clear();
             ImGui::CloseCurrentPopup();
         } else {
@@ -5151,7 +6608,8 @@ void App::renderPassiveDumpPopup() {
             passiveDumpPopup_.error.clear();
             passiveDumpPopup_.processes = EnumeratePassiveProcesses();
             passiveDumpPopup_.selectedPid = requestedPid;
-            passiveDumpPopup_.launchMode = false;
+            passiveDumpPopup_.launchMode = passiveDumpPopup_.requestLaunchMode;
+            passiveDumpPopup_.requestLaunchMode = false;
             passiveDumpPopup_.suspendFinal = true;
             passiveDumpPopup_.rebuildImports = true;
             passiveDumpPopup_.normalizeRelocations = true;
@@ -8293,6 +9751,20 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
                 ctx_.openCrackmeStartupEntitlementLead();
             },
             "premium already validated registered existing license entitlement activation remembered access");
+        add(DS_ICON_SEARCH, "Startup Prerequisites & Input Validator",
+            "login name / login date / license gates / smoke test", [this] {
+                ctx_.requestedStartupPrerequisites = true;
+                ctx_.requestedTab = "Binary View";
+            },
+            "startup prerequisites login name date license validator smoke test abi guide gates");
+        if (!ctx_.staticBinary().isMappedImage() &&
+            (ctx_.staticBinary().format() == BinFormat::PE32 || ctx_.staticBinary().format() == BinFormat::PE32Plus)) {
+            add(DS_ICON_SAVE, "Repack & Continue Testing...",
+                "Ctrl+Shift+R  runnable UPX0/UPX1 container", [this] {
+                    repackPopup_.open = true;
+                },
+                "repack pack upx0 upx1 continue testing roundtrip patch save");
+        }
         add(DS_ICON_SAVE, "Save Binary As (apply patches)...", "File", [this] { saveBinaryAs(); });
         if (!ctx_.staticCodeExport().pending()) {
             add(DS_ICON_SAVE, "Save ASM...", "whole program / current function", [this] {
@@ -8594,7 +10066,7 @@ bool App::wantsContinuousRedraw() {
     if (ctx_.artifactWrites.pending() || ctx_.binaryLoadPending() || ctx_.liveModuleLoadPending() || ctx_.staticAnalysis().bulkPending() || ctx_.moduleAnalysisPending() ||
         ctx_.livescan.busy() || ctx_.staticCodeExport().pending() ||
         staticUnpackService_.pending() || unpackService_.busy() || passiveDumpService_.busy() ||
-        installedAppCatalog_.busy() ||
+        installedAppCatalog_.busy() || repackLivePatch_.active || delayedStealthAttach_.active ||
         ctx_.traceSeedPlanning) return true;
     {
         const InvestigationServicePending pending = investigation_.pending();
@@ -9042,7 +10514,11 @@ void App::render() {
     if (!ImGui::GetIO().WantTextInput && !popupOpen && !palette_.isOpen()) {
         if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_O))
             openAppPopup_.open = true;
-        else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O))
+        else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_R)) {
+            if (ctx_.staticBinary().loaded() && !ctx_.staticBinary().isMappedImage() &&
+                (ctx_.staticBinary().format() == BinFormat::PE32 || ctx_.staticBinary().format() == BinFormat::PE32Plus))
+                repackPopup_.open = true;
+        } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O))
             openFileDialog();
 
         // Browser-style document controls match the visual document strip. All
@@ -9099,10 +10575,15 @@ void App::render() {
         ctx_.requestedAdaptiveUnpack = false;
         unpackPopup_.open = true;
     }
+    if (ctx_.requestedRepackPopup) {
+        ctx_.requestedRepackPopup = false;
+        repackPopup_.open = true;
+    }
     renderRawLoadPopup();
     renderDllDebugPopup();
     renderUnpackPopup();
     renderStaticUnpackPopup();
+    renderRepackPopup();
     renderAntiDebugPopup();
     renderOpenAppPopup();
     renderElevationPromptPopup();
@@ -9130,6 +10611,7 @@ void App::render() {
 
     ctx_.pollProjectSave();
     ctx_.pollArtifactWrites();
+    pollRepackLivePatch();
     pollExit();
 
     // Debounced autosave. All serialized state has already been mirrored by the

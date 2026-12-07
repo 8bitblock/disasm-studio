@@ -17,6 +17,7 @@
 #include "Core/AnalysisJobs.h"  // FuncResult, StrResult
 #include "Core/BinaryFile.h"
 #include "Core/CrackmeTriage.h"
+#include "Core/StartupRequirements.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -711,6 +712,40 @@ int main() {
         CHECK(has(safe, "&lt;script&gt;"));
         CHECK(has(safe, "&amp; stop"));
         CHECK(!has(safe, "<script>"));
+    }
+
+    // ---- Startup prerequisites & repack provenance Q&A ----
+    {
+        StartupRequirementsReport srep;
+        srep.applicable = true;
+        srep.summary = "Found 2 startup prerequisites (login name and login date check).";
+        StartupRequirement req1;
+        req1.id = "req_login_name";
+        req1.kind = StartupReqKind::LoginName;
+        req1.title = "Startup login name validation";
+        req1.plainSummary = "Checks non-empty login name parameter length >= 4.";
+        req1.expectedFormat = "Non-empty ASCII string (min 4 chars)";
+        req1.checkVA = 0x140001200ULL;
+        req1.hasCheckVA = true;
+        req1.gateVA = 0x140001240ULL;
+        req1.hasGateVA = true;
+        req1.gateMode = StartupGateMode::Enforced;
+        req1.minLength = 4;
+        req1.evidence.push_back("Decoded cmp/je instruction checks");
+        srep.requirements.push_back(req1);
+
+        CortexInput reqIn = in;
+        reqIn.startupRequirements = &srep;
+        reqIn.provenanceSummary = "Unpacked from upx_packed_loader.exe (OEP 0x140001000); repacked as upx_packed_loader.repacked.exe.";
+        CortexReport reqRep = BuildCortexReport(reqIn);
+
+        const CortexAnswer prereqAns = AnswerCortex(reqRep, reqIn, "what are the startup prerequisites?");
+        CHECK(ihas(prereqAns.text, "login name") || ihas(prereqAns.text, "prerequisite"));
+        CHECK(!prereqAns.evidence.empty());
+
+        const CortexAnswer repackAns = AnswerCortex(reqRep, reqIn, "how do I repack and continue testing?");
+        CHECK(ihas(repackAns.text, "repack"));
+        CHECK(ihas(repackAns.text, "upx_packed_loader.exe") || ihas(repackAns.text, "provenance"));
     }
 
     if (g_fail == 0) std::printf("cortex_test: ALL PASSED\n");

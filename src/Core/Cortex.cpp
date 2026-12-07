@@ -1,4 +1,5 @@
 #include "Cortex.h"
+#include "StartupRequirements.h"
 
 #include "AlgoScan.h"
 #include "AnalysisJobs.h"   // FuncResult, StrResult
@@ -1402,6 +1403,48 @@ static std::string answerCortexText(const CortexReport& rep, const CortexInput& 
         return response;
     }
 
+
+    // Startup prerequisites & input requirements (login name, login date, license format, config/network cues).
+    if (questionHasAny(q, { "prerequisite", "prerequisites", "what input", "what inputs",
+                            "startup requirement", "startup requirements", "startup input",
+                            "login name", "login_name", "username", "login date", "login_date",
+                            "valid login", "valid date", "valid example", "how to pass" })) {
+        if (!in.startupRequirements || !in.startupRequirements->applicable) {
+            return "Startup prerequisites have not been analyzed for this target yet. Open Binary View > View > Startup Prerequisites & Validator to inspect decoded startup checks.";
+        }
+        const auto& sr = *in.startupRequirements;
+        if (sr.packedHidden) {
+            if (in.bin && in.bin->hasEntryPoint()) addAnswerLink(answer, "Packed entry", in.bin->entryPointVA());
+            return "Startup prerequisites are currently hidden inside a packed container (" + sr.summary +
+                   "). Run Static Packed-PE Recovery or Adaptive Unpack first, then inspect Startup Prerequisites.";
+        }
+        if (sr.requirements.empty()) {
+            return "Static startup analysis found no explicit login, date, license-format, or external environment gates in the analyzed routines.";
+        }
+        std::string resp = sr.summary + "\n";
+        for (const auto& r : sr.requirements) {
+            resp += "- [" + std::string(StartupReqKindName(r.kind)) + "] " + r.title + ": " + r.plainSummary;
+            if (!r.validExample.empty()) resp += " Example: \"" + r.validExample + "\".";
+            if (r.hasGateVA) {
+                resp += " Gate @ FILE:" + hex(r.gateVA) + " [" + StartupGateModeName(r.gateMode) + "].";
+                addAnswerLink(answer, r.title + " gate", r.gateVA);
+            } else if (r.hasCheckVA) {
+                addAnswerLink(answer, r.title, r.checkVA);
+            }
+            resp += "\n";
+        }
+        resp += "Note: this reflects static instruction/patch analysis; live OS execution has not been verified by Cortex.";
+        return resp;
+    }
+    // Repack & unpack provenance.
+    if (questionHasAny(q, { "repack", "repacked", "repacking", "provenance", "unpacked from", "continue testing" })) {
+        std::string resp;
+        if (!in.provenanceSummary.empty()) {
+            resp = "Document provenance: " + in.provenanceSummary + " ";
+        }
+        resp += "Use File > Repack & Continue Testing (Ctrl+Shift+R) to package the active patched (or pristine) PE32/PE32+ image into a runnable UPX0/UPX1 container with verified round-trip recovery and analyst context carryover.";
+        return resp;
+    }
 
     // Crypto.
     if (questionHasAny(q, { "crypto", "cryptography", "cryptographic", "encrypt", "encrypts", "encrypted", "encryption",

@@ -1,7 +1,10 @@
 #include "AntiDebug.h"
+#include "BinaryFile.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 
@@ -25,7 +28,8 @@ bool AntiDebugPolicy::enabled() const {
            hideProcessDebugQueries || hideKernelDebuggerQuery ||
            acceptThreadHideRequests || neutralizeInvalidHandleClose ||
            maskDebugRegisters || hardwareEntryBreakpoint || preserveCodeIntegrity ||
-           byteCleanNtdllDrHooks || interceptDirectSyscalls || !pinnedDirectSyscallRvas.empty() ||
+           byteCleanNtdllDrHooks || interceptDirectSyscalls ||
+           !pinnedDirectSyscallRvas.empty() || !virtualPatchRules.empty() ||
            syntheticClock || rdtsc != RdtscInterception::Off;
 }
 
@@ -80,7 +84,389 @@ bool AntiDebugPolicy::mediatesCalls() const {
 }
 
 bool AntiDebugPolicy::usesDirectSyscallMediation() const {
-    return byteCleanNtdllDrHooks || interceptDirectSyscalls || !pinnedDirectSyscallRvas.empty();
+    return byteCleanNtdllDrHooks || interceptDirectSyscalls ||
+           !pinnedDirectSyscallRvas.empty() || !virtualPatchRules.empty();
+}
+
+bool EvaluateX86Jcc(uint8_t cc0to15, uint32_t eflags) noexcept {
+    const bool cf = (eflags & (1u << 0)) != 0;
+    const bool pf = (eflags & (1u << 2)) != 0;
+    const bool zf = (eflags & (1u << 6)) != 0;
+    const bool sf = (eflags & (1u << 7)) != 0;
+    const bool of = (eflags & (1u << 11)) != 0;
+    switch (cc0to15 & 0x0Fu) {
+    case 0x0u: return of;
+    case 0x1u: return !of;
+    case 0x2u: return cf;
+    case 0x3u: return !cf;
+    case 0x4u: return zf;
+    case 0x5u: return !zf;
+    case 0x6u: return cf || zf;
+    case 0x7u: return !cf && !zf;
+    case 0x8u: return sf;
+    case 0x9u: return !sf;
+    case 0xAu: return pf;
+    case 0xBu: return !pf;
+    case 0xCu: return sf != of;
+    case 0xDu: return sf == of;
+    case 0xEu: return zf || (sf != of);
+    case 0xFu: return !zf && (sf == of);
+    default:   return false;
+    }
+}
+
+namespace {
+
+size_t leadingCanonicalNopLength(std::span<const uint8_t> s) noexcept {
+    if (s.empty()) return 0;
+    if (s[0] == 0x90u) return 1;
+    if (s.size() >= 2 && s[0] == 0x66u && s[1] == 0x90u) return 2;
+    if (s.size() >= 3 && s[0] == 0x0Fu && s[1] == 0x1Fu) {
+        const uint8_t modrm = s[2];
+        const uint8_t mod = (modrm >> 6) & 3u;
+        const uint8_t rm = modrm & 7u;
+        if (mod == 0 && rm == 0) return 3;                               // 0F 1F 00
+        if (mod == 1 && rm != 4 && s.size() >= 4) return 4;              // 0F 1F 40 d8
+        if (mod == 1 && rm == 4 && s.size() >= 5) return 5;              // 0F 1F 44 sib d8
+        if (mod == 2 && rm != 4 && s.size() >= 7) return 7;              // 0F 1F 80 d32
+        if (mod == 2 && rm == 4 && s.size() >= 8) return 8;              // 0F 1F 84 sib d32
+    }
+    if (s.size() >= 4 && s[0] == 0x66u && s[1] == 0x0Fu && s[2] == 0x1Fu) {
+        const uint8_t modrm = s[3];
+        const uint8_t mod = (modrm >> 6) & 3u;
+        const uint8_t rm = modrm & 7u;
+        if (mod == 1 && rm == 4 && s.size() >= 6) return 6;              // 66 0F 1F 44 sib d8
+        if (mod == 2 && rm == 4 && s.size() >= 9) return 9;              // 66 0F 1F 84 sib d32
+    }
+    return 0;
+}
+
+bool allCanonicalNops(std::span<const uint8_t> s) noexcept {
+    size_t pos = 0;
+    while (pos < s.size()) {
+        const size_t n = leadingCanonicalNopLength(s.subspan(pos));
+        if (n == 0) return false;
+        pos += n;
+    }
+    return true;
+}
+
+std::string formatBytesBrief(std::span<const uint8_t> s) {
+    std::string out;
+    const size_t lim = (std::min)(s.size(), size_t{12});
+    for (size_t i = 0; i < lim; ++i) {
+        if (i) out.push_back(' ');
+        char buf[4]{};
+        std::snprintf(buf, sizeof(buf), "%02X", static_cast<unsigned>(s[i]));
+        out += buf;
+    }
+    if (s.size() > lim) out += " ...";
+    return out;
+}
+
+} // namespace
+
+bool CompileVirtualPatchRule(uint32_t rva,
+                             std::span<const uint8_t> origBytes,
+                             std::span<const uint8_t> patchedBytes,
+                             bool is64,
+                             VirtualPatchRule& out,
+                             std::string* reasonOut) {
+    out = {};
+    auto fail = [&](std::string msg) {
+        if (reasonOut) *reasonOut = std::move(msg);
+        return false;
+    };
+    if (rva == 0)
+        return fail("Virtual patch RVA must be non-zero.");
+    if (origBytes.empty() || origBytes.size() != patchedBytes.size())
+        return fail("Virtual patch original and patched byte spans must be non-empty and equal length.");
+    if (origBytes.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max() - rva))
+        return fail("Virtual patch RVA + span length overflows 32-bit RVA range.");
+    if (std::equal(origBytes.begin(), origBytes.end(), patchedBytes.begin()))
+        return fail("Virtual patch span contains no byte changes.");
+
+    const uint32_t spanEndRva = rva + static_cast<uint32_t>(origBytes.size());
+
+    auto readU16Le = [](const uint8_t* p) noexcept -> uint16_t {
+        return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    };
+    auto readU32Le = [](const uint8_t* p) noexcept -> uint32_t {
+        return static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) |
+               (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto readU64Le = [&](const uint8_t* p) noexcept -> uint64_t {
+        return static_cast<uint64_t>(readU32Le(p)) |
+               (static_cast<uint64_t>(readU32Le(p + 4)) << 32);
+    };
+    auto computeRelTarget = [&](uint32_t insnRva, size_t insnLen, int64_t rel, uint32_t& dstOut) -> bool {
+        const int64_t dst = static_cast<int64_t>(insnRva) + static_cast<int64_t>(insnLen) + rel;
+        if (dst <= 0 || dst > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+            return false;
+        dstOut = static_cast<uint32_t>(dst);
+        return true;
+    };
+
+    out.rva = rva;
+    out.origBytes.assign(origBytes.begin(), origBytes.end());
+
+    size_t pos = 0;
+    auto skipNops = [&]() {
+        while (pos < patchedBytes.size()) {
+            const size_t n = leadingCanonicalNopLength(patchedBytes.subspan(pos));
+            if (n == 0) break;
+            pos += n;
+        }
+    };
+
+    skipNops();
+    // Case A: All canonical NOPs -> advance RIP past the original instruction span.
+    if (pos == patchedBytes.size()) {
+        out.kind = VirtualPatchKind::RedirectRip;
+        out.targetRva = spanEndRva;
+        return true;
+    }
+
+    // Optional state-modifying prefix instructions (CLC/STC and at most one GPR write / SETcc).
+    bool hasGprWrite = false;
+    while (pos < patchedBytes.size()) {
+        skipNops();
+        if (pos >= patchedBytes.size()) break;
+        const std::span<const uint8_t> cur = patchedBytes.subspan(pos);
+
+        if (cur[0] == 0xF8u || cur[0] == 0xF9u) {
+            out.writeCarryFlag = true;
+            out.carryFlagValue = (cur[0] == 0xF9u);
+            pos += 1;
+            continue;
+        }
+        if (hasGprWrite) break;
+
+        size_t p = 0;
+        bool hasRex = false;
+        bool rexW = false, rexR = false, rexB = false;
+        if (is64 && (cur[0] & 0xF0u) == 0x40u) {
+            hasRex = true;
+            rexW = (cur[0] & 0x08u) != 0;
+            rexR = (cur[0] & 0x04u) != 0;
+            rexB = (cur[0] & 0x01u) != 0;
+            p = 1;
+            if (p >= cur.size()) break;
+        }
+
+        const uint8_t op = cur[p];
+        auto acceptReg = [&](uint8_t r) noexcept -> bool {
+            if (r == 4u) return false; // Never clobber RSP via GPR write
+            if (!is64 && r >= 8u) return false;
+            return r < 16u;
+        };
+
+        // xor/sub r32/r64, r32/r64 (same reg, mod==3) -> zero register
+        if ((op == 0x31u || op == 0x33u || op == 0x29u || op == 0x2Bu) && p + 2 <= cur.size()) {
+            const uint8_t modrm = cur[p + 1];
+            const uint8_t mod = (modrm >> 6) & 3u;
+            const uint8_t reg = static_cast<uint8_t>(((modrm >> 3) & 7u) | (rexR ? 8u : 0u));
+            const uint8_t rm  = static_cast<uint8_t>((modrm & 7u) | (rexB ? 8u : 0u));
+            if (mod == 3u && reg == rm && acceptReg(reg)) {
+                out.writeRax = true;
+                out.regIndex = reg;
+                out.regWidth = 8;
+                out.immValue = 0;
+                hasGprWrite = true;
+                pos += p + 2;
+                continue;
+            }
+        }
+        // xor/sub r8, r8 (same reg, mod==3, low byte)
+        if ((op == 0x30u || op == 0x32u || op == 0x28u || op == 0x2Au) && p + 2 <= cur.size()) {
+            const uint8_t modrm = cur[p + 1];
+            const uint8_t mod = (modrm >> 6) & 3u;
+            const uint8_t reg = static_cast<uint8_t>(((modrm >> 3) & 7u) | (rexR ? 8u : 0u));
+            const uint8_t rm  = static_cast<uint8_t>((modrm & 7u) | (rexB ? 8u : 0u));
+            if (mod == 3u && reg == rm && (hasRex || reg < 4u) && acceptReg(reg)) {
+                out.writeRax = true;
+                out.regIndex = reg;
+                out.regWidth = 1;
+                out.immValue = 0;
+                hasGprWrite = true;
+                pos += p + 2;
+                continue;
+            }
+        }
+        // mov r32/r64, imm32 / imm64 (B8+rd)
+        if (op >= 0xB8u && op <= 0xBFu) {
+            const uint8_t reg = static_cast<uint8_t>((op - 0xB8u) | (rexB ? 8u : 0u));
+            if (acceptReg(reg)) {
+                if (rexW && p + 9 <= cur.size()) {
+                    out.writeRax = true;
+                    out.regIndex = reg;
+                    out.regWidth = 8;
+                    out.immValue = readU64Le(cur.data() + p + 1);
+                    hasGprWrite = true;
+                    pos += p + 9;
+                    continue;
+                }
+                if (!rexW && p + 5 <= cur.size()) {
+                    out.writeRax = true;
+                    out.regIndex = reg;
+                    out.regWidth = 8;
+                    out.immValue = static_cast<uint64_t>(readU32Le(cur.data() + p + 1));
+                    hasGprWrite = true;
+                    pos += p + 5;
+                    continue;
+                }
+            }
+        }
+        // mov r32/r64, signext imm32 (C7 /0, mod==3)
+        if (op == 0xC7u && p + 6 <= cur.size()) {
+            const uint8_t modrm = cur[p + 1];
+            const uint8_t mod = (modrm >> 6) & 3u;
+            const uint8_t subop = (modrm >> 3) & 7u;
+            const uint8_t rm = static_cast<uint8_t>((modrm & 7u) | (rexB ? 8u : 0u));
+            if (mod == 3u && subop == 0u && acceptReg(rm)) {
+                const uint32_t u32 = readU32Le(cur.data() + p + 2);
+                out.writeRax = true;
+                out.regIndex = rm;
+                out.regWidth = 8;
+                out.immValue = rexW ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(u32)))
+                                    : static_cast<uint64_t>(u32);
+                hasGprWrite = true;
+                pos += p + 6;
+                continue;
+            }
+        }
+        // mov r8, imm8 (B0+rb)
+        if (op >= 0xB0u && op <= 0xB7u && p + 2 <= cur.size()) {
+            const uint8_t reg = static_cast<uint8_t>((op - 0xB0u) | (rexB ? 8u : 0u));
+            if ((hasRex || reg < 4u) && acceptReg(reg)) {
+                out.writeRax = true;
+                out.regIndex = reg;
+                out.regWidth = 1;
+                out.immValue = cur[p + 1];
+                hasGprWrite = true;
+                pos += p + 2;
+                continue;
+            }
+        }
+        // mov r8, imm8 (C6 /0, mod==3)
+        if (op == 0xC6u && p + 3 <= cur.size()) {
+            const uint8_t modrm = cur[p + 1];
+            const uint8_t mod = (modrm >> 6) & 3u;
+            const uint8_t subop = (modrm >> 3) & 7u;
+            const uint8_t rm = static_cast<uint8_t>((modrm & 7u) | (rexB ? 8u : 0u));
+            if (mod == 3u && subop == 0u && (hasRex || rm < 4u) && acceptReg(rm)) {
+                out.writeRax = true;
+                out.regIndex = rm;
+                out.regWidth = 1;
+                out.immValue = cur[p + 2];
+                hasGprWrite = true;
+                pos += p + 3;
+                continue;
+            }
+        }
+        // or r32/r64, -1 (83 /1 FF, mod==3)
+        if (op == 0x83u && p + 3 <= cur.size() && cur[p + 2] == 0xFFu) {
+            const uint8_t modrm = cur[p + 1];
+            const uint8_t mod = (modrm >> 6) & 3u;
+            const uint8_t subop = (modrm >> 3) & 7u;
+            const uint8_t rm = static_cast<uint8_t>((modrm & 7u) | (rexB ? 8u : 0u));
+            if (mod == 3u && subop == 1u && acceptReg(rm)) {
+                out.writeRax = true;
+                out.regIndex = rm;
+                out.regWidth = 8;
+                out.immValue = rexW ? UINT64_MAX : 0xFFFFFFFFULL;
+                hasGprWrite = true;
+                pos += p + 3;
+                continue;
+            }
+        }
+        // setcc r8 (0F 90..9F /r, mod==3)
+        if (op == 0x0Fu && p + 3 <= cur.size() && cur[p + 1] >= 0x90u && cur[p + 1] <= 0x9Fu) {
+            const uint8_t modrm = cur[p + 2];
+            const uint8_t mod = (modrm >> 6) & 3u;
+            const uint8_t rm = static_cast<uint8_t>((modrm & 7u) | (rexB ? 8u : 0u));
+            if (mod == 3u && (hasRex || rm < 4u) && acceptReg(rm)) {
+                out.writeSetcc = true;
+                out.setccCondition = static_cast<uint8_t>(cur[p + 1] & 0x0Fu);
+                out.regIndex = rm;
+                out.regWidth = 1;
+                hasGprWrite = true;
+                pos += p + 3;
+                continue;
+            }
+        }
+        break;
+    }
+
+    skipNops();
+    const uint32_t restRva = rva + static_cast<uint32_t>(pos);
+    const std::span<const uint8_t> rest = patchedBytes.subspan(pos);
+
+    if (rest.empty()) {
+        if (out.writeRax || out.writeSetcc || out.writeCarryFlag) {
+            out.kind = VirtualPatchKind::WriteRaxAndAdvance;
+            out.targetRva = spanEndRva;
+            return true;
+        }
+        out.kind = VirtualPatchKind::RedirectRip;
+        out.targetRva = spanEndRva;
+        return true;
+    }
+
+    // Unconditional JMP rel8 (EB) or JMP rel32 (E9) + trailing canonical NOPs.
+    if (rest.size() >= 2 && rest[0] == 0xEBu && allCanonicalNops(rest.subspan(2))) {
+        const int64_t rel = static_cast<int8_t>(rest[1]);
+        if (!computeRelTarget(restRva, 2, rel, out.targetRva))
+            return fail("Short JMP target RVA is out of range.");
+        out.kind = VirtualPatchKind::RedirectRip;
+        return true;
+    }
+    if (rest.size() >= 5 && rest[0] == 0xE9u && allCanonicalNops(rest.subspan(5))) {
+        const int64_t rel = static_cast<int32_t>(readU32Le(rest.data() + 1));
+        if (!computeRelTarget(restRva, 5, rel, out.targetRva))
+            return fail("Near JMP target RVA is out of range.");
+        out.kind = VirtualPatchKind::RedirectRip;
+        return true;
+    }
+
+    // Conditional Jcc rel8 (70..7F) or Jcc rel32 (0F 80..8F) + trailing canonical NOPs.
+    if (rest.size() >= 2 && rest[0] >= 0x70u && rest[0] <= 0x7Fu && allCanonicalNops(rest.subspan(2))) {
+        const int64_t rel = static_cast<int8_t>(rest[1]);
+        if (!computeRelTarget(restRva, 2, rel, out.targetRva))
+            return fail("Short Jcc target RVA is out of range.");
+        out.kind = VirtualPatchKind::ConditionalRip;
+        out.jccCondition = static_cast<uint8_t>(rest[0] & 0x0Fu);
+        out.fallthroughRva = spanEndRva;
+        return true;
+    }
+    if (rest.size() >= 6 && rest[0] == 0x0Fu && rest[1] >= 0x80u && rest[1] <= 0x8Fu &&
+        allCanonicalNops(rest.subspan(6))) {
+        const int64_t rel = static_cast<int32_t>(readU32Le(rest.data() + 2));
+        if (!computeRelTarget(restRva, 6, rel, out.targetRva))
+            return fail("Near Jcc target RVA is out of range.");
+        out.kind = VirtualPatchKind::ConditionalRip;
+        out.jccCondition = static_cast<uint8_t>(rest[1] & 0x0Fu);
+        out.fallthroughRva = spanEndRva;
+        return true;
+    }
+
+    // RET (C3) or RET imm16 (C2) + trailing canonical NOPs.
+    if (rest.size() >= 1 && rest[0] == 0xC3u && allCanonicalNops(rest.subspan(1))) {
+        out.kind = VirtualPatchKind::ReturnImm;
+        out.stackPopExtra = 0;
+        return true;
+    }
+    if (rest.size() >= 3 && rest[0] == 0xC2u && allCanonicalNops(rest.subspan(3))) {
+        out.kind = VirtualPatchKind::ReturnImm;
+        out.stackPopExtra = readU16Le(rest.data() + 1);
+        return true;
+    }
+
+    return fail("Unsupported instruction bytes [" + formatBytesBrief(patchedBytes) +
+                "] for zero-byte DR virtual patching "
+                "(supported: NOPs, JMP, Jcc, GPR mov/xor/sub/or/setcc, clc/stc, and ret).");
 }
 
 AntiDebugDecision DecideAntiDebugCall(const AntiDebugPolicy& p,
@@ -858,6 +1244,203 @@ void RecordDirectSyscallEvent(AntiDebugSessionStats& stats,
     }
     if (event.count == 0) event.count = 1;
     stats.recentDirectSyscalls.push_back(std::move(event));
+}
+
+std::vector<StaticAntiDebugFinding> ScanStaticAntiDebugFindings(
+    const BinaryFile& binary,
+    const AntiDebugPolicy& policy,
+    size_t maxFindings) {
+
+    std::vector<StaticAntiDebugFinding> out;
+    if (!binary.loaded() || !maxFindings) return out;
+
+    auto lowerAscii = [](std::string_view s) {
+        std::string r(s.size(), '\0');
+        for (size_t i = 0; i < s.size(); ++i)
+            r[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+        return r;
+    };
+
+    auto push = [&](StaticAntiDebugFinding f) {
+        if (out.size() < maxFindings) out.push_back(std::move(f));
+    };
+
+    // 1. Static imports
+    for (const auto& im : binary.imports()) {
+        if (out.size() >= maxFindings) break;
+        const std::string ln = lowerAscii(im.name);
+        if (ln == "isdebuggerpresent") {
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "PEB Flag",
+                   "Reads PEB.BeingDebugged via kernel32!IsDebuggerPresent.",
+                   policy.hideBeingDebugged,
+                   policy.hideBeingDebugged ? "Concealed by PEB BeingDebugged normalization."
+                                            : "Enable 'Hide PEB BeingDebugged' to conceal." });
+        } else if (ln == "checkremotedebuggerpresent" || ln == "ntqueryinformationprocess") {
+            const bool cov = policy.hideProcessDebugQueries &&
+                             (!policy.preserveCodeIntegrity || policy.usesDirectSyscallMediation());
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "Process Query",
+                   "Queries DebugPort / DebugObjectHandle / DebugFlags.",
+                   cov,
+                   cov ? "Concealed by process debug-query mediation."
+                       : "Enable 'Hide process debug queries' (with DR/syscall or ntdll hooks)." });
+        } else if (ln == "ntquerysysteminformation") {
+            const bool cov = policy.hideKernelDebuggerQuery &&
+                             (!policy.preserveCodeIntegrity || policy.usesDirectSyscallMediation());
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "System Query",
+                   "May query SystemKernelDebuggerInformation (class 35).",
+                   cov,
+                   cov ? "Concealed by kernel-debugger query mediation."
+                       : "Enable 'Hide kernel-debugger system query'." });
+        } else if (ln == "ntsetinformationthread" || ln == "ntqueryinformationthread") {
+            const bool cov = policy.acceptThreadHideRequests &&
+                             (!policy.preserveCodeIntegrity || policy.usesDirectSyscallMediation());
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "Thread Hide",
+                   "Can invoke ThreadHideFromDebugger (class 17) to detach events.",
+                   cov,
+                   cov ? "Neutralized by ThreadHideFromDebugger mediation."
+                       : "Enable 'Accept ThreadHideFromDebugger without losing control'." });
+        } else if (ln == "ntclose" || ln == "closehandle") {
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "Handle Probe",
+                   "Invalid-handle close raises 0xC0000008 under a debugger.",
+                   policy.neutralizeInvalidHandleClose,
+                   policy.neutralizeInvalidHandleClose ? "Neutralized by invalid-handle close handler."
+                                                       : "Enable 'Neutralize invalid-handle close probes'." });
+        } else if (ln == "ntgetcontextthread" || ln == "getthreadcontext") {
+            const bool cov = policy.maskDebugRegisters &&
+                             (!policy.preserveCodeIntegrity || policy.usesDirectSyscallMediation());
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "Debug Registers",
+                   "Can inspect DR0-DR7 hardware breakpoint registers.",
+                   cov,
+                   cov ? "Masked by DR0-DR7 context mediation."
+                       : "Enable 'Mask target-visible DR0-DR7 context queries'." });
+        } else if (ln == "queryperformancecounter" || ln == "ntqueryperformancecounter" ||
+                   ln == "gettickcount" || ln == "gettickcount64") {
+            const bool cov = policy.syntheticClock && !policy.preserveCodeIntegrity;
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "Timing Check",
+                   "Timing API frequently used to detect single-step or breakpoint stalls.",
+                   cov,
+                   cov ? "Smoothed by synthetic monotonic clock."
+                       : "Enable 'Synthetic monotonic QPC and system time' (non-CRC mode)." });
+        } else if (ln == "outputdebugstringa" || ln == "outputdebugstringw") {
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "Debug Output",
+                   "OutputDebugString can be used as a legacy debugger-presence probe.",
+                   false,
+                   "Observed via debugger event loop; no automatic suppression." });
+        }
+    }
+
+    // 2. Bounded scan of executable sections for PEB reads, RDTSC/RDTSCP, and direct 0F 05 syscalls.
+    constexpr size_t kMaxBytesPerSection = 2u * 1024u * 1024u;
+    size_t pebHits = 0, rdtscHits = 0;
+    for (const auto& sec : binary.sections()) {
+        if (out.size() >= maxFindings) break;
+        if (!sec.executable) continue;
+        size_t avail = 0;
+        const uint64_t secVa = binary.imageBase() + sec.virtualAddress;
+        const uint8_t* ptr = binary.ptrFromVA(secVa, avail);
+        if (!ptr || !avail) continue;
+        const size_t scanLen = std::min(avail, kMaxBytesPerSection);
+        // Skip high-entropy (>= 7.2) encrypted/packed sections so 80+ MB protector
+        // sections neither stall dialog opening nor emit random-byte 0F 05 / 0F 31 hits.
+        if (scanLen >= 4096 && sec.name != ".text" && sec.name != "CODE") {
+            const size_t sampleLen = std::min<size_t>(scanLen, 65536u);
+            std::array<uint32_t, 256> freq{};
+            for (size_t k = 0; k < sampleLen; ++k) ++freq[ptr[k]];
+            double entropy = 0.0;
+            const double inv = 1.0 / static_cast<double>(sampleLen);
+            for (uint32_t c : freq) {
+                if (!c) continue;
+                const double p = static_cast<double>(c) * inv;
+                entropy -= p * std::log2(p);
+            }
+            if (entropy >= 7.2) continue;
+        }
+
+        for (size_t i = 0; i + 2 <= scanLen && out.size() < maxFindings; ++i) {
+            // x64 PEB read: 65 48 8B .. 60 (e.g. mov rax, gs:[0x60])
+            if (binary.is64Bit() && pebHits < 8 && i + 9 <= scanLen &&
+                ptr[i] == 0x65u && ptr[i + 1] == 0x48u && ptr[i + 2] == 0x8Bu &&
+                ptr[i + 3] == 0x04u && ptr[i + 4] == 0x25u &&
+                ptr[i + 5] == 0x60u && ptr[i + 6] == 0x00u && ptr[i + 7] == 0x00u && ptr[i + 8] == 0x00u) {
+                ++pebHits;
+                const bool cov = policy.hideBeingDebugged && policy.normalizePeb;
+                push({ secVa + i, true,
+                       "gs:[0x60] PEB read", "PEB Direct Read",
+                       "Direct x64 Thread Environment Block -> PEB access (BeingDebugged / NtGlobalFlag / ProcessHeap).",
+                       cov,
+                       cov ? "Covered by PEB BeingDebugged + NtGlobalFlag normalization."
+                           : "Enable PEB BeingDebugged & NtGlobalFlag normalization." });
+                i += 8;
+                continue;
+            }
+            // x86 PEB read: 64 A1 30 00 00 00 (mov eax, fs:[0x30])
+            if (!binary.is64Bit() && pebHits < 8 && i + 6 <= scanLen &&
+                ptr[i] == 0x64u && ptr[i + 1] == 0xA1u &&
+                ptr[i + 2] == 0x30u && ptr[i + 3] == 0x00u && ptr[i + 4] == 0x00u && ptr[i + 5] == 0x00u) {
+                ++pebHits;
+                const bool cov = policy.hideBeingDebugged && policy.normalizePeb;
+                push({ secVa + i, true,
+                       "fs:[0x30] PEB read", "PEB Direct Read",
+                       "Direct x86 TEB -> PEB access (BeingDebugged / NtGlobalFlag / ProcessHeap).",
+                       cov,
+                       cov ? "Covered by PEB BeingDebugged + NtGlobalFlag normalization."
+                           : "Enable PEB BeingDebugged & NtGlobalFlag normalization." });
+                i += 5;
+                continue;
+            }
+            // RDTSC (0F 31) / RDTSCP (0F 01 F9)
+            if (rdtscHits < 8 && ptr[i] == 0x0Fu) {
+                if (ptr[i + 1] == 0x31u) {
+                    ++rdtscHits;
+                    const bool cov = !policy.preserveCodeIntegrity && policy.rdtsc != RdtscInterception::Off;
+                    push({ secVa + i, true,
+                           "RDTSC (0F 31)", "Timing Check",
+                           "Direct CPU timestamp counter read; often used for delta-time debugger checks.",
+                           cov,
+                           cov ? "Covered by RDTSC interception (statically reachable sites)."
+                               : "Enable RDTSC interception (requires non-CRC mode)." });
+                    ++i;
+                    continue;
+                }
+                if (i + 2 < scanLen && ptr[i + 1] == 0x01u && ptr[i + 2] == 0xF9u) {
+                    ++rdtscHits;
+                    const bool cov = !policy.preserveCodeIntegrity && policy.rdtsc != RdtscInterception::Off;
+                    push({ secVa + i, true,
+                           "RDTSCP (0F 01 F9)", "Timing Check",
+                           "Serializing CPU timestamp counter read.",
+                           cov,
+                           cov ? "Covered by RDTSC/RDTSCP interception."
+                               : "Enable RDTSC interception (requires non-CRC mode)." });
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        if (binary.is64Bit() && out.size() < maxFindings) {
+            const auto syscalls = FindDirectSyscallCandidates(secVa, ptr, scanLen, 16);
+            for (uint64_t scVa : syscalls) {
+                if (out.size() >= maxFindings) break;
+                const bool cov = policy.usesDirectSyscallMediation();
+                push({ scVa, true,
+                       "Direct SYSCALL (0F 05)", "Direct Syscall",
+                       "Direct x64 syscall bypasses user-mode ntdll API hooks.",
+                       cov,
+                       cov ? "Mediated by byte-clean NX+DR0-DR3 direct-syscall interception."
+                           : "Enable 'Intercept direct x64 syscalls (0F 05)' for byte-clean mediation." });
+            }
+        }
+    }
+
+    return out;
 }
 
 } // namespace ds

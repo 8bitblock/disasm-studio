@@ -228,6 +228,10 @@ void BinaryViewTab::renderWorkflowContext(AppContext& ctx, bool compactMenu) {
             lowerDockCollapsed_ = false;
             ctx.openCrackmeTriage(TriageWorkspaceView::Authorization);
         }
+        if (ImGui::MenuItem("Startup Prerequisites & Validator")) {
+            prerequisitesOpen_ = true;
+            behaviorGuideOpen_ = false;
+        }
         if (ImGui::MenuItem("Types")) {
             focusTypesTab_ = lowerAdvancedMode_ = true;
             lowerDockCollapsed_ = false;

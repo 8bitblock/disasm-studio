@@ -1039,11 +1039,20 @@ export function repackDocumentForTesting(
     repackProvenance
   );
 
+  const warnParts: string[] = [];
+  if (options.includeActivePatches && activePatches.length === 0) {
+    warnParts.push('Warning: 0 active byte patches included (unmodified payload)');
+  }
+  if (doc.sections.some((s) => /^\.(vmp|themida|winlic)/i.test(s.name))) {
+    warnParts.push('Warning: residual protector sections detected — runtime imports may be uninitialized');
+  }
+  const warnSuffix = warnParts.length > 0 ? ` [${warnParts.join(' · ')}]` : '';
+
   return {
     repackedDoc,
     summaryToast: `Repacked ${doc.name} → ${repackedName} (${activePatches.length} patch(es) baked, round-trip ${
       roundTripVerified ? 'verified' : 'unverified'
-    }). Ready for continued testing.`,
+    }).${warnSuffix}`,
   };
 }
 

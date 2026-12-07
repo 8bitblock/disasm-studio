@@ -393,12 +393,12 @@ public:
     Debugger();
     ~Debugger();
 
-    bool attach(uint32_t pid, std::string& err);
+    bool attach(uint32_t pid, std::string& err, bool runFreely = false);
 
     // UI lifecycle commands are bounded to one outstanding operation. Zero
     // means rejected (busy, stale identity, or invalid input). No join, Win32
     // attach, or cleanup executes on the caller. Poll completion by requestId.
-    uint64_t requestAttach(uint32_t pid, uint64_t expectedCreationTime = 0);
+    uint64_t requestAttach(uint32_t pid, uint64_t expectedCreationTime = 0, bool runFreely = false);
     uint64_t requestLaunch(DbgLaunchRequest request, std::string* error = nullptr);
     uint64_t requestLaunchDll(DllDebugLaunchPlan plan, std::string* error = nullptr);
     uint64_t requestDetach(DebugTargetIdentity expected = {});
@@ -970,8 +970,10 @@ private:
     void   prepareByteCleanNtdllSyscallDrs(uint64_t ntdllBase, uint64_t ntdllSize, uint64_t ntdllGen);
     void   armByteCleanNtdllSyscallDrs();
     void   armPinnedDirectSyscallsForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
+    void   armVirtualPatchDrsForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
+    bool   isVirtualPatchVaLocked(uint64_t va) const noexcept;
     void   armDirectSyscallGuardForMainImage(uint64_t base, uint64_t size, uint64_t moduleGen);
-    bool   handleDirectSyscall(uint64_t va, uint32_t tid, bool viaDr);
+    bool   handleDirectSyscall(uint64_t va, uint32_t tid, bool viaDr, Registers* preReadRegs = nullptr);
     bool   tryHandleNxDirectSyscallFault(uint32_t tid, uint64_t faultAddr, uint64_t rip,
                                          bool& needPause);
     bool   handleNxRearmSingleStep(uint32_t tid);
@@ -1005,6 +1007,7 @@ private:
     DebugTargetIdentity lifecycleExpected_{};
     std::optional<DbgLaunchRequest> lifecycleLaunch_;
     std::optional<DllDebugLaunchPlan> lifecycleDllLaunch_;
+    bool lifecycleAttachRunFreely_ = false;
     uint64_t nextLifecycleRequest_ = 0;
     bool lifecycleQueued_ = false;
     bool lifecycleShutdown_ = false;
@@ -1455,6 +1458,8 @@ private:
     uint64_t                                    kiUserExceptionDispatcherVa_ = 0;
     uint64_t                                    ntdllContinueSyscallVa_ = 0;
     uint64_t                                    rtlRestoreContextVa_ = 0;
+    uint64_t                                    ntdllQueryInfoProcessVa_ = 0;
+    uint64_t                                    ntdllGetContextThreadVa_ = 0;
     uint64_t                                    activeExceptionMaskVa_ = 0;
     uint64_t                                    activeExceptionUnwindVa_ = 0;
     uint32_t                                    pendingKiExceptionMaskTid_ = 0;
@@ -1474,6 +1479,9 @@ private:
     std::unordered_map<uint32_t, PendingNtQueryObjectFilter> pendingNtQueryObjectFilters_;
     std::vector<std::string>                    antiDebugDiagEvents_;
     std::vector<uint64_t>                       pendingNtdllSyscallDrs_;
+    uint64_t                                    syscallBurstSlotAddr_ = 0;
+    uint64_t                                    syscallBurstStartTickMs_ = 0;
+    uint32_t                                    syscallBurstPassThroughCount_ = 0;
 
     // Debug-thread-local handles (only touched on the debug thread).
     void*  hProcess_ = nullptr;                         // HANDLE
@@ -1502,6 +1510,7 @@ private:
     std::array<uint64_t, 2> concealedBeingDebuggedAddrs_{}; // guarded by hProcMtx_
     size_t concealedBeingDebuggedCount_ = 0;                // guarded by hProcMtx_
     std::atomic<bool> wakeExposedBeingDebugged_{false};
+    std::atomic<bool> x64DirectBreakPointWakeReady_{false};
 };
 
 } // namespace ds

@@ -38,8 +38,11 @@
 #include "Core/ModuleRegistry.h"
 #include "Core/PassiveDump.h"
 #include "Core/PeUnpack.h"
+#include "Core/PeRepack.h"
+#include "Core/StartupRequirements.h"
 #include "Core/Preferences.h"
 #include "Core/ProcessManager.h"
+#include "Core/ProcessMemorySession.h"
 #include "Core/Project.h"
 #include "Core/RuntimeScan.h"
 #include "Core/StaticUnpack.h"
@@ -68,6 +71,7 @@ enum class TriageWorkspaceView : uint8_t {
     Strings,
     Functions,
     Runtime,
+    Prerequisites,
 };
 
 // Why a mapped module document was queued. Manual module browsing has no shell
@@ -257,6 +261,8 @@ struct AppContext {
     bool                           requestedAntiDebugPopup = false;
     bool                           requestedAutoUnpack    = false;
     bool                           requestedAdaptiveUnpack = false;
+    bool                           requestedRepackPopup   = false;
+    bool                           requestedStartupPrerequisites = false;
     // The Binary View builds trace breakpoint sites in small bounded slices from
     // its already-indexed listing. These mirrors let the global status bar expose
     // that pre-planting phase without reaching into tab-private state.
@@ -1168,6 +1174,17 @@ private:
     void invalidateStaticUnpackSaveOwnership();
     std::function<void(const ArtifactWriteResult&)> staticUnpackSaveCompletion(
         bool loadable, bool loadAfterSave, bool trusted, bool unknownPeType);
+    void renderRepackPopup();
+    void runRepackBuild();
+    bool saveRepackedArtifact(bool loadAfterSave, bool launchUnderDebugger);
+    bool saveUntouchedPristineBaseline();
+    bool compileActiveVirtualPatchRules(std::vector<VirtualPatchRule>& outRules, std::string& outErr);
+    bool launchUntouchedWithZeroByteDrPatches(bool immediateAttach);
+    bool launchUntouchedWithLivePatches();
+    void pollRepackLivePatch();
+    void runIntegritySanitizeScan();
+    void applySelectedSanitizePatches();
+    void openPassiveDumpForCurrentTarget();
     void renderPassiveDumpPopup();
     void browsePassiveExecutable();
     bool savePassiveDumpArtifacts(bool loadAfterSave);
@@ -1354,6 +1371,7 @@ private:
         bool closeAfterDocumentLoad = false;
         bool rebuildDiskPe = true;
         bool loadAfterSave = true;
+        bool carryAnalystContext = true;
         int strategy = static_cast<int>(StaticUnpackStrategy::Auto);
         int maxOutputMiB = 512;
         int maxDictionaryMiB = 64;
@@ -1374,6 +1392,7 @@ private:
 
     struct PassiveDumpPopupState {
         bool open = false;
+        bool requestLaunchMode = false;
         bool closeAfterDocumentLoad = false;
         bool launchMode = false;
         bool suspendFinal = true;
@@ -1411,6 +1430,63 @@ private:
     AntiDebugPolicy                    antiDebugDraft_{};
     std::array<char, 128>              antiDebugPinnedRvasBuf_{};
     std::string                        antiDebugError_;
+    DocumentResultIdentity             antiDebugFindingsOwner_;
+    uint64_t                           antiDebugFindingsPolicyDigest_ = 0;
+    std::vector<StaticAntiDebugFinding> antiDebugFindings_;
+
+    struct RepackPopupState {
+        bool open = false;
+        int sourceMode = 0; // 0 = Active working (patched), 1 = Pristine baseline
+        int strategy = 0;   // 0 = Auto, 1 = UPX0/UPX1 Container, 2 = In-Place PE + CheckSum Repair
+        bool stripInvalidatedAuthenticode = true;
+        bool carryContext = true;
+        bool loadAfterSave = true;
+        int liveSettleDelayMs = 1500;
+        int liveTimeoutMs = 20000;
+        DocumentId sourceDocument{};
+        uint64_t sourceImageGeneration = 0;
+        uint64_t sourceImageRevision = 0;
+        PeRepackResult result;
+        StartupSmokeTestResult smokeResult;
+        IntegritySanitizeReport sanitizeReport;
+        std::vector<uint8_t> sanitizeSelected;
+        char testLoginName[128] = "Alice";
+        char testLoginDate[64]  = "2026-01-15";
+        char testLicenseKey[128] = "DS-2026-OK";
+        std::string error;
+    };
+    RepackPopupState                   repackPopup_;
+
+    struct DelayedStealthAttachState {
+        bool active = false;
+        uint32_t pid = 0;
+        ProcessMemoryIdentity identity{};
+        uint64_t startTickMs = 0;
+        uint64_t lastPollTickMs = 0;
+        uint32_t settleDelayMs = 1500;
+        std::string targetName;
+        std::string status;
+        std::vector<VirtualPatchRule> rules;
+        ProcessMemorySession session;
+    };
+    DelayedStealthAttachState          delayedStealthAttach_;
+
+    struct RepackLivePatchState {
+        bool active = false;
+        uint32_t pid = 0;
+        ProcessMemoryIdentity identity{};
+        uint64_t moduleBase = 0;
+        uint64_t startTickMs = 0;
+        uint64_t lastPollTickMs = 0;
+        uint64_t matchedTickMs = 0;
+        uint32_t settleDelayMs = 1500;
+        uint32_t timeoutMs = 20000;
+        std::string targetName;
+        std::string status;
+        std::vector<PeRepackPatchSpan> spans;
+        ProcessMemorySession session;
+    };
+    RepackLivePatchState               repackLivePatch_;
 
     struct OpenAppPopupState {
         bool open = false;

@@ -1,7 +1,11 @@
 #include "Core/AntiDebug.h"
+#include "Core/BinaryFile.h"
+#include "Core/VerificationTargets.h"
 
 #include <cassert>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
@@ -300,6 +304,182 @@ int main() {
     }
     assert(ScrubX64DebugObjectTypesBuffer(objBuf.data(), objBuf.size(), 3) == 1);
     assert(objBuf[8 + 16] == 0 && objBuf[8 + 20] == 0 && objBuf[8 + 32] == 0 && objBuf[8 + 36] == 0);
+
+    // Static anti-debug probe scan against bundled telemetry_agent_v2.exe target.
+    {
+        std::vector<uint8_t> targetBytes;
+        std::string buildErr;
+        assert(BuildVerificationTargetBytes("telemetry_agent_v2.exe", targetBytes, &buildErr));
+        const std::filesystem::path tmpPath =
+            std::filesystem::temp_directory_path() / "ds_antidebug_telemetry_probe_test.exe";
+        struct CleanupGuard {
+            std::filesystem::path p;
+            ~CleanupGuard() { std::error_code ec; std::filesystem::remove(p, ec); }
+        } cleanup{ tmpPath };
+        {
+            std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+            assert(ofs.good());
+            ofs.write(reinterpret_cast<const char*>(targetBytes.data()),
+                      static_cast<std::streamsize>(targetBytes.size()));
+            assert(ofs.good());
+        }
+        BinaryFile bin;
+        assert(bin.load(tmpPath.string()));
+
+        const auto offFindings = ScanStaticAntiDebugFindings(bin, AntiDebugPolicy{});
+        bool sawIsDbg = false, sawPeb = false, sawRdtsc = false;
+        for (const auto& f : offFindings) {
+            if (f.indicator.find("IsDebuggerPresent") != std::string::npos) {
+                sawIsDbg = true;
+                assert(!f.concealedByPolicy);
+            }
+            if (f.indicator.find("PEB") != std::string::npos ||
+                f.indicator.find("gs:[0x60]") != std::string::npos ||
+                f.detail.find("gs:[0x60]") != std::string::npos) {
+                sawPeb = true;
+                assert(!f.concealedByPolicy);
+            }
+            if (f.indicator.find("RDTSC") != std::string::npos) {
+                sawRdtsc = true;
+                assert(!f.concealedByPolicy);
+            }
+        }
+        assert(sawIsDbg && sawPeb && sawRdtsc);
+
+        const auto recFindings = ScanStaticAntiDebugFindings(bin, RecommendedAntiDebugPolicy());
+        bool recConcealedIsDbg = false, recConcealedPeb = false;
+        for (const auto& f : recFindings) {
+            if (f.indicator.find("IsDebuggerPresent") != std::string::npos && f.concealedByPolicy)
+                recConcealedIsDbg = true;
+            if ((f.indicator.find("PEB") != std::string::npos ||
+                 f.indicator.find("gs:[0x60]") != std::string::npos ||
+                 f.detail.find("gs:[0x60]") != std::string::npos) &&
+                f.concealedByPolicy)
+                recConcealedPeb = true;
+        }
+        assert(recConcealedIsDbg && recConcealedPeb);
+    }
+
+    // Zero-byte DR VirtualPatchRule compiler & EvaluateX86Jcc unit checks.
+    {
+        // Flag bits: CF=0x001, PF=0x004, ZF=0x040, SF=0x080, OF=0x800
+        assert(EvaluateX86Jcc(0x0, 0x800) && !EvaluateX86Jcc(0x0, 0x000));         // JO
+        assert(EvaluateX86Jcc(0x1, 0x000) && !EvaluateX86Jcc(0x1, 0x800));         // JNO
+        assert(EvaluateX86Jcc(0x2, 0x001) && !EvaluateX86Jcc(0x2, 0x000));         // JB/JC
+        assert(EvaluateX86Jcc(0x3, 0x000) && !EvaluateX86Jcc(0x3, 0x001));         // JAE/JNC
+        assert(EvaluateX86Jcc(0x4, 0x040) && !EvaluateX86Jcc(0x4, 0x000));         // JE/JZ
+        assert(EvaluateX86Jcc(0x5, 0x000) && !EvaluateX86Jcc(0x5, 0x040));         // JNE/JNZ
+        assert(EvaluateX86Jcc(0x6, 0x001) && EvaluateX86Jcc(0x6, 0x040) && !EvaluateX86Jcc(0x6, 0x000)); // JBE
+        assert(EvaluateX86Jcc(0x7, 0x000) && !EvaluateX86Jcc(0x7, 0x001) && !EvaluateX86Jcc(0x7, 0x040)); // JA
+        assert(EvaluateX86Jcc(0x8, 0x080) && !EvaluateX86Jcc(0x8, 0x000));         // JS
+        assert(EvaluateX86Jcc(0x9, 0x000) && !EvaluateX86Jcc(0x9, 0x080));         // JNS
+        assert(EvaluateX86Jcc(0xA, 0x004) && !EvaluateX86Jcc(0xA, 0x000));         // JP
+        assert(EvaluateX86Jcc(0xB, 0x000) && !EvaluateX86Jcc(0xB, 0x004));         // JNP
+        assert(EvaluateX86Jcc(0xC, 0x080) && !EvaluateX86Jcc(0xC, 0x880));         // JL (SF!=OF)
+        assert(EvaluateX86Jcc(0xD, 0x880) && !EvaluateX86Jcc(0xD, 0x080));         // JGE (SF==OF)
+        assert(EvaluateX86Jcc(0xE, 0x040) && EvaluateX86Jcc(0xE, 0x080) && !EvaluateX86Jcc(0xE, 0x000)); // JLE
+        assert(EvaluateX86Jcc(0xF, 0x000) && !EvaluateX86Jcc(0xF, 0x040) && !EvaluateX86Jcc(0xF, 0x080)); // JG
+
+        VirtualPatchRule rule;
+        std::string reason;
+
+        // 1. All-NOP span -> RedirectRip to span end.
+        const uint8_t origJcc2[2] = { 0x74, 0x10 };
+        const uint8_t nop2[2]     = { 0x90, 0x90 };
+        assert(CompileVirtualPatchRule(0x1000, origJcc2, nop2, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::RedirectRip && rule.targetRva == 0x1002);
+
+        // 2. Short JMP rel8 (EB 10) -> RedirectRip.
+        const uint8_t jmpShort[2] = { 0xEB, 0x10 };
+        assert(CompileVirtualPatchRule(0x1000, origJcc2, jmpShort, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::RedirectRip && rule.targetRva == 0x1012);
+
+        // 3. Near JMP rel32 (E9 00 01 00 00 + NOP) -> RedirectRip.
+        const uint8_t origJcc6[6] = { 0x0F, 0x84, 0xFF, 0x00, 0x00, 0x00 };
+        const uint8_t jmpNear6[6] = { 0xE9, 0x00, 0x01, 0x00, 0x00, 0x90 };
+        assert(CompileVirtualPatchRule(0x2000, origJcc6, jmpNear6, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::RedirectRip && rule.targetRva == 0x2105);
+
+        // 4. Inverted Jcc (75 10) & Near Jcc (0F 85 ...) -> ConditionalRip.
+        const uint8_t jnzShort[2] = { 0x75, 0x10 };
+        assert(CompileVirtualPatchRule(0x1000, origJcc2, jnzShort, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ConditionalRip &&
+               rule.jccCondition == 0x5 && rule.targetRva == 0x1012 && rule.fallthroughRva == 0x1002);
+
+        const uint8_t jnzNear[6] = { 0x0F, 0x85, 0x20, 0x00, 0x00, 0x00 };
+        assert(CompileVirtualPatchRule(0x2000, origJcc6, jnzNear, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ConditionalRip &&
+               rule.jccCondition == 0x5 && rule.targetRva == 0x2026 && rule.fallthroughRva == 0x2006);
+
+        // 5. mov eax, 1; ret -> ReturnImm (x64) and xor eax, eax; ret 0xC -> ReturnImm (x86 stdcall).
+        const uint8_t origFn6[6]  = { 0x48, 0x83, 0xEC, 0x28, 0x33, 0xC0 };
+        const uint8_t mov1Ret[6]  = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+        assert(CompileVirtualPatchRule(0x3000, origFn6, mov1Ret, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ReturnImm && rule.writeRax &&
+               rule.regWidth == 8 && rule.immValue == 1 && rule.stackPopExtra == 0);
+
+        const uint8_t origFn5[5]    = { 0x55, 0x8B, 0xEC, 0x83, 0xEC };
+        const uint8_t xorRet12[5]   = { 0x31, 0xC0, 0xC2, 0x0C, 0x00 };
+        assert(CompileVirtualPatchRule(0x3100, origFn5, xorRet12, false, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ReturnImm && rule.writeRax &&
+               rule.immValue == 0 && rule.stackPopExtra == 12);
+
+        // 6. xor eax, eax; nop*4 (replacing FF 15 call) -> WriteRaxAndAdvance.
+        const uint8_t origCall6[6] = { 0xFF, 0x15, 0x10, 0x20, 0x00, 0x00 };
+        const uint8_t xorNop6[6]   = { 0x31, 0xC0, 0x90, 0x90, 0x90, 0x90 };
+        assert(CompileVirtualPatchRule(0x4000, origCall6, xorNop6, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::WriteRaxAndAdvance && rule.writeRax &&
+               rule.regIndex == 0 && rule.immValue == 0 && rule.targetRva == 0x4006);
+
+        // 7. Real CheatGear patch regressions:
+        //    RVA 0x3BF5C: 0F 84 21 03 00 00 -> E9 22 03 00 00 90 (RedirectRip -> 0x3C283)
+        //    RVA 0x47F93: 0F 84 0A 07 00 00 -> 0F 85 0A 07 00 00 (ConditionalRip JNZ -> 0x486A3 / 0x47F99)
+        const uint8_t cgOrig1[6]  = { 0x0F, 0x84, 0x21, 0x03, 0x00, 0x00 };
+        const uint8_t cgPatch1[6] = { 0xE9, 0x22, 0x03, 0x00, 0x00, 0x90 };
+        assert(CompileVirtualPatchRule(0x3BF5C, cgOrig1, cgPatch1, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::RedirectRip && rule.targetRva == 0x3C283);
+
+        const uint8_t cgOrig2[6]  = { 0x0F, 0x84, 0x0A, 0x07, 0x00, 0x00 };
+        const uint8_t cgPatch2[6] = { 0x0F, 0x85, 0x0A, 0x07, 0x00, 0x00 };
+        assert(CompileVirtualPatchRule(0x47F93, cgOrig2, cgPatch2, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ConditionalRip && rule.jccCondition == 0x5 &&
+               rule.targetRva == 0x486A3 && rule.fallthroughRva == 0x47F99);
+
+        // 8. Multi-byte canonical NOPs, non-RAX GPR writes, GPR + JMP, and SETcc + RET.
+        const uint8_t orig5[5]     = { 0xE8, 0x11, 0x22, 0x33, 0x44 };
+        const uint8_t mbNop5[5]    = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
+        assert(CompileVirtualPatchRule(0x5000, orig5, mbNop5, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::RedirectRip && rule.targetRva == 0x5005);
+
+        const uint8_t origCl[3]    = { 0x32, 0xC9, 0xC3 };
+        const uint8_t movClRet[3]  = { 0xB1, 0x01, 0xC3 }; // mov cl, 1; ret
+        assert(CompileVirtualPatchRule(0x5100, origCl, movClRet, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ReturnImm && rule.writeRax &&
+               rule.regIndex == 1 && rule.regWidth == 1 && rule.immValue == 1);
+
+        const uint8_t origR8[4]    = { 0x41, 0xB8, 0x01, 0x00 };
+        const uint8_t xorR8Nop[4]  = { 0x45, 0x31, 0xC0, 0x90 }; // xor r8d, r8d; nop
+        assert(CompileVirtualPatchRule(0x5200, origR8, xorR8Nop, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::WriteRaxAndAdvance && rule.writeRax &&
+               rule.regIndex == 8 && rule.regWidth == 8 && rule.immValue == 0 && rule.targetRva == 0x5204);
+
+        const uint8_t origEdxJmp[7]  = { 0x48, 0x83, 0xEC, 0x28, 0x33, 0xD2, 0xC3 };
+        const uint8_t movEdxJmp[7]   = { 0xBA, 0x01, 0x00, 0x00, 0x00, 0xEB, 0x10 }; // mov edx, 1; jmp +0x10
+        assert(CompileVirtualPatchRule(0x5300, origEdxJmp, movEdxJmp, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::RedirectRip && rule.writeRax &&
+               rule.regIndex == 2 && rule.immValue == 1 && rule.targetRva == 0x5317);
+
+        const uint8_t origSet[4]   = { 0x0F, 0x94, 0xC0, 0xC3 };
+        const uint8_t setneRet[4]  = { 0x0F, 0x95, 0xC0, 0xC3 }; // setne al; ret
+        assert(CompileVirtualPatchRule(0x5400, origSet, setneRet, true, rule, &reason));
+        assert(rule.kind == VirtualPatchKind::ReturnImm && rule.writeSetcc &&
+               rule.setccCondition == 0x5 && rule.regIndex == 0 && rule.regWidth == 1);
+
+        // Policy with only virtualPatchRules enables direct syscall / DR mediation.
+        AntiDebugPolicy vpOnly;
+        vpOnly.virtualPatchRules.push_back(rule);
+        assert(vpOnly.enabled() && vpOnly.usesDirectSyscallMediation());
+    }
 
     std::cout << "anti_debug_test: ok\n";
     return 0;

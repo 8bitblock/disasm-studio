@@ -40,6 +40,7 @@ struct AlgoMatch;    // Core/AlgoScan.h
 struct FuncResult;   // Core/AnalysisJobs.h (address, size, name, guessed, reason)
 struct StrResult;    // Core/AnalysisJobs.h (address, text, wide)
 struct CrackmeTriageReport; // Core/CrackmeTriage.h (ranked offline endpoint trails)
+struct StartupRequirementsReport; // Core/StartupRequirements.h (decoded startup gates & prerequisites)
 
 // Per-function facts distilled from the annotation engine (Core/FuncAnnotate). Kept
 // as a plain struct so Cortex stays decoupled from FuncAnnotate.h and testable: the
@@ -66,7 +67,9 @@ struct CortexInput {
     const std::vector<StrResult>*      strings      = nullptr; // extracted string literals
     const std::vector<CortexFuncInfo>* funcInfo     = nullptr; // per-function annotation facts
     const CrackmeTriageReport*         crackmeTriage = nullptr; // bounded offline endpoint evidence
-    const BehaviorFactReport*             behaviorFacts = nullptr; // decoded effects with analyst field identities
+    const BehaviorFactReport*          behaviorFacts = nullptr; // decoded effects with analyst field identities
+    const StartupRequirementsReport*   startupRequirements = nullptr; // decoded startup gates & input predicates
+    std::string                        provenanceSummary;       // unpack/repack provenance note, if present
 };
 
 // One merged behaviour conclusion (e.g. "Network communication", "Cryptography").

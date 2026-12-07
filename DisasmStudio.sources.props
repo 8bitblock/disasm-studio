@@ -255,7 +255,11 @@
       <AdditionalIncludeDirectories>$(ProjectDir)third_party\tree-sitter\lib\include;$(ProjectDir)third_party\tree-sitter-javascript\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </DsRuntimeSource>
     <DsRuntimeSource Include="src\Tabs\BinaryViewBehaviorSearch.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewPrerequisites.cpp" Component="Ui" />
     <DsRuntimeSource Include="src\Tabs\CommunicationsManaged.cpp" Component="Ui" />
     <DsRuntimeSource Include="src\Tabs\SourcesTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Core\PeRepack.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\StartupRequirements.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\VerificationTargets.cpp" Component="Foundation" />
   </ItemGroup>
 </Project>

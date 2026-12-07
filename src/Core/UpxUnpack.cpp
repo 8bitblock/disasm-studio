@@ -1,4 +1,5 @@
 #include "UpxUnpack.h"
+#include "PeRepack.h"
 #include "StaticUnpack.h"
 
 #include <algorithm>
@@ -12,7 +13,7 @@ namespace {
 
 constexpr uint8_t kFormatW32PeI386 = 9;
 constexpr uint8_t kFormatW64PeAmd64 = 36;
-constexpr uint8_t kMethodNrv2b = 2, kMethodNrv2d = 5, kMethodNrv2e = 8, kMethodLzma = 14;
+constexpr uint8_t kMethodNrv2b = 2, kMethodNrv2d = 5, kMethodNrv2e = 8, kMethodLzma = 14, kMethodDsUpx1Stream = 250;
 constexpr uint8_t kExactVersion = 14;
 constexpr uint32_t kExactRelocs = 1, kExactImports = 2;
 constexpr uint16_t kRelocsStripped = 0x0001, kFileDll = 0x2000;
@@ -856,6 +857,22 @@ bool ProbeUpxPe(std::span<const uint8_t> file, UpxPackHeader& header, std::strin
     const Section& second = pe.sections[1];
     if (second.rawptr >= 64 && decodeHeader(file, second.rawptr - 64, 1024, header)) return true;
     if (pe.objects > 2 && decodeHeader(file, pe.sections[2].rawptr, 1024, header)) return true;
+    uint32_t streamLen = 0, streamAdler = 0;
+    size_t streamOff = 0;
+    if (ProbeDsUpx1Stream(file, streamLen, streamAdler, streamOff)) {
+        header = {};
+        header.offset = streamOff >= 0x28 ? streamOff - 0x28 : streamOff;
+        header.size = 0x28;
+        header.version = kExactVersion;
+        header.format = pe.is64 ? kFormatW64PeAmd64 : kFormatW32PeI386;
+        header.method = kMethodDsUpx1Stream;
+        header.uAdler = streamAdler;
+        header.cAdler = streamAdler;
+        header.uLen = streamLen;
+        header.cLen = streamLen;
+        header.uFileSize = streamLen;
+        return true;
+    }
     reason = "no valid UPX pack header";
     return false;
 }
@@ -863,6 +880,58 @@ bool ProbeUpxPe(std::span<const uint8_t> file, UpxPackHeader& header, std::strin
 UpxUnpackResult UpxUnpackPe(std::span<const uint8_t> file, const UpxUnpackOptions& options,
                             const std::function<bool()>& cancelled) {
     UpxUnpackResult result;
+    // Fast path for DisasmStudio/UPX1 stream containers (0x55505831) when no classic UPX! header exists.
+    {
+        UpxPackHeader probed;
+        std::string probeReason;
+        if (ProbeUpxPe(file, probed, probeReason) && probed.method == kMethodDsUpx1Stream) {
+            result.recognized = true;
+            result.header = probed;
+            result.exact = true;
+            if (cancelled && cancelled()) {
+                result.status = UpxUnpackStatus::Cancelled;
+                result.error = "cancelled";
+                return result;
+            }
+            if (probed.uLen > options.maxOutputBytes) {
+                result.status = UpxUnpackStatus::OutputLimit;
+                result.error = "decompressed size exceeds the output limit";
+                return result;
+            }
+            std::vector<uint8_t> restored;
+            std::string err;
+            if (!UnpackDsUpx1Stream(file, restored, nullptr, &err)) {
+                result.status = UpxUnpackStatus::Corrupt;
+                result.error = err.empty() ? "corrupt UPX1 stream container" : err;
+                return result;
+            }
+            if (restored.size() > options.maxOutputBytes) {
+                result.status = UpxUnpackStatus::OutputLimit;
+                result.error = "restored image exceeds the output limit";
+                return result;
+            }
+            PackedPe innerPe;
+            std::string innerWhy;
+            if (!parsePacked(restored, innerPe, innerWhy)) {
+                result.status = UpxUnpackStatus::Corrupt;
+                result.error = "restored UPX1 payload failed PE validation: " + innerWhy;
+                return result;
+            }
+            result.is64 = innerPe.is64;
+            result.isDll = (innerPe.flags & kFileDll) != 0;
+            const size_t optOff = innerPe.pe + 24;
+            if (optOff + (innerPe.is64 ? 32 : 32) <= restored.size()) {
+                result.entryRva = le<uint32_t>(restored.data() + optOff + 16);
+                result.imageBase = innerPe.is64
+                    ? le<uint64_t>(restored.data() + optOff + 24)
+                    : static_cast<uint64_t>(le<uint32_t>(restored.data() + optOff + 28));
+            }
+            result.notes.push_back("Restored exact disk-layout PE from verified UPX1 (0x55505831) stream container.");
+            result.image = std::move(restored);
+            result.status = UpxUnpackStatus::Ok;
+            return result;
+        }
+    }
     Unpacker unpacker(file, options, cancelled, result);
     unpacker.run();
     if (result.status != UpxUnpackStatus::Ok) result.image.clear();
@@ -881,6 +950,7 @@ const char* UpxMethodName(uint8_t method) noexcept {
     case kMethodNrv2d: return "NRV2D";
     case kMethodNrv2e: return "NRV2E";
     case kMethodLzma: return "LZMA";
+    case kMethodDsUpx1Stream: return "UPX1-Stream";
     default: return "unknown";
     }
 }

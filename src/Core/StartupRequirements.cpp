@@ -1,0 +1,2054 @@
+#include "StartupRequirements.h"
+#include "PeRepack.h"
+#include "UpxUnpack.h"
+#include "../Disasm/ZydisDisassembler.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <iomanip>
+#include <map>
+#include <queue>
+#include <set>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace ds {
+namespace {
+
+std::string toLower(std::string_view s) {
+    std::string out(s.size(), '\0');
+    for (size_t i = 0; i < s.size(); ++i)
+        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+    return out;
+}
+
+bool containsAny(const std::string& hay, std::initializer_list<const char*> needles) {
+    for (const char* n : needles)
+        if (hay.find(n) != std::string::npos) return true;
+    return false;
+}
+
+std::string hexVa(uint64_t va) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(va));
+    return buf;
+}
+
+std::string printableByte(uint8_t b) {
+    if (b >= 0x20 && b < 0x7F) {
+        std::string s = "'";
+        s.push_back(static_cast<char>(b));
+        s.push_back('\'');
+        return s;
+    }
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%02X", static_cast<unsigned>(b));
+    return buf;
+}
+
+// Canonicalize x86/x64 register family name ("al"/"eax"/"rax" -> "rax", "rcx"/"ecx"/"cl" -> "rcx").
+std::string canonReg(std::string_view r) {
+    const std::string l = toLower(r);
+    if (l == "rax" || l == "eax" || l == "ax" || l == "al" || l == "ah") return "rax";
+    if (l == "rbx" || l == "ebx" || l == "bx" || l == "bl" || l == "bh") return "rbx";
+    if (l == "rcx" || l == "ecx" || l == "cx" || l == "cl" || l == "ch") return "rcx";
+    if (l == "rdx" || l == "edx" || l == "dx" || l == "dl" || l == "dh") return "rdx";
+    if (l == "rsi" || l == "esi" || l == "si" || l == "sil") return "rsi";
+    if (l == "rdi" || l == "edi" || l == "di" || l == "dil") return "rdi";
+    if (l == "rbp" || l == "ebp" || l == "bp" || l == "bpl") return "rbp";
+    if (l == "rsp" || l == "esp" || l == "sp" || l == "spl") return "rsp";
+    if (l == "r8"  || l == "r8d" || l == "r8w" || l == "r8b") return "r8";
+    if (l == "r9"  || l == "r9d" || l == "r9w" || l == "r9b") return "r9";
+    if (l == "r10" || l == "r10d"|| l == "r10w"|| l == "r10b") return "r10";
+    if (l == "r11" || l == "r11d"|| l == "r11w"|| l == "r11b") return "r11";
+    if (l == "r12" || l == "r12d"|| l == "r12w"|| l == "r12b") return "r12";
+    if (l == "r13" || l == "r13d"|| l == "r13w"|| l == "r13b") return "r13";
+    if (l == "r14" || l == "r14d"|| l == "r14w"|| l == "r14b") return "r14";
+    if (l == "r15" || l == "r15d"|| l == "r15w"|| l == "r15b") return "r15";
+    return l;
+}
+
+bool isWin64Abi(const BinaryFile& bin) {
+    return bin.is64Bit() &&
+           (bin.format() == BinFormat::PE32Plus || bin.format() == BinFormat::PE32);
+}
+
+int paramSlotForReg(const BinaryFile& bin, const std::string& creg) {
+    if (!bin.is64Bit()) return -1;
+    if (isWin64Abi(bin)) {
+        if (creg == "rcx") return 1;
+        if (creg == "rdx") return 2;
+        if (creg == "r8")  return 3;
+        if (creg == "r9")  return 4;
+    } else {
+        if (creg == "rdi") return 1;
+        if (creg == "rsi") return 2;
+        if (creg == "rdx") return 3;
+        if (creg == "rcx") return 4;
+    }
+    return -1;
+}
+
+std::string paramNameForSlot(const BinaryFile& bin, int slot) {
+    if (bin.is64Bit()) {
+        if (isWin64Abi(bin)) {
+            switch (slot) {
+            case 1: return "RCX (Win64 Arg 1)";
+            case 2: return "RDX (Win64 Arg 2)";
+            case 3: return "R8 (Win64 Arg 3)";
+            case 4: return "R9 (Win64 Arg 4)";
+            default: break;
+            }
+        } else {
+            switch (slot) {
+            case 1: return "RDI (SysV Arg 1)";
+            case 2: return "RSI (SysV Arg 2)";
+            case 3: return "RDX (SysV Arg 3)";
+            case 4: return "RCX (SysV Arg 4)";
+            default: break;
+            }
+        }
+    } else if (slot >= 1 && slot <= 4) {
+        return "[esp+" + std::to_string(slot * 4) + "] (x86 Arg " + std::to_string(slot) + ")";
+    }
+    return "Arg " + std::to_string(slot);
+}
+
+// Read bytes from pristineBytes (if matching file size) at a mapped VA, falling back to binary.
+const uint8_t* ptrAtVa(const BinaryFile& bin, std::span<const uint8_t> overrideFileBytes,
+                       uint64_t va, size_t& availOut) {
+    availOut = 0;
+    if (!overrideFileBytes.empty() && !bin.isMappedImage()) {
+        uint64_t off = 0;
+        if (bin.vaToOffset(va, off) && off < overrideFileBytes.size()) {
+            size_t binAvail = 0;
+            if (bin.ptrFromVA(va, binAvail) && binAvail > 0) {
+                availOut = std::min<size_t>(binAvail, overrideFileBytes.size() - static_cast<size_t>(off));
+                return overrideFileBytes.data() + static_cast<size_t>(off);
+            }
+        }
+    }
+    return bin.ptrFromVA(va, availOut);
+}
+
+std::vector<Instruction> decodeSpan(const BinaryFile& bin, IDisassembler* decoder,
+                                    std::span<const uint8_t> overrideFileBytes,
+                                    uint64_t startVA, size_t maxBytes, size_t maxInsns) {
+    std::vector<Instruction> out;
+    if (!decoder || !bin.loaded()) return out;
+    size_t avail = 0;
+    const uint8_t* p = ptrAtVa(bin, overrideFileBytes, startVA, avail);
+    if (!p || !avail) return out;
+    const size_t limit = std::min(avail, maxBytes);
+    out = decoder->disassemble(p, limit, startVA, maxInsns);
+    return out;
+}
+
+// Bounded ASCII string scan when caller does not supply pre-scanned strings.
+std::vector<StartupStringRef> scanLocalStrings(const BinaryFile& bin, size_t maxCount = 512) {
+    std::vector<StartupStringRef> out;
+    const auto& bytes = bin.bytes();
+    for (const auto& sec : bin.sections()) {
+        if (!sec.rawSize || sec.rawOffset >= bytes.size()) continue;
+        const size_t len = static_cast<size_t>(
+            std::min<uint64_t>(sec.rawSize, bytes.size() - sec.rawOffset));
+        const size_t cap = std::min<size_t>(len, 256u * 1024u);
+        size_t i = 0;
+        while (i < cap && out.size() < maxCount) {
+            size_t run = 0;
+            while (i + run < cap && run < 200) {
+                const uint8_t c = bytes[static_cast<size_t>(sec.rawOffset) + i + run];
+                if (c >= 0x20 && c < 0x7F) ++run;
+                else break;
+            }
+            if (run >= 4) {
+                uint64_t va = 0;
+                if (bin.offsetToVA(sec.rawOffset + i, va)) {
+                    out.push_back({ va, std::string(reinterpret_cast<const char*>(
+                        bytes.data() + sec.rawOffset + i), run) });
+                }
+                i += run + 1;
+            } else {
+                ++i;
+            }
+        }
+    }
+    return out;
+}
+
+// Discover reachable functions from entry/exports when caller provides no function list.
+std::vector<StartupFunctionSpan> discoverEntryFunctions(const BinaryFile& bin,
+                                                        IDisassembler* decoder,
+                                                        std::span<const uint8_t> pristineBytes) {
+    std::vector<StartupFunctionSpan> out;
+    if (!decoder || !bin.loaded()) return out;
+    std::set<uint64_t> seen;
+    std::queue<std::pair<uint64_t, int>> q;
+
+    auto pushSeed = [&](uint64_t va, int depth) {
+        if (!va || !seen.insert(va).second) return;
+        size_t avail = 0;
+        if (!bin.ptrFromVA(va, avail) || avail < 2) return;
+        q.push({ va, depth });
+    };
+    if (bin.hasEntryPoint()) pushSeed(bin.entryPointVA(), 0);
+    for (const auto& exp : bin.exports())
+        if (exp.isCode && exp.va) pushSeed(exp.va, 0);
+
+    while (!q.empty() && out.size() < 64) {
+        const auto [va, depth] = q.front();
+        q.pop();
+        const auto insns = decodeSpan(bin, decoder, pristineBytes, va, 512, 140);
+        if (insns.empty()) continue;
+
+        uint64_t endVA = va;
+        uint64_t maxInternalTarget = va;
+        for (const auto& ins : insns) {
+            endVA = ins.address + ins.length;
+            uint64_t target = 0;
+            if (TryGetDirectTarget(ins, target)) {
+                if (InstructionIsCall(ins)) {
+                    if (depth < 3) pushSeed(target, depth + 1);
+                } else if (ins.flow.kind == FlowKind::ConditionalBranch ||
+                           ins.flow.kind == FlowKind::UnconditionalBranch) {
+                    if (target > ins.address && target < va + 512)
+                        maxInternalTarget = std::max(maxInternalTarget, target);
+                }
+            }
+            if (InstructionIsReturn(ins) && ins.address >= maxInternalTarget) {
+                break;
+            }
+        }
+        std::string name;
+        if (bin.hasEntryPoint() && va == bin.entryPointVA()) name = "entry";
+        else {
+            for (const auto& exp : bin.exports())
+                if (exp.va == va && !exp.name.empty()) { name = exp.name; break; }
+            if (name.empty()) name = "sub_" + hexVa(va).substr(2);
+        }
+        const uint32_t sz = endVA > va ? static_cast<uint32_t>(std::min<uint64_t>(endVA - va, 2048)) : 64u;
+        out.push_back({ va, sz, std::move(name) });
+    }
+    return out;
+}
+
+bool isJumpZero(const std::string& m) { return m == "jz" || m == "je"; }
+bool isJumpNotZero(const std::string& m) { return m == "jnz" || m == "jne"; }
+bool isJumpBelow(const std::string& m) { return m == "jb" || m == "jc" || m == "jnae" || m == "jl" || m == "jnge"; }
+bool isJumpAbove(const std::string& m) { return m == "ja" || m == "jnbe" || m == "jg" || m == "jnle"; }
+bool isJumpBelowEq(const std::string& m) { return m == "jbe" || m == "jna" || m == "jle" || m == "jng"; }
+bool isJumpAboveEq(const std::string& m) { return m == "jae" || m == "jnb" || m == "jnc" || m == "jge" || m == "jnl"; }
+
+bool isOppositeCond(const std::string& a, const std::string& b) {
+    return (isJumpZero(a) && isJumpNotZero(b)) || (isJumpNotZero(a) && isJumpZero(b)) ||
+           (isJumpBelow(a) && isJumpAboveEq(b)) || (isJumpAboveEq(a) && isJumpBelow(b)) ||
+           (isJumpAbove(a) && isJumpBelowEq(b)) || (isJumpBelowEq(a) && isJumpAbove(b));
+}
+
+bool isConditionalBranchInsn(const Instruction& ins) {
+    if (ins.flow.kind == FlowKind::ConditionalBranch) return true;
+    const std::string m = toLower(ins.mnemonic);
+    return isJumpZero(m) || isJumpNotZero(m) || isJumpBelow(m) ||
+           isJumpAbove(m) || isJumpBelowEq(m) || isJumpAboveEq(m);
+}
+
+// Inspect a few instructions at `targetVA` to see whether that block returns 0 (false/reject)
+// or returns 1 (true/accept). Returns: -1 = reject(0), +1 = accept(1), 0 = unknown.
+int classifyReturnBlock(const BinaryFile& bin, IDisassembler* decoder,
+                        std::span<const uint8_t> pristineBytes, uint64_t targetVA, int depth = 0) {
+    if (depth > 2) return 0;
+    const auto insns = decodeSpan(bin, decoder, pristineBytes, targetVA, 48, 8);
+    int val = 0;
+    for (const auto& ins : insns) {
+        const std::string m = toLower(ins.mnemonic);
+        if (m == "xor" && ins.typedOperands.size() >= 2 &&
+            ins.typedOperands[0].kind == OperandKind::Register &&
+            ins.typedOperands[1].kind == OperandKind::Register &&
+            canonReg(ins.typedOperands[0].registerName) == "rax" &&
+            canonReg(ins.typedOperands[1].registerName) == "rax") {
+            val = -1;
+        } else if (m == "mov" && ins.typedOperands.size() >= 2 &&
+                   ins.typedOperands[0].kind == OperandKind::Register &&
+                   canonReg(ins.typedOperands[0].registerName) == "rax" &&
+                   ins.typedOperands[1].kind == OperandKind::Immediate) {
+            val = (ins.typedOperands[1].immediate == 0) ? -1 : 1;
+        } else if (InstructionIsReturn(ins)) {
+            return val;
+        } else if (ins.flow.kind == FlowKind::UnconditionalBranch) {
+            uint64_t next = 0;
+            if (TryGetDirectTarget(ins, next) && next != targetVA)
+                return classifyReturnBlock(bin, decoder, pristineBytes, next, depth + 1);
+            break;
+        } else if (InstructionIsCall(ins)) {
+            // Calling ExitProcess with ecx != 0 is also a reject path.
+            break;
+        }
+    }
+    return 0;
+}
+
+struct ExtractedPredicate {
+    uint64_t funcVA = 0;
+    std::string funcName;
+    int paramSlot = 1;
+    bool rejectNonNull = false;
+    uint32_t minLength = 0;
+    std::vector<StartupByteConstraint> constraints;
+    std::vector<std::string> evidence;
+    uint64_t internalGateVA = 0;
+    bool hasInternalGate = false;
+};
+
+struct LoadedByteInfo {
+    int paramSlot = -1;
+    uint32_t offset = 0;
+    uint64_t insnVA = 0;
+};
+
+struct LastCompare {
+    bool valid = false;
+    bool isNullCheck = false;
+    int paramSlot = -1;
+    uint32_t offset = 0;
+    uint8_t immValue = 0;
+    uint64_t insnVA = 0;
+    bool isLengthCompare = false;
+    uint32_t lengthImm = 0;
+};
+
+// Analyze a single function for parameter buffer null/byte/length checks.
+std::vector<ExtractedPredicate> extractFunctionPredicates(
+    const BinaryFile& bin, IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes, const StartupFunctionSpan& fn) {
+
+    const size_t maxBytes = std::clamp<size_t>(fn.size ? fn.size : 512u, 32u, 2048u);
+    const auto insns = decodeSpan(bin, decoder, pristineBytes, fn.address, maxBytes, 180);
+    if (insns.size() < 2) return {};
+
+    // Map canonical register name -> parameter slot (1..4)
+    std::unordered_map<std::string, int> regParam;
+    if (bin.is64Bit()) {
+        if (isWin64Abi(bin)) {
+            regParam["rcx"] = 1; regParam["rdx"] = 2; regParam["r8"] = 3; regParam["r9"] = 4;
+        } else {
+            regParam["rdi"] = 1; regParam["rsi"] = 2; regParam["rdx"] = 3; regParam["rcx"] = 4;
+        }
+    }
+
+    // Track loaded byte values from [param + offset] into a register (e.g. rax/al)
+    std::unordered_map<std::string, LoadedByteInfo> loadedByte;
+    // Track simple strlen-like loop counter register -> paramSlot
+    std::unordered_map<std::string, int> lenCounterParam;
+
+    std::map<int, ExtractedPredicate> bySlot;
+    auto getPred = [&](int slot) -> ExtractedPredicate& {
+        auto& p = bySlot[slot];
+        if (!p.funcVA) {
+            p.funcVA = fn.address;
+            p.funcName = fn.name;
+            p.paramSlot = slot;
+        }
+        return p;
+    };
+
+    LastCompare lastCmp;
+    auto memParamSlot = [&](const TypedOperand& op, uint32_t& dispOut) -> int {
+        if (op.kind != OperandKind::Memory) return -1;
+        const std::string base = canonReg(op.baseRegister);
+        const int64_t disp = op.displacementValid ? op.displacement : 0;
+        // x86 stack argument load: [esp+4*slot] or [ebp+4+4*slot]
+        if (!bin.is64Bit() && (base == "esp" || base == "ebp")) {
+            if (base == "esp" && disp >= 4 && disp <= 16 && (disp % 4) == 0)
+                return static_cast<int>(disp / 4);
+            if (base == "ebp" && disp >= 8 && disp <= 20 && (disp % 4) == 0)
+                return static_cast<int>((disp - 4) / 4);
+        }
+        auto it = regParam.find(base);
+        if (it == regParam.end()) return -1;
+        if (disp < 0 || disp > 256) return -1;
+        dispOut = static_cast<uint32_t>(disp);
+        return it->second;
+    };
+
+    for (size_t i = 0; i < insns.size(); ++i) {
+        const auto& ins = insns[i];
+        const std::string m = toLower(ins.mnemonic);
+
+        // Register aliasing: mov dst, src
+        if (m == "mov" && ins.typedOperands.size() >= 2 &&
+            ins.typedOperands[0].kind == OperandKind::Register) {
+            const std::string dst = canonReg(ins.typedOperands[0].registerName);
+            const auto& src = ins.typedOperands[1];
+            if (src.kind == OperandKind::Register) {
+                const std::string sr = canonReg(src.registerName);
+                auto it = regParam.find(sr);
+                if (it != regParam.end()) regParam[dst] = it->second;
+                else regParam.erase(dst);
+                auto lit = loadedByte.find(sr);
+                if (lit != loadedByte.end()) loadedByte[dst] = lit->second;
+                else loadedByte.erase(dst);
+                continue;
+            }
+            if (src.kind == OperandKind::Memory) {
+                // x86 loading arg pointer from stack: mov reg, [esp+4] / [ebp+8]
+                if (!bin.is64Bit() && src.widthBits == 32) {
+                    const std::string base = canonReg(src.baseRegister);
+                    const int64_t d = src.displacementValid ? src.displacement : 0;
+                    if (base == "esp" && d >= 4 && d <= 16 && (d % 4) == 0) {
+                        regParam[dst] = static_cast<int>(d / 4);
+                        loadedByte.erase(dst);
+                        continue;
+                    }
+                    if (base == "ebp" && d >= 8 && d <= 20 && (d % 4) == 0) {
+                        regParam[dst] = static_cast<int>((d - 4) / 4);
+                        loadedByte.erase(dst);
+                        continue;
+                    }
+                }
+                // Byte load: mov al, byte ptr [param + disp]
+                if (src.widthBits == 8 || ins.typedOperands[0].widthBits == 8) {
+                    uint32_t disp = 0;
+                    const int slot = memParamSlot(src, disp);
+                    if (slot > 0 && src.indexRegister.empty()) {
+                        loadedByte[dst] = { slot, disp, ins.address };
+                        continue;
+                    }
+                }
+            }
+            // Any other write to dst kills old alias
+            regParam.erase(dst);
+            loadedByte.erase(dst);
+            continue;
+        }
+
+        // movzx / movsx byte load: movzx eax, byte ptr [param + disp]
+        if ((m == "movzx" || m == "movsx") && ins.typedOperands.size() >= 2 &&
+            ins.typedOperands[0].kind == OperandKind::Register &&
+            ins.typedOperands[1].kind == OperandKind::Memory &&
+            ins.typedOperands[1].widthBits == 8) {
+            const std::string dst = canonReg(ins.typedOperands[0].registerName);
+            uint32_t disp = 0;
+            const int slot = memParamSlot(ins.typedOperands[1], disp);
+            if (slot > 0 && ins.typedOperands[1].indexRegister.empty()) {
+                loadedByte[dst] = { slot, disp, ins.address };
+            } else if (slot > 0 && !ins.typedOperands[1].indexRegister.empty()) {
+                // Indexed scan loop (e.g. [rcx + rax]) -> mark index reg as length counter
+                lenCounterParam[canonReg(ins.typedOperands[1].indexRegister)] = slot;
+                loadedByte.erase(dst);
+            } else {
+                loadedByte.erase(dst);
+            }
+            regParam.erase(dst);
+            continue;
+        }
+
+        // test reg, reg -> null check on param pointer OR zero check on loaded byte
+        if (m == "test" && ins.typedOperands.size() >= 2 &&
+            ins.typedOperands[0].kind == OperandKind::Register &&
+            ins.typedOperands[1].kind == OperandKind::Register &&
+            canonReg(ins.typedOperands[0].registerName) == canonReg(ins.typedOperands[1].registerName)) {
+            const std::string reg = canonReg(ins.typedOperands[0].registerName);
+            lastCmp = {};
+            if (auto lit = loadedByte.find(reg); lit != loadedByte.end()) {
+                lastCmp.valid = true;
+                lastCmp.paramSlot = lit->second.paramSlot;
+                lastCmp.offset = lit->second.offset;
+                lastCmp.immValue = 0;
+                lastCmp.insnVA = ins.address;
+            } else if (auto pit = regParam.find(reg); pit != regParam.end()) {
+                lastCmp.valid = true;
+                lastCmp.isNullCheck = true;
+                lastCmp.paramSlot = pit->second;
+                lastCmp.insnVA = ins.address;
+            }
+            continue;
+        }
+
+        // cmp lhs, imm
+        if (m == "cmp" && ins.typedOperands.size() >= 2 &&
+            ins.typedOperands[1].kind == OperandKind::Immediate) {
+            const auto& lhs = ins.typedOperands[0];
+            const uint64_t imm = ins.typedOperands[1].immediate;
+            lastCmp = {};
+            if (lhs.kind == OperandKind::Memory && lhs.widthBits == 8) {
+                uint32_t disp = 0;
+                const int slot = memParamSlot(lhs, disp);
+                if (slot > 0 && lhs.indexRegister.empty() && imm <= 0xFF) {
+                    lastCmp.valid = true;
+                    lastCmp.paramSlot = slot;
+                    lastCmp.offset = disp;
+                    lastCmp.immValue = static_cast<uint8_t>(imm);
+                    lastCmp.insnVA = ins.address;
+                } else if (slot > 0 && !lhs.indexRegister.empty() && imm == 0) {
+                    lenCounterParam[canonReg(lhs.indexRegister)] = slot;
+                }
+            } else if (lhs.kind == OperandKind::Register) {
+                const std::string reg = canonReg(lhs.registerName);
+                if (auto lit = loadedByte.find(reg); lit != loadedByte.end() && imm <= 0xFF) {
+                    lastCmp.valid = true;
+                    lastCmp.paramSlot = lit->second.paramSlot;
+                    lastCmp.offset = lit->second.offset;
+                    lastCmp.immValue = static_cast<uint8_t>(imm);
+                    lastCmp.insnVA = ins.address;
+                } else if (auto pit = regParam.find(reg); pit != regParam.end() && imm == 0) {
+                    lastCmp.valid = true;
+                    lastCmp.isNullCheck = true;
+                    lastCmp.paramSlot = pit->second;
+                    lastCmp.insnVA = ins.address;
+                } else if (auto cit = lenCounterParam.find(reg); cit != lenCounterParam.end() && imm > 0 && imm <= 128) {
+                    lastCmp.valid = true;
+                    lastCmp.isLengthCompare = true;
+                    lastCmp.paramSlot = cit->second;
+                    lastCmp.lengthImm = static_cast<uint32_t>(imm);
+                    lastCmp.insnVA = ins.address;
+                }
+            }
+            continue;
+        }
+
+        // Conditional branch consuming `lastCmp`
+        if (lastCmp.valid && isConditionalBranchInsn(ins)) {
+            uint64_t target = 0;
+            const bool hasTarget = TryGetDirectTarget(ins, target);
+            int targetRole = hasTarget ? classifyReturnBlock(bin, decoder, pristineBytes, target) : 0;
+            // If target doesn't immediately return 0/1, inspect fallthrough!
+            if (targetRole == 0 && i + 1 < insns.size()) {
+                const int fallRole = classifyReturnBlock(bin, decoder, pristineBytes, insns[i + 1].address);
+                if (fallRole != 0) targetRole = -fallRole;
+            }
+            // In typical guard chains (`cmp ...; jne fail; ... mov eax, 1; ret`), forward jumps to the
+            // end of the function without an intervening accept jump are reject branches.
+            const bool jumpsToReject = (targetRole == -1) ||
+                (targetRole == 0 && hasTarget && target > ins.address &&
+                 (isJumpNotZero(m) || isJumpBelow(m) || (isJumpZero(m) && (lastCmp.isNullCheck || lastCmp.immValue == 0))));
+
+            auto& pred = getPred(lastCmp.paramSlot);
+            if (!pred.hasInternalGate) {
+                pred.internalGateVA = ins.address;
+                pred.hasInternalGate = true;
+            }
+
+            if (lastCmp.isNullCheck) {
+                if ((isJumpZero(m) && jumpsToReject) || (isJumpNotZero(m) && targetRole == 1)) {
+                    pred.rejectNonNull = true;
+                    pred.evidence.push_back("NULL guard at " + hexVa(lastCmp.insnVA) + " (" + InstructionText(ins) + ")");
+                }
+            } else if (lastCmp.isLengthCompare) {
+                if ((isJumpBelow(m) && jumpsToReject) || (isJumpAboveEq(m) && targetRole == 1)) {
+                    pred.minLength = std::max(pred.minLength, lastCmp.lengthImm);
+                    pred.evidence.push_back("Length >= " + std::to_string(lastCmp.lengthImm) + " at " + hexVa(lastCmp.insnVA));
+                }
+            } else {
+                const uint32_t off = lastCmp.offset;
+                const uint8_t val = lastCmp.immValue;
+                if (val == 0) {
+                    if ((isJumpZero(m) && jumpsToReject) || (isJumpNotZero(m) && targetRole == 1)) {
+                        pred.constraints.push_back({ off, StartupByteOp::NonZero, 0, lastCmp.insnVA });
+                        pred.minLength = std::max(pred.minLength, off + 1);
+                        pred.evidence.push_back("byte[" + std::to_string(off) + "] != 0 at " + hexVa(lastCmp.insnVA));
+                    }
+                } else {
+                    if ((isJumpNotZero(m) && jumpsToReject) || (isJumpZero(m) && targetRole == 1)) {
+                        pred.constraints.push_back({ off, StartupByteOp::Eq, val, lastCmp.insnVA });
+                        pred.minLength = std::max(pred.minLength, off + 1);
+                        pred.evidence.push_back("byte[" + std::to_string(off) + "] == " + printableByte(val) + " at " + hexVa(lastCmp.insnVA));
+                    } else if ((isJumpZero(m) && jumpsToReject) || (isJumpNotZero(m) && targetRole == 1)) {
+                        pred.constraints.push_back({ off, StartupByteOp::Ne, val, lastCmp.insnVA });
+                        pred.evidence.push_back("byte[" + std::to_string(off) + "] != " + printableByte(val) + " at " + hexVa(lastCmp.insnVA));
+                    } else if ((isJumpBelow(m) && jumpsToReject) || (isJumpAboveEq(m) && targetRole == 1)) {
+                        pred.constraints.push_back({ off, StartupByteOp::Ge, val, lastCmp.insnVA });
+                        pred.minLength = std::max(pred.minLength, off + 1);
+                        pred.evidence.push_back("byte[" + std::to_string(off) + "] >= " + printableByte(val) + " at " + hexVa(lastCmp.insnVA));
+                    } else if ((isJumpAbove(m) && jumpsToReject) || (isJumpBelowEq(m) && targetRole == 1)) {
+                        pred.constraints.push_back({ off, StartupByteOp::Le, val, lastCmp.insnVA });
+                        pred.evidence.push_back("byte[" + std::to_string(off) + "] <= " + printableByte(val) + " at " + hexVa(lastCmp.insnVA));
+                    }
+                }
+            }
+            lastCmp = {};
+            continue;
+        }
+
+        // Calls clobber volatile registers
+        if (InstructionIsCall(ins)) {
+            loadedByte.erase("rax");
+            lastCmp = {};
+        }
+    }
+
+    std::vector<ExtractedPredicate> results;
+    for (auto& [slot, pred] : bySlot) {
+        if (!pred.constraints.empty() || pred.minLength > 0) {
+            std::sort(pred.constraints.begin(), pred.constraints.end(),
+                      [](const StartupByteConstraint& a, const StartupByteConstraint& b) {
+                          return a.offset != b.offset ? a.offset < b.offset : a.insnVA < b.insnVA;
+                      });
+            results.push_back(std::move(pred));
+        }
+    }
+    return results;
+}
+
+// Inspect a gate instruction in pristine vs current bytes.
+StartupGateSummary inspectGateAt(const BinaryFile& bin, IDisassembler* decoder,
+                                 std::span<const uint8_t> pristineBytes,
+                                 uint64_t gateVA, const std::string& name) {
+    StartupGateSummary g;
+    g.gateVA = gateVA;
+    g.name = name;
+
+    const auto origInsns = decodeSpan(bin, decoder, pristineBytes, gateVA, 16, 1);
+    const auto curInsns  = decodeSpan(bin, decoder, {}, gateVA, 16, 1);
+    g.originalInsn = origInsns.empty() ? "<unreadable>" : InstructionText(origInsns.front());
+    g.currentInsn  = curInsns.empty()  ? "<unreadable>" : InstructionText(curInsns.front());
+
+    size_t origAvail = 0, curAvail = 0;
+    const uint8_t* op = ptrAtVa(bin, pristineBytes, gateVA, origAvail);
+    const uint8_t* cp = bin.ptrFromVA(gateVA, curAvail);
+    const size_t checkLen = origInsns.empty() ? 2u : std::min<size_t>({ static_cast<size_t>(origInsns.front().length), origAvail, curAvail });
+    const bool bytesIdentical = op && cp && checkLen > 0 && std::memcmp(op, cp, checkLen) == 0;
+
+    if (bytesIdentical || pristineBytes.empty()) {
+        g.mode = StartupGateMode::Enforced;
+        g.plainImpact = "Gate branch is intact (pristine bytes); startup enforces this check.";
+        return g;
+    }
+
+    // Check if every byte of the original gate instruction is now NOP (0x90) or decoded as nop / jmp.
+    bool allNop = checkLen > 0;
+    for (size_t i = 0; i < checkLen; ++i)
+        if (cp[i] != 0x90u) { allNop = false; break; }
+
+    const std::string om = origInsns.empty() ? "" : toLower(origInsns.front().mnemonic);
+    const std::string cm = curInsns.empty()  ? "" : toLower(curInsns.front().mnemonic);
+
+    if (allNop || cm == "nop") {
+        g.mode = StartupGateMode::BypassedByPatch;
+        g.plainImpact = "Patched to NOP: conditional reject jump never triggers, bypassing this startup gate.";
+    } else if (!om.empty() && !cm.empty() && isOppositeCond(om, cm)) {
+        g.mode = StartupGateMode::InvertedByPatch;
+        g.plainImpact = "Branch condition inverted (" + om + " -> " + cm + "): pass/fail logic is reversed.";
+    } else if (cm == "jmp") {
+        g.mode = StartupGateMode::BypassedByPatch;
+        g.plainImpact = "Patched to unconditional jump: original conditional check is overridden.";
+    } else {
+        g.mode = StartupGateMode::ModifiedByPatch;
+        g.plainImpact = "Gate bytes were modified (" + g.originalInsn + " -> " + g.currentInsn + ").";
+    }
+    return g;
+}
+
+// Find a caller conditional gate immediately after `call <calleeVA>`.
+bool findCallerGateForCallee(const BinaryFile& bin, IDisassembler* decoder,
+                             std::span<const uint8_t> pristineBytes,
+                             std::span<const StartupFunctionSpan> funcs,
+                             uint64_t calleeVA, uint64_t& gateVAOut) {
+    gateVAOut = 0;
+    for (const auto& fn : funcs) {
+        if (fn.address == calleeVA) continue;
+        const size_t maxBytes = std::clamp<size_t>(fn.size ? fn.size : 512u, 32u, 2048u);
+        const auto insns = decodeSpan(bin, decoder, pristineBytes, fn.address, maxBytes, 180);
+        for (size_t i = 0; i < insns.size(); ++i) {
+            uint64_t target = 0;
+            if (!InstructionIsCall(insns[i]) || !TryGetDirectTarget(insns[i], target) || target != calleeVA)
+                continue;
+            // Look up to 4 instructions ahead for a conditional branch testing return value.
+            for (size_t k = i + 1; k < insns.size() && k <= i + 4; ++k) {
+                if (isConditionalBranchInsn(insns[k])) {
+                    gateVAOut = insns[k].address;
+                    return true;
+                }
+                if (InstructionIsCall(insns[k]) || InstructionIsReturn(insns[k])) break;
+            }
+        }
+    }
+    return false;
+}
+
+bool satisfiesConstraint(std::string_view s, const StartupByteConstraint& c) {
+    if (c.offset >= s.size()) return false;
+    const uint8_t b = static_cast<uint8_t>(s[c.offset]);
+    switch (c.op) {
+    case StartupByteOp::Eq:      return b == c.value;
+    case StartupByteOp::Ne:      return b != c.value;
+    case StartupByteOp::Ge:      return b >= c.value;
+    case StartupByteOp::Le:      return b <= c.value;
+    case StartupByteOp::NonZero: return b != 0;
+    }
+    return false;
+}
+
+std::string synthesizeValidExample(StartupReqKind kind, uint32_t minLength,
+                                   const std::vector<StartupByteConstraint>& constraints) {
+    uint32_t targetLen = std::max<uint32_t>(minLength, 3u);
+    for (const auto& c : constraints) targetLen = std::max<uint32_t>(targetLen, c.offset + 1);
+
+    std::string base;
+    if (kind == StartupReqKind::LoginDate) {
+        targetLen = std::max<uint32_t>(targetLen, 10u);
+        base = "2026-01-15";
+    } else if (kind == StartupReqKind::LicenseKey) {
+        targetLen = std::max<uint32_t>(targetLen, 10u);
+        base = "DS-2026-OK";
+    } else {
+        targetLen = std::max<uint32_t>(targetLen, 5u);
+        base = "Alice";
+    }
+    while (base.size() < targetLen) base.push_back(kind == StartupReqKind::LoginDate ? '0' : '1');
+    if (base.size() > targetLen && targetLen >= 3) base.resize(targetLen);
+
+    // Apply Eq constraints verbatim first.
+    for (const auto& c : constraints) {
+        if (c.op == StartupByteOp::Eq && c.offset < base.size())
+            base[c.offset] = static_cast<char>(c.value);
+    }
+    // Satisfy Ge/Le/Ne/NonZero constraints if base char doesn't already match.
+    for (const auto& c : constraints) {
+        if (c.offset >= base.size() || satisfiesConstraint(base, c)) continue;
+        if (c.op == StartupByteOp::Ge) base[c.offset] = static_cast<char>(std::max<uint8_t>(c.value, '0'));
+        else if (c.op == StartupByteOp::Le) base[c.offset] = static_cast<char>(std::min<uint8_t>(c.value, '9'));
+        else if (c.op == StartupByteOp::Ne) base[c.offset] = (c.value == 'A') ? 'B' : 'A';
+        else if (c.op == StartupByteOp::NonZero) base[c.offset] = 'x';
+    }
+    return base;
+}
+
+std::string formatConstraintsSummary(uint32_t minLength, bool rejectNonNull,
+                                     const std::vector<StartupByteConstraint>& constraints) {
+    std::vector<std::string> parts;
+    if (rejectNonNull) parts.push_back("non-NULL");
+    if (minLength > 0) parts.push_back("length >= " + std::to_string(minLength));
+
+    // Collapse contiguous Eq byte runs starting at 0 into a prefix literal (e.g. prefix "2026-").
+    std::string prefix;
+    uint32_t nextOff = 0;
+    for (const auto& c : constraints) {
+        if (c.op == StartupByteOp::Eq && c.offset == nextOff && c.value >= 0x20 && c.value < 0x7F) {
+            prefix.push_back(static_cast<char>(c.value));
+            ++nextOff;
+        }
+    }
+    if (!prefix.empty()) parts.push_back("prefix \"" + prefix + "\"");
+
+    for (const auto& c : constraints) {
+        if (c.op == StartupByteOp::Eq && c.offset < nextOff) continue;
+        if (c.op == StartupByteOp::NonZero) continue; // captured by minLength
+        std::string opStr = "==";
+        if (c.op == StartupByteOp::Ne) opStr = "!=";
+        else if (c.op == StartupByteOp::Ge) opStr = ">=";
+        else if (c.op == StartupByteOp::Le) opStr = "<=";
+        parts.push_back("byte[" + std::to_string(c.offset) + "] " + opStr + " " + printableByte(c.value));
+    }
+    if (parts.empty()) return "Validated byte predicate";
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i) out += ", ";
+        out += parts[i];
+    }
+    return out;
+}
+
+StartupReqKind classifyPredicateKind(const ExtractedPredicate& p,
+                                     const std::vector<StartupStringRef>& strings) {
+    const std::string fnLower = toLower(p.funcName);
+    if (containsAny(fnLower, { "date", "time", "expir", "day", "year" }))
+        return StartupReqKind::LoginDate;
+    if (containsAny(fnLower, { "licens", "serial", "activat", "key", "token" }))
+        return StartupReqKind::LicenseKey;
+    if (containsAny(fnLower, { "login", "user", "name", "account", "operator" }))
+        return StartupReqKind::LoginName;
+
+    // Inspect literal prefix bytes extracted from instructions!
+    std::string prefix;
+    uint32_t nextOff = 0;
+    for (const auto& c : p.constraints) {
+        if (c.op == StartupByteOp::Eq && c.offset == nextOff && c.value >= 0x20 && c.value < 0x7F) {
+            prefix.push_back(static_cast<char>(c.value));
+            ++nextOff;
+        }
+    }
+    // Date shape: e.g. "2026-" / "2025-" / "202" + '-' or '/'
+    if (prefix.size() >= 4 &&
+        std::isdigit(static_cast<unsigned char>(prefix[0])) &&
+        std::isdigit(static_cast<unsigned char>(prefix[1])) &&
+        std::isdigit(static_cast<unsigned char>(prefix[2])) &&
+        std::isdigit(static_cast<unsigned char>(prefix[3])) &&
+        (prefix.size() == 4 || prefix[4] == '-' || prefix[4] == '/')) {
+        return StartupReqKind::LoginDate;
+    }
+
+    // Check binary strings for license/activation vs login/session cues
+    bool hasLicenseCue = false, hasLoginCue = false, hasDateCue = false;
+    for (const auto& s : strings) {
+        const std::string ls = toLower(s.text);
+        if (containsAny(ls, { "license", "serial", "activation", "product key" })) hasLicenseCue = true;
+        if (containsAny(ls, { "login", "username", "operator", "portal" })) hasLoginCue = true;
+        if (containsAny(ls, { "date", "yyyy-mm-dd", "session_date" })) hasDateCue = true;
+    }
+    if (prefix.size() >= 2 && prefix.find('-') != std::string::npos && hasLicenseCue)
+        return StartupReqKind::LicenseKey;
+    if (hasLicenseCue && !hasLoginCue)
+        return StartupReqKind::LicenseKey;
+    if (p.paramSlot == 2 && hasDateCue)
+        return StartupReqKind::LoginDate;
+    return StartupReqKind::LoginName;
+}
+
+} // namespace
+
+StartupRequirementsReport AnalyzeStartupRequirements(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    const PackerReport& packer,
+    std::span<const uint8_t> pristineBytes,
+    std::span<const StartupFunctionSpan> functions,
+    std::span<const StartupStringRef> strings) {
+
+    StartupRequirementsReport report;
+    if (!binary.loaded()) return report;
+    report.applicable = true;
+
+    // 1. Packed-image warning whenever the outer image is still packed.
+    if (packer.verdict == PackerVerdict::Packed) {
+        report.packedHidden = true;
+        StartupRequirement r;
+        r.id = "packed_hidden";
+        r.kind = StartupReqKind::PackedHidden;
+        r.title = "Startup logic hidden inside packed payload";
+        r.plainSummary = "The entry section appears packed (" + packer.summary +
+                         "). Unpack with Static Packed-PE Recovery or Adaptive Unpack to inspect true startup prerequisites.";
+        r.expectedFormat = "Unpacked executable";
+        r.confidence = std::max(0.85f, packer.score);
+        r.proven = false;
+        r.checkVA = binary.hasEntryPoint() ? binary.entryPointVA() : 0;
+        r.hasCheckVA = binary.hasEntryPoint();
+        r.gateMode = StartupGateMode::NotApplicable;
+        r.evidence.push_back(packer.routeAdvice);
+        report.requirements.push_back(std::move(r));
+    }
+
+    // Prepare function spans and string list (bounded local fallback when caller omits them).
+    std::vector<StartupFunctionSpan> localFuncs;
+    if (functions.empty() && decoder) {
+        localFuncs = discoverEntryFunctions(binary, decoder, pristineBytes);
+        functions = localFuncs;
+    }
+    std::vector<StartupStringRef> localStrings;
+    if (strings.empty()) {
+        localStrings = scanLocalStrings(binary);
+        strings = localStrings;
+    }
+
+    // 2. Instruction-level predicate extraction across candidate functions.
+    if (decoder && !report.packedHidden) {
+        size_t scanned = 0;
+        std::unordered_set<uint64_t> gateSeen;
+        for (const auto& fn : functions) {
+            if (scanned >= 96) break;
+            ++scanned;
+            auto preds = extractFunctionPredicates(binary, decoder, pristineBytes, fn);
+            for (auto& p : preds) {
+                const StartupReqKind kind = classifyPredicateKind(p, std::vector<StartupStringRef>(strings.begin(), strings.end()));
+                StartupRequirement r;
+                r.kind = kind;
+                r.id = std::string(kind == StartupReqKind::LoginDate ? "login_date_"
+                                 : kind == StartupReqKind::LicenseKey ? "license_key_"
+                                 : "login_name_") + hexVa(p.funcVA);
+                r.title = kind == StartupReqKind::LoginDate ? "Validated Login / Session Date"
+                        : kind == StartupReqKind::LicenseKey ? "Validated License / Activation Key"
+                        : "Validated Login / Operator Name";
+                r.parameterLocation = paramNameForSlot(binary, p.paramSlot);
+                r.expectedFormat = formatConstraintsSummary(p.minLength, p.rejectNonNull, p.constraints);
+                r.validExample = synthesizeValidExample(kind, p.minLength, p.constraints);
+                r.plainSummary = "Routine " + p.funcName + " checks " + r.parameterLocation +
+                                 " against " + r.expectedFormat + ".";
+                r.confidence = !p.constraints.empty() ? 0.94f : 0.78f;
+                r.proven = !p.constraints.empty();
+                r.checkVA = p.funcVA;
+                r.hasCheckVA = true;
+                r.rejectNonNullRequired = p.rejectNonNull;
+                r.minLength = p.minLength;
+                r.byteConstraints = std::move(p.constraints);
+                r.evidence = std::move(p.evidence);
+
+                uint64_t gateVA = 0;
+                if (findCallerGateForCallee(binary, decoder, pristineBytes, functions, p.funcVA, gateVA)) {
+                    r.gateVA = gateVA;
+                    r.hasGateVA = true;
+                } else if (p.hasInternalGate) {
+                    r.gateVA = p.internalGateVA;
+                    r.hasGateVA = true;
+                }
+                if (r.hasGateVA) {
+                    auto gate = inspectGateAt(binary, decoder, pristineBytes, r.gateVA,
+                                              r.title + " gate (" + p.funcName + ")");
+                    r.gateMode = gate.mode;
+                    if (gateSeen.insert(r.gateVA).second)
+                        report.gates.push_back(std::move(gate));
+                }
+                report.requirements.push_back(std::move(r));
+            }
+        }
+    }
+
+    // 3. Import & string grounded environmental prerequisites (never promoted to proof).
+    std::vector<std::string> cmdApis, fileApis, regApis, netApis, dbgApis;
+    for (const auto& im : binary.imports()) {
+        const std::string ln = toLower(im.name);
+        if (containsAny(ln, { "getcommandline", "commandlinetoargv", "__p___argv", "__getmainargs" }))
+            cmdApis.push_back(im.name);
+        if (containsAny(ln, { "createfile", "fopen", "getprivateprofilestring" }))
+            fileApis.push_back(im.name);
+        if (containsAny(ln, { "regopenkey", "regqueryvalue", "reggetvalue" }))
+            regApis.push_back(im.name);
+        if (containsAny(ln, { "winhttp", "internetopen", "wsastartup", "connect", "getaddrinfo" }))
+            netApis.push_back(im.name);
+        if (containsAny(ln, { "isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess" }))
+            dbgApis.push_back(im.name);
+    }
+
+    std::vector<StartupStringRef> cfgStrings, netStrings, regStrings;
+    for (const auto& s : strings) {
+        const std::string ls = toLower(s.text);
+        if (containsAny(ls, { ".json", ".ini", ".cfg", ".conf", ".lic", ".toml" }) && cfgStrings.size() < 4)
+            cfgStrings.push_back(s);
+        if (containsAny(ls, { "http://", "https://", "wss://" }) && netStrings.size() < 4)
+            netStrings.push_back(s);
+        if (containsAny(ls, { "software\\", "hkey_", "hkcu\\", "hklm\\" }) && regStrings.size() < 4)
+            regStrings.push_back(s);
+    }
+
+    if (!report.packedHidden) {
+        if (!cmdApis.empty()) {
+            StartupRequirement r;
+            r.id = "cmdline_args";
+            r.kind = StartupReqKind::CommandLineArg;
+            r.title = "Command-Line Input Handling";
+            r.plainSummary = "Imports command-line inspection APIs (" + cmdApis.front() + "); startup behavior may depend on launch arguments.";
+            r.expectedFormat = "CLI argument string";
+            r.validExample = "--activate DS-2026-OK";
+            r.confidence = 0.72f;
+            r.proven = false;
+            r.gateMode = StartupGateMode::NotApplicable;
+            for (const auto& a : cmdApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
+        if (!cfgStrings.empty() || !fileApis.empty()) {
+            StartupRequirement r;
+            r.id = "config_file";
+            r.kind = StartupReqKind::ConfigFile;
+            r.title = "Configuration / License File Prerequisite";
+            r.plainSummary = !cfgStrings.empty()
+                ? ("References configuration artifact \"" + cfgStrings.front().text + "\".")
+                : ("Imports filesystem APIs (" + fileApis.front() + ") that may read startup configuration.");
+            r.expectedFormat = !cfgStrings.empty() ? cfgStrings.front().text : "Readable local file";
+            r.validExample = !cfgStrings.empty() ? cfgStrings.front().text : "config.json";
+            r.confidence = !cfgStrings.empty() ? 0.80f : 0.60f;
+            r.proven = false;
+            if (!cfgStrings.empty()) { r.checkVA = cfgStrings.front().address; r.hasCheckVA = true; }
+            for (const auto& s : cfgStrings) r.evidence.push_back("String: \"" + s.text + "\" @ " + hexVa(s.address));
+            for (const auto& a : fileApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
+        if (!regStrings.empty() || !regApis.empty()) {
+            StartupRequirement r;
+            r.id = "registry_state";
+            r.kind = StartupReqKind::RegistryState;
+            r.title = "Windows Registry State Prerequisite";
+            r.plainSummary = "Queries Windows Registry state during startup or authorization.";
+            r.expectedFormat = !regStrings.empty() ? regStrings.front().text : "Registry key/value";
+            r.confidence = !regStrings.empty() ? 0.78f : 0.65f;
+            r.proven = false;
+            if (!regStrings.empty()) { r.checkVA = regStrings.front().address; r.hasCheckVA = true; }
+            for (const auto& s : regStrings) r.evidence.push_back("String: \"" + s.text + "\" @ " + hexVa(s.address));
+            for (const auto& a : regApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
+        if (!netStrings.empty() || !netApis.empty()) {
+            StartupRequirement r;
+            r.id = "network_endpoint";
+            r.kind = StartupReqKind::NetworkEndpoint;
+            r.title = "Network Endpoint / Telemetry Check";
+            r.plainSummary = !netStrings.empty()
+                ? ("References remote endpoint \"" + netStrings.front().text + "\".")
+                : ("Imports networking APIs (" + netApis.front() + ").");
+            r.expectedFormat = !netStrings.empty() ? netStrings.front().text : "Reachable endpoint";
+            r.confidence = !netStrings.empty() ? 0.82f : 0.65f;
+            r.proven = false;
+            if (!netStrings.empty()) { r.checkVA = netStrings.front().address; r.hasCheckVA = true; }
+            for (const auto& s : netStrings) r.evidence.push_back("String: \"" + s.text + "\" @ " + hexVa(s.address));
+            for (const auto& a : netApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
+        if (!dbgApis.empty()) {
+            StartupRequirement r;
+            r.id = "anti_debug_env";
+            r.kind = StartupReqKind::EnvironmentCheck;
+            r.title = "Anti-Debug Environment Check";
+            r.plainSummary = "Imports debugger-detection APIs (" + dbgApis.front() + "). Enable Hide Debugger before live testing.";
+            r.expectedFormat = "Concealed debugger environment";
+            r.confidence = 0.85f;
+            r.proven = false;
+            for (const auto& a : dbgApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
+    }
+
+    size_t bypassed = 0;
+    for (const auto& g : report.gates)
+        if (g.mode == StartupGateMode::BypassedByPatch) ++bypassed;
+
+    if (report.packedHidden) {
+        report.summary = "Binary appears packed; unpack statically or adaptively to expose inner startup checks.";
+    } else if (report.requirements.empty()) {
+        report.summary = "No explicit startup credential, date, license, or external environment checks detected.";
+    } else {
+        std::ostringstream ss;
+        ss << "Detected " << report.requirements.size() << " startup prerequisite(s) and "
+           << report.gates.size() << " controlling gate(s)";
+        if (bypassed) ss << " (" << bypassed << " bypassed by active patch)";
+        ss << ".";
+        report.summary = ss.str();
+    }
+    return report;
+}
+
+StartupValidationResult ValidateStartupCandidate(
+    const StartupRequirementsReport& report,
+    const StartupCandidateInput& input) {
+
+    StartupValidationResult res;
+    if (report.packedHidden) {
+        res.packedBlocked = true;
+        res.allPassed = false;
+        res.summary = "Cannot validate inputs directly on a packed container; unpack first or run the static gate smoke test.";
+        return res;
+    }
+
+    bool anyFailed = false;
+    for (const auto& req : report.requirements) {
+        if (req.kind != StartupReqKind::LoginName &&
+            req.kind != StartupReqKind::LoginDate &&
+            req.kind != StartupReqKind::LicenseKey &&
+            req.kind != StartupReqKind::CommandLineArg) {
+            continue;
+        }
+        const std::string& candidate =
+            req.kind == StartupReqKind::LoginName ? input.loginName
+          : req.kind == StartupReqKind::LoginDate ? input.loginDate
+          : req.kind == StartupReqKind::LicenseKey ? input.licenseKey
+          : input.commandLineArgs;
+
+        StartupCheckVerdict v;
+        v.requirementId = req.id;
+        v.title = req.title;
+        v.va = req.hasGateVA ? req.gateVA : req.checkVA;
+        v.hasVA = req.hasGateVA || req.hasCheckVA;
+
+        if (req.gateMode == StartupGateMode::BypassedByPatch) {
+            v.passed = true;
+            v.bypassedByPatch = true;
+            v.detail = "Bypassed by active byte patch at " + hexVa(req.gateVA) + " (gate no longer rejects input).";
+            res.checks.push_back(std::move(v));
+            continue;
+        }
+
+        // Evaluate raw extracted constraints.
+        bool rawPass = true;
+        std::string failureReason;
+        if (req.kind == StartupReqKind::CommandLineArg) {
+            rawPass = true; // CLI presence is advisory unless byte predicates exist
+        }
+        if (req.rejectNonNullRequired && candidate.empty()) {
+            rawPass = false;
+            failureReason = "Input is empty (NULL/empty rejected).";
+        }
+        if (rawPass && candidate.size() < req.minLength) {
+            rawPass = false;
+            failureReason = "Length " + std::to_string(candidate.size()) +
+                            " is shorter than required minimum " + std::to_string(req.minLength) + ".";
+        }
+        if (rawPass) {
+            for (const auto& c : req.byteConstraints) {
+                if (!satisfiesConstraint(candidate, c)) {
+                    rawPass = false;
+                    failureReason = "Failed byte[" + std::to_string(c.offset) + "] constraint (" +
+                                    req.expectedFormat + ").";
+                    break;
+                }
+            }
+        }
+        if (rawPass) {
+            for (const auto& sub : req.requiredSubstrings) {
+                if (candidate.find(sub) == std::string::npos) {
+                    rawPass = false;
+                    failureReason = "Missing required substring \"" + sub + "\".";
+                    break;
+                }
+            }
+        }
+
+        if (req.gateMode == StartupGateMode::InvertedByPatch) {
+            v.passed = !rawPass;
+            v.detail = v.passed
+                ? "Gate inverted by patch: non-matching input passes inverted branch."
+                : "Gate inverted by patch: normally valid input is now rejected by inverted branch.";
+        } else {
+            v.passed = rawPass;
+            v.detail = rawPass
+                ? ("Matches " + req.expectedFormat + ".")
+                : failureReason;
+        }
+        if (!v.passed) anyFailed = true;
+        res.checks.push_back(std::move(v));
+    }
+
+    res.allPassed = !anyFailed;
+    if (res.checks.empty()) {
+        res.summary = "No restrictive input predicates found; default inputs satisfy static gates.";
+    } else if (res.allPassed) {
+        res.summary = "All " + std::to_string(res.checks.size()) + " startup gate check(s) passed static validation.";
+    } else {
+        size_t failed = 0;
+        for (const auto& c : res.checks) if (!c.passed) ++failed;
+        res.summary = std::to_string(failed) + " of " + std::to_string(res.checks.size()) +
+                      " startup gate check(s) failed static validation.";
+    }
+    return res;
+}
+
+StartupSmokeTestResult SimulateStartupGateSmokeTest(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    const PackerReport& packer,
+    std::span<const uint8_t> pristineBytes,
+    const StartupCandidateInput& input,
+    std::span<const StartupFunctionSpan> functions,
+    std::span<const StartupStringRef> strings) {
+
+    StartupSmokeTestResult sim;
+    if (!binary.loaded()) {
+        sim.headline = "No loaded binary to smoke-test.";
+        return sim;
+    }
+
+    sim.ran = true;
+    sim.traceSteps.push_back("Static gate simulation started (instruction/patch evaluator; not OS runtime execution).");
+
+    if (packer.verdict == PackerVerdict::Packed) {
+        sim.traceSteps.push_back("Outer image is packed (" + packer.summary + "); attempting in-memory static UPX/UPX1 recovery...");
+        UpxUnpackResult upx = UpxUnpackPe(binary.bytes());
+        if (upx.status != UpxUnpackStatus::Ok || upx.image.empty()) {
+            sim.startupAllowed = false;
+            sim.validation.packedBlocked = true;
+            sim.headline = "Static smoke test blocked: packed image could not be unpacked in memory (" + upx.error + ").";
+            sim.traceSteps.push_back(sim.headline);
+            return sim;
+        }
+        sim.usedStaticUnpack = true;
+        sim.traceSteps.push_back("In-memory static unpack succeeded (" + std::to_string(upx.image.size()) +
+                                 " bytes, restored OEP RVA " + hexVa(upx.entryRva) + ").");
+
+        // Map disk-layout unpacked PE bytes into virtual-address layout for loadFromMemory.
+        std::vector<uint8_t> mappedPe;
+        if (upx.image.size() >= 0x100) {
+            uint32_t peOff = 0, sizeImg = 0, sizeHdr = 0;
+            uint16_t numSec = 0, optSize = 0;
+            std::memcpy(&peOff, upx.image.data() + 0x3C, 4);
+            if (peOff + 24 + 64 <= upx.image.size()) {
+                std::memcpy(&numSec,  upx.image.data() + peOff + 6, 2);
+                std::memcpy(&optSize, upx.image.data() + peOff + 20, 2);
+                std::memcpy(&sizeImg, upx.image.data() + peOff + 24 + 56, 4);
+                std::memcpy(&sizeHdr, upx.image.data() + peOff + 24 + 60, 4);
+                if (sizeImg >= 0x2000 && sizeImg <= 64u * 1024u * 1024u) {
+                    mappedPe.assign(sizeImg, 0);
+                    const size_t hdrCopy = std::min<size_t>({ sizeHdr, upx.image.size(), mappedPe.size() });
+                    std::memcpy(mappedPe.data(), upx.image.data(), hdrCopy);
+                    const size_t secTable = static_cast<size_t>(peOff) + 24 + optSize;
+                    for (uint16_t s = 0; s < numSec && secTable + (s + 1) * 40 <= upx.image.size(); ++s) {
+                        uint32_t vAddr = 0, rSize = 0, rOff = 0;
+                        const size_t sh = secTable + static_cast<size_t>(s) * 40;
+                        std::memcpy(&vAddr, upx.image.data() + sh + 12, 4);
+                        std::memcpy(&rSize, upx.image.data() + sh + 16, 4);
+                        std::memcpy(&rOff,  upx.image.data() + sh + 20, 4);
+                        if (rSize && rOff < upx.image.size() && vAddr < mappedPe.size()) {
+                            const size_t n = std::min<size_t>({ rSize, upx.image.size() - rOff, mappedPe.size() - vAddr });
+                            std::memcpy(mappedPe.data() + vAddr, upx.image.data() + rOff, n);
+                        }
+                    }
+                }
+            }
+        }
+        BinaryFile unpackedMem;
+        if (mappedPe.empty() || !unpackedMem.loadFromMemory(std::move(mappedPe), upx.imageBase, "unpacked-in-memory.exe")) {
+            sim.headline = "Unpacked bytes could not be mapped for static gate evaluation.";
+            return sim;
+        }
+        // Build a matching decoder if needed
+        std::unique_ptr<IDisassembler> ownedDec;
+        IDisassembler* useDec = decoder;
+        if (!useDec) {
+            ownedDec = std::make_unique<ZydisDisassembler>(unpackedMem.is64Bit() ? Arch::X64 : Arch::X86);
+            useDec = ownedDec.get();
+        }
+        PackerReport unpackedPacker = DetectPacker(unpackedMem);
+        StartupRequirementsReport rep = AnalyzeStartupRequirements(unpackedMem, useDec, unpackedPacker, {});
+        sim.validation = ValidateStartupCandidate(rep, input);
+        sim.startupAllowed = sim.validation.allPassed && !sim.validation.packedBlocked;
+        for (const auto& chk : sim.validation.checks) {
+            sim.traceSteps.push_back(std::string(chk.passed ? "[PASS] " : "[FAIL] ") +
+                                     chk.title + ": " + chk.detail);
+        }
+        sim.headline = sim.startupAllowed
+            ? "Static smoke test (via in-memory unpack): all startup gates PASSED."
+            : "Static smoke test (via in-memory unpack): startup gate REJECTED candidate input.";
+        return sim;
+    }
+
+    StartupRequirementsReport rep = AnalyzeStartupRequirements(binary, decoder, packer, pristineBytes, functions, strings);
+    sim.validation = ValidateStartupCandidate(rep, input);
+    sim.startupAllowed = sim.validation.allPassed && !sim.validation.packedBlocked;
+    for (const auto& g : rep.gates) {
+        sim.traceSteps.push_back("Gate @ " + hexVa(g.gateVA) + " [" + StartupGateModeName(g.mode) + "]: " + g.currentInsn);
+    }
+    for (const auto& chk : sim.validation.checks) {
+        sim.traceSteps.push_back(std::string(chk.passed ? "[PASS] " : "[FAIL] ") +
+                                 chk.title + ": " + chk.detail);
+    }
+    sim.headline = sim.startupAllowed
+        ? "Static gate smoke test: candidate input & active patches PASS startup gates."
+        : "Static gate smoke test: candidate input BLOCKED by enforced startup gate(s).";
+    return sim;
+}
+
+StartupSmokeTestResult SimulatePackedPeBytesSmokeTest(
+    std::span<const uint8_t> packedDiskPeBytes,
+    const StartupCandidateInput& input) {
+
+    StartupSmokeTestResult sim;
+    sim.ran = true;
+    sim.traceSteps.push_back("Static gate simulation started on packed PE bytes (instruction/patch evaluator; not OS runtime execution).");
+    if (packedDiskPeBytes.empty()) {
+        sim.headline = "No packed PE bytes supplied for smoke testing.";
+        return sim;
+    }
+
+    UpxUnpackResult upx = UpxUnpackPe(packedDiskPeBytes);
+    std::span<const uint8_t> diskImg;
+    uint64_t evalBase = 0;
+    if (upx.status == UpxUnpackStatus::Ok && !upx.image.empty()) {
+        sim.usedStaticUnpack = true;
+        sim.traceSteps.push_back("In-memory static unpack succeeded (" + std::to_string(upx.image.size()) +
+                                 " bytes, restored OEP RVA " + hexVa(upx.entryRva) + ").");
+        diskImg = upx.image;
+        evalBase = upx.imageBase;
+    } else if (upx.status == UpxUnpackStatus::NotUpx && packedDiskPeBytes.size() >= 0x100) {
+        diskImg = packedDiskPeBytes;
+        uint32_t peOff = 0;
+        uint16_t magic = 0;
+        std::memcpy(&peOff, packedDiskPeBytes.data() + 0x3C, 4);
+        if (peOff + 24 + 32 <= packedDiskPeBytes.size()) {
+            std::memcpy(&magic, packedDiskPeBytes.data() + peOff + 24, 2);
+            if (magic == 0x020Bu && peOff + 24 + 32 <= packedDiskPeBytes.size())
+                std::memcpy(&evalBase, packedDiskPeBytes.data() + peOff + 24 + 24, 8);
+            else if (magic == 0x010Bu) {
+                uint32_t b32 = 0;
+                std::memcpy(&b32, packedDiskPeBytes.data() + peOff + 24 + 28, 4);
+                evalBase = b32;
+            }
+        }
+        sim.traceSteps.push_back("Evaluating direct in-place PE image (" + std::to_string(packedDiskPeBytes.size()) + " bytes).");
+    } else {
+        sim.startupAllowed = false;
+        sim.validation.packedBlocked = true;
+        sim.headline = "Static smoke test blocked: packed image could not be unpacked in memory (" + upx.error + ").";
+        sim.traceSteps.push_back(sim.headline);
+        return sim;
+    }
+
+    std::vector<uint8_t> mappedPe;
+    if (diskImg.size() >= 0x100) {
+        uint32_t peOff = 0, sizeImg = 0, sizeHdr = 0;
+        uint16_t numSec = 0, optSize = 0;
+        std::memcpy(&peOff, diskImg.data() + 0x3C, 4);
+        if (peOff + 24 + 64 <= diskImg.size()) {
+            std::memcpy(&numSec,  diskImg.data() + peOff + 6, 2);
+            std::memcpy(&optSize, diskImg.data() + peOff + 20, 2);
+            std::memcpy(&sizeImg, diskImg.data() + peOff + 24 + 56, 4);
+            std::memcpy(&sizeHdr, diskImg.data() + peOff + 24 + 60, 4);
+            if (sizeImg >= 0x2000 && sizeImg <= 256u * 1024u * 1024u) {
+                mappedPe.assign(sizeImg, 0);
+                const size_t hdrCopy = std::min<size_t>({ sizeHdr, diskImg.size(), mappedPe.size() });
+                std::memcpy(mappedPe.data(), diskImg.data(), hdrCopy);
+                const size_t secTable = static_cast<size_t>(peOff) + 24 + optSize;
+                for (uint16_t s = 0; s < numSec && secTable + (s + 1) * 40 <= diskImg.size(); ++s) {
+                    uint32_t vAddr = 0, rSize = 0, rOff = 0;
+                    const size_t sh = secTable + static_cast<size_t>(s) * 40;
+                    std::memcpy(&vAddr, diskImg.data() + sh + 12, 4);
+                    std::memcpy(&rSize, diskImg.data() + sh + 16, 4);
+                    std::memcpy(&rOff,  diskImg.data() + sh + 20, 4);
+                    if (rSize && rOff < diskImg.size() && vAddr < mappedPe.size()) {
+                        const size_t n = std::min<size_t>({ rSize, diskImg.size() - rOff, mappedPe.size() - vAddr });
+                        std::memcpy(mappedPe.data() + vAddr, diskImg.data() + rOff, n);
+                    }
+                }
+            }
+        }
+    }
+
+    BinaryFile unpackedMem;
+    if (mappedPe.empty() || !unpackedMem.loadFromMemory(std::move(mappedPe), evalBase, "unpacked-in-memory.exe")) {
+        sim.headline = "Unpacked bytes could not be mapped for static gate evaluation.";
+        return sim;
+    }
+    auto dec = std::make_unique<ZydisDisassembler>(unpackedMem.is64Bit() ? Arch::X64 : Arch::X86);
+    PackerReport unpackedPacker = DetectPacker(unpackedMem);
+    StartupRequirementsReport rep = AnalyzeStartupRequirements(unpackedMem, dec.get(), unpackedPacker, {});
+    sim.validation = ValidateStartupCandidate(rep, input);
+    sim.startupAllowed = sim.validation.allPassed && !sim.validation.packedBlocked;
+    for (const auto& chk : sim.validation.checks) {
+        sim.traceSteps.push_back(std::string(chk.passed ? "[PASS] " : "[FAIL] ") +
+                                 chk.title + ": " + chk.detail);
+    }
+    sim.headline = sim.startupAllowed
+        ? "Static smoke test (via in-memory unpack): all startup gates PASSED."
+        : "Static smoke test (via in-memory unpack): startup gate REJECTED candidate input.";
+    return sim;
+}
+
+PlainFunctionGuide BuildPlainFunctionGuide(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    uint64_t functionVA,
+    uint32_t functionSize,
+    const std::string& displayName,
+    bool heuristicName,
+    const StartupRequirementsReport* reqReport) {
+
+    PlainFunctionGuide guide;
+    guide.functionVA = functionVA;
+    guide.displayName = displayName.empty() ? ("sub_" + hexVa(functionVA).substr(2)) : displayName;
+    guide.heuristicName = heuristicName;
+
+    if (binary.is64Bit()) {
+        guide.abiConvention = isWin64Abi(binary)
+            ? "Microsoft x64 (RCX, RDX, R8, R9 -> RAX)"
+            : "System V AMD64 (RDI, RSI, RDX, RCX -> RAX)";
+    } else {
+        guide.abiConvention = "x86 Stack ABI ([esp+4], [esp+8], ... -> EAX)";
+    }
+
+    bool boolReturn = false;
+    std::set<int> usedParams;
+    if (decoder && binary.loaded()) {
+        const auto insns = decodeSpan(binary, decoder, {}, functionVA,
+                                      std::clamp<size_t>(functionSize ? functionSize : 256u, 32u, 1024u), 80);
+        bool setsZero = false, setsOne = false;
+        std::set<std::string> writtenBeforeRead;
+        for (const auto& ins : insns) {
+            const std::string m = toLower(ins.mnemonic);
+            for (const auto& op : ins.typedOperands) {
+                if (op.kind == OperandKind::Register && OperandReads(op.access)) {
+                    const std::string cr = canonReg(op.registerName);
+                    const int slot = paramSlotForReg(binary, cr);
+                    if (slot > 0 && !writtenBeforeRead.count(cr)) usedParams.insert(slot);
+                } else if (op.kind == OperandKind::Memory) {
+                    const std::string br = canonReg(op.baseRegister);
+                    const int slot = paramSlotForReg(binary, br);
+                    if (slot > 0 && !writtenBeforeRead.count(br)) usedParams.insert(slot);
+                }
+            }
+            for (const auto& op : ins.typedOperands) {
+                if (op.kind == OperandKind::Register && OperandWrites(op.access) && !OperandReads(op.access))
+                    writtenBeforeRead.insert(canonReg(op.registerName));
+            }
+            if (m == "xor" && ins.typedOperands.size() >= 2 &&
+                ins.typedOperands[0].kind == OperandKind::Register &&
+                ins.typedOperands[1].kind == OperandKind::Register &&
+                canonReg(ins.typedOperands[0].registerName) == "rax" &&
+                canonReg(ins.typedOperands[1].registerName) == "rax") {
+                setsZero = true;
+            }
+            if (m == "mov" && ins.typedOperands.size() >= 2 &&
+                ins.typedOperands[0].kind == OperandKind::Register &&
+                canonReg(ins.typedOperands[0].registerName) == "rax" &&
+                ins.typedOperands[1].kind == OperandKind::Immediate) {
+                if (ins.typedOperands[1].immediate == 0) setsZero = true;
+                if (ins.typedOperands[1].immediate == 1) setsOne = true;
+            }
+            if (m == "sete" || m == "setne" || m == "setz" || m == "setnz") boolReturn = true;
+        }
+        if (setsZero && setsOne) boolReturn = true;
+    }
+
+    for (int slot : usedParams)
+        guide.parameters.push_back(paramNameForSlot(binary, slot) + " — read before overwrite");
+    if (guide.parameters.empty())
+        guide.parameters.push_back("No direct register parameters observed in first 80 instructions.");
+
+    guide.returnContract = boolReturn
+        ? "Returns boolean status in EAX/RAX (0 = reject/false, 1 = accept/true)."
+        : "Returns value/status in EAX/RAX (or void).";
+
+    if (reqReport) {
+        for (const auto& r : reqReport->requirements) {
+            if (r.hasCheckVA && r.checkVA == functionVA) {
+                guide.jobSummary = r.plainSummary;
+                guide.callerExpectations.push_back("Expected format: " + r.expectedFormat +
+                                                   (r.validExample.empty() ? "" : " (e.g. " + r.validExample + ")"));
+                if (r.hasGateVA)
+                    guide.callerExpectations.push_back("Controlling gate at " + hexVa(r.gateVA) +
+                                                       " [" + StartupGateModeName(r.gateMode) + "]");
+            }
+        }
+    }
+    if (guide.jobSummary.empty()) {
+        if (binary.hasEntryPoint() && binary.entryPointVA() == functionVA)
+            guide.jobSummary = "Program entry point: runs startup initialization and startup checks.";
+        else if (boolReturn)
+            guide.jobSummary = "Predicate/check routine returning 0 (reject) or 1 (accept) in RAX/EAX.";
+        else
+            guide.jobSummary = "Executable routine at " + hexVa(functionVA) + ".";
+    }
+    return guide;
+}
+
+IntegritySanitizeReport ScanPeIntegrityChecks(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    const PackerReport& packer) {
+    IntegritySanitizeReport report;
+    if (!binary.loaded() ||
+        (binary.format() != BinFormat::PE32 && binary.format() != BinFormat::PE32Plus)) {
+        report.summary = "Load an on-disk PE32 or PE32+ executable to scan integrity and tamper checks.";
+        return report;
+    }
+    report.applicable = true;
+
+    const auto& bytes = binary.bytes();
+    auto readU16 = [&](size_t off, uint16_t& v) -> bool {
+        if (off + 2 > bytes.size()) return false;
+        v = static_cast<uint16_t>(bytes[off]) | (static_cast<uint16_t>(bytes[off + 1]) << 8);
+        return true;
+    };
+    auto readU32 = [&](size_t off, uint32_t& v) -> bool {
+        if (off + 4 > bytes.size()) return false;
+        v = static_cast<uint32_t>(bytes[off]) |
+            (static_cast<uint32_t>(bytes[off + 1]) << 8) |
+            (static_cast<uint32_t>(bytes[off + 2]) << 16) |
+            (static_cast<uint32_t>(bytes[off + 3]) << 24);
+        return true;
+    };
+
+    // 1. PE Header integrity / signature gates (Proven).
+    uint16_t dosMagic = 0;
+    uint32_t peOff = 0;
+    uint32_t peSig = 0;
+    uint16_t optMagic = 0;
+    if (readU16(0, dosMagic) && dosMagic == 0x5A4Du &&
+        readU32(0x3C, peOff) && peOff >= 0x40u && peOff <= 0x100000u &&
+        readU32(peOff, peSig) && peSig == 0x00004550u &&
+        readU16(peOff + 24u, optMagic) && (optMagic == 0x10Bu || optMagic == 0x20Bu)) {
+        const bool pe64 = (optMagic == 0x20Bu);
+        const size_t optOff = static_cast<size_t>(peOff) + 24u;
+        const size_t checkSumOff = optOff + 64u;
+        const size_t dllCharOff = optOff + 70u;
+        const size_t numRvaOff = optOff + (pe64 ? 108u : 92u);
+        const size_t dataDirOff = optOff + (pe64 ? 112u : 96u);
+
+        uint16_t dllChar = 0;
+        if (readU16(dllCharOff, dllChar) && (dllChar & 0x0080u) != 0) {
+            IntegritySanitizeFinding f;
+            f.kind = IntegritySanitizeKind::ForceIntegrityFlag;
+            f.proven = true;
+            f.headerHandledByInPlaceRepack = true;
+            f.title = "IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY set";
+            f.detail = "Windows loader enforces a valid Authenticode signature at load time. "
+                       "Use 'In-Place PE + CheckSum & Signature Repair' (or Zero-Byte DR Virtual Patching on untouched disk .exe).";
+            report.findings.push_back(std::move(f));
+        }
+
+        uint32_t numRva = 0;
+        uint32_t secVa = 0, secSize = 0;
+        if (readU32(numRvaOff, numRva) && numRva > 4u &&
+            readU32(dataDirOff + 4u * 8u, secVa) &&
+            readU32(dataDirOff + 4u * 8u + 4u, secSize) &&
+            (secVa != 0 || secSize != 0)) {
+            IntegritySanitizeFinding f;
+            f.kind = IntegritySanitizeKind::InvalidatedAuthenticode;
+            f.proven = true;
+            f.headerHandledByInPlaceRepack = true;
+            f.title = "Authenticode certificate table present (DataDirectory[4])";
+            f.detail = "Modifying bytes on disk invalidates the embedded signature (" +
+                       std::to_string(secSize) + " bytes). Stripped automatically by In-Place Repair or avoided by Zero-Byte DR Virtual Patching.";
+            report.findings.push_back(std::move(f));
+        }
+
+        uint32_t storedCheckSum = 0;
+        if (readU32(checkSumOff, storedCheckSum) && storedCheckSum != 0) {
+            const uint32_t computed = ComputePeFileCheckSum(bytes);
+            if (computed != storedCheckSum) {
+                char detailBuf[192]{};
+                std::snprintf(detailBuf, sizeof(detailBuf),
+                    "Stored OptionalHeader.CheckSum 0x%08X mismatches computed 0x%08X. Recalculated automatically by In-Place PE Repair.",
+                    storedCheckSum, computed);
+                IntegritySanitizeFinding f;
+                f.kind = IntegritySanitizeKind::PeHeaderCheckSum;
+                f.proven = true;
+                f.headerHandledByInPlaceRepack = true;
+                f.title = "OptionalHeader.CheckSum mismatch";
+                f.detail = detailBuf;
+                report.findings.push_back(std::move(f));
+            }
+        }
+    }
+
+    // 2. Virtualized protector self-CRC advisory (VMProtect / Themida / Enigma).
+    std::string protectorSections;
+    for (const auto& sec : binary.sections()) {
+        const std::string ln = toLower(sec.name);
+        if (ln.rfind(".vmp", 0) == 0 || ln.rfind(".themida", 0) == 0 ||
+            ln.rfind(".winlic", 0) == 0 || ln.rfind(".enigma", 0) == 0) {
+            if (!protectorSections.empty()) protectorSections += ", ";
+            protectorSections += sec.name;
+        }
+    }
+    const bool residualProtector = std::any_of(
+        packer.evidence.begin(), packer.evidence.end(),
+        [](const PackerEvidence& ev) {
+            const std::string c = toLower(ev.code);
+            return c == "residual-protector-sections" ||
+                   c.find("vmprotect") != std::string::npos ||
+                   c.find("themida") != std::string::npos;
+        });
+    if (!protectorSections.empty() || residualProtector) {
+        report.hasVirtualizedSelfCrc = true;
+        IntegritySanitizeFinding f;
+        f.kind = IntegritySanitizeKind::VirtualizedSelfCrcAdvisory;
+        f.proven = true;
+        f.canAutoPatch = false;
+        f.title = "Commercial protector in-VM memory & disk self-CRC detected (" +
+                  (protectorSections.empty() ? std::string("protector") : protectorSections) + ")";
+        f.detail = "Protectors such as VMProtect/Themida verify both on-disk bytes and live in-memory .text pages "
+                   "inside virtualized bytecode ('File corrupted!'). Keep the .exe 100% untouched on disk and use "
+                   "'Launch Untouched -> Settle -> Zero-Byte DR Patches' above (0 bytes written to disk or RAM).";
+        report.findings.push_back(std::move(f));
+    }
+
+    // 3. Imported integrity & CRC API call sites (Proven).
+    struct IntegrityImportInfo {
+        IntegritySanitizeKind kind = IntegritySanitizeKind::WinVerifyTrustCall;
+        std::string name;
+    };
+    std::unordered_map<uint64_t, IntegrityImportInfo> iatTargets;
+    for (const auto& imp : binary.imports()) {
+        if (!imp.iatVA) continue;
+        const std::string lname = toLower(imp.name);
+        if (lname == "winverifytrust" || lname == "winverifytrustex") {
+            iatTargets[imp.iatVA] = { IntegritySanitizeKind::WinVerifyTrustCall, imp.name };
+        } else if (lname == "vmprotectisvalidimagecrc") {
+            iatTargets[imp.iatVA] = { IntegritySanitizeKind::ProtectorCrcApiCall, imp.name };
+        } else if (lname == "checksummappedfile" ||
+                   lname == "mapfileandchecksuma" ||
+                   lname == "mapfileandchecksumw") {
+            iatTargets[imp.iatVA] = { IntegritySanitizeKind::ImagehlpCheckSumCall, imp.name };
+        }
+    }
+
+    constexpr size_t kMaxScanBytes = 4u * 1024u * 1024u;
+    const uint64_t imgBase = binary.imageBase();
+    std::unordered_set<uint64_t> seenFindingVas;
+
+    if (!iatTargets.empty()) {
+        const bool is64 = binary.is64Bit();
+        std::unordered_map<uint64_t, IntegrityImportInfo> thunkTargets;
+
+        // First pass: find 6-byte `FF 25 disp32` IAT jump thunks.
+        size_t scanned = 0;
+        for (const auto& sec : binary.sections()) {
+            if (!sec.executable || sec.rawSize < 6 || sec.rawOffset >= bytes.size()) continue;
+            const size_t avail = std::min<size_t>(static_cast<size_t>(sec.rawSize),
+                                                  bytes.size() - static_cast<size_t>(sec.rawOffset));
+            const size_t limit = std::min(avail, kMaxScanBytes - std::min(scanned, kMaxScanBytes));
+            if (limit < 6) break;
+            const uint8_t* p = bytes.data() + static_cast<size_t>(sec.rawOffset);
+            const uint64_t secBaseVa = imgBase + sec.virtualAddress;
+            for (size_t i = 0; i + 6 <= limit; ++i) {
+                if (p[i] == 0xFFu && p[i + 1] == 0x25u) {
+                    uint32_t disp = 0;
+                    std::memcpy(&disp, p + i + 2, 4);
+                    const uint64_t thunkVa = secBaseVa + i;
+                    const uint64_t iatVa = is64
+                        ? static_cast<uint64_t>(static_cast<int64_t>(thunkVa + 6) + static_cast<int32_t>(disp))
+                        : static_cast<uint64_t>(disp);
+                    auto it = iatTargets.find(iatVa);
+                    if (it != iatTargets.end()) {
+                        thunkTargets[thunkVa] = it->second;
+                        i += 5;
+                    }
+                }
+            }
+            scanned += limit;
+            if (scanned >= kMaxScanBytes) break;
+        }
+
+        // Second pass: find direct `FF 15` IAT calls and `E8` calls to IAT thunks.
+        auto emitImportCall = [&](uint64_t callVa, const uint8_t* origPtr, size_t len,
+                                  const IntegrityImportInfo& info) {
+            if (report.findings.size() >= 48u || !seenFindingVas.insert(callVa).second) return;
+            IntegritySanitizeFinding f;
+            f.kind = info.kind;
+            f.proven = true;
+            f.va = callVa;
+            f.origBytes.assign(origPtr, origPtr + len);
+
+            if (info.kind == IntegritySanitizeKind::WinVerifyTrustCall) {
+                f.canAutoPatch = true;
+                f.defaultSelected = true;
+                f.title = "Imported " + info.name + " call at " + hexVa(callVa);
+                if (is64) {
+                    f.sanitizedBytes = (len == 6)
+                        ? std::vector<uint8_t>{ 0x31, 0xC0, 0x90, 0x90, 0x90, 0x90 }
+                        : std::vector<uint8_t>{ 0x31, 0xC0, 0x90, 0x90, 0x90 };
+                    f.detail = "Replaces Authenticode verification call with `xor eax, eax` (ERROR_SUCCESS = 0).";
+                } else {
+                    f.sanitizedBytes = (len == 6)
+                        ? std::vector<uint8_t>{ 0x31, 0xC0, 0x83, 0xC4, 0x0C, 0x90 }
+                        : std::vector<uint8_t>{ 0x31, 0xC0, 0x83, 0xC4, 0x0C };
+                    f.detail = "Replaces 3-arg stdcall WinVerifyTrust call with `xor eax, eax; add esp, 12` (ERROR_SUCCESS = 0).";
+                }
+            } else if (info.kind == IntegritySanitizeKind::ProtectorCrcApiCall) {
+                f.canAutoPatch = true;
+                f.defaultSelected = true;
+                f.title = "Imported " + info.name + " call at " + hexVa(callVa);
+                f.sanitizedBytes = (len == 6)
+                    ? std::vector<uint8_t>{ 0xB8, 0x01, 0x00, 0x00, 0x00, 0x90 }
+                    : std::vector<uint8_t>{ 0xB8, 0x01, 0x00, 0x00, 0x00 };
+                f.detail = "Replaces imported VMProtectIsValidImageCRC call with `mov eax, 1` (TRUE).";
+            } else {
+                f.canAutoPatch = false;
+                f.defaultSelected = false;
+                f.title = "Imported " + info.name + " call at " + hexVa(callVa);
+                f.detail = "Imagehlp PE checksum verification call site (inspect surrounding comparison branch).";
+            }
+            report.findings.push_back(std::move(f));
+        };
+
+        scanned = 0;
+        for (const auto& sec : binary.sections()) {
+            if (!sec.executable || sec.rawSize < 5 || sec.rawOffset >= bytes.size()) continue;
+            const size_t avail = std::min<size_t>(static_cast<size_t>(sec.rawSize),
+                                                  bytes.size() - static_cast<size_t>(sec.rawOffset));
+            const size_t limit = std::min(avail, kMaxScanBytes - std::min(scanned, kMaxScanBytes));
+            if (limit < 5) break;
+            const uint8_t* p = bytes.data() + static_cast<size_t>(sec.rawOffset);
+            const uint64_t secBaseVa = imgBase + sec.virtualAddress;
+            for (size_t i = 0; i + 5 <= limit; ++i) {
+                if (i + 6 <= limit && p[i] == 0xFFu && p[i + 1] == 0x15u) {
+                    uint32_t disp = 0;
+                    std::memcpy(&disp, p + i + 2, 4);
+                    const uint64_t callVa = secBaseVa + i;
+                    const uint64_t iatVa = is64
+                        ? static_cast<uint64_t>(static_cast<int64_t>(callVa + 6) + static_cast<int32_t>(disp))
+                        : static_cast<uint64_t>(disp);
+                    auto it = iatTargets.find(iatVa);
+                    if (it != iatTargets.end()) {
+                        emitImportCall(callVa, p + i, 6, it->second);
+                        i += 5;
+                        continue;
+                    }
+                }
+                if (p[i] == 0xE8u && !thunkTargets.empty()) {
+                    int32_t rel = 0;
+                    std::memcpy(&rel, p + i + 1, 4);
+                    const uint64_t callVa = secBaseVa + i;
+                    const uint64_t dstVa = static_cast<uint64_t>(static_cast<int64_t>(callVa + 5) + rel);
+                    auto it = thunkTargets.find(dstVa);
+                    if (it != thunkTargets.end()) {
+                        emitImportCall(callVa, p + i, 5, it->second);
+                        i += 4;
+                    }
+                }
+            }
+            scanned += limit;
+            if (scanned >= kMaxScanBytes) break;
+        }
+    }
+
+    // 4. Candidate tamper error string -> guarding Jcc branch scan (x64, explicit opt-in).
+    if (decoder && binary.is64Bit()) {
+        static constexpr const char* kTamperNeedles[] = {
+            "file corrupted",
+            "is corrupted",
+            "file has been manipulated",
+            "has been tampered",
+            "integrity check failed",
+        };
+        std::unordered_map<uint64_t, std::string> tamperStringVas;
+
+        size_t dataScanned = 0;
+        for (const auto& sec : binary.sections()) {
+            if (sec.executable || sec.rawSize < 12 || sec.rawOffset >= bytes.size()) continue;
+            const size_t avail = std::min<size_t>(static_cast<size_t>(sec.rawSize),
+                                                  bytes.size() - static_cast<size_t>(sec.rawOffset));
+            const size_t limit = std::min(avail, kMaxScanBytes - std::min(dataScanned, kMaxScanBytes));
+            if (limit < 12) break;
+            const uint8_t* p = bytes.data() + static_cast<size_t>(sec.rawOffset);
+            const uint64_t secBaseVa = imgBase + sec.virtualAddress;
+
+            // ASCII scan
+            std::string lowerBuf(limit, '\0');
+            for (size_t i = 0; i < limit; ++i) {
+                const uint8_t c = p[i];
+                lowerBuf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+            }
+            for (const char* needle : kTamperNeedles) {
+                const size_t nlen = std::strlen(needle);
+                size_t pos = 0;
+                while (tamperStringVas.size() < 16u &&
+                       (pos = lowerBuf.find(needle, pos)) != std::string::npos) {
+                    size_t start = pos;
+                    size_t walk = 0;
+                    while (start > 0 && walk < 128u && p[start - 1] >= 0x20u && p[start - 1] < 0x7Fu) {
+                        --start;
+                        ++walk;
+                    }
+                    size_t end = pos + nlen;
+                    while (end < limit && end - start < 96u && p[end] >= 0x20u && p[end] < 0x7Fu)
+                        ++end;
+                    std::string snippet(reinterpret_cast<const char*>(p + start), end - start);
+                    tamperStringVas.emplace(secBaseVa + start, snippet);
+                    if (start != pos)
+                        tamperStringVas.emplace(secBaseVa + pos, snippet);
+                    pos += nlen;
+                }
+            }
+
+            // UTF-16LE scan
+            for (const char* needle : kTamperNeedles) {
+                const size_t nlen = std::strlen(needle);
+                const size_t wbytes = nlen * 2u;
+                for (size_t i = 0; tamperStringVas.size() < 16u && i + wbytes <= limit; ++i) {
+                    bool match = true;
+                    for (size_t k = 0; k < nlen; ++k) {
+                        const uint8_t lo = p[i + k * 2u];
+                        const uint8_t hi = p[i + k * 2u + 1u];
+                        const char cl = (lo >= 'A' && lo <= 'Z') ? static_cast<char>(lo + ('a' - 'A')) : static_cast<char>(lo);
+                        if (hi != 0 || cl != needle[k]) { match = false; break; }
+                    }
+                    if (!match) continue;
+                    size_t start = i;
+                    size_t walk = 0;
+                    while (start >= 2u && walk < 128u &&
+                           p[start - 1] == 0 && p[start - 2] >= 0x20u && p[start - 2] < 0x7Fu) {
+                        start -= 2u;
+                        ++walk;
+                    }
+                    std::string snippet;
+                    for (size_t q = start; q + 1 < limit && snippet.size() < 80u; q += 2u) {
+                        if (p[q + 1] != 0 || p[q] < 0x20u || p[q] >= 0x7Fu) break;
+                        snippet.push_back(static_cast<char>(p[q]));
+                    }
+                    tamperStringVas.emplace(secBaseVa + start, snippet);
+                    if (start != i)
+                        tamperStringVas.emplace(secBaseVa + i, snippet);
+                    i += wbytes - 1u;
+                }
+            }
+
+            dataScanned += limit;
+            if (dataScanned >= kMaxScanBytes || tamperStringVas.size() >= 16u) break;
+        }
+
+        if (!tamperStringVas.empty()) {
+            size_t codeScanned = 0;
+            for (const auto& sec : binary.sections()) {
+                if (!sec.executable || sec.rawSize < 7 || sec.rawOffset >= bytes.size()) continue;
+                const size_t avail = std::min<size_t>(static_cast<size_t>(sec.rawSize),
+                                                      bytes.size() - static_cast<size_t>(sec.rawOffset));
+                const size_t limit = std::min(avail, kMaxScanBytes - std::min(codeScanned, kMaxScanBytes));
+                if (limit < 7) break;
+                const uint8_t* p = bytes.data() + static_cast<size_t>(sec.rawOffset);
+                const uint64_t secBaseVa = imgBase + sec.virtualAddress;
+
+                for (size_t i = 0; i + 7 <= limit && report.findings.size() < 48u; ++i) {
+                    if ((p[i] != 0x48u && p[i] != 0x4Cu) || p[i + 1] != 0x8Du || (p[i + 2] & 0xC7u) != 0x05u)
+                        continue;
+                    int32_t disp = 0;
+                    std::memcpy(&disp, p + i + 3, 4);
+                    const uint64_t leaVa = secBaseVa + i;
+                    const uint64_t strVa = static_cast<uint64_t>(static_cast<int64_t>(leaVa + 7) + disp);
+                    auto sit = tamperStringVas.find(strVa);
+                    if (sit == tamperStringVas.end()) continue;
+
+                    // Decode preceding up to 64 bytes, aligning cleanly so an instruction ends at `leaVa`.
+                    const size_t backMax = std::min<size_t>(i, 64u);
+                    std::vector<Instruction> alignedInsns;
+                    for (size_t skip = 0; skip < backMax && skip < 16u; ++skip) {
+                        const size_t winOff = i - backMax + skip;
+                        const size_t winLen = i - winOff;
+                        std::vector<Instruction> decoded = decoder->disassemble(
+                            p + winOff, winLen, secBaseVa + winOff, 24);
+                        if (!decoded.empty() &&
+                            decoded.back().address + decoded.back().length == leaVa) {
+                            alignedInsns = std::move(decoded);
+                            break;
+                        }
+                    }
+
+                    // Locate nearest preceding conditional Jcc within 12 instructions.
+                    size_t checked = 0;
+                    for (size_t idx = alignedInsns.size(); idx-- > 0 && checked < 12u; ++checked) {
+                        const auto& ins = alignedInsns[idx];
+                        uint64_t branchTarget = 0;
+                        if (!ins.isBranch || !TryGetDirectTarget(ins, branchTarget) || ins.length < 2) continue;
+                        if (ins.address < secBaseVa) continue;
+                        const size_t jOff = static_cast<size_t>(ins.address - secBaseVa);
+                        if (jOff + ins.length > limit) continue;
+
+                        const bool isShortJcc = (ins.length == 2 && p[jOff] >= 0x70u && p[jOff] <= 0x7Fu);
+                        const bool isNearJcc = (ins.length == 6 && p[jOff] == 0x0Fu &&
+                                                p[jOff + 1] >= 0x80u && p[jOff + 1] <= 0x8Fu);
+                        if (!isShortJcc && !isNearJcc) continue;
+
+                        std::vector<uint8_t> patchBytes;
+                        std::string actionDesc;
+                        if (branchTarget > leaVa) {
+                            // Branch skips past error string -> force unconditional JMP past error block.
+                            if (isShortJcc) {
+                                patchBytes = { 0xEBu, p[jOff + 1] };
+                                actionDesc = "Force unconditional short JMP past tamper-error block.";
+                            } else {
+                                const int64_t rel = static_cast<int64_t>(branchTarget) -
+                                                    static_cast<int64_t>(ins.address + 5);
+                                if (rel >= INT32_MIN && rel <= INT32_MAX) {
+                                    const uint32_t r32 = static_cast<uint32_t>(static_cast<int32_t>(rel));
+                                    patchBytes = {
+                                        0xE9u,
+                                        static_cast<uint8_t>(r32 & 0xFFu),
+                                        static_cast<uint8_t>((r32 >> 8) & 0xFFu),
+                                        static_cast<uint8_t>((r32 >> 16) & 0xFFu),
+                                        static_cast<uint8_t>((r32 >> 24) & 0xFFu),
+                                        0x90u
+                                    };
+                                    actionDesc = "Force unconditional near JMP past tamper-error block.";
+                                }
+                            }
+                        } else if (branchTarget >= ins.address + ins.length && branchTarget <= leaVa) {
+                            // Branch jumps into tamper error block -> NOP it out.
+                            patchBytes.assign(ins.length, 0x90u);
+                            actionDesc = "NOP conditional jump into tamper-error block.";
+                        }
+                        if (patchBytes.empty()) continue;
+                        if (!seenFindingVas.insert(ins.address).second) break;
+
+                        IntegritySanitizeFinding f;
+                        f.kind = IntegritySanitizeKind::TamperStringBranch;
+                        f.proven = false; // Candidate heuristic: requires explicit analyst opt-in!
+                        f.canAutoPatch = true;
+                        f.defaultSelected = false;
+                        f.va = ins.address;
+                        f.origBytes.assign(p + jOff, p + jOff + ins.length);
+                        f.sanitizedBytes = std::move(patchBytes);
+                        f.title = "Candidate tamper guard `" + ins.mnemonic + "` at " + hexVa(ins.address) +
+                                  " -> \"" + sit->second + "\"";
+                        f.detail = actionDesc + " Guard precedes LEA of tamper string at " + hexVa(leaVa) +
+                                   " (verify before applying).";
+                        report.findings.push_back(std::move(f));
+                        break;
+                    }
+                }
+                codeScanned += limit;
+                if (codeScanned >= kMaxScanBytes) break;
+            }
+        }
+    }
+
+    size_t provenCount = 0;
+    size_t candidateCount = 0;
+    size_t autoPatchCount = 0;
+    for (const auto& f : report.findings) {
+        if (f.proven) ++provenCount;
+        else ++candidateCount;
+        if (f.canAutoPatch) ++autoPatchCount;
+    }
+    if (report.findings.empty()) {
+        report.summary = "No PE integrity flags, imported CRC APIs, or unvirtualized tamper-string guards found.";
+    } else {
+        report.summary = "Found " + std::to_string(report.findings.size()) + " finding(s): " +
+                         std::to_string(provenCount) + " proven, " +
+                         std::to_string(candidateCount) + " candidate heuristic(s), " +
+                         std::to_string(autoPatchCount) + " code patch(es) ready to stage.";
+    }
+    return report;
+}
+
+std::vector<PeRepackPatchSpan> BuildInstructionAlignedPatchSpans(
+    const BinaryFile& binary,
+    std::span<const uint8_t> activeFileBytes,
+    std::span<const uint8_t> pristineFileBytes,
+    std::span<const VirtualPatchInputRange> patchRanges,
+    IDisassembler* decoder) {
+    std::vector<PeRepackPatchSpan> out;
+    if (!binary.loaded() || activeFileBytes.empty() || pristineFileBytes.empty() || patchRanges.empty())
+        return out;
+
+    const size_t commonFileSize = (std::min)(activeFileBytes.size(), pristineFileBytes.size());
+    const uint64_t imgBase = binary.imageBase();
+    const auto& sections = binary.sections();
+
+    struct SecInterval {
+        size_t secIdx = 0;
+        size_t startInSec = 0;
+        size_t endInSec = 0;
+    };
+    std::vector<SecInterval> intervals;
+    intervals.reserve(patchRanges.size());
+
+    for (const auto& pr : patchRanges) {
+        if (pr.length == 0 || pr.va < imgBase) continue;
+        const uint64_t rva = pr.va - imgBase;
+        for (size_t si = 0; si < sections.size(); ++si) {
+            const auto& sec = sections[si];
+            if (sec.rawSize == 0 || sec.rawOffset >= commonFileSize) continue;
+            const size_t secAvail = static_cast<size_t>(std::min<uint64_t>(
+                sec.rawSize, commonFileSize - sec.rawOffset));
+            if (rva < sec.virtualAddress || rva - sec.virtualAddress >= secAvail) continue;
+            const size_t startInSec = static_cast<size_t>(rva - sec.virtualAddress);
+            const size_t endInSec = std::min<size_t>(startInSec + pr.length, secAvail);
+            if (endInSec > startInSec)
+                intervals.push_back({ si, startInSec, endInSec });
+            break;
+        }
+    }
+    if (intervals.empty()) return out;
+
+    auto mergeIntervals = [](std::vector<SecInterval>& list) {
+        std::sort(list.begin(), list.end(), [](const SecInterval& a, const SecInterval& b) {
+            if (a.secIdx != b.secIdx) return a.secIdx < b.secIdx;
+            if (a.startInSec != b.startInSec) return a.startInSec < b.startInSec;
+            return a.endInSec < b.endInSec;
+        });
+        std::vector<SecInterval> merged;
+        merged.reserve(list.size());
+        for (const auto& iv : list) {
+            if (!merged.empty() && merged.back().secIdx == iv.secIdx &&
+                iv.startInSec <= merged.back().endInSec) {
+                merged.back().endInSec = (std::max)(merged.back().endInSec, iv.endInSec);
+            } else {
+                merged.push_back(iv);
+            }
+        }
+        list = std::move(merged);
+    };
+
+    mergeIntervals(intervals);
+
+    if (decoder) {
+        auto collectEnds = [&](const uint8_t* ptr, size_t maxBytes, uint64_t startVa) -> std::vector<size_t> {
+            std::vector<size_t> ends;
+            if (!ptr || maxBytes == 0) return ends;
+            const auto insns = decoder->disassemble(ptr, maxBytes, startVa, 32);
+            size_t cursor = 0;
+            for (const auto& ins : insns) {
+                if (ins.address != startVa + cursor || ins.length == 0 || ins.mnemonic == "invalid")
+                    break;
+                cursor += ins.length;
+                ends.push_back(cursor);
+            }
+            return ends;
+        };
+        auto containsVal = [](const std::vector<size_t>& v, size_t target) -> bool {
+            return std::binary_search(v.begin(), v.end(), target);
+        };
+
+        for (auto& iv : intervals) {
+            const auto& sec = sections[iv.secIdx];
+            if (!sec.executable) continue;
+            const size_t secAvail = static_cast<size_t>(std::min<uint64_t>(
+                sec.rawSize, commonFileSize - sec.rawOffset));
+            const uint8_t* pSec = pristineFileBytes.data() + static_cast<size_t>(sec.rawOffset);
+            const uint8_t* aSec = activeFileBytes.data() + static_cast<size_t>(sec.rawOffset);
+            const uint64_t secBaseVa = imgBase + sec.virtualAddress;
+
+            const size_t origLen = iv.endInSec - iv.startInSec;
+            const size_t probeLen = (std::min)(secAvail - iv.startInSec, origLen + 16u);
+            auto pEnds = collectEnds(pSec + iv.startInSec, probeLen, secBaseVa + iv.startInSec);
+            auto aEnds = collectEnds(aSec + iv.startInSec, probeLen, secBaseVa + iv.startInSec);
+
+            const bool alreadyExact = containsVal(pEnds, origLen) && containsVal(aEnds, origLen);
+            if (!alreadyExact) {
+                // Check if this span started mid-instruction (e.g. 1-byte Hex View edit inside a 6-byte Jcc).
+                const size_t maxBack = (std::min)(iv.startInSec, size_t{15});
+                for (size_t back = 1; back <= maxBack; ++back) {
+                    const size_t candStart = iv.startInSec - back;
+                    const size_t candMinLen = iv.endInSec - candStart;
+                    const size_t candProbe = (std::min)(secAvail - candStart, candMinLen + 16u);
+                    const auto cpEnds = collectEnds(pSec + candStart, candProbe, secBaseVa + candStart);
+                    if (cpEnds.empty() || cpEnds.front() <= back) continue;
+                    const auto caEnds = collectEnds(aSec + candStart, candProbe, secBaseVa + candStart);
+                    size_t sharedEnd = 0;
+                    for (size_t e : cpEnds) {
+                        if (e >= candMinLen && containsVal(caEnds, e)) {
+                            sharedEnd = e;
+                            break;
+                        }
+                    }
+                    if (sharedEnd > 0) {
+                        iv.startInSec = candStart;
+                        iv.endInSec = candStart + sharedEnd;
+                        pEnds = cpEnds;
+                        aEnds = caEnds;
+                        break;
+                    }
+                }
+
+                // Forward snap to the smallest synchronized instruction boundary >= current span length.
+                const size_t curLen = iv.endInSec - iv.startInSec;
+                size_t bestLen = 0;
+                for (size_t e : pEnds) {
+                    if (e >= curLen && containsVal(aEnds, e)) {
+                        bestLen = e;
+                        break;
+                    }
+                }
+                if (bestLen == 0) {
+                    for (size_t e : aEnds) {
+                        if (e >= curLen) { bestLen = e; break; }
+                    }
+                }
+                if (bestLen == 0) {
+                    for (size_t e : pEnds) {
+                        if (e >= curLen) { bestLen = e; break; }
+                    }
+                }
+                if (bestLen > curLen && iv.startInSec + bestLen <= secAvail)
+                    iv.endInSec = iv.startInSec + bestLen;
+            }
+        }
+        mergeIntervals(intervals);
+    }
+
+    out.reserve(intervals.size());
+    for (const auto& iv : intervals) {
+        const auto& sec = sections[iv.secIdx];
+        const size_t fileOff = static_cast<size_t>(sec.rawOffset) + iv.startInSec;
+        const size_t len = iv.endInSec - iv.startInSec;
+        if (len == 0 || fileOff + len > commonFileSize) continue;
+        const uint8_t* pPtr = pristineFileBytes.data() + fileOff;
+        const uint8_t* aPtr = activeFileBytes.data() + fileOff;
+        if (std::memcmp(pPtr, aPtr, len) == 0) continue; // reverted back to pristine bytes
+
+        PeRepackPatchSpan sp;
+        sp.rva = static_cast<uint32_t>(sec.virtualAddress + iv.startInSec);
+        sp.origBytes.assign(pPtr, pPtr + len);
+        sp.patchedBytes.assign(aPtr, aPtr + len);
+        out.push_back(std::move(sp));
+    }
+    return out;
+}
+
+} // namespace ds

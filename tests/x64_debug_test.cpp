@@ -2115,6 +2115,8 @@ int main() {
              : marker[0] == 'E' ? peerExitDebuggeeMain()
              : marker[0] == 'F' ? pauseSelectionDebuggeeMain()
              : marker[0] == 'G' ? directSyscallDebuggeeMain()
+             : marker[0] == 'H' ? stealthAttachDebuggeeMain()
+             : marker[0] == 'I' ? virtualPatchBurstDebuggeeMain()
                                 : debuggeeMain();
 
     std::setvbuf(stdout, nullptr, _IONBF, 0); // retain useful diagnostics if a live check stalls

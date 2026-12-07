@@ -66,6 +66,7 @@ struct CortexTab::AsyncState {
         std::shared_ptr<const CodeDataMap> codeData;
         std::shared_ptr<const XrefIndex> xrefs;
         std::shared_ptr<const CrackmeTriageReport> crackmeTriage;
+        std::string provenanceSummary;
     };
 
     struct Completion {
@@ -81,6 +82,8 @@ struct CortexTab::AsyncState {
         XrefIndex xref;
         CrackmeTriageReport crackmeTriage;
         BehaviorFactReport behaviorFacts;
+        StartupRequirementsReport startupRequirements;
+        std::string provenanceSummary;
         CortexReport report;
     };
 
@@ -885,6 +888,23 @@ void CortexTab::AsyncState::run(Request request) {
         if (stopIfCancelled()) return;
 
         setPhase(Phase::Report);
+        {
+            std::vector<StartupFunctionSpan> funcSpans;
+            funcSpans.reserve(out.funcs.size());
+            for (const auto& f : out.funcs) funcSpans.push_back({ f.address, f.size, f.name });
+            std::vector<StartupStringRef> strRefs;
+            strRefs.reserve(std::min<size_t>(out.strings.size(), 2048));
+            for (size_t i = 0; i < out.strings.size() && i < 2048; ++i)
+                strRefs.push_back({ out.strings[i].address, out.strings[i].text });
+            PackerReport workerPacker = DetectPacker(bin, {}, [this] { return cancelled(); });
+            if (!stopIfCancelled()) {
+                out.startupRequirements = AnalyzeStartupRequirements(
+                    bin, dis.get(), workerPacker, {}, funcSpans, strRefs);
+            }
+        }
+        out.provenanceSummary = request.provenanceSummary;
+        if (stopIfCancelled()) return;
+
         CortexInput input;
         input.bin = &bin;
         input.effectiveArchitecture = ArchName(request.key.decoder.arch);
@@ -895,6 +915,8 @@ void CortexTab::AsyncState::run(Request request) {
         input.funcInfo = &out.funcInfo;
         input.crackmeTriage = &out.crackmeTriage;
         input.behaviorFacts = &out.behaviorFacts;
+        input.startupRequirements = &out.startupRequirements;
+        input.provenanceSummary = out.provenanceSummary;
         out.report = BuildCortexReport(input);
         if (stopIfCancelled()) return;
         out.success = true;
@@ -917,6 +939,8 @@ CortexInput CortexTab::inputFor(AppContext& ctx) {
     in.funcInfo     = &funcInfo_;
     in.crackmeTriage = &crackmeTriage_;
     in.behaviorFacts = &behaviorFacts_;
+    in.startupRequirements = &startupRequirements_;
+    in.provenanceSummary = provenanceSummary_;
     return in;
 }
 
@@ -943,6 +967,14 @@ void CortexTab::analyze(AppContext& ctx) {
         request.functionOverrides = ctx.staticProject().functionOverrides;
         request.dataOverrides = ctx.staticProject().dataOverrides;
         request.types = ctx.staticProject().typeRegistry;
+        {
+            const auto& meta = ctx.staticRuntimeMetadata();
+            if (meta.unpackProvenance.present)
+                request.provenanceSummary = "Unpacked from " + meta.unpackProvenance.sourcePath + " (" + meta.unpackProvenance.method + ").";
+            else if (meta.repackProvenance.present)
+                request.provenanceSummary = "Repacked from " + meta.repackProvenance.parentUnpackedPath +
+                    " (" + std::to_string(meta.repackProvenance.appliedPatchBytes) + " patched byte(s)).";
+        }
         const auto& cache = ctx.staticAnalysisCache();
         const uint64_t decoder = AnalysisIsaSignature(request.key.decoder);
         const auto overrides = ctx.staticProject().analysisOverrides();
@@ -1041,6 +1073,8 @@ void CortexTab::pumpAnalysis(AppContext& ctx) {
     xref_ = std::move(completion.xref);
     crackmeTriage_ = std::move(completion.crackmeTriage);
     behaviorFacts_ = std::move(completion.behaviorFacts);
+    startupRequirements_ = std::move(completion.startupRequirements);
+    provenanceSummary_ = std::move(completion.provenanceSummary);
     rep_ = std::move(completion.report);
     analyzed_ = true;
     analyzedIdentity_ = completion.key.image;
@@ -1370,6 +1404,8 @@ void CortexTab::renderQuestions(AppContext& ctx) {
         struct Topic { const char* label; const char* question; };
         static constexpr Topic topics[] = {
             {"Overview", "what does it do?"},
+            {"Startup prerequisites", "what are the startup prerequisites?"},
+            {"Repack & provenance", "how do I repack and continue testing?"},
             {"Cryptography", "does it use crypto?"},
             {"Network APIs", "what network apis does it use?"},
             {"Authorization", "where is access accepted or denied?"},
@@ -1439,6 +1475,8 @@ void CortexTab::render(AppContext& ctx) {
         xref_.clear();
         crackmeTriage_ = {};
         behaviorFacts_ = {};
+        startupRequirements_ = {};
+        provenanceSummary_.clear();
         rep_ = {};
         analyzed_ = false;
         analyzedIdentity_ = {};

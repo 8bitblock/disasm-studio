@@ -98,6 +98,7 @@ private:
         uint64_t epoch = 0;
         std::string leftPath;
         std::string rightPath;
+        std::shared_ptr<const BinaryFile> rightMemoryImage;
         FileIdentity leftIdentity;
         FileIdentity rightIdentity;
         bool sectionAware = false;
@@ -131,6 +132,7 @@ private:
     BinaryFile           right_;
     std::string          selectedLeftPath_;
     std::string          selectedRightPath_;
+    std::shared_ptr<const BinaryFile> selectedRightMemoryImage_;
     FileIdentity         leftIdentity_;
     FileIdentity         rightIdentity_;
     std::vector<DiffRow> diffs_;

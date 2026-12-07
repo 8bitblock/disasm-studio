@@ -15,6 +15,7 @@
 
 #include "PeUnpack.h"
 #include "PeEntryRecovery.h"
+#include "PeRepack.h"
 
 #include <array>
 #include <cstddef>
@@ -178,6 +179,8 @@ struct StaticUnpackResult {
     PeEntryRecoveryResult entryRecovery;
     std::vector<StaticUnpackIssue> issues;
     std::string report;
+    PeRepackEmbeddedContext recoveredContext;
+    bool hasRecoveredContext = false;
 };
 
 using StaticUnpackCancelFn = std::function<bool()>;

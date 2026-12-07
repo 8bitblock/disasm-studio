@@ -282,6 +282,18 @@ void BinaryTechTab::render(AppContext& ctx) {
     ui::SameLineIfFits(100.0f * theme::UiScale());
     ui::StatePill(pending_ ? "RUNNING" : scanned_ ? "COMPLETE" : "IDLE",
                   pending_ ? theme::col::accent() : scanned_ ? theme::col::good() : theme::col::muted());
+    ui::SameLineIfFits(145.0f * theme::UiScale());
+    if (ImGui::SmallButton("Startup Prerequisites")) {
+        ctx.requestedStartupPrerequisites = true;
+        ctx.requestedTab = "Binary View";
+    }
+    const bool canRepackTech = !ctx.staticBinary().isMappedImage() &&
+        (ctx.staticBinary().format() == BinFormat::PE32 || ctx.staticBinary().format() == BinFormat::PE32Plus);
+    if (canRepackTech) {
+        ui::SameLineIfFits(175.0f * theme::UiScale());
+        if (ImGui::SmallButton("Repack & Continue Testing..."))
+            ctx.requestedRepackPopup = true;
+    }
     if (!status_.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, theme::col::warn());
         ImGui::TextWrapped("%s", status_.c_str());

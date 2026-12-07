@@ -1333,6 +1333,20 @@ static StaticUnpackResult staticUnpackUpx(const std::vector<uint8_t>& input,
            << upx.relocations << " relocation(s), " << upx.resourcesRestored << " uncompressed resource(s), exports "
            << (upx.exportsRebuilt ? "rebuilt" : "unchanged") << ", overlay " << upx.overlayBytes << " byte(s).";
     addIssue(result.issues, StaticUnpackSeverity::Info, "upx-restored", detail.str());
+    {
+        uint32_t sLen = 0, sAdler = 0;
+        size_t sOff = 0;
+        if (ProbeDsUpx1Stream(input, sLen, sAdler, sOff)) {
+            std::vector<uint8_t> dummyPe;
+            PeRepackEmbeddedContext embeddedCtx;
+            if (UnpackDsUpx1Stream(input, dummyPe, &embeddedCtx) && !embeddedCtx.empty()) {
+                result.recoveredContext = std::move(embeddedCtx);
+                result.hasRecoveredContext = true;
+                addIssue(result.issues, StaticUnpackSeverity::Info, "upx1-context-recovered",
+                         "Recovered embedded analyst context metadata (renames/comments/bookmarks/notes) from UPX1 container.");
+            }
+        }
+    }
     result.image = std::move(upx.image);
     publish(progress, StaticUnpackPhase::Complete, input.size(), input.size());
     result.report = buildReport(result);

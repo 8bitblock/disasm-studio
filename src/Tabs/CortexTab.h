@@ -6,6 +6,7 @@
 #include "../Core/AlgoScan.h"     // AlgoMatch
 #include "../Core/AnalysisJobs.h" // FuncResult, StrResult
 #include "../Core/CrackmeTriage.h"
+#include "../Core/StartupRequirements.h"
 #include "../Core/XrefIndex.h"
 
 #include <string>
@@ -56,6 +57,8 @@ private:
     XrefIndex                   xref_;
     CrackmeTriageReport         crackmeTriage_;
     BehaviorFactReport             behaviorFacts_;
+    StartupRequirementsReport   startupRequirements_;
+    std::string                 provenanceSummary_;
     CortexReport                rep_;
 
     bool     analyzed_     = false;

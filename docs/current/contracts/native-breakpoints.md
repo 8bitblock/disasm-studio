@@ -29,8 +29,8 @@ Use [native software breakpoint requests](#native-software-breakpoint-requests) 
   data-read faults, dynamically resolved `ntdll` SSNs, `DR0`–`DR3` promotion via `internalSyscallOwner`,
   hot-page speculative DR offloading/pruning, and conditional protection restoration on detach);
   `hideBeingDebugged` clears `PEB.BeingDebugged` (`+ WOW64 PEB32`) before TLS callbacks on Launch and at
-  initial break on Attach while temporarily restoring `1` around `DebugBreakProcess` (`DbgUiRemoteBreakin`)
-  wakes so `Pause` and `Detach` keep working; `hardwareEntryBreakpoint` arms an internal `DR0`–`DR3` execute
+  initial break on Attach while redirecting x64 `DbgUiRemoteBreakin` wakes straight to `DbgBreakPoint`
+  (retaining temporary `1` only for WOW64/fallback) and skipping `DR7` on `ThreadHideFromDebugger` threads; `hardwareEntryBreakpoint` arms an internal `DR0`–`DR3` execute
   trap (`internalEntryOwner`); and `neutralizeInvalidHandleClose` continues first-chance `0xC0000008`
   (`STATUS_INVALID_HANDLE`) probes with `DBG_CONTINUE`. User-mode concealment never claims kernel-driver
   anti-cheat bypass.
