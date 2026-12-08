@@ -206,7 +206,7 @@ BOOL safeSymFromName(HANDLE process, PCSTR name, PSYMBOL_INFO symbol) noexcept {
 
 bool isOnDiskBinarySafeForDbgHelp(const std::string& path) noexcept {
     try {
-        const std::filesystem::path fsPath = std::filesystem::u8path(path);
+        const std::filesystem::path fsPath = std::filesystem::path(reinterpret_cast<const char8_t*>(path.data()), reinterpret_cast<const char8_t*>(path.data() + path.size()));
         HANDLE file = CreateFileW(
             fsPath.c_str(), GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,

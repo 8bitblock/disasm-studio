@@ -216,7 +216,7 @@ void ProjectsTab::render(AppContext& ctx) {
             }
             const float nameRight = rowPos.x + ImGui::GetContentRegionAvail().x;
             ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), rowPos,
-                ImVec2(nameRight, rowPos.y + ImGui::GetTextLineHeight()), nameRight, nameRight,
+                ImVec2(nameRight, rowPos.y + ImGui::GetTextLineHeight()), nameRight,
                 rowLabel.c_str(), rowLabel.c_str() + rowLabel.size(), nullptr);
             if (active) ImGui::PopStyleColor();
             const bool rowHovered = ImGui::IsItemHovered();

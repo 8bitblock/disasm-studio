@@ -367,7 +367,7 @@ void BinaryViewTab::renderWorkflowContext(AppContext& ctx, bool compactMenu) {
     if (contextRight > contextLeft) {
         ImGui::PushStyleColor(ImGuiCol_Text, theme::col::secondaryText());
         ImGui::RenderTextEllipsis(draw, ImVec2(contextLeft, textOrigin.y),
-            ImVec2(contextRight, textOrigin.y + lineHeight), contextRight, contextRight,
+            ImVec2(contextRight, textOrigin.y + lineHeight), contextRight,
             detail.c_str(), detail.c_str() + detail.size(), nullptr);
         ImGui::PopStyleColor();
     }

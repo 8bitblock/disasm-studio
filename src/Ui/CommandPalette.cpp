@@ -422,7 +422,7 @@ void CommandPalette::render(AppContext& ctx) {
             bool rowHovered = ImGui::IsItemHovered();
             const float textRight = rowAt.x + ImGui::GetContentRegionAvail().x;
             ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), rowAt,
-                ImVec2(textRight, rowAt.y + ImGui::GetTextLineHeight()), textRight, textRight,
+                ImVec2(textRight, rowAt.y + ImGui::GetTextLineHeight()), textRight,
                 row.c_str(), row.c_str() + row.size(), nullptr);
             if (i == sel_) {
                 ImGui::PopStyleColor();
@@ -434,7 +434,7 @@ void CommandPalette::render(AppContext& ctx) {
                     rowAt.y + ImGui::GetTextLineHeight() + 3.0f * s);
                 ImGui::PushStyleColor(ImGuiCol_Text, theme::col::muted());
                 ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), detailAt,
-                    ImVec2(textRight, detailAt.y + ImGui::GetTextLineHeight()), textRight, textRight,
+                    ImVec2(textRight, detailAt.y + ImGui::GetTextLineHeight()), textRight,
                     detail, detail + std::strlen(detail), nullptr);
                 ImGui::PopStyleColor();
             }

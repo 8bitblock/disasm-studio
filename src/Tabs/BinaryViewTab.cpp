@@ -254,21 +254,21 @@ static void renderRepresentationContext(const std::string& title,
     ImGui::PushStyleColor(ImGuiCol_Text, titleColor);
     if (titleRight > origin.x + pad)
         ImGui::RenderTextEllipsis(draw, ImVec2(origin.x + pad, textY),
-            ImVec2(titleRight, textY + ImGui::GetTextLineHeight()), titleRight, titleRight,
+            ImVec2(titleRight, textY + ImGui::GetTextLineHeight()), titleRight,
             title.c_str(), title.c_str() + title.size(), nullptr);
     ImGui::PopStyleColor();
     const float detailX = origin.x + pad + titleWidth + gap;
     if (!detail.empty() && titleRight - detailX > 45.0f * scale) {
         ImGui::PushStyleColor(ImGuiCol_Text, theme::col::secondaryText());
         ImGui::RenderTextEllipsis(draw, ImVec2(detailX, textY),
-            ImVec2(titleRight, textY + ImGui::GetTextLineHeight()), titleRight, titleRight,
+            ImVec2(titleRight, textY + ImGui::GetTextLineHeight()), titleRight,
             detail.c_str(), detail.c_str() + detail.size(), nullptr);
         ImGui::PopStyleColor();
     }
     ImGui::PushStyleColor(ImGuiCol_Text, theme::col::linkText());
     if (right > locationX)
         ImGui::RenderTextEllipsis(draw, ImVec2(locationX, textY),
-            ImVec2(right, textY + ImGui::GetTextLineHeight()), right, right,
+            ImVec2(right, textY + ImGui::GetTextLineHeight()), right,
             location, nullptr, nullptr);
     ImGui::PopStyleColor();
     draw->PopClipRect();
@@ -3035,7 +3035,7 @@ void BinaryViewTab::renderAnnotationsTab(AppContext& ctx) {
             ImGui::Dummy(noteSize);
             ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), noteAt,
                 ImVec2(noteAt.x + noteSize.x, noteAt.y + noteSize.y),
-                noteAt.x + noteSize.x, noteAt.x + noteSize.x,
+                noteAt.x + noteSize.x,
                 n.text.c_str(), n.text.c_str() + n.text.size(), nullptr);
             ui::ItemTooltip(n.text.c_str());
             ImGui::TableSetColumnIndex(3); ImGui::TextDisabled("%.2f", n.confidence);
@@ -26283,7 +26283,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                 // outcome remains available even after its toast disappears.
                 ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), at,
                     ImVec2(at.x + width, at.y + ImGui::GetTextLineHeight()),
-                    at.x + width, at.x + width, status.c_str(), nullptr, nullptr);
+                    at.x + width, status.c_str(), nullptr, nullptr);
                 ImGui::Dummy(ImVec2(width, ImGui::GetTextLineHeight()));
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", status.c_str());
             }

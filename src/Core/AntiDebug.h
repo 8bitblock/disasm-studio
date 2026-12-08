@@ -200,6 +200,7 @@ public:
     std::optional<PendingAntiDebugRearm> take(uint32_t tid) noexcept;
     std::optional<PendingAntiDebugRearm> takeOwner(uint64_t ownerImageBase) noexcept;
     std::optional<PendingAntiDebugRearm> takeAny() noexcept;
+    bool empty() const noexcept { return pending_.empty(); }
     size_t size() const { return pending_.size(); }
 
 private:
@@ -291,6 +292,7 @@ public:
     std::optional<PendingNxPageRearm> take(uint32_t tid) noexcept;
     std::optional<PendingNxPageRearm> takeOwner(uint64_t ownerImageBase) noexcept;
     std::optional<PendingNxPageRearm> takeAny() noexcept;
+    bool empty() const noexcept { return pending_.empty(); }
     size_t size() const { return pending_.size(); }
     void clear() { pending_.clear(); }
 

@@ -30,6 +30,15 @@ struct ProcessMemoryIdentity {
     constexpr bool valid() const {
         return pid != 0 && creationTime100ns != 0 && generation != 0;
     }
+
+    constexpr bool operator==(const ProcessMemoryIdentity& other) const noexcept {
+        return pid == other.pid &&
+               creationTime100ns == other.creationTime100ns &&
+               generation == other.generation;
+    }
+    constexpr bool operator!=(const ProcessMemoryIdentity& other) const noexcept {
+        return !(*this == other);
+    }
 };
 
 inline constexpr bool ProcessMemoryIdentityMatches(ProcessMemoryIdentity current,
