@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <map>
@@ -863,16 +864,29 @@ struct ConstEval {
         p = save;
         return false;
     }
+    int depth = 0;
+    static constexpr int kMaxConstEvalDepth = 128;
+
     uint64_t prim() {
+        if (depth >= kMaxConstEvalDepth) { ok = false; return 0; }
         ws();
         for (uint16_t castWidth : { uint16_t{8}, uint16_t{16}, uint16_t{32}, uint16_t{64} }) {
             const std::string cast = "(uint" + std::to_string(castWidth) + "_t)";
             if (static_cast<size_t>(e - p) >= cast.size() && std::string(p, cast.size()) == cast) {
                 p += cast.size();
-                return unary() & bitMask(castWidth);
+                ++depth;
+                const uint64_t v = unary() & bitMask(castWidth);
+                --depth;
+                return v;
             }
         }
-        if (eat('(')) { uint64_t v = expr(); if (!eat(')')) ok = false; return v; }
+        if (eat('(')) {
+            ++depth;
+            uint64_t v = expr();
+            --depth;
+            if (!eat(')')) ok = false;
+            return v;
+        }
         if (p < e && (std::isdigit((unsigned char)*p))) {
             char* endp = nullptr;
             errno = 0;
@@ -884,13 +898,16 @@ struct ConstEval {
         ok = false; return 0;
     }
     uint64_t unary() {
+        if (depth >= kMaxConstEvalDepth) { ok = false; return 0; }
         ws();
-        if (eat('-')) return (uint64_t{0} - unary()) & mask;
-        if (eat('~')) return (~unary()) & mask;
+        if (eat('-')) { ++depth; const uint64_t v = (uint64_t{0} - unary()) & mask; --depth; return v; }
+        if (eat('~')) { ++depth; const uint64_t v = (~unary()) & mask; --depth; return v; }
         uint16_t castBits = 0;
         bool castSigned = false;
         if (integerCast(castBits, castSigned)) {
+            ++depth;
             uint64_t value = unary();
+            --depth;
             const uint64_t castMask = bitMask(castBits);
             value &= castMask;
             if (castSigned && castBits < 64 &&
@@ -3473,7 +3490,8 @@ struct Analyzer {
     // data-flow transfer function during the reaching-definitions fixpoint) and the
     // resulting exit environment is written to *outEnv; name/width/ptr bookkeeping is
     // idempotent so it is safe to run in either mode.
-    void liftBlock(int bi, const Env& inEnv = {}, bool dry = false, Env* outEnv = nullptr) {
+    void liftBlock(int bi) { liftBlock(bi, Env{}, false, nullptr); }
+    void liftBlock(int bi, const Env& inEnv, bool dry = false, Env* outEnv = nullptr) {
         const BasicBlock& b = g.blocks[bi];
         std::vector<Stmt> scratch;
         std::vector<Stmt>& out = dry ? scratch : blockStmts_[bi];

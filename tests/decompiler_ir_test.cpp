@@ -1044,6 +1044,48 @@ static void testRegisterConditionalMove() {
     CHECK(!IsX86RegisterConditionalMove(typed(0,"cmovz",{reg("rax",64,OperandAccess::Write),mem("rcx",64,OperandAccess::Read)}),Arch::X64));
 }
 
+static void testDeepReverseTopologicalAndCyclicIr() {
+    // Blocks sorted by VA where block 0 jumps to the highest VA and control
+    // chains backward with diamond predecessors plus a back-edge loop.
+    // Exercises iterative entryValue/exitValue resolution without recursion.
+    ControlFlowGraph cfg;
+    constexpr size_t kBlocks = 2500;
+    cfg.blocks.resize(kBlocks);
+    for (size_t i = 0; i < kBlocks; ++i) {
+        BasicBlock& bb = cfg.blocks[i];
+        bb.start = 0x140001000ULL + i * 8;
+        bb.end = bb.start + 5;
+        Instruction insn;
+        insn.address = bb.start;
+        insn.length = 5;
+        if (i == 0) {
+            insn.mnemonic = "jmp";
+            insn.isBranch = true;
+            insn.branchTarget = 0x140001000ULL + (kBlocks - 1) * 8;
+            insn.branchTargetValid = true;
+            bb.isUncond = true;
+            bb.succ.push_back(kBlocks - 1);
+        } else if (i > 1) {
+            insn.mnemonic = "jne";
+            insn.isBranch = true;
+            insn.branchTarget = 0x140001000ULL + (i - 1) * 8;
+            insn.branchTargetValid = true;
+            bb.succ.push_back(i - 1);
+            if (i > 2) bb.succ.push_back(i - 2);
+        } else {
+            insn = typed(bb.start, "mov",
+                         {reg("rax", 64, OperandAccess::Write),
+                          reg("rbx", 64, OperandAccess::Read)});
+            bb.succ.push_back(3); // cyclic back-edge
+        }
+        bb.insns.push_back(std::move(insn));
+    }
+    const DecompileIRFunction ir = BuildNormalizedDecompilerIR(cfg);
+    CHECK(ir.blocks.size() == kBlocks);
+    CHECK(!ir.blocks[1].operations.empty());
+    CHECK(binding(ir.blocks[1].operations[0], "rbx", false) != nullptr);
+}
+
 int main() {
     testRegisterConditionalMove();
     testExplicitMultiply();
@@ -1058,6 +1100,7 @@ int main() {
     testGuidanceRetainedSize();
     testExactTypeFieldNames();
     testX86StackPrototypeNames();
+    testDeepReverseTopologicalAndCyclicIr();
     if (g_fail) {
         std::printf("\n%d CHECK(s) FAILED\n", g_fail);
         return 1;

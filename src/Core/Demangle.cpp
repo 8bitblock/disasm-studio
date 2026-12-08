@@ -1121,6 +1121,20 @@ private:
     size_t depth_ = 0;
 };
 
+static DWORD safeUnDecorateSymbolName(const char* name, char* output,
+                                      DWORD maxStringLength, DWORD flags) noexcept {
+#ifdef _MSC_VER
+    __try {
+        return ::UnDecorateSymbolName(name, output, maxStringLength, flags);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (output && maxStringLength) output[0] = '\0';
+        return 0;
+    }
+#else
+    return ::UnDecorateSymbolName(name, output, maxStringLength, flags);
+#endif
+}
+
 static DemangleResult demangleMicrosoft(std::string_view raw) {
     DemangleResult r;
     r.text.assign(raw);
@@ -1145,9 +1159,9 @@ static DemangleResult demangleMicrosoft(std::string_view raw) {
     DWORD n = 0, labelN = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(DbgHelpMutex());
-        n = ::UnDecorateSymbolName(decorated.c_str(), buffer.data(), (DWORD)buffer.size(), flags);
-        labelN = ::UnDecorateSymbolName(decorated.c_str(), labelBuffer.data(),
-                                        (DWORD)labelBuffer.size(), UNDNAME_NAME_ONLY);
+        n = safeUnDecorateSymbolName(decorated.c_str(), buffer.data(), (DWORD)buffer.size(), flags);
+        labelN = safeUnDecorateSymbolName(decorated.c_str(), labelBuffer.data(),
+                                          (DWORD)labelBuffer.size(), UNDNAME_NAME_ONLY);
     }
     if (!n || n >= buffer.size()) return r;
     std::string text(buffer.data(), n);

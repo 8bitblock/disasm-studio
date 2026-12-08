@@ -21,4 +21,15 @@ ParsedBinaryImage ParseMachOImage(const std::vector<uint8_t>& bytes);
 ParsedBinaryImage ParseJvmImage(const std::vector<uint8_t>& bytes);
 ParsedBinaryImage ParseGmlImage(const std::vector<uint8_t>& bytes, const std::function<bool()>& cancelled = {});
 
+// Bounded preflight check before handing an on-disk PE file to DbgHelp's
+// SymLoadModuleEx(..., size=0). Unpacked/repacked PEs frequently retain stale
+// IMAGE_DIRECTORY_ENTRY_DEBUG PointerToRawData offsets, broken COFF symbol/string
+// table pointers, or out-of-bounds export/.pdata tables that cause dbghelp.dll
+// to raise unhandled Win32 SEH faults during deferred symbol loads.
+// Non-PE files return true so non-PE inputs follow normal loader rejection.
+bool IsPeSafeForDbgHelp(
+    uint64_t fileSize,
+    const std::function<bool(uint64_t offset, void* dst, size_t len)>& readBytes);
+bool IsPeSafeForDbgHelp(const uint8_t* data, size_t size);
+
 } // namespace ds

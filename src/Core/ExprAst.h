@@ -45,6 +45,8 @@ struct Expr {
     uint64_t             val  = 0;   // Const value / Var id / Extract low bit
     std::vector<ExprRef> kids;
 
+    ~Expr();
+
     bool isConst() const { return op == ExprOp::Const; }
     bool isVar()   const { return op == ExprOp::Var; }
 };

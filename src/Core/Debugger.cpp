@@ -6165,7 +6165,7 @@ bool Debugger::completePendingNtQueryObjectFilter(uint32_t tid) {
 }
 
 void Debugger::writeAntiDebugDiagnosticLog(const char* phase, uint32_t excCode, uint64_t excVa) {
-    if (!activeAntiDebugPolicy_.enabled()) return;
+    if (!activeAntiDebugPolicy_.enabled() || stealthMode_.load(std::memory_order_acquire)) return;
     wchar_t exePath[MAX_PATH]{};
     const DWORD n = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (!n || n >= MAX_PATH) return;

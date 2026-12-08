@@ -1914,10 +1914,88 @@ void RecordDirectSyscallEvent(AntiDebugSessionStats& stats,
     stats.recentDirectSyscalls.push_back(std::move(event));
 }
 
+uint64_t ComputeStealthHostSeed(std::string_view executablePathUtf8) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : executablePathUtf8) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+        if (c == '/') c = '\\';
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ull;
+    }
+    return h ? h : 0x9E3779B97F4A7C15ull;
+}
+
+std::string BuildStealthHostExecutableName(uint64_t seed) noexcept {
+    // Mix the 64-bit seed down to a deterministic 32-bit suffix so repeated
+    // launches from the same install reuse one neutral %TEMP% host filename.
+    uint64_t z = (seed ? seed : 0x9E3779B97F4A7C15ull) + 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= (z >> 31);
+    const uint32_t tag = static_cast<uint32_t>(z ^ (z >> 32));
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string name = "WinWorkspaceHost_";
+    name.reserve(name.size() + 8 + 4);
+    for (int shift = 28; shift >= 0; shift -= 4)
+        name.push_back(kHex[(tag >> shift) & 0xFu]);
+    name += ".exe";
+    return name;
+}
+
+std::string BuildStealthWindowTitle(uint64_t /*seed*/) noexcept {
+    return "Workspace Host";
+}
+
+bool ContainsDebuggerSignatureToken(std::string_view text) noexcept {
+    if (text.empty()) return false;
+    std::string lower;
+    lower.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+        lower.push_back(static_cast<char>(c));
+    }
+    static constexpr std::string_view kTokens[] = {
+        "disasm",
+        "x64dbg",
+        "x32dbg",
+        "ollydbg",
+        "windbg",
+        "ida64",
+        "ida.exe",
+        "cheatengine",
+        "processhacker",
+        "ghidra",
+        "radare",
+        "cutter",
+    };
+    for (std::string_view tok : kTokens) {
+        if (lower.find(tok) != std::string::npos) return true;
+    }
+    return false;
+}
+
+bool IsObfuscatedStealthProcessName(std::string_view exePathOrLeaf) noexcept {
+    const size_t slash = exePathOrLeaf.find_last_of("/\\");
+    const std::string_view leaf =
+        slash == std::string_view::npos ? exePathOrLeaf : exePathOrLeaf.substr(slash + 1);
+    if (leaf.empty()) return false;
+    if (ContainsDebuggerSignatureToken(leaf)) return false;
+    std::string lower;
+    lower.reserve(leaf.size());
+    for (unsigned char c : leaf) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+        lower.push_back(static_cast<char>(c));
+    }
+    if (lower.find("debug") != std::string::npos || lower.find("dbg") != std::string::npos)
+        return false;
+    return true;
+}
+
 std::vector<StaticAntiDebugFinding> ScanStaticAntiDebugFindings(
     const BinaryFile& binary,
     const AntiDebugPolicy& policy,
-    size_t maxFindings) {
+    size_t maxFindings,
+    bool stealthModeActive) {
 
     std::vector<StaticAntiDebugFinding> out;
     if (!binary.loaded() || !maxFindings) return out;
@@ -1958,7 +2036,7 @@ std::vector<StaticAntiDebugFinding> ScanStaticAntiDebugFindings(
                              (!policy.preserveCodeIntegrity || policy.usesDirectSyscallMediation());
             push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
                    im.name, "System Query",
-                   "May query SystemKernelDebuggerInformation (class 35).",
+                   "May query SystemKernelDebuggerInformation (class 35) or enumerate running processes.",
                    cov,
                    cov ? "Concealed by kernel-debugger query mediation."
                        : "Enable 'Hide kernel-debugger system query'." });
@@ -2002,15 +2080,55 @@ std::vector<StaticAntiDebugFinding> ScanStaticAntiDebugFindings(
                    "OutputDebugString can be used as a legacy debugger-presence probe.",
                    false,
                    "Observed via debugger event loop; no automatic suppression." });
+        } else if (ln == "createtoolhelp32snapshot" || ln == "process32first" ||
+                   ln == "process32firstw" || ln == "process32next" || ln == "process32nextw" ||
+                   ln == "enumprocesses" || ln == "k32enumprocesses" ||
+                   ln == "queryfullprocessimagenamea" || ln == "queryfullprocessimagenamew" ||
+                   ln == "getmodulebasenamea" || ln == "getmodulebasenamew" ||
+                   ln == "k32getmodulebasenamea" || ln == "k32getmodulebasenamew" ||
+                   ln == "getprocessimagefilenamea" || ln == "getprocessimagefilenamew") {
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "Process Scan",
+                   "Enumerates running process image names to detect active disassemblers or debuggers.",
+                   stealthModeActive,
+                   stealthModeActive
+                       ? "Concealed by Stealth Mode process-name obfuscation (neutral host .exe)."
+                       : "Enable 'Stealth Mode' in Settings to obfuscate process naming during analysis." });
+        } else if (ln == "findwindowa" || ln == "findwindoww" ||
+                   ln == "findwindowexa" || ln == "findwindowexw" ||
+                   ln == "enumwindows" || ln == "getwindowtexta" || ln == "getwindowtextw" ||
+                   ln == "getclassnamea" || ln == "getclassnamew") {
+            push({ im.addressKnown ? im.iatVA : 0, im.addressKnown,
+                   im.name, "Window Scan",
+                   "Scans top-level window classes or titles for known debugger/disassembler UI signatures.",
+                   stealthModeActive,
+                   stealthModeActive
+                       ? "Concealed by Stealth Mode neutral window identity & suppressed UI branding."
+                       : "Enable 'Stealth Mode' in Settings to hide debugger window titles and UI signatures." });
         }
     }
 
-    // 2. Bounded scan of executable sections for PEB reads, RDTSC/RDTSCP, and direct 0F 05 syscalls.
+    // 2. Bounded scan of sections for PEB reads, RDTSC/RDTSCP, direct 0F 05 syscalls,
+    //    and embedded ASCII / UTF-16LE debugger signature strings.
+    struct SignaturePattern {
+        std::string_view lowerToken;
+        const char* label;
+    };
+    static constexpr SignaturePattern kDebuggerSignatures[] = {
+        { "disasmstudio",  "\"DisasmStudio\" signature" },
+        { "x64dbg",        "\"x64dbg\" signature" },
+        { "x32dbg",        "\"x32dbg\" signature" },
+        { "ollydbg",       "\"OllyDbg\" signature" },
+        { "windbg",        "\"WinDbg\" signature" },
+        { "ida64.exe",     "\"ida64.exe\" signature" },
+        { "cheatengine",   "\"CheatEngine\" signature" },
+        { "processhacker", "\"ProcessHacker\" signature" },
+    };
+
     constexpr size_t kMaxBytesPerSection = 2u * 1024u * 1024u;
-    size_t pebHits = 0, rdtscHits = 0;
+    size_t pebHits = 0, rdtscHits = 0, sigHits = 0;
     for (const auto& sec : binary.sections()) {
         if (out.size() >= maxFindings) break;
-        if (!sec.executable) continue;
         size_t avail = 0;
         const uint64_t secVa = binary.imageBase() + sec.virtualAddress;
         const uint8_t* ptr = binary.ptrFromVA(secVa, avail);
@@ -2018,7 +2136,8 @@ std::vector<StaticAntiDebugFinding> ScanStaticAntiDebugFindings(
         const size_t scanLen = std::min(avail, kMaxBytesPerSection);
         // Skip high-entropy (>= 7.2) encrypted/packed sections so 80+ MB protector
         // sections neither stall dialog opening nor emit random-byte 0F 05 / 0F 31 hits.
-        if (scanLen >= 4096 && sec.name != ".text" && sec.name != "CODE") {
+        if (scanLen >= 4096 && sec.name != ".text" && sec.name != "CODE" &&
+            sec.name != ".rdata" && sec.name != ".data") {
             const size_t sampleLen = std::min<size_t>(scanLen, 65536u);
             std::array<uint32_t, 256> freq{};
             for (size_t k = 0; k < sampleLen; ++k) ++freq[ptr[k]];
@@ -2031,6 +2150,72 @@ std::vector<StaticAntiDebugFinding> ScanStaticAntiDebugFindings(
             }
             if (entropy >= 7.2) continue;
         }
+
+        if (sigHits < 16 && out.size() < maxFindings) {
+            for (size_t i = 0; i + 6 <= scanLen && sigHits < 16 && out.size() < maxFindings; ++i) {
+                unsigned char c0 = ptr[i];
+                if (c0 >= 'A' && c0 <= 'Z') c0 = static_cast<unsigned char>(c0 + ('a' - 'A'));
+                if (c0 != 'd' && c0 != 'x' && c0 != 'o' && c0 != 'w' &&
+                    c0 != 'i' && c0 != 'c' && c0 != 'p') {
+                    continue;
+                }
+                for (const auto& pat : kDebuggerSignatures) {
+                    const size_t n = pat.lowerToken.size();
+                    if (c0 != static_cast<unsigned char>(pat.lowerToken[0])) continue;
+                    // Check ASCII match
+                    if (i + n <= scanLen) {
+                        bool matchAscii = true;
+                        for (size_t k = 1; k < n; ++k) {
+                            unsigned char ck = ptr[i + k];
+                            if (ck >= 'A' && ck <= 'Z') ck = static_cast<unsigned char>(ck + ('a' - 'A'));
+                            if (ck != static_cast<unsigned char>(pat.lowerToken[k])) {
+                                matchAscii = false;
+                                break;
+                            }
+                        }
+                        if (matchAscii) {
+                            ++sigHits;
+                            push({ secVa + i, true,
+                                   std::string(pat.label) + " (ASCII)", "Debugger Signature",
+                                   "Embedded debugger/disassembler process or window signature literal scanned by anti-analysis checks.",
+                                   stealthModeActive,
+                                   stealthModeActive
+                                       ? "Concealed by Stealth Mode process-name obfuscation and signature suppression."
+                                       : "Enable 'Stealth Mode' in Settings to obfuscate process naming and hide debugger signatures." });
+                            i += n - 1;
+                            break;
+                        }
+                    }
+                    // Check UTF-16LE match
+                    if (i + n * 2 <= scanLen && ptr[i + 1] == 0u) {
+                        bool matchWide = true;
+                        for (size_t k = 1; k < n; ++k) {
+                            if (ptr[i + k * 2 + 1] != 0u) { matchWide = false; break; }
+                            unsigned char ck = ptr[i + k * 2];
+                            if (ck >= 'A' && ck <= 'Z') ck = static_cast<unsigned char>(ck + ('a' - 'A'));
+                            if (ck != static_cast<unsigned char>(pat.lowerToken[k])) {
+                                matchWide = false;
+                                break;
+                            }
+                        }
+                        if (matchWide) {
+                            ++sigHits;
+                            push({ secVa + i, true,
+                                   std::string(pat.label) + " (UTF-16)", "Debugger Signature",
+                                   "Embedded wide-character debugger/disassembler process or window signature literal.",
+                                   stealthModeActive,
+                                   stealthModeActive
+                                       ? "Concealed by Stealth Mode process-name obfuscation and signature suppression."
+                                       : "Enable 'Stealth Mode' in Settings to obfuscate process naming and hide debugger signatures." });
+                            i += n * 2 - 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!sec.executable) continue;
 
         for (size_t i = 0; i + 2 <= scanLen && out.size() < maxFindings; ++i) {
             // x64 PEB read: 65 48 8B .. 60 (e.g. mov rax, gs:[0x60])
@@ -2112,3 +2297,4 @@ std::vector<StaticAntiDebugFinding> ScanStaticAntiDebugFindings(
 }
 
 } // namespace ds
+

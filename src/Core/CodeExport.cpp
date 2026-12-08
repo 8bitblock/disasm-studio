@@ -346,7 +346,7 @@ CodeExportResult GenerateAssembly(const CodeExportRequest& req, IDisassembler& d
     uint64_t total = 0;
     for (const auto& r : ranges) total += r.size;
     const unsigned aw = req.binary->is64Bit() ? 16u : 8u;
-    w.line("; DisasmStudio assembly export");
+    w.line(req.hideToolSignatures ? "; Assembly export" : "; DisasmStudio assembly export");
     w.line("; Source: " + OneLine(req.sourceName.empty() ? req.binary->path() : req.sourceName));
     w.line("; Architecture: " + std::string(ArchName(req.arch)));
     w.line("; Decoder: " + std::string(dis.engineName()));
@@ -1485,7 +1485,9 @@ const std::unordered_set<std::string>& NonVariables() {
 }
 
 void EmitPreamble(Writer& w, const CodeExportRequest& req) {
-    w.line("/* DisasmStudio self-contained compilable C export.");
+    w.line(req.hideToolSignatures
+               ? "/* Self-contained compilable C export."
+               : "/* DisasmStudio self-contained compilable C export.");
     w.line(" * Source: " + BlockComment(req.sourceName.empty() ? req.binary->path() : req.sourceName));
     w.line(" * Architecture: " + std::string(ArchName(req.arch)));
     w.line(" * This is a best-effort semantic translation; DS_UNMODELED marks instructions");
@@ -1561,8 +1563,12 @@ CodeExportResult GenerateC(const CodeExportRequest& req, IDisassembler& dis,
     if (req.cStyle == CodeExportCStyle::Readable ||
         req.cStyle == CodeExportCStyle::Python) {
         const bool python = req.cStyle == CodeExportCStyle::Python;
-        w.line(python ? "# DisasmStudio readable Python-style pseudocode export."
-                      : "/* DisasmStudio readable pseudo-C export.");
+        w.line(python ? (req.hideToolSignatures
+                             ? "# Readable Python-style pseudocode export."
+                             : "# DisasmStudio readable Python-style pseudocode export.")
+                      : (req.hideToolSignatures
+                             ? "/* Readable pseudo-C export."
+                             : "/* DisasmStudio readable pseudo-C export."));
         if (python) {
             w.line("# Source: " + OneLine(req.sourceName.empty() ? req.binary->path() : req.sourceName));
             w.line("# Architecture: " + std::string(ArchName(req.arch)));

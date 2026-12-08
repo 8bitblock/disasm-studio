@@ -479,7 +479,7 @@ static std::string investigationHex(uint64_t value) {
     return buffer;
 }
 
-static void bumpInvestigationSerial(uint64_t& serial) {
+static void bumpInvestigationSerial(uint64_t& serial) noexcept {
     ++serial;
     if (!serial) ++serial;
 }
@@ -1197,15 +1197,92 @@ static std::string formatLivePatternStatus(const LiveScanResult& result,
 // immediate), used for inline string comments and xref matching. 0 = none.
 // Definition lives in DataRef.h so it can be unit-tested in isolation.
 
-// If `buf` begins with a printable ASCII or UTF-16LE run (>= 3 chars), return it.
+// If `buf` begins with a printable ASCII or UTF-16LE run (>= 3 printable chars,
+// permitting embedded \t / \r / \n escaped inline), return a single-line preview.
 static std::string resolveString(const uint8_t* buf, size_t n) {
+    auto appendEscaped = [](std::string& out, uint8_t ch) {
+        if (ch == '\n') out += "\\n";
+        else if (ch == '\r') out += "\\r";
+        else if (ch == '\t') out += "\\t";
+        else out.push_back(static_cast<char>(ch));
+    };
+    auto isAllowedChar = [](uint8_t ch) {
+        return (ch >= 32 && ch < 127) || ch == '\t' || ch == '\n' || ch == '\r';
+    };
+
     size_t a = 0;
-    while (a < n && buf[a] >= 32 && buf[a] < 127) ++a;
-    if (a >= 3 && (a == n || buf[a] == 0)) return std::string((const char*)buf, a);
+    size_t aPrintable = 0;
+    while (a < n && isAllowedChar(buf[a])) {
+        if (buf[a] >= 32 && buf[a] < 127) ++aPrintable;
+        ++a;
+    }
+    if (aPrintable >= 3 && (a == n || buf[a] == 0)) {
+        std::string s;
+        s.reserve(a + 4);
+        for (size_t k = 0; k < a; ++k) appendEscaped(s, buf[k]);
+        return s;
+    }
+
     size_t u = 0;
-    while (u * 2 + 1 < n && buf[u * 2] >= 32 && buf[u * 2] < 127 && buf[u * 2 + 1] == 0) ++u;
-    if (u >= 3) { std::string s; s.reserve(u); for (size_t k = 0; k < u; ++k) s += (char)buf[k * 2]; return s; }
+    size_t uPrintable = 0;
+    while (u * 2 + 1 < n && isAllowedChar(buf[u * 2]) && buf[u * 2 + 1] == 0) {
+        if (buf[u * 2] >= 32 && buf[u * 2] < 127) ++uPrintable;
+        ++u;
+    }
+    if (uPrintable >= 3 &&
+        (u * 2 + 1 >= n || (u * 2 + 1 < n && buf[u * 2] == 0 && buf[u * 2 + 1] == 0) || u >= 8)) {
+        std::string s;
+        s.reserve(u + 4);
+        for (size_t k = 0; k < u; ++k) appendEscaped(s, buf[k * 2]);
+        return s;
+    }
     return std::string();
+}
+
+static std::string resolveStaticStringOrPointer(const BinaryFile& bin,
+                                                const Instruction& in,
+                                                uint64_t ref,
+                                                bool isMemoryOperandRef,
+                                                size_t maxPreviewBytes,
+                                                bool& viaPointerOut) {
+    viaPointerOut = false;
+    size_t av = 0;
+    const uint8_t* pp = bin.ptrFromVA(ref, av);
+    if (!pp || av == 0) return {};
+    std::string direct = resolveString(pp, std::min<size_t>(av, maxPreviewBytes));
+    if (!direct.empty()) return direct;
+
+    // Single-level static pointer-to-string indirection (`mov rcx, [rip + g_szMsg]`
+    // or `push [0x403010]`) when referencing a non-executable data slot.
+    if (!isMemoryOperandRef || in.mnemonic == "lea") return {};
+    bool inExecutableSection = false;
+    for (const auto& sec : bin.sections()) {
+        const uint64_t lo = bin.imageBase() + sec.virtualAddress;
+        const uint64_t span = std::max<uint64_t>(sec.virtualSize, sec.rawSize);
+        if (span > 0 && ref >= lo && ref - lo < span && sec.executable) {
+            inExecutableSection = true;
+            break;
+        }
+    }
+    if (inExecutableSection) return {};
+
+    const size_t ptrWidth = bin.is64Bit() ? 8u : 4u;
+    if (av < ptrWidth) return {};
+    uint64_t targetVa = 0;
+    if (bin.bigEndian()) {
+        for (size_t i = 0; i < ptrWidth; ++i)
+            targetVa = (targetVa << 8) | static_cast<uint64_t>(pp[i]);
+    } else {
+        for (size_t i = 0; i < ptrWidth; ++i)
+            targetVa |= (static_cast<uint64_t>(pp[i]) << (i * 8));
+    }
+    if (targetVa == 0 || targetVa == ref) return {};
+    size_t targetAv = 0;
+    const uint8_t* targetPtr = bin.ptrFromVA(targetVa, targetAv);
+    if (!targetPtr || targetAv == 0) return {};
+    std::string indirect = resolveString(targetPtr, std::min<size_t>(targetAv, maxPreviewBytes));
+    if (!indirect.empty()) viaPointerOut = true;
+    return indirect;
 }
 
 // A slow 0..1 pulse (~2s period) for flashing the focused line.
@@ -2785,7 +2862,7 @@ const BinaryViewTab::AnnEntry* BinaryViewTab::annotationsFor(AppContext& ctx, ui
     };
     opt.stringFor = [&ctx](uint64_t a) -> std::string {
         size_t av = 0; const uint8_t* sp = ctx.staticBinary().ptrFromVA(a, av);
-        return sp ? resolveString(sp, std::min<size_t>(av, 80)) : std::string();
+        return sp ? resolveString(sp, std::min<size_t>(av, 128)) : std::string();
     };
     opt.looksLikeVtable = [&ctx](uint64_t a) -> bool {
         // Vtable shape: >= 2 consecutive pointers landing in executable sections.
@@ -8784,9 +8861,17 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
                 appendComment(); ImGui::TextColored(theme::col::commentText(), "; import: %s", txt.c_str());
                 dataComment = true;
             } else {
-                size_t av = 0; const uint8_t* pp = ctx.staticBinary().ptrFromVA(ref, av);
-                if (pp) { std::string s = resolveString(pp, std::min(av, (size_t)80));
-                          if (!s.empty()) { appendComment(); ImGui::TextColored(theme::col::stringText(), "; string: \"%.50s\"", s.c_str()); dataComment = true; } }
+                const bool hasDataRef = TryGetInstrDataRef(in, ref);
+                if (!hasDataRef) (void)TryGetInstrImmRef(in, ref);
+                bool viaPtr = false;
+                std::string s = resolveStaticStringOrPointer(ctx.staticBinary(), in, ref, hasDataRef, 128, viaPtr);
+                if (!s.empty()) {
+                    appendComment();
+                    ImGui::TextColored(theme::col::stringText(),
+                                       viaPtr ? "; string ptr -> \"%.64s\"" : "; string: \"%.64s\"",
+                                       s.c_str());
+                    dataComment = true;
+                }
             }
         }
     }
@@ -10010,6 +10095,7 @@ void BinaryViewTab::retirePatchPublicationAuthority() noexcept {
     retireStaticDecompilation();
     retireLivePseudocode();
     functionsDirty_ = true; xrefIndex_.clear(); xrefIndexSig_ = ~0ull;
+    bumpInvestigationSerial(investigationXrefSerial_);
     algos_.clear(); algosScanned_ = false; algoSel_ = -1;
     crackmeTriageValid_ = false; crackmeTriagePending_ = true;
     patchCompareValid_ = false; hexPatchedSig_ = ~0ull;
@@ -10963,6 +11049,7 @@ void BinaryViewTab::retireUnloadedImage(AppContext& ctx) {
     std::vector<Strng>().swap(retainedListingStrings_); listingUsesRetainedStrings_ = false;
     codeDataMap_.reset();
     xrefIndex_.clear(); xrefIndexSig_ = xrefRequestedSig_ = ~0ull;
+    bumpInvestigationSerial(investigationXrefSerial_);
     listingTopology_.clear(listingTopologyOwner(ctx), false);
     asmWindowBrowseValid_ = false; asmWindowPanScrollValid_ = false;
     importMap_.clear();
@@ -11278,8 +11365,10 @@ void BinaryViewTab::beginInvestigationSnapshot(AppContext& ctx, uint64_t signatu
     investigationCollectIndex_ = 0;
     investigationXrefSourceIndex_ = 0;
     investigationAuthorizationStageIndex_ = 0;
-    investigationCommentIt_ = ctx.staticProject().comments.cbegin();
-    investigationXrefIt_ = xrefIndex_.toTarget.cbegin();
+    investigationCommentKeys_.clear();
+    investigationXrefTargets_.clear();
+    investigationCommentKeysReady_ = false;
+    investigationXrefKeysReady_ = false;
     investigationCollectSignature_ = signature;
     investigationBuilding_ = true;
 
@@ -11413,18 +11502,32 @@ void BinaryViewTab::advanceInvestigationSnapshot(
         }
         case InvestigationCollectPhase::Comments: {
             if (!fileReady) { nextPhase(InvestigationCollectPhase::Resources); continue; }
-            while (investigationCommentIt_ != ctx.staticProject().comments.cend() &&
+            const auto& comments = ctx.staticProject().comments;
+            if (!investigationCommentKeysReady_) {
+                investigationCommentKeys_.clear();
+                investigationCommentKeys_.reserve(comments.size());
+                for (const auto& kv : comments)
+                    investigationCommentKeys_.push_back(kv.first);
+                std::sort(investigationCommentKeys_.begin(), investigationCommentKeys_.end());
+                investigationCommentKeysReady_ = true;
+                investigationCollectIndex_ = 0;
+            }
+            while (investigationCollectIndex_ < investigationCommentKeys_.size() &&
                    investigationCollecting_->comments.size() < 50000 && canCopy()) {
-                const auto& comment = *investigationCommentIt_++;
+                const uint64_t key = investigationCommentKeys_[investigationCollectIndex_++];
+                const auto found = comments.find(key);
+                if (found == comments.end()) continue;
                 investigationCollecting_->comments.push_back({
-                    location(true, comment.first, currentIdentity),
-                    investigationText(comment.second), "persisted analyst comment" });
+                    location(true, found->first, currentIdentity),
+                    investigationText(found->second), "persisted analyst comment" });
                 ++copied;
             }
-            if (investigationCommentIt_ == ctx.staticProject().comments.cend() ||
-                investigationCollecting_->comments.size() >= 50000)
+            if (investigationCollectIndex_ >= investigationCommentKeys_.size() ||
+                investigationCollecting_->comments.size() >= 50000) {
+                std::vector<uint64_t>().swap(investigationCommentKeys_);
+                investigationCommentKeysReady_ = false;
                 nextPhase(InvestigationCollectPhase::Resources);
-            else { ctx.wantContinuousRedraw = true; return; }
+            } else { ctx.wantContinuousRedraw = true; return; }
             continue;
         }
         case InvestigationCollectPhase::Resources: {
@@ -11508,12 +11611,30 @@ void BinaryViewTab::advanceInvestigationSnapshot(
         }
         case InvestigationCollectPhase::Xrefs: {
             if (!fileReady || xrefIndexSig_ != xrefSig(ctx)) {
+                std::vector<uint64_t>().swap(investigationXrefTargets_);
+                investigationXrefKeysReady_ = false;
                 nextPhase(InvestigationCollectPhase::RecentQueries); continue;
             }
-            while (investigationXrefIt_ != xrefIndex_.toTarget.cend() &&
+            if (!investigationXrefKeysReady_) {
+                investigationXrefTargets_.clear();
+                investigationXrefTargets_.reserve(xrefIndex_.toTarget.size());
+                for (const auto& kv : xrefIndex_.toTarget)
+                    investigationXrefTargets_.push_back(kv.first);
+                std::sort(investigationXrefTargets_.begin(), investigationXrefTargets_.end());
+                investigationXrefKeysReady_ = true;
+                investigationCollectIndex_ = 0;
+                investigationXrefSourceIndex_ = 0;
+            }
+            while (investigationCollectIndex_ < investigationXrefTargets_.size() &&
                    investigationCollecting_->xrefs.size() < 100000 && canCopy()) {
-                const uint64_t target = investigationXrefIt_->first;
-                const auto& sources = investigationXrefIt_->second;
+                const uint64_t target = investigationXrefTargets_[investigationCollectIndex_];
+                const auto found = xrefIndex_.toTarget.find(target);
+                if (found == xrefIndex_.toTarget.end()) {
+                    ++investigationCollectIndex_;
+                    investigationXrefSourceIndex_ = 0;
+                    continue;
+                }
+                const auto& sources = found->second;
                 while (investigationXrefSourceIndex_ < sources.size() &&
                        investigationCollecting_->xrefs.size() < 100000 && canCopy()) {
                     const uint64_t source = sources[investigationXrefSourceIndex_++];
@@ -11529,14 +11650,16 @@ void BinaryViewTab::advanceInvestigationSnapshot(
                     ++copied;
                 }
                 if (investigationXrefSourceIndex_ >= sources.size()) {
-                    ++investigationXrefIt_;
+                    ++investigationCollectIndex_;
                     investigationXrefSourceIndex_ = 0;
                 }
             }
-            if (investigationXrefIt_ == xrefIndex_.toTarget.cend() ||
-                investigationCollecting_->xrefs.size() >= 100000)
+            if (investigationCollectIndex_ >= investigationXrefTargets_.size() ||
+                investigationCollecting_->xrefs.size() >= 100000) {
+                std::vector<uint64_t>().swap(investigationXrefTargets_);
+                investigationXrefKeysReady_ = false;
                 nextPhase(InvestigationCollectPhase::RecentQueries);
-            else { ctx.wantContinuousRedraw = true; return; }
+            } else { ctx.wantContinuousRedraw = true; return; }
             continue;
         }
         case InvestigationCollectPhase::NetworkTrail: {
@@ -19551,6 +19674,7 @@ void BinaryViewTab::exportAnalysis(AppContext& ctx) {
                           : CodeExportFormat::MarkdownReport;
     request.scope = CodeExportScope::WholeProgram;
     request.expectedImageRevision = ctx.staticBinary().imageRevision();
+    request.hideToolSignatures = ctx.stealthMode;
     codeExportFormat_ = request.format;
 
     { char h[20]; std::snprintf(h, sizeof(h), "%016llX",
@@ -19693,6 +19817,7 @@ void BinaryViewTab::startCodeExport(AppContext& ctx) {
     req.cStyle = codeExportCStyle_;
     req.functionVA = codeExportFunctionVA_;
     req.expectedImageRevision = ctx.staticBinary().imageRevision();
+    req.hideToolSignatures = ctx.stealthMode;
 
     const std::string& fullPath = ctx.staticBinary().path();
     size_t slash = fullPath.find_last_of("/\\");
@@ -21629,13 +21754,16 @@ void BinaryViewTab::renderGraph(AppContext& ctx) {
         }
         if (showStringComments_ && ctx.staticArch() != Arch::GML) {
             uint64_t ref = 0;
-            bool hasRef = TryGetInstrDataRef(in, ref);
-            if (!hasRef) hasRef = TryGetInstrImmRef(in, ref); // also catch mov/push offset, including VA 0
+            const bool hasDataRef = TryGetInstrDataRef(in, ref);
+            const bool hasRef = hasDataRef || TryGetInstrImmRef(in, ref); // also catch mov/push offset, including VA 0
             if (hasRef) {
-                size_t av = 0; const uint8_t* sp = ctx.staticBinary().ptrFromVA(ref, av);
-                if (sp) {
-                    std::string s = resolveString(sp, std::min<size_t>(av, 64));
-                    if (!s.empty()) { r += "  ; \""; r += s.substr(0, 38); r += "\""; }
+                bool viaPtr = false;
+                std::string s = resolveStaticStringOrPointer(ctx.staticBinary(), in, ref, hasDataRef, 128, viaPtr);
+                if (!s.empty()) {
+                    r += viaPtr ? "  ; ptr -> \"" : "  ; \"";
+                    r += s.substr(0, 52);
+                    if (s.size() > 52) r += "...";
+                    r += "\"";
                 }
             }
         }

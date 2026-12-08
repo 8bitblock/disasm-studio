@@ -1,4 +1,5 @@
 #include "SymbolResolver.h"
+#include "BinaryFormatParsers.h"
 #include "DbgHelpLock.h"   // serialize all DbgHelp use against the debug thread's StackWalk64
 #include "Demangle.h"
 
@@ -77,9 +78,170 @@ struct TypeQueryBudget {
     size_t remaining = kMaxTypeNodes;
 };
 
+// POD-only SEH wrappers around DbgHelp entry points. Under /EHsc, C++ try/catch
+// does not catch Win32 access violations or in-page faults raised inside
+// dbghelp.dll when deferred symbol loading parses corrupted unpacked PE tables
+// or malformed PDB records. Keeping each wrapper free of C++ destructors avoids
+// MSVC C2712 while isolating faults at the DLL boundary.
+DWORD safeSymGetOptions() noexcept {
+#ifdef _MSC_VER
+    __try { return SymGetOptions(); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+#else
+    return SymGetOptions();
+#endif
+}
+
+DWORD safeSymSetOptions(DWORD opts) noexcept {
+#ifdef _MSC_VER
+    __try { return SymSetOptions(opts); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+#else
+    return SymSetOptions(opts);
+#endif
+}
+
+BOOL safeSymInitialize(HANDLE process, PCSTR searchPath, BOOL invade) noexcept {
+#ifdef _MSC_VER
+    __try { return SymInitialize(process, searchPath, invade); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+#else
+    return SymInitialize(process, searchPath, invade);
+#endif
+}
+
+BOOL safeSymSetSearchPath(HANDLE process, PCSTR searchPath) noexcept {
+#ifdef _MSC_VER
+    __try { return SymSetSearchPath(process, searchPath); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+#else
+    return SymSetSearchPath(process, searchPath);
+#endif
+}
+
+BOOL safeSymCleanup(HANDLE process) noexcept {
+#ifdef _MSC_VER
+    __try { return SymCleanup(process); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+#else
+    return SymCleanup(process);
+#endif
+}
+
+DWORD64 safeSymLoadModuleEx(HANDLE process, HANDLE file, PCSTR imageName,
+                            PCSTR moduleName, DWORD64 baseOfDll, DWORD dllSize,
+                            PMODLOAD_DATA data, DWORD flags) noexcept {
+#ifdef _MSC_VER
+    __try {
+        return SymLoadModuleEx(process, file, imageName, moduleName,
+                               baseOfDll, dllSize, data, flags);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+#else
+    return SymLoadModuleEx(process, file, imageName, moduleName,
+                           baseOfDll, dllSize, data, flags);
+#endif
+}
+
+BOOL safeSymFromAddr(HANDLE process, DWORD64 addr, PDWORD64 displacement,
+                     PSYMBOL_INFO symbol) noexcept {
+#ifdef _MSC_VER
+    __try { return SymFromAddr(process, addr, displacement, symbol); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+#else
+    return SymFromAddr(process, addr, displacement, symbol);
+#endif
+}
+
+BOOL safeSymGetLineFromAddr64(HANDLE process, DWORD64 addr, PDWORD displacement,
+                              PIMAGEHLP_LINE64 line) noexcept {
+#ifdef _MSC_VER
+    __try { return SymGetLineFromAddr64(process, addr, displacement, line); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+#else
+    return SymGetLineFromAddr64(process, addr, displacement, line);
+#endif
+}
+
+BOOL safeSymGetTypeInfo(HANDLE process, DWORD64 modBase, ULONG typeId,
+                        IMAGEHLP_SYMBOL_TYPE_INFO getType, PVOID info) noexcept {
+#ifdef _MSC_VER
+    __try { return SymGetTypeInfo(process, modBase, typeId, getType, info); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+#else
+    return SymGetTypeInfo(process, modBase, typeId, getType, info);
+#endif
+}
+
+BOOL safeSymSetContext(HANDLE process, PIMAGEHLP_STACK_FRAME stackFrame,
+                       PIMAGEHLP_CONTEXT context) noexcept {
+#ifdef _MSC_VER
+    __try { return SymSetContext(process, stackFrame, context); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+#else
+    return SymSetContext(process, stackFrame, context);
+#endif
+}
+
+BOOL safeSymEnumSymbols(HANDLE process, ULONG64 baseOfDll, PCSTR mask,
+                        PSYM_ENUMERATESYMBOLS_CALLBACK callback,
+                        PVOID userContext) noexcept {
+#ifdef _MSC_VER
+    __try { return SymEnumSymbols(process, baseOfDll, mask, callback, userContext); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+#else
+    return SymEnumSymbols(process, baseOfDll, mask, callback, userContext);
+#endif
+}
+
+BOOL safeSymFromName(HANDLE process, PCSTR name, PSYMBOL_INFO symbol) noexcept {
+#ifdef _MSC_VER
+    __try { return SymFromName(process, name, symbol); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+#else
+    return SymFromName(process, name, symbol);
+#endif
+}
+
+bool isOnDiskBinarySafeForDbgHelp(const std::string& path) noexcept {
+    try {
+        const std::filesystem::path fsPath = std::filesystem::u8path(path);
+        HANDLE file = CreateFileW(
+            fsPath.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER sizeLi{};
+        if (!GetFileSizeEx(file, &sizeLi) || sizeLi.QuadPart < 0) {
+            CloseHandle(file);
+            return false;
+        }
+        const uint64_t totalSize = static_cast<uint64_t>(sizeLi.QuadPart);
+        const bool safe = IsPeSafeForDbgHelp(
+            totalSize,
+            [file, totalSize](uint64_t offset, void* dst, size_t len) -> bool {
+                if (offset > totalSize || len > totalSize - offset) return false;
+                if (len == 0) return true;
+                if (len > static_cast<size_t>((std::numeric_limits<DWORD>::max)()))
+                    return false;
+                LARGE_INTEGER pos{};
+                pos.QuadPart = static_cast<LONGLONG>(offset);
+                if (!SetFilePointerEx(file, pos, nullptr, FILE_BEGIN)) return false;
+                DWORD got = 0;
+                return ReadFile(file, dst, static_cast<DWORD>(len), &got, nullptr) &&
+                       got == static_cast<DWORD>(len);
+            });
+        CloseHandle(file);
+        return safe;
+    } catch (...) {
+        return false;
+    }
+}
+
 std::string typeSymbolName(HANDLE process, DWORD64 moduleBase, ULONG typeId) {
     PWSTR value = nullptr;
-    if (!SymGetTypeInfo(process, moduleBase, typeId, TI_GET_SYMNAME, &value) || !value)
+    if (!safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_SYMNAME, &value) || !value)
         return {};
     std::string out = narrowWide(value);
     LocalFree(value);
@@ -116,7 +278,7 @@ std::string basicTypeName(DWORD basic, ULONG64 length) {
 
 std::vector<ULONG> typeChildren(HANDLE process, DWORD64 moduleBase, ULONG typeId) {
     DWORD requested = 0;
-    if (!SymGetTypeInfo(process, moduleBase, typeId, TI_GET_CHILDRENCOUNT, &requested) || !requested)
+    if (!safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_CHILDRENCOUNT, &requested) || !requested)
         return {};
     const ULONG count = (std::min)(requested, kMaxTypeChildren);
     const size_t bytes = sizeof(TI_FINDCHILDREN_PARAMS) +
@@ -125,7 +287,7 @@ std::vector<ULONG> typeChildren(HANDLE process, DWORD64 moduleBase, ULONG typeId
     auto* params = reinterpret_cast<TI_FINDCHILDREN_PARAMS*>(storage.data());
     params->Count = count;
     params->Start = 0;
-    if (!SymGetTypeInfo(process, moduleBase, typeId, TI_FINDCHILDREN, params)) return {};
+    if (!safeSymGetTypeInfo(process, moduleBase, typeId, TI_FINDCHILDREN, params)) return {};
     return std::vector<ULONG>(params->ChildId, params->ChildId + count);
 }
 
@@ -134,39 +296,39 @@ std::string pdbTypeName(HANDLE process, DWORD64 moduleBase, ULONG typeId,
     if (!typeId || depth >= kMaxTypeDepth || !budget.remaining) return "unknown";
     --budget.remaining;
     DWORD tag = 0;
-    if (!SymGetTypeInfo(process, moduleBase, typeId, TI_GET_SYMTAG, &tag)) return "unknown";
+    if (!safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_SYMTAG, &tag)) return "unknown";
 
     switch (tag) {
         case kSymTagBaseType: {
             DWORD basic = 0;
             ULONG64 length = 0;
-            SymGetTypeInfo(process, moduleBase, typeId, TI_GET_BASETYPE, &basic);
-            SymGetTypeInfo(process, moduleBase, typeId, TI_GET_LENGTH, &length);
+            safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_BASETYPE, &basic);
+            safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_LENGTH, &length);
             return basicTypeName(basic, length);
         }
         case kSymTagPointerType: {
             ULONG child = 0;
-            if (!SymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &child))
+            if (!safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &child))
                 return "void*";
             return boundedText(pdbTypeName(process, moduleBase, child, budget, depth + 1) + "*");
         }
         case kSymTagArrayType: {
             ULONG child = 0;
             ULONG64 count = 0;
-            SymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &child);
-            SymGetTypeInfo(process, moduleBase, typeId, TI_GET_COUNT, &count);
+            safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &child);
+            safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_COUNT, &count);
             return boundedText(pdbTypeName(process, moduleBase, child, budget, depth + 1) + "[" +
                                std::to_string(count) + "]");
         }
         case kSymTagFunctionArgType: {
             ULONG child = 0;
-            if (!SymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &child))
+            if (!safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &child))
                 return "unknown";
             return pdbTypeName(process, moduleBase, child, budget, depth + 1);
         }
         case kSymTagFunctionType: {
             ULONG returnId = 0;
-            SymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &returnId);
+            safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &returnId);
             std::string out = pdbTypeName(process, moduleBase, returnId, budget, depth + 1) + " (";
             const auto children = typeChildren(process, moduleBase, typeId);
             for (size_t i = 0; i < children.size(); ++i) {
@@ -186,7 +348,7 @@ std::string pdbTypeName(HANDLE process, DWORD64 moduleBase, ULONG typeId,
         }
         default: {
             ULONG child = 0;
-            if (SymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &child) &&
+            if (safeSymGetTypeInfo(process, moduleBase, typeId, TI_GET_TYPEID, &child) &&
                 child != typeId)
                 return pdbTypeName(process, moduleBase, child, budget, depth + 1);
             std::string name = typeSymbolName(process, moduleBase, typeId);
@@ -252,10 +414,10 @@ DWORD resolverOptions(const SymbolResolverOptions& options) {
 class ScopedResolverOptions {
 public:
     explicit ScopedResolverOptions(const SymbolResolverOptions& options)
-        : previous_(SymGetOptions()) {
-        SymSetOptions(resolverOptions(options));
+        : previous_(safeSymGetOptions()) {
+        safeSymSetOptions(resolverOptions(options));
     }
-    ~ScopedResolverOptions() { SymSetOptions(previous_); }
+    ~ScopedResolverOptions() { safeSymSetOptions(previous_); }
     ScopedResolverOptions(const ScopedResolverOptions&) = delete;
     ScopedResolverOptions& operator=(const ScopedResolverOptions&) = delete;
 private:
@@ -272,26 +434,27 @@ struct LocalEnumContext {
 BOOL CALLBACK collectLocal(PSYMBOL_INFO symbol, ULONG, PVOID opaque) {
     auto* context = static_cast<LocalEnumContext*>(opaque);
     if (!context || !context->record || !symbol) return FALSE;
-    if (++context->visited > kMaxLocalCandidates) return FALSE;
-    if (context->record->locals.size() >= kMaxLocals) return FALSE;
-    const ULONG localFlags = SYMFLAG_LOCAL | SYMFLAG_PARAMETER;
-    if (!(symbol->Flags & localFlags)) return TRUE;
+    try {
+        if (++context->visited > kMaxLocalCandidates) return FALSE;
+        if (context->record->locals.size() >= kMaxLocals) return FALSE;
+        const ULONG localFlags = SYMFLAG_LOCAL | SYMFLAG_PARAMETER;
+        if (!(symbol->Flags & localFlags)) return TRUE;
 
-    SymbolLocal value;
-    value.name.assign(symbol->Name, (std::min<size_t>)(symbol->NameLen, 1024));
-    value.parameter = (symbol->Flags & SYMFLAG_PARAMETER) != 0;
-    if (symbol->TypeIndex && symbol->ModBase && context->typeBudget)
-        value.type = pdbTypeName(context->process, symbol->ModBase,
-                                 symbol->TypeIndex, *context->typeBudget);
-    // Size and TI_GET_LENGTH are byte lengths supplied by DbgHelp. A missing
-    // or excessive length stays unavailable instead of guessing from a name.
-    ULONG64 length = symbol->Size;
-    if (!length && symbol->TypeIndex && symbol->ModBase && context->typeBudget &&
-        context->typeBudget->remaining) {
-        --context->typeBudget->remaining;
-        if (!SymGetTypeInfo(context->process, symbol->ModBase, symbol->TypeIndex,
-                            TI_GET_LENGTH, &length)) length = 0;
-    }
+        SymbolLocal value;
+        value.name.assign(symbol->Name, (std::min<size_t>)(symbol->NameLen, 1024));
+        value.parameter = (symbol->Flags & SYMFLAG_PARAMETER) != 0;
+        if (symbol->TypeIndex && symbol->ModBase && context->typeBudget)
+            value.type = pdbTypeName(context->process, symbol->ModBase,
+                                     symbol->TypeIndex, *context->typeBudget);
+        // Size and TI_GET_LENGTH are byte lengths supplied by DbgHelp. A missing
+        // or excessive length stays unavailable instead of guessing from a name.
+        ULONG64 length = symbol->Size;
+        if (!length && symbol->TypeIndex && symbol->ModBase && context->typeBudget &&
+            context->typeBudget->remaining) {
+            --context->typeBudget->remaining;
+            if (!safeSymGetTypeInfo(context->process, symbol->ModBase, symbol->TypeIndex,
+                                    TI_GET_LENGTH, &length)) length = 0;
+        }
     if (length && length <= UINT32_MAX / 8u) {
         value.widthBits = static_cast<uint32_t>(length * 8u);
         value.widthValid = true;
@@ -330,8 +493,11 @@ BOOL CALLBACK collectLocal(PSYMBOL_INFO symbol, ULONG, PVOID opaque) {
                       static_cast<unsigned long long>(symbol->Address));
     }
     value.location = location;
-    context->record->locals.push_back(std::move(value));
-    return TRUE;
+        context->record->locals.push_back(std::move(value));
+        return TRUE;
+    } catch (...) {
+        return FALSE;
+    }
 }
 
 struct FunctionEnumContext {
@@ -457,7 +623,7 @@ void SymbolResolver::configure(SymbolResolverOptions options) {
 
 void SymbolResolver::reset() {
     std::lock_guard<std::recursive_mutex> lk(DbgHelpMutex());
-    if (inited_ && h_) SymCleanup((HANDLE)h_);
+    if (inited_ && h_) safeSymCleanup((HANDLE)h_);
     inited_ = false; h_ = nullptr; live_ = false;
     loaded_.clear(); binaryPath_.clear(); binaryImageBase_ = 0;
     binaryModuleBase_ = 0;
@@ -470,8 +636,8 @@ bool SymbolResolver::useLive(void* hProcess) {
     if (!hProcess) return false;
     const std::string search = BuildSymbolSearchPath(options_);
     ScopedResolverOptions scopedOptions(options_);
-    if (SymInitialize((HANDLE)hProcess, search.c_str(), FALSE)) {
-        SymSetSearchPath((HANDLE)hProcess, search.c_str());
+    if (safeSymInitialize((HANDLE)hProcess, search.c_str(), FALSE)) {
+        safeSymSetSearchPath((HANDLE)hProcess, search.c_str());
         inited_ = true; live_ = true; h_ = hProcess;
         return true;
     }
@@ -483,20 +649,21 @@ bool SymbolResolver::useBinary(const std::string& path, uint64_t imageBase) {
     if (inited_ && !live_ && binaryPath_ == path && binaryImageBase_ == imageBase) return true;
     reset();
     if (path.empty()) return false;
+    if (!isOnDiskBinarySafeForDbgHelp(path)) return false;
     const std::string search = BuildSymbolSearchPath(options_, path);
     ScopedResolverOptions scopedOptions(options_);
     // DbgHelp only requires a unique, non-zero session key when fInvadeProcess
     // is false. `this` is lifetime-stable and prevents multiple static
     // documents from colliding on the old process-wide constant key.
     HANDLE fake = reinterpret_cast<HANDLE>(this);
-    if (SymInitialize(fake, search.c_str(), FALSE)) {
-        SymSetSearchPath(fake, search.c_str());
+    if (safeSymInitialize(fake, search.c_str(), FALSE)) {
+        safeSymSetSearchPath(fake, search.c_str());
         inited_ = true; live_ = false; h_ = (void*)fake;
         binaryPath_ = path; binaryImageBase_ = imageBase;
         // size 0 asks DbgHelp to read the on-disk image headers. A successful
         // SymInitialize without a loaded image is not a usable symbol session.
-        const DWORD64 moduleBase = SymLoadModuleEx(fake, nullptr, path.c_str(), nullptr,
-                                                   imageBase, 0, nullptr, 0);
+        const DWORD64 moduleBase = safeSymLoadModuleEx(fake, nullptr, path.c_str(), nullptr,
+                                                       imageBase, 0, nullptr, 0);
         if (moduleBase) {
             binaryModuleBase_ = moduleBase;
             return true;
@@ -511,12 +678,13 @@ void SymbolResolver::ensureModule(uint64_t base, uint64_t size, const std::strin
     if (!inited_ || !live_ || !base) return;
     ScopedResolverOptions scopedOptions(options_);
     if (std::find(loaded_.begin(), loaded_.end(), base) != loaded_.end()) return;
+    if (!imagePath.empty() && !isOnDiskBinarySafeForDbgHelp(imagePath)) return;
     const DWORD moduleSize = size > (std::numeric_limits<DWORD>::max)()
                            ? (std::numeric_limits<DWORD>::max)()
                            : static_cast<DWORD>(size);
-    if (SymLoadModuleEx((HANDLE)h_, nullptr,
-                        imagePath.empty() ? nullptr : imagePath.c_str(), nullptr,
-                        base, moduleSize, nullptr, 0))
+    if (safeSymLoadModuleEx((HANDLE)h_, nullptr,
+                            imagePath.empty() ? nullptr : imagePath.c_str(), nullptr,
+                            base, moduleSize, nullptr, 0))
         loaded_.push_back(base);
 }
 
@@ -527,13 +695,14 @@ bool SymbolResolver::resolve(uint64_t addr, std::string& nameOut, uint64_t& disp
     if (!inited_ || !h_) return false;
     ScopedResolverOptions scopedOptions(options_);
     // SYMBOL_INFO + room for the name; ULONG64 array guarantees 8-byte alignment.
-    ULONG64 buffer[(sizeof(SYMBOL_INFO) + 512 + sizeof(ULONG64) - 1) / sizeof(ULONG64)];
+    ULONG64 buffer[(sizeof(SYMBOL_INFO) + 512 + sizeof(ULONG64) - 1) / sizeof(ULONG64)]{};
     SYMBOL_INFO* si = reinterpret_cast<SYMBOL_INFO*>(buffer);
     si->SizeOfStruct = sizeof(SYMBOL_INFO);
     si->MaxNameLen   = 511;
     DWORD64 disp = 0;
-    if (SymFromAddr((HANDLE)h_, addr, &disp, si) && si->NameLen) {
-        nameOut = boundedText(DemangleForLabel(std::string_view(si->Name, si->NameLen)));
+    if (safeSymFromAddr((HANDLE)h_, addr, &disp, si) && si->NameLen) {
+        const size_t len = (std::min<size_t>)(si->NameLen, si->MaxNameLen);
+        nameOut = boundedText(DemangleForLabel(std::string_view(si->Name, len)));
         dispOut = (uint64_t)disp;
         return true;
     }
@@ -553,13 +722,14 @@ bool SymbolResolver::resolveDetailed(uint64_t addr, SymbolRecord& recordOut) {
     symbol->MaxNameLen = 1023;
     DWORD64 displacement = 0;
     const HANDLE process = (HANDLE)h_;
-    if (!SymFromAddr(process, addr, &displacement, symbol) || !symbol->NameLen) return false;
+    if (!safeSymFromAddr(process, addr, &displacement, symbol) || !symbol->NameLen) return false;
 
     recordOut.found = true;
     recordOut.symbolAddress = symbol->Address;
     recordOut.displacement = displacement;
+    const size_t symNameLen = (std::min<size_t>)(symbol->NameLen, symbol->MaxNameLen);
     recordOut.name = boundedText(
-        DemangleForLabel(std::string_view(symbol->Name, symbol->NameLen)));
+        DemangleForLabel(std::string_view(symbol->Name, symNameLen)));
 
     TypeQueryBudget typeBudget;
 
@@ -567,7 +737,7 @@ bool SymbolResolver::resolveDetailed(uint64_t addr, SymbolRecord& recordOut) {
         IMAGEHLP_LINE64 line{};
         line.SizeOfStruct = sizeof(line);
         DWORD lineDisplacement = 0;
-        if (SymGetLineFromAddr64(process, addr, &lineDisplacement, &line) && line.FileName) {
+        if (safeSymGetLineFromAddr64(process, addr, &lineDisplacement, &line) && line.FileName) {
             recordOut.source.file.assign(line.FileName,
                 strnlen_s(line.FileName, kMaxPdbText));
             recordOut.source.line = line.LineNumber;
@@ -582,9 +752,9 @@ bool SymbolResolver::resolveDetailed(uint64_t addr, SymbolRecord& recordOut) {
     if (options_.collectLocals) {
         IMAGEHLP_STACK_FRAME frame{};
         frame.InstructionOffset = addr;
-        if (SymSetContext(process, &frame, nullptr)) {
+        if (safeSymSetContext(process, &frame, nullptr)) {
             LocalEnumContext context{process, &recordOut, &typeBudget};
-            SymEnumSymbols(process, 0, nullptr, collectLocal, &context);
+            safeSymEnumSymbols(process, 0, nullptr, collectLocal, &context);
         }
     }
     return true;
@@ -595,11 +765,11 @@ bool SymbolResolver::addressOf(const std::string& name, uint64_t& addrOut) {
     addrOut = 0;
     if (!inited_ || !h_ || name.empty() || name.size() > kMaxPdbText) return false;
     ScopedResolverOptions scopedOptions(options_);
-    ULONG64 buffer[(sizeof(SYMBOL_INFO) + 512 + sizeof(ULONG64) - 1) / sizeof(ULONG64)];
+    ULONG64 buffer[(sizeof(SYMBOL_INFO) + 512 + sizeof(ULONG64) - 1) / sizeof(ULONG64)]{};
     SYMBOL_INFO* si = reinterpret_cast<SYMBOL_INFO*>(buffer);
     si->SizeOfStruct = sizeof(SYMBOL_INFO);
     si->MaxNameLen   = 511;
-    if (SymFromName((HANDLE)h_, name.c_str(), si)) {
+    if (safeSymFromName((HANDLE)h_, name.c_str(), si)) {
         addrOut = (uint64_t)si->Address;
         return true;
     }
@@ -629,8 +799,8 @@ bool SymbolResolver::enumerateStaticFunctions(
     context.catalog->functions.reserve((std::min)(maxCount, maxByBytes));
     context.byAddress.reserve((std::min)(maxCount, maxByBytes));
 
-    SymEnumSymbols(static_cast<HANDLE>(h_), binaryModuleBase_, nullptr,
-                   collectFunctionSymbol, &context);
+    safeSymEnumSymbols(static_cast<HANDLE>(h_), binaryModuleBase_, nullptr,
+                       collectFunctionSymbol, &context);
     if (context.failure) std::rethrow_exception(context.failure);
     if (context.cancelledObserved || (cancelled && cancelled())) {
         catalogOut = {};

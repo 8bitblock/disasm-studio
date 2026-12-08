@@ -2,6 +2,7 @@
 #include "../Ui/Theme.h"
 #include "../Ui/Widgets.h"
 #include "../Core/InstructionBytePattern.h"
+#include "../Core/InstructionReference.h"
 #include "imgui.h"
 #include <algorithm>
 #include <cstdio>
@@ -12,6 +13,94 @@ namespace ds {
 namespace {
 std::filesystem::path utf8Path(const std::string& text) {
     return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
+}
+
+std::string resolveTraceStringBytes(const uint8_t* buf, size_t n) {
+    auto appendEscaped = [](std::string& out, uint8_t ch) {
+        if (ch == '\n') out += "\\n";
+        else if (ch == '\r') out += "\\r";
+        else if (ch == '\t') out += "\\t";
+        else out.push_back(static_cast<char>(ch));
+    };
+    auto isAllowed = [](uint8_t ch) {
+        return (ch >= 32 && ch < 127) || ch == '\t' || ch == '\n' || ch == '\r';
+    };
+
+    size_t a = 0, aPrint = 0;
+    while (a < n && isAllowed(buf[a])) {
+        if (buf[a] >= 32 && buf[a] < 127) ++aPrint;
+        ++a;
+    }
+    if (aPrint >= 3 && (a == n || buf[a] == 0)) {
+        std::string s;
+        s.reserve(a + 4);
+        for (size_t k = 0; k < a; ++k) appendEscaped(s, buf[k]);
+        return s;
+    }
+
+    size_t u = 0, uPrint = 0;
+    while (u * 2 + 1 < n && isAllowed(buf[u * 2]) && buf[u * 2 + 1] == 0) {
+        if (buf[u * 2] >= 32 && buf[u * 2] < 127) ++uPrint;
+        ++u;
+    }
+    if (uPrint >= 3 &&
+        (u * 2 + 1 >= n || (u * 2 + 1 < n && buf[u * 2] == 0 && buf[u * 2 + 1] == 0) || u >= 8)) {
+        std::string s;
+        s.reserve(u + 4);
+        for (size_t k = 0; k < u; ++k) appendEscaped(s, buf[k * 2]);
+        return s;
+    }
+    return {};
+}
+
+std::string resolveInstructionStringHint(const BinaryFile& bin, const Instruction& in, bool& viaPtrOut) {
+    viaPtrOut = false;
+    if (!bin.loaded() || !in.length) return {};
+    uint64_t ref = 0;
+    const bool hasDataRef = TryGetInstrDataRef(in, ref);
+    const bool hasRef = hasDataRef || TryGetInstrImmRef(in, ref);
+    if (!hasRef) return {};
+
+    size_t av = 0;
+    const uint8_t* pp = bin.ptrFromVA(ref, av);
+    if (!pp || av == 0) return {};
+    std::string direct = resolveTraceStringBytes(pp, std::min<size_t>(av, 128));
+    if (!direct.empty()) return direct;
+
+    if (!hasDataRef || in.mnemonic == "lea") return {};
+    for (const auto& sec : bin.sections()) {
+        const uint64_t lo = bin.imageBase() + sec.virtualAddress;
+        const uint64_t span = std::max<uint64_t>(sec.virtualSize, sec.rawSize);
+        if (span > 0 && ref >= lo && ref - lo < span && sec.executable) return {};
+    }
+    const size_t ptrWidth = bin.is64Bit() ? 8u : 4u;
+    if (av < ptrWidth) return {};
+    uint64_t targetVa = 0;
+    if (bin.bigEndian()) {
+        for (size_t i = 0; i < ptrWidth; ++i) targetVa = (targetVa << 8) | static_cast<uint64_t>(pp[i]);
+    } else {
+        for (size_t i = 0; i < ptrWidth; ++i) targetVa |= (static_cast<uint64_t>(pp[i]) << (i * 8));
+    }
+    if (targetVa == 0 || targetVa == ref) return {};
+    size_t targetAv = 0;
+    const uint8_t* targetPtr = bin.ptrFromVA(targetVa, targetAv);
+    if (!targetPtr || targetAv == 0) return {};
+    std::string indirect = resolveTraceStringBytes(targetPtr, std::min<size_t>(targetAv, 128));
+    if (!indirect.empty()) viaPtrOut = true;
+    return indirect;
+}
+
+std::string formatTraceInstructionWithString(const BinaryFile& bin,
+                                             const Instruction& decoded,
+                                             const std::string& baseText) {
+    bool viaPtr = false;
+    std::string preview = resolveInstructionStringHint(bin, decoded, viaPtr);
+    if (preview.empty()) return baseText;
+    if (preview.size() > 64) {
+        preview.resize(64);
+        preview += "...";
+    }
+    return baseText + (viaPtr ? "  ; ptr -> \"" : "  ; \"") + preview + "\"";
 }
 }
 
@@ -258,7 +347,20 @@ void BinaryViewTab::renderStringActionTrace(AppContext& ctx) {
     if (stringTrace_.focus) { ImGui::SetNextWindowFocus(); stringTrace_.focus = false; }
     if (ImGui::Begin("String action trace", &stringTrace_.open)) {
         ui::PanelHeader("From clue to behavior", "FILE analysis");
-        ImGui::TextWrapped("\"%s\"", stringTrace_.text.c_str());
+        std::string headerClue = stringTrace_.text;
+        if (stringTrace_.instructionSeed && stringTrace_.result && stringTraceCurrent(ctx)) {
+            for (const auto& l : stringTrace_.result->leads) {
+                if (l.instructionVA == stringTrace_.fileVA) {
+                    bool viaPtr = false;
+                    const std::string resolved = resolveInstructionStringHint(ctx.staticBinary(), l.decoded, viaPtr);
+                    if (!resolved.empty() && headerClue.find(resolved) == std::string::npos) {
+                        headerClue += (viaPtr ? "  (ptr -> \"" : "  (\"") + resolved.substr(0, 72) + "\")";
+                    }
+                    break;
+                }
+            }
+        }
+        ImGui::TextWrapped("\"%s\"", headerClue.c_str());
         ImGui::TextDisabled("%s %s 0x%llX", stringTrace_.sourceLive ? "LIVE" : "FILE",
             stringTrace_.instructionSeed ? "instruction" : "string",
             static_cast<unsigned long long>(stringTrace_.sourceVA));
@@ -322,10 +424,13 @@ void BinaryViewTab::renderStringActionTrace(AppContext& ctx) {
                         const auto& lead = leads[static_cast<size_t>(i)];
                         ImGui::PushID(i); ImGui::TableNextRow(); ImGui::TableSetColumnIndex(0);
                         char address[40]; std::snprintf(address, sizeof(address), "0x%llX", static_cast<unsigned long long>(lead.instructionVA));
+                        const std::string displayInsn = stringTraceCurrent(ctx)
+                            ? formatTraceInstructionWithString(ctx.staticBinary(), lead.decoded, lead.instruction)
+                            : lead.instruction;
                         if (ImGui::Selectable(address, stringTrace_.selectedLead == i, ImGuiSelectableFlags_SpanAllColumns)) stringTrace_.selectedLead = i;
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", lead.evidence.c_str());
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s", displayInsn.c_str(), lead.evidence.c_str());
                         ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(roleName(lead.role));
-                        ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(lead.instruction.c_str());
+                        ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(displayInsn.c_str());
                         ImGui::PopID();
                     }
                     ui::EndDataTable();
@@ -364,7 +469,11 @@ void BinaryViewTab::renderStringActionTrace(AppContext& ctx) {
                 const uint64_t function = lead ? lead->functionVA : candidate->functionVA;
                 const auto& decoded = lead ? lead->decoded : candidate->decoded;
                 const auto& context = lead ? lead->signatureContext : candidate->signatureContext;
-                ImGui::TextWrapped("%s", (lead ? lead->instruction : candidate->instruction).c_str());
+                const std::string selectedDisplayInsn = stringTraceCurrent(ctx)
+                    ? formatTraceInstructionWithString(ctx.staticBinary(), decoded,
+                                                       lead ? lead->instruction : candidate->instruction)
+                    : (lead ? lead->instruction : candidate->instruction);
+                ImGui::TextWrapped("%s", selectedDisplayInsn.c_str());
                 ImGui::TextWrapped("%s", (lead ? lead->evidence : candidate->evidence).c_str());
                 if (candidate && !candidate->suggestedName.empty())
                     ImGui::TextColored(theme::col::warn(), "Name hint: %s", candidate->suggestedName.c_str());

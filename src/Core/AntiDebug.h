@@ -402,12 +402,22 @@ struct StaticAntiDebugFinding {
     std::string mitigationNote;
 };
 
-// Bounded static scan of loaded binary imports and executable sections for
-// anti-debug APIs, PEB BeingDebugged/NtGlobalFlag reads, RDTSC/RDTSCP, and
-// direct x64 syscalls, evaluated against `policy`.
+// Pure helpers for Stealth Mode process-naming obfuscation and debugger-signature
+// checks during static binary analysis (no Win32 dependencies).
+uint64_t ComputeStealthHostSeed(std::string_view executablePathUtf8) noexcept;
+std::string BuildStealthHostExecutableName(uint64_t seed) noexcept;
+std::string BuildStealthWindowTitle(uint64_t seed = 0) noexcept;
+bool ContainsDebuggerSignatureToken(std::string_view text) noexcept;
+bool IsObfuscatedStealthProcessName(std::string_view exePathOrLeaf) noexcept;
+
+// Bounded static scan of loaded binary imports and sections for anti-debug APIs,
+// process/window debugger-signature scanners, PEB BeingDebugged/NtGlobalFlag reads,
+// RDTSC/RDTSCP, and direct x64 syscalls, evaluated against `policy` and `stealthModeActive`.
 std::vector<StaticAntiDebugFinding> ScanStaticAntiDebugFindings(
     const BinaryFile& binary,
     const AntiDebugPolicy& policy,
-    size_t maxFindings = 128);
+    size_t maxFindings = 128,
+    bool stealthModeActive = false);
 
 } // namespace ds
+

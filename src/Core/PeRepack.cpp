@@ -2339,38 +2339,130 @@ bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
     return true;
 }
 
+static std::string SanitizeBatchLiteral(const std::string& raw, bool stripPathSeparators) {
+    std::string clean;
+    clean.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c < 0x20u || c == 0x7Fu) continue;
+        if (c == '"' || c == '&' || c == '|' || c == '<' || c == '>' ||
+            c == '^' || c == '`' || c == '!') {
+            continue;
+        }
+        if (stripPathSeparators && (c == '/' || c == '\\' || c == ':')) continue;
+        clean.push_back(static_cast<char>(c));
+    }
+    return clean;
+}
+
 std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExePath,
                                           const std::string& manifestFileName) {
+    const std::string safeHost = SanitizeBatchLiteral(hostDisasmStudioExePath, /*stripPathSeparators=*/false);
+    std::string safeManifest = SanitizeBatchLiteral(manifestFileName, /*stripPathSeparators=*/true);
+    if (safeManifest.empty()) safeManifest = "patch.dspatch";
+
     std::string out;
+    out.reserve(3600);
     out += "@echo off\r\n";
-    out += "setlocal\r\n";
-    out += "set \"DS_HOST=" + hostDisasmStudioExePath + "\"\r\n";
-    out += "set \"DS_MANIFEST=%~dp0" + manifestFileName + "\"\r\n";
+    out += "setlocal EnableExtensions DisableDelayedExpansion\r\n";
+    out += "set \"DS_HOST=" + safeHost + "\"\r\n";
+    out += "set \"DS_MANIFEST=%~dp0" + safeManifest + "\"\r\n";
     out += "set \"DS_RUNNER=%TEMP%\\WinAppPatchHost.exe\"\r\n";
+    out += "set \"DS_SYNC=\"\r\n";
+    out += "if defined DS_PATCH_LOG (\r\n";
+    out += "    set \"DS_LOG=%DS_PATCH_LOG%\"\r\n";
+    out += ") else (\r\n";
+    out += "    set \"DS_LOG=%~dpn0.patch.log\"\r\n";
+    out += ")\r\n";
+    out += "(>>\"%DS_LOG%\" echo.) 2>nul\r\n";
+    out += "if errorlevel 1 (\r\n";
+    out += "    set \"DS_LOG=%TEMP%\\%~n0.patch.log\"\r\n";
+    out += ")\r\n";
+    out += "set \"DS_PATCH_LOG=%DS_LOG%\"\r\n";
+    out += "if /I \"%~1\"==\"--help\" goto :ds_help\r\n";
+    out += "if /I \"%~1\"==\"-h\" goto :ds_help\r\n";
+    out += "if \"%~1\"==\"/?\" goto :ds_help\r\n";
+    out += "if /I \"%~1\"==\"--wait\" set \"DS_SYNC=1\"\r\n";
+    out += "if /I \"%~1\"==\"--verify\" set \"DS_SYNC=1\"\r\n";
+    out += "if /I \"%~1\"==\"--status\" set \"DS_SYNC=1\"\r\n";
+    out += "if /I \"%~1\"==\"--dry-run\" set \"DS_SYNC=1\"\r\n";
+    out += "call :ds_log \"INFO\" \"INIT\" \"Patch launcher invoked for manifest %DS_MANIFEST%\"\r\n";
+    out += "if not exist \"%DS_MANIFEST%\" (\r\n";
+    out += "    call :ds_log \"ERROR\" \"PREFLIGHT\" \"Patch manifest not found at %DS_MANIFEST%\"\r\n";
+    out += "    echo [ERROR] Patch manifest was not found at \"%DS_MANIFEST%\".\r\n";
+    out += "    echo Audit log: \"%DS_LOG%\"\r\n";
+    out += "    exit /b 2\r\n";
+    out += ")\r\n";
     out += "if exist \"%DS_HOST%\" (\r\n";
     out += "    copy /Y \"%DS_HOST%\" \"%DS_RUNNER%\" >nul 2>nul\r\n";
-    out += "    if exist \"%DS_RUNNER%\" (\r\n";
-    out += "        start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" -- %*\r\n";
+    out += "    if not errorlevel 1 if exist \"%DS_RUNNER%\" (\r\n";
+    out += "        call :ds_log \"INFO\" \"STAGE\" \"Staged runner %DS_RUNNER% from configured host\"\r\n";
+    out += "        if defined DS_SYNC (\r\n";
+    out += "            \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "            exit /b %ERRORLEVEL%\r\n";
+    out += "        )\r\n";
+    out += "        start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
     out += "        exit /b 0\r\n";
     out += "    )\r\n";
-    out += "    start \"\" \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\" -- %*\r\n";
+    out += "    set \"DS_RUNNER_ALT=%TEMP%\\WinAppPatchHost_%RANDOM%.exe\"\r\n";
+    out += "    copy /Y \"%DS_HOST%\" \"%DS_RUNNER_ALT%\" >nul 2>nul\r\n";
+    out += "    if not errorlevel 1 if exist \"%DS_RUNNER_ALT%\" (\r\n";
+    out += "        call :ds_log \"WARN\" \"STAGE\" \"Primary runner locked; staged fallback runner %DS_RUNNER_ALT%\"\r\n";
+    out += "        if defined DS_SYNC (\r\n";
+    out += "            \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "            exit /b %ERRORLEVEL%\r\n";
+    out += "        )\r\n";
+    out += "        start \"\" \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        exit /b 0\r\n";
+    out += "    )\r\n";
+    out += "    call :ds_log \"WARN\" \"STAGE\" \"Runner staging copy failed; dispatching direct host %DS_HOST%\"\r\n";
+    out += "    if defined DS_SYNC (\r\n";
+    out += "        \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        exit /b %ERRORLEVEL%\r\n";
+    out += "    )\r\n";
+    out += "    start \"\" \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
     out += "    exit /b 0\r\n";
     out += ")\r\n";
     out += "where DisasmStudio.exe >nul 2>nul\r\n";
     out += "if %ERRORLEVEL% EQU 0 (\r\n";
     out += "    for /f \"delims=\" %%I in ('where DisasmStudio.exe') do (\r\n";
     out += "        copy /Y \"%%~fI\" \"%DS_RUNNER%\" >nul 2>nul\r\n";
-    out += "        if exist \"%DS_RUNNER%\" (\r\n";
-    out += "            start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" -- %*\r\n";
+    out += "        if not errorlevel 1 if exist \"%DS_RUNNER%\" (\r\n";
+    out += "            call :ds_log \"INFO\" \"STAGE\" \"Staged runner %DS_RUNNER% from PATH host %%~fI\"\r\n";
+    out += "            if defined DS_SYNC (\r\n";
+    out += "                \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "                exit /b %ERRORLEVEL%\r\n";
+    out += "            )\r\n";
+    out += "            start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
     out += "            exit /b 0\r\n";
     out += "        )\r\n";
     out += "    )\r\n";
-    out += "    start \"\" DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\" -- %*\r\n";
+    out += "    call :ds_log \"WARN\" \"STAGE\" \"PATH runner copy failed; dispatching DisasmStudio.exe directly\"\r\n";
+    out += "    if defined DS_SYNC (\r\n";
+    out += "        DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        exit /b %ERRORLEVEL%\r\n";
+    out += "    )\r\n";
+    out += "    start \"\" DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
     out += "    exit /b 0\r\n";
     out += ")\r\n";
+    out += "call :ds_log \"ERROR\" \"HOST_MISSING\" \"DisasmStudio.exe not found at %DS_HOST% or in PATH\"\r\n";
     out += "echo DisasmStudio.exe was not found at \"%DS_HOST%\" or in PATH.\r\n";
-    out += "pause\r\n";
+    out += "echo Audit log: \"%DS_LOG%\"\r\n";
+    out += "if not defined DS_SYNC pause\r\n";
     out += "exit /b 1\r\n";
+    out += "\r\n";
+    out += ":ds_help\r\n";
+    out += "echo Usage: %~nx0 [--verify^|--status^|--dry-run^|--wait] [--dr] [--no-proc-check] [target args...]\r\n";
+    out += "echo   --verify / --status  Validate manifest FNV-1a and on-disk baseline spans without launching\r\n";
+    out += "echo   --dry-run            Validate manifest, target resolution, and patch span counts without launching\r\n";
+    out += "echo   --wait               Run patch host synchronously and propagate exit code\r\n";
+    out += "echo   --dr                 Force hardware DR0-DR3 virtual-patch session mode\r\n";
+    out += "echo   --no-proc-check      Skip interactive preflight process check\r\n";
+    out += "echo   Audit log: \"%DS_LOG%\"\r\n";
+    out += "exit /b 0\r\n";
+    out += "\r\n";
+    out += ":ds_log\r\n";
+    out += "(>>\"%DS_LOG%\" echo [%DATE% %TIME%] [%~1] [host=cmd] [%~2] %~3) 2>nul\r\n";
+    out += "exit /b 0\r\n";
     return out;
 }
 

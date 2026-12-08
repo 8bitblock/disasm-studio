@@ -488,12 +488,71 @@ static void relocationDirectoryBoundsAndHighAdjPairing() {
     }
 }
 
+#include "Core/BinaryFormatParsers.h"
+
+static void dbgHelpPreflightRejectsRepackedAndStaleTables() {
+    auto valid = buildMetadataPE();
+    CHECK(IsPeSafeForDbgHelp(valid.data(), valid.size()));
+
+    constexpr size_t peOff = 0x80;
+    constexpr size_t opt = 0x98;
+
+    // Stripped PE (no debug directory, no COFF symbols) remains admissible.
+    auto stripped = valid;
+    put<uint32_t>(stripped, opt + 112 + 6 * 8, 0);
+    put<uint32_t>(stripped, opt + 116 + 6 * 8, 0);
+    CHECK(IsPeSafeForDbgHelp(stripped.data(), stripped.size()));
+
+    // Valid COFF symbol table + trailing 4-byte string-table size remains admissible.
+    auto withCoff = stripped;
+    const size_t coffOff = withCoff.size();
+    withCoff.resize(coffOff + 18 * 2 + 12, 0);
+    put<uint32_t>(withCoff, coffOff + 18 * 2, 12);
+    put<uint32_t>(withCoff, peOff + 12, static_cast<uint32_t>(coffOff));
+    put<uint32_t>(withCoff, peOff + 16, 2);
+    CHECK(IsPeSafeForDbgHelp(withCoff.data(), withCoff.size()));
+
+    // Repacked unpacked dump: .rdata PointerToRawData moved without updating
+    // IMAGE_DEBUG_DIRECTORY.PointerToRawData, so AddressOfRawData disagrees.
+    auto repacked = valid;
+    const size_t debug = rdataOffset(0x2100);
+    put<uint32_t>(repacked, debug + 24, 0x200); // wrong raw offset != mapped 0x2700
+    CHECK(!IsPeSafeForDbgHelp(repacked.data(), repacked.size()));
+
+    // Out-of-bounds debug PointerToRawData past EOF.
+    auto oobDebug = valid;
+    put<uint32_t>(oobDebug, debug + 24, static_cast<uint32_t>(oobDebug.size() + 0x100));
+    CHECK(!IsPeSafeForDbgHelp(oobDebug.data(), oobDebug.size()));
+
+    // Unterminated CodeView RSDS PDB path.
+    auto badRsds = valid;
+    put<uint32_t>(badRsds, debug + 16, 29);
+    std::memcpy(badRsds.data() + rdataOffset(0x2700) + 24, "abcde", 5);
+    CHECK(!IsPeSafeForDbgHelp(badRsds.data(), badRsds.size()));
+
+    // Stale COFF PointerToSymbolTable reading code bytes as string-table length.
+    auto badCoff = stripped;
+    put<uint32_t>(badCoff, peOff + 12, 0x200);
+    put<uint32_t>(badCoff, peOff + 16, 2);
+    put<uint32_t>(badCoff, 0x200 + 2 * 18, 0x8B485590u);
+    CHECK(!IsPeSafeForDbgHelp(badCoff.data(), badCoff.size()));
+
+    // Truncated export directory arrays.
+    auto badExp = stripped;
+    put<uint32_t>(badExp, opt + 112 + 0 * 8, 0x2100);
+    put<uint32_t>(badExp, opt + 116 + 0 * 8, 40);
+    put<uint32_t>(badExp, rdataOffset(0x2100) + 20, 50000);
+    put<uint32_t>(badExp, rdataOffset(0x2100) + 28, 0x2140);
+    CHECK(!IsPeSafeForDbgHelp(badExp.data(), badExp.size()));
+}
+
 int main() {
     validMetadata();
     pe32LayoutsAndLegacyDelayDescriptor();
     hostileMetadata();
     unterminatedRsdsPath();
     relocationDirectoryBoundsAndHighAdjPairing();
+    dbgHelpPreflightRejectsRepackedAndStaleTables();
     if (!g_fail) std::printf("ALL PE METADATA TESTS PASSED\n");
     return g_fail ? 1 : 0;
 }

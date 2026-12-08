@@ -148,6 +148,22 @@ int main() {
         }
     }
 
+    // ---- 7. Deep expression chains (stack-safe ~Expr, EvalConst, ExprEqual, Simplify) ----
+    {
+        ExprRef sym = Var(7, 64);
+        ExprRef cst = C(1, 64);
+        for (int i = 0; i < 16000; ++i) {
+            sym = Bin(ExprOp::Add, sym, C(0, 64), 64);
+            cst = Bin(ExprOp::Add, cst, C(1, 64), 64);
+        }
+        uint64_t folded = 0;
+        CHECK(!EvalConst(sym, folded));
+        CHECK(EvalConst(cst, folded) && folded == 16001ull);
+        CHECK(ExprEqual(Simplify(sym), Var(7, 64)));
+        CHECK(ExprEqual(Simplify(cst), C(16001ull, 64)));
+        CHECK(!ExprToString(sym).empty());
+    }
+
     if (g_fail == 0) std::printf("ALL EXPR/SIMPLIFY TESTS PASSED\n");
     else             std::printf("%d CHECK(S) FAILED\n", g_fail);
     return g_fail ? 1 : 0;

@@ -51,81 +51,155 @@ ExprRef ConcatE(ExprRef hi, ExprRef lo) {
 }
 ExprRef LoadE(ExprRef addr, uint32_t bits) { return mk(ExprOp::Load, bits, 0, { addr }); }
 
-bool EvalConst(const ExprRef& e, uint64_t& out) {
-    if (!e) return false;
-    const auto& k = e->kids;
-    uint64_t a = 0, b = 0, c = 0;
-    switch (e->op) {
-        case ExprOp::Const: out = e->val; return true;
-        case ExprOp::Var: case ExprOp::Load: return false;
-
-        case ExprOp::Not: if (!EvalConst(k[0], a)) return false; out = MaskToBits(~a, e->bits); return true;
-        case ExprOp::Neg: if (!EvalConst(k[0], a)) return false; out = MaskToBits(0ull - a, e->bits); return true;
-
-        case ExprOp::Add: case ExprOp::Sub: case ExprOp::Mul:
-        case ExprOp::UDiv: case ExprOp::URem:
-        case ExprOp::And: case ExprOp::Or: case ExprOp::Xor:
-        case ExprOp::Shl: case ExprOp::LShr: case ExprOp::AShr:
-        case ExprOp::Eq: case ExprOp::Ne: case ExprOp::Ult:
-        case ExprOp::Ule: case ExprOp::Slt: case ExprOp::Sle:
-            if (!EvalConst(k[0], a) || !EvalConst(k[1], b)) return false;
-            break;
-
-        case ExprOp::Concat:
-            if (!EvalConst(k[0], a) || !EvalConst(k[1], b)) return false;
-            {
-                const uint32_t loW = k[1]->bits;   // shift count >= 64 is UB; high part contributes 0
-                out = MaskToBits(((loW >= 64) ? 0ull : (a << loW)) | b, e->bits);
+Expr::~Expr() {
+    if (kids.empty()) return;
+    std::vector<ExprRef> work = std::move(kids);
+    while (!work.empty()) {
+        ExprRef node = std::move(work.back());
+        work.pop_back();
+        if (node && node.use_count() == 1 && !node->kids.empty()) {
+            Expr* mutableNode = const_cast<Expr*>(node.get());
+            for (auto& child : mutableNode->kids) {
+                if (child) work.push_back(std::move(child));
             }
-            return true;
-        case ExprOp::Extract:
-            if (!EvalConst(k[0], a)) return false;
-            out = MaskToBits(a >> e->val, e->bits); return true;
-        case ExprOp::ZExt:
-            if (!EvalConst(k[0], a)) return false;
-            out = MaskToBits(a, e->bits); return true;
-        case ExprOp::SExt:
-            if (!EvalConst(k[0], a)) return false;
-            out = MaskToBits(SignExtendTo64(a, k[0]->bits), e->bits); return true;
-        case ExprOp::Ite:
-            if (!EvalConst(k[0], c)) return false;
-            return EvalConst(c ? k[1] : k[2], out);
-    }
-
-    const uint32_t w = k[0]->bits;   // operand width for arithmetic ops
-    switch (e->op) {
-        case ExprOp::Add: out = MaskToBits(a + b, e->bits); return true;
-        case ExprOp::Sub: out = MaskToBits(a - b, e->bits); return true;
-        case ExprOp::Mul: out = MaskToBits(a * b, e->bits); return true;
-        case ExprOp::UDiv: if (b == 0) return false; out = MaskToBits(a / b, e->bits); return true;
-        case ExprOp::URem: if (b == 0) return false; out = MaskToBits(a % b, e->bits); return true;
-        case ExprOp::And: out = MaskToBits(a & b, e->bits); return true;
-        case ExprOp::Or:  out = MaskToBits(a | b, e->bits); return true;
-        case ExprOp::Xor: out = MaskToBits(a ^ b, e->bits); return true;
-        case ExprOp::Shl:  out = (b >= w) ? 0 : MaskToBits(a << b, e->bits); return true;
-        case ExprOp::LShr: out = (b >= w) ? 0 : MaskToBits(MaskToBits(a, w) >> b, e->bits); return true;
-        case ExprOp::AShr: {
-            const int64_t sa = (int64_t)SignExtendTo64(a, w);
-            const uint32_t sh = (b >= 63) ? 63 : (uint32_t)b;
-            out = MaskToBits((uint64_t)(sa >> sh), e->bits); return true;
+            mutableNode->kids.clear();
         }
-        case ExprOp::Eq:  out = (MaskToBits(a, w) == MaskToBits(b, w)) ? 1 : 0; return true;
-        case ExprOp::Ne:  out = (MaskToBits(a, w) != MaskToBits(b, w)) ? 1 : 0; return true;
-        case ExprOp::Ult: out = (MaskToBits(a, w) <  MaskToBits(b, w)) ? 1 : 0; return true;
-        case ExprOp::Ule: out = (MaskToBits(a, w) <= MaskToBits(b, w)) ? 1 : 0; return true;
-        case ExprOp::Slt: out = ((int64_t)SignExtendTo64(a, w) <  (int64_t)SignExtendTo64(b, w)) ? 1 : 0; return true;
-        case ExprOp::Sle: out = ((int64_t)SignExtendTo64(a, w) <= (int64_t)SignExtendTo64(b, w)) ? 1 : 0; return true;
-        default: return false;
     }
 }
 
-bool ExprEqual(const ExprRef& a, const ExprRef& b) {
-    if (a == b) return true;            // same shared node (or both null)
-    if (!a || !b) return false;
-    if (a->op != b->op || a->bits != b->bits || a->val != b->val) return false;
-    if (a->kids.size() != b->kids.size()) return false;
-    for (size_t i = 0; i < a->kids.size(); ++i)
-        if (!ExprEqual(a->kids[i], b->kids[i])) return false;
+bool EvalConst(const ExprRef& root, uint64_t& out) {
+    if (!root) return false;
+    struct Frame {
+        const Expr* node = nullptr;
+        uint8_t step = 0;
+        uint64_t a = 0;
+        uint64_t b = 0;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root.get(), 0, 0, 0});
+    uint64_t last = 0;
+
+    while (!stack.empty()) {
+        Frame& f = stack.back();
+        const Expr* e = f.node;
+        if (!e) return false;
+        const auto& k = e->kids;
+        switch (e->op) {
+            case ExprOp::Const:
+                last = e->val;
+                stack.pop_back();
+                continue;
+            case ExprOp::Var:
+            case ExprOp::Load:
+                return false;
+            case ExprOp::Not:
+            case ExprOp::Neg:
+            case ExprOp::Extract:
+            case ExprOp::ZExt:
+            case ExprOp::SExt: {
+                if (k.empty()) return false;
+                if (f.step == 0) {
+                    f.step = 1;
+                    stack.push_back({k[0].get(), 0, 0, 0});
+                    continue;
+                }
+                const uint64_t a = last;
+                if (e->op == ExprOp::Not) last = MaskToBits(~a, e->bits);
+                else if (e->op == ExprOp::Neg) last = MaskToBits(0ull - a, e->bits);
+                else if (e->op == ExprOp::Extract) last = MaskToBits(a >> e->val, e->bits);
+                else if (e->op == ExprOp::ZExt) last = MaskToBits(a, e->bits);
+                else last = MaskToBits(SignExtendTo64(a, k[0]->bits), e->bits);
+                stack.pop_back();
+                continue;
+            }
+            case ExprOp::Ite: {
+                if (k.size() < 3) return false;
+                if (f.step == 0) {
+                    f.step = 1;
+                    stack.push_back({k[0].get(), 0, 0, 0});
+                    continue;
+                }
+                if (f.step == 1) {
+                    const Expr* branch = (last ? k[1] : k[2]).get();
+                    f.node = branch;
+                    f.step = 0;
+                    continue;
+                }
+                return false;
+            }
+            default: {
+                if (k.size() < 2 || !k[0] || !k[1]) return false;
+                if (f.step == 0) {
+                    f.step = 1;
+                    stack.push_back({k[0].get(), 0, 0, 0});
+                    continue;
+                }
+                if (f.step == 1) {
+                    f.a = last;
+                    f.step = 2;
+                    stack.push_back({k[1].get(), 0, 0, 0});
+                    continue;
+                }
+                const uint64_t a = f.a;
+                const uint64_t b = last;
+                if (e->op == ExprOp::Concat) {
+                    const uint32_t loW = k[1]->bits;
+                    last = MaskToBits(((loW >= 64) ? 0ull : (a << loW)) | b, e->bits);
+                    stack.pop_back();
+                    continue;
+                }
+                const uint32_t w = k[0]->bits;
+                switch (e->op) {
+                    case ExprOp::Add: last = MaskToBits(a + b, e->bits); break;
+                    case ExprOp::Sub: last = MaskToBits(a - b, e->bits); break;
+                    case ExprOp::Mul: last = MaskToBits(a * b, e->bits); break;
+                    case ExprOp::UDiv: if (b == 0) return false; last = MaskToBits(a / b, e->bits); break;
+                    case ExprOp::URem: if (b == 0) return false; last = MaskToBits(a % b, e->bits); break;
+                    case ExprOp::And: last = MaskToBits(a & b, e->bits); break;
+                    case ExprOp::Or:  last = MaskToBits(a | b, e->bits); break;
+                    case ExprOp::Xor: last = MaskToBits(a ^ b, e->bits); break;
+                    case ExprOp::Shl:  last = (b >= w) ? 0 : MaskToBits(a << b, e->bits); break;
+                    case ExprOp::LShr: last = (b >= w) ? 0 : MaskToBits(MaskToBits(a, w) >> b, e->bits); break;
+                    case ExprOp::AShr: {
+                        const int64_t sa = (int64_t)SignExtendTo64(a, w);
+                        const uint32_t sh = (b >= 63) ? 63 : (uint32_t)b;
+                        last = MaskToBits((uint64_t)(sa >> sh), e->bits);
+                        break;
+                    }
+                    case ExprOp::Eq:  last = (MaskToBits(a, w) == MaskToBits(b, w)) ? 1 : 0; break;
+                    case ExprOp::Ne:  last = (MaskToBits(a, w) != MaskToBits(b, w)) ? 1 : 0; break;
+                    case ExprOp::Ult: last = (MaskToBits(a, w) <  MaskToBits(b, w)) ? 1 : 0; break;
+                    case ExprOp::Ule: last = (MaskToBits(a, w) <= MaskToBits(b, w)) ? 1 : 0; break;
+                    case ExprOp::Slt: last = ((int64_t)SignExtendTo64(a, w) <  (int64_t)SignExtendTo64(b, w)) ? 1 : 0; break;
+                    case ExprOp::Sle: last = ((int64_t)SignExtendTo64(a, w) <= (int64_t)SignExtendTo64(b, w)) ? 1 : 0; break;
+                    default: return false;
+                }
+                stack.pop_back();
+                continue;
+            }
+        }
+    }
+    out = last;
+    return true;
+}
+
+bool ExprEqual(const ExprRef& rootA, const ExprRef& rootB) {
+    if (rootA == rootB) return true;
+    std::vector<std::pair<const Expr*, const Expr*>> stack;
+    stack.emplace_back(rootA.get(), rootB.get());
+    while (!stack.empty()) {
+        auto [a, b] = stack.back();
+        stack.pop_back();
+        if (a == b) continue;
+        if (!a || !b) return false;
+        if (a->op != b->op || a->bits != b->bits || a->val != b->val ||
+            a->kids.size() != b->kids.size())
+            return false;
+        for (size_t i = 0; i < a->kids.size(); ++i) {
+            if (a->kids[i] != b->kids[i])
+                stack.emplace_back(a->kids[i].get(), b->kids[i].get());
+        }
+    }
     return true;
 }
 
@@ -144,15 +218,36 @@ static const char* opName(ExprOp op) {
     }
 }
 
-std::string ExprToString(const ExprRef& e) {
-    if (!e) return "<null>";
+static void exprToStringImpl(const Expr* e, std::string& out, size_t depth) {
+    if (!e) { out += "<null>"; return; }
     char buf[64];
-    if (e->op == ExprOp::Const) { std::snprintf(buf, sizeof(buf), "0x%llX:%u", (unsigned long long)e->val, e->bits); return buf; }
-    if (e->op == ExprOp::Var)   { std::snprintf(buf, sizeof(buf), "v%llu:%u", (unsigned long long)e->val, e->bits); return buf; }
-    std::string s = "("; s += opName(e->op);
-    for (const auto& k : e->kids) { s += " "; s += ExprToString(k); }
-    s += ")";
-    return s;
+    if (e->op == ExprOp::Const) {
+        std::snprintf(buf, sizeof(buf), "0x%llX:%u", (unsigned long long)e->val, e->bits);
+        out += buf;
+        return;
+    }
+    if (e->op == ExprOp::Var) {
+        std::snprintf(buf, sizeof(buf), "v%llu:%u", (unsigned long long)e->val, e->bits);
+        out += buf;
+        return;
+    }
+    if (depth >= 256 || out.size() >= 65536) {
+        out += "(...)";
+        return;
+    }
+    out += '(';
+    out += opName(e->op);
+    for (const auto& k : e->kids) {
+        out += ' ';
+        exprToStringImpl(k.get(), out, depth + 1);
+    }
+    out += ')';
+}
+
+std::string ExprToString(const ExprRef& e) {
+    std::string out;
+    exprToStringImpl(e.get(), out, 0);
+    return out;
 }
 
 } // namespace ds

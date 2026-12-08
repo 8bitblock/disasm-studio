@@ -842,6 +842,76 @@ void Unpacker::run() {
         if (used != gapSize) { corrupt("unused exact gaps"); return; }
     }
     out.insert(out.end(), f_.end() - static_cast<ptrdiff_t>(overlay), f_.end());
+    if (!exact_ && in_.pe + sizeofOh_ <= out.size()) {
+        // Non-exact UPX repacking rewrites section raw offsets. Clear stale COFF
+        // symbol fields when their table was not preserved in the trailing overlay,
+        // and repair or clear IMAGE_DIRECTORY_ENTRY_DEBUG raw pointers so downstream
+        // tools (such as DbgHelp) never dereference pre-pack raw file offsets.
+        const uint32_t symOff = le<uint32_t>(out.data() + in_.pe + 12);
+        const uint32_t symCnt = le<uint32_t>(out.data() + in_.pe + 16);
+        if (symOff != 0 || symCnt != 0) {
+            const uint64_t symBytes = static_cast<uint64_t>(symCnt) * 18ull;
+            bool validCoff = symOff != 0 && symOff <= out.size() &&
+                             symBytes + 4ull <= out.size() - symOff;
+            if (validCoff) {
+                const uint32_t strSz = le<uint32_t>(out.data() + symOff + symBytes);
+                validCoff = strSz >= 4u && symBytes + strSz <= out.size() - symOff;
+            }
+            if (!validCoff) {
+                putLe<uint32_t>(out.data() + in_.pe + 12, 0);
+                putLe<uint32_t>(out.data() + in_.pe + 16, 0);
+            }
+        }
+        constexpr unsigned kDirDebug = 6;
+        if (ddirs_ + (kDirDebug + 1) * 8ull <= sizeofOh_) {
+            const uint32_t dbgRva = le<uint32_t>(out.data() + in_.pe + ddirs_ + kDirDebug * 8ull);
+            const uint32_t dbgSz  = le<uint32_t>(out.data() + in_.pe + ddirs_ + kDirDebug * 8ull + 4ull);
+            if (dbgRva != 0 || dbgSz != 0) {
+                auto mapOutRva = [&](uint32_t rva, uint64_t len, uint64_t& rawOut) -> bool {
+                    if (rva == 0) return false;
+                    for (size_t i = 0; i < objs_; ++i) {
+                        const uint32_t vsz = osec(i, 8), va = osec(i, 12);
+                        const uint32_t rsz = osec(i, 16), rptr = osec(i, 20);
+                        const uint64_t vspan = std::max<uint64_t>(vsz, rsz);
+                        if (!vspan || rva < va || static_cast<uint64_t>(rva) - va >= vspan) continue;
+                        const uint64_t delta = static_cast<uint64_t>(rva) - va;
+                        if (!rptr || delta >= rsz || len > rsz - delta) return false;
+                        const uint64_t fo = static_cast<uint64_t>(rptr) + delta;
+                        if (fo > out.size() || len > out.size() - fo) return false;
+                        rawOut = fo;
+                        return true;
+                    }
+                    return false;
+                };
+                uint64_t dbgRaw = 0;
+                bool validDbg = dbgRva != 0 && dbgSz >= 28u && (dbgSz % 28u) == 0 &&
+                                dbgSz <= 64u * 28u && mapOutRva(dbgRva, dbgSz, dbgRaw);
+                if (validDbg) {
+                    const uint32_t count = dbgSz / 28u;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        uint8_t* ent = out.data() + dbgRaw + static_cast<size_t>(i) * 28u;
+                        const uint32_t szData = le<uint32_t>(ent + 16);
+                        const uint32_t addrRaw = le<uint32_t>(ent + 20);
+                        const uint32_t ptrRaw = le<uint32_t>(ent + 24);
+                        if (szData == 0) continue;
+                        uint64_t mappedRaw = 0;
+                        if (addrRaw != 0 && mapOutRva(addrRaw, szData, mappedRaw) &&
+                            mappedRaw <= UINT32_MAX) {
+                            putLe<uint32_t>(ent + 24, static_cast<uint32_t>(mappedRaw));
+                        } else if (addrRaw != 0 || ptrRaw == 0 || ptrRaw > out.size() ||
+                                   szData > out.size() - ptrRaw) {
+                            validDbg = false;
+                            break;
+                        }
+                    }
+                }
+                if (!validDbg) {
+                    putLe<uint32_t>(out.data() + in_.pe + ddirs_ + kDirDebug * 8ull, 0);
+                    putLe<uint32_t>(out.data() + in_.pe + ddirs_ + kDirDebug * 8ull + 4ull, 0);
+                }
+            }
+        }
+    }
     r_.overlayBytes = overlay;
     r_.status = UpxUnpackStatus::Ok;
 }

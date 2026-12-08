@@ -1,124 +1,33 @@
-export enum FeatureWorkspace {
-  Projects = 'Projects',
-  Communications = 'Communications',
-  SigScanner = 'Sig Scanner',
-  BinaryView = 'Binary View',
-  MemoryTools = 'Memory Tools',
-  BinaryDiff = 'Binary Diff',
-  BinaryTech = 'Binary Tech',
-  Cortex = 'Cortex',
-  Prism = 'Prism',
-  Sources = 'Sources',
-}
+export type ArchMode = 'x64' | 'x86';
 
-export enum Representation {
-  Overview = 'Overview',
-  Assembly = 'Assembly',
-  Pseudocode = 'Pseudocode',
-  Hex = 'Hex',
-  Graph = 'Graph',
-  CallGraph = 'Call Graph',
-  LiveAssembly = 'Live Assembly',
-  ActionTrails = 'Action Trails',
-  Prerequisites = 'Prerequisites',
-}
+export type BinaryFormat =
+  | 'PE32+'
+  | 'PE32'
+  | 'ELF64'
+  | 'ELF32'
+  | 'Mach-O 64'
+  | 'Raw x64';
 
-export enum WorkflowPreset {
-  Analyze = 'Analyze',
-  Debug = 'Debug',
-  Memory = 'Memory',
-  Compare = 'Compare',
-}
+export type WorkspaceTab =
+  | 'disassembly'
+  | 'pseudocode'
+  | 'hex'
+  | 'sections'
+  | 'architecture';
 
-export enum ThemeName {
-  Midnight = 'Midnight',
-  Slate = 'Slate',
-  Light = 'Light',
-  Monokai = 'Monokai',
-  SolarizedDark = 'Solarized Dark',
-  Dracula = 'Dracula',
-  Nord = 'Nord',
-  Matrix = 'Matrix',
-  Paper = 'Paper',
-  Axiom = 'Axiom',
-}
+export type RowDensity = 'compact' | 'comfortable';
 
-export enum UiDensity {
-  Compact = 'Compact',
-  Comfortable = 'Comfortable',
-  Spacious = 'Spacious',
-}
-
-export enum DecoderEngine {
-  Zydis = 'Zydis',
-  Capstone = 'Capstone',
-}
-
-export enum AddressSpace {
-  FILE = 'FILE',
-  LIVE = 'LIVE',
-}
-
-export enum ArchMode {
-  X64 = 'x64',
-  X86 = 'x86',
-  X86_16 = 'x86-16',
-}
-
-export enum BinaryFormat {
-  PE64 = 'PE32+ (x64)',
-  PE32 = 'PE32 (x86)',
-  ELF64 = 'ELF64',
-  ELF32 = 'ELF32',
-  MACHO = 'Mach-O',
-  JVM_CLASS = 'JVM .class',
-  RAW = 'Raw Binary',
-}
-
-export enum BreakpointState {
-  Armed = 'armed',
-  Hardware = 'hardware',
-  Conditional = 'conditional',
-  Saved = 'saved',
-  Disabled = 'disabled',
-}
-
-export interface BreakpointEntry {
-  state: BreakpointState;
-  condition?: string;
-  hwSlot?: 'DR0' | 'DR1' | 'DR2' | 'DR3';
-  hwKind?: 'exec' | 'write' | 'rdwr';
-  hitCount: number;
-}
-
-export enum MnemonicCategory {
-  Mov = 'mov',
-  Branch = 'branch',
-  Call = 'call',
-  Math = 'math',
-  Stack = 'stack',
-  Return = 'return',
-  Other = 'other',
-}
-
-export enum TokenKind {
-  Register = 'reg',
-  Immediate = 'number',
-  Pointer = 'pointer',
-  Symbol = 'symbol',
-  Target = 'target',
-  Plain = 'plain',
-}
-
-export interface OperandToken {
-  kind: TokenKind;
-  text: string;
-  targetVa?: bigint;
-}
+export type SamplePresetId =
+  | 'session_portal'
+  | 'upx_packed'
+  | 'unpacked_32mb'
+  | 'unpacked_64mb';
 
 export interface BinarySection {
+  index: number;
   name: string;
-  virtualAddress: bigint;
+  virtualAddress: number;
+  rva: number;
   virtualSize: number;
   rawOffset: number;
   rawSize: number;
@@ -128,389 +37,300 @@ export interface BinarySection {
   entropy: number;
 }
 
-export interface ImportEntry {
-  dll: string;
+export interface BinaryImport {
+  library: string;
   name: string;
-  iatVa: bigint;
-  category: string;
-  summary: string;
+  iatVa: number;
 }
 
-export interface ExportEntry {
+export interface BinaryExport {
   name: string;
-  va: bigint;
   ordinal: number;
+  va: number;
+  rva?: number;
+}
+
+export interface FunctionEntry {
+  va: number;
+  name: string;
+  size: number;
+  sectionName: string;
+  seedKind: 'entry' | 'export' | 'pdata' | 'prologue' | 'symbol';
+  guessed: boolean;
 }
 
 export interface ExtractedString {
-  va: bigint;
+  va: number;
   fileOffset: number;
-  encoding: 'ASCII' | 'UTF-16LE';
-  value: string;
   sectionName: string;
+  encoding: 'ascii' | 'utf16le';
+  text: string;
 }
 
-export interface DecodedInstruction {
-  index: number;
-  va: bigint;
-  fileOffset: number;
-  size: number;
-  bytesHex: string;
-  rawBytes: number[];
-  mnemonic: string;
-  category: MnemonicCategory;
-  tokens: OperandToken[];
-  operandsText: string;
-  branchTargetVa?: bigint;
-  callTargetVa?: bigint;
-  isConditionalBranch: boolean;
-  conditionCode?: string;
-  autoComment?: string;
-  explanation: string;
-  functionVa?: bigint;
-  sectionName: string;
-}
-
-export interface BasicBlock {
-  id: string;
-  startVa: bigint;
-  endVa: bigint;
-  instructions: DecodedInstruction[];
-  outEdges: { toVa: bigint; kind: 'true' | 'false' | 'unconditional' | 'fallthrough' }[];
-}
-
-export interface FunctionRecord {
-  va: bigint;
-  endVa: bigint;
-  defaultName: string;
-  guessedName?: string;
-  guessReason?: string;
-  signature: string;
-  plainSummary: string;
-  abiNotes: string[];
-  sectionName: string;
-  instructionCount: number;
-  callsTo: bigint[];
-  calledBy: bigint[];
-  isEntry: boolean;
-  isExport: boolean;
-}
-
-export interface PatchRecord {
-  id: string;
-  setId: string;
-  fileOffset: number;
-  va: bigint;
-  originalByte: number;
-  patchedByte: number;
-  note: string;
-}
-
-export interface PatchSet {
-  id: string;
-  name: string;
-  enabled: boolean;
-}
-
-export interface XrefRecord {
-  fromVa: bigint;
-  toVa: bigint;
-  kind: 'call' | 'branch' | 'data';
-  mnemonic: string;
-  fromFunctionName: string;
-}
-
-export interface TriageStage {
-  stage: string;
-  title: string;
-  status: 'Observed' | 'Proven' | 'Candidate' | 'Unknown';
-  detail: string;
-  va?: bigint;
-}
-
-export interface PackerFinding {
-  verdict: 'Clean' | 'Packed' | 'Suspicious';
-  family: string;
-  confidence: string;
-  route: string;
-  oepHintVa?: bigint;
+export interface PackerAssessment {
+  packed: boolean;
+  packerName: string;
   canStaticUnpack: boolean;
-  evidence: string[];
+  confidence: number;
+  notes: string[];
 }
 
-export interface EmbeddedPayload {
-  offset: number;
-  size: number;
-  encoding: string;
-  summary: string;
+export interface CodePageDescriptor {
+  pageIndex: number;
+  sectionIndex: number;
   sectionName: string;
+  startVa: number;
+  byteLength: number;
+  rawOffset: number;
+  estimatedRows: number;
+  cumulativeRowStart: number;
+}
+
+export type FlowCategory =
+  | 'none'
+  | 'call'
+  | 'jump'
+  | 'cond_jump'
+  | 'ret'
+  | 'syscall'
+  | 'trap';
+
+export type ControlFlowStringRole =
+  | 'direct'
+  | 'pointer_indirection'
+  | 'call_arg'
+  | 'branch_target'
+  | 'callee_target';
+
+export interface ControlFlowStringClue {
+  role: ControlFlowStringRole;
+  stringVa: number;
+  sourceVa: number;
+  text: string;
+  encoding: 'ascii' | 'utf16le';
+  slotLabel?: string;
+}
+
+export interface DecodedInstructionRow {
+  va: number;
+  fileOffset: number;
+  length: number;
+  bytesHex: string;
+  mnemonic: string;
+  operands: string;
+  flow: FlowCategory;
+  targetVa: number | null;
+  targetLabel: string | null;
+  functionHeader: string | null;
+  functionGuessed: boolean;
+  annotation: string | null;
+  patched: boolean;
+  stringLiteral: string | null;
+  flowStrings?: ControlFlowStringClue[];
+}
+
+export interface DecodedCodePage {
+  epoch: number;
+  pageIndex: number;
+  startVa: number;
+  byteLength: number;
+  prefixSkip: number;
+  nextPrefixSkip: number;
+  boundaryExact: boolean;
+  rows: DecodedInstructionRow[];
+  decodeDurationMs: number;
 }
 
 export interface PseudocodeLine {
   lineNumber: number;
   text: string;
-  va?: bigint;
-  indent: number;
+  linkedVa: number | null;
+  kind:
+    | 'signature'
+    | 'declaration'
+    | 'statement'
+    | 'branch'
+    | 'control'
+    | 'comment';
 }
 
-export interface UnpackProvenance {
-  parentName: string;
-  parentHash: string;
-  parentPackedBytes?: Uint8Array;
-  packerStripped: string;
-  stubEntryVa: bigint;
-  recoveredOepVa: bigint;
-  rebuiltImportsCount: number;
-  recoveredFunctionsCount: number;
-  recoveredStringsCount: number;
-  transferredNotesCount: number;
-  summaryNotes: string[];
-  limitations: string[];
+export interface DecompiledFunctionResult {
+  epoch: number;
+  functionVa: number;
+  functionName: string;
+  instructionCount: number;
+  basicBlockCount: number;
+  durationMs: number;
+  lines: PseudocodeLine[];
 }
 
-export interface RepackGateSummary {
+export type StackSlotCategory =
+  | 'caller_arg'
+  | 'return_addr'
+  | 'saved_reg'
+  | 'local_var'
+  | 'shadow_space';
+
+export type InstructionFramePhase = 'prologue' | 'body' | 'epilogue';
+
+export interface FunctionBoundarySpan {
+  kind: 'prologue' | 'epilogue';
+  index: number;
+  startVa: number;
+  endVa: number;
+  lastInsnVa: number;
+  byteLength: number;
+  instructionCount: number;
+  instructionVas: number[];
+  summaryText: string;
+}
+
+export interface StackFrameSlot {
   id: string;
   label: string;
-  va: bigint;
-  status: 'Enforced' | 'BypassedByPatch' | 'InvertedByPatch';
+  category: StackSlotCategory;
+  entrySpOffset: number;
+  frameRegOffset: number | null;
+  stackRegOffset: number;
+  primaryExpr: string;
+  secondaryExpr: string;
+  sizeBytes: number;
+  access: 'R' | 'W' | 'RW' | 'implicit';
+  refVas: number[];
+  hint: string | null;
+}
+
+export interface InstructionFrameState {
+  spDelta: number;
+  phase: InstructionFramePhase;
+  slotIds: string[];
+}
+
+export interface StackFrameAnalysisResult {
+  epoch: number;
+  functionVa: number;
+  functionEndVa: number;
+  functionName: string;
+  functionGuessed: boolean;
+  arch: ArchMode;
+  hasFramePointer: boolean;
+  framePointerReg: 'rbp' | 'ebp' | 'rsp' | 'esp';
+  stackPointerReg: 'rsp' | 'esp';
+  returnAddressBytes: number;
+  savedRegsBytes: number;
+  savedRegisters: string[];
+  localAllocationBytes: number;
+  outgoingArgAreaBytes: number;
+  totalFrameBytes: number;
+  abiAligned16: boolean;
+  abiAlignmentNote: string;
+  hasNestedCalls: boolean;
+  prologue: FunctionBoundarySpan | null;
+  epilogues: FunctionBoundarySpan[];
+  slots: StackFrameSlot[];
+  instructionStates: Record<number, InstructionFrameState>;
+}
+
+export interface HexSliceResult {
+  epoch: number;
+  startOffset: number;
+  totalFileSize: number;
+  bytes: Uint8Array;
+  patchedOffsets: number[];
+}
+
+export interface SearchMatch {
+  va: number;
+  fileOffset: number;
+  kind: 'symbol' | 'string' | 'import' | 'aob' | 'address' | 'bytes' | 'function';
+  label: string;
   detail: string;
 }
 
-export interface RepackProvenance {
-  sourceUnpackedName: string;
-  sourceUnpackedHash: string;
-  parentTemplateName: string;
-  parentPackedBytes?: Uint8Array;
-  packerProfile: string;
-  bakedPatchCount: number;
-  bakedPatchSummaries: string[];
-  payloadSize: number;
-  containerSize: number;
-  stubEntryVa: bigint;
-  targetOepVa: bigint;
-  roundTripVerified: boolean;
-  preservedSections: string[];
-  gateSummaries: RepackGateSummary[];
-  carriedContext: {
-    userComments: Record<string, string>;
-    userRenames: Record<string, string>;
-    bookmarks: { va: bigint; label: string }[];
-    notes: string;
-  };
+export interface PatchSpanRecord {
+  va: number;
+  rva: number;
+  fileOffset: number;
+  sectionName: string;
+  originalBytes: number[];
+  patchedBytes: number[];
 }
 
-export interface StartupRequirement {
-  id: string;
-  kind: 'login_name' | 'login_date' | 'license_key' | 'config_file' | 'registry_state' | 'network_endpoint';
-  label: string;
-  required: boolean;
-  confidence: 'Proven' | 'Candidate';
-  expectedFormat: string;
-  plainExplanation: string;
-  failureConsequence: string;
-  evidenceSource: string;
-  checkVa?: bigint;
-  functionName?: string;
-  exampleValidValue: string;
+export type PatchCmdDefaultMode = 'copy_on_write' | 'in_place_backup';
+
+export interface PatchCmdExportOptions {
+  recalculatePeChecksum: boolean;
+  defaultMode: PatchCmdDefaultMode;
 }
 
-export interface BinaryDocument {
-  id: string;
-  name: string;
-  hash: string;
+export interface PeHeaderRepairSummary {
+  applicable: boolean;
+  oldCheckSum: number;
+  newCheckSum: number;
+  checksumUpdated: boolean;
+}
+
+export interface PatchCmdFlagCapability {
+  flag: string;
+  commandPreview: string;
+  description: string;
+}
+
+export interface ExportedPatchCmdBundle {
+  epoch: number;
+  scriptFileName: string;
+  manifestFileName: string;
+  logFileName: string;
+  outputBinaryName: string;
+  backupBinaryName: string;
+  targetFileName: string;
+  fileSize: number;
+  imageBase: number;
+  baselineFnv1a64Hex: string;
+  patchedFnv1a64Hex: string;
+  baselineSha256Hex: string;
+  patchedSha256Hex: string;
+  options: PatchCmdExportOptions;
+  peHeaderRepair: PeHeaderRepairSummary;
+  supportedFlags: PatchCmdFlagCapability[];
+  spans: PatchSpanRecord[];
+  cmdScript: string;
+  jsonManifest: string;
+  previewAuditLog: string;
+  patchedBinaryBytes: Uint8Array;
+}
+
+export interface ParsedBinarySummary {
+  epoch: number;
+  fileName: string;
+  fileSize: number;
   format: BinaryFormat;
   arch: ArchMode;
-  imageBase: bigint;
-  entryPointVa: bigint;
-  originalBytes: Uint8Array;
-  workingBytes: Uint8Array;
+  imageBase: number;
+  entryPointVa: number;
   sections: BinarySection[];
-  imports: ImportEntry[];
-  exports: ExportEntry[];
+  imports: BinaryImport[];
+  exports: BinaryExport[];
+  functions: FunctionEntry[];
   strings: ExtractedString[];
-  instructions: DecodedInstruction[];
-  vaToInsnIndex: Map<bigint, number>;
-  functions: FunctionRecord[];
-  xrefs: XrefRecord[];
-  triageStages: TriageStage[];
-  startupRequirements: StartupRequirement[];
-  unpackProvenance?: UnpackProvenance;
-  repackProvenance?: RepackProvenance;
-  packer: PackerFinding;
-  embeddedPayloads: EmbeddedPayload[];
-  patchSets: PatchSet[];
-  patches: PatchRecord[];
-  userComments: Record<string, string>;
-  userRenames: Record<string, string>;
-  bookmarks: { va: bigint; label: string }[];
-  notes: string;
+  packer: PackerAssessment;
+  pages: CodePageDescriptor[];
+  totalExecutableBytes: number;
+  totalEstimatedRows: number;
+  parseDurationMs: number;
+  patchCount: number;
+  unpackedFrom?: string;
 }
 
-export interface LiveRegisters {
-  RAX: bigint;
-  RBX: bigint;
-  RCX: bigint;
-  RDX: bigint;
-  RSI: bigint;
-  RDI: bigint;
-  RBP: bigint;
-  RSP: bigint;
-  RIP: bigint;
-  R8: bigint;
-  R9: bigint;
-  R10?: bigint;
-  R11?: bigint;
-  R12?: bigint;
-  R13?: bigint;
-  R14?: bigint;
-  R15?: bigint;
-  RFL?: bigint;
-  ZF: number;
-  CF: number;
-  SF: number;
-  OF: number;
-  PF: number;
-  DF?: number;
-}
-
-export interface LiveThreadInfo {
-  tid: number;
-  rip: bigint;
-  name: string;
-  suspended: boolean;
-}
-
-export interface LiveModuleInfo {
-  name: string;
-  base: bigint;
-  size: number;
-  path: string;
-  isMain: boolean;
-}
-
-export interface AntiDebugPolicyState {
-  preserveCodeIntegrity: boolean;
-  hideBeingDebugged: boolean;
-  normalizeProcessHeap: boolean;
-  hideProcessDebugQueries: boolean;
-  neutralizeInvalidHandleClose: boolean;
-  maskDebugRegisters: boolean;
-  interceptDirectSyscalls: boolean;
-  byteCleanNtdllDrHooks: boolean;
-  spoofExplorerParentPid: boolean;
-  bypassTlsCallbacks: boolean;
-  runAsInvoker: boolean;
-  pinnedDirectSyscallRvas: string;
-}
-
-export interface AntiDebugFinding {
-  id: string;
-  va: bigint;
-  kind:
-    | 'api_probe'
-    | 'direct_syscall'
-    | 'peb_read'
-    | 'code_crc_int3'
-    | 'timing_rdtsc'
-    | 'thread_hide';
-  severity: 'Blocker' | 'High' | 'Medium';
-  title: string;
-  instructionText: string;
-  failureSymptom: string;
-  policyKey: keyof Omit<AntiDebugPolicyState, 'pinnedDirectSyscallRvas'>;
-  mitigation: string;
-  concealed: boolean;
-}
-
-export type WorkflowCategory =
-  | 'denial'
-  | 'login'
-  | 'subscribe'
-  | 'anti_debug'
-  | 'success'
-  | 'other';
-
-export interface WorkflowStringTrail {
-  id: string;
-  stringVa: bigint;
-  stringFileOffset: number;
-  stringValue: string;
-  encoding: 'ASCII' | 'UTF-16LE';
-  category: WorkflowCategory;
-  relevanceScore: number;
-  matchedKeywords: string[];
-  refVa?: bigint;
-  refInstructionText?: string;
-  ownerFunctionVa?: bigint;
-  ownerFunctionName?: string;
-  ownerIsHeuristicName?: boolean;
-  predicateVa?: bigint;
-  predicateText?: string;
-  controllingGateVa?: bigint;
-  controllingGateText?: string;
-  gatePatchedState: 'Unmodified' | 'Bypassed (NOP)' | 'Inverted' | 'Patched';
-  branchPolarity: string;
-  upstreamCallVa?: bigint;
-  upstreamCalleeVa?: bigint;
-  upstreamCalleeName?: string;
-  upstreamByteChecks: string[];
-  honestyNote: string;
-}
-
-export interface TraceHitRecord {
-  step: number;
-  va: bigint;
-  funcName: string;
-  insnText: string;
-  landmark: 'ANTI_DEBUG_MASKED' | 'VALIDATOR_CALL' | 'DECISION_GATE' | 'WORKFLOW_STRING' | 'STEP';
-  category?: WorkflowCategory;
-  detail: string;
-}
-
-export interface LaunchBlockedError {
-  title: string;
-  code: string;
-  va: bigint;
-  detail: string;
-  requiredFixes: string[];
-}
-
-export interface LiveSessionState {
-  attached: boolean;
-  paused: boolean;
-  stealthMode: boolean;
-  launchBlockedError: LaunchBlockedError | null;
-  pid: number;
-  tid: number;
-  sessionId: number;
-  lastEvent: string;
-  ripVa: bigint;
-  registers: LiveRegisters;
-  changedRegs: string[];
-  traceEnabled: boolean;
-  tracedVas: Set<string>;
-  traceHits: TraceHitRecord[];
-  antiDebugEvents: {
-    id: number;
-    va: bigint;
-    probe: string;
-    mitigation: string;
-    status: 'Concealed' | 'Triggered';
-  }[];
-  threads: LiveThreadInfo[];
-  modules: LiveModuleInfo[];
-  debugOutput: string[];
-  watchExpressions: string[];
-  antiDebugPolicy: AntiDebugPolicyState;
-  callStack: { frame: number; funcName: string; va: bigint; returnVa: bigint }[];
-  serverWatchActive: boolean;
-  networkEvents: {
-    id: number;
-    api: string;
-    endpoint: string;
-    direction: 'Connect' | 'Request' | 'Reply';
-    bytes: number;
-    status: string;
-    callerVa: bigint;
-  }[];
+export interface WorkerTelemetry {
+  workerBusy: boolean;
+  activeStage: string;
+  progressPercent: number;
+  lastParseMs: number;
+  lastPageDecodeMs: number;
+  cachedPages: number;
+  maxCachedPages: number;
+  totalVirtualRows: number;
+  renderedDomRows: number;
+  workerBytesOwned: number;
 }

@@ -105,6 +105,9 @@ struct CodeExportRequest {
     // request". A non-zero mismatch fails against the captured revision. Exports
     // describe that immutable revision even if the source is subsequently edited.
     uint64_t expectedImageRevision = 0;
+
+    // When true (Stealth Mode), omit DisasmStudio tool-identifying header banners.
+    bool hideToolSignatures = false;
 };
 
 enum class CodeExportPhase : uint8_t {

@@ -547,6 +547,8 @@ public:
     AntiDebugPolicy antiDebugPolicy();
     AntiDebugCapabilityReport antiDebugCapabilityReport();
     bool requestVirtualPatchSync(DebugTargetIdentity expected);
+    void setStealthMode(bool enabled) noexcept { stealthMode_.store(enabled, std::memory_order_release); }
+    bool stealthMode() const noexcept { return stealthMode_.load(std::memory_order_acquire); }
 
     // Captured-target memory observation is the public boundary. Runtime address
     // zero is valid; malformed or overflowing spans refuse before touching output
@@ -1005,6 +1007,7 @@ private:
     std::unique_ptr<IDisassembler> ownDis_;     // x64 length/flow decoder (native targets)
     std::unique_ptr<IDisassembler> ownDis32_;   // x86 length/flow decoder (WOW64 targets)
     std::atomic<bool>  isWow64_{false};         // target is a 32-bit (WOW64) process
+    std::atomic<bool>  stealthMode_{false};     // suppresses on-disk diagnostic signature files
 
     std::thread        thread_;
     // Serializes every synchronous lifecycle API and ownership of thread_. The

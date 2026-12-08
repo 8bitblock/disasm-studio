@@ -1425,6 +1425,42 @@ int main(void)
         fs::remove(oldBackup);
     }
 
+    // Stealth Mode `hideToolSignatures` omits DisasmStudio branding across ASM,
+    // compilable C, readable pseudo-C, and Python pseudocode exports.
+    {
+        ExportStubDisasm stub;
+        CodeExportFunction fn;
+        fn.address = 0x1000;
+        fn.size = 4;
+        fn.name = "stealth_sample";
+
+        auto runExport = [&](CodeExportFormat fmt, CodeExportCStyle style, bool hide) {
+            CodeExportRequest r;
+            r.binary = &bin;
+            r.arch = Arch::X64;
+            r.format = fmt;
+            r.cStyle = style;
+            r.sourceName = "target.exe";
+            r.functions = { fn };
+            r.hideToolSignatures = hide;
+            std::ostringstream oss;
+            const auto res = GenerateCodeExport(r, stub, oss);
+            CHECK(res.success, "hideToolSignatures export succeeds");
+            return oss.str();
+        };
+
+        CHECK(runExport(CodeExportFormat::Asm, CodeExportCStyle::Readable, false).find("DisasmStudio") != std::string::npos,
+              "default ASM export includes DisasmStudio header");
+        CHECK(runExport(CodeExportFormat::Asm, CodeExportCStyle::Readable, true).find("DisasmStudio") == std::string::npos,
+              "stealth ASM export omits DisasmStudio signature");
+        CHECK(runExport(CodeExportFormat::C, CodeExportCStyle::Compilable, true).find("DisasmStudio") == std::string::npos,
+              "stealth compilable C export omits DisasmStudio signature");
+        CHECK(runExport(CodeExportFormat::C, CodeExportCStyle::Readable, true).find("DisasmStudio") == std::string::npos,
+              "stealth readable pseudo-C export omits DisasmStudio signature");
+        CHECK(runExport(CodeExportFormat::C, CodeExportCStyle::Python, true).find("DisasmStudio") == std::string::npos,
+              "stealth Python pseudocode export omits DisasmStudio signature");
+    }
+
 #ifdef _WIN32
     const std::string compile = "cl /nologo /TC /c \"" + outPath + "\" /Fo\"" + objPath +
                                 "\" >\"" + logPath + "\" 2>&1";

@@ -317,6 +317,8 @@ struct AppContext {
     SymbolResolverOptions          symbolOptions;
     uint64_t                       symbolOptionsRevision = 1;
     bool                           requestedSymbolSettings = false;
+    bool                           stealthMode = false;
+    bool                           requestedSettingsPopup = false;
 
     // A tab sets this true during render() when it needs the UI to keep redrawing
     // even while idle (e.g. the live connection monitor's auto-refresh). Reset to
@@ -1192,7 +1194,11 @@ private:
     void renderOpenAppPopup();
     void renderElevationPromptPopup();
     void relaunchAsAdministrator();
+    void renderSettingsPopup();
     void renderSymbolSettingsPopup();
+    void setStealthMode(bool enabled, bool offerRelaunchToast = true);
+    bool relaunchIntoStealthHost();
+    void applyNativeWindowIdentity();
     void browseDllCustomHost();
     void saveBinaryAs();        // splice accumulated patches into a copy on disk (result -> toast)
     bool savePatchLauncher(bool immediateMode = false); // export .cmd + .dspatch keeping target .exe untouched
@@ -1520,6 +1526,7 @@ private:
     bool                               elevationPromptBreakAtEntry_ = true;
     bool                               elevationPromptRunFreely_ = false;
 
+    bool                               settingsPopupOpen_ = false;
     bool                               symbolSettingsOpen_ = false;
     bool                               symbolNetworkDraft_ = false;
     bool                               symbolSourceDraft_ = true;

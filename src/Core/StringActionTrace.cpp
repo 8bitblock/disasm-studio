@@ -324,7 +324,8 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
         };
         for (size_t n = 0; n < data.nodes.size(); ++n) {
             if ((n & 63u) == 0 && stopped()) return result;
-            if (distanceTo(n) < 0) continue;
+            const int dist = distanceTo(n);
+            if (dist < 0) continue;
             const auto& in = *data.nodes[n].instruction;
             if (InstructionIsCall(in)) {
                 uint64_t target = 0;
@@ -333,9 +334,12 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
                     ? "Decoded direct call on a bounded control-flow route to the anchor. Follow the callee or its other callers, then observe when this site executes. Call reachability does not prove runtime behavior."
                     : "Decoded indirect call on a bounded control-flow route to the anchor. The runtime destination is unresolved; nearby names or stale direct-target metadata do not resolve it.", direct, target);
                 const auto setups = callSetups(data, n, arch, limits.maxInstructionDistance);
-                // Local setups are associated with this anchor only when the
-                // anchor itself participates, or is this exact selected call.
-                if (n == state.anchor || std::find(setups.begin(), setups.end(), state.anchor) != setups.end()) {
+                // Retain same-block register/stack setups for the anchor's own call
+                // as well as nearby calls on the bounded route (<= 24 edges) so string
+                // and constant arguments passed along the control-flow path stay visible.
+                const bool anchorParticipates =
+                    n == state.anchor || std::find(setups.begin(), setups.end(), state.anchor) != setups.end();
+                if (anchorParticipates || dist <= 24) {
                     for (size_t setup : setups) {
                         const auto& input = *data.nodes[setup].instruction;
                         const std::string evidence = input.mnemonic == "push"
@@ -355,11 +359,36 @@ StringActionTraceResult TraceStringActions(const std::vector<StringActionTraceFu
                         ? "Decoded conditional branch on a bounded route to the anchor. Inspect its comparison and observe both outcomes; the destination alone does not identify the desired behavior."
                         : "Decoded comparison/test on a bounded route to the anchor. Its operands may reveal a selector or state check; no field meaning, accepted value or consuming branch is inferred.",
                     targetValid, target);
-            } else if (scalarMemoryRead(in)) {
-                addLead(data, n, StringActionLeadRole::MemoryRead,
-                    "Decoder reports a non-stack scalar memory read on a bounded control-flow route to the anchor. "
-                    "Inspect this instruction while paused to locate the state it reads. Its runtime address, value, "
-                    "field meaning and relationship to any later test remain unproved; segment-relative reads also require the current thread context.");
+            } else {
+                if (scalarMemoryRead(in)) {
+                    addLead(data, n, StringActionLeadRole::MemoryRead,
+                        "Decoder reports a non-stack scalar memory read on a bounded control-flow route to the anchor. "
+                        "Inspect this instruction while paused to locate the state it reads. Its runtime address, value, "
+                        "field meaning and relationship to any later test remain unproved; segment-relative reads also require the current thread context.");
+                }
+                if (n != state.anchor && dist <= 24 && !InstructionEndsBlock(in)) {
+                    uint64_t refTarget = 0;
+                    bool hasStaticRef = false;
+                    if (!in.typedOperands.empty()) {
+                        for (const auto& operand : in.typedOperands) {
+                            if ((OperandReads(operand.access) || in.mnemonic == "lea") &&
+                                TryGetStaticMemoryAddress(in, operand, refTarget)) {
+                                hasStaticRef = true;
+                                break;
+                            }
+                        }
+                    } else if (in.mnemonic == "lea" && TryGetInstrDataRef(in, refTarget)) {
+                        hasStaticRef = true;
+                    }
+                    if (!hasStaticRef && TryGetInstrImmRef(in, refTarget)) {
+                        hasStaticRef = true;
+                    }
+                    if (hasStaticRef) {
+                        addLead(data, n, StringActionLeadRole::Reference,
+                            "Decoded static address or immediate operand on a bounded control-flow route near the anchor. "
+                            "Inspect the referenced bytes in the static image to check whether it names a nearby string, table or constant; proximity does not prove parameter use or runtime execution.");
+                    }
+                }
             }
         }
         for (const auto& mutation : data.mutations) {

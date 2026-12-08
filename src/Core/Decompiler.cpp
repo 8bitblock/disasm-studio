@@ -342,8 +342,6 @@ DecompileIRFunction BuildNormalizedDecompilerIR(
     std::vector<std::unordered_map<std::string, ValueId>> entryValues(
         result.blocks.size());
     std::vector<std::unordered_set<std::string>> resolving(result.blocks.size());
-    std::function<ValueId(size_t, const std::string&)> entryValue;
-    std::function<ValueId(size_t, const std::string&)> exitValue;
     auto makePhi = [&](size_t blockIndex, const std::string& state) {
         DecompileIRValue value;
         value.kind = DecompileIRValueKind::Phi;
@@ -359,58 +357,124 @@ DecompileIRFunction BuildNormalizedDecompilerIR(
         result.blocks[blockIndex].entryPhis.push_back(id);
         return id;
     };
-    exitValue = [&](size_t blockIndex, const std::string& state) -> ValueId {
-        const auto definition = lastDefinitions[blockIndex].find(state);
-        if (definition != lastDefinitions[blockIndex].end()) return definition->second;
-        return entryValue(blockIndex, state);
-    };
-    entryValue = [&](size_t blockIndex, const std::string& state) -> ValueId {
-        const auto memo = entryValues[blockIndex].find(state);
-        if (memo != entryValues[blockIndex].end()) return memo->second;
+    auto entryValue = [&](size_t rootBlock, const std::string& state) -> ValueId {
+        if (const auto memo = entryValues[rootBlock].find(state);
+            memo != entryValues[rootBlock].end())
+            return memo->second;
 
-        const bool external = roots[blockIndex] != 0;
-        const size_t sourceCount = result.blocks[blockIndex].predecessors.size() +
-                                   (external ? 1u : 0u);
-        if (!sourceCount) {
-            const ValueId value = undefinedFor(state);
-            entryValues[blockIndex][state] = value;
-            return value;
-        }
-        if (sourceCount == 1 && !external) {
-            if (!resolving[blockIndex].insert(state).second)
-                return makePhi(blockIndex, state);
-            const ValueId value = exitValue(
-                result.blocks[blockIndex].predecessors.front(), state);
-            resolving[blockIndex].erase(state);
-            // A back-edge may have published this single-predecessor Phi while
-            // the predecessor was being resolved. Complete that exact identity;
-            // replacing the memo leaves the loop's earlier references empty.
-            if (const auto pending = entryValues[blockIndex].find(state);
-                pending != entryValues[blockIndex].end()) {
-                const ValueId phi = pending->second;
-                valueAt(phi).phiInputs.push_back({
-                    result.blocks[blockIndex].predecessors.front(), false, value});
-                addUnique(valueAt(phi).inputs, value);
-                return phi;
+        enum class FrameKind : uint8_t { EnterBlock, SinglePredResume, MultiPredStep };
+        struct Frame {
+            FrameKind kind = FrameKind::EnterBlock;
+            size_t blockIndex = 0;
+            size_t predBlock = 0;
+            size_t nextPredIdx = 0;
+            ValueId phi = 0;
+            bool awaitingIncoming = false;
+        };
+
+        std::vector<Frame> stack;
+        stack.push_back({FrameKind::EnterBlock, rootBlock, 0, 0, 0, false});
+        ValueId retVal = 0;
+
+        auto pushExitValue = [&](size_t blockIndex) {
+            const auto definition = lastDefinitions[blockIndex].find(state);
+            if (definition != lastDefinitions[blockIndex].end()) {
+                retVal = definition->second;
+                return;
             }
-            entryValues[blockIndex][state] = value;
-            return value;
-        }
+            stack.push_back({FrameKind::EnterBlock, blockIndex, 0, 0, 0, false});
+        };
 
-        // Publish the phi before following back-edges so cyclic inputs resolve
-        // to this exact merge value rather than relying on an iteration cap.
-        const ValueId phi = makePhi(blockIndex, state);
-        if (external) {
-            const ValueId incoming = undefinedFor(state);
-            valueAt(phi).phiInputs.push_back({blockIndex, true, incoming});
-            addUnique(valueAt(phi).inputs, incoming);
+        while (!stack.empty()) {
+            Frame& f = stack.back();
+            if (f.kind == FrameKind::EnterBlock) {
+                const size_t blockIndex = f.blockIndex;
+                if (const auto memo = entryValues[blockIndex].find(state);
+                    memo != entryValues[blockIndex].end()) {
+                    retVal = memo->second;
+                    stack.pop_back();
+                    continue;
+                }
+
+                const bool external = roots[blockIndex] != 0;
+                const auto& preds = result.blocks[blockIndex].predecessors;
+                const size_t sourceCount = preds.size() + (external ? 1u : 0u);
+                if (!sourceCount) {
+                    const ValueId value = undefinedFor(state);
+                    entryValues[blockIndex][state] = value;
+                    retVal = value;
+                    stack.pop_back();
+                    continue;
+                }
+                if (sourceCount == 1 && !external) {
+                    if (!resolving[blockIndex].insert(state).second) {
+                        retVal = makePhi(blockIndex, state);
+                        stack.pop_back();
+                        continue;
+                    }
+                    const size_t pred = preds.front();
+                    f.kind = FrameKind::SinglePredResume;
+                    f.predBlock = pred;
+                    pushExitValue(pred);
+                    continue;
+                }
+
+                // Publish the phi before following back-edges so cyclic inputs resolve
+                // to this exact merge value rather than relying on an iteration cap.
+                const ValueId phi = makePhi(blockIndex, state);
+                if (external) {
+                    const ValueId incoming = undefinedFor(state);
+                    valueAt(phi).phiInputs.push_back({blockIndex, true, incoming});
+                    addUnique(valueAt(phi).inputs, incoming);
+                }
+                f.kind = FrameKind::MultiPredStep;
+                f.phi = phi;
+                f.nextPredIdx = 0;
+                f.awaitingIncoming = false;
+                continue;
+            }
+
+            if (f.kind == FrameKind::SinglePredResume) {
+                const size_t blockIndex = f.blockIndex;
+                const size_t pred = f.predBlock;
+                const ValueId value = retVal;
+                stack.pop_back();
+                resolving[blockIndex].erase(state);
+                // A back-edge may have published this single-predecessor Phi while
+                // the predecessor was being resolved. Complete that exact identity;
+                // replacing the memo leaves the loop's earlier references empty.
+                if (const auto pending = entryValues[blockIndex].find(state);
+                    pending != entryValues[blockIndex].end()) {
+                    const ValueId phi = pending->second;
+                    valueAt(phi).phiInputs.push_back({pred, false, value});
+                    addUnique(valueAt(phi).inputs, value);
+                    retVal = phi;
+                } else {
+                    entryValues[blockIndex][state] = value;
+                    retVal = value;
+                }
+                continue;
+            }
+
+            // FrameKind::MultiPredStep
+            const size_t blockIndex = f.blockIndex;
+            const auto& preds = result.blocks[blockIndex].predecessors;
+            if (f.awaitingIncoming) {
+                const size_t prevPred = preds[f.nextPredIdx - 1];
+                valueAt(f.phi).phiInputs.push_back({prevPred, false, retVal});
+                addUnique(valueAt(f.phi).inputs, retVal);
+                f.awaitingIncoming = false;
+            }
+            if (f.nextPredIdx < preds.size()) {
+                const size_t pred = preds[f.nextPredIdx++];
+                f.awaitingIncoming = true;
+                pushExitValue(pred);
+                continue;
+            }
+            retVal = f.phi;
+            stack.pop_back();
         }
-        for (size_t predecessor : result.blocks[blockIndex].predecessors) {
-            const ValueId incoming = exitValue(predecessor, state);
-            valueAt(phi).phiInputs.push_back({predecessor, false, incoming});
-            addUnique(valueAt(phi).inputs, incoming);
-        }
-        return phi;
+        return retVal;
     };
 
     auto sliceForName = [&](const std::string& name) {
@@ -3437,11 +3501,16 @@ static std::string pyNoneComparisons(std::string s) {
 }
 
 static size_t pyUnaryOperandEnd(const std::string& s, size_t start) {
-    while (start < s.size() && std::isspace((unsigned char)s[start])) ++start;
-    if (start >= s.size()) return std::string::npos;
-    if ((s[start] == '!' && start + 1 < s.size() && s[start + 1] != '=') ||
-        s[start] == '~' || s[start] == '+' || s[start] == '-')
-        return pyUnaryOperandEnd(s, start + 1);
+    for (;;) {
+        while (start < s.size() && std::isspace((unsigned char)s[start])) ++start;
+        if (start >= s.size()) return std::string::npos;
+        if ((s[start] == '!' && start + 1 < s.size() && s[start + 1] != '=') ||
+            s[start] == '~' || s[start] == '+' || s[start] == '-') {
+            ++start;
+            continue;
+        }
+        break;
+    }
     if (s[start] == '(') {
         const size_t close = pyMatchParen(s, start);
         return close == std::string::npos ? close : close + 1;

@@ -15,10 +15,17 @@ const char* PathTagName(PathTag t) {
     return "?";
 }
 
-bool DependsOnInput(const ExprRef& e) {
-    if (!e) return false;
-    if (e->op == ExprOp::Var) return true;
-    for (const auto& k : e->kids) if (DependsOnInput(k)) return true;
+bool DependsOnInput(const ExprRef& root) {
+    if (!root) return false;
+    std::vector<const Expr*> work{root.get()};
+    while (!work.empty()) {
+        const Expr* e = work.back();
+        work.pop_back();
+        if (!e) continue;
+        if (e->op == ExprOp::Var) return true;
+        for (const auto& k : e->kids)
+            if (k) work.push_back(k.get());
+    }
     return false;
 }
 

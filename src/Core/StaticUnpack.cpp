@@ -1035,7 +1035,9 @@ bool validateManualBlocks(const std::vector<uint8_t>& input, const PeView& pe,
 
 std::string buildReport(const StaticUnpackResult& result) {
     std::ostringstream s;
-    s << "DisasmStudio static packed-output recovery report\n"
+    s << (result.hideToolSignatures
+              ? "Static packed-output recovery report\n"
+              : "DisasmStudio static packed-output recovery report\n")
       << "strategy: " << StaticUnpackStrategyName(result.strategy) << "\n"
       << "confidence: " << std::fixed << std::setprecision(2) << result.confidence << "\n"
       << "decoded: " << (result.decoded ? "yes" : "no") << "\n"
@@ -1359,6 +1361,7 @@ static StaticUnpackResult staticUnpackPeImpl(const std::vector<uint8_t>& input,
                                              const StaticUnpackProgressFn& progress,
                                              const StaticUnpackProbe* selectedProbe = nullptr) {
     StaticUnpackResult result;
+    result.hideToolSignatures = options.hideToolSignatures;
     if (!validCaps(options)) {
         addIssue(result.issues, StaticUnpackSeverity::Error, "invalid-caps",
                  "Static-unpack caps exceed fixed safety ceilings or are zero.");
@@ -2062,6 +2065,7 @@ struct StaticUnpackService::Impl {
                 currentProgress = { StaticUnpackPhase::Probing, 0, request.input.size(), 0, 0, 0 };
             }
             StaticUnpackResult result;
+            result.hideToolSignatures = request.options.hideToolSignatures;
             try {
                 bool sourceReady = true;
                 if (request.input.empty()) {

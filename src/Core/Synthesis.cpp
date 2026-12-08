@@ -72,18 +72,46 @@ static void ApplyInputs(SeedSource& seed, const std::vector<SymbolicInput>& inpu
 }
 
 // Substitute Var nodes with constants from `assign`, then evaluate.
-static ExprRef SubstVars(const ExprRef& e, const std::unordered_map<uint64_t, uint64_t>& assign) {
-    if (!e) return e;
-    if (e->op == ExprOp::Var) {
-        auto it = assign.find(e->val);
-        if (it != assign.end()) return C(it->second, e->bits);
-        return e;
+static ExprRef SubstVars(const ExprRef& root, const std::unordered_map<uint64_t, uint64_t>& assign) {
+    if (!root) return root;
+    if (root->op == ExprOp::Var) {
+        auto it = assign.find(root->val);
+        return it != assign.end() ? C(it->second, root->bits) : root;
     }
-    if (e->kids.empty()) return e;
-    std::vector<ExprRef> k; k.reserve(e->kids.size());
-    for (const auto& c : e->kids) k.push_back(SubstVars(c, assign));
-    auto m = std::make_shared<Expr>(); m->op = e->op; m->bits = e->bits; m->val = e->val; m->kids = std::move(k);
-    return m;
+    if (root->kids.empty()) return root;
+    struct Frame {
+        ExprRef node;
+        size_t nextKid = 0;
+        std::vector<ExprRef> kids;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, 0, {}});
+    stack.back().kids.reserve(root->kids.size());
+    ExprRef last;
+    while (!stack.empty()) {
+        Frame& f = stack.back();
+        if (f.nextKid < f.node->kids.size()) {
+            const ExprRef& c = f.node->kids[f.nextKid++];
+            if (!c) { f.kids.push_back(c); continue; }
+            if (c->op == ExprOp::Var) {
+                auto it = assign.find(c->val);
+                f.kids.push_back(it != assign.end() ? C(it->second, c->bits) : c);
+                continue;
+            }
+            if (c->kids.empty()) { f.kids.push_back(c); continue; }
+            Frame child{c, 0, {}};
+            child.kids.reserve(c->kids.size());
+            stack.push_back(std::move(child));
+            continue;
+        }
+        auto m = std::make_shared<Expr>();
+        m->op = f.node->op; m->bits = f.node->bits; m->val = f.node->val;
+        m->kids = std::move(f.kids);
+        last = std::move(m);
+        stack.pop_back();
+        if (!stack.empty()) stack.back().kids.push_back(std::move(last));
+    }
+    return last;
 }
 
 EnvelopeReport CheckEnvelope(const std::vector<Instruction>& insns, uint64_t lo, uint64_t hi) {

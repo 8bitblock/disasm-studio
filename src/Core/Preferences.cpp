@@ -183,6 +183,9 @@ bool ParsePreferences(std::string_view text, const PreferencesData& defaults,
         } else if (key == "decompiler_guided") {
             if (!parseBool(value, parsed.decompilerGuided)) return false;
             recognized = true;
+        } else if (key == "stealth_mode") {
+            if (!parseBool(value, parsed.stealthMode)) return false;
+            recognized = true;
         } else if (key == "symbol_network") {
             if (!parseBool(value, parsed.symbolNetwork)) return false;
             recognized = true;
@@ -244,6 +247,7 @@ bool SerializePreferences(const PreferencesData& data,
     encoded += "navigator_optional=" + std::to_string(data.navigatorOptionalMask) + "\n";
     encoded += std::string("analysis_queue_collapsed=") + (data.analysisQueueCollapsed ? "1\n" : "0\n");
     encoded += std::string("decompiler_guided=") + (data.decompilerGuided ? "1\n" : "0\n");
+    encoded += std::string("stealth_mode=") + (data.stealthMode ? "1\n" : "0\n");
     encoded += std::string("symbol_network=") + (data.symbolNetwork ? "1\n" : "0\n");
     encoded += "symbol_cache=" + data.symbolCache + "\n";
     encoded += "symbol_server=" + data.symbolServer + "\n";

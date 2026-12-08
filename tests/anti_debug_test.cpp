@@ -1132,6 +1132,202 @@ int main() {
         assert(stagedBatch.find("-- %*") != std::string::npos);
     }
 
+    // 18. Stealth Mode process-name obfuscation & static binary analysis signature scanner.
+    {
+        assert(ContainsDebuggerSignatureToken("DisasmStudio.exe"));
+        assert(ContainsDebuggerSignatureToken("C:\\Tools\\x64dbg\\x64dbg.exe"));
+        assert(ContainsDebuggerSignatureToken("OllyDbg"));
+        assert(!IsObfuscatedStealthProcessName("C:\\Tools\\DisasmStudio\\DisasmStudio.exe"));
+        assert(!IsObfuscatedStealthProcessName("DisasmStudio.exe"));
+        assert(!IsObfuscatedStealthProcessName("WinDbgX.exe"));
+        assert(!IsObfuscatedStealthProcessName("custom_debug_tool.exe"));
+        assert(!IsObfuscatedStealthProcessName(""));
+
+        const uint64_t seedWin = ComputeStealthHostSeed("C:\\Tools\\DisasmStudio\\DisasmStudio.exe");
+        const uint64_t seedNorm = ComputeStealthHostSeed("c:/tools/disasmstudio/disasmstudio.exe");
+        assert(seedWin != 0 && seedWin == seedNorm);
+
+        const std::string hostExe = BuildStealthHostExecutableName(seedWin);
+        assert(hostExe.starts_with("WinWorkspaceHost_") && hostExe.ends_with(".exe"));
+        assert(hostExe.size() == std::string_view("WinWorkspaceHost_00000000.exe").size());
+        assert(!ContainsDebuggerSignatureToken(hostExe));
+        assert(IsObfuscatedStealthProcessName(hostExe));
+        assert(IsObfuscatedStealthProcessName("C:\\Users\\Analyst\\AppData\\Local\\Temp\\WorkspaceHost\\" + hostExe));
+
+        const std::string winTitle = BuildStealthWindowTitle(seedWin);
+        assert(!winTitle.empty() && !ContainsDebuggerSignatureToken(winTitle));
+
+        // Build a synthetic PE32+ image with:
+        // - Import table in .rdata (RVA 0x2000) importing kernel32.dll!CreateToolhelp32Snapshot
+        //   and user32.dll!FindWindowW
+        // - Embedded ASCII "DisasmStudio" and UTF-16LE L"x64dbg" debugger signature strings
+        std::vector<uint8_t> pe(0x600u, 0u);
+        auto w16 = [&](size_t o, uint16_t v) {
+            pe[o + 0] = static_cast<uint8_t>(v & 0xFFu);
+            pe[o + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        };
+        auto w32 = [&](size_t o, uint32_t v) {
+            pe[o + 0] = static_cast<uint8_t>(v & 0xFFu);
+            pe[o + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            pe[o + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            pe[o + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        };
+        auto w64 = [&](size_t o, uint64_t v) {
+            w32(o, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+            w32(o + 4, static_cast<uint32_t>(v >> 32));
+        };
+
+        const size_t peOff = 0x80u;
+        const uint16_t optSize = 0xF0u;
+        w16(0x00, 0x5A4Du);
+        w32(0x3C, static_cast<uint32_t>(peOff));
+        w32(peOff + 0, 0x00004550u);
+        w16(peOff + 4, 0x8664u);
+        w16(peOff + 6, 2u);
+        w16(peOff + 20, optSize);
+        w16(peOff + 22, 0x0022u);
+
+        const size_t opt = peOff + 24u;
+        w16(opt + 0, 0x020Bu);
+        w32(opt + 16, 0x1000u);
+        w32(opt + 20, 0x1000u);
+        w64(opt + 24, 0x140000000ULL);
+        w32(opt + 32, 0x1000u);
+        w32(opt + 36, 0x0200u);
+        w16(opt + 40, 6u);
+        w16(opt + 48, 6u);
+        w32(opt + 56, 0x3000u);
+        w32(opt + 60, 0x200u);
+        w16(opt + 68, 3u);
+        w32(opt + 108, 16u);
+        // Import Directory (index 1 at opt + 112 + 8): RVA 0x2000, size 60 (3 descriptors)
+        w32(opt + 120, 0x2000u);
+        w32(opt + 124, 60u);
+
+        const size_t sh1 = opt + optSize;
+        std::memcpy(pe.data() + sh1, ".text\0\0\0", 8);
+        w32(sh1 + 8, 0x10u);
+        w32(sh1 + 12, 0x1000u);
+        w32(sh1 + 16, 0x200u);
+        w32(sh1 + 20, 0x200u);
+        w32(sh1 + 36, 0x60000020u);
+        pe[0x200] = 0xC3u; // ret
+
+        const size_t sh2 = sh1 + 40u;
+        std::memcpy(pe.data() + sh2, ".rdata\0\0", 8);
+        w32(sh2 + 8, 0x200u);
+        w32(sh2 + 12, 0x2000u);
+        w32(sh2 + 16, 0x200u);
+        w32(sh2 + 20, 0x400u);
+        w32(sh2 + 36, 0x40000040u);
+
+        // Layout inside .rdata (file offset 0x400 -> RVA 0x2000):
+        // +0x00 (20B): descriptor 0 (kernel32.dll): ILT=0x2040, Name=0x2080, IAT=0x2060
+        // +0x14 (20B): descriptor 1 (user32.dll):   ILT=0x2050, Name=0x2090, IAT=0x2070
+        // +0x28 (20B): null descriptor
+        // +0x40 (16B): ILT0 -> [0x20A0, 0]
+        // +0x50 (16B): ILT1 -> [0x20C0, 0]
+        // +0x60 (16B): IAT0 -> [0x20A0, 0]
+        // +0x70 (16B): IAT1 -> [0x20C0, 0]
+        // +0x80: "kernel32.dll\0"
+        // +0x90: "user32.dll\0"
+        // +0xA0: hint(0) + "CreateToolhelp32Snapshot\0"
+        // +0xC0: hint(0) + "FindWindowW\0"
+        // +0xE0: "Check: DisasmStudio\0"
+        // +0x100: L"x64dbg\0"
+        const size_t rd = 0x400u;
+        w32(rd + 0x00, 0x2040u); w32(rd + 0x0C, 0x2080u); w32(rd + 0x10, 0x2060u);
+        w32(rd + 0x14, 0x2050u); w32(rd + 0x20, 0x2090u); w32(rd + 0x24, 0x2070u);
+        w64(rd + 0x40, 0x20A0u);
+        w64(rd + 0x50, 0x20C0u);
+        w64(rd + 0x60, 0x20A0u);
+        w64(rd + 0x70, 0x20C0u);
+        std::memcpy(pe.data() + rd + 0x80, "kernel32.dll", 13);
+        std::memcpy(pe.data() + rd + 0x90, "user32.dll", 11);
+        std::memcpy(pe.data() + rd + 0xA2, "CreateToolhelp32Snapshot", 25);
+        std::memcpy(pe.data() + rd + 0xC2, "FindWindowW", 12);
+        std::memcpy(pe.data() + rd + 0xE0, "Check: DisasmStudio", 20);
+        const uint8_t wideX64dbg[] = { 'x',0,'6',0,'4',0,'d',0,'b',0,'g',0, 0,0 };
+        std::memcpy(pe.data() + rd + 0x100, wideX64dbg, sizeof(wideX64dbg));
+
+        const auto tmpStealthPe = std::filesystem::temp_directory_path() / "ds_stealth_static_scan_test.exe";
+        struct Guard { std::filesystem::path p; ~Guard() { std::error_code ec; std::filesystem::remove(p, ec); } } gStealth{ tmpStealthPe };
+        {
+            std::ofstream ofs(tmpStealthPe, std::ios::binary | std::ios::trunc);
+            assert(ofs.good());
+            ofs.write(reinterpret_cast<const char*>(pe.data()), static_cast<std::streamsize>(pe.size()));
+            assert(ofs.good());
+        }
+        BinaryFile stealthBin;
+        assert(stealthBin.load(tmpStealthPe.string()));
+
+        const auto exposedFindings = ScanStaticAntiDebugFindings(stealthBin, AntiDebugPolicy{}, 128, /*stealthModeActive=*/false);
+        bool sawProcScan = false, sawWinScan = false, sawAsciiSig = false, sawWideSig = false;
+        for (const auto& f : exposedFindings) {
+            if (f.category == "Process Scan" && f.indicator == "CreateToolhelp32Snapshot") {
+                sawProcScan = true;
+                assert(!f.concealedByPolicy);
+            } else if (f.category == "Window Scan" && f.indicator == "FindWindowW") {
+                sawWinScan = true;
+                assert(!f.concealedByPolicy);
+            } else if (f.category == "Debugger Signature" && f.indicator.find("DisasmStudio") != std::string::npos) {
+                sawAsciiSig = true;
+                assert(f.hasVA && f.va == 0x1400020E7ULL);
+                assert(!f.concealedByPolicy);
+            } else if (f.category == "Debugger Signature" && f.indicator.find("x64dbg") != std::string::npos) {
+                sawWideSig = true;
+                assert(f.hasVA && f.va == 0x140002100ULL);
+                assert(!f.concealedByPolicy);
+            }
+        }
+        assert(sawProcScan && sawWinScan && sawAsciiSig && sawWideSig);
+
+        const auto concealedFindings = ScanStaticAntiDebugFindings(stealthBin, AntiDebugPolicy{}, 128, /*stealthModeActive=*/true);
+        size_t concealedCount = 0;
+        for (const auto& f : concealedFindings) {
+            if (f.category == "Process Scan" || f.category == "Window Scan" || f.category == "Debugger Signature") {
+                assert(f.concealedByPolicy);
+                ++concealedCount;
+            }
+        }
+        assert(concealedCount == 4u);
+    }
+
+    // 19. Hardened BuildPatchLauncherBatchScript logging, preflight, CLI subcommands, stale-runner avoidance, and metacharacter sanitization.
+    {
+        const std::string cmd = BuildPatchLauncherBatchScript(
+            "C:\\Tools\\DisasmStudio\\DisasmStudio.exe",
+            "client.exe.dspatch");
+        assert(cmd.find("setlocal EnableExtensions DisableDelayedExpansion") != std::string::npos);
+        assert(cmd.find("DS_PATCH_LOG") != std::string::npos);
+        assert(cmd.find(".patch.log") != std::string::npos);
+        assert(cmd.find(":ds_log") != std::string::npos);
+        assert(cmd.find(":ds_help") != std::string::npos);
+        assert(cmd.find("--help") != std::string::npos);
+        assert(cmd.find("--verify") != std::string::npos);
+        assert(cmd.find("--status") != std::string::npos);
+        assert(cmd.find("--dry-run") != std::string::npos);
+        assert(cmd.find("--wait") != std::string::npos);
+        assert(cmd.find("if defined DS_SYNC") != std::string::npos);
+        assert(cmd.find("exit /b %ERRORLEVEL%") != std::string::npos);
+        assert(cmd.find("WinAppPatchHost.exe") != std::string::npos);
+        assert(cmd.find("WinAppPatchHost_%RANDOM%.exe") != std::string::npos);
+        assert(cmd.find("if not errorlevel 1") != std::string::npos);
+        assert(cmd.find("--run-patch-manifest") != std::string::npos);
+        assert(cmd.find("--log \"%DS_LOG%\"") != std::string::npos);
+        assert(cmd.find("-- %*") != std::string::npos);
+        assert(cmd.find("exit /b 2") != std::string::npos);
+
+        // Hostile batch metacharacters (& | < > ^ ` ! % " CR LF) must be stripped from embedded literals.
+        const std::string hostileCmd = BuildPatchLauncherBatchScript(
+            "C:\\Tools\"&whoami|calc%\r\n\\DisasmStudio.exe",
+            "bad\"&calc.exe|echo !SECRET!\r\n^`manifest.dspatch");
+        assert(hostileCmd.find("&calc.exe") == std::string::npos);
+        assert(hostileCmd.find("|echo") == std::string::npos);
+        assert(hostileCmd.find("!SECRET!") == std::string::npos);
+        assert(hostileCmd.find("&whoami") == std::string::npos);
+    }
+
     std::cout << "anti_debug_test: ok\n";
     return 0;
 }

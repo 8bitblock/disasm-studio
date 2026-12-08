@@ -873,8 +873,10 @@ private:
     size_t investigationCollectIndex_ = 0;
     size_t investigationXrefSourceIndex_ = 0;
     size_t investigationAuthorizationStageIndex_ = 0;
-    decltype(XrefIndex::toTarget)::const_iterator investigationXrefIt_{};
-    std::unordered_map<uint64_t, std::string>::const_iterator investigationCommentIt_{};
+    std::vector<uint64_t> investigationXrefTargets_;
+    std::vector<uint64_t> investigationCommentKeys_;
+    bool investigationXrefKeysReady_ = false;
+    bool investigationCommentKeysReady_ = false;
     uint64_t investigationCollectSignature_ = 0;
     uint64_t investigationPublishedSignature_ = ~uint64_t{0};
     uint64_t investigationPublishedGeneration_ = 0;

@@ -1219,9 +1219,12 @@ void App::loadPrefs() {
     defaults.symbolCache = defaultSymbolCachePath();
     defaults.symbolServer = "https://msdl.microsoft.com/download/symbols";
     defaults.symbolSource = defaults.symbolTypes = defaults.symbolLocals = true;
+    defaults.stealthMode = false;
 
     // Defaults are authoritative when no valid copy exists. In particular,
     // malformed prefs can never silently enable network symbol fetching.
+    ctx_.stealthMode = defaults.stealthMode;
+    ctx_.debug.setStealthMode(ctx_.stealthMode);
     ctx_.symbolOptions.networkEnabled = defaults.symbolNetwork;
     ctx_.symbolOptions.cacheDirectory = defaults.symbolCache;
     ctx_.symbolOptions.serverUrl = defaults.symbolServer;
@@ -1248,6 +1251,14 @@ void App::loadPrefs() {
     ctx_.navigatorOptionalMask = static_cast<uint32_t>(loaded.navigatorOptionalMask);
     ctx_.analysisQueueCollapsed = loaded.analysisQueueCollapsed;
     ctx_.decompilerGuided = loaded.decompilerGuided;
+    ctx_.stealthMode = loaded.stealthMode;
+    ctx_.debug.setStealthMode(ctx_.stealthMode);
+    if (ctx_.stealthMode &&
+        !ctx_.debug.snapshot().attached() &&
+        !ctx_.debug.antiDebugPolicy().enabled()) {
+        (void)ctx_.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+    }
+    applyNativeWindowIdentity();
     ctx_.symbolOptions.networkEnabled = loaded.symbolNetwork;
     ctx_.symbolOptions.cacheDirectory = std::move(loaded.symbolCache);
     ctx_.symbolOptions.serverUrl = std::move(loaded.symbolServer);
@@ -1272,6 +1283,7 @@ bool App::savePrefs() {
     data.navigatorOptionalMask = static_cast<int>(ctx_.navigatorOptionalMask);
     data.analysisQueueCollapsed = ctx_.analysisQueueCollapsed;
     data.decompilerGuided = ctx_.decompilerGuided;
+    data.stealthMode = ctx_.stealthMode;
     data.symbolNetwork = ctx_.symbolOptions.networkEnabled;
     data.symbolCache = ctx_.symbolOptions.cacheDirectory;
     data.symbolServer = ctx_.symbolOptions.serverUrl;
@@ -1314,6 +1326,195 @@ void App::setUiZoomPercent(int percent) {
     const int previous = theme::UiZoomPercent();
     theme::SetUiZoomPercent(percent);
     if (theme::UiZoomPercent() != previous) savePrefs();
+}
+
+void App::applyNativeWindowIdentity() {
+    const DWORD selfPid = ::GetCurrentProcessId();
+    const wchar_t* title = ctx_.stealthMode ? L"Workspace Host" : L"Studio Workspace";
+    HWND hwnd = nullptr;
+    while ((hwnd = ::FindWindowExW(nullptr, hwnd, L"StudioWorkspaceWnd", nullptr)) != nullptr) {
+        DWORD winPid = 0;
+        ::GetWindowThreadProcessId(hwnd, &winPid);
+        if (winPid == selfPid) {
+            ::SetWindowTextW(hwnd, title);
+        }
+    }
+}
+
+void App::setStealthMode(bool enabled, bool offerRelaunchToast) {
+    ctx_.stealthMode = enabled;
+    ctx_.debug.setStealthMode(enabled);
+    if (enabled &&
+        !ctx_.debug.snapshot().attached() &&
+        !ctx_.debug.antiDebugPolicy().enabled()) {
+        (void)ctx_.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+    }
+    applyNativeWindowIdentity();
+    antiDebugFindingsPolicyDigest_ = 0;
+    savePrefs();
+    if (!offerRelaunchToast) return;
+    if (enabled) {
+        if (IsCurrentProcessStealthNamed()) {
+            ui::Toast(ui::ToastKind::Success,
+                      "Stealth Mode enabled: debugger signatures hidden and running under obfuscated process name (" +
+                          CurrentProcessExecutableLeafUtf8() + ").");
+        } else {
+            ui::Toast(ui::ToastKind::Info,
+                      "Stealth Mode enabled: UI and static-analysis debugger signatures hidden. Open View > Settings... to relaunch under an obfuscated process name now.");
+        }
+    } else {
+        ui::Toast(ui::ToastKind::Info, "Stealth Mode disabled.");
+    }
+}
+
+bool App::relaunchIntoStealthHost() {
+    if (ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy) {
+        ui::Toast(ui::ToastKind::Warn,
+                  "Detach the active debug session before relaunching under an obfuscated process name.");
+        return false;
+    }
+    if (!ctx_.saveProject()) {
+        ui::Toast(ui::ToastKind::Error,
+                  ctx_.projectSaveError.empty()
+                      ? "Could not save the current project before relaunching."
+                      : ctx_.projectSaveError);
+        return false;
+    }
+    ctx_.stealthMode = true;
+    ctx_.debug.setStealthMode(true);
+    savePrefs();
+
+    std::vector<std::string> reopenPaths;
+    for (const auto& doc : ctx_.staticDocuments()) {
+        if (!doc.mapped && !doc.path.empty())
+            reopenPaths.push_back(doc.path);
+    }
+
+    std::string stagedPath;
+    std::string err;
+    if (!StageAndLaunchStealthHost(reopenPaths, &stagedPath, &err)) {
+        ui::Toast(ui::ToastKind::Error, err.empty() ? "Could not stage obfuscated host executable." : err);
+        return false;
+    }
+    requestExit();
+    return true;
+}
+
+void App::renderSettingsPopup() {
+    if (ctx_.requestedSettingsPopup) {
+        ctx_.requestedSettingsPopup = false;
+        settingsPopupOpen_ = true;
+        ImGui::OpenPopup("Settings");
+    }
+    if (!settingsPopupOpen_) return;
+
+    prepareWorkbenchDialog(680.0f, 0.0f);
+    if (!ImGui::BeginPopupModal("Settings", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        settingsPopupOpen_ = false;
+        return;
+    }
+
+    ImGui::SeparatorText("Stealth Mode & Static Analysis Concealment");
+    bool stealthDraft = ctx_.stealthMode;
+    if (ImGui::Checkbox("Stealth Mode (obfuscate process naming & hide debugger signatures)", &stealthDraft)) {
+        setStealthMode(stealthDraft, false);
+    }
+    ImGui::TextWrapped(
+        "Obfuscates the workbench process identity and strips debugger/disassembler signatures during static binary analysis so targets running on the same system cannot detect DisasmStudio via process snapshots, window scans, temp paths, or exported artifacts.");
+
+    const std::string curLeaf = CurrentProcessExecutableLeafUtf8();
+    const std::string curFull = CurrentProcessExecutablePathUtf8();
+    const bool procObfuscated = IsObfuscatedStealthProcessName(curLeaf);
+    const std::string targetHostLeaf = BuildStealthHostExecutableName(ComputeStealthHostSeed(curFull));
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Active process image:");
+    ImGui::SameLine();
+    ImGui::TextColored(procObfuscated ? theme::col::good() : theme::col::warn(),
+                       "%s (%s)",
+                       curLeaf.empty() ? "unknown" : curLeaf.c_str(),
+                       procObfuscated ? "obfuscated" : "signature exposed");
+    if (!procObfuscated) {
+        ImGui::TextDisabled("Next launch / staged host name: %%TEMP%%\\WorkspaceHost\\%s",
+                            targetHostLeaf.c_str());
+        const bool busySession = ctx_.debug.snapshot().attached() || ctx_.debug.lifecycleSnapshot().busy;
+        ImGui::BeginDisabled(busySession);
+        if (ImGui::Button("Relaunch Under Obfuscated Process Name Now")) {
+            if (relaunchIntoStealthHost()) {
+                settingsPopupOpen_ = false;
+                ImGui::CloseCurrentPopup();
+                ImGui::EndDisabled();
+                ImGui::EndPopup();
+                return;
+            }
+        }
+        ImGui::EndDisabled();
+        if (busySession && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Detach the active debug session before relaunching.");
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::BulletText("Window & UI identity: %s",
+                      ctx_.stealthMode ? "Neutral ('WS' / 'Workspace Host')" : "Default ('DS' / 'DisasmStudio')");
+    ImGui::BulletText("Static export, unpack & temp paths: %s",
+                      ctx_.stealthMode ? "Tool watermarks & diagnostic files suppressed" : "Standard headers");
+    ImGui::BulletText("Static anti-debug scanner: flags Process Scan, Window Scan & embedded signature literals");
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Appearance & Layout");
+    int curTheme = static_cast<int>(theme_);
+    if (ImGui::BeginCombo("Theme", theme::ThemeName(theme_))) {
+        for (int i = 0; i < static_cast<int>(theme::ThemeId::Count); ++i) {
+            const auto id = static_cast<theme::ThemeId>(i);
+            if (ImGui::Selectable(theme::ThemeName(id), curTheme == i)) {
+                theme_ = id;
+                theme::ApplyTheme(id);
+                savePrefs();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::BeginCombo("Density", theme::DensityName(density_))) {
+        const theme::Density opts[] = {
+            theme::Density::Compact,
+            theme::Density::Comfortable,
+            theme::Density::Spacious
+        };
+        for (theme::Density d : opts) {
+            if (ImGui::Selectable(theme::DensityName(d), density_ == d)) {
+                density_ = d;
+                theme::SetDensity(d);
+                theme::ApplyTheme();
+                savePrefs();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    int zoom = theme::UiZoomPercent();
+    if (ImGui::SliderInt("UI Zoom (%)", &zoom, kMinUiZoomPercent, kMaxUiZoomPercent, "%d%%")) {
+        setUiZoomPercent(zoom);
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    if (ImGui::Button("Symbol Settings...")) {
+        settingsPopupOpen_ = false;
+        ctx_.requestedSymbolSettings = true;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Hide Debugger / Anti-Anti-Debug...")) {
+        settingsPopupOpen_ = false;
+        antiDebugPopupOpen_ = true;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Close", ImVec2(100.0f * theme::UiScale(), 0))) {
+        settingsPopupOpen_ = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void App::renderSymbolSettingsPopup() {
@@ -3234,9 +3435,13 @@ std::string sanitizeEntryBaseName(const std::string& entryName) {
 
 // Reserve a private extraction directory with an atomic create. The final
 // filename is installed without replacement, preserving every previous entry.
-ArtifactWriteResult writeExtractedTemp(const std::string& name, const std::vector<uint8_t>& bytes) {
+ArtifactWriteResult writeExtractedTemp(const std::string& name,
+                                       const std::vector<uint8_t>& bytes,
+                                       bool stealthMode = false) {
     static std::atomic<uint64_t> sequence{0};
-    const auto root = std::filesystem::temp_directory_path() / L"DisasmStudio" / L"extracted";
+    const auto root = std::filesystem::temp_directory_path() /
+                      (stealthMode ? L"WorkspaceCache" : L"DisasmStudio") /
+                      L"extracted";
     std::filesystem::create_directories(root);
     for (unsigned attempt = 0; attempt < 32; ++attempt) {
         const auto dir = root / (std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -3371,14 +3576,15 @@ void App::renderArchiveBrowser() {
         const auto generation = ctx_.staticImageGeneration();
         const auto revision = ctx_.staticBinary().imageRevision();
         std::string message;
-        const bool queued = ctx_.queueArtifactWrite([owned, zipBase, entry] {
+        const bool stealthExtract = ctx_.stealthMode;
+        const bool queued = ctx_.queueArtifactWrite([owned, zipBase, entry, stealthExtract] {
             std::vector<uint8_t> bytes;
             ArtifactWriteResult result;
             if (!owned || !ExtractZipEntry(owned->data(), owned->size(), zipBase, entry, bytes, &result.error)) {
                 if (result.error.empty()) result.error = "Archive snapshot is unavailable.";
                 return result;
             }
-            return writeExtractedTemp(sanitizeEntryBaseName(entry.name), bytes);
+            return writeExtractedTemp(sanitizeEntryBaseName(entry.name), bytes, stealthExtract);
         }, message, [this, document, generation, revision](const ArtifactWriteResult& result) {
             if (!result.success || ctx_.staticDocumentId() != document || ctx_.staticImageGeneration() != generation ||
                 ctx_.staticBinary().imageRevision() != revision || ctx_.binaryLoadPending()) return;
@@ -3862,14 +4068,24 @@ void App::renderMenuBar() {
         ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(brandAt.x, brandY),
             ImVec2(brandAt.x + brandSize, brandY + brandSize),
             ImGui::GetColorU32(brandFill), 5.0f * k);
+        const char* brandBadge = ctx_.stealthMode ? "WS" : "DS";
+        const char* brandTitle = ctx_.stealthMode ? "Workspace" : "DisasmStudio";
         const float brandFont = ImGui::GetFontSize() * 0.62f;
-        const ImVec2 brandText = ImGui::GetFont()->CalcTextSizeA(brandFont, FLT_MAX, 0, "DS");
+        const ImVec2 brandText = ImGui::GetFont()->CalcTextSizeA(brandFont, FLT_MAX, 0, brandBadge);
         ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), brandFont,
             ImVec2(brandAt.x + (brandSize - brandText.x) * 0.5f,
                 brandY + (brandSize - brandText.y) * 0.5f),
-            ImGui::GetColorU32(theme::col::accent()), "DS");
+            ImGui::GetColorU32(theme::col::accent()), brandBadge);
         ImGui::SameLine(0.0f, 8.0f * k);
-        ImGui::TextUnformatted("DisasmStudio");
+        ImGui::TextUnformatted(brandTitle);
+        if (ctx_.stealthMode && ImGui::IsItemHovered()) {
+            const std::string curLeaf = CurrentProcessExecutableLeafUtf8();
+            ImGui::SetTooltip("Stealth Mode active (%s)%s",
+                              curLeaf.empty() ? "host" : curLeaf.c_str(),
+                              IsObfuscatedStealthProcessName(curLeaf)
+                                  ? " - process & static signatures concealed"
+                                  : " - relaunch via View > Settings... to obfuscate process name");
+        }
         ImGui::SameLine(0.0f, 12.0f * k);
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("Open Binary...", "Ctrl+O")) openFileDialog();
@@ -4073,6 +4289,13 @@ void App::renderMenuBar() {
                 ImGui::SetTooltip("Inspect decoded startup checks, pristine-vs-patched gate states, and test candidate login/date/license inputs.");
             if (ImGui::MenuItem("Reset Binary View Layout"))
                 ctx_.requestResetDockLayout = true;
+            ImGui::Separator();
+            if (ImGui::MenuItem("Stealth Mode", nullptr, ctx_.stealthMode))
+                setStealthMode(!ctx_.stealthMode);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Obfuscate process naming and hide DisasmStudio / debugger signatures in UI, temp paths, and static binary analysis.");
+            if (ImGui::MenuItem("Settings..."))
+                ctx_.requestedSettingsPopup = true;
             if (ImGui::MenuItem("Symbol Settings..."))
                 ctx_.requestedSymbolSettings = true;
 #ifdef _DEBUG
@@ -4097,6 +4320,10 @@ void App::renderMenuBar() {
                 antiDebugPopupOpen_ = true;
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Configure an opt-in, reversible concealment policy for the next debug session.");
+            if (ImGui::MenuItem("Stealth Mode (Obfuscate Process & Static Signatures)", nullptr, ctx_.stealthMode))
+                setStealthMode(!ctx_.stealthMode);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Obfuscate process naming (%%TEMP%%\\WorkspaceHost\\WinWorkspaceHost_*.exe) and suppress debugger signatures during static binary analysis.");
             if (!IsCurrentProcessElevated()) {
                 if (ImGui::MenuItem("Launch as Invoker (Bypass UAC Manifest)", nullptr, false,
                         !ctx_.debug.snapshot().attached() && ctx_.binaryLaunchable())) {
@@ -4591,6 +4818,7 @@ bool App::requestStaticUnpack(bool automatic) {
     request.options.maxOutputBytes = static_cast<size_t>(std::clamp(staticUnpackPopup_.maxOutputMiB, 16, 512)) * 1024ull * 1024ull;
     request.options.maxDictionaryBytes = static_cast<size_t>(std::clamp(staticUnpackPopup_.maxDictionaryMiB, 1, 64)) * 1024ull * 1024ull;
     request.options.runtimeImageBase = source.imageBase();
+    request.options.hideToolSignatures = ctx_.stealthMode;
     if (!automatic && staticUnpackPopup_.oep[0]) {
         if (!parseHexU64(staticUnpackPopup_.oep, request.options.oepVA)) {
             staticUnpackPopup_.error = "The optional OEP must be a hexadecimal virtual address.";
@@ -6427,7 +6655,26 @@ void App::renderAntiDebugPopup() {
 
     const DbgSnapshot snap = ctx_.debug.snapshot();
     const bool attached = snap.attached();
-    ImGui::TextWrapped("This session policy conceals common debugger observations while preserving DisasmStudio's own breakpoints. Every option is off by default. Detach attempts a conditional, best-effort restore; target-modified fields or code are not overwritten.");
+    ImGui::TextWrapped("This session policy conceals common debugger observations while preserving the workbench's own breakpoints. Every option is off by default. Detach attempts a conditional, best-effort restore; target-modified fields or code are not overwritten.");
+    {
+        bool stealthToggle = ctx_.stealthMode;
+        if (ImGui::Checkbox("Stealth Mode (obfuscate process naming & hide debugger signatures during static analysis)", &stealthToggle)) {
+            setStealthMode(stealthToggle, false);
+        }
+        if (ctx_.stealthMode && !IsCurrentProcessStealthNamed() && !attached) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Relaunch Obfuscated")) {
+                if (relaunchIntoStealthHost()) {
+                    ImGui::CloseCurrentPopup();
+                    ImGui::EndPopup();
+                    return;
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Stage and relaunch immediately under a neutral %%TEMP%%\\WorkspaceHost\\WinWorkspaceHost_*.exe process name.");
+            }
+        }
+    }
     if (attached)
         ImGui::TextColored(theme::col::warn(),
                            "Policy is session-atomic. Detach before changing it; live statistics remain visible below.");
@@ -6534,7 +6781,7 @@ void App::renderAntiDebugPopup() {
 
     // Cached static anti-debug indicator scan for the currently loaded binary.
     if (ctx_.staticBinary().loaded()) {
-        auto policyDigest = [](const AntiDebugPolicy& p) -> uint64_t {
+        auto policyDigest = [this](const AntiDebugPolicy& p) -> uint64_t {
             uint64_t h = 1469598103934665603ull;
             auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
             mix(p.normalizePeb); mix(p.hideBeingDebugged); mix(p.normalizeProcessHeap);
@@ -6545,13 +6792,15 @@ void App::renderAntiDebugPopup() {
             mix(p.interceptDirectSyscalls); mix(p.syntheticClock);
             mix(static_cast<uint64_t>(p.rdtsc));
             mix(p.pinnedDirectSyscallRvas.size());
+            mix(ctx_.stealthMode ? 0xA55Au : 0x5AA5u);
             return h;
         };
         const DocumentResultIdentity curOwner = ctx_.staticResultIdentity();
         const uint64_t curPolicyDigest = policyDigest(antiDebugDraft_);
         if (!SameDocumentResultImage(antiDebugFindingsOwner_, curOwner) ||
             antiDebugFindingsPolicyDigest_ != curPolicyDigest) {
-            antiDebugFindings_ = ScanStaticAntiDebugFindings(ctx_.staticBinary(), antiDebugDraft_);
+            antiDebugFindings_ = ScanStaticAntiDebugFindings(
+                ctx_.staticBinary(), antiDebugDraft_, 128, ctx_.stealthMode);
             antiDebugFindingsOwner_ = curOwner;
             antiDebugFindingsPolicyDigest_ = curPolicyDigest;
         }
@@ -10620,6 +10869,21 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
             });
         }
     }
+    add(nullptr, "Settings: Open Workbench Settings...", "Stealth Mode, theme & layout", [this] {
+        ctx_.requestedSettingsPopup = true;
+    });
+    add(nullptr,
+        ctx_.stealthMode
+            ? "Settings: Disable Stealth Mode"
+            : "Settings: Enable Stealth Mode (Obfuscate Process & Hide Signatures)",
+        "Static analysis & process stealth",
+        [this] { setStealthMode(!ctx_.stealthMode); });
+    if (!IsCurrentProcessStealthNamed() && !ctx_.debug.snapshot().attached()) {
+        add(nullptr,
+            "Stealth Mode: Relaunch Under Obfuscated Process Name",
+            "Stage neutral WinWorkspaceHost_*.exe in %TEMP%",
+            [this] { (void)relaunchIntoStealthHost(); });
+    }
 
     palette_.open(std::move(items), &investigation_,
                   investigationSubmittedGeneration_, investigationRecentQueries_,
@@ -10669,7 +10933,8 @@ void App::renderHelpWindow() {
     const float s = theme::UiScale();
     prepareWorkbenchDialog(760.0f, 640.0f, ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Keyboard Shortcuts & View Controls", &showHelp_)) {
-        ImGui::TextColored(theme::col::accent(), "DisasmStudio quick reference");
+        ImGui::TextColored(theme::col::accent(),
+                           ctx_.stealthMode ? "Workspace quick reference" : "DisasmStudio quick reference");
         ImGui::SameLine();
         ImGui::TextDisabled("F1 opens this window from anywhere");
         ImGui::Separator();
@@ -11162,6 +11427,7 @@ void App::render() {
     renderOpenAppPopup();
     renderElevationPromptPopup();
     renderPassiveDumpPopup();
+    renderSettingsPopup();
     renderSymbolSettingsPopup();
     executionHistoryView_.render(executionHistory_, dbg);
     if (binaryView_ && binaryView_->renderTypeDraftPrompt(ctx_)) requestExit();
@@ -11228,9 +11494,10 @@ void App::render() {
 
     if (showDemo_)  ImGui::ShowDemoWindow(&showDemo_);
     if (showAbout_) {
-        if (ImGui::Begin("About DisasmStudio", &showAbout_, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const char* aboutWinTitle = ctx_.stealthMode ? "About Workspace###AboutWindow" : "About DisasmStudio###AboutWindow";
+        if (ImGui::Begin(aboutWinTitle, &showAbout_, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::SetWindowFontScale(1.6f);
-            ImGui::TextColored(theme::col::accent(), "DisasmStudio");
+            ImGui::TextColored(theme::col::accent(), ctx_.stealthMode ? "Workspace" : "DisasmStudio");
             ImGui::SetWindowFontScale(1.0f);
             ImGui::TextDisabled("Fast, GPU-accelerated reverse-engineering workbench");
             ImGui::Text("Version %s", DS_VERSION_STRING);

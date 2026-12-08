@@ -1088,4 +1088,221 @@ ParsedBinaryImage ParsePeImage(const std::vector<uint8_t>& bytes, bool mapped, u
     return PeFormatParser(bytes, mapped, base).run();
 }
 
+bool IsPeSafeForDbgHelp(
+    uint64_t fileSize,
+    const std::function<bool(uint64_t offset, void* dst, size_t len)>& readBytes) {
+    if (!readBytes || fileSize < 0x40) return true;
+    auto hasRange = [&](uint64_t off, uint64_t len) noexcept -> bool {
+        return off <= fileSize && len <= fileSize - off;
+    };
+    auto readU16 = [&](uint64_t off, uint16_t& out) -> bool {
+        uint8_t b[2]{};
+        if (!hasRange(off, 2) || !readBytes(off, b, 2)) return false;
+        out = static_cast<uint16_t>(b[0]) | (static_cast<uint16_t>(b[1]) << 8);
+        return true;
+    };
+    auto readU32 = [&](uint64_t off, uint32_t& out) -> bool {
+        uint8_t b[4]{};
+        if (!hasRange(off, 4) || !readBytes(off, b, 4)) return false;
+        out = static_cast<uint32_t>(b[0]) |
+              (static_cast<uint32_t>(b[1]) << 8) |
+              (static_cast<uint32_t>(b[2]) << 16) |
+              (static_cast<uint32_t>(b[3]) << 24);
+        return true;
+    };
+
+    uint8_t mz[2]{};
+    if (!readBytes(0, mz, 2)) return false;
+    if (mz[0] != 'M' || mz[1] != 'Z') return true; // non-PE file
+
+    uint32_t peOff = 0;
+    if (!readU32(0x3C, peOff)) return false;
+    if (!hasRange(peOff, 24)) return true; // DOS-only / non-PE stub
+    uint8_t sig[4]{};
+    if (!readBytes(peOff, sig, 4)) return false;
+    if (sig[0] != 'P' || sig[1] != 'E' || sig[2] != 0 || sig[3] != 0)
+        return true; // NE/LE/LX or raw MZ, not PE
+
+    uint16_t numSections = 0, optSize = 0;
+    uint32_t symTabOff = 0, numSyms = 0;
+    if (!readU16(peOff + 6, numSections) ||
+        !readU32(peOff + 12, symTabOff) ||
+        !readU32(peOff + 16, numSyms) ||
+        !readU16(peOff + 20, optSize))
+        return false;
+    if (numSections > 96 || optSize < 24) return false;
+
+    const uint64_t optOff = static_cast<uint64_t>(peOff) + 24u;
+    const uint64_t secTableOff = optOff + optSize;
+    if (!hasRange(secTableOff, static_cast<uint64_t>(numSections) * 40u))
+        return false;
+
+    uint16_t magic = 0;
+    if (!readU16(optOff, magic)) return false;
+    if (magic != 0x10Bu && magic != 0x20Bu) return false;
+    const bool is64 = (magic == 0x20Bu);
+    const uint64_t minOptForDirs = is64 ? 112u : 96u;
+    if (optSize < minOptForDirs) return false;
+
+    // 1. Validate COFF symbol table and trailing 4-byte string-table size when present.
+    if (symTabOff != 0 || numSyms != 0) {
+        if (symTabOff == 0) return false;
+        const uint64_t symBytes = static_cast<uint64_t>(numSyms) * 18u;
+        if (!hasRange(symTabOff, symBytes) || !hasRange(symTabOff + symBytes, 4))
+            return false;
+        uint32_t strTabSize = 0;
+        if (!readU32(symTabOff + symBytes, strTabSize) || strTabSize < 4 ||
+            !hasRange(symTabOff + symBytes, strTabSize))
+            return false;
+    }
+
+    struct RawSec {
+        uint32_t vaddr = 0;
+        uint32_t vsize = 0;
+        uint32_t rawSize = 0;
+        uint32_t rawPtr = 0;
+    };
+    std::vector<RawSec> secs(numSections);
+    for (uint16_t i = 0; i < numSections; ++i) {
+        const uint64_t sh = secTableOff + static_cast<uint64_t>(i) * 40u;
+        if (!readU32(sh + 8, secs[i].vsize) ||
+            !readU32(sh + 12, secs[i].vaddr) ||
+            !readU32(sh + 16, secs[i].rawSize) ||
+            !readU32(sh + 20, secs[i].rawPtr))
+            return false;
+        // A section claiming non-zero raw data outside the on-disk file will fault
+        // when DbgHelp memory-maps the image from disk with size=0.
+        if (secs[i].rawSize != 0 && secs[i].rawPtr != 0 &&
+            !hasRange(secs[i].rawPtr, secs[i].rawSize))
+            return false;
+    }
+
+    uint32_t sizeOfHeaders = 0;
+    if (!readU32(optOff + 60u, sizeOfHeaders)) return false;
+
+    auto rvaToRawSpan = [&](uint32_t rva, uint64_t len, uint64_t& rawOut) -> bool {
+        if (rva == 0) return false;
+        for (const RawSec& s : secs) {
+            const uint64_t vspan = std::max<uint64_t>(s.vsize, s.rawSize);
+            if (vspan == 0) continue;
+            if (rva >= s.vaddr && static_cast<uint64_t>(rva) - s.vaddr < vspan) {
+                const uint64_t delta = static_cast<uint64_t>(rva) - s.vaddr;
+                if (s.rawPtr == 0 || delta >= s.rawSize || len > s.rawSize - delta)
+                    return false;
+                const uint64_t fileOff = static_cast<uint64_t>(s.rawPtr) + delta;
+                if (!hasRange(fileOff, len)) return false;
+                rawOut = fileOff;
+                return true;
+            }
+        }
+        if (rva < sizeOfHeaders && len <= sizeOfHeaders - rva && hasRange(rva, len)) {
+            rawOut = rva;
+            return true;
+        }
+        return false;
+    };
+
+    uint32_t numRvaAndSizes = 0;
+    if (!readU32(optOff + (is64 ? 108u : 92u), numRvaAndSizes)) return false;
+    const uint64_t dirBase = optOff + minOptForDirs;
+    const uint64_t availDirs = (optSize - minOptForDirs) / 8u;
+    const uint64_t dirCount = std::min<uint64_t>(std::min<uint64_t>(numRvaAndSizes, availDirs), 16u);
+    auto readDir = [&](uint32_t idx, uint32_t& rva, uint32_t& sz) -> bool {
+        rva = 0; sz = 0;
+        if (idx >= dirCount) return true;
+        return readU32(dirBase + idx * 8u, rva) && readU32(dirBase + idx * 8u + 4u, sz);
+    };
+
+    // 2. Validate IMAGE_DIRECTORY_ENTRY_EXPORT (0) when present.
+    uint32_t expRva = 0, expSize = 0;
+    if (!readDir(0, expRva, expSize)) return false;
+    if (expRva != 0 && expSize != 0) {
+        uint64_t expRaw = 0;
+        if (expSize < 40u || !rvaToRawSpan(expRva, 40u, expRaw)) return false;
+        uint32_t numFuncs = 0, numNames = 0, funcsRva = 0, namesRva = 0, ordsRva = 0;
+        if (!readU32(expRaw + 20u, numFuncs) ||
+            !readU32(expRaw + 24u, numNames) ||
+            !readU32(expRaw + 28u, funcsRva) ||
+            !readU32(expRaw + 32u, namesRva) ||
+            !readU32(expRaw + 36u, ordsRva))
+            return false;
+        if (numFuncs > 262144u || numNames > 262144u) return false;
+        uint64_t tmpRaw = 0;
+        if (numFuncs > 0 && (funcsRva == 0 || !rvaToRawSpan(funcsRva, static_cast<uint64_t>(numFuncs) * 4u, tmpRaw)))
+            return false;
+        if (numNames > 0) {
+            if (namesRva == 0 || ordsRva == 0) return false;
+            if (!rvaToRawSpan(namesRva, static_cast<uint64_t>(numNames) * 4u, tmpRaw)) return false;
+            if (!rvaToRawSpan(ordsRva, static_cast<uint64_t>(numNames) * 2u, tmpRaw)) return false;
+        }
+    }
+
+    // 3. Validate IMAGE_DIRECTORY_ENTRY_EXCEPTION (3, .pdata) raw backing when present on x64.
+    uint32_t excRva = 0, excSize = 0;
+    if (!readDir(3, excRva, excSize)) return false;
+    if (is64 && excRva != 0 && excSize >= 12u) {
+        uint64_t excRaw = 0;
+        const uint64_t checkBytes = std::min<uint64_t>(excSize, 12u);
+        if (!rvaToRawSpan(excRva, checkBytes, excRaw)) return false;
+    }
+
+    // 4. Validate IMAGE_DIRECTORY_ENTRY_DEBUG (6) and every IMAGE_DEBUG_DIRECTORY entry.
+    uint32_t dbgRva = 0, dbgSize = 0;
+    if (!readDir(6, dbgRva, dbgSize)) return false;
+    if (dbgRva != 0 || dbgSize != 0) {
+        if (dbgRva == 0 || dbgSize < 28u || (dbgSize % 28u) != 0 || dbgSize > 64u * 28u)
+            return false;
+        uint64_t dbgRaw = 0;
+        if (!rvaToRawSpan(dbgRva, dbgSize, dbgRaw)) return false;
+        const uint32_t entryCount = dbgSize / 28u;
+        for (uint32_t i = 0; i < entryCount; ++i) {
+            const uint64_t eOff = dbgRaw + static_cast<uint64_t>(i) * 28u;
+            uint32_t dbgType = 0, sizeOfData = 0, addrOfRaw = 0, ptrToRaw = 0;
+            if (!readU32(eOff + 12u, dbgType) ||
+                !readU32(eOff + 16u, sizeOfData) ||
+                !readU32(eOff + 20u, addrOfRaw) ||
+                !readU32(eOff + 24u, ptrToRaw))
+                return false;
+            if (sizeOfData == 0) continue;
+            if (sizeOfData > fileSize || sizeOfData > 64u * 1024u * 1024u) return false;
+            if (ptrToRaw == 0 || !hasRange(ptrToRaw, sizeOfData)) return false;
+            if (addrOfRaw != 0) {
+                uint64_t mappedRaw = 0;
+                // Section repacking during unpacking shifts raw offsets without
+                // updating IMAGE_DEBUG_DIRECTORY.PointerToRawData, causing
+                // PointerToRawData and AddressOfRawData to disagree.
+                if (!rvaToRawSpan(addrOfRaw, sizeOfData, mappedRaw) || mappedRaw != ptrToRaw)
+                    return false;
+            }
+            if (dbgType == 2u) { // IMAGE_DEBUG_TYPE_CODEVIEW
+                if (sizeOfData < 16u || sizeOfData > 16384u) return false;
+                std::vector<uint8_t> cv(sizeOfData);
+                if (!readBytes(ptrToRaw, cv.data(), cv.size())) return false;
+                if (std::memcmp(cv.data(), "RSDS", 4) == 0) {
+                    if (sizeOfData < 25u) return false;
+                    if (std::memchr(cv.data() + 24, 0, sizeOfData - 24) == nullptr)
+                        return false;
+                } else if (std::memcmp(cv.data(), "NB10", 4) == 0) {
+                    if (sizeOfData < 17u) return false;
+                    if (std::memchr(cv.data() + 16, 0, sizeOfData - 16) == nullptr)
+                        return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+bool IsPeSafeForDbgHelp(const uint8_t* data, size_t size) {
+    if (!data && size != 0) return false;
+    return IsPeSafeForDbgHelp(
+        static_cast<uint64_t>(size),
+        [data, size](uint64_t offset, void* dst, size_t len) -> bool {
+            if (offset > size || len > size - offset) return false;
+            if (len != 0) std::memcpy(dst, data + static_cast<size_t>(offset), len);
+            return true;
+        });
+}
+
 } // namespace ds

@@ -34,20 +34,59 @@ namespace ds {
 // ---------------------------------------------------------------------------
 namespace {
 
-void CollectVars(const ExprRef& e, std::map<uint64_t, uint32_t>& out) {
-    if (!e) return;
-    if (e->op == ExprOp::Var) { out[e->val] = e->bits; return; }
-    for (const auto& k : e->kids) CollectVars(k, out);
+void CollectVars(const ExprRef& root, std::map<uint64_t, uint32_t>& out) {
+    if (!root) return;
+    std::vector<const Expr*> work{root.get()};
+    while (!work.empty()) {
+        const Expr* e = work.back();
+        work.pop_back();
+        if (!e) continue;
+        if (e->op == ExprOp::Var) { out[e->val] = e->bits; continue; }
+        for (const auto& k : e->kids)
+            if (k) work.push_back(k.get());
+    }
 }
 
-ExprRef Subst(const ExprRef& e, const std::map<uint64_t, uint64_t>& m) {
-    if (!e) return e;
-    if (e->op == ExprOp::Var) { auto it = m.find(e->val); return it != m.end() ? C(it->second, e->bits) : e; }
-    if (e->kids.empty()) return e;
-    std::vector<ExprRef> k; k.reserve(e->kids.size());
-    for (const auto& c : e->kids) k.push_back(Subst(c, m));
-    auto n = std::make_shared<Expr>(); n->op = e->op; n->bits = e->bits; n->val = e->val; n->kids = std::move(k);
-    return n;
+ExprRef Subst(const ExprRef& root, const std::map<uint64_t, uint64_t>& m) {
+    if (!root) return root;
+    if (root->op == ExprOp::Var) {
+        auto it = m.find(root->val);
+        return it != m.end() ? C(it->second, root->bits) : root;
+    }
+    if (root->kids.empty()) return root;
+    struct Frame {
+        ExprRef node;
+        size_t nextKid = 0;
+        std::vector<ExprRef> kids;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, 0, {}});
+    stack.back().kids.reserve(root->kids.size());
+    ExprRef last;
+    while (!stack.empty()) {
+        Frame& f = stack.back();
+        if (f.nextKid < f.node->kids.size()) {
+            const ExprRef& c = f.node->kids[f.nextKid++];
+            if (!c) { f.kids.push_back(c); continue; }
+            if (c->op == ExprOp::Var) {
+                auto it = m.find(c->val);
+                f.kids.push_back(it != m.end() ? C(it->second, c->bits) : c);
+                continue;
+            }
+            if (c->kids.empty()) { f.kids.push_back(c); continue; }
+            Frame child{c, 0, {}};
+            child.kids.reserve(c->kids.size());
+            stack.push_back(std::move(child));
+            continue;
+        }
+        auto n = std::make_shared<Expr>();
+        n->op = f.node->op; n->bits = f.node->bits; n->val = f.node->val;
+        n->kids = std::move(f.kids);
+        last = std::move(n);
+        stack.pop_back();
+        if (!stack.empty()) stack.back().kids.push_back(std::move(last));
+    }
+    return last;
 }
 
 class DefaultSolver : public ISolver {
@@ -133,11 +172,12 @@ static uint64_t u64(const triton::ast::SharedAbstractNode& n) {
 // variable ids to the ds::Var ids assigned for SymbolicInputs. Returns nullptr for a
 // node type we do not model, so the caller drops that output rather than emit wrong code.
 static ExprRef lowerAst(const triton::ast::SharedAbstractNode& n,
-                        std::unordered_map<triton::usize, uint64_t>& varMap) {
-    if (!n) return nullptr;
+                        std::unordered_map<triton::usize, uint64_t>& varMap,
+                        size_t depth = 0) {
+    if (!n || depth >= 512) return nullptr;
     const uint32_t bits = (uint32_t)n->getBitvectorSize();
     const auto& kids = n->getChildren();
-    auto k = [&](size_t i) -> ExprRef { return i < kids.size() ? lowerAst(kids[i], varMap) : nullptr; };
+    auto k = [&](size_t i) -> ExprRef { return i < kids.size() ? lowerAst(kids[i], varMap, depth + 1) : nullptr; };
     auto bin = [&](ExprOp op, uint32_t w) -> ExprRef { ExprRef a = k(0), b = k(1); return (a && b) ? Bin(op, a, b, w) : nullptr; };
 
     switch (n->getType()) {
@@ -151,7 +191,7 @@ static ExprRef lowerAst(const triton::ast::SharedAbstractNode& n,
         }
         case triton::ast::REFERENCE_NODE: {
             auto rn = std::dynamic_pointer_cast<triton::ast::ReferenceNode>(n);
-            return rn ? lowerAst(rn->getSymbolicExpression()->getAst(), varMap) : nullptr;
+            return rn ? lowerAst(rn->getSymbolicExpression()->getAst(), varMap, depth + 1) : nullptr;
         }
         case triton::ast::BVADD_NODE:  return bin(ExprOp::Add,  bits);
         case triton::ast::BVSUB_NODE:  return bin(ExprOp::Sub,  bits);

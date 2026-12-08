@@ -142,6 +142,8 @@ struct StaticUnpackOptions {
     // reconstructed image already points at the recovered original entry. Entry
     // validation still does not verify runtime startup.
     bool autoApplyRecoveredOep = false;
+    // When true (Stealth Mode), omit DisasmStudio watermarks from generated recovery reports.
+    bool hideToolSignatures = false;
 };
 
 struct StaticUnpackProgress {
@@ -181,6 +183,7 @@ struct StaticUnpackResult {
     std::string report;
     PeRepackEmbeddedContext recoveredContext;
     bool hasRecoveredContext = false;
+    bool hideToolSignatures = false;
 };
 
 using StaticUnpackCancelFn = std::function<bool()>;
