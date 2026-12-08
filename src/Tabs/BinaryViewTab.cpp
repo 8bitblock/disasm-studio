@@ -26791,6 +26791,9 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
                 : "Collapse the lower inspector pane to its tab bar");
         ImGui::PopID();
         ImGui::SetCursorScreenPos(restore);
+        // ImGui 1.92 no longer lets a bare SetCursorScreenPos() grow the
+        // drawer's content bounds; submit the empty item it requires instead.
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
     }
     ImGui::PopStyleVar(3);
     (void)ctx;

@@ -542,7 +542,7 @@ bool EmptyState(const char* icon, const char* title, const char* subtitle,
     const float paddingX = 8.0f * s, paddingY = 8.0f * s;
     ImFont* glyphFont = gUiFont ? gUiFont : ImGui::GetFont();
     const float iconW = hasIcon
-        ? glyphFont->CalcTextSizeA(glyphFont->FontSize, FLT_MAX, 0, icon).x + 10.0f * s
+        ? glyphFont->CalcTextSizeA(glyphFont->LegacySize, FLT_MAX, 0, icon).x + 10.0f * s
         : 0.0f;
     const float textW = std::max(1.0f, panelW - paddingX * 2.0f - iconW - 2.0f);
     float contentH = ImGui::CalcTextSize(title, nullptr, false, textW).y;
@@ -550,7 +550,7 @@ bool EmptyState(const char* icon, const char* title, const char* subtitle,
         ImGui::CalcTextSize(subtitle, nullptr, false, textW).y;
     if (hasBtn) contentH += 5.0f * s + ImGui::GetStyle().ItemSpacing.y * 2.0f +
                             ImGui::GetFrameHeight();
-    if (hasIcon) contentH = std::max(contentH, glyphFont->FontSize);
+    if (hasIcon) contentH = std::max(contentH, glyphFont->LegacySize);
     const float panelH = contentH + paddingY * 2.0f + 2.0f;
     const float topPad = std::clamp(avail.y - panelH, 0.0f, 20.0f * s);
     if (topPad > 0.0f) ImGui::Dummy(ImVec2(0, topPad));
