@@ -92,6 +92,7 @@ void BinaryViewTab::renderInlineStack(AppContext& ctx,const DbgSnapshot& snap) {
         ImGui::PopID();ImGui::SetCursorPosY(top+rowHeight);
     }
     ui::PopMono();if(*stackObservations_.diagnostic())ImGui::TextDisabled("%s",stackObservations_.diagnostic());
+    else ImGui::Dummy(ImVec2(0.0f,0.0f)); // ImGui 1.92: an item must follow the last row's SetCursorPosY().
 }
 
 // Both stack surfaces consume the same bounded, exactly-owned slot records.
