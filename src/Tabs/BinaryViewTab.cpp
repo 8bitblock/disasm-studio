@@ -1600,6 +1600,11 @@ void BinaryViewTab::renderListingToolbar(AppContext& ctx, bool live) {
             if (ImGui::MenuItem(boundary ? "Patch..." : "Patch... (accept displayed boundary)",
                                 nullptr, false, patchable)) beginStaticInstructionPatch(ctx, cursorVA_);
             if (!boundary && patchable) ui::ItemTooltip("Explicitly accepts this displayed instruction start as analyst authority.");
+            size_t dataMapped = 0;
+            const bool canPatchData = cursorValid_ && !cursorLive_ &&
+                ctx.staticBinary().ptrFromVA(cursorVA_, dataMapped) && dataMapped > 0;
+            if (ImGui::MenuItem("Patch string / data literal...", "P", false, canPatchData))
+                beginStaticDataOrStringPatch(ctx, cursorVA_);
             ImGui::Separator();
             if (ImGui::MenuItem("Previous instruction", "K", false, cursorValid_)) stepAsmCursor(ctx, -1);
             if (ImGui::MenuItem("Next instruction", "J", false, cursorValid_)) stepAsmCursor(ctx, 1);
@@ -1734,6 +1739,7 @@ void BinaryViewTab::renderAssembly(AppContext& ctx) {
         ImGui::TextWrapped("GML uses a temporary value stack: read/load adds a value; write uses it. "
                            "Hover an instruction for details. The .v suffix means a dynamic GameMaker value.");
     }
+    renderDisassemblyMinimapBar(ctx);
     ImGui::Separator();
 
     if (ctx.staticArch() == Arch::ARM || ctx.staticArch() == Arch::THUMB) {
@@ -1746,8 +1752,28 @@ void BinaryViewTab::renderAssembly(AppContext& ctx) {
         ImGui::PopStyleColor();
     }
 
-    if (asmFullProgram_) renderAssemblyFull(ctx);
-    else                 renderAssemblyWindow(ctx);
+    if (splitCfgOpen_) {
+        const float kS = theme::UiScale();
+        const float splitW = 6.0f * kS;
+        const float availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        const float minPane = std::min(220.0f * kS, std::max(1.0f, (availW - splitW) * 0.35f));
+        const float maxLeft = std::max(minPane, availW - minPane - splitW);
+        if (!(splitCfgWidth_ > 0.0f))
+            splitCfgWidth_ = std::clamp((availW - splitW) * 0.54f, minPane, maxLeft);
+        float leftW = std::clamp(splitCfgWidth_, minPane, maxLeft);
+        ImGui::BeginChild("##asm_split_left", ImVec2(leftW, 0), ImGuiChildFlags_None);
+        if (asmFullProgram_) renderAssemblyFull(ctx);
+        else                 renderAssemblyWindow(ctx);
+        ImGui::EndChild();
+        ds::ui::VSplitter("##asm_cfg_split", &leftW, minPane, minPane, splitW);
+        if (ImGui::IsItemActive()) splitCfgWidth_ = leftW;
+        ImGui::BeginChild("##asm_split_cfg_right", ImVec2(0, 0), ImGuiChildFlags_None);
+        renderCfgCanvas(ctx, /*embeddedSplit=*/true);
+        ImGui::EndChild();
+    } else {
+        if (asmFullProgram_) renderAssemblyFull(ctx);
+        else                 renderAssemblyWindow(ctx);
+    }
 }
 
 // Cache key for the full-program listing. Shared by the UI-thread lazy build and
@@ -2170,6 +2196,94 @@ bool BinaryViewTab::prepareInstructionPatchDraft(const std::vector<Instruction>&
     patchHex_ = std::move(hex);
     patchAsmText_ = std::move(assembly);
     patchAsm_.clear(); patchStatus_.clear();
+    patchIsDataLiteral_ = false;
+    if (patchMode_ == 2) patchMode_ = 1;
+    return true;
+}
+
+bool BinaryViewTab::beginStaticDataOrStringPatch(AppContext& ctx, uint64_t address, uint32_t hintLen) {
+    if (!ctx.staticBinary().loaded()) return false;
+    size_t avail = 0;
+    const uint8_t* ptr = ctx.staticBinary().ptrFromVA(address, avail);
+    if (!ptr || avail == 0) {
+        patchStatus_ = "Target address is not backed by FILE bytes.";
+        ui::Toast(ui::ToastKind::Warn, patchStatus_);
+        return false;
+    }
+    patchDetectedString_ = DetectStaticStringSpan(ctx.staticBinary(), address);
+    patchIsDataLiteral_ = true;
+    patchInstructionRecords_.clear();
+    patchLiveOriginal_.clear();
+    patchPopupLive_ = false; patchPopupPid_ = 0; patchPopupSessionGeneration_ = 0;
+    patchStringAllowOverflow_ = false;
+    patchStringEscapes_ = true;
+    patchStringNullPolicy_ = 0; // NullAndZeroFill (0x00)
+    if (patchDetectedString_.found) {
+        patchVA_ = patchDetectedString_.startVA;
+        patchLen_ = static_cast<uint32_t>(std::min<size_t>(patchDetectedString_.slotCapacityBytes, 4096));
+        patchStringEncoding_ = patchDetectedString_.encoding == StringPatchEncoding::Utf16LE ? 1 : 0;
+        std::snprintf(patchStringBuf_, sizeof(patchStringBuf_), "%s", patchDetectedString_.escapedDraft.c_str());
+    } else {
+        patchVA_ = address;
+        const size_t fallbackLen = std::clamp<size_t>(hintLen ? hintLen : std::min<size_t>(avail, 32), 1, std::min<size_t>(avail, 4096));
+        patchLen_ = static_cast<uint32_t>(fallbackLen);
+        patchStringEncoding_ = 0;
+        std::string rawAscii;
+        for (size_t i = 0; i < fallbackLen && ptr[i] != 0; ++i) {
+            rawAscii.push_back(static_cast<char>(ptr[i]));
+        }
+        const std::string esc = EscapeStringForPatchDraft(rawAscii);
+        std::snprintf(patchStringBuf_, sizeof(patchStringBuf_), "%s", esc.c_str());
+    }
+    size_t hexAvail = 0;
+    const uint8_t* hexPtr = ctx.staticBinary().ptrFromVA(patchVA_, hexAvail);
+    std::string hex;
+    const size_t hexCount = hexPtr ? std::min<size_t>(patchLen_, std::min<size_t>(hexAvail, 256)) : 0;
+    for (size_t i = 0; i < hexCount; ++i) {
+        char b[4]; std::snprintf(b, sizeof(b), "%02X", hexPtr[i]);
+        if (!hex.empty()) hex += ' ';
+        hex += b;
+    }
+    patchHex_ = std::move(hex);
+    patchAsmText_.clear();
+    patchAsm_.clear();
+    patchStatus_.clear();
+    patchMode_ = 2; // String / Data Literal mode (0x00 fill, never 0x90)
+    closePatchPopup_ = false;
+    openPatchPopup_ = true;
+    return true;
+}
+
+bool BinaryViewTab::applyStaticSpanPatch(AppContext& ctx, uint64_t address,
+                                         std::vector<uint8_t> replacement,
+                                         PatchApplyOutcome* outcome) {
+    if (outcome) *outcome = {};
+    if (replacement.empty()) {
+        patchStatus_ = "Patch refused: replacement span is empty.";
+        return false;
+    }
+    normalizePatchDestination(ctx.staticProject());
+    const uint64_t recordSetId = patchDestinationSetId_;
+    const bool recordEnabled = projectPatchSetEnabled(ctx.staticProject(), recordSetId);
+    auto file = ctx.prepareStaticPatchEdit(
+        ReplaceSpanDocumentPatch{ImageVA{address}, recordSetId, replacement},
+        "String/data span patch");
+    if (!commitPatchTransaction(ctx, std::move(file), "Span patch recorded",
+            DocumentLiveImageCommit::InvalidateMappedIdentity, false, false, {})) {
+        patchStatus_ = "Patch refused: target span is out of FILE bounds or overlapped an unrecoverable patch.";
+        return false;
+    }
+    if (stringsScanned_ && !stringsLive_) {
+        scanStrings(ctx);
+    }
+    minimapCacheSig_ = ~0ull;
+    if (outcome) {
+        outcome->staticCommitted = true;
+        outcome->liveComplete = true;
+    }
+    patchStatus_ = recordEnabled
+        ? "Recorded atomic FILE span patch (0x00 zero-filled). Use File > Save Binary As... or Export Patch Launcher (.cmd)."
+        : "Recorded in a disabled experiment; the static image was not changed.";
     return true;
 }
 
@@ -2184,6 +2298,10 @@ bool BinaryViewTab::beginStaticInstructionPatch(AppContext& ctx, uint64_t addres
         Instruction in;
         std::string error;
         if (!listingActionInstruction(ctx, va, in, error)) {
+            size_t mapped = 0;
+            if (addresses.size() == 1 && ctx.staticBinary().ptrFromVA(va, mapped) && mapped > 0) {
+                return beginStaticDataOrStringPatch(ctx, va);
+            }
             patchStatus_ = error;
             ui::Toast(ui::ToastKind::Warn, error);
             return false;
@@ -2223,6 +2341,7 @@ bool BinaryViewTab::beginLiveInstructionPatch(AppContext& ctx, const DbgSnapshot
     if (!prepareInstructionPatchDraft(instructions, snap.is32 ? Arch::X86 : Arch::X64)) return false;
     if (!ParseCompletePatchHex(patchHex_.c_str(), patchLiveOriginal_) || patchLiveOriginal_.size() != patchLen_) return false;
     patchInstructionRecords_.clear();
+    patchIsDataLiteral_ = false;
     patchPopupLive_ = true; patchPopupPid_ = snap.pid;
     patchPopupSessionGeneration_ = snap.sessionGeneration;
     closePatchPopup_ = false; openPatchPopup_ = true;
@@ -2726,6 +2845,9 @@ void BinaryViewTab::renderListingDataRow(AppContext& ctx, const ListRow& row) {
     if (ImGui::BeginPopupContextItem("data_actions")) {
         size_t mapped = 0;
         const bool available = ctx.staticBinary().ptrFromVA(row.addr, mapped) && mapped;
+        if (ImGui::MenuItem("Patch string / data literal...", "P", false, available)) {
+            beginStaticDataOrStringPatch(ctx, row.addr, std::max<uint32_t>(1, row.dataSize));
+        }
         if (ImGui::MenuItem("Edit bytes in Hex", nullptr, false, available)) {
             navigateTo(ds::ImageVA{row.addr}); mainView_ = 2;
         }
@@ -15937,7 +16059,7 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
     IDisassembler* pdis     = live ? liveDecoder(ctx, snap.is32) : ctx.staticDisassembler();
     if (opening) {
         patchPopupOutcome_ = {};
-        const size_t previewSize = std::min<size_t>(patchLen_, 256);
+        const size_t previewSize = std::min<size_t>(std::max<uint32_t>(patchLen_, 1u), 512);
         patchPreviewOriginal_.resize(previewSize);
         if (live) {
             patchPreviewOriginal_.resize(ctx.debug.readMemoryMasked(DebugTargetIdentity{snap.pid, snap.sessionGeneration}, RuntimeVA{patchVA_},
@@ -15949,7 +16071,45 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
             else patchPreviewOriginal_.clear();
         }
     }
+    auto parseWildcardHexAgainstOriginal = [](const char* text,
+                                              const std::vector<uint8_t>& origBytes,
+                                              std::vector<uint8_t>& outBytes) -> bool {
+        outBytes.clear();
+        if (!text) return false;
+        auto hexNib = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        const char* p = text;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';' || *p == '\r' || *p == '\n') ++p;
+            if (!*p) break;
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+            const char hiC = p[0];
+            const char loC = p[1];
+            if (!hiC || !loC || loC == ' ' || loC == '\t' || loC == ',') return false;
+            const size_t idx = outBytes.size();
+            const bool hiWild = (hiC == '?');
+            const bool loWild = (loC == '?');
+            const int hi = hiWild ? 0 : hexNib(hiC);
+            const int lo = loWild ? 0 : hexNib(loC);
+            if ((!hiWild && hi < 0) || (!loWild && lo < 0)) return false;
+            if ((hiWild || loWild) && idx >= origBytes.size()) return false;
+            const uint8_t origB = idx < origBytes.size() ? origBytes[idx] : 0;
+            const uint8_t finalHi = hiWild ? static_cast<uint8_t>(origB & 0xF0u) : static_cast<uint8_t>(hi << 4);
+            const uint8_t finalLo = loWild ? static_cast<uint8_t>(origB & 0x0Fu) : static_cast<uint8_t>(lo);
+            outBytes.push_back(static_cast<uint8_t>(finalHi | finalLo));
+            p += 2;
+        }
+        return !outBytes.empty();
+    };
+
     auto applyPopup = [&](std::vector<uint8_t> replacement, bool pad) {
+        if (!live && (patchIsDataLiteral_ || patchMode_ == 2)) {
+            return applyStaticSpanPatch(ctx, patchVA_, std::move(replacement), &patchPopupOutcome_);
+        }
         if (live) {
             std::vector<uint8_t> current(patchLen_);
             if (patchLiveOriginal_.size() != patchLen_ ||
@@ -15964,8 +16124,7 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
                                    std::move(replacement), patchLen_, pad, &patchPopupOutcome_);
         }
         if (patchInstructionRecords_.empty()) {
-            patchStatus_ = "Select the current instruction rows and reopen Patch.";
-            return false;
+            return applyStaticSpanPatch(ctx, patchVA_, std::move(replacement), &patchPopupOutcome_);
         }
         uint64_t span = 0;
         for (const auto& record : patchInstructionRecords_) {
@@ -15992,7 +16151,7 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
     };
 
     ImGui::Text("Address 0x%llX", (unsigned long long)patchVA_);
-    ImGui::SameLine(); ImGui::TextDisabled("(%u-byte original span)", patchLen_);
+    ImGui::SameLine(); ImGui::TextDisabled("(%u-byte target span)", patchLen_);
     uint64_t popupFileVA = patchVA_;
     const bool popupFileKnown = !live || exactLiveToStaticVA(ctx, patchVA_, popupFileVA);
     renderPatchDestinationCombo(ctx.staticProject(), "Record in set");
@@ -16016,21 +16175,147 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
             ? "new record" : "replaces this set's record",
         projectPatchSetEnabled(ctx.staticProject(), patchDestinationSetId_)
             ? "" : "; inactive until enabled");
-    if (!canAssemble && patchMode_ == 1) patchMode_ = 0;
-    ImGui::BeginDisabled(!canAssemble);
+
+    if ((!canAssemble || patchIsDataLiteral_) && patchMode_ == 1)
+        patchMode_ = patchIsDataLiteral_ ? 2 : 0;
+    if (live && patchMode_ == 2) patchMode_ = 0;
+
+    ImGui::BeginDisabled(!canAssemble || patchIsDataLiteral_);
     ImGui::RadioButton("Assembly", &patchMode_, 1);
     ImGui::EndDisabled();
     if (!canAssemble && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("%s", assemblerUnavailable.c_str());
     ImGui::SameLine();
-    ImGui::RadioButton("Hex bytes", &patchMode_, 0);
+    ImGui::RadioButton("Hex / Wildcards (??)", &patchMode_, 0);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(live);
+    if (ImGui::RadioButton("String Literal (0x00 fill)", &patchMode_, 2) && !patchDetectedString_.found) {
+        patchDetectedString_ = DetectStaticStringSpan(ctx.staticBinary(), patchVA_);
+        if (patchDetectedString_.found && patchStringBuf_[0] == '\0') {
+            patchStringEncoding_ = patchDetectedString_.encoding == StringPatchEncoding::Utf16LE ? 1 : 0;
+            std::snprintf(patchStringBuf_, sizeof(patchStringBuf_), "%s", patchDetectedString_.escapedDraft.c_str());
+        }
+    }
+    ImGui::EndDisabled();
 
-    std::vector<uint8_t> bytes;       // the bytes that Apply will write
+    // Quick semantic instruction presets (x86/x64 code spans)
+    if (!patchIsDataLiteral_ && patchMode_ != 2 && (patchArch == Arch::X86 || patchArch == Arch::X64)) {
+        auto setPresetBytes = [&](const std::vector<uint8_t>& preset) {
+            std::string hx;
+            for (size_t i = 0; i < preset.size(); ++i) {
+                char b[4]; std::snprintf(b, sizeof(b), "%02X", preset[i]);
+                if (i) hx += ' ';
+                hx += b;
+            }
+            patchHex_ = std::move(hx);
+            patchMode_ = 0;
+        };
+        ImGui::TextDisabled("Presets:");
+        ImGui::SameLine();
+        if (patchLen_ >= 3 && ImGui::SmallButton("Return 0")) {
+            setPresetBytes({0x31, 0xC0, 0xC3}); // xor eax, eax; ret
+        }
+        if (patchLen_ >= 3) ImGui::SameLine();
+        if (patchLen_ >= 6 && ImGui::SmallButton("Return 1")) {
+            setPresetBytes({0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}); // mov eax, 1; ret
+        } else if (patchLen_ >= 4 && ImGui::SmallButton("Return 1")) {
+            setPresetBytes({0x6A, 0x01, 0x58, 0xC3}); // push 1; pop eax; ret
+        }
+        // Conditional jump presets: short Jcc (70..7F rel8) & near Jcc (0F 80..8F disp32)
+        const bool isShortJcc = patchPreviewOriginal_.size() >= 2 &&
+            patchPreviewOriginal_[0] >= 0x70 && patchPreviewOriginal_[0] <= 0x7F;
+        const bool isNearJcc = patchPreviewOriginal_.size() >= 6 &&
+            patchPreviewOriginal_[0] == 0x0F &&
+            patchPreviewOriginal_[1] >= 0x80 && patchPreviewOriginal_[1] <= 0x8F;
+        if (isShortJcc || isNearJcc) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Invert Jcc")) {
+                std::vector<uint8_t> inv = patchPreviewOriginal_;
+                if (isShortJcc) inv[0] ^= 0x01u;
+                else inv[1] ^= 0x01u;
+                setPresetBytes(inv);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Force JMP")) {
+                std::vector<uint8_t> jmp = patchPreviewOriginal_;
+                if (isShortJcc) {
+                    jmp[0] = 0xEBu; // jmp rel8 (same 2-byte length)
+                } else {
+                    // 0F 8x disp32 (6 bytes) -> E9 (disp32 + 1) 90 (5-byte jmp + 1-byte NOP so target VA is preserved!)
+                    int32_t disp = 0;
+                    std::memcpy(&disp, &jmp[2], sizeof(disp));
+                    const int32_t adjusted = disp + 1;
+                    jmp[0] = 0xE9u;
+                    std::memcpy(&jmp[1], &adjusted, sizeof(adjusted));
+                    jmp[5] = 0x90u;
+                }
+                setPresetBytes(jmp);
+            }
+        }
+    }
+
+    std::vector<uint8_t> bytes;
     std::string          err;
+    std::string          stringPlanWarn;
     bool                 patchInputComplete = true;
 
-    if (patchMode_ == 1) {
-        // Assemble typed instructions with Keystone.
+    if (patchMode_ == 2) {
+        if (patchDetectedString_.found) {
+            ImGui::TextDisabled("Detected %s slot at 0x%llX (%zu B payload, %zu B safe in-place slot, section %s)",
+                patchDetectedString_.encoding == StringPatchEncoding::Utf16LE ? "UTF-16LE" : "ASCII/UTF-8",
+                static_cast<unsigned long long>(patchDetectedString_.startVA),
+                patchDetectedString_.payloadBytes,
+                patchDetectedString_.slotCapacityBytes,
+                patchDetectedString_.sectionName.empty() ? "mapped" : patchDetectedString_.sectionName.c_str());
+        } else {
+            ImGui::TextDisabled("Data literal span at 0x%llX (%u B target slot). Trailing bytes are 0x00-padded, never 0x90 NOPs.",
+                static_cast<unsigned long long>(patchVA_), patchLen_);
+        }
+        const char* kEncodings[] = { "ASCII / UTF-8", "UTF-16LE (Wide)" };
+        const char* kPolicies[]  = { "NUL-terminate + 0x00 zero-fill slot (Recommended)",
+                                     "NUL-terminate + preserve remaining tail bytes",
+                                     "Exact characters only (no NUL terminator)" };
+        ImGui::SetNextItemWidth(165.0f * theme::UiScale());
+        ImGui::Combo("Encoding##str_enc", &patchStringEncoding_, kEncodings, 2);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(290.0f * theme::UiScale());
+        ImGui::Combo("##str_pol", &patchStringNullPolicy_, kPolicies, 3);
+        ImGui::Checkbox("Parse C escapes (\\n, \\t, \\0, \\xHH)", &patchStringEscapes_);
+        ImGui::SameLine();
+        ImGui::Checkbox("Allow overflow past original slot", &patchStringAllowOverflow_);
+
+        ui::PushMono();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##str_lit", "Enter replacement string literal...",
+                                 patchStringBuf_, sizeof(patchStringBuf_));
+        ui::PopMono();
+
+        StringPatchPlanRequest planReq;
+        planReq.startVA = patchVA_;
+        planReq.replacementText = patchStringBuf_;
+        planReq.parseEscapeSequences = patchStringEscapes_;
+        planReq.encoding = patchStringEncoding_ == 1 ? StringPatchEncoding::Utf16LE : StringPatchEncoding::AsciiUtf8;
+        planReq.nullPolicy = patchStringNullPolicy_ == 1 ? StringPatchNullPolicy::NullPreserveTail
+                           : patchStringNullPolicy_ == 2 ? StringPatchNullPolicy::ExactNoNull
+                                                         : StringPatchNullPolicy::NullAndZeroFill;
+        planReq.slotCapacityBytes = patchDetectedString_.found
+            ? patchDetectedString_.slotCapacityBytes : static_cast<size_t>(patchLen_);
+        planReq.allowOverflowIntoFileBackedSpan = patchStringAllowOverflow_;
+        const StringPatchPlanResult planRes = PlanStringLiteralPatch(ctx.staticBinary(), planReq);
+        if (planRes.ok) {
+            bytes = planRes.patchedBytes;
+            stringPlanWarn = planRes.warning;
+            ImGui::TextColored(theme::col::good(),
+                "Planned %zu byte(s): %zu B text + %zu B NUL + %zu B 0x00 zero-fill",
+                bytes.size(), planRes.encodedPayloadBytes, planRes.terminatorBytes, planRes.zeroPadBytes);
+            if (!stringPlanWarn.empty())
+                ImGui::TextColored(theme::col::warn(), "%s", stringPlanWarn.c_str());
+        } else {
+            patchInputComplete = false;
+            err = planRes.error;
+            ImGui::TextColored(theme::col::bad(), "%s", err.c_str());
+        }
+    } else if (patchMode_ == 1) {
         const char* example = patchArch == Arch::ARM ? "e.g.  mov r0, #1   |   b 0x%llX   |   nop"
                             : patchArch == Arch::THUMB ? "e.g.  movs r0, #1  |   b 0x%llX   |   nop"
                             : patchArch == Arch::ARM64 ? "e.g.  mov x0, #1   |   b 0x%llX   |   nop"
@@ -16038,7 +16323,7 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
                                    : "e.g.  mov rax, 1   |   jmp 0x%llX   |   nop ; nop";
         ImGui::TextDisabled(example, (unsigned long long)patchVA_);
         ui::PushMono();
-        ImGui::SetNextItemWidth(440);
+        ImGui::SetNextItemWidth(460.0f * theme::UiScale());
         ImGui::InputText("##asm", &patchAsmText_);
         ui::PopMono();
         if (!patchAsmText_.empty()) {
@@ -16055,55 +16340,58 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
             }
         }
     } else {
-        // Raw hex bytes, with a disassembly preview.
-        ImGui::TextDisabled("Edit raw bytes; Apply records the patch. Live writes require Live Assembly or an exact matching module.");
+        ImGui::TextDisabled("Edit hex bytes or use ?? / nibble wildcards (4? / ?F) to preserve original bytes in-place.");
         ui::PushMono();
-        ImGui::SetNextItemWidth(440);
+        ImGui::SetNextItemWidth(460.0f * theme::UiScale());
         ImGui::InputText("##hex", &patchHex_);
         ui::PopMono();
-        patchInputComplete = ParseCompletePatchHex(patchHex_.c_str(), bytes);
+        patchInputComplete = parseWildcardHexAgainstOriginal(patchHex_.c_str(), patchPreviewOriginal_, bytes);
         if (!patchInputComplete && !patchHex_.empty())
             ImGui::TextColored(theme::col::bad(),
-                               "Enter complete hexadecimal byte pairs; no prefix will be applied.");
-        std::vector<uint8_t> exactNops;
-        std::string nopReason;
-        const bool canNop = patchLen_ && ArchitectureNopFill(patchMachine, patchLen_, exactNops, &nopReason);
-        ImGui::BeginDisabled(!canNop);
-        if (ImGui::SmallButton("NOP fill")) {
-            std::string s;
-            for (uint8_t byte : exactNops) {
-                char hex[4]; std::snprintf(hex, sizeof(hex), "%02X", byte);
-                if (!s.empty()) s += ' '; s += hex;
+                               "Enter complete hex byte pairs or ?? wildcards within the target span.");
+        if (!patchIsDataLiteral_) {
+            std::vector<uint8_t> exactNops;
+            std::string nopReason;
+            const bool canNop = patchLen_ && ArchitectureNopFill(patchMachine, patchLen_, exactNops, &nopReason);
+            ImGui::BeginDisabled(!canNop);
+            if (ImGui::SmallButton("NOP fill")) {
+                std::string s;
+                for (uint8_t byte : exactNops) {
+                    char hex[4]; std::snprintf(hex, sizeof(hex), "%02X", byte);
+                    if (!s.empty()) s += ' '; s += hex;
+                }
+                patchHex_ = std::move(s);
+                bytes = exactNops;
+                patchInputComplete = true;
             }
-            patchHex_ = std::move(s);
-            bytes = exactNops;
-            patchInputComplete = true;
+            ImGui::EndDisabled();
+            if (!canNop && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", nopReason.c_str());
+            ImGui::SameLine(); ImGui::TextDisabled("fill original %u byte(s) with %s NOPs", patchLen_, ArchName(patchArch));
         }
-        ImGui::EndDisabled();
-        if (!canNop && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("%s", nopReason.c_str());
-        ImGui::SameLine(); ImGui::TextDisabled("fill original %u byte(s) with %s NOPs", patchLen_, ArchName(patchArch));
     }
 
-    if (!bytes.empty() && patchLen_ && bytes.size() != patchLen_)
+    const bool isStringOrSpanMode = (patchMode_ == 2 || patchIsDataLiteral_);
+    if (!isStringOrSpanMode && !bytes.empty() && patchLen_ && bytes.size() != patchLen_)
         ImGui::TextColored(theme::col::warn(), "%zu bytes != original %u (%s)",
                            bytes.size(), patchLen_,
                            bytes.size() < patchLen_ ? "shorter: padding follows the option below"
                                                     : "longer: close Patch, Shift+click or drag more rows, then press P");
 
     ImGui::Separator();
-    ImGui::Checkbox("Pad short encodings with NOP", &patchPadNop_);
+    if (!isStringOrSpanMode) {
+        ImGui::Checkbox("Pad short encodings with NOP", &patchPadNop_);
+    }
     std::vector<uint8_t> effectiveBytes = bytes;
     std::string padReason;
-    const bool padPossible = bytes.empty() || !patchPadNop_ || !patchLen_ || bytes.size() >= patchLen_ ||
+    const bool padPossible = isStringOrSpanMode || bytes.empty() || !patchPadNop_ || !patchLen_ || bytes.size() >= patchLen_ ||
                              PadWithArchitectureNops(patchMachine, effectiveBytes, patchLen_, &padReason);
     if (!padPossible) {
         ImGui::SameLine(); ImGui::TextColored(theme::col::warn(), "%s", padReason.c_str());
     }
     const bool replacementValid = !bytes.empty() && padPossible && patchInputComplete &&
-        (!patchLen_ || effectiveBytes.size() <= patchLen_);
-    // A single effective byte vector drives the preview, copied bytes, count,
-    // and Apply. Padding is computed after the checkbox so it changes in-frame.
+        (isStringOrSpanMode || !patchLen_ || effectiveBytes.size() <= patchLen_);
+
     auto preview = [&](const char* title, const std::vector<uint8_t>& content, size_t fullSize) {
         ImGui::TextColored(theme::col::muted(), "%s (%zu byte(s))", title, fullSize);
         std::string hex;
@@ -16113,7 +16401,10 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
         if (content.size() > 64 || content.size() < fullSize) hex += "...";
         ui::PushMono();
         ImGui::TextWrapped("%s", hex.empty() ? "(bytes unavailable)" : hex.c_str());
-        if (pdis && !content.empty()) {
+        if (isStringOrSpanMode && !content.empty()) {
+            const std::string strPrev = FormatDataPreviewString(content.data(), content.size(), 48);
+            ImGui::TextColored(theme::col::stringText(), "%s", strPrev.c_str());
+        } else if (pdis && !content.empty()) {
             const auto instructions = pdis->disassemble(content.data(), content.size(), patchVA_, 8);
             for (const auto& in : instructions) ImGui::Text("0x%llX  %s",
                 static_cast<unsigned long long>(in.address), InstructionText(in).c_str());
@@ -16125,13 +16416,13 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
         preview(live ? "Before: LIVE bytes at open" : "Before: FILE bytes at open",
-                patchPreviewOriginal_, patchLen_);
+                patchPreviewOriginal_, isStringOrSpanMode ? patchPreviewOriginal_.size() : patchLen_);
         ImGui::TableSetColumnIndex(1);
         if (replacementValid) {
             preview("Effective replacement", effectiveBytes, effectiveBytes.size());
-            if (effectiveBytes.size() > bytes.size())
+            if (!isStringOrSpanMode && effectiveBytes.size() > bytes.size())
                 ImGui::TextDisabled("Includes %zu NOP padding byte(s).", effectiveBytes.size() - bytes.size());
-            else if (effectiveBytes.size() < patchLen_)
+            else if (!isStringOrSpanMode && effectiveBytes.size() < patchLen_)
                 ImGui::TextDisabled("Leaves the last %zu byte(s) unchanged.", patchLen_ - effectiveBytes.size());
         } else ImGui::TextDisabled("Complete a valid replacement to preview it.");
         ui::EndDataTable();
@@ -16148,13 +16439,15 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
         } catch (const std::bad_alloc&) { }
     }
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    std::vector<uint8_t> nopOut;
-    const bool canNopOut = patchLen_ && ArchitectureNopFill(patchMachine, patchLen_, nopOut);
-    ImGui::BeginDisabled(!canNopOut || !popupFileKnown || liveWriteBlocked || patchPopupOutcome_.staticCommitted || livePatchWorkflow_);
-    if (ImGui::Button("NOP out"))
-        applyPopup(std::move(nopOut), false);
-    ImGui::EndDisabled();
+    if (!isStringOrSpanMode) {
+        ImGui::SameLine();
+        std::vector<uint8_t> nopOut;
+        const bool canNopOut = patchLen_ && ArchitectureNopFill(patchMachine, patchLen_, nopOut);
+        ImGui::BeginDisabled(!canNopOut || !popupFileKnown || liveWriteBlocked || patchPopupOutcome_.staticCommitted || livePatchWorkflow_);
+        if (ImGui::Button("NOP out"))
+            applyPopup(std::move(nopOut), false);
+        ImGui::EndDisabled();
+    }
     ImGui::SameLine();
     ImGui::BeginDisabled(!replacementValid);
     if (ImGui::Button("Copy bytes")) {
@@ -20444,10 +20737,10 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
     panelPopToggle(&pseudoPoppedOut_, "pseudo"); ImGui::SameLine();
     ImGui::TextDisabled("Pseudocode");
     ui::SameLineIfFits(110.0f * theme::UiScale());
-    {   // Output language. The LRU holds pseudo-C; Python is translated on display.
-        ImGui::SetNextItemWidth(110.0f * theme::UiScale());
-        const char* kLangs[] = { "Pseudo-C", "Python" };
-        if (ImGui::Combo("##pseudolang", &pseudoLang_, kLangs, 2)) {
+    {   // Output language: Pseudo-C, Typed Python 3, or SSA Micro-IR.
+        ImGui::SetNextItemWidth(130.0f * theme::UiScale());
+        const char* kLangs[] = { "Pseudo-C", "Python", "Pseudo-C + Python", "SSA Micro-IR" };
+        if (ImGui::Combo("##pseudolang", &pseudoLang_, kLangs, 4)) {
             publishStaticDecompileDisplay();
         }
     }
@@ -20456,18 +20749,16 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
     renderDecompileGuidedControls(ctx);
     renderBeautifyControl();
     renderPseudocodeEvidenceControl();
-    if (pseudoLang_ == 1) renderPythonApproximationBadge();
+    if (pseudoLang_ == 1 || pseudoLang_ == 2) renderPythonApproximationBadge();
     ImGui::SameLine();
     if (ImGui::SmallButton("Refresh")) {
-        // Retire the visible/LRU state and advance the request generation so a
-        // completion from work started before this click cannot be adopted.
-        // The next request additionally bypasses AnalysisService's process-wide
-        // derived-result cache and replaces that entry with a genuine recompute.
         retireStaticDecompilation();
         staticDecompile_.refresh();
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Copy") && !decompText_.empty()) ImGui::SetClipboardText(decompText_.c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton(splitCfgOpen_ ? "Close CFG" : "Split CFG")) splitCfgOpen_ = !splitCfgOpen_;
     ui::SameLineIfFits(150.0f * theme::UiScale());
     ImGui::BeginDisabled(!fileCursorValid || !decompValid_);
     if (ImGui::SmallButton("Jump to selected code"))
@@ -20492,10 +20783,6 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
     renderBehaviorSummary(ctx);
 
     renderPseudocodeExplanation(ctx);
-    // Per-line list (clipper) with click-to-navigate: lines carrying a source VA
-    // (DecompResult::lineVA) jump the cursor/listing there; synthetic lines (header,
-    // braces, decls) don't react. The old InputTextMultiline free selection is
-    // replaced by the Copy button + per-line context menu.
     ui::PushMono();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
     ImGui::BeginChild("decomp", ImVec2(0, 0), ImGuiChildFlags_Borders,
@@ -20506,13 +20793,6 @@ void BinaryViewTab::renderPseudocode(AppContext& ctx) {
     ui::PopMono();
 }
 
-// Pseudocode split view (main view 1): the SAME structured-decompile output as the
-// Pseudocode view, shown side-by-side with a compact synced disassembly pane for
-// the same function. Both panes share decompVA_/decompLines_/decompLineVA_ and the
-// LRU+worker request flow (identical to renderPseudocode) — they render the function
-// enclosing the cursor, so the request is keyed on the same decompVA_. Hovering a
-// pseudo line (carrying a source VA) cross-highlights the matching asm row and vice
-// versa via decompHoverVA_; clicking either navigates the main listing.
 void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     renderBehaviorSearchContext(ctx);
     const bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
@@ -20533,10 +20813,10 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     panelPopToggle(&pseudoPoppedOut_, "pseudo"); ImGui::SameLine();
     ImGui::TextDisabled("Pseudocode");
     ui::SameLineIfFits(110.0f * theme::UiScale());
-    {   // Output language. The LRU holds pseudo-C; Python is translated on display.
-        ImGui::SetNextItemWidth(160.0f * theme::UiScale());
-        const char* kLangs[] = { "Pseudo-C", "Python", "Pseudo-C + Python Split" };
-        if (ImGui::Combo("##declang", &pseudoLang_, kLangs, 3)) {
+    {   // Output language: Pseudo-C, Python, Split, or SSA Micro-IR.
+        ImGui::SetNextItemWidth(165.0f * theme::UiScale());
+        const char* kLangs[] = { "Pseudo-C", "Python", "Pseudo-C + Python Split", "SSA Micro-IR" };
+        if (ImGui::Combo("##declang", &pseudoLang_, kLangs, 4)) {
             publishStaticDecompileDisplay();
         }
     }
@@ -20553,6 +20833,9 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Copy") && !decompText_.empty()) ImGui::SetClipboardText(decompText_.c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton(splitCfgOpen_ ? "Show Synced ASM" : "Split CFG")) splitCfgOpen_ = !splitCfgOpen_;
+    ui::ItemTooltip("Switch the right companion pane between synced Assembly and the interactive Control-Flow Graph.");
     ui::SameLineIfFits(150.0f * theme::UiScale());
     ImGui::BeginDisabled(!fileCursorValid || !decompValid_);
     if (ImGui::SmallButton("Jump to selected code"))
@@ -20581,11 +20864,8 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     const float maxLeft = std::max(minPane, availableWidth - minPane - splitWidth);
     if (!(decompSplitW_ > 0.0f))
         decompSplitW_ = std::clamp((availableWidth - splitWidth) * 0.55f, minPane, maxLeft);
-    // A temporary narrow window must not overwrite the analyst's retained
-    // splitter choice. Only an actual drag commits a new width.
     float visibleSplitWidth = std::clamp(decompSplitW_, minPane, maxLeft);
 
-    // ----- LEFT pane: the decompiled pseudo lines (or Pseudo-C + Python side-by-side split) -----
     ui::PushMono();
     if (pseudoLang_ == 2) {
         const float halfW = std::max(1.0f, (visibleSplitWidth - 4.0f * kS) * 0.5f);
@@ -20625,22 +20905,116 @@ void BinaryViewTab::renderDecompiler(AppContext& ctx) {
     ds::ui::VSplitter("##dec_split", &visibleSplitWidth, minPane, minPane, splitWidth);
     if (ImGui::IsItemActive()) decompSplitW_ = visibleSplitWidth;
 
-    // ----- RIGHT pane: compact synced disassembly for the SAME function -----
-    // A self-contained listing (decoded fresh over the function range) — NOT the big
-    // glow/arrow listing, so its post-table decoration passes are independent.
     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
     ImGui::BeginChild("##decright", ImVec2(0, 0), ImGuiChildFlags_Borders,
-                      ImGuiWindowFlags_HorizontalScrollbar);
+                      splitCfgOpen_ ? (ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)
+                                    : ImGuiWindowFlags_HorizontalScrollbar);
     ImGui::PopStyleColor();
-    renderDecompileAssembly(ctx);
+    if (splitCfgOpen_) renderCfgCanvas(ctx, /*embeddedSplit=*/true);
+    else               renderDecompileAssembly(ctx);
     ImGui::EndChild();
 }
 
-// Show a pseudo-C decompile result in the selected output language. The worker
-// and the LRU always hold pseudo-C; Python is a pure display-side translation
-// (DecompileToPython preserves the per-line VA map), so switching languages is
-// instant and never re-decompiles.
 void BinaryViewTab::applyDecompLang(const DecompResult& c) {
+    if (pseudoLang_ == 3) {
+        DecompResult irRes = c;
+        irRes.tokenRanges.clear();
+        irRes.calleeLinks.clear();
+        irRes.lineVA.clear();
+        irRes.lineOrigins.clear();
+        irRes.lineOriginSets.clear();
+        std::string text;
+        auto appendLine = [&](const std::string& ln, uint64_t va, bool valid) {
+            text += ln;
+            text += '\n';
+            irRes.lineVA.push_back(valid ? va : 0);
+            SourceOrigin org;
+            org.va = va;
+            org.valid = valid;
+            org.granularity = valid ? SourceOriginGranularity::Instruction : SourceOriginGranularity::Synthetic;
+            irRes.lineOrigins.push_back(org);
+            irRes.lineOriginSets.push_back(valid ? std::vector<SourceOrigin>{org} : std::vector<SourceOrigin>{});
+        };
+        if (c.normalizedIR) {
+            const auto& ir = *c.normalizedIR;
+            auto fmtVal = [&](DecompileIRValueId id) -> std::string {
+                if (id == 0 || id > ir.values.size()) return "v?";
+                const auto& v = ir.values[id - 1];
+                char buf[64];
+                if (v.constantValid) {
+                    std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(v.constant));
+                    return buf;
+                }
+                if (v.hasRegisterLocation && !v.location.name.empty()) {
+                    std::snprintf(buf, sizeof(buf), "%s#%u", v.location.name.c_str(), v.id);
+                    return buf;
+                }
+                std::snprintf(buf, sizeof(buf), "v%u", v.id);
+                return buf;
+            };
+            char hdr[96];
+            std::snprintf(hdr, sizeof(hdr), "// SSA Micro-IR @ 0x%llX (%zu blocks, %zu SSA values)",
+                          static_cast<unsigned long long>(ir.entry), ir.blocks.size(), ir.values.size());
+            appendLine(hdr, ir.entry, true);
+            for (size_t bi = 0; bi < ir.blocks.size(); ++bi) {
+                const auto& blk = ir.blocks[bi];
+                char bh[96];
+                std::snprintf(bh, sizeof(bh), "block b%zu (0x%llX):", bi, static_cast<unsigned long long>(blk.start));
+                appendLine(bh, blk.start, true);
+                for (DecompileIRValueId phiId : blk.entryPhis) {
+                    if (phiId == 0 || phiId > ir.values.size()) continue;
+                    const auto& pv = ir.values[phiId - 1];
+                    std::string line = "  " + fmtVal(phiId) + " = phi(";
+                    for (size_t k = 0; k < pv.phiInputs.size(); ++k) {
+                        if (k) line += ", ";
+                        line += (pv.phiInputs[k].externalEntry ? "entry:" : ("b" + std::to_string(pv.phiInputs[k].blockIndex) + ":")) +
+                                fmtVal(pv.phiInputs[k].value);
+                    }
+                    line += ")";
+                    appendLine(line, blk.start, true);
+                }
+                for (const auto& op : blk.operations) {
+                    uint64_t opVa = blk.start;
+                    bool opValid = false;
+                    if (op.instructionIndex < c.instructions.size()) {
+                        opVa = c.instructions[op.instructionIndex].address;
+                        opValid = true;
+                    } else if (!op.outputs.empty() && op.outputs.front() <= ir.values.size() && op.outputs.front() > 0) {
+                        const auto& ov = ir.values[op.outputs.front() - 1];
+                        if (ov.origin.valid) { opVa = ov.origin.va; opValid = true; }
+                    }
+                    std::string outs;
+                    for (size_t k = 0; k < op.outputs.size(); ++k) {
+                        if (k) outs += ", ";
+                        outs += fmtVal(op.outputs[k]);
+                    }
+                    std::string ins;
+                    for (size_t k = 0; k < op.inputs.size(); ++k) {
+                        if (k) ins += ", ";
+                        ins += fmtVal(op.inputs[k]);
+                    }
+                    std::string line = "  ";
+                    if (!outs.empty()) line += outs + " := ";
+                    line += "ir_op(" + ins + ")";
+                    if (op.directCalleeValid) {
+                        char cb[40];
+                        std::snprintf(cb, sizeof(cb), " -> call 0x%llX", static_cast<unsigned long long>(op.directCallee));
+                        line += cb;
+                    }
+                    if (opValid && op.instructionIndex < c.instructions.size()) {
+                        line += "   // " + InstructionText(c.instructions[op.instructionIndex]);
+                    }
+                    appendLine(line, opVa, opValid);
+                }
+            }
+        } else {
+            appendLine("// SSA Micro-IR unavailable for this function result.", 0, false);
+        }
+        irRes.text = std::move(text);
+        decompPythonSplitLines_.clear();
+        setDecompContent(std::move(irRes));
+        return;
+    }
     const bool pythonOnly = pseudoLang_ == 1;
     auto display = pythonOnly ? DecompileToPython(c, {pseudoEvidence_}) : c;
     display = formatDecompPresentation(std::move(display), pseudoBeautify_,
@@ -20945,8 +21319,7 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
         ui::EmptyState(DS_ICON_CODE, "No binary open", "Open a binary to browse and edit its file bytes.");
         return;
     }
-    const std::vector<uint8_t>& bytes = ctx.staticBinary().bytes();
-    const uint64_t total = bytes.size();
+    const uint64_t total = ctx.staticBinary().bytes().size();
     if (!total) { ui::EmptyState(DS_ICON_CODE, "Empty image", "This image has no file bytes to display."); return; }
     if (hexCursorOff_ >= total) hexCursorOff_ = total - 1;
     if (navigation_ && navigation_->current().valid() &&
@@ -20954,22 +21327,26 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
         !cursorValid_)
         selectFileOffset(ctx, ds::FileOffset{hexCursorOff_});
 
-    // The toolbar and keyboard use exactly the same bounded copy. Keep a
-    // selection tied to actual bytes, including after an image gets smaller.
+    // The toolbar and keyboard use exactly the same bounded copy. Always fetch the
+    // current BinaryFile byte buffer locally so copy-on-write edits from hexCommitByte
+    // never leave a dangling vector reference across the frame!
     const bool haveSelection = hexSelA_ != ~0ull && hexSelB_ != ~0ull &&
         hexSelA_ < total && hexSelB_ < total;
     if (!haveSelection) hexSelA_ = hexSelB_ = ~0ull;
     auto copySelection = [&] {
         if (hexSelA_ == ~0ull || hexSelB_ == ~0ull) return;
+        const std::vector<uint8_t>& curBytes = ctx.staticBinary().bytes();
         const uint64_t lo = std::min(hexSelA_, hexSelB_);
-        const uint64_t selected = std::max(hexSelA_, hexSelB_) - lo + 1;
+        if (lo >= curBytes.size()) return;
+        const uint64_t hiClamped = std::min<uint64_t>(std::max(hexSelA_, hexSelB_), curBytes.size() - 1);
+        const uint64_t selected = hiClamped - lo + 1;
         constexpr uint64_t copyLimit = 1ull << 20;
         const uint64_t count = std::min(selected, copyLimit);
         std::string text;
         text.reserve(static_cast<size_t>(count) * 3);
         char byte[4];
         for (uint64_t i = 0; i < count; ++i) {
-            std::snprintf(byte, sizeof(byte), "%02X", bytes[static_cast<size_t>(lo + i)]);
+            std::snprintf(byte, sizeof(byte), "%02X", curBytes[static_cast<size_t>(lo + i)]);
             if (i) text += ' ';
             text += byte;
         }
@@ -21020,6 +21397,13 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
         }
         nextToolbarItem(hexAsciiCol_ ? "ASCII / edit" : "Hex / edit");
         ImGui::TextDisabled("%s / %s", hexAsciiCol_ ? "ASCII" : "Hex", mapped ? "edit" : "read-only");
+        if (mapped) {
+            nextToolbarItem("Patch String...");
+            if (ImGui::SmallButton("Patch String...")) {
+                beginStaticDataOrStringPatch(ctx, cva);
+            }
+            ui::ItemTooltip("Open safe NUL-terminated + 0x00 zero-filled String / Data Literal Patch Studio at this VA.");
+        }
         nextToolbarItem("Controls");
         if (ImGui::SmallButton("Controls##hex_help")) ImGui::OpenPopup("hex_controls");
         ui::ItemTooltip("Keyboard and selection controls. Patched bytes are marked in amber.");
@@ -21178,6 +21562,11 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
     }
 
     // ---- rows (clipper) ------------------------------------------------------
+    // Re-bind the current CoW byte vector AFTER hexCommitByte keyboard edits!
+    const std::vector<uint8_t>& renderBytes = ctx.staticBinary().bytes();
+    const uint64_t renderTotal = renderBytes.size();
+    const int renderTotalRows = static_cast<int>((renderTotal + 15) / 16);
+
     const ImU32 colMuted = ImGui::ColorConvertFloat4ToU32(theme::col::muted());
     const ImU32 colText  = ImGui::GetColorU32(ImGuiCol_Text);
     const ImU32 colWarn  = ImGui::ColorConvertFloat4ToU32(theme::col::warn());
@@ -21190,7 +21579,7 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImGuiListClipper clip;
-    clip.Begin(totalRows, lineH);
+    clip.Begin(renderTotalRows, lineH);
     while (clip.Step()) {
         for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r) {
             const uint64_t rowOff = (uint64_t)r * 16;
@@ -21215,7 +21604,7 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
                 }
                 if (c < 0) c = 0; if (c > 15) c = 15;
                 int64_t off = (int64_t)rowOff + c;
-                return off < (int64_t)total ? off : (int64_t)total - 1;
+                return off < (int64_t)renderTotal ? off : (int64_t)renderTotal - 1;
             };
             if (hovered && ImGui::IsItemClicked(0)) {
                 bool ascii = false;
@@ -21255,8 +21644,8 @@ void BinaryViewTab::renderHex(AppContext& ctx) {
             // Byte + ascii cells.
             for (int c = 0; c < 16; ++c) {
                 const uint64_t off = rowOff + (uint64_t)c;
-                if (off >= total) break;
-                const uint8_t v = bytes[(size_t)off];
+                if (off >= renderTotal) break;
+                const uint8_t v = renderBytes[(size_t)off];
                 const float bx = pos.x + hexX + c * byteW + (c >= 8 ? groupGap : 0.0f);
                 const float ax = pos.x + asciiX + c * charW;
                 const bool sel = selLo != ~0ull && off >= selLo && off <= selHi;
@@ -21609,475 +21998,7 @@ ResolvedJumpTable BinaryViewTab::resolveJumpTable(AppContext& ctx, const Instruc
 
 void BinaryViewTab::renderGraph(AppContext& ctx) {
     panelPopToggle(&graphPoppedOut_, "cfg"); ImGui::SameLine();
-    if (!ctx.staticBinary().loaded() || !ctx.staticDisassembler()) {
-        ImGui::TextDisabled("Load a binary to view the control-flow graph.");
-        return;
-    }
-    bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
-    uint64_t fileCursorVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
-    uint64_t va = fileCursorVA;
-    const Func* function = fileCursorValid ? funcContaining(fileCursorVA) : nullptr;
-    std::vector<CFGCodeChunk> chunks;
-    if (function) {
-        va = function->address;
-        chunks = functionCFGChunks(ctx.staticBinary(), function->address,
-                                   function->size, function->chunks);
-    } else {
-        // Keep an unowned code window anchored while selecting its rows. If a
-        // click re-rooted the window immediately, the second click of a double
-        // click could land on a different instruction after relayout.
-        if (fileCursorValid) for (const BasicBlock& block : cfgCache_.blocks) {
-            const bool containsCursor = std::any_of(block.insns.begin(), block.insns.end(),
-                [&](const Instruction& in) { return in.address == fileCursorVA; });
-            if (containsCursor) { va = cfgCache_.funcStart; break; }
-        }
-        size_t size = 0;
-        const uint8_t* p = codeWindow(ctx, va, fileCursorValid, size);
-        if (!fileCursorValid && p) {
-            fileCursorVA = va;
-            fileCursorValid = true;
-            if (cursorLive_) {
-                staticCursorVA_ = va;
-                staticCursorValid_ = true;
-            } else {
-                setStaticCursor(ds::ImageVA{va});
-            }
-        }
-        if (!p) { ImGui::TextDisabled("Cursor address is not mapped to code."); return; }
-        chunks.push_back({p, std::min<size_t>(size, 8192), va});
-    }
-
-    // Build the CFG for the function at the cursor -- cached. BuildCFG decodes up to
-    // 1500 instructions and runs dominator/loop analysis; rebuild only when the root
-    // VA, the decoder, or the actual code-window bytes change (so a patch/reload still
-    // refreshes) instead of rebuilding the whole graph every frame.
-    uint64_t cfgSig = 1469598103934665603ull;
-    auto cfgMix = [&cfgSig](uint64_t x) { cfgSig = (cfgSig ^ x) * 1099511628211ull; };
-    cfgMix(va); cfgMix((uint64_t)(uintptr_t)ctx.staticDisassembler());
-    cfgMix(AnalysisIsaSignature(ctx.staticDecoderConfig()));
-    cfgMix(ctx.staticBinary().imageRevision());
-    cfgMix(functionsGen_); // analyst noreturn changes arrive with a fresh function result
-    for (const CFGCodeChunk& chunk : chunks) {
-        cfgMix(chunk.va); cfgMix(chunk.size);
-    }
-    if (cfgSig != cfgCacheSig_) {
-        if (cfgCache_.funcStart != va) cfgView_.zoom = 1.0f;
-        auto jt = [this, &ctx](const Instruction& in) { return resolveJumpTable(ctx, in); };
-        cfgCache_ = BuildCFG(chunks, *ctx.staticDisassembler(), 1500, jt,
-                             [&](uint64_t target) { return isNoreturnTarget(ctx, target); },
-                             [&ctx](const Instruction& in, uint64_t& target) {
-                                 return ctx.staticBinary().resolveInstructionTarget(in, target);
-                             });
-        cfgCacheSig_ = cfgSig;
-        cfgDrag_.clear(); // offsets belong only to this bounded graph topology
-        cfgDragBlock_ = -1; cfgPanActive_ = false;
-        cfgViewNeedsCenter_ = true;
-    }
-    const ControlFlowGraph& g = cfgCache_;
-
-    // Title: resolved function name + stats.
-    std::string fn = showNames_ ? symbolFor(ctx, va) : std::string();
-    if (fn.empty() || fn.find("+0x") != std::string::npos) { char b[32]; std::snprintf(b, sizeof(b), "sub_%llX", (unsigned long long)va); fn = b; }
-    char graphDetail[96];
-    std::snprintf(graphDetail, sizeof(graphDetail), "FILE 0x%llX / %zu blocks",
-        static_cast<unsigned long long>(va), g.blocks.size());
-    ui::PanelHeader(fn.c_str(), graphDetail);
-    if (!g.complete || (function && function->ownershipTruncated)) {
-        ImGui::TextColored(theme::col::warn(), "CFG is incomplete: %s%s",
-                           g.incompleteReason.empty() ? "partial function ownership" : g.incompleteReason.c_str(),
-                           function && function->ownershipTruncated ? " (ownership discovery truncated)" : "");
-    }
-    if (g.blocks.empty()) {
-        ImGui::TextDisabled("No decoded blocks at this address. Select a code instruction in Assembly.");
-        return;
-    }
-    const bool fitView = ImGui::SmallButton("Fit graph");
-    auto nextControl = [](const char* label) {
-        ui::SameLineIfFits(ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2);
-    };
-    nextControl("100%");
-    const bool resetZoom = ImGui::SmallButton("100%");
-    nextControl("Center selection");
-    const bool centerCursor = ImGui::SmallButton("Center selection");
-    nextControl("Reset layout");
-    if (ImGui::SmallButton("Reset layout")) {
-        cfgDrag_.clear(); cfgViewNeedsCenter_ = true;
-    }
-    nextControl("300.0%"); ImGui::TextDisabled("%.1f%%", cfgView_.zoom * 100.0f);
-    if (ctx.staticArch() == Arch::GML) {
-        nextToolbarItem("Readable GML", true);
-        ImGui::Checkbox("Readable GML", &gmlReadableInstructions_);
-        ui::ItemTooltip("Use readable GML operations. Hover an instruction for the raw bytecode and its meaning.");
-    }
-    nextControl("(?)");
-    ImGui::TextDisabled("(?)");
-    if (ImGui::IsItemHovered()) {
-        ImGui::BeginTooltip();
-        ImGui::TextUnformatted("Ctrl + wheel: zoom at the pointer\nWheel: pan vertically; Shift + wheel: pan horizontally\nDrag empty space or middle-drag: pan\nDrag a block header: rearrange\nClick an instruction: select its exact address\nDouble-click an instruction: open Assembly\nRight-click: navigation and references");
-        ImGui::Separator();
-        ImGui::TextColored(theme::col::good(), "Taken branch / current RIP / executed coverage");
-        ImGui::TextColored(theme::col::muted(), "Fallthrough");
-        ImGui::TextColored(theme::col::jump(), "Unconditional jump");
-        ImGui::TextColored(theme::col::branch(), "Dashed edge + diamond: switch case/default");
-        ImGui::EndTooltip();
-    }
-
-    const DbgSnapshot& snap = *frameSnap_;
-    uint64_t fileRipVA = 0;
-    const bool fileRipExact = snap.attached() &&
-        exactLiveToStaticVA(ctx, snap.regs.rip, fileRipVA);
-    const float scale = theme::UiScale();
-    ui::PushMono();
-    const float lineH = ImGui::GetTextLineHeightWithSpacing() / scale;
-    const float pad   = 9.0f;
-    const float hdrH  = lineH + 6.0f;
-    const float vGap  = 50.0f;
-    const float colW  = 400.0f;
-
-    // Format an instruction line: short +offset, mnemonic, operands, then the
-    // resolved call/jump target name and any referenced string (x64dbg-style).
-    auto fmtInsn = [&](const Instruction& in) -> std::string {
-        char head[20];
-        uint64_t off = in.address - va;
-        if (off < 0x1000000) std::snprintf(head, sizeof(head), "+%llX", (unsigned long long)off);
-        else                 std::snprintf(head, sizeof(head), "%llX", (unsigned long long)in.address);
-        const bool readableGml = ctx.staticArch() == Arch::GML && gmlReadableInstructions_;
-        const auto description = readableGml ? DescribeGmlInstruction(in) : GmlInstructionText{};
-        std::string r = std::string(head) + "  " + (readableGml
-            ? description.operation + (description.operands.empty() ? "" : " " + description.operands)
-            : InstructionText(in));
-        uint64_t directTarget = 0;
-        if (showNames_ && (in.isCall || in.isBranch) &&
-            ctx.staticBinary().resolveInstructionTarget(in, directTarget)) {
-            std::string nm = symbolFor(ctx, directTarget);
-            if (!nm.empty()) { r += "  -> "; r += nm; }
-        }
-        if (showStringComments_ && ctx.staticArch() != Arch::GML) {
-            uint64_t ref = 0;
-            const bool hasDataRef = TryGetInstrDataRef(in, ref);
-            const bool hasRef = hasDataRef || TryGetInstrImmRef(in, ref); // also catch mov/push offset, including VA 0
-            if (hasRef) {
-                bool viaPtr = false;
-                std::string s = resolveStaticStringOrPointer(ctx.staticBinary(), in, ref, hasDataRef, 128, viaPtr);
-                if (!s.empty()) {
-                    r += viaPtr ? "  ; ptr -> \"" : "  ; \"";
-                    r += s.substr(0, 52);
-                    if (s.size() > 52) r += "...";
-                    r += "\"";
-                }
-            }
-        }
-        if (showMemoryValues_) {
-            const auto value = memoryValueHint(ctx, in);
-            if (!value.text.empty()) { r += "  ; "; r += value.text; }
-        }
-        if (!in.comment.empty()) { r += "  ; "; r += in.comment.substr(0, 48); }   // decoder annotation (JVM)
-        std::string singleLine;
-        singleLine.reserve(r.size());
-        for (unsigned char c : r) {
-            if (c == '\n') singleLine += "\\n";
-            else if (c == '\r') singleLine += "\\r";
-            else if (c == '\t') singleLine += "\\t";
-            else singleLine += c < 0x20 ? '.' : static_cast<char>(c);
-        }
-        return singleLine;
-    };
-
-    std::vector<ImVec2> sz(g.blocks.size()), pos(g.blocks.size());
-    std::vector<std::vector<std::string>> lines(g.blocks.size());
-    std::vector<int>    col(g.blocks.size(), 0);
-    for (size_t i = 0; i < g.blocks.size(); ++i) {
-        const auto& b = g.blocks[i];
-        float maxw = ImGui::CalcTextSize("loc_0000000000000000  (fallthrough)").x / scale;
-        lines[i].reserve(b.insns.size());
-        for (const auto& in : b.insns) {
-            lines[i].push_back(fmtInsn(in));
-            maxw = std::max(maxw, ImGui::CalcTextSize(lines[i].back().c_str()).x / scale);
-        }
-        sz[i] = ImVec2(maxw + pad * 2, hdrH + b.insns.size() * lineH + pad);
-    }
-    for (size_t i = 0; i < g.blocks.size(); ++i)
-        for (size_t s = 0; s < g.blocks[i].succ.size(); ++s) {
-            size_t t = g.blocks[i].succ[s];
-            if (t < g.blocks.size() && t > i) col[t] = std::max(col[t], col[i] + (s == 0 && g.blocks[i].succ.size() > 1 ? 1 : 0));
-        }
-
-    // Layout in logical graph coordinates, independent of pan, zoom and DPI.
-    float y = 0.0f;
-    for (size_t i = 0; i < g.blocks.size(); ++i) {
-        pos[i] = ImVec2(col[i] * colW, y);
-        y += sz[i].y + vGap;
-    }
-    // Apply stored per-block drag offsets.
-    for (size_t i = 0; i < g.blocks.size(); ++i) {
-        auto it = cfgDrag_.find(g.blocks[i].start);
-        if (it != cfgDrag_.end()) { pos[i].x += it->second.first; pos[i].y += it->second.second; }
-    }
-
-    ui::GraphPoint low{}, high{};
-    size_t selectedBlock = SIZE_MAX;
-    size_t selectedRow = SIZE_MAX;
-    for (size_t i = 0; i < g.blocks.size(); ++i) {
-        if (i == 0) { low = {pos[i].x, pos[i].y}; high = low; }
-        low.x = std::min(low.x, pos[i].x); low.y = std::min(low.y, pos[i].y);
-        high.x = std::max(high.x, pos[i].x + sz[i].x);
-        high.y = std::max(high.y, pos[i].y + sz[i].y);
-        for (size_t r = 0; fileCursorValid && r < g.blocks[i].insns.size(); ++r) {
-            const Instruction& in = g.blocks[i].insns[r];
-            if (fileCursorVA >= in.address && fileCursorVA - in.address < in.length) {
-                selectedBlock = i; selectedRow = r; break;
-            }
-        }
-    }
-
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::code());
-    ImGui::BeginChild("cfg_canvas", ImVec2(0, 0), ImGuiChildFlags_Borders,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    ImGui::PopStyleColor();
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    ImVec2 canvas = ImGui::GetContentRegionAvail();
-    canvas.x = std::max(canvas.x, 1.0f); canvas.y = std::max(canvas.y, 1.0f);
-    const ui::GraphPoint extent{canvas.x / scale, canvas.y / scale};
-    const ImVec2 canvasEnd{origin.x + canvas.x, origin.y + canvas.y};
-    ImGui::InvisibleButton("graph_input", canvas,
-        ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle | ImGuiButtonFlags_MouseButtonRight);
-    const bool canvasHovered = ImGui::IsItemHovered();
-    const bool canvasActive = ImGui::IsItemActive();
-    ImGuiIO& gio = ImGui::GetIO();
-    const ui::GraphPoint mouse{(gio.MousePos.x - origin.x) / scale,
-                                (gio.MousePos.y - origin.y) / scale};
-    auto centerSelection = [&]() {
-        const size_t b = selectedBlock != SIZE_MAX ? selectedBlock : 0;
-        if (b >= pos.size()) return;
-        const float rowY = selectedRow != SIZE_MAX
-            ? hdrH + 2.0f + (static_cast<float>(selectedRow) + 0.5f) * lineH : hdrH * 0.5f;
-        cfgView_.center({pos[b].x + sz[b].x * 0.5f, pos[b].y + rowY}, extent);
-    };
-    const bool selectionChanged = fileCursorValid &&
-        (!cfgViewCursorValid_ || cfgViewCursor_ != fileCursorVA);
-    if (resetZoom) cfgView_.zoomAt(1.0f, {extent.x * 0.5f, extent.y * 0.5f});
-    if (cfgViewNeedsCenter_ || centerCursor) centerSelection();
-    else if (selectionChanged && selectedBlock != SIZE_MAX) {
-        const ui::GraphPoint p = cfgView_.project({pos[selectedBlock].x + pad,
-            pos[selectedBlock].y + hdrH + 2.0f + static_cast<float>(selectedRow) * lineH});
-        if (p.x < 0 || p.x > extent.x || p.y < 0 || p.y + lineH * cfgView_.zoom > extent.y)
-            centerSelection();
-    }
-    if (fitView) cfgView_.fit(low, high, extent);
-    cfgViewNeedsCenter_ = false;
-
-    if (canvasHovered) {
-        if (gio.KeyCtrl && gio.MouseWheel != 0)
-            cfgView_.zoomAt(cfgView_.zoom * std::pow(1.2f, gio.MouseWheel), mouse);
-        else {
-            if (gio.KeyShift) cfgView_.pan.x += gio.MouseWheel * 48.0f;
-            else cfgView_.pan.y += gio.MouseWheel * 48.0f;
-            cfgView_.pan.x += gio.MouseWheelH * 48.0f;
-        }
-    }
-    const ui::GraphPoint worldMouse = cfgView_.unproject(mouse);
-    size_t hoveredBlock = SIZE_MAX;
-    std::optional<size_t> hoveredRow;
-    // Reverse draw order makes a manually overlapping card pick the top card.
-    if (canvasHovered) for (size_t i = g.blocks.size(); i-- > 0;) {
-        if (worldMouse.x < pos[i].x || worldMouse.x >= pos[i].x + sz[i].x ||
-            worldMouse.y < pos[i].y || worldMouse.y >= pos[i].y + sz[i].y) continue;
-        hoveredBlock = i;
-        hoveredRow = ui::GraphInstructionRow(worldMouse.y, pos[i].y + hdrH + 2.0f,
-                                             lineH, g.blocks[i].insns.size());
-        break;
-    }
-    auto selectAddress = [&](uint64_t address, bool assembly) {
-        // A popped-out FILE graph may coexist with Live Assembly. Never route
-        // its exact decoded address through the live-translation shortcut.
-        if (assembly) mainView_ = 0;
-        else if (mainView_ == 4) mainView_ = 3;
-        navigateTo(ds::ImageVA{address});
-        fileCursorVA = address; fileCursorValid = true;
-    };
-    if (canvasHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        cfgPanActive_ = hoveredBlock == SIZE_MAX;
-        cfgDragBlock_ = hoveredBlock != SIZE_MAX && worldMouse.y < pos[hoveredBlock].y + hdrH
-            ? static_cast<int>(hoveredBlock) : -1;
-        if (hoveredRow) selectAddress(g.blocks[hoveredBlock].insns[*hoveredRow].address,
-                                     ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left));
-        else if (cfgDragBlock_ >= 0) selectAddress(g.blocks[hoveredBlock].start, false);
-    }
-    if (canvasActive && cfgDragBlock_ >= 0 && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-        const size_t i = static_cast<size_t>(cfgDragBlock_);
-        if (i < g.blocks.size()) {
-            const float dx = gio.MouseDelta.x / (scale * cfgView_.zoom);
-            const float dy = gio.MouseDelta.y / (scale * cfgView_.zoom);
-            auto& offset = cfgDrag_[g.blocks[i].start];
-            offset.first += dx; offset.second += dy;
-            pos[i].x += dx; pos[i].y += dy;
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
-        }
-    }
-    if (canvasActive && ((cfgPanActive_ && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) ||
-                         ImGui::IsMouseDragging(ImGuiMouseButton_Middle))) {
-        cfgView_.pan.x += gio.MouseDelta.x / scale;
-        cfgView_.pan.y += gio.MouseDelta.y / scale;
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    }
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) { cfgDragBlock_ = -1; cfgPanActive_ = false; }
-    if (canvasHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-        if (hoveredRow) selectAddress(g.blocks[hoveredBlock].insns[*hoveredRow].address, false);
-        else if (hoveredBlock != SIZE_MAX) selectAddress(g.blocks[hoveredBlock].start, false);
-        ImGui::OpenPopup("graph_actions");
-    }
-    if (ImGui::BeginPopup("graph_actions")) {
-        ImGui::BeginDisabled(!fileCursorValid);
-        if (ImGui::MenuItem("Open selection in Assembly")) selectAddress(fileCursorVA, true);
-        if (ImGui::MenuItem("References to selection")) startXrefSearch(ctx, fileCursorVA, false);
-        const bool selectedInstructionStart = fileCursorValid &&
-            std::any_of(g.blocks.begin(), g.blocks.end(), [&](const auto& block) {
-                return std::any_of(block.insns.begin(), block.insns.end(),
-                    [&](const Instruction& in) { return in.address == fileCursorVA; });
-            });
-        renderContextActionMenu(ctx, contextActionTarget(ctx, fileCursorVA, false,
-            fileCursorValid, selectedInstructionStart));
-        if (ImGui::MenuItem("Copy selected address")) {
-            char address[32]; std::snprintf(address, sizeof(address), "0x%llX", (unsigned long long)fileCursorVA);
-            ImGui::SetClipboardText(address);
-        }
-        for (const auto& block : g.blocks) {
-            const auto selected = std::find_if(block.insns.begin(), block.insns.end(),
-                [&](const Instruction& in) { return in.address == fileCursorVA; });
-            if (selected != block.insns.end()) {
-                emitInstrCopyMenu(*selected, ctx.staticArch());
-                break;
-            }
-        }
-        ImGui::EndDisabled();
-        ImGui::Separator();
-        if (ImGui::MenuItem("Fit graph")) cfgView_.fit(low, high, extent);
-        if (ImGui::MenuItem("Center selection")) centerSelection();
-        ImGui::EndPopup();
-    }
-    cfgViewCursor_ = fileCursorVA; cfgViewCursorValid_ = fileCursorValid;
-    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && !gio.WantTextInput &&
-        !ImGui::IsAnyItemActive() && gio.KeyCtrl && !gio.KeyAlt &&
-        ImGui::IsKeyPressed(ImGuiKey_C, false) && selectedBlock != SIZE_MAX && selectedRow != SIZE_MAX &&
-        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
-        const Instruction& in = g.blocks[selectedBlock].insns[selectedRow];
-        copyInstructionPatterns(std::span(&in, 1), ctx.staticArch(), gio.KeyShift);
-    }
-
-    auto screen = [&](float x, float y) {
-        const ui::GraphPoint p = cfgView_.project({x, y});
-        return ImVec2(origin.x + p.x * scale, origin.y + p.y * scale);
-    };
-    auto color = [](ImVec4 c, float alpha = 1.0f) {
-        c.w *= alpha; return ImGui::GetColorU32(c);
-    };
-    const float z = cfgView_.zoom * scale;
-    const float edgeWidth = std::max(1.0f, 1.7f * scale);
-    const float marker = std::clamp(5.0f * z, 2.0f * scale, 7.0f * scale);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float pulse = slowPulse();
-    dl->PushClipRect(origin, canvasEnd, true);
-
-    // Edges are culled before drawing. Switch cases have a dashed route and a
-    // diamond arrowhead, so they remain distinguishable without relying on hue.
-    for (size_t i = 0; i < g.blocks.size(); ++i) {
-        const auto& b = g.blocks[i];
-        const ImVec2 from = screen(pos[i].x + sz[i].x * 0.5f, pos[i].y + sz[i].y);
-        uint64_t takenVA = 0;
-        const bool takenValid = !b.insns.empty() &&
-            ctx.staticBinary().resolveInstructionTarget(BlockTransferInstruction(b), takenVA);
-        for (size_t s = 0; s < b.succ.size(); ++s) {
-            size_t t = b.succ[s];
-            if (t >= pos.size()) continue;
-            const ImVec2 to = screen(pos[t].x + sz[t].x * 0.5f, pos[t].y);
-            if (std::max(from.x, to.x) + marker < origin.x || std::min(from.x, to.x) - marker > canvasEnd.x ||
-                std::max(from.y, to.y) + marker < origin.y || std::min(from.y, to.y) - marker > canvasEnd.y) continue;
-            const ImU32 colr = color(b.isSwitch ? theme::col::branch()
-                : b.isUncond ? theme::col::jump()
-                : takenValid && takenVA == g.blocks[t].start ? theme::col::good() : theme::col::muted());
-            const float midY = (from.y + to.y) * 0.5f;
-            if (b.isSwitch) {
-                auto point = [&](float u) {
-                    const float v = 1.0f - u;
-                    return ImVec2(v*v*v*from.x + 3*v*v*u*from.x + 3*v*u*u*to.x + u*u*u*to.x,
-                                  v*v*v*from.y + 3*v*v*u*midY + 3*v*u*u*midY + u*u*u*to.y);
-                };
-                for (int dash = 0; dash < 24; dash += 2)
-                    dl->AddLine(point(dash / 24.0f), point((dash + 1) / 24.0f), colr, edgeWidth);
-                dl->AddQuadFilled(ImVec2(to.x, to.y), ImVec2(to.x - marker, to.y - marker),
-                                  ImVec2(to.x, to.y - marker * 2), ImVec2(to.x + marker, to.y - marker), colr);
-            } else {
-                dl->AddBezierCubic(from, ImVec2(from.x, midY), ImVec2(to.x, midY), to, colr, edgeWidth);
-                dl->AddTriangleFilled(ImVec2(to.x - marker, to.y - marker * 1.8f),
-                                      ImVec2(to.x + marker, to.y - marker * 1.8f), to, colr);
-            }
-        }
-    }
-
-    // Clip cards and instruction text to the visible canvas. At overview zoom
-    // the topology stays visible without submitting thousands of tiny glyphs.
-    for (size_t i = 0; i < g.blocks.size(); ++i) {
-        const auto& b = g.blocks[i];
-        const ImVec2 a = screen(pos[i].x, pos[i].y);
-        const ImVec2 c = screen(pos[i].x + sz[i].x, pos[i].y + sz[i].y);
-        if (c.x < origin.x || a.x > canvasEnd.x || c.y < origin.y || a.y > canvasEnd.y) continue;
-        const bool hasRip = fileRipExact && fileRipVA >= b.start && fileRipVA < b.end;
-        const bool isCur  = fileCursorValid && fileCursorVA >= b.start && fileCursorVA < b.end;
-        bool traced = traceGraphBlockExecuted(b.start, b.end);
-        const ImVec4 role = b.isReturn ? theme::col::bad() : i == 0 ? theme::col::good() : theme::col::accent();
-        const float rounding = std::min(7.0f * z, 7.0f * scale);
-        dl->AddRectFilled(a, c, color(theme::col::panel()), rounding);
-        if (traced) dl->AddRectFilled(a, c, color(theme::col::good(), 0.13f), rounding);
-        dl->AddRectFilled(a, ImVec2(c.x, a.y + hdrH * z), color(role, 0.17f), rounding, ImDrawFlags_RoundCornersTop);
-        const ImU32 border = color(hasRip || traced ? theme::col::good() : isCur ? theme::col::accent()
-                                                    : b.isReturn ? theme::col::bad() : theme::col::line());
-        if (hasRip) dl->AddRect(ImVec2(a.x - 2 * scale, a.y - 2 * scale), ImVec2(c.x + 2 * scale, c.y + 2 * scale),
-                               color(theme::col::good(), 0.25f + 0.35f * pulse), rounding, 0, 3.0f * scale);
-        dl->AddRect(a, c, border, rounding, 0, (hasRip || isCur ? 2.0f : 1.0f) * scale);
-        if (cfgView_.zoom < 0.3f) continue;
-
-        char hdr[64];
-        std::snprintf(hdr, sizeof(hdr), "loc_%llX%s", (unsigned long long)b.start,
-                      i == 0 ? "  (entry)" : b.isReturn ? "  (return)" : "");
-        const float fontSize = ImGui::GetFontSize() * cfgView_.zoom;
-        dl->AddText(ImGui::GetFont(), fontSize, ImVec2(a.x + pad * z, a.y + 4 * z),
-                    color(role), hdr);
-        for (size_t r = 0; r < b.insns.size(); ++r) {
-            const Instruction& in = b.insns[r];
-            const float ty = a.y + (hdrH + 2.0f + static_cast<float>(r) * lineH) * z;
-            if (ty + lineH * z < origin.y || ty > canvasEnd.y) continue;
-            const bool atRip = fileRipExact && fileRipVA == in.address;
-            const bool selected = fileCursorValid && fileCursorVA == in.address;
-            const bool hovered = hoveredBlock == i && hoveredRow && *hoveredRow == r;
-            if (atRip || selected || hovered)
-                dl->AddRectFilled(ImVec2(a.x + 2 * z, ty), ImVec2(c.x - 2 * z, ty + lineH * z),
-                    color(atRip ? theme::col::good() : theme::col::accent(), selected ? 0.26f : 0.14f), 2.0f * z);
-            if (selected) dl->AddLine(ImVec2(a.x + 3 * z, ty), ImVec2(a.x + 3 * z, ty + lineH * z),
-                                      color(theme::col::accent()), 2.0f * scale);
-            const ImU32 tc = atRip ? color(theme::col::good()) : in.isCall ? color(theme::col::call())
-                           : in.isBranch ? color(theme::col::branch()) : ImGui::GetColorU32(ImGuiCol_Text);
-            dl->AddText(ImGui::GetFont(), fontSize, ImVec2(a.x + pad * z, ty), tc, lines[i][r].c_str());
-        }
-    }
-    dl->PopClipRect();
-    if (canvasHovered && hoveredRow && !ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
-        !ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        const Instruction& in = g.blocks[hoveredBlock].insns[*hoveredRow];
-        ImGui::BeginTooltip();
-        ImGui::Text("FILE 0x%llX", (unsigned long long)in.address);
-        ImGui::TextUnformatted(lines[hoveredBlock][*hoveredRow].c_str());
-        if (ctx.staticArch() == Arch::GML) {
-            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 36.0f);
-            ImGui::Separator();
-            ImGui::TextUnformatted(InstructionText(in).c_str());
-            ImGui::TextWrapped("%s", DescribeGmlInstruction(in).explanation.c_str());
-            ImGui::PopTextWrapPos();
-        }
-        ImGui::EndTooltip();
-    }
-    ui::PopMono();
-    ImGui::EndChild();
+    renderCfgCanvas(ctx, /*embeddedSplit=*/false);
 }
 
 void BinaryViewTab::startLivePatternSearch(AppContext& ctx, std::string_view query,
@@ -22877,6 +22798,9 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                         if (ImGui::MenuItem("Go to")) {
                             if (stringsLive_) liveNavigate(RuntimeVA{s.address}, stringsLiveOwner_);
                             else gotoStatic(ctx, ds::ImageVA{s.address});
+                        }
+                        if (!stringsLive_ && ImGui::MenuItem("Patch string literal...")) {
+                            beginStaticDataOrStringPatch(ctx, s.address);
                         }
                         if (ImGui::MenuItem("Find references (where used)"))
                             startXrefSearch(ctx, s.address, stringsLive_);
@@ -26600,6 +26524,7 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             renderSynthesisTab(ctx);
             renderHotPatchTab(ctx);
             renderPathExplorerTab(ctx);
+            renderEmulatorTab(ctx);
         }
         renderGameMakerTab(ctx);
         if (lowerPrimary && beginDrawerTab("Hotkeys")) {
@@ -28424,21 +28349,23 @@ void BinaryViewTab::render(AppContext& ctx) {
     // All representations share one full-width rail above the workbench.
     static const char* kCodeViews[] = {
         "Overview", "Assembly", "Pseudocode", "Hex", "Graph",
-        "Call Graph", "Live Assembly"
+        "Call Graph", "Emulator", "Live Assembly"
     };
-    static const int kCodeId[] = { 7, 0, 1, 2, 3, 5, 4 };
+    static const int kCodeId[] = { 7, 0, 1, 2, 3, 5, 8, 4 };
     const bool loadedB = ctx.staticBinary().loaded();
     const bool canDecompile = loadedB && ArchSupportsDecompiler(ctx.staticArch());
-    const bool cen[7] = {
+    const bool canEmulate = loadedB && (ctx.staticArch() == Arch::X86 || ctx.staticArch() == Arch::X64);
+    const bool cen[8] = {
         loadedB, loadedB, canDecompile, loadedB, loadedB,
-        loadedB, snap.attached()
+        loadedB, canEmulate, snap.attached()
     };
     // Main view 6 was the former duplicate Decompiler tab. Fold retained
     // per-document state into the single Pseudocode workbench entry.
     if (mainView_ == 6) mainView_ = 1;
     if (!canDecompile && mainView_ == 1) mainView_ = 0;
+    if (!canEmulate && mainView_ == 8) mainView_ = 0;
     int cactive = 0;
-    for (int i = 0; i < 7; ++i) if (kCodeId[i] == mainView_) { cactive = i; break; }
+    for (int i = 0; i < 8; ++i) if (kCodeId[i] == mainView_) { cactive = i; break; }
     ImVec2 hdr = ImGui::GetCursorScreenPos();
     const float representationWidth = ImGui::GetContentRegionAvail().x;
     const float railActionsWidth = ImGui::CalcTextSize("Workspace").x +
@@ -28456,18 +28383,18 @@ void BinaryViewTab::render(AppContext& ctx) {
         // Keep every representation reachable on narrow windows / high DPI.
         ImGui::SetNextItemWidth(-1);
         if (ImGui::BeginCombo("##codeviews_compact", kCodeViews[cactive])) {
-            for (int i = 0; i < 7; ++i) {
+            for (int i = 0; i < 8; ++i) {
                 ImGui::BeginDisabled(!cen[i]);
                 if (ImGui::Selectable(kCodeViews[i], i == cactive)) csel = i;
                 ImGui::EndDisabled();
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !cen[i])
                     ImGui::SetTooltip(kCodeId[i] == 4 ? "Attach a debugger target to use Live Assembly."
-                        : kCodeId[i] == 1 ? "Pseudocode requires an x86/x64 image."
+                        : (kCodeId[i] == 1 || kCodeId[i] == 8) ? "Requires an x86/x64 image."
                         : "Open a binary to use this view.");
             }
             ImGui::EndCombo();
         }
-    } else csel = ui::TabStrip("##codeviews", kCodeViews, 7, cactive, cen);
+    } else csel = ui::TabStrip("##codeviews", kCodeViews, 8, cactive, cen);
     representationWindow->WorkRect.Max.x = representationWorkMax;
     const ImVec2 afterRepresentationRail = ImGui::GetCursorScreenPos();
     ImGui::SetCursorScreenPos(ImVec2(hdr.x + representationWidth - railActionsWidth + 8.0f * kS,
@@ -28509,14 +28436,15 @@ void BinaryViewTab::render(AppContext& ctx) {
     // its exact compact widths so every disabled code view can explain why.
     float tabX = hdr.x;
     const float tabY2 = hdr.y + 27.0f * kS;
-    for (int i = 0; !compactRail && i < 7; ++i) {
+    for (int i = 0; !compactRail && i < 8; ++i) {
         const float tabW = ImGui::CalcTextSize(kCodeViews[i]).x + 22.0f * kS;
         if (!cen[i] && ImGui::IsMouseHoveringRect(
                 ImVec2(tabX, hdr.y), ImVec2(tabX + tabW, tabY2))) {
             if (kCodeId[i] == 4) {
                 ImGui::SetTooltip("Live Assembly requires an attached debugger target.\n"
                                   "Attach or launch a process; static analysis remains available in Assembly.");
-            } else if (kCodeId[i] == 1 && loadedB && !canDecompile) {
+            } else if ((kCodeId[i] == 1 && loadedB && !canDecompile) ||
+                       (kCodeId[i] == 8 && loadedB && !canEmulate)) {
                 ImGui::SetTooltip("%s is x86/x64-only. %s remains fully available in Assembly, Hex, CFG and Call Graph views.",
                                   kCodeViews[i], ArchName(ctx.staticArch()));
             }
@@ -28692,6 +28620,7 @@ void BinaryViewTab::render(AppContext& ctx) {
                 case 4: renderLiveAssembly(ctx); break;
                 case 5: renderCallGraph(ctx); break;
                 case 7: renderOverview(ctx); break;
+                case 8: renderEmulatorWorkspace(ctx, false); break;
                 default: mainView_ = 0; renderAssembly(ctx); break;
             }
             listingHeaderRendered_ = false;

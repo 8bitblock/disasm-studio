@@ -128,13 +128,34 @@ struct PatchLauncherManifest {
     bool immediateDebugLaunch = false;
     bool useMemoryWriteFallback = false;
     bool preferUnpackedTarget = false; // explicit opt-in only; default false targets the real normal .exe
-    uint32_t settleDelayMs = 1500;
+    bool isUnpackedTarget = false;     // true when patches were authored against an unpacked analysis file
+    bool hasSelfIntegrityCheck = false;
+    uint64_t sourceImageBase = 0;      // static ImageBase of analysis image for ASLR pointer rebasing
+    uint32_t sourceSizeOfImage = 0;    // static SizeOfImage of analysis image for ASLR pointer rebasing
+    uint32_t settleDelayMs = 0;        // 0 ms default so startup checks do not run before patches apply
     uint32_t timeoutMs = 20000;
     std::vector<uint64_t> pinnedRvas;
     std::vector<VirtualPatchRule> virtualRules;
     std::vector<PeRepackPatchSpan> memoryWriteSpans;
     std::vector<PatchSessionBaselineSpan> baselineSpans;
 };
+
+enum class PatchSpanLiveMatchStatus : uint8_t {
+    Mismatch = 0,
+    MatchedOriginal = 1,
+    AlreadyPatched = 2,
+};
+
+// Matches `liveBytes` at `liveModuleBase + span.rva` against `span.origBytes` or `span.patchedBytes`,
+// accounting for 64KB-aligned ASLR pointer relocations when `liveModuleBase != sourceImageBase`.
+PatchSpanLiveMatchStatus MatchAndRebasePatchSpanForLiveBase(
+    const PeRepackPatchSpan& span,
+    std::span<const uint8_t> liveBytes,
+    bool is64Bit,
+    uint64_t sourceImageBase,
+    uint32_t sourceSizeOfImage,
+    uint64_t liveModuleBase,
+    std::vector<uint8_t>& rebasedPatchedOut);
 
 // Strip unpacked/recovered artifact suffixes (e.g. `.unpacked.exe`, `.static-unpacked.exe`,
 // `.static-recovered-analysis.exe`, `.passive-reconstructed.exe`, `_unpacked.exe`, `.repacked.exe`)
@@ -149,15 +170,26 @@ std::string ResolveRealNormalExecutablePath(std::string_view fullPath,
 // Return explicit opt-in unpacked candidate leaf filenames for `--unpacked` / `--prefer-unpacked`.
 std::vector<std::string> BuildOrderedUnpackedCandidateNames(std::string_view primaryOrPackedName);
 
-// Serialize/deserialize a `.dspatch` binary manifest for running an unmodified baseline
-// executable under DisasmStudio's non-destructive register/memory patch session runner.
+// Serialize/deserialize a `.dspatch` binary manifest (v1/v2) or `.patch.json` manifest.
 bool SerializePatchLauncherManifest(const PatchLauncherManifest& manifest,
                                     std::vector<uint8_t>& bytesOut,
+                                    std::string* errorOut = nullptr);
+
+bool ParseJsonPatchLauncherManifest(std::string_view jsonText,
+                                    PatchLauncherManifest& manifestOut,
                                     std::string* errorOut = nullptr);
 
 bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
                                 PatchLauncherManifest& manifestOut,
                                 std::string* errorOut = nullptr);
+
+// Apply manifest spans to an on-disk PE byte buffer (for `--copy` and `--in-place` CLI modes)
+// and update OptionalHeader.CheckSum headers when modified.
+bool ApplyPatchManifestOfflineToPeBytes(const PatchLauncherManifest& manifest,
+                                        std::vector<uint8_t>& peBytesInOut,
+                                        bool allowUnpackedArtifactWrite = false,
+                                        size_t* appliedSpanCountOut = nullptr,
+                                        std::string* errorOut = nullptr);
 
 // Build a companion `.cmd` launcher script that invokes `DisasmStudio.exe --run-patch-manifest`
 // targeting the real normal executable by default (or an unpacked copy only if explicitly opted in).

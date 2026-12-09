@@ -1,15 +1,29 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Code2, Cpu, Download, KeyRound, PackageOpen, Play, Search, X } from 'lucide-react';
+import {
+  ArrowRight,
+  Code2,
+  Cpu,
+  Download,
+  GitBranch,
+  KeyRound,
+  PackageOpen,
+  Play,
+  Search,
+  Wrench,
+  X,
+} from 'lucide-react';
 import type { BinaryMetadataSnapshot, RepresentationTab } from '../types';
 
 interface CommandPaletteModalProps {
   isOpen: boolean;
   meta: BinaryMetadataSnapshot | null;
+  selectedVa?: number;
   onClose: () => void;
   onSelectTab: (tab: RepresentationTab) => void;
   onJumpToVa: (va: number) => void;
   onStaticUnpack: () => void;
   onOpenExportModal: () => void;
+  onOpenPatchStudio?: (va: number) => void;
 }
 
 interface PaletteActionItem {
@@ -24,11 +38,13 @@ interface PaletteActionItem {
 export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   isOpen,
   meta,
+  selectedVa,
   onClose,
   onSelectTab,
   onJumpToVa,
   onStaticUnpack,
   onOpenExportModal,
+  onOpenPatchStudio,
 }) => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -82,6 +98,17 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
 
     workflowActions.push(
       {
+        id: 'wf-cfg',
+        category: 'Workflow',
+        title: 'Open Interactive Control Flow Graph (CFG)',
+        subtitle: 'Sugiyama basic-block graph with Assembly, SSA IR, and Python cards + minimap',
+        icon: <GitBranch className="h-4 w-4 text-[var(--ds-accent)]" />,
+        run: () => {
+          onSelectTab('cfg');
+          onClose();
+        },
+      },
+      {
         id: 'wf-triage',
         category: 'Workflow',
         title: 'Open Triage & Startup Prerequisites',
@@ -125,11 +152,26 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           onClose();
         },
       },
+      ...(onOpenPatchStudio && selectedVa !== undefined
+        ? [
+            {
+              id: 'wf-patch-studio',
+              category: 'Workflow' as const,
+              title: `Open Patch Studio at 0x${selectedVa.toString(16)}`,
+              subtitle: 'Safe 0x00-padded UTF-8/UTF-16LE string literal, assembly, and wildcard hex patching',
+              icon: <Wrench className="h-4 w-4 text-[var(--ds-warn)]" />,
+              run: () => {
+                onOpenPatchStudio(selectedVa);
+                onClose();
+              },
+            },
+          ]
+        : []),
       {
         id: 'wf-export',
         category: 'Workflow',
         title: 'Export & Test Patched .cmd Bundle',
-        subtitle: 'Generate unpacked-aware patch.cmd script and test execution against unpacked targets',
+        subtitle: 'Generate ASLR-aware patch.cmd script and test execution against unpacked targets',
         icon: <Download className="h-4 w-4 text-[var(--ds-accent)]" />,
         run: () => {
           onOpenExportModal();
@@ -189,7 +231,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     }
 
     return list;
-  }, [isOpen, query, meta, onSelectTab, onJumpToVa, onClose, onStaticUnpack, onOpenExportModal]);
+  }, [isOpen, query, meta, selectedVa, onSelectTab, onJumpToVa, onClose, onStaticUnpack, onOpenExportModal, onOpenPatchStudio]);
 
   if (!isOpen) return null;
 

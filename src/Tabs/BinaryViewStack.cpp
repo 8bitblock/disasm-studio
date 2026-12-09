@@ -96,10 +96,83 @@ void BinaryViewTab::renderInlineStack(AppContext& ctx,const DbgSnapshot& snap) {
 }
 
 // Both stack surfaces consume the same bounded, exactly-owned slot records.
+// When detached or unpaused, render the static FunctionStackFrameLayout for the enclosing FILE function.
 void BinaryViewTab::renderStackTab(AppContext& ctx) {
     const DbgSnapshot& snap=*frameSnap_;
     const auto scope=stackObservationScope(ctx,snap);
-    if(!scope){ImGui::TextDisabled("Current paused registers and thread ownership are required to inspect the stack.");return;}
+    if(!scope){
+        const BinaryFile& bin = ctx.staticBinary();
+        IDisassembler* dis = ctx.staticDisassembler();
+        const bool fileCursorValid = cursorLive_ ? staticCursorValid_ : cursorValid_;
+        const uint64_t fileCursorVA = cursorLive_ ? staticCursorVA_ : cursorVA_;
+        const Func* fn = (bin.loaded() && dis && fileCursorValid) ? funcContaining(fileCursorVA) : nullptr;
+        const uint64_t fnVA = fn ? fn->address : fileCursorVA;
+        if (!bin.loaded() || !dis || !fileCursorValid ||
+            (ctx.staticArch() != Arch::X86 && ctx.staticArch() != Arch::X64)) {
+            ImGui::TextDisabled("Current paused registers and thread ownership are required to inspect live stack memory.");
+            return;
+        }
+        const FunctionStackFrameLayout frame = AnalyzeFunctionStackFrameFromBinary(bin, *dis, fnVA, 256);
+        ImGui::TextDisabled("Static Stack Frame (FILE 0x%llX)  |  Total %u B  |  Locals %u B  |  Pushes %u B%s%s%s",
+            static_cast<unsigned long long>(fnVA),
+            frame.totalFrameBytes, frame.localAllocationBytes, frame.pushedRegisterBytes,
+            frame.usesFramePointer ? "  |  RBP-framed" : "  |  RSP-framed",
+            frame.hasShadowSpace ? "  |  Win64 shadow" : "",
+            frame.hasStackCanary ? "  |  GS canary" : "");
+        ImGui::Separator();
+        if (frame.slots.empty()) {
+            ImGui::TextDisabled("No stack slots or prologue allocations detected in this function.");
+            return;
+        }
+        ui::PushMono();
+        const float scale = theme::UiScale();
+        if (ui::BeginDataTable("static_stack_tbl", 6,
+                ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable)) {
+            ImGui::TableSetupColumn("Entry RSP Offset", ImGuiTableColumnFlags_WidthFixed, 125.0f * scale);
+            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 56.0f * scale);
+            ImGui::TableSetupColumn("Role", ImGuiTableColumnFlags_WidthFixed, 118.0f * scale);
+            ImGui::TableSetupColumn("Slot / Register", ImGuiTableColumnFlags_WidthFixed, 150.0f * scale);
+            ImGui::TableSetupColumn("Type / R:W", ImGuiTableColumnFlags_WidthFixed, 130.0f * scale);
+            ImGui::TableSetupColumn("First Access");
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableHeadersRow();
+            for (size_t i = 0; i < frame.slots.size(); ++i) {
+                const auto& s = frame.slots[i];
+                ImGui::TableNextRow();
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::TableSetColumnIndex(0);
+                if (s.frameOffset >= 0) ImGui::Text("+0x%llX", static_cast<unsigned long long>(s.frameOffset));
+                else ImGui::Text("-0x%llX", static_cast<unsigned long long>(-s.frameOffset));
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled("%u B", s.sizeBytes);
+                ImGui::TableSetColumnIndex(2);
+                const char* roleName = s.role == StackSlotRole::ReturnAddress ? "Return Addr"
+                    : s.role == StackSlotRole::SavedRegister ? "Saved Reg"
+                    : s.role == StackSlotRole::ShadowSpace ? "Shadow Space"
+                    : s.role == StackSlotRole::StackCanary ? "Stack Canary"
+                    : s.role == StackSlotRole::IncomingArg ? "Stack Arg" : "Local";
+                ImGui::TextColored(s.role == StackSlotRole::StackCanary ? theme::col::warn()
+                    : s.role == StackSlotRole::LocalVariable ? theme::col::accent() : theme::col::muted(),
+                    "%s", roleName);
+                ImGui::TableSetColumnIndex(3);
+                ImGui::TextUnformatted(s.name.c_str());
+                ImGui::TableSetColumnIndex(4);
+                ImGui::TextDisabled("%s (%uR/%uW)", s.typeHint.c_str(), s.readCount, s.writeCount);
+                ImGui::TableSetColumnIndex(5);
+                if (s.firstAccessVA) {
+                    char vaBuf[24];
+                    std::snprintf(vaBuf, sizeof(vaBuf), "0x%llX", static_cast<unsigned long long>(s.firstAccessVA));
+                    if (ImGui::Selectable(vaBuf)) gotoStatic(ctx, ImageVA{s.firstAccessVA});
+                } else {
+                    ImGui::TextDisabled("prologue");
+                }
+                ImGui::PopID();
+            }
+            ui::EndDataTable();
+        }
+        ui::PopMono();
+        return;
+    }
     const auto& r=scope->owner.inspection.owner.registers;const bool is32=scope->owner.inspection.owner.is32;const int slot=is32?4:8;
     computeCallStack(ctx,snap);
     ImGui::TextDisabled("TID %u   %s 0x%llX   %s 0x%llX",scope->owner.thread.tid,is32?"ESP":"RSP",

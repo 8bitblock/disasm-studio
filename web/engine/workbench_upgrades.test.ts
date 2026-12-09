@@ -111,7 +111,7 @@ test('Triage & Startup Prerequisites allow applying valid examples and gate bypa
     overCapacityError = err instanceof Error ? err.message : String(err);
   }
   assert.ok(
-    /exceeds fixed binary slot capacity/.test(overCapacityError),
+    /exceed(s|ing).*slot/i.test(overCapacityError),
     `Expected capacity rejection error, got: ${overCapacityError}`
   );
 

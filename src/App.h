@@ -1449,7 +1449,7 @@ private:
         bool stripInvalidatedAuthenticode = true;
         bool carryContext = true;
         bool loadAfterSave = true;
-        int liveSettleDelayMs = 1500;
+        int liveSettleDelayMs = 0;
         int liveTimeoutMs = 20000;
         DocumentId sourceDocument{};
         uint64_t sourceImageGeneration = 0;

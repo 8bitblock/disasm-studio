@@ -193,14 +193,40 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
         ImGui::EndChild();
     }
 
+    auto isUserEditableKind = [](StartupReqKind k) noexcept {
+        return k == StartupReqKind::LoginName ||
+               k == StartupReqKind::LoginDate ||
+               k == StartupReqKind::LicenseKey ||
+               k == StartupReqKind::CommandLineArg ||
+               k == StartupReqKind::InputLength ||
+               k == StartupReqKind::HashChecksum;
+    };
+
+    auto applyExampleToDraft = [&](const StartupRequirement& r) {
+        if (r.validExample.empty()) return;
+        if (r.kind == StartupReqKind::LoginDate) {
+            std::snprintf(prereqLoginDate_, sizeof(prereqLoginDate_), "%s", r.validExample.c_str());
+        } else if (r.kind == StartupReqKind::LicenseKey || r.kind == StartupReqKind::HashChecksum) {
+            std::snprintf(prereqLicenseKey_, sizeof(prereqLicenseKey_), "%s", r.validExample.c_str());
+        } else if (r.kind == StartupReqKind::CommandLineArg) {
+            std::snprintf(prereqCmdArgs_, sizeof(prereqCmdArgs_), "%s", r.validExample.c_str());
+        } else if (r.kind == StartupReqKind::LoginName || r.kind == StartupReqKind::InputLength) {
+            std::snprintf(prereqLoginName_, sizeof(prereqLoginName_), "%s", r.validExample.c_str());
+        }
+    };
+
     auto candidateForRequirement = [&](const StartupRequirement& r) -> std::string {
         switch (r.kind) {
         case StartupReqKind::LoginName:
+        case StartupReqKind::InputLength:
             return prereqLoginName_[0] ? std::string(prereqLoginName_) : r.validExample;
         case StartupReqKind::LoginDate:
             return prereqLoginDate_[0] ? std::string(prereqLoginDate_) : r.validExample;
         case StartupReqKind::LicenseKey:
-            return prereqLicenseKey_[0] ? std::string(prereqLicenseKey_) : r.validExample;
+        case StartupReqKind::HashChecksum:
+            if (prereqLicenseKey_[0]) return std::string(prereqLicenseKey_);
+            if (prereqLoginName_[0]) return std::string(prereqLoginName_);
+            return r.validExample;
         case StartupReqKind::CommandLineArg:
             return prereqCmdArgs_[0] ? std::string(prereqCmdArgs_) : r.validExample;
         default:
@@ -208,10 +234,10 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
         }
     };
 
-    auto applyRequirementPlan = [&](const StartupRequirement& r, bool preferLiteral) {
+    auto applyRequirementPlan = [&](const StartupRequirement& r, StartupPatchStrategy strategy) {
         const std::string candVal = candidateForRequirement(r);
         const StartupRequirementPatchPlan plan = BuildStartupRequirementPatchPlan(
-            bin, ctx.staticDisassembler(), r, candVal, preferLiteral);
+            bin, ctx.staticDisassembler(), r, candVal, strategy);
         if (!plan.ok) {
             prereqPatchStatusOk_ = false;
             prereqPatchStatus_ = plan.error;
@@ -232,18 +258,18 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
     };
 
     // 1. Discovered Startup Requirements table
-    ImGui::SeparatorText("Discovered Startup Prerequisites");
+    ImGui::SeparatorText("Discovered Startup Prerequisites (What Each Check Does & Ways to Bypass)");
     if (report.requirements.empty()) {
-        ImGui::TextDisabled("No explicit startup credential, date, license, or external environment checks detected.");
+        ImGui::TextDisabled("No explicit startup length, hash/checksum, credential, date, license, or external environment checks detected.");
     } else if (ui::BeginDataTable("##startup_reqs", 6,
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
                                   ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 118.0f * scale);
-        ImGui::TableSetupColumn("Requirement & ABI", ImGuiTableColumnFlags_WidthStretch, 1.8f);
-        ImGui::TableSetupColumn("Expected Format", ImGuiTableColumnFlags_WidthStretch, 1.2f);
-        ImGui::TableSetupColumn("Valid Example & Patch", ImGuiTableColumnFlags_WidthFixed, 180.0f * scale);
+        ImGui::TableSetupColumn("Check Type", ImGuiTableColumnFlags_WidthFixed, 134.0f * scale);
+        ImGui::TableSetupColumn("What This Prerequisite Does", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+        ImGui::TableSetupColumn("Checked Rules & Pass/Fail", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+        ImGui::TableSetupColumn("Valid Example & Auto-Patch", ImGuiTableColumnFlags_WidthFixed, 196.0f * scale);
         ImGui::TableSetupColumn("Gate State", ImGuiTableColumnFlags_WidthFixed, 130.0f * scale);
-        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 165.0f * scale);
+        ImGui::TableSetupColumn("Navigate & Bypass", ImGuiTableColumnFlags_WidthFixed, 210.0f * scale);
         ImGui::TableHeadersRow();
 
         for (size_t i = 0; i < report.requirements.size(); ++i) {
@@ -252,7 +278,10 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             ImGui::PushID(static_cast<int>(i));
 
             ImGui::TableSetColumnIndex(0);
-            ui::Badge(StartupReqKindName(r.kind),
+            const char* badgeText = !r.checkCategoryLabel.empty()
+                ? r.checkCategoryLabel.c_str()
+                : StartupReqKindName(r.kind);
+            ui::Badge(badgeText,
                       r.kind == StartupReqKind::PackedHidden ? theme::col::warn()
                     : r.proven ? theme::col::good() : theme::col::accent());
             ImGui::TextDisabled("%s (%.0f%%)", r.proven ? "Proven" : "Candidate", r.confidence * 100.0f);
@@ -260,43 +289,53 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             ImGui::TableSetColumnIndex(1);
             ImGui::TextUnformatted(r.title.c_str());
             if (!r.parameterLocation.empty())
-                ImGui::TextDisabled("ABI: %s", r.parameterLocation.c_str());
-            ImGui::TextWrapped("%s", r.plainSummary.c_str());
+                ImGui::TextDisabled("Inspected Input: %s", r.parameterLocation.c_str());
+            const std::string& plainText = !r.whatItChecks.empty() ? r.whatItChecks : r.plainSummary;
+            ImGui::TextWrapped("%s", plainText.c_str());
             if (ImGui::IsItemHovered() && !r.evidence.empty()) {
                 ImGui::BeginTooltip();
+                ImGui::TextDisabled("Instruction & Symbol Evidence:");
                 for (const auto& ev : r.evidence) ImGui::BulletText("%s", ev.c_str());
                 ImGui::EndTooltip();
             }
 
             ImGui::TableSetColumnIndex(2);
-            ImGui::TextWrapped("%s", r.expectedFormat.c_str());
+            if (!r.plainRuleSteps.empty()) {
+                for (const auto& step : r.plainRuleSteps) {
+                    ImGui::Bullet();
+                    ImGui::TextWrapped("%s", step.c_str());
+                }
+            } else {
+                ImGui::TextWrapped("%s", r.expectedFormat.c_str());
+            }
+            if (!r.onPassOutcome.empty()) {
+                ImGui::TextColored(theme::col::good(), "Pass: %s", r.onPassOutcome.c_str());
+            }
+            if (!r.onFailOutcome.empty()) {
+                ImGui::TextColored(theme::col::warn(), "Fail: %s", r.onFailOutcome.c_str());
+            }
 
             ImGui::TableSetColumnIndex(3);
             if (!r.validExample.empty()) {
                 ui::PushMono();
                 ImGui::TextUnformatted(r.validExample.c_str());
                 ui::PopMono();
-                if (r.kind == StartupReqKind::LoginName || r.kind == StartupReqKind::LoginDate ||
-                    r.kind == StartupReqKind::LicenseKey || r.kind == StartupReqKind::CommandLineArg) {
+                if (isUserEditableKind(r.kind)) {
                     if (ImGui::SmallButton("Use Example")) {
-                        if (r.kind == StartupReqKind::LoginName)
-                            std::snprintf(prereqLoginName_, sizeof(prereqLoginName_), "%s", r.validExample.c_str());
-                        else if (r.kind == StartupReqKind::LoginDate)
-                            std::snprintf(prereqLoginDate_, sizeof(prereqLoginDate_), "%s", r.validExample.c_str());
-                        else if (r.kind == StartupReqKind::LicenseKey)
-                            std::snprintf(prereqLicenseKey_, sizeof(prereqLicenseKey_), "%s", r.validExample.c_str());
-                        else if (r.kind == StartupReqKind::CommandLineArg)
-                            std::snprintf(prereqCmdArgs_, sizeof(prereqCmdArgs_), "%s", r.validExample.c_str());
+                        applyExampleToDraft(r);
                         prereqValidationDirty_ = true;
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Copy this valid example into the interactive validator below to test length, format, and hash rules.");
                     }
                 }
                 if (!bin.isMappedImage() && r.kind != StartupReqKind::PackedHidden) {
-                    if (r.kind == StartupReqKind::LoginName || r.kind == StartupReqKind::LoginDate ||
-                        r.kind == StartupReqKind::LicenseKey || r.kind == StartupReqKind::CommandLineArg) {
-                        ImGui::SameLine();
-                    }
+                    if (isUserEditableKind(r.kind)) ImGui::SameLine();
                     if (ImGui::SmallButton("Patch Example")) {
-                        applyRequirementPlan(r, true);
+                        applyRequirementPlan(r, StartupPatchStrategy::PatchValidExample);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Write the valid example (0x00-padded) directly into the binary's string/immediate slot.");
                     }
                 }
             } else {
@@ -309,6 +348,9 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                               : r.gateMode == StartupGateMode::Enforced ? theme::col::accent()
                               : theme::col::muted();
             ui::Badge(StartupGateModeName(r.gateMode), gcol);
+            if (r.hasGateVA) {
+                ImGui::TextDisabled(r.gateJumpsToAccept ? "Polarity: jumps-on-pass" : "Polarity: jumps-on-fail");
+            }
 
             ImGui::TableSetColumnIndex(5);
             if (r.hasCheckVA) {
@@ -325,10 +367,34 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     mainView_ = 0;
                     navigateTo(ImageVA{r.gateVA});
                 }
-                if (!bin.isMappedImage() && r.gateMode == StartupGateMode::Enforced) {
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Bypass")) {
-                        applyRequirementPlan(r, false);
+            }
+            if (!bin.isMappedImage() && r.kind != StartupReqKind::PackedHidden) {
+                if (r.hasGateVA && r.gateMode == StartupGateMode::Enforced) {
+                    if (ImGui::SmallButton("Auto-Bypass Gate")) {
+                        applyRequirementPlan(r, StartupPatchStrategy::SmartBypassGate);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s",
+                            r.gateJumpsToAccept
+                                ? "Rewrites this conditional branch into an unconditional JMP so execution always jumps to the passing path without needing the prerequisite."
+                                : "NOPs out this conditional failure jump so execution always falls through to the passing path without needing the prerequisite.");
+                    }
+                }
+                const Section* checkSec = r.hasCheckVA ? bin.sectionContainingVA(r.checkVA) : nullptr;
+                const bool canForceFnReturn =
+                    checkSec && checkSec->executable &&
+                    r.kind != StartupReqKind::ConfigFile &&
+                    r.kind != StartupReqKind::RegistryState &&
+                    r.kind != StartupReqKind::NetworkEndpoint &&
+                    r.gateMode != StartupGateMode::BypassedByPatch;
+                if (canForceFnReturn) {
+                    if (r.hasGateVA && r.gateMode == StartupGateMode::Enforced) ImGui::SameLine();
+                    if (ImGui::SmallButton("Force Return 1")) {
+                        applyRequirementPlan(r, StartupPatchStrategy::ForceValidatorReturnTrue);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Patches validator function entry at 0x%llX with `mov eax, 1; ret` (B8 01 00 00 00 C3) so every caller skips this prerequisite.",
+                                          static_cast<unsigned long long>(r.checkVA));
                     }
                 }
             }
@@ -399,30 +465,22 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
     }
 
     // 3. Interactive Candidate Input Validator & Static Gate Smoke Test
-    ImGui::SeparatorText("Interactive Candidate Input Validator & Static Gate Smoke Test");
+    ImGui::SeparatorText("Interactive Candidate Input Validator (Live Length, Format & Hash Diagnostics)");
     bool edited = false;
     ImGui::SetNextItemWidth(175.0f * scale);
-    edited |= ImGui::InputText("Login Name##pr_in", prereqLoginName_, sizeof(prereqLoginName_));
+    edited |= ImGui::InputText("Login / Input##pr_in", prereqLoginName_, sizeof(prereqLoginName_));
     ImGui::SameLine();
     ImGui::SetNextItemWidth(135.0f * scale);
     edited |= ImGui::InputText("Login Date##pr_in", prereqLoginDate_, sizeof(prereqLoginDate_));
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(155.0f * scale);
-    edited |= ImGui::InputText("License Key##pr_in", prereqLicenseKey_, sizeof(prereqLicenseKey_));
+    ImGui::SetNextItemWidth(165.0f * scale);
+    edited |= ImGui::InputText("License / Hash Token##pr_in", prereqLicenseKey_, sizeof(prereqLicenseKey_));
     ImGui::SetNextItemWidth(320.0f * scale);
     edited |= ImGui::InputText("Command-Line Args##pr_in", prereqCmdArgs_, sizeof(prereqCmdArgs_));
     ImGui::SameLine();
     if (ImGui::SmallButton("Fill Valid Examples")) {
         for (const auto& r : report.requirements) {
-            if (r.validExample.empty()) continue;
-            if (r.kind == StartupReqKind::LoginName)
-                std::snprintf(prereqLoginName_, sizeof(prereqLoginName_), "%s", r.validExample.c_str());
-            else if (r.kind == StartupReqKind::LoginDate)
-                std::snprintf(prereqLoginDate_, sizeof(prereqLoginDate_), "%s", r.validExample.c_str());
-            else if (r.kind == StartupReqKind::LicenseKey)
-                std::snprintf(prereqLicenseKey_, sizeof(prereqLicenseKey_), "%s", r.validExample.c_str());
-            else if (r.kind == StartupReqKind::CommandLineArg)
-                std::snprintf(prereqCmdArgs_, sizeof(prereqCmdArgs_), "%s", r.validExample.c_str());
+            applyExampleToDraft(r);
         }
         edited = true;
     }

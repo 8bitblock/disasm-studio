@@ -80,9 +80,9 @@ export function createSessionPortalPe64(): Uint8Array {
   // Import Directory (index 1) -> .idata RVA 0x3000
   dv.setUint32(dd + 1 * 8, 0x3000, true);
   dv.setUint32(dd + 1 * 8 + 4, 60, true);
-  // Exception Directory / .pdata (index 3) -> RVA 0x4000 (3 RUNTIME_FUNCTION entries = 36 bytes)
+  // Exception Directory / .pdata (index 3) -> RVA 0x4000 (4 RUNTIME_FUNCTION entries = 48 bytes)
   dv.setUint32(dd + 3 * 8, 0x4000, true);
-  dv.setUint32(dd + 3 * 8 + 4, 36, true);
+  dv.setUint32(dd + 3 * 8 + 4, 48, true);
 
   // Section Headers (opt + 0xf0 = 0x188)
   const shBase = opt + 0xf0;
@@ -119,6 +119,7 @@ export function createSessionPortalPe64(): Uint8Array {
   addStr('config', 'config\\session.json');
   addStr('granted', 'Session authorized\t[OK]\n');
   addStr('denied', 'Access denied: invalid session token or date\r\n');
+  addStr('secret', 'OMG YOU FOUND ME');
   addStr('indirectTarget', ' IndirectVaultPolicy::EnforceStrictCheck ');
 
   // Pointer-to-string indirection slot at RVA 0x2300 -> points to VA of `indirectTarget`
@@ -278,12 +279,69 @@ export function createSessionPortalPe64(): Uint8Array {
   emit(0xc3); // ret
   const fn3End = 0x1000 + c;
 
+  // Function 4 @ RVA 0x1140 (`verify_token_hash_and_len`: real x64 length >= 8 & FNV-1a 32-bit hash validator)
+  const expectedLicense = 'DS-2026-PRO-OK';
+  let fnvHash = 0x811c9dc5;
+  for (let i = 0; i < expectedLicense.length; i++) {
+    fnvHash ^= expectedLicense.charCodeAt(i) & 0xff;
+    fnvHash = Math.imul(fnvHash, 0x01000193) >>> 0;
+  }
+  c = 0x140;
+  emit(0x55); // push rbp
+  emit(0x48, 0x89, 0xe5); // mov rbp, rsp
+  emit(0x48, 0x85, 0xc9); // test rcx, rcx
+  const fn4JeNull = c;
+  emit(0x74, 0x00); // je fail_ret
+  emit(0x45, 0x31, 0xc0); // xor r8d, r8d (length counter = 0)
+  emit(0xb8, 0xc5, 0x9d, 0x1c, 0x81); // mov eax, 0x811c9dc5 (FNV-1a 32-bit offset basis)
+  emit(0xbe, 0x93, 0x01, 0x00, 0x01); // mov esi, 0x01000193 (FNV-1a 32-bit prime)
+  const fn4Loop = c;
+  emit(0x0f, 0xb6, 0x11); // movzx edx, byte ptr [rcx]
+  emit(0x85, 0xd2); // test edx, edx
+  const fn4JeDone = c;
+  emit(0x74, 0x00); // je check_len_and_hash
+  emit(0x31, 0xd0); // xor eax, edx
+  emit(0x0f, 0xaf, 0xc6); // imul eax, esi
+  emit(0x48, 0x83, 0xc1, 0x01); // add rcx, 1
+  emit(0x41, 0x83, 0xc0, 0x01); // add r8d, 1
+  const fn4JmpBack = c;
+  emit(0xeb, 0x00); // jmp short fn4Loop
+  buf[textRaw + fn4JmpBack + 1] = (fn4Loop - (fn4JmpBack + 2)) & 0xff;
+
+  const fn4CheckLen = c;
+  buf[textRaw + fn4JeDone + 1] = (fn4CheckLen - (fn4JeDone + 2)) & 0xff;
+  emit(0x41, 0x83, 0xf8, 0x08); // cmp r8d, 8 (minimum length >= 8 characters)
+  const fn4JbLen = c;
+  emit(0x72, 0x00); // jb fail_ret
+  emit(
+    0x3d,
+    fnvHash & 0xff,
+    (fnvHash >>> 8) & 0xff,
+    (fnvHash >>> 16) & 0xff,
+    (fnvHash >>> 24) & 0xff
+  ); // cmp eax, expectedHash
+  const fn4JneHash = c;
+  emit(0x75, 0x00); // jne fail_ret
+  emit(0xb8, 0x01, 0x00, 0x00, 0x00); // mov eax, 1
+  emit(0x5d); // pop rbp
+  emit(0xc3); // ret
+
+  const fn4Fail = c;
+  buf[textRaw + fn4JeNull + 1] = (fn4Fail - (fn4JeNull + 2)) & 0xff;
+  buf[textRaw + fn4JbLen + 1] = (fn4Fail - (fn4JbLen + 2)) & 0xff;
+  buf[textRaw + fn4JneHash + 1] = (fn4Fail - (fn4JneHash + 2)) & 0xff;
+  emit(0x31, 0xc0); // xor eax, eax
+  emit(0x5d); // pop rbp
+  emit(0xc3); // ret
+  const fn4End = 0x1000 + c;
+
   // Populate .pdata RUNTIME_FUNCTION entries (BeginAddress, EndAddress, UnwindInfoAddress)
   const pdataRaw = 0x3400;
   const rtFns = [
     [0x1000, fn1End, 0x2500],
     [0x1080, fn2End, 0x2510],
     [0x1100, fn3End, 0x2520],
+    [0x1140, fn4End, 0x2530],
   ];
   rtFns.forEach(([begin, end, unwind], idx) => {
     dv.setUint32(pdataRaw + idx * 12 + 0, begin, true);

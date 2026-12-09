@@ -1,6 +1,7 @@
 import type {
   BinaryMetadataSnapshot,
   BytePatchRecord,
+  PatchBundleExportOptions,
   PatchExportBundle,
   UnpackedPatchRunResult,
 } from '../types';
@@ -289,12 +290,121 @@ export function buildPatchedBytesWithPeRepair(
   return { bytes: out, checksum };
 }
 
+function readPeSizeOfImage(bytes: Uint8Array): number {
+  if (bytes.length >= 0x100 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const lfanew = dv.getUint32(0x3c, true);
+    if (
+      lfanew >= 0x40 &&
+      lfanew + 0x58 <= bytes.length &&
+      bytes[lfanew] === 0x50 &&
+      bytes[lfanew + 1] === 0x45
+    ) {
+      return dv.getUint32(lfanew + 24 + 56, true);
+    }
+  }
+  return Math.max(0x10000, (bytes.length + 0xfff) & ~0xfff);
+}
+
+/**
+ * ASLR-relocation-aware byte-span readiness matcher and replacement pointer rebaser.
+ * Mirrors native C++ `MatchAndRebasePatchSpanForLiveBase`: checks 64 KB-aligned absolute pointers
+ * inside `[preferredBase, preferredBase + sizeOfImage)` BEFORE 1-byte literal equality so relocated
+ * unpacked targets in process RAM match immediately and have any embedded absolute pointers rebased.
+ */
+export function matchAndRebasePatchSpanForLiveBase(
+  expectedOrig: number[],
+  replacement: number[],
+  preferredBase: number,
+  sizeOfImage: number,
+  liveBase: number,
+  is64Bit: boolean,
+  liveBytesAtRva: Uint8Array
+): { matched: boolean; rebasedReplacement: number[]; pointerFixups: number } {
+  if (
+    expectedOrig.length === 0 ||
+    expectedOrig.length !== replacement.length ||
+    liveBytesAtRva.length < expectedOrig.length
+  ) {
+    return { matched: false, rebasedReplacement: [], pointerFixups: 0 };
+  }
+
+  const ptrWidth = is64Bit ? 8 : 4;
+  const effectiveSpan = Math.max(0x10000, sizeOfImage);
+  const baseDelta = BigInt(Math.trunc(liveBase)) - BigInt(Math.trunc(preferredBase));
+  const alignedReloc = baseDelta !== 0n && (baseDelta & 0xffffn) === 0n;
+  const prefLo = BigInt(Math.trunc(preferredBase));
+  const prefHi = prefLo + BigInt(effectiveSpan);
+
+  const readPtr = (arr: ArrayLike<number>, idx: number): bigint => {
+    let val = 0n;
+    for (let b = 0; b < ptrWidth; b++) {
+      val |= BigInt(arr[idx + b] & 0xff) << BigInt(b * 8);
+    }
+    return val;
+  };
+
+  const writePtr = (arr: number[], idx: number, val: bigint): void => {
+    const mask = 0xffn;
+    for (let b = 0; b < ptrWidth; b++) {
+      arr[idx + b] = Number((val >> BigInt(b * 8)) & mask);
+    }
+  };
+
+  let i = 0;
+  let pointerFixups = 0;
+  while (i < expectedOrig.length) {
+    if (alignedReloc && i + ptrWidth <= expectedOrig.length) {
+      const origPtr = readPtr(expectedOrig, i);
+      if (origPtr >= prefLo && origPtr < prefHi) {
+        const expectedLivePtr = origPtr + baseDelta;
+        const actualLivePtr = readPtr(liveBytesAtRva, i);
+        if (actualLivePtr === expectedLivePtr) {
+          pointerFixups++;
+          i += ptrWidth;
+          continue;
+        }
+      }
+    }
+    if ((liveBytesAtRva[i] & 0xff) !== (expectedOrig[i] & 0xff)) {
+      return { matched: false, rebasedReplacement: [], pointerFixups: 0 };
+    }
+    i++;
+  }
+
+  const rebased = replacement.map((b) => b & 0xff);
+  if (alignedReloc) {
+    let r = 0;
+    while (r + ptrWidth <= rebased.length) {
+      const repPtr = readPtr(rebased, r);
+      if (repPtr >= prefLo && repPtr < prefHi) {
+        writePtr(rebased, r, repPtr + baseDelta);
+        r += ptrWidth;
+      } else {
+        r++;
+      }
+    }
+  }
+
+  return { matched: true, rebasedReplacement: rebased, pointerFixups };
+}
+
 export function buildPatchExportBundle(
   meta: BinaryMetadataSnapshot,
   pristineBytes: Uint8Array,
-  patches: BytePatchRecord[]
+  patches: BytePatchRecord[],
+  options: PatchBundleExportOptions = {}
 ): PatchExportBundle {
-  const activePatches = patches.filter((p) => p.enabled);
+  const selectedSet =
+    options.selectedPatchVas && options.selectedPatchVas.length > 0
+      ? new Set(options.selectedPatchVas)
+      : null;
+  const activePatches = patches.filter(
+    (p) => p.enabled && (!selectedSet || selectedSet.has(p.va))
+  );
+  const settleDelayMs = Math.max(0, Math.min(30000, Math.floor(options.settleDelayMs ?? 0)));
+  const timeoutMs = Math.max(1000, Math.min(120000, Math.floor(options.timeoutMs ?? 20000)));
+  const sizeOfImage = readPeSizeOfImage(pristineBytes);
   const targetInfo = deriveUnpackedTargetInfo(meta);
   const realExeName = targetInfo.realNormalTargetFileName;
   const stem = targetInfo.baseStem || 'target';
@@ -316,6 +426,7 @@ export function buildPatchExportBundle(
       fileName: realExeName,
       analysisSourceFileName: targetInfo.analysisSourceFileName,
       fileSize: pristineBytes.length,
+      sizeOfImage,
       format: meta.format,
       arch: meta.arch,
       imageBase: `0x${meta.imageBase.toString(16)}`,
@@ -325,6 +436,8 @@ export function buildPatchExportBundle(
       patchedSha256,
       patchedPeChecksum: `0x${patchedChecksum.toString(16).padStart(8, '0')}`,
       isUnpackedApp: targetInfo.isUnpackedApp,
+      settleDelayMs,
+      timeoutMs,
       targetMode: targetInfo.isUnpackedApp ? 'real_normal_exe_runtime' : 'direct_binary',
       ignoredUnpackedArtifacts: targetInfo.ignoredUnpackedArtifacts,
     },
@@ -411,23 +524,38 @@ export function buildPatchExportBundle(
     ')',
     ...targetResolutionBatchBlock,
     '',
+    'if /I "%DS_MODE%"=="--list" goto :stage_or_ps_list',
     'if /I "%DS_MODE%"=="--verify" goto :run_ps_engine',
     'if /I "%DS_MODE%"=="--status" goto :run_ps_engine',
     'if /I "%DS_MODE%"=="--dry-run" goto :run_ps_engine',
-    'if /I "%DS_MODE%"=="--in-place" goto :run_ps_engine',
-    'if /I "%DS_MODE%"=="--copy" goto :run_ps_engine',
+    'if /I "%DS_MODE%"=="--in-place" goto :stage_or_ps_offline',
+    'if /I "%DS_MODE%"=="--copy" goto :stage_or_ps_offline',
     'if /I "%DS_MODE%"=="--rollback" goto :run_ps_engine',
     'if /I "%DS_MODE%"=="--restore" goto :run_ps_engine',
     'if /I "%DS_MODE%"=="--run" goto :stage_runner',
     'goto :stage_runner',
+    '',
+    ':stage_or_ps_list',
+    'if exist "%~dp0DisasmStudio.exe" (',
+    '  "%~dp0DisasmStudio.exe" --run-patch-manifest "%DS_MANIFEST%" --list',
+    '  exit /b %ERRORLEVEL%',
+    ')',
+    'goto :run_ps_engine',
+    '',
+    ':stage_or_ps_offline',
+    'if exist "%~dp0DisasmStudio.exe" (',
+    '  "%~dp0DisasmStudio.exe" --run-patch-manifest "%DS_MANIFEST%" --target "%DS_TARGET%" %DS_MODE%',
+    '  exit /b %ERRORLEVEL%',
+    ')',
+    'goto :run_ps_engine',
     '',
     ':stage_runner',
     'set "DS_HOST=%TEMP%\\WinAppPatchHost.exe"',
     'if exist "%~dp0DisasmStudio.exe" (',
     '  copy /Y "%~dp0DisasmStudio.exe" "%DS_HOST%" >nul 2>nul || set "DS_HOST=%TEMP%\\WinAppPatchHost_%RANDOM%.exe"',
     '  if not exist "%DS_HOST%" copy /Y "%~dp0DisasmStudio.exe" "%DS_HOST%" >nul 2>nul',
-    '  call :audit INFO LAUNCH "Launching untouched real normal executable %DS_TARGET% with runtime RVA patches"',
-    '  "%DS_HOST%" --run-patch-manifest "%DS_MANIFEST%" --target "%DS_TARGET%" --log "%DS_LOG%" %*',
+    '  call :audit INFO LAUNCH "Launching untouched real normal executable %DS_TARGET% with ASLR-aware runtime RVA patches"',
+    `  "%DS_HOST%" --run-patch-manifest "%DS_MANIFEST%" --target "%DS_TARGET%" --settle-ms ${settleDelayMs} --timeout-ms ${timeoutMs} --log "%DS_LOG%" %*`,
     '  set "DS_RC=%ERRORLEVEL%"',
     '  call :audit INFO EXIT "Host exited with code %DS_RC%"',
     '  exit /b %DS_RC%',
@@ -453,8 +581,8 @@ export function buildPatchExportBundle(
     'exit /b %DS_RC%',
     '',
     ':usage',
-    `echo Usage: ${scriptFileName} [--verify ^| --status ^| --dry-run ^| --copy ^| --in-place ^| --rollback ^| --run [-- args...]]`,
-    'echo   Targets the real normal executable by default. Pass --unpacked only to explicitly target an unpacked dump.',
+    `echo Usage: ${scriptFileName} [--list ^| --verify ^| --status ^| --dry-run ^| --copy ^| --in-place ^| --rollback ^| --run [-- args...]]`,
+    'echo   Targets the real normal executable by default (0ms instant ASLR-aware readiness). Pass --unpacked only to explicitly target an unpacked dump.',
     'exit /b 0',
     '',
     ':audit',
@@ -566,9 +694,14 @@ interface ParsedPatchManifest {
     fileName: string;
     analysisSourceFileName?: string;
     fileSize: number;
+    sizeOfImage?: number;
+    arch?: 'x64' | 'x86';
+    imageBase?: string;
     originalSha256: string;
     patchedSha256: string;
     isUnpackedApp?: boolean;
+    settleDelayMs?: number;
+    timeoutMs?: number;
     targetMode?: string;
     ignoredUnpackedArtifacts?: string[];
   };
@@ -592,18 +725,56 @@ function parseHexBytes(hexText: string): number[] {
     .map((tok) => parseInt(tok, 16) & 0xff);
 }
 
+function relocatePeAbsolutePointersForSimulation(
+  imageBytes: Uint8Array,
+  preferredBase: number,
+  sizeOfImage: number,
+  liveBase: number,
+  is64Bit: boolean,
+  patchOffsets: Array<{ offset: number; orig: number[] }>
+): number {
+  const ptrWidth = is64Bit ? 8 : 4;
+  const delta = BigInt(Math.trunc(liveBase)) - BigInt(Math.trunc(preferredBase));
+  if (delta === 0n || (delta & 0xffffn) !== 0n) return 0;
+  const lo = BigInt(Math.trunc(preferredBase));
+  const hi = lo + BigInt(Math.max(0x10000, sizeOfImage));
+  let relocated = 0;
+
+  for (const span of patchOffsets) {
+    let i = 0;
+    while (i + ptrWidth <= span.orig.length && span.offset + i + ptrWidth <= imageBytes.length) {
+      let ptr = 0n;
+      for (let b = 0; b < ptrWidth; b++) {
+        ptr |= BigInt(imageBytes[span.offset + i + b] & 0xff) << BigInt(b * 8);
+      }
+      if (ptr >= lo && ptr < hi) {
+        const rebased = ptr + delta;
+        for (let b = 0; b < ptrWidth; b++) {
+          imageBytes[span.offset + i + b] = Number((rebased >> BigInt(b * 8)) & 0xffn);
+        }
+        relocated++;
+        i += ptrWidth;
+      } else {
+        i++;
+      }
+    }
+  }
+  return relocated;
+}
+
 /**
  * Deterministic execution runner for an exported `patch.cmd` + `.patch.json` bundle against
  * a folder of executables. Always resolves and runs against the REAL normal executable
  * (`<stem>.exe`) — never silently targeting unpacked analysis dumps (`<stem>.unpacked.exe`,
  * `<stem>.static-unpacked.exe`, etc.). When the real normal `.exe` is packed on disk, keeps
- * it untouched on disk, simulates runtime unpack in memory, verifies every patch RVA's
- * `origBytes` after OEP, and applies patches cleanly in process memory.
+ * it untouched on disk, simulates runtime unpack in memory (including optional ASLR module
+ * relocation), verifies every patch RVA's `origBytes` after OEP with ASLR pointer awareness,
+ * and applies rebased patches cleanly in process memory.
  */
 export function runExportedPatchBundleOnTargetFolder(
   bundle: PatchExportBundle,
   folderFiles: Record<string, Uint8Array>,
-  options: { allowUnpackedOptIn?: boolean } = {}
+  options: { allowUnpackedOptIn?: boolean; simulatedLiveModuleBase?: number } = {}
 ): UnpackedPatchRunResult {
   const transcript: string[] = [];
   const manifest = JSON.parse(bundle.manifestJson) as ParsedPatchManifest;
@@ -758,7 +929,34 @@ export function runExportedPatchBundleOnTargetFolder(
     );
   }
 
+  const preferredBase = manifest.target.imageBase
+    ? Number(BigInt(manifest.target.imageBase))
+    : 0x140000000;
+  const sizeOfImage = manifest.target.sizeOfImage ?? readPeSizeOfImage(runtimeImageBytes);
+  const is64Bit = (manifest.target.arch ?? 'x64') === 'x64';
+  const liveBase = options.simulatedLiveModuleBase ?? preferredBase;
+
   const working = new Uint8Array(runtimeImageBytes);
+  if (liveBase !== preferredBase) {
+    const spansForReloc = manifest.patches.map((p) => {
+      const orig = parseHexBytes(p.originalHex);
+      const rvaNum = p.rva ? parseInt(p.rva.replace(/^0x/i, ''), 16) : -1;
+      const mapped = rvaNum >= 0 ? mapPeRvaToFileOffset(working, rvaNum) : -1;
+      return { offset: mapped >= 0 ? mapped : p.fileOffset, orig };
+    });
+    const relocCount = relocatePeAbsolutePointersForSimulation(
+      working,
+      preferredBase,
+      sizeOfImage,
+      liveBase,
+      is64Bit,
+      spansForReloc
+    );
+    transcript.push(
+      `[ASLR-LIVE] Module mapped at live base 0x${liveBase.toString(16)} (preferred 0x${preferredBase.toString(16)}, settle=${manifest.target.settleDelayMs ?? 0}ms, ${relocCount} relocated pointer(s))`
+    );
+  }
+
   let appliedCount = 0;
 
   for (const patch of manifest.patches) {
@@ -781,24 +979,49 @@ export function runExportedPatchBundleOnTargetFolder(
     }
 
     let offset = patch.fileOffset;
-    let matchesAtOffset =
-      offset >= 0 &&
-      offset + origBytes.length <= working.length &&
-      origBytes.every((b, idx) => working[offset + idx] === b);
+    let effectiveRep = repBytes;
+    let pointerFixups = 0;
+    let matchesAtOffset = false;
+
+    if (offset >= 0 && offset + origBytes.length <= working.length) {
+      const m = matchAndRebasePatchSpanForLiveBase(
+        origBytes,
+        repBytes,
+        preferredBase,
+        sizeOfImage,
+        liveBase,
+        is64Bit,
+        working.subarray(offset, offset + origBytes.length)
+      );
+      if (m.matched) {
+        matchesAtOffset = true;
+        effectiveRep = m.rebasedReplacement;
+        pointerFixups = m.pointerFixups;
+      }
+    }
 
     if (!matchesAtOffset && patch.rva) {
       const rvaNum = parseInt(patch.rva.replace(/^0x/i, ''), 16);
       const mappedOff = mapPeRvaToFileOffset(working, rvaNum);
-      if (
-        mappedOff >= 0 &&
-        mappedOff + origBytes.length <= working.length &&
-        origBytes.every((b, idx) => working[mappedOff + idx] === b)
-      ) {
-        offset = mappedOff;
-        matchesAtOffset = true;
-        transcript.push(
-          `[RVA-MAP] Mapped patch #${patch.id} RVA ${patch.rva} -> image offset +0x${offset.toString(16)}`
+      if (mappedOff >= 0 && mappedOff + origBytes.length <= working.length) {
+        const m = matchAndRebasePatchSpanForLiveBase(
+          origBytes,
+          repBytes,
+          preferredBase,
+          sizeOfImage,
+          liveBase,
+          is64Bit,
+          working.subarray(mappedOff, mappedOff + origBytes.length)
         );
+        if (m.matched) {
+          offset = mappedOff;
+          matchesAtOffset = true;
+          effectiveRep = m.rebasedReplacement;
+          pointerFixups = m.pointerFixups;
+          transcript.push(
+            `[RVA-MAP] Mapped patch #${patch.id} RVA ${patch.rva} -> image offset +0x${offset.toString(16)}`
+          );
+        }
       }
     }
 
@@ -820,12 +1043,13 @@ export function runExportedPatchBundleOnTargetFolder(
       };
     }
 
-    for (let i = 0; i < repBytes.length; i++) {
-      working[offset + i] = repBytes[i];
+    for (let i = 0; i < effectiveRep.length; i++) {
+      working[offset + i] = effectiveRep[i];
     }
     appliedCount++;
+    const appliedHex = effectiveRep.map((b) => b.toString(16).padStart(2, '0')).join(' ');
     transcript.push(
-      `[APPLY #${patch.id}] ${patch.va} (RVA ${patch.rva ?? 'n/a'}): ${patch.originalHex} -> ${patch.patchedHex} (${patch.description})`
+      `[APPLY #${patch.id}] ${patch.va} (RVA ${patch.rva ?? 'n/a'}): ${patch.originalHex} -> ${appliedHex}${pointerFixups > 0 ? ` [ASLR rebased ${pointerFixups} ptr]` : ''} (${patch.description})`
     );
   }
 

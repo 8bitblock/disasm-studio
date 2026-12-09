@@ -3181,6 +3181,18 @@ bool App::savePatchLauncher(bool immediateMode) {
     manifest.settleDelayMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveSettleDelayMs, 0, 30000));
     manifest.timeoutMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveTimeoutMs, 1000, 60000));
     manifest.pinnedRvas = ctx_.debug.antiDebugPolicy().pinnedDirectSyscallRvas;
+    manifest.sourceImageBase = bin.imageBase();
+    {
+        uint64_t maxEndRva = 0x1000;
+        for (const auto& sec : bin.sections()) {
+            const uint64_t secSpan = (std::max)(sec.virtualSize, sec.rawSize);
+            maxEndRva = (std::max)(maxEndRva, sec.virtualAddress + secSpan);
+        }
+        maxEndRva = (maxEndRva + 0xFFFu) & ~uint64_t{0xFFFu};
+        manifest.sourceSizeOfImage = maxEndRva <= 0xFFFFFFFFull
+            ? static_cast<uint32_t>(maxEndRva)
+            : 0xFFFFFFFFu;
+    }
 
     const std::string normalSibling = ctx_.findOriginalPackedExecutable();
     bool isUnpackedPathName = false;
@@ -3190,6 +3202,8 @@ bool App::savePatchLauncher(bool immediateMode) {
         ctx_.staticRuntimeMetadata().unpackProvenance.present ||
         !normalSibling.empty() ||
         isUnpackedPathName;
+    manifest.isUnpackedTarget = isUnpackedBinary;
+    manifest.hasSelfIntegrityCheck = !repackPopup_.sanitizeSelected.empty();
 
     // When exporting a Patch Launcher from an unpacked analysis binary (e.g.
     // `MyApp.unpacked.exe`, `MyApp.static-unpacked.exe`, `MyApp.passive-reconstructed.exe`),
@@ -6977,6 +6991,13 @@ std::string AppContext::findOriginalPackedExecutable() const {
     if (!staticBinary().loaded() || staticBinary().isMappedImage()) return {};
     const std::string& path = staticBinary().path();
     if (path.empty()) return {};
+
+    const auto& prov = staticRuntimeMetadata().unpackProvenance;
+    if (prov.present && !prov.sourcePath.empty() && prov.sourcePath != path) {
+        std::error_code provEc;
+        if (std::filesystem::is_regular_file(pathFromUtf8(prov.sourcePath), provEc) && !provEc)
+            return prov.sourcePath;
+    }
 
     static const char* const kRecoveredSuffixes[] = {
         ".static-unpacked.exe",

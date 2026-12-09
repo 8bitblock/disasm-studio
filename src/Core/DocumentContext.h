@@ -330,6 +330,11 @@ public:
         // analyst edit and never belongs in a project sidecar.
         metadata_.liveImage = std::move(identity);
     }
+    void setUnpackProvenance(
+        DocumentRuntimeMetadata::UnpackProvenance provenance) {
+        requirePublicationIdle();
+        metadata_.unpackProvenance = std::move(provenance);
+    }
     void invalidateDebugImageIdentity() noexcept {
         if (publishingProject_) return;
         // `valid` is the authority bit for the complete PID/session/module

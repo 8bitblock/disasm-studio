@@ -1,7 +1,9 @@
 #include "StartupRequirements.h"
 #include "PeRepack.h"
 #include "UpxUnpack.h"
+#if defined(_WIN32)
 #include "../Disasm/ZydisDisassembler.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -296,10 +298,17 @@ struct ExtractedPredicate {
     int paramSlot = 1;
     bool rejectNonNull = false;
     uint32_t minLength = 0;
+    uint32_t exactLength = 0;
+    bool explicitLengthLoop = false;
+    bool hasHashCheck = false;
+    std::string hashAlgorithmName;
+    uint64_t expectedHashValue = 0;
+    bool hasExpectedHashValue = false;
     std::vector<StartupByteConstraint> constraints;
     std::vector<std::string> evidence;
     uint64_t internalGateVA = 0;
     bool hasInternalGate = false;
+    bool internalGateJumpsToAccept = false;
 };
 
 struct LoadedByteInfo {
@@ -317,9 +326,11 @@ struct LastCompare {
     uint64_t insnVA = 0;
     bool isLengthCompare = false;
     uint32_t lengthImm = 0;
+    bool isHashCompare = false;
+    uint64_t hashImm = 0;
 };
 
-// Analyze a single function for parameter buffer null/byte/length checks.
+// Analyze a single function for parameter buffer null/byte/length/hash checks.
 std::vector<ExtractedPredicate> extractFunctionPredicates(
     const BinaryFile& bin, IDisassembler* decoder,
     std::span<const uint8_t> pristineBytes, const StartupFunctionSpan& fn) {
@@ -354,6 +365,51 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
         return p;
     };
 
+    // Pre-scan function instructions for hash/checksum constants, crc32 opcodes,
+    // backward byte-accumulation loops, and strlen-family calls.
+    bool sawFnv32Basis = false, sawFnv32Prime = false;
+    bool sawFnv64Basis = false, sawFnv64Prime = false;
+    bool sawCrc32 = false, sawDjb2Basis = false;
+    bool sawBackwardLoop = false;
+    bool sawXorAccum = false, sawAddAccum = false, sawMulOrShiftAccum = false;
+    std::unordered_map<std::string, int> hashAccParam;
+    int activeLoopParamSlot = 1;
+
+    for (size_t i = 0; i < insns.size(); ++i) {
+        const auto& ins = insns[i];
+        const std::string m = toLower(ins.mnemonic);
+        const std::string opsLow = toLower(ins.operands);
+        if (m == "crc32") sawCrc32 = true;
+        if (opsLow.find("811c9dc5") != std::string::npos) sawFnv32Basis = true;
+        if (opsLow.find("1000193") != std::string::npos || opsLow.find("01000193") != std::string::npos) sawFnv32Prime = true;
+        if (opsLow.find("cbf29ce484222325") != std::string::npos) sawFnv64Basis = true;
+        if (opsLow.find("100000001b3") != std::string::npos) sawFnv64Prime = true;
+        if (opsLow.find("edb88320") != std::string::npos || opsLow.find("04c11db7") != std::string::npos) sawCrc32 = true;
+        if (opsLow.find("0x1505") != std::string::npos || opsLow.find("5381") != std::string::npos) sawDjb2Basis = true;
+        for (const auto& op : ins.typedOperands) {
+            if (op.kind == OperandKind::Immediate) {
+                const uint32_t lo32 = static_cast<uint32_t>(op.immediate & 0xFFFFFFFFull);
+                if (lo32 == 0x811C9DC5u) sawFnv32Basis = true;
+                if (lo32 == 0x01000193u) sawFnv32Prime = true;
+                if (op.immediate == 0xCBF29CE484222325ull) sawFnv64Basis = true;
+                if (op.immediate == 0x100000001B3ull) sawFnv64Prime = true;
+                if (lo32 == 0xEDB88320u || lo32 == 0x04C11DB7u) sawCrc32 = true;
+                if (op.immediate == 5381u) sawDjb2Basis = true;
+            }
+        }
+        uint64_t brTarget = 0;
+        if (isConditionalBranchInsn(ins) && TryGetDirectTarget(ins, brTarget) &&
+            brTarget >= fn.address && brTarget < ins.address) {
+            sawBackwardLoop = true;
+        }
+    }
+
+    std::string detectedHashAlgo;
+    if (sawFnv64Basis || sawFnv64Prime) detectedHashAlgo = "FNV-1a 64-bit";
+    else if (sawFnv32Basis || sawFnv32Prime) detectedHashAlgo = "FNV-1a 32-bit";
+    else if (sawCrc32) detectedHashAlgo = "CRC32";
+    else if (sawDjb2Basis) detectedHashAlgo = "DJB2 32-bit";
+
     LastCompare lastCmp;
     auto memParamSlot = [&](const TypedOperand& op, uint32_t& dispOut) -> int {
         if (op.kind != OperandKind::Memory) return -1;
@@ -377,6 +433,22 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
         const auto& ins = insns[i];
         const std::string m = toLower(ins.mnemonic);
 
+        // Seed hash accumulator register when moving a known hash basis constant (e.g. mov eax, 0x811c9dc5)
+        if (m == "mov" && ins.typedOperands.size() >= 2 &&
+            ins.typedOperands[0].kind == OperandKind::Register &&
+            ins.typedOperands[1].kind == OperandKind::Immediate) {
+            const std::string dst = canonReg(ins.typedOperands[0].registerName);
+            const uint64_t imm = ins.typedOperands[1].immediate;
+            const uint32_t lo32 = static_cast<uint32_t>(imm & 0xFFFFFFFFull);
+            if (lo32 == 0x811C9DC5u || imm == 0xCBF29CE484222325ull ||
+                lo32 == 5381u || lo32 == 0xFFFFFFFFu) {
+                hashAccParam[dst] = activeLoopParamSlot;
+                regParam.erase(dst);
+                loadedByte.erase(dst);
+                continue;
+            }
+        }
+
         // Register aliasing: mov dst, src
         if (m == "mov" && ins.typedOperands.size() >= 2 &&
             ins.typedOperands[0].kind == OperandKind::Register) {
@@ -385,11 +457,17 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
             if (src.kind == OperandKind::Register) {
                 const std::string sr = canonReg(src.registerName);
                 auto it = regParam.find(sr);
-                if (it != regParam.end()) regParam[dst] = it->second;
-                else regParam.erase(dst);
+                if (it != regParam.end()) {
+                    regParam[dst] = it->second;
+                    activeLoopParamSlot = it->second;
+                } else {
+                    regParam.erase(dst);
+                }
                 auto lit = loadedByte.find(sr);
                 if (lit != loadedByte.end()) loadedByte[dst] = lit->second;
                 else loadedByte.erase(dst);
+                auto hit = hashAccParam.find(sr);
+                if (hit != hashAccParam.end()) hashAccParam[dst] = hit->second;
                 continue;
             }
             if (src.kind == OperandKind::Memory) {
@@ -408,17 +486,22 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
                         continue;
                     }
                 }
-                // Byte load: mov al, byte ptr [param + disp]
+                // Byte load: mov al, byte ptr [param + disp] or [param + idx]
                 if (src.widthBits == 8 || ins.typedOperands[0].widthBits == 8) {
                     uint32_t disp = 0;
                     const int slot = memParamSlot(src, disp);
                     if (slot > 0 && src.indexRegister.empty()) {
                         loadedByte[dst] = { slot, disp, ins.address };
+                        activeLoopParamSlot = slot;
+                        continue;
+                    } else if (slot > 0 && !src.indexRegister.empty()) {
+                        lenCounterParam[canonReg(src.indexRegister)] = slot;
+                        loadedByte[dst] = { slot, 0, ins.address };
+                        activeLoopParamSlot = slot;
                         continue;
                     }
                 }
             }
-            // Any other write to dst kills old alias
             regParam.erase(dst);
             loadedByte.erase(dst);
             continue;
@@ -434,15 +517,45 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
             const int slot = memParamSlot(ins.typedOperands[1], disp);
             if (slot > 0 && ins.typedOperands[1].indexRegister.empty()) {
                 loadedByte[dst] = { slot, disp, ins.address };
+                activeLoopParamSlot = slot;
             } else if (slot > 0 && !ins.typedOperands[1].indexRegister.empty()) {
-                // Indexed scan loop (e.g. [rcx + rax]) -> mark index reg as length counter
+                // Indexed scan loop (e.g. [rcx + rax]) -> mark index reg as length counter & track loaded loop byte
                 lenCounterParam[canonReg(ins.typedOperands[1].indexRegister)] = slot;
-                loadedByte.erase(dst);
+                loadedByte[dst] = { slot, 0, ins.address };
+                activeLoopParamSlot = slot;
             } else {
                 loadedByte.erase(dst);
             }
             regParam.erase(dst);
             continue;
+        }
+
+        // Track rolling hash / checksum accumulation over loaded input bytes (`xor acc, byteReg`, `add acc, byteReg`, `crc32 acc, ...`, `imul acc, ...`)
+        if ((m == "xor" || m == "add" || m == "crc32" || m == "imul" || m == "rol" || m == "ror" || m == "shl") &&
+            ins.typedOperands.size() >= 2 &&
+            ins.typedOperands[0].kind == OperandKind::Register) {
+            const std::string dst = canonReg(ins.typedOperands[0].registerName);
+            const auto& rhs = ins.typedOperands[1];
+            const bool selfZero = (m == "xor" && rhs.kind == OperandKind::Register &&
+                                   canonReg(rhs.registerName) == dst);
+            if (!selfZero) {
+                int slotFromByte = -1;
+                if (rhs.kind == OperandKind::Register) {
+                    auto lit = loadedByte.find(canonReg(rhs.registerName));
+                    if (lit != loadedByte.end()) slotFromByte = lit->second.paramSlot;
+                } else if (rhs.kind == OperandKind::Memory) {
+                    uint32_t disp = 0;
+                    slotFromByte = memParamSlot(rhs, disp);
+                }
+                if (slotFromByte > 0) {
+                    hashAccParam[dst] = slotFromByte;
+                    if (m == "xor") sawXorAccum = true;
+                    if (m == "add") sawAddAccum = true;
+                    if (m == "crc32") sawCrc32 = true;
+                } else if (hashAccParam.count(dst) && (m == "imul" || m == "rol" || m == "ror" || m == "shl")) {
+                    sawMulOrShiftAccum = true;
+                }
+            }
         }
 
         // test reg, reg -> null check on param pointer OR zero check on loaded byte
@@ -487,7 +600,26 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
                 }
             } else if (lhs.kind == OperandKind::Register) {
                 const std::string reg = canonReg(lhs.registerName);
-                if (auto lit = loadedByte.find(reg); lit != loadedByte.end() && imm <= 0xFF) {
+                auto hit = hashAccParam.find(reg);
+                if (hit != hashAccParam.end() && (imm > 0xFF || !detectedHashAlgo.empty() || sawBackwardLoop)) {
+                    lastCmp.valid = true;
+                    lastCmp.isHashCompare = true;
+                    lastCmp.paramSlot = hit->second;
+                    lastCmp.hashImm = imm;
+                    lastCmp.insnVA = ins.address;
+                } else if (!detectedHashAlgo.empty() && imm > 0xFFFFu) {
+                    lastCmp.valid = true;
+                    lastCmp.isHashCompare = true;
+                    lastCmp.paramSlot = activeLoopParamSlot > 0 ? activeLoopParamSlot : 1;
+                    lastCmp.hashImm = imm;
+                    lastCmp.insnVA = ins.address;
+                } else if (auto cit = lenCounterParam.find(reg); cit != lenCounterParam.end() && imm > 0 && imm <= 256) {
+                    lastCmp.valid = true;
+                    lastCmp.isLengthCompare = true;
+                    lastCmp.paramSlot = cit->second;
+                    lastCmp.lengthImm = static_cast<uint32_t>(imm);
+                    lastCmp.insnVA = ins.address;
+                } else if (auto lit = loadedByte.find(reg); lit != loadedByte.end() && imm <= 0xFF) {
                     lastCmp.valid = true;
                     lastCmp.paramSlot = lit->second.paramSlot;
                     lastCmp.offset = lit->second.offset;
@@ -498,12 +630,6 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
                     lastCmp.isNullCheck = true;
                     lastCmp.paramSlot = pit->second;
                     lastCmp.insnVA = ins.address;
-                } else if (auto cit = lenCounterParam.find(reg); cit != lenCounterParam.end() && imm > 0 && imm <= 128) {
-                    lastCmp.valid = true;
-                    lastCmp.isLengthCompare = true;
-                    lastCmp.paramSlot = cit->second;
-                    lastCmp.lengthImm = static_cast<uint32_t>(imm);
-                    lastCmp.insnVA = ins.address;
                 }
             }
             continue;
@@ -513,56 +639,95 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
         if (lastCmp.valid && isConditionalBranchInsn(ins)) {
             uint64_t target = 0;
             const bool hasTarget = TryGetDirectTarget(ins, target);
-            int targetRole = hasTarget ? classifyReturnBlock(bin, decoder, pristineBytes, target) : 0;
-            // If target doesn't immediately return 0/1, inspect fallthrough!
-            if (targetRole == 0 && i + 1 < insns.size()) {
-                const int fallRole = classifyReturnBlock(bin, decoder, pristineBytes, insns[i + 1].address);
-                if (fallRole != 0) targetRole = -fallRole;
+            if (hasTarget && target < ins.address && target >= fn.address) {
+                // Backward loop latch branch — do not misclassify as failure exit gate
+                lastCmp = {};
+                continue;
             }
-            // In typical guard chains (`cmp ...; jne fail; ... mov eax, 1; ret`), forward jumps to the
-            // end of the function without an intervening accept jump are reject branches.
-            const bool jumpsToReject = (targetRole == -1) ||
+            int targetRole = hasTarget ? classifyReturnBlock(bin, decoder, pristineBytes, target) : 0;
+            int fallRole = 0;
+            if (i + 1 < insns.size()) {
+                fallRole = classifyReturnBlock(bin, decoder, pristineBytes, insns[i + 1].address);
+                if (targetRole == 0 && fallRole != 0) targetRole = -fallRole;
+            }
+            const bool jumpsToAccept = (targetRole == 1) || (fallRole == -1);
+            const bool jumpsToReject = !jumpsToAccept && ((targetRole == -1) ||
                 (targetRole == 0 && hasTarget && target > ins.address &&
-                 (isJumpNotZero(m) || isJumpBelow(m) || (isJumpZero(m) && (lastCmp.isNullCheck || lastCmp.immValue == 0))));
+                 (isJumpNotZero(m) || isJumpBelow(m) || (isJumpZero(m) && (lastCmp.isNullCheck || lastCmp.immValue == 0)))));
 
             auto& pred = getPred(lastCmp.paramSlot);
             if (!pred.hasInternalGate) {
                 pred.internalGateVA = ins.address;
                 pred.hasInternalGate = true;
+                pred.internalGateJumpsToAccept = jumpsToAccept;
             }
 
             if (lastCmp.isNullCheck) {
-                if ((isJumpZero(m) && jumpsToReject) || (isJumpNotZero(m) && targetRole == 1)) {
+                if ((isJumpZero(m) && jumpsToReject) || (isJumpNotZero(m) && jumpsToAccept)) {
                     pred.rejectNonNull = true;
-                    pred.evidence.push_back("NULL guard at " + hexVa(lastCmp.insnVA) + " (" + InstructionText(ins) + ")");
+                    pred.evidence.push_back("Non-empty / non-NULL pointer check at " + hexVa(lastCmp.insnVA) + " (" + InstructionText(ins) + ")");
                 }
+            } else if (lastCmp.isHashCompare) {
+                pred.hasHashCheck = true;
+                pred.hasExpectedHashValue = true;
+                pred.expectedHashValue = lastCmp.hashImm;
+                if (!detectedHashAlgo.empty()) {
+                    pred.hashAlgorithmName = detectedHashAlgo;
+                } else if (sawXorAccum && sawMulOrShiftAccum) {
+                    pred.hashAlgorithmName = "Rolling XOR-Multiply Hash";
+                } else if (sawXorAccum && !sawAddAccum) {
+                    pred.hashAlgorithmName = "XOR Byte Checksum";
+                } else if (sawAddAccum && !sawXorAccum && !sawMulOrShiftAccum) {
+                    pred.hashAlgorithmName = "Additive Byte Sum";
+                } else {
+                    pred.hashAlgorithmName = "Rolling Hash / Checksum";
+                }
+                pred.internalGateVA = ins.address;
+                pred.hasInternalGate = true;
+                pred.internalGateJumpsToAccept = jumpsToAccept;
+                pred.evidence.push_back(pred.hashAlgorithmName + " digest compared against " +
+                                        hexVa(lastCmp.hashImm) + " at " + hexVa(lastCmp.insnVA) +
+                                        " (gate " + InstructionText(ins) + ")");
             } else if (lastCmp.isLengthCompare) {
-                if ((isJumpBelow(m) && jumpsToReject) || (isJumpAboveEq(m) && targetRole == 1)) {
+                if ((isJumpBelow(m) && jumpsToReject) || (isJumpAboveEq(m) && jumpsToAccept)) {
                     pred.minLength = std::max(pred.minLength, lastCmp.lengthImm);
-                    pred.evidence.push_back("Length >= " + std::to_string(lastCmp.lengthImm) + " at " + hexVa(lastCmp.insnVA));
+                    pred.explicitLengthLoop = true;
+                    pred.evidence.push_back("Input length >= " + std::to_string(lastCmp.lengthImm) +
+                                            " characters checked at " + hexVa(lastCmp.insnVA));
+                } else if ((isJumpNotZero(m) && jumpsToReject) || (isJumpZero(m) && jumpsToAccept)) {
+                    pred.minLength = std::max(pred.minLength, lastCmp.lengthImm);
+                    pred.exactLength = lastCmp.lengthImm;
+                    pred.explicitLengthLoop = true;
+                    pred.evidence.push_back("Exact input length == " + std::to_string(lastCmp.lengthImm) +
+                                            " characters checked at " + hexVa(lastCmp.insnVA));
                 }
             } else {
                 const uint32_t off = lastCmp.offset;
                 const uint8_t val = lastCmp.immValue;
                 if (val == 0) {
-                    if ((isJumpZero(m) && jumpsToReject) || (isJumpNotZero(m) && targetRole == 1)) {
+                    if ((isJumpZero(m) && jumpsToReject) || (isJumpNotZero(m) && jumpsToAccept)) {
                         pred.constraints.push_back({ off, StartupByteOp::NonZero, 0, lastCmp.insnVA });
                         pred.minLength = std::max(pred.minLength, off + 1);
-                        pred.evidence.push_back("byte[" + std::to_string(off) + "] != 0 at " + hexVa(lastCmp.insnVA));
+                        pred.evidence.push_back("Character at index " + std::to_string(off) + " must be non-NUL (length >= " +
+                                                std::to_string(off + 1) + ") at " + hexVa(lastCmp.insnVA));
+                    } else if ((isJumpNotZero(m) && jumpsToReject) || (isJumpZero(m) && jumpsToAccept)) {
+                        pred.exactLength = (pred.exactLength == 0) ? off : std::min(pred.exactLength, off);
+                        pred.evidence.push_back("NUL terminator required at index " + std::to_string(off) +
+                                                " (exact length " + std::to_string(off) + ") at " + hexVa(lastCmp.insnVA));
                     }
                 } else {
-                    if ((isJumpNotZero(m) && jumpsToReject) || (isJumpZero(m) && targetRole == 1)) {
+                    if ((isJumpNotZero(m) && jumpsToReject) || (isJumpZero(m) && jumpsToAccept)) {
                         pred.constraints.push_back({ off, StartupByteOp::Eq, val, lastCmp.insnVA });
                         pred.minLength = std::max(pred.minLength, off + 1);
                         pred.evidence.push_back("byte[" + std::to_string(off) + "] == " + printableByte(val) + " at " + hexVa(lastCmp.insnVA));
-                    } else if ((isJumpZero(m) && jumpsToReject) || (isJumpNotZero(m) && targetRole == 1)) {
+                    } else if ((isJumpZero(m) && jumpsToReject) || (isJumpNotZero(m) && jumpsToAccept)) {
                         pred.constraints.push_back({ off, StartupByteOp::Ne, val, lastCmp.insnVA });
                         pred.evidence.push_back("byte[" + std::to_string(off) + "] != " + printableByte(val) + " at " + hexVa(lastCmp.insnVA));
-                    } else if ((isJumpBelow(m) && jumpsToReject) || (isJumpAboveEq(m) && targetRole == 1)) {
+                    } else if ((isJumpBelow(m) && jumpsToReject) || (isJumpAboveEq(m) && jumpsToAccept)) {
                         pred.constraints.push_back({ off, StartupByteOp::Ge, val, lastCmp.insnVA });
                         pred.minLength = std::max(pred.minLength, off + 1);
                         pred.evidence.push_back("byte[" + std::to_string(off) + "] >= " + printableByte(val) + " at " + hexVa(lastCmp.insnVA));
-                    } else if ((isJumpAbove(m) && jumpsToReject) || (isJumpBelowEq(m) && targetRole == 1)) {
+                    } else if ((isJumpAbove(m) && jumpsToReject) || (isJumpBelowEq(m) && jumpsToAccept)) {
                         pred.constraints.push_back({ off, StartupByteOp::Le, val, lastCmp.insnVA });
                         pred.evidence.push_back("byte[" + std::to_string(off) + "] <= " + printableByte(val) + " at " + hexVa(lastCmp.insnVA));
                     }
@@ -572,16 +737,28 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
             continue;
         }
 
-        // Calls clobber volatile registers
+        // Calls: detect strlen / lstrlen / wcslen setting rax to length of active parameter!
         if (InstructionIsCall(ins)) {
+            const std::string opsLow = toLower(ins.operands);
+            if (containsAny(opsLow, { "strlen", "lstrlena", "lstrlenw", "wcslen", "strnlen" })) {
+                int argSlot = 1;
+                if (bin.is64Bit()) {
+                    const char* arg1 = isWin64Abi(bin) ? "rcx" : "rdi";
+                    if (auto it = regParam.find(arg1); it != regParam.end()) argSlot = it->second;
+                }
+                lenCounterParam["rax"] = argSlot;
+            } else {
+                lenCounterParam.erase("rax");
+            }
             loadedByte.erase("rax");
+            hashAccParam.erase("rax");
             lastCmp = {};
         }
     }
 
     std::vector<ExtractedPredicate> results;
     for (auto& [slot, pred] : bySlot) {
-        if (!pred.constraints.empty() || pred.minLength > 0) {
+        if (!pred.constraints.empty() || pred.minLength > 0 || pred.exactLength > 0 || pred.hasHashCheck) {
             std::sort(pred.constraints.begin(), pred.constraints.end(),
                       [](const StartupByteConstraint& a, const StartupByteConstraint& b) {
                           return a.offset != b.offset ? a.offset < b.offset : a.insnVA < b.insnVA;
@@ -590,6 +767,26 @@ std::vector<ExtractedPredicate> extractFunctionPredicates(
         }
     }
     return results;
+}
+
+// Inspect whether a gate branch jumps OVER a rejection block to accept (`true`),
+// or jumps TO a rejection block (`false`).
+bool inspectGateBranchPolarityJumpsToAccept(const BinaryFile& bin, IDisassembler* decoder,
+                                            std::span<const uint8_t> pristineBytes,
+                                            uint64_t gateVA) {
+    const auto insns = decodeSpan(bin, decoder, pristineBytes, gateVA, 32, 2);
+    if (insns.empty() || !isConditionalBranchInsn(insns.front())) return false;
+    uint64_t target = 0;
+    if (TryGetDirectTarget(insns.front(), target)) {
+        const int targetRole = classifyReturnBlock(bin, decoder, pristineBytes, target);
+        if (targetRole == 1) return true;
+        if (targetRole == -1) return false;
+    }
+    if (insns.size() >= 2) {
+        const int fallRole = classifyReturnBlock(bin, decoder, pristineBytes, insns[1].address);
+        if (fallRole == -1) return true;
+    }
+    return false;
 }
 
 // Inspect a gate instruction in pristine vs current bytes.
@@ -633,7 +830,7 @@ StartupGateSummary inspectGateAt(const BinaryFile& bin, IDisassembler* decoder,
         g.plainImpact = "Branch condition inverted (" + om + " -> " + cm + "): pass/fail logic is reversed.";
     } else if (cm == "jmp") {
         g.mode = StartupGateMode::BypassedByPatch;
-        g.plainImpact = "Patched to unconditional jump: original conditional check is overridden.";
+        g.plainImpact = "Patched to unconditional jump: original conditional check always takes passing path.";
     } else {
         g.mode = StartupGateMode::ModifiedByPatch;
         g.plainImpact = "Gate bytes were modified (" + g.originalInsn + " -> " + g.currentInsn + ").";
@@ -754,12 +951,22 @@ std::string formatConstraintsSummary(uint32_t minLength, bool rejectNonNull,
 StartupReqKind classifyPredicateKind(const ExtractedPredicate& p,
                                      const std::vector<StartupStringRef>& strings) {
     const std::string fnLower = toLower(p.funcName);
+    if (p.hasHashCheck && !containsAny(fnLower, { "login", "user", "date" }))
+        return StartupReqKind::HashChecksum;
+    if (containsAny(fnLower, { "hash", "crc", "checksum", "digest", "fnv", "sha" }))
+        return StartupReqKind::HashChecksum;
     if (containsAny(fnLower, { "date", "time", "expir", "day", "year" }))
         return StartupReqKind::LoginDate;
     if (containsAny(fnLower, { "licens", "serial", "activat", "key", "token" }))
         return StartupReqKind::LicenseKey;
+    if (containsAny(fnLower, { "len", "length", "size_check" }) && p.constraints.empty() && !p.hasHashCheck)
+        return StartupReqKind::InputLength;
     if (containsAny(fnLower, { "login", "user", "name", "account", "operator" }))
         return StartupReqKind::LoginName;
+
+    if (p.hasHashCheck) return StartupReqKind::HashChecksum;
+    if (p.constraints.empty() && (p.minLength > 0 || p.exactLength > 0) && p.explicitLengthLoop)
+        return StartupReqKind::InputLength;
 
     // Inspect literal prefix bytes extracted from instructions!
     std::string prefix;
@@ -797,7 +1004,194 @@ StartupReqKind classifyPredicateKind(const ExtractedPredicate& p,
     return StartupReqKind::LoginName;
 }
 
+bool isFunctionForcedReturnTrue(const BinaryFile& bin, uint64_t funcVA) {
+    size_t avail = 0;
+    const uint8_t* ptr = bin.ptrFromVA(funcVA, avail);
+    if (!ptr || avail < 3) return false;
+    // B8 01 00 00 00 C3 (`mov eax, 1; ret`)
+    if (avail >= 6 && ptr[0] == 0xB8 && ptr[1] == 0x01 && ptr[2] == 0x00 &&
+        ptr[3] == 0x00 && ptr[4] == 0x00 && ptr[5] == 0xC3) {
+        return true;
+    }
+    // 6A 01 58 C3 (`push 1; pop rax; ret`)
+    if (avail >= 4 && ptr[0] == 0x6A && ptr[1] == 0x01 && ptr[2] == 0x58 && ptr[3] == 0xC3) {
+        return true;
+    }
+    return false;
+}
+
+void populatePlainExplanationAndBypasses(StartupRequirement& r, const std::string& fnName) {
+    // Extract contiguous leading literal prefix if any
+    std::string prefix;
+    uint32_t nextOff = 0;
+    for (const auto& c : r.byteConstraints) {
+        if (c.op == StartupByteOp::Eq && c.offset == nextOff && c.value >= 0x20 && c.value < 0x7F) {
+            prefix.push_back(static_cast<char>(c.value));
+            ++nextOff;
+        }
+    }
+
+    r.plainRuleSteps.clear();
+    if (r.rejectNonNullRequired) {
+        r.plainRuleSteps.push_back("Input pointer in " + r.parameterLocation + " must not be NULL or empty.");
+    }
+    if (r.exactLength > 0) {
+        r.plainRuleSteps.push_back("Length check: input must be exactly " + std::to_string(r.exactLength) + " characters long.");
+    } else if (r.minLength > 0) {
+        r.plainRuleSteps.push_back("Length check: input must be at least " + std::to_string(r.minLength) + " characters long.");
+    }
+    if (!prefix.empty()) {
+        r.plainRuleSteps.push_back("Prefix check: input must begin with \"" + prefix + "\".");
+    }
+    for (const auto& c : r.byteConstraints) {
+        if (c.op == StartupByteOp::Eq && c.offset < nextOff) continue;
+        if (c.op == StartupByteOp::NonZero) continue;
+        std::string verb = "equal ";
+        if (c.op == StartupByteOp::Ne) verb = "not equal ";
+        else if (c.op == StartupByteOp::Ge) verb = "be >= ";
+        else if (c.op == StartupByteOp::Le) verb = "be <= ";
+        r.plainRuleSteps.push_back("Character #" + std::to_string(c.offset + 1) +
+                                   " (offset +" + std::to_string(c.offset) + ") must " +
+                                   verb + printableByte(c.value) + ".");
+    }
+    if (r.hasHashCheck) {
+        std::string hStep = "Hash check: computes " +
+            (r.hashAlgorithmName.empty() ? std::string("a rolling checksum") : r.hashAlgorithmName) +
+            " over the input bytes";
+        if (r.hasExpectedHashValue) {
+            hStep += " and checks that the digest equals " + hexVa(r.expectedHashValue);
+        }
+        hStep += ".";
+        r.plainRuleSteps.push_back(std::move(hStep));
+    }
+
+    // Build human-friendly category label & "what this check does"
+    if (r.hasHashCheck && (r.minLength > 0 || r.exactLength > 0)) {
+        r.checkCategoryLabel = "Length & " + (r.hashAlgorithmName.empty() ? std::string("Hash") : r.hashAlgorithmName) + " Check";
+        r.whatItChecks = "Measures the length of the input in " + r.parameterLocation +
+                         " and verifies that its " + r.hashAlgorithmName + " digest matches " +
+                         (r.hasExpectedHashValue ? hexVa(r.expectedHashValue) : std::string("the expected checksum")) + ".";
+    } else if (r.hasHashCheck) {
+        r.checkCategoryLabel = (r.hashAlgorithmName.empty() ? std::string("Hash / Checksum") : r.hashAlgorithmName) + " Verification";
+        r.whatItChecks = "Hashes the input passed in " + r.parameterLocation + " using " +
+                         (r.hashAlgorithmName.empty() ? std::string("a rolling hash loop") : r.hashAlgorithmName) +
+                         " and checks whether the result equals " +
+                         (r.hasExpectedHashValue ? hexVa(r.expectedHashValue) : std::string("the target digest")) + ".";
+    } else if (r.byteConstraints.empty() && (r.minLength > 0 || r.exactLength > 0)) {
+        r.checkCategoryLabel = "Input Length Check";
+        r.whatItChecks = r.exactLength > 0
+            ? ("Counts characters in " + r.parameterLocation + " and requires an exact length of " + std::to_string(r.exactLength) + " characters.")
+            : ("Counts characters in " + r.parameterLocation + " and rejects inputs shorter than " + std::to_string(r.minLength) + " characters.");
+    } else if (r.kind == StartupReqKind::LoginDate) {
+        r.checkCategoryLabel = "Date Format & Delimiter Check";
+        r.whatItChecks = "Verifies that the date string in " + r.parameterLocation +
+                         " matches the expected date layout (" + r.expectedFormat + ") before allowing the session.";
+    } else if (r.kind == StartupReqKind::LicenseKey) {
+        r.checkCategoryLabel = "License / Token Format Check";
+        r.whatItChecks = "Validates the activation key or token in " + r.parameterLocation +
+                         " against required length, prefix, and character positions (" + r.expectedFormat + ").";
+    } else {
+        r.checkCategoryLabel = "Input String & Length Check";
+        r.whatItChecks = "Checks the user/operator input in " + r.parameterLocation +
+                         " inside " + fnName + " (" + r.expectedFormat + ").";
+    }
+
+    r.onPassOutcome = "Continues past " + (r.hasGateVA ? hexVa(r.gateVA) : fnName) +
+                      " into the authorized execution path.";
+    r.onFailOutcome = r.hasGateVA
+        ? ("Conditional gate at " + hexVa(r.gateVA) + " routes execution to the rejection/error return path.")
+        : ("Routine " + fnName + " returns failure (0) to its caller.");
+
+    r.bypassSuggestions.clear();
+    if (!r.validExample.empty()) {
+        r.bypassSuggestions.push_back({
+            StartupPatchStrategy::PatchValidExample,
+            "Use / Patch Valid Example",
+            "Satisfies the check naturally with \"" + r.validExample +
+                "\" (or writes it into the binary's data/immediate slot with 0x00 padding).",
+            r.checkVA
+        });
+    }
+    if (r.hasGateVA) {
+        r.bypassSuggestions.push_back({
+            StartupPatchStrategy::SmartBypassGate,
+            r.gateJumpsToAccept ? "Auto-Bypass Gate (Always Jump Pass)" : "Auto-Bypass Gate (NOP Failure Jump)",
+            r.gateJumpsToAccept
+                ? ("Rewrites the conditional jump at " + hexVa(r.gateVA) + " into an unconditional JMP so execution always jumps to the passing block without needing the prerequisite.")
+                : ("Replaces the conditional failure jump at " + hexVa(r.gateVA) + " with NOPs so the program never branches to the error path even if input is empty or invalid."),
+            r.gateVA
+        });
+    }
+    if (r.hasCheckVA) {
+        r.bypassSuggestions.push_back({
+            StartupPatchStrategy::ForceValidatorReturnTrue,
+            "Force Validator Return True (return 1)",
+            "Patches the entry of validator routine " + fnName + " (" + hexVa(r.checkVA) +
+                ") to `mov eax, 1; ret` so every caller sees the prerequisite as passed without running length or hash checks.",
+            r.checkVA
+        });
+    }
+}
+
 } // namespace
+
+bool ComputeKnownPrerequisiteHash(
+    std::string_view algorithmName,
+    std::string_view text,
+    uint64_t& digestOut) noexcept {
+    const std::string alg = toLower(algorithmName);
+    if (alg.find("fnv-1a 32") != std::string::npos || alg == "fnv1a32") {
+        uint32_t h = 0x811C9DC5u;
+        for (unsigned char c : text) {
+            h ^= static_cast<uint32_t>(c);
+            h *= 0x01000193u;
+        }
+        digestOut = h;
+        return true;
+    }
+    if (alg.find("fnv-1a 64") != std::string::npos || alg == "fnv1a64") {
+        uint64_t h = 0xCBF29CE484222325ull;
+        for (unsigned char c : text) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 0x100000001B3ull;
+        }
+        digestOut = h;
+        return true;
+    }
+    if (alg.find("djb2") != std::string::npos) {
+        uint32_t h = 5381u;
+        for (unsigned char c : text) {
+            h = ((h << 5) + h) + static_cast<uint32_t>(c);
+        }
+        digestOut = h;
+        return true;
+    }
+    if (alg.find("crc32") != std::string::npos) {
+        uint32_t crc = 0xFFFFFFFFu;
+        for (unsigned char c : text) {
+            crc ^= static_cast<uint32_t>(c);
+            for (int bit = 0; bit < 8; ++bit) {
+                const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
+                crc = (crc >> 1) ^ (0xEDB88320u & mask);
+            }
+        }
+        digestOut = ~crc;
+        return true;
+    }
+    if (alg.find("additive") != std::string::npos) {
+        uint32_t sum = 0;
+        for (unsigned char c : text) sum += static_cast<uint32_t>(c);
+        digestOut = sum;
+        return true;
+    }
+    if (alg.find("xor byte") != std::string::npos) {
+        uint32_t x = 0;
+        for (unsigned char c : text) x ^= static_cast<uint32_t>(c);
+        digestOut = x;
+        return true;
+    }
+    return false;
+}
 
 StartupRequirementsReport AnalyzeStartupRequirements(
     const BinaryFile& binary,
@@ -818,6 +1212,8 @@ StartupRequirementsReport AnalyzeStartupRequirements(
         r.id = "packed_hidden";
         r.kind = StartupReqKind::PackedHidden;
         r.title = "Startup logic hidden inside packed payload";
+        r.checkCategoryLabel = "Packed Container Gate";
+        r.whatItChecks = "The outer executable is compressed/packed (" + packer.summary + "), hiding the real length, format, and hash checks until unpacked.";
         r.plainSummary = "The entry section appears packed (" + packer.summary +
                          "). Unpack with Static Packed-PE Recovery or Adaptive Unpack to inspect true startup prerequisites.";
         r.expectedFormat = "Unpacked executable";
@@ -846,56 +1242,103 @@ StartupRequirementsReport AnalyzeStartupRequirements(
     if (decoder && !report.packedHidden) {
         size_t scanned = 0;
         std::unordered_set<uint64_t> gateSeen;
+        const std::vector<StartupStringRef> strVec(strings.begin(), strings.end());
         for (const auto& fn : functions) {
             if (scanned >= 96) break;
             ++scanned;
             auto preds = extractFunctionPredicates(binary, decoder, pristineBytes, fn);
             for (auto& p : preds) {
-                const StartupReqKind kind = classifyPredicateKind(p, std::vector<StartupStringRef>(strings.begin(), strings.end()));
+                const StartupReqKind kind = classifyPredicateKind(p, strVec);
                 StartupRequirement r;
                 r.kind = kind;
-                r.id = std::string(kind == StartupReqKind::LoginDate ? "login_date_"
-                                 : kind == StartupReqKind::LicenseKey ? "license_key_"
-                                 : "login_name_") + hexVa(p.funcVA);
-                r.title = kind == StartupReqKind::LoginDate ? "Validated Login / Session Date"
-                        : kind == StartupReqKind::LicenseKey ? "Validated License / Activation Key"
-                        : "Validated Login / Operator Name";
+                const char* idPrefix =
+                    kind == StartupReqKind::LoginDate    ? "login_date_"
+                  : kind == StartupReqKind::LicenseKey   ? "license_key_"
+                  : kind == StartupReqKind::HashChecksum ? "hash_check_"
+                  : kind == StartupReqKind::InputLength  ? "length_check_"
+                  : "login_name_";
+                r.id = std::string(idPrefix) + hexVa(p.funcVA) + "_p" + std::to_string(p.paramSlot);
+                r.title =
+                    kind == StartupReqKind::LoginDate    ? "Validated Login / Session Date"
+                  : kind == StartupReqKind::LicenseKey   ? "Validated License / Activation Key"
+                  : kind == StartupReqKind::HashChecksum ? ("Input " + (p.hashAlgorithmName.empty() ? std::string("Hash / Checksum") : p.hashAlgorithmName) + " Verification")
+                  : kind == StartupReqKind::InputLength  ? "Required Input Length Check"
+                  : "Validated Login / Operator Name";
                 r.parameterLocation = paramNameForSlot(binary, p.paramSlot);
-                r.expectedFormat = formatConstraintsSummary(p.minLength, p.rejectNonNull, p.constraints);
-                r.validExample = synthesizeValidExample(kind, p.minLength, p.constraints);
-                r.plainSummary = "Routine " + p.funcName + " checks " + r.parameterLocation +
-                                 " against " + r.expectedFormat + ".";
-                r.confidence = !p.constraints.empty() ? 0.94f : 0.78f;
-                r.proven = !p.constraints.empty();
-                r.checkVA = p.funcVA;
-                r.hasCheckVA = true;
                 r.rejectNonNullRequired = p.rejectNonNull;
                 r.minLength = p.minLength;
+                r.exactLength = p.exactLength;
+                r.hasHashCheck = p.hasHashCheck;
+                r.hashAlgorithmName = p.hashAlgorithmName;
+                r.expectedHashValue = p.expectedHashValue;
+                r.hasExpectedHashValue = p.hasExpectedHashValue;
+
+                std::string fmt = formatConstraintsSummary(p.minLength, p.rejectNonNull, p.constraints);
+                if (p.exactLength > 0) {
+                    fmt = "exact length == " + std::to_string(p.exactLength) + (p.constraints.empty() ? "" : (", " + fmt));
+                }
+                if (p.hasHashCheck) {
+                    const std::string hDesc = (p.hashAlgorithmName.empty() ? std::string("hash") : p.hashAlgorithmName) +
+                        (p.hasExpectedHashValue ? (" == " + hexVa(p.expectedHashValue)) : std::string(" match"));
+                    fmt = (p.constraints.empty() && p.minLength == 0 && p.exactLength == 0)
+                        ? hDesc
+                        : (fmt + ", " + hDesc);
+                }
+                r.expectedFormat = std::move(fmt);
+
+                // Synthesize a valid example, checking extracted binary strings first when a hash target is known!
+                r.validExample = synthesizeValidExample(
+                    kind == StartupReqKind::HashChecksum ? StartupReqKind::LicenseKey : kind,
+                    p.exactLength > 0 ? p.exactLength : p.minLength,
+                    p.constraints);
+                if (p.hasHashCheck && p.hasExpectedHashValue) {
+                    for (const auto& s : strVec) {
+                        uint64_t digest = 0;
+                        if (!s.text.empty() && s.text.size() <= 64 &&
+                            ComputeKnownPrerequisiteHash(p.hashAlgorithmName, s.text, digest) &&
+                            digest == p.expectedHashValue) {
+                            r.validExample = s.text;
+                            r.requiredSubstrings.push_back(s.text);
+                            break;
+                        }
+                    }
+                }
+
+                r.confidence = (p.hasHashCheck || !p.constraints.empty()) ? 0.95f : 0.84f;
+                r.proven = p.hasHashCheck || !p.constraints.empty() || p.explicitLengthLoop;
+                r.checkVA = p.funcVA;
+                r.hasCheckVA = true;
                 r.byteConstraints = std::move(p.constraints);
                 r.evidence = std::move(p.evidence);
 
                 uint64_t gateVA = 0;
-                if (findCallerGateForCallee(binary, decoder, pristineBytes, functions, p.funcVA, gateVA)) {
-                    r.gateVA = gateVA;
-                    r.hasGateVA = true;
-                } else if (p.hasInternalGate) {
+                if (p.hasInternalGate) {
                     r.gateVA = p.internalGateVA;
                     r.hasGateVA = true;
+                    r.gateJumpsToAccept = p.internalGateJumpsToAccept;
+                } else if (findCallerGateForCallee(binary, decoder, pristineBytes, functions, p.funcVA, gateVA)) {
+                    r.gateVA = gateVA;
+                    r.hasGateVA = true;
+                    r.gateJumpsToAccept = inspectGateBranchPolarityJumpsToAccept(binary, decoder, pristineBytes, gateVA);
                 }
-                if (r.hasGateVA) {
+                if (isFunctionForcedReturnTrue(binary, p.funcVA)) {
+                    r.gateMode = StartupGateMode::BypassedByPatch;
+                } else if (r.hasGateVA) {
                     auto gate = inspectGateAt(binary, decoder, pristineBytes, r.gateVA,
                                               r.title + " gate (" + p.funcName + ")");
                     r.gateMode = gate.mode;
                     if (gateSeen.insert(r.gateVA).second)
                         report.gates.push_back(std::move(gate));
                 }
+                populatePlainExplanationAndBypasses(r, p.funcName);
+                r.plainSummary = r.whatItChecks;
                 report.requirements.push_back(std::move(r));
             }
         }
     }
 
     // 3. Import & string grounded environmental prerequisites (never promoted to proof).
-    std::vector<std::string> cmdApis, fileApis, regApis, netApis, dbgApis;
+    std::vector<std::string> cmdApis, fileApis, regApis, netApis, dbgApis, cryptoApis;
     for (const auto& im : binary.imports()) {
         const std::string ln = toLower(im.name);
         if (containsAny(ln, { "getcommandline", "commandlinetoargv", "__p___argv", "__getmainargs" }))
@@ -908,6 +1351,8 @@ StartupRequirementsReport AnalyzeStartupRequirements(
             netApis.push_back(im.name);
         if (containsAny(ln, { "isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess" }))
             dbgApis.push_back(im.name);
+        if (containsAny(ln, { "crypthashdata", "cryptcreatehash", "bcrypthash", "bcryptcreatehash", "rtlcomputecrc32" }))
+            cryptoApis.push_back(im.name);
     }
 
     std::vector<StartupStringRef> cfgStrings, netStrings, regStrings;
@@ -922,12 +1367,42 @@ StartupRequirementsReport AnalyzeStartupRequirements(
     }
 
     if (!report.packedHidden) {
+        if (!cryptoApis.empty()) {
+            const bool alreadyHasHash = std::any_of(
+                report.requirements.begin(), report.requirements.end(),
+                [](const StartupRequirement& x) { return x.hasHashCheck || x.kind == StartupReqKind::HashChecksum; });
+            if (!alreadyHasHash) {
+                StartupRequirement r;
+                r.id = "crypto_api_hash";
+                r.kind = StartupReqKind::HashChecksum;
+                r.title = "Cryptographic Hash / Digest Check";
+                r.checkCategoryLabel = "OS Crypto Hash Verification";
+                r.hasHashCheck = true;
+                r.hashAlgorithmName = "Windows CryptoAPI / CNG Hash";
+                r.whatItChecks = "Calls OS hashing APIs (" + cryptoApis.front() + ") to hash user input, a license token, or file contents before verifying the digest.";
+                r.plainSummary = r.whatItChecks;
+                r.plainRuleSteps.push_back("Hashes input buffer via " + cryptoApis.front() + ".");
+                r.plainRuleSteps.push_back("Compares computed cryptographic digest against expected signature/hash bytes.");
+                r.onPassOutcome = "Accepts digest match and continues initialization.";
+                r.onFailOutcome = "Rejects mismatched hash digest and aborts authorization.";
+                r.expectedFormat = "Matching cryptographic hash preimage";
+                r.confidence = 0.82f;
+                r.proven = false;
+                for (const auto& a : cryptoApis) r.evidence.push_back("Import: " + a);
+                report.requirements.push_back(std::move(r));
+            }
+        }
         if (!cmdApis.empty()) {
             StartupRequirement r;
             r.id = "cmdline_args";
             r.kind = StartupReqKind::CommandLineArg;
-            r.title = "Command-Line Input Handling";
-            r.plainSummary = "Imports command-line inspection APIs (" + cmdApis.front() + "); startup behavior may depend on launch arguments.";
+            r.title = "Command-Line Launch Argument Check";
+            r.checkCategoryLabel = "CLI Launch Flag / Argument Check";
+            r.whatItChecks = "Reads command-line flags passed when launching the executable (via " + cmdApis.front() + ") to check for requiredswitches or tokens.";
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back("Queries process command line via " + cmdApis.front() + ".");
+            r.onPassOutcome = "Parses launch switches and enters selected startup mode.";
+            r.onFailOutcome = "Exits early or prints usage error when required flags are missing.";
             r.expectedFormat = "CLI argument string";
             r.validExample = "--activate DS-2026-OK";
             r.confidence = 0.72f;
@@ -940,15 +1415,31 @@ StartupRequirementsReport AnalyzeStartupRequirements(
             StartupRequirement r;
             r.id = "config_file";
             r.kind = StartupReqKind::ConfigFile;
-            r.title = "Configuration / License File Prerequisite";
-            r.plainSummary = !cfgStrings.empty()
-                ? ("References configuration artifact \"" + cfgStrings.front().text + "\".")
-                : ("Imports filesystem APIs (" + fileApis.front() + ") that may read startup configuration.");
+            r.title = "Required Configuration / License File Check";
+            r.checkCategoryLabel = "Local File Existence & Read Check";
+            r.whatItChecks = !cfgStrings.empty()
+                ? ("Checks whether local file \"" + cfgStrings.front().text + "\" exists on disk and can be opened during startup.")
+                : ("Calls filesystem APIs (" + fileApis.front() + ") to open a local configuration or license file.");
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back(!cfgStrings.empty()
+                ? ("Opens \"" + cfgStrings.front().text + "\" relative to the working or application folder.")
+                : ("Calls " + fileApis.front() + " to open a required local file."));
+            r.onPassOutcome = "Reads file handle and continues startup initialization.";
+            r.onFailOutcome = "Receives INVALID_HANDLE_VALUE / NULL and aborts or falls back to unactivated state.";
             r.expectedFormat = !cfgStrings.empty() ? cfgStrings.front().text : "Readable local file";
             r.validExample = !cfgStrings.empty() ? cfgStrings.front().text : "config.json";
             r.confidence = !cfgStrings.empty() ? 0.80f : 0.60f;
             r.proven = false;
-            if (!cfgStrings.empty()) { r.checkVA = cfgStrings.front().address; r.hasCheckVA = true; }
+            if (!cfgStrings.empty()) {
+                r.checkVA = cfgStrings.front().address;
+                r.hasCheckVA = true;
+                r.bypassSuggestions.push_back({
+                    StartupPatchStrategy::PatchValidExample,
+                    "Redirect File Path Slot",
+                    "Replaces \"" + cfgStrings.front().text + "\" in the binary data section (0x00-padded) with an existing filename you control.",
+                    cfgStrings.front().address
+                });
+            }
             for (const auto& s : cfgStrings) r.evidence.push_back("String: \"" + s.text + "\" @ " + hexVa(s.address));
             for (const auto& a : fileApis) r.evidence.push_back("Import: " + a);
             report.requirements.push_back(std::move(r));
@@ -957,8 +1448,15 @@ StartupRequirementsReport AnalyzeStartupRequirements(
             StartupRequirement r;
             r.id = "registry_state";
             r.kind = StartupReqKind::RegistryState;
-            r.title = "Windows Registry State Prerequisite";
-            r.plainSummary = "Queries Windows Registry state during startup or authorization.";
+            r.title = "Windows Registry Key / Value Check";
+            r.checkCategoryLabel = "Registry Key Existence Check";
+            r.whatItChecks = !regStrings.empty()
+                ? ("Reads Windows Registry key \"" + regStrings.front().text + "\" to verify installation or license state.")
+                : ("Queries Windows Registry keys during startup via " + regApis.front() + ".");
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back("Queries Windows Registry key/value (" + (!regStrings.empty() ? regStrings.front().text : regApis.front()) + ").");
+            r.onPassOutcome = "Reads expected registry value and continues.";
+            r.onFailOutcome = "Fails with ERROR_FILE_NOT_FOUND when registry entry is missing.";
             r.expectedFormat = !regStrings.empty() ? regStrings.front().text : "Registry key/value";
             r.confidence = !regStrings.empty() ? 0.78f : 0.65f;
             r.proven = false;
@@ -971,10 +1469,17 @@ StartupRequirementsReport AnalyzeStartupRequirements(
             StartupRequirement r;
             r.id = "network_endpoint";
             r.kind = StartupReqKind::NetworkEndpoint;
-            r.title = "Network Endpoint / Telemetry Check";
-            r.plainSummary = !netStrings.empty()
-                ? ("References remote endpoint \"" + netStrings.front().text + "\".")
-                : ("Imports networking APIs (" + netApis.front() + ").");
+            r.title = "Remote Server / Online Activation Check";
+            r.checkCategoryLabel = "Network Reachability & Reply Check";
+            r.whatItChecks = !netStrings.empty()
+                ? ("Connects to remote endpoint \"" + netStrings.front().text + "\" to validate status or telemetry.")
+                : ("Initializes networking APIs (" + netApis.front() + ") for remote server communication.");
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back(!netStrings.empty()
+                ? ("Contacts \"" + netStrings.front().text + "\" over HTTP/TCP.")
+                : ("Calls " + netApis.front() + " during startup."));
+            r.onPassOutcome = "Receives expected server response and continues.";
+            r.onFailOutcome = "Fails closed if offline or server rejects the request.";
             r.expectedFormat = !netStrings.empty() ? netStrings.front().text : "Reachable endpoint";
             r.confidence = !netStrings.empty() ? 0.82f : 0.65f;
             r.proven = false;
@@ -987,9 +1492,14 @@ StartupRequirementsReport AnalyzeStartupRequirements(
             StartupRequirement r;
             r.id = "anti_debug_env";
             r.kind = StartupReqKind::EnvironmentCheck;
-            r.title = "Anti-Debug Environment Check";
-            r.plainSummary = "Imports debugger-detection APIs (" + dbgApis.front() + "). Enable Hide Debugger before live testing.";
-            r.expectedFormat = "Concealed debugger environment";
+            r.title = "Anti-Debug / Analysis Tool Check";
+            r.checkCategoryLabel = "Debugger Presence Check";
+            r.whatItChecks = "Calls OS debugger-detection API (" + dbgApis.front() + ") and aborts or alters behavior if a debugger is attached.";
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back("Invokes " + dbgApis.front() + " and expects return value 0 (no debugger).");
+            r.onPassOutcome = "No debugger detected; normal execution proceeds.";
+            r.onFailOutcome = "Terminates or takes decoy path when debugger presence flag is non-zero.";
+            r.expectedFormat = "Concealed debugger environment (PEB BeingDebugged == 0)";
             r.confidence = 0.85f;
             r.proven = false;
             for (const auto& a : dbgApis) r.evidence.push_back("Import: " + a);
@@ -1004,7 +1514,7 @@ StartupRequirementsReport AnalyzeStartupRequirements(
     if (report.packedHidden) {
         report.summary = "Binary appears packed; unpack statically or adaptively to expose inner startup checks.";
     } else if (report.requirements.empty()) {
-        report.summary = "No explicit startup credential, date, license, or external environment checks detected.";
+        report.summary = "No explicit startup length, hash, credential, date, license, or environment checks detected.";
     } else {
         std::ostringstream ss;
         ss << "Detected " << report.requirements.size() << " startup prerequisite(s) and "
@@ -1033,14 +1543,17 @@ StartupValidationResult ValidateStartupCandidate(
         if (req.kind != StartupReqKind::LoginName &&
             req.kind != StartupReqKind::LoginDate &&
             req.kind != StartupReqKind::LicenseKey &&
-            req.kind != StartupReqKind::CommandLineArg) {
+            req.kind != StartupReqKind::CommandLineArg &&
+            req.kind != StartupReqKind::InputLength &&
+            req.kind != StartupReqKind::HashChecksum) {
             continue;
         }
         const std::string& candidate =
-            req.kind == StartupReqKind::LoginName ? input.loginName
-          : req.kind == StartupReqKind::LoginDate ? input.loginDate
-          : req.kind == StartupReqKind::LicenseKey ? input.licenseKey
-          : input.commandLineArgs;
+            req.kind == StartupReqKind::LoginDate ? input.loginDate
+          : (req.kind == StartupReqKind::LicenseKey || req.kind == StartupReqKind::HashChecksum)
+              ? (!input.licenseKey.empty() ? input.licenseKey : input.loginName)
+          : req.kind == StartupReqKind::CommandLineArg ? input.commandLineArgs
+          : input.loginName;
 
         StartupCheckVerdict v;
         v.requirementId = req.id;
@@ -1051,33 +1564,45 @@ StartupValidationResult ValidateStartupCandidate(
         if (req.gateMode == StartupGateMode::BypassedByPatch) {
             v.passed = true;
             v.bypassedByPatch = true;
-            v.detail = "Bypassed by active byte patch at " + hexVa(req.gateVA) + " (gate no longer rejects input).";
+            v.detail = "Bypassed by active byte patch at " + hexVa(v.va) + " (prerequisite no longer required).";
             res.checks.push_back(std::move(v));
             continue;
         }
 
-        // Evaluate raw extracted constraints.
+        // Evaluate raw extracted constraints with plain-English diagnostics.
         bool rawPass = true;
         std::string failureReason;
-        if (req.kind == StartupReqKind::CommandLineArg) {
-            rawPass = true; // CLI presence is advisory unless byte predicates exist
-        }
         if (req.rejectNonNullRequired && candidate.empty()) {
             rawPass = false;
-            failureReason = "Input is empty (NULL/empty rejected).";
+            failureReason = "Empty input rejected: check requires a non-empty string in " + req.parameterLocation + ".";
+        }
+        if (rawPass && req.exactLength > 0 && candidate.size() != req.exactLength) {
+            rawPass = false;
+            failureReason = "Length check failed: entered " + std::to_string(candidate.size()) +
+                            " chars, but check requires exact length == " + std::to_string(req.exactLength) + ".";
         }
         if (rawPass && candidate.size() < req.minLength) {
             rawPass = false;
-            failureReason = "Length " + std::to_string(candidate.size()) +
-                            " is shorter than required minimum " + std::to_string(req.minLength) + ".";
+            failureReason = "Length check failed: entered " + std::to_string(candidate.size()) +
+                            " chars, needs at least " + std::to_string(req.minLength) + " characters.";
         }
         if (rawPass) {
             for (const auto& c : req.byteConstraints) {
                 if (!satisfiesConstraint(candidate, c)) {
                     rawPass = false;
-                    failureReason = "Failed byte[" + std::to_string(c.offset) + "] constraint (" +
-                                    req.expectedFormat + ").";
+                    failureReason = "Character check failed at position #" + std::to_string(c.offset + 1) +
+                                    " (offset +" + std::to_string(c.offset) + "; expected " + req.expectedFormat + ").";
                     break;
+                }
+            }
+        }
+        if (rawPass && req.hasHashCheck && req.hasExpectedHashValue) {
+            uint64_t actualDigest = 0;
+            if (ComputeKnownPrerequisiteHash(req.hashAlgorithmName, candidate, actualDigest)) {
+                if (actualDigest != req.expectedHashValue) {
+                    rawPass = false;
+                    failureReason = req.hashAlgorithmName + " mismatch: input hashes to " +
+                                    hexVa(actualDigest) + ", expected " + hexVa(req.expectedHashValue) + ".";
                 }
             }
         }
@@ -1085,7 +1610,7 @@ StartupValidationResult ValidateStartupCandidate(
             for (const auto& sub : req.requiredSubstrings) {
                 if (candidate.find(sub) == std::string::npos) {
                     rawPass = false;
-                    failureReason = "Missing required substring \"" + sub + "\".";
+                    failureReason = "Missing required value \"" + sub + "\".";
                     break;
                 }
             }
@@ -1098,9 +1623,18 @@ StartupValidationResult ValidateStartupCandidate(
                 : "Gate inverted by patch: normally valid input is now rejected by inverted branch.";
         } else {
             v.passed = rawPass;
-            v.detail = rawPass
-                ? ("Matches " + req.expectedFormat + ".")
-                : failureReason;
+            if (rawPass) {
+                uint64_t digest = 0;
+                if (req.hasHashCheck && req.hasExpectedHashValue &&
+                    ComputeKnownPrerequisiteHash(req.hashAlgorithmName, candidate, digest)) {
+                    v.detail = "Passes " + req.expectedFormat + " (verified " + req.hashAlgorithmName +
+                               " digest " + hexVa(digest) + ").";
+                } else {
+                    v.detail = "Passes " + req.expectedFormat + ".";
+                }
+            } else {
+                v.detail = failureReason;
+            }
         }
         if (!v.passed) anyFailed = true;
         res.checks.push_back(std::move(v));
@@ -1110,12 +1644,12 @@ StartupValidationResult ValidateStartupCandidate(
     if (res.checks.empty()) {
         res.summary = "No restrictive input predicates found; default inputs satisfy static gates.";
     } else if (res.allPassed) {
-        res.summary = "All " + std::to_string(res.checks.size()) + " startup gate check(s) passed static validation.";
+        res.summary = "All " + std::to_string(res.checks.size()) + " startup prerequisite check(s) passed static validation.";
     } else {
         size_t failed = 0;
         for (const auto& c : res.checks) if (!c.passed) ++failed;
         res.summary = std::to_string(failed) + " of " + std::to_string(res.checks.size()) +
-                      " startup gate check(s) failed static validation.";
+                      " startup prerequisite check(s) failed — use a valid example or apply an auto-bypass patch.";
     }
     return res;
 }
@@ -1190,10 +1724,12 @@ StartupSmokeTestResult SimulateStartupGateSmokeTest(
         // Build a matching decoder if needed
         std::unique_ptr<IDisassembler> ownedDec;
         IDisassembler* useDec = decoder;
+#if defined(_WIN32)
         if (!useDec) {
             ownedDec = std::make_unique<ZydisDisassembler>(unpackedMem.is64Bit() ? Arch::X64 : Arch::X86);
             useDec = ownedDec.get();
         }
+#endif
         PackerReport unpackedPacker = DetectPacker(unpackedMem);
         StartupRequirementsReport rep = AnalyzeStartupRequirements(unpackedMem, useDec, unpackedPacker, {});
         sim.validation = ValidateStartupCandidate(rep, input);
@@ -1304,9 +1840,14 @@ StartupSmokeTestResult SimulatePackedPeBytesSmokeTest(
         sim.headline = "Unpacked bytes could not be mapped for static gate evaluation.";
         return sim;
     }
+#if defined(_WIN32)
     auto dec = std::make_unique<ZydisDisassembler>(unpackedMem.is64Bit() ? Arch::X64 : Arch::X86);
+    IDisassembler* decPtr = dec.get();
+#else
+    IDisassembler* decPtr = nullptr;
+#endif
     PackerReport unpackedPacker = DetectPacker(unpackedMem);
-    StartupRequirementsReport rep = AnalyzeStartupRequirements(unpackedMem, dec.get(), unpackedPacker, {});
+    StartupRequirementsReport rep = AnalyzeStartupRequirements(unpackedMem, decPtr, unpackedPacker, {});
     sim.validation = ValidateStartupCandidate(rep, input);
     sim.startupAllowed = sim.validation.allPassed && !sim.validation.packedBlocked;
     for (const auto& chk : sim.validation.checks) {
@@ -2083,11 +2624,54 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
     IDisassembler* decoder,
     const StartupRequirement& req,
     std::string_view candidateExample,
-    bool preferLiteralPatch) {
+    StartupPatchStrategy strategy) {
 
     StartupRequirementPatchPlan plan;
     if (!binary.loaded() || binary.isMappedImage()) {
         plan.error = "Static file-backed binary is required to build a prerequisite patch.";
+        return plan;
+    }
+
+    // Strategy 3: Force validator routine entry (`req.checkVA`) to `mov eax, 1; ret` (`B8 01 00 00 00 C3`).
+    if (strategy == StartupPatchStrategy::ForceValidatorReturnTrue) {
+        if (!req.hasCheckVA) {
+            plan.error = "No validator function address is associated with this prerequisite.";
+            return plan;
+        }
+        uint64_t fileOff = 0;
+        if (!binary.vaToOffset(req.checkVA, fileOff)) {
+            plan.error = "Validator address " + hexVa(req.checkVA) + " is not file-backed.";
+            return plan;
+        }
+        bool inExec = false;
+        for (const auto& sec : binary.sections()) {
+            if (fileOff >= sec.rawOffset && fileOff < sec.rawOffset + sec.rawSize && sec.executable) {
+                inExec = true;
+                break;
+            }
+        }
+        if (!inExec && !binary.sections().empty()) {
+            plan.error = "Target " + hexVa(req.checkVA) + " is in a data section, not an executable validator function.";
+            return plan;
+        }
+        size_t avail = 0;
+        const uint8_t* raw = binary.ptrFromVA(req.checkVA, avail);
+        if (!raw || avail < 6) {
+            plan.error = "Validator entry at " + hexVa(req.checkVA) + " has fewer than 6 file-backed bytes.";
+            return plan;
+        }
+        const std::vector<uint8_t> retTrue = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+        plan.origBytes.assign(raw, raw + 6);
+        plan.patchedBytes = retTrue;
+        if (plan.origBytes == plan.patchedBytes) {
+            plan.error = "Validator routine at " + hexVa(req.checkVA) + " already forces `mov eax, 1; ret`.";
+            return plan;
+        }
+        plan.ok = true;
+        plan.patchedLiteral = false;
+        plan.targetVA = req.checkVA;
+        plan.summary = "Forced validator routine at " + hexVa(req.checkVA) +
+                       " to return 1 (`mov eax, 1; ret`) — prerequisite check skipped.";
         return plan;
     }
 
@@ -2098,7 +2682,6 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
         const auto& bytes = binary.bytes();
         if (fileOff >= bytes.size()) return false;
 
-        // Ensure VA resides in a non-executable section so we never overwrite code with ASCII text.
         bool inNonExecSection = false;
         uint64_t secEndOff = bytes.size();
         for (const auto& sec : binary.sections()) {
@@ -2120,7 +2703,6 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
             else break;
         }
         if (printableLen == 0) return false;
-        // Must be NUL-terminated to safely measure in-place string slot capacity.
         if (pos + printableLen >= limit || bytes[pos + printableLen] != 0x00) return false;
 
         size_t nulRun = 0;
@@ -2148,17 +2730,15 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
         plan.patchedLiteral = true;
         plan.targetVA = stringVA;
         plan.summary = "Patched literal slot at " + hexVa(stringVA) + " with \"" +
-                       std::string(candidateExample) + "\".";
+                       std::string(candidateExample) + "\" (0x00 zero-filled).";
         plan.error.clear();
         return true;
     };
 
-    if (preferLiteralPatch && !candidateExample.empty()) {
-        // 1. Direct data-section string anchor on req.checkVA (e.g. ConfigFile / Registry / Endpoint).
+    if (strategy == StartupPatchStrategy::PatchValidExample && !candidateExample.empty()) {
         if (req.hasCheckVA && tryDataStringSlotAt(req.checkVA))
             return plan;
 
-        // 2. Match requiredSubstrings in non-executable sections.
         if (!req.requiredSubstrings.empty()) {
             const auto localStrs = scanLocalStrings(binary, 1024);
             for (const auto& sub : req.requiredSubstrings) {
@@ -2170,7 +2750,6 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
             }
         }
 
-        // 3. Verified `cmp ..., imm8` immediate byte updates for instruction byteConstraints.
         if (decoder && !req.byteConstraints.empty()) {
             struct ImmEdit {
                 uint64_t insnVA = 0;
@@ -2240,7 +2819,10 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
         }
     }
 
-    // 4. Conditional gate NOP bypass at req.gateVA.
+    // Polarity-aware conditional gate neutralization at req.gateVA:
+    // - If `req.gateJumpsToAccept` is true (e.g. `jne ok_gate` jumping OVER early `return 0`),
+    //   convert short `7x rel8 -> EB rel8` or near `0F 8x disp32 -> E9 (disp32+1) 90`!
+    // - Otherwise, replace the failure jump with instruction-aligned `0x90` NOPs.
     if (decoder && req.hasGateVA) {
         const auto insns = decodeSpan(binary, decoder, {}, req.gateVA, 16, 1);
         if (insns.empty() || insns.front().length == 0) {
@@ -2249,7 +2831,7 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
         }
         const auto& gateInsn = insns.front();
         const std::string mnem = toLower(gateInsn.mnemonic);
-        if (!isConditionalBranchInsn(gateInsn) && mnem != "nop") {
+        if (!isConditionalBranchInsn(gateInsn) && mnem != "nop" && mnem != "jmp") {
             plan.error = "Gate instruction at " + hexVa(req.gateVA) + " (" +
                          InstructionText(gateInsn) + ") is not a conditional branch.";
             return plan;
@@ -2261,16 +2843,34 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
             return plan;
         }
         plan.origBytes.assign(raw, raw + gateInsn.length);
-        plan.patchedBytes.assign(gateInsn.length, 0x90u);
+
+        if (req.gateJumpsToAccept) {
+            if (gateInsn.length == 2 && raw[0] >= 0x70 && raw[0] <= 0x7F) {
+                plan.patchedBytes = { 0xEB, raw[1] };
+            } else if (gateInsn.length == 6 && raw[0] == 0x0F && raw[1] >= 0x80 && raw[1] <= 0x8F) {
+                int32_t disp = 0;
+                std::memcpy(&disp, raw + 2, 4);
+                const int32_t jmpDisp = disp + 1; // 6-byte Jcc nextRIP -> 5-byte E9 JMP nextRIP + 90
+                plan.patchedBytes.resize(6, 0x90u);
+                plan.patchedBytes[0] = 0xE9u;
+                std::memcpy(plan.patchedBytes.data() + 1, &jmpDisp, 4);
+            } else {
+                plan.patchedBytes.assign(gateInsn.length, 0x90u);
+            }
+        } else {
+            plan.patchedBytes.assign(gateInsn.length, 0x90u);
+        }
+
         if (plan.origBytes == plan.patchedBytes) {
-            plan.error = "Gate at " + hexVa(req.gateVA) + " is already bypassed with NOPs.";
+            plan.error = "Gate at " + hexVa(req.gateVA) + " is already bypassed.";
             return plan;
         }
         plan.ok = true;
         plan.patchedLiteral = false;
         plan.targetVA = req.gateVA;
-        plan.summary = "Bypassed startup gate at " + hexVa(req.gateVA) +
-                       " (" + InstructionText(gateInsn) + " -> NOP).";
+        plan.summary = req.gateJumpsToAccept
+            ? ("Bypassed startup gate at " + hexVa(req.gateVA) + " (" + InstructionText(gateInsn) + " -> unconditional JMP to pass path).")
+            : ("Bypassed startup gate at " + hexVa(req.gateVA) + " (" + InstructionText(gateInsn) + " -> NOP).");
         plan.error.clear();
         return plan;
     }
@@ -2278,6 +2878,21 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
     if (plan.error.empty())
         plan.error = "No patchable literal slot or conditional gate branch was proven for this prerequisite.";
     return plan;
+}
+
+StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    const StartupRequirement& req,
+    std::string_view candidateExample,
+    bool preferLiteralPatch) {
+    return BuildStartupRequirementPatchPlan(
+        binary,
+        decoder,
+        req,
+        candidateExample,
+        preferLiteralPatch ? StartupPatchStrategy::PatchValidExample
+                           : StartupPatchStrategy::SmartBypassGate);
 }
 
 } // namespace ds

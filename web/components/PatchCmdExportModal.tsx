@@ -10,12 +10,22 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { PatchExportBundle, UnpackedPatchRunResult } from '../types';
+import type {
+  BytePatchRecord,
+  PatchBundleExportOptions,
+  PatchExportBundle,
+  UnpackedPatchRunResult,
+} from '../types';
 
 interface PatchCmdExportModalProps {
   bundle: PatchExportBundle;
   patchedBinaryBytes: Uint8Array;
-  onTestUnpackedExecution: (usePackedOnlyFallback: boolean) => Promise<UnpackedPatchRunResult | null>;
+  patches: BytePatchRecord[];
+  onRebuildBundle: (options: PatchBundleExportOptions) => Promise<void>;
+  onTestUnpackedExecution: (
+    usePackedOnlyFallback: boolean,
+    options?: PatchBundleExportOptions
+  ) => Promise<UnpackedPatchRunResult | null>;
   onClose: () => void;
 }
 
@@ -39,13 +49,23 @@ function triggerBlobDownload(bytes: Uint8Array | string, fileName: string, mimeT
 export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
   bundle,
   patchedBinaryBytes,
+  patches,
+  onRebuildBundle,
   onTestUnpackedExecution,
   onClose,
 }) => {
+  const enabledPatches = patches.filter((p) => p.enabled);
   const [activeTab, setActiveTab] = useState<PreviewTab>('cmd');
   const [copied, setCopied] = useState(false);
   const [runResult, setRunResult] = useState<UnpackedPatchRunResult | null>(null);
   const [isExecuting, setIsExecuting] = useState(false);
+
+  const [selectedVas, setSelectedVas] = useState<number[]>(() =>
+    enabledPatches.map((p) => p.va)
+  );
+  const [settleDelayMs, setSettleDelayMs] = useState<number>(0);
+  const [timeoutMs, setTimeoutMs] = useState<number>(20000);
+  const [simulateAslr, setSimulateAslr] = useState<boolean>(true);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -55,16 +75,38 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
 
+  const currentOptions = (): PatchBundleExportOptions => ({
+    selectedPatchVas: selectedVas,
+    settleDelayMs,
+    timeoutMs,
+    simulatedLiveModuleBase: simulateAslr ? 0x7ff720000000 : undefined,
+  });
+
+  const handleOptionChange = async (
+    nextVas: number[],
+    nextSettle: number,
+    nextTimeout: number
+  ) => {
+    setSelectedVas(nextVas);
+    setSettleDelayMs(nextSettle);
+    setTimeoutMs(nextTimeout);
+    await onRebuildBundle({
+      selectedPatchVas: nextVas,
+      settleDelayMs: nextSettle,
+      timeoutMs: nextTimeout,
+    });
+  };
+
   const activeText =
     activeTab === 'cmd'
       ? bundle.batchScript
       : activeTab === 'manifest'
-        ? bundle.manifestJson
-        : activeTab === 'audit'
-          ? bundle.sampleAuditLog
-          : runResult
-            ? runResult.transcript.join('\n')
-            : 'Click "Run Patch on Real Normal .exe" above to verify the exported patch.cmd targets the real normal executable and skips unpacked analysis dumps.';
+      ? bundle.manifestJson
+      : activeTab === 'audit'
+      ? bundle.sampleAuditLog
+      : runResult
+      ? runResult.transcript.join('\n')
+      : 'Click "Run Patch on Real Normal .exe" above to verify instant 0ms ASLR-aware readiness and runtime RVA patching on the real executable.';
 
   const handleCopy = async () => {
     try {
@@ -79,7 +121,7 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
   const handleExecuteTest = async (testUnpackedOnlyGuard: boolean) => {
     setIsExecuting(true);
     try {
-      const res = await onTestUnpackedExecution(testUnpackedOnlyGuard);
+      const res = await onTestUnpackedExecution(testUnpackedOnlyGuard, currentOptions());
       setRunResult(res);
       setActiveTab('runner');
     } finally {
@@ -97,7 +139,7 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-[var(--ds-border)] bg-[var(--ds-panel)] shadow-2xl"
+        className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-[var(--ds-border)] bg-[var(--ds-panel)] shadow-2xl"
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-[var(--ds-border)] bg-[var(--ds-header)] px-4 py-3">
@@ -111,7 +153,7 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
                 Export &amp; Execute Patched Bundle ({bundle.scriptFileName})
               </h2>
               <p className="mt-0.5 text-xs text-[var(--ds-muted)]">
-                Targets real normal executable ({bundle.realNormalTargetFileName}) · SHA-256 verified · PE CheckSum repaired · Rollback safe
+                Targets real normal executable ({bundle.realNormalTargetFileName}) · Instant 0ms ASLR-aware readiness · SHA-256 verified · PE CheckSum repaired
               </p>
             </div>
           </div>
@@ -136,12 +178,22 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
             </div>
             <div className="truncate font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
               {bundle.isUnpackedApp
-                ? `Authored on ${bundle.analysisSourceFileName} · Launches real ${bundle.realNormalTargetFileName} untouched & patches RVAs after unpack (skips unpacked dump)`
-                : `Target: ${bundle.realNormalTargetFileName} · ${bundle.patchCount} active patch(es)`}
+                ? `Authored on ${bundle.analysisSourceFileName} · Polls live moduleBase+RVA at 8ms with 64KB-aligned ASLR pointer rebasing`
+                : `Target: ${bundle.realNormalTargetFileName} · ${bundle.patchCount} exported patch(es)`}
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] text-[var(--ds-muted)]">
+              <input
+                type="checkbox"
+                checked={simulateAslr}
+                onChange={(e) => setSimulateAslr(e.target.checked)}
+                className="rounded border-[var(--ds-border)]"
+              />
+              <span>Test ASLR (0x7ff720000000)</span>
+            </label>
+
             <button
               type="button"
               disabled={isExecuting}
@@ -166,6 +218,78 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
           </div>
         </div>
 
+        {/* Runtime Timing & Selective Patch Inclusion Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--ds-border)] bg-[var(--ds-panel)] px-4 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-1.5 text-[var(--ds-muted)]">
+              <span>Settle Delay (ms)</span>
+              <input
+                type="number"
+                min={0}
+                max={30000}
+                step={50}
+                value={settleDelayMs}
+                onChange={(e) =>
+                  void handleOptionChange(
+                    selectedVas,
+                    Math.max(0, Number(e.target.value) || 0),
+                    timeoutMs
+                  )
+                }
+                className="w-20 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-0.5 font-mono text-xs text-[var(--ds-text)] tabular-nums"
+              />
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-[var(--ds-muted)]">
+              <span>Unpack Timeout (ms)</span>
+              <input
+                type="number"
+                min={1000}
+                max={120000}
+                step={1000}
+                value={timeoutMs}
+                onChange={(e) =>
+                  void handleOptionChange(
+                    selectedVas,
+                    settleDelayMs,
+                    Math.max(1000, Number(e.target.value) || 20000)
+                  )
+                }
+                className="w-24 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-0.5 font-mono text-xs text-[var(--ds-text)] tabular-nums"
+              />
+            </label>
+          </div>
+
+          {enabledPatches.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+              <span className="font-sans text-[var(--ds-muted)]">Included patches:</span>
+              {enabledPatches.slice(0, 5).map((p) => {
+                const checked = selectedVas.includes(p.va);
+                return (
+                  <label
+                    key={p.va}
+                    className="inline-flex cursor-pointer items-center gap-1 text-[var(--ds-text)]"
+                    title={p.description}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                          ? [...selectedVas, p.va]
+                          : selectedVas.filter((v) => v !== p.va);
+                        void handleOptionChange(next, settleDelayMs, timeoutMs);
+                      }}
+                      className="rounded border-[var(--ds-border)]"
+                    />
+                    <span>0x{p.va.toString(16)}</span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         {/* Digest & Checksum Verification Strip */}
         <div className="grid grid-cols-1 divide-y divide-[var(--ds-border)] border-b border-[var(--ds-border)] bg-[var(--ds-panel)] font-mono text-xs tabular-nums sm:grid-cols-3 sm:divide-x sm:divide-y-0">
           <div className="px-4 py-2">
@@ -184,7 +308,7 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
             <div className="font-sans text-[11px] text-[var(--ds-muted)]">Repaired PE CheckSum · Patches</div>
             <div className="flex items-center justify-between text-[var(--ds-accent)]">
               <span>0x{bundle.patchedChecksum.toString(16).padStart(8, '0')}</span>
-              <span className="text-[var(--ds-text)]">{bundle.patchCount} active</span>
+              <span className="text-[var(--ds-text)]">{bundle.patchCount} exported</span>
             </div>
           </div>
         </div>
@@ -196,13 +320,13 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
               {runResult.ok
                 ? 'VERIFIED'
                 : runResult.resolutionMethod === 'refused_unpacked_only'
-                  ? 'GUARD BLOCKED UNPACKED DUMP'
-                  : 'FAILED'}{' '}
+                ? 'GUARD BLOCKED UNPACKED DUMP'
+                : 'FAILED'}{' '}
               · Target: <strong>{runResult.resolvedTargetFileName || bundle.realNormalTargetFileName}</strong> · Mode: {runResult.resolutionMethod} · Applied: {runResult.appliedPatchCount} patch(es)
             </div>
             <div className="text-[var(--ds-muted)]">
               {runResult.realExeUntouchedOnDisk
-                ? 'Real .exe untouched on disk (runtime RVA patch)'
+                ? 'Real .exe untouched on disk (ASLR runtime RVA patch)'
                 : `Output: ${runResult.outputFileName} · CheckSum 0x${runResult.repairedPeChecksum.toString(16).padStart(8, '0')}`}
             </div>
           </div>
@@ -308,9 +432,11 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ds-border)] bg-[var(--ds-header)] px-4 py-3">
           <div className="font-mono text-xs text-[var(--ds-muted)]">
             CLI flags: <code className="text-[var(--ds-text)]">--run</code> ·{' '}
-            <code className="text-[var(--ds-text)]">--verify</code> ·{' '}
-            <code className="text-[var(--ds-text)]">--dry-run</code> ·{' '}
+            <code className="text-[var(--ds-text)]">--list</code> ·{' '}
+            <code className="text-[var(--ds-text)]">--copy</code> ·{' '}
+            <code className="text-[var(--ds-text)]">--in-place</code> ·{' '}
             <code className="text-[var(--ds-text)]">--rollback</code> ·{' '}
+            <code className="text-[var(--ds-text)]">--verify</code> ·{' '}
             <code className="text-[var(--ds-text)]">--unpacked</code>
           </div>
 

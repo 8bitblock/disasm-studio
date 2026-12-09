@@ -230,9 +230,9 @@ function evalConditionCode(cc: string, regs: SnippetRegisterState): boolean {
 function updateFlagsSub(a: number, b: number, widthBits: 8 | 32 | 64, regs: SnippetRegisterState): number {
   const mask = widthBits === 8 ? 0xff : 0xffffffff;
   if (widthBits <= 32) {
-    const ua = a & mask;
-    const ub = b & mask;
-    const ures = (ua - ub) & mask;
+    const ua = (a & mask) >>> 0;
+    const ub = (b & mask) >>> 0;
+    const ures = ((ua - ub) & mask) >>> 0;
     const signBit = widthBits === 8 ? 0x80 : 0x80000000;
     regs.zf = ures === 0;
     regs.cf = ua < ub;
@@ -575,11 +575,20 @@ export function emulateBinarySnippet(
         res = (lhs.value | rhs.value) >>> 0;
         updateFlagsLogic(res, lhs.widthBits, regs);
       } else if (mnem === 'imul') {
-        res = Math.imul(lhs.value | 0, rhs.value | 0);
+        res = Math.imul(lhs.value | 0, rhs.value | 0) >>> 0;
         updateFlagsLogic(res, lhs.widthBits, regs);
       }
       const wNote = writeOperand(ops[0], res, nextSequentialRip, bw);
       memoryNote = wNote ?? rhs.memNote ?? lhs.memNote;
+      regs.rip = nextSequentialRip;
+    } else if (mnem === 'imul' && ops.length === 3) {
+      const dstAlias = REG_ALIAS[ops[0].toLowerCase()];
+      const bw: 1 | 2 | 4 | 8 = dstAlias && dstAlias.widthBits === 64 ? 8 : 4;
+      const src = readOperand(ops[1], nextSequentialRip, bw);
+      const imm = readOperand(ops[2], nextSequentialRip, bw);
+      const prod = Math.imul(src.value | 0, imm.value | 0) >>> 0;
+      updateFlagsLogic(prod, src.widthBits, regs);
+      memoryNote = writeOperand(ops[0], prod, nextSequentialRip, bw);
       regs.rip = nextSequentialRip;
     } else if ((mnem === 'inc' || mnem === 'dec' || mnem === 'neg' || mnem === 'not') && ops.length === 1) {
       const cur = readOperand(ops[0], nextSequentialRip, ptrWidth);

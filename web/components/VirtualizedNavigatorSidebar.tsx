@@ -11,6 +11,7 @@ interface VirtualizedNavigatorSidebarProps {
   selectedVa: number;
   entryPointVa: number;
   onJumpToVa: (va: number) => void;
+  onPatchStringVa?: (va: number) => void;
 }
 
 const ITEM_HEIGHT_PX = 28;
@@ -22,6 +23,7 @@ export const VirtualizedNavigatorSidebar: React.FC<VirtualizedNavigatorSidebarPr
   selectedVa,
   entryPointVa,
   onJumpToVa,
+  onPatchStringVa,
 }) => {
   const [section, setSection] = useState<SidebarSection>('functions');
   const [fnFilter, setFnFilter] = useState<FunctionFilterTab>('all');
@@ -249,22 +251,40 @@ export const VirtualizedNavigatorSidebar: React.FC<VirtualizedNavigatorSidebarPr
                 : filteredStrings.slice(startIndex, endIndex).map((str, idx) => {
                     const isSelected = str.va === selectedVa;
                     return (
-                      <button
+                      <div
                         key={`${str.va}-${idx}`}
-                        type="button"
-                        onClick={() => onJumpToVa(str.va)}
-                        title={`[${str.section}] 0x${str.va.toString(16)}: "${str.value}"`}
-                        className={`flex h-7 w-full items-center justify-between gap-2 border-b border-[var(--ds-border)]/40 px-2.5 text-left text-xs hover:bg-[var(--ds-bg2)] ${
+                        title={`[${str.section} · ${str.encoding}] 0x${str.va.toString(16)}: "${str.value}"`}
+                        className={`group flex h-7 w-full items-center justify-between gap-1.5 border-b border-[var(--ds-border)]/40 px-2.5 text-left text-xs hover:bg-[var(--ds-bg2)] ${
                           isSelected ? 'bg-[var(--ds-selection)]' : ''
                         }`}
                       >
-                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--ds-str)]">
+                        <button
+                          type="button"
+                          onClick={() => onJumpToVa(str.va)}
+                          className="min-w-0 flex-1 truncate text-left font-mono text-[11px] text-[var(--ds-str)]"
+                        >
                           &quot;{str.value}&quot;
-                        </span>
-                        <span className="shrink-0 font-mono text-[10px] text-[var(--ds-muted)] tabular-nums">
+                        </button>
+                        {onPatchStringVa && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPatchStringVa(str.va);
+                            }}
+                            className="hidden shrink-0 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1.5 py-0 font-mono text-[9px] font-semibold text-[var(--ds-warn)] hover:border-[var(--ds-warn)] group-hover:inline-block"
+                          >
+                            Patch
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onJumpToVa(str.va)}
+                          className="shrink-0 font-mono text-[10px] text-[var(--ds-muted)] tabular-nums"
+                        >
                           0x{str.va.toString(16)}
-                        </span>
-                      </button>
+                        </button>
+                      </div>
                     );
                   })}
             </div>

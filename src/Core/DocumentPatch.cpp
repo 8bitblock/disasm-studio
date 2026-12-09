@@ -237,6 +237,72 @@ PreparedDocumentPatch DocumentContext::preparePatchEdit(const DocumentEditTicket
                     state.hotPatchesCaptured = true;
                     state.change(state.hotPatches, edit.hotPatchChanges, state.hotPatches.size(), value.source);
                 }
+            } else if constexpr (std::is_same_v<T, ReplaceSpanDocumentPatch>) {
+                if (value.bytes.empty() || value.bytes.size() > kMaxPatchSetRecordBytes)
+                    fail("The replacement byte count is outside the patch limit.");
+                if (value.setId) (void)setIndex(value.setId);
+                if (state.pristine.empty()) {
+                    PjPatchSetPlan plan;
+                    std::vector<patched_image_detail::MappedPatchRecord> mapped;
+                    PatchSetImageResult check;
+                    if (!patched_image_detail::PreparePatchSetPristine(binary_, project_.patches,
+                            project_.patchSets, PatchSetImageSource::CurrentEnabledSets, plan, mapped, state.pristine, check))
+                        throw std::invalid_argument(imageError(check));
+                }
+                const uint64_t spanStart = value.address.value();
+                const uint64_t spanLen = value.bytes.size();
+                if (UINT64_MAX - spanStart < spanLen) fail("The replacement span overflows 64-bit VA bounds.");
+                const uint64_t spanEnd = spanStart + spanLen;
+
+                size_t available = 0;
+                const auto* bytesPtr = binary_.ptrFromVA(spanStart, available);
+                if (!bytesPtr || available < value.bytes.size())
+                    fail("The complete patch span is not file-backed.");
+                const auto offset = static_cast<size_t>(bytesPtr - binary_.bytes().data());
+
+                // Remove or split any existing patches in the same patch set that overlap [spanStart, spanEnd),
+                // such as earlier 1-byte hex edits inside a string literal ("OMG YOU FOUND ME" -> "OOOOOOOO").
+                std::vector<PjPatch> survivingTailPieces;
+                for (size_t i = state.patches.size(); i-- > 0;) {
+                    const auto& existing = state.patches[i];
+                    if (existing.patchSetId != value.setId || existing.bytes.empty()) continue;
+                    const uint64_t exStart = existing.address;
+                    const uint64_t exEnd = exStart + existing.bytes.size();
+                    if (exEnd <= spanStart || exStart >= spanEnd) continue;
+
+                    // Preserve any prefix before spanStart or suffix after spanEnd if partially overlapping.
+                    if (exStart < spanStart) {
+                        const size_t prefixLen = static_cast<size_t>(spanStart - exStart);
+                        PjPatch prefix{exStart,
+                            std::vector<uint8_t>(existing.orig.begin(), existing.orig.begin() + prefixLen),
+                            std::vector<uint8_t>(existing.bytes.begin(), existing.bytes.begin() + prefixLen),
+                            existing.patchSetId};
+                        survivingTailPieces.push_back(std::move(prefix));
+                    }
+                    if (exEnd > spanEnd) {
+                        const size_t suffixOff = static_cast<size_t>(spanEnd - exStart);
+                        PjPatch suffix{spanEnd,
+                            std::vector<uint8_t>(existing.orig.begin() + suffixOff, existing.orig.end()),
+                            std::vector<uint8_t>(existing.bytes.begin() + suffixOff, existing.bytes.end()),
+                            existing.patchSetId};
+                        survivingTailPieces.push_back(std::move(suffix));
+                    }
+                    state.change(state.patches, edit.patchChanges, i, std::optional<PjPatch>{}, true);
+                }
+                for (auto it = survivingTailPieces.rbegin(); it != survivingTailPieces.rend(); ++it) {
+                    if (it->orig != it->bytes) {
+                        state.change(state.patches, edit.patchChanges, state.patches.size(), std::optional<PjPatch>{std::move(*it)});
+                    }
+                }
+
+                PjPatch spanPatch{spanStart, {}, value.bytes, value.setId};
+                spanPatch.orig.assign(state.pristine.begin() + offset, state.pristine.begin() + offset + value.bytes.size());
+                // Only record a patch row if at least one byte differs from pristine; if the user restored
+                // the exact pristine string, the overlapping patches were cleanly reverted above!
+                if (spanPatch.orig != spanPatch.bytes) {
+                    state.change(state.patches, edit.patchChanges, state.patches.size(), std::optional<PjPatch>{std::move(spanPatch)});
+                }
+                state.potentialImageChange = true;
             }
         }, command);
         // Composition reconstructs its own pristine image; release the capture

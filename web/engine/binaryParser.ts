@@ -8,8 +8,10 @@ import type {
   BinarySection,
   ExtractedString,
   PackerTriage,
+  PrerequisiteHashAlgorithm,
   PrerequisitePatchOption,
   StartupPrerequisite,
+  StartupPrerequisiteEvaluation,
 } from '../types';
 import { computePeFileChecksum, fnv1a64Hex, sha256Hex } from './patchCmdExport';
 
@@ -371,26 +373,364 @@ function measureStringSlotCapacity(bytes: Uint8Array, fileOffset: number, curren
   return Math.max(currentText.length, padEnd - fileOffset);
 }
 
+export function PrerequisiteHashAlgorithmLabel(algo: PrerequisiteHashAlgorithm): string {
+  switch (algo) {
+    case 'fnv1a32':
+      return 'FNV-1a 32-bit';
+    case 'crc32':
+      return 'CRC32 (IEEE 802.3)';
+    case 'djb2':
+      return 'DJB2 32-bit';
+    case 'add_sum':
+      return 'Additive Byte Sum';
+    case 'xor_sum':
+      return 'XOR Byte Checksum';
+  }
+}
+
+export function computePrerequisiteHashUint32(
+  algo: PrerequisiteHashAlgorithm,
+  text: string
+): number {
+  const bytes = new TextEncoder().encode(text);
+  if (algo === 'fnv1a32') {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i++) {
+      h ^= bytes[i];
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h >>> 0;
+  }
+  if (algo === 'djb2') {
+    let h = 5381;
+    for (let i = 0; i < bytes.length; i++) {
+      h = (Math.imul(h, 33) + bytes[i]) >>> 0;
+    }
+    return h >>> 0;
+  }
+  if (algo === 'crc32') {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      crc ^= bytes[i];
+      for (let bit = 0; bit < 8; bit++) {
+        crc = (crc & 1) !== 0 ? ((crc >>> 1) ^ 0xedb88320) >>> 0 : crc >>> 1;
+      }
+    }
+    return (~crc) >>> 0;
+  }
+  if (algo === 'add_sum') {
+    let sum = 0;
+    for (let i = 0; i < bytes.length; i++) sum = (sum + bytes[i]) >>> 0;
+    return sum >>> 0;
+  }
+  let x = 0;
+  for (let i = 0; i < bytes.length; i++) x = (x ^ bytes[i]) >>> 0;
+  return x >>> 0;
+}
+
+export function computePrerequisiteHashHex(
+  algo: PrerequisiteHashAlgorithm,
+  text: string
+): string {
+  return `0x${computePrerequisiteHashUint32(algo, text).toString(16).padStart(8, '0')}`;
+}
+
+export function evaluatePrerequisiteCandidate(
+  req: StartupPrerequisite,
+  rawInput: string
+): StartupPrerequisiteEvaluation {
+  const input = rawInput.trim();
+  const charCount = input.length;
+  const computedHashHex = req.hashAlgorithm
+    ? computePrerequisiteHashHex(req.hashAlgorithm, input)
+    : undefined;
+
+  if (req.status === 'BypassedByPatch') {
+    return {
+      passed: true,
+      bypassed: true,
+      headline: 'Bypassed by Patch',
+      detail: 'Active byte patch bypasses this prerequisite gate — input is no longer checked.',
+      charCount,
+      computedHashHex,
+      expectedHashHex: req.expectedHashHex,
+    };
+  }
+
+  if (req.status === 'PatchedWithExample' && (!input || input === (req.appliedExampleValue ?? req.exampleValid))) {
+    return {
+      passed: true,
+      bypassed: false,
+      headline: 'Satisfied by Patched Literal',
+      detail: `Binary data slot is patched with "${req.appliedExampleValue ?? req.exampleValid}".`,
+      charCount,
+      computedHashHex,
+      expectedHashHex: req.expectedHashHex,
+    };
+  }
+
+  if (charCount === 0) {
+    return {
+      passed: false,
+      bypassed: false,
+      headline: 'Empty Input Rejected',
+      detail: `Requires a non-empty value${req.parameterReg ? ` in ${req.parameterReg.toUpperCase()}` : ''}.`,
+      charCount,
+      computedHashHex,
+      expectedHashHex: req.expectedHashHex,
+    };
+  }
+
+  if (req.exactLength !== undefined && charCount !== req.exactLength) {
+    return {
+      passed: false,
+      bypassed: false,
+      headline: 'Exact Length Mismatch',
+      detail: `Entered ${charCount} chars, but check requires exact length == ${req.exactLength} characters.`,
+      charCount,
+      computedHashHex,
+      expectedHashHex: req.expectedHashHex,
+    };
+  }
+
+  if (req.minLength !== undefined && charCount < req.minLength) {
+    return {
+      passed: false,
+      bypassed: false,
+      headline: 'Too Short (Length Check Failed)',
+      detail: `Entered ${charCount} chars, needs at least ${req.minLength} characters (+${req.minLength - charCount} more).`,
+      charCount,
+      computedHashHex,
+      expectedHashHex: req.expectedHashHex,
+    };
+  }
+
+  if (req.kind === 'login_date' && !/^\d{4}-\d{2}-\d{2}$/.test(input)) {
+    return {
+      passed: false,
+      bypassed: false,
+      headline: 'Date Format Mismatch',
+      detail: 'Must match 10-character ISO date YYYY-MM-DD (digits with hyphens at positions #5 and #8).',
+      charCount,
+      computedHashHex,
+      expectedHashHex: req.expectedHashHex,
+    };
+  }
+
+  if (req.requiredPrefix && !input.startsWith(req.requiredPrefix)) {
+    return {
+      passed: false,
+      bypassed: false,
+      headline: 'Prefix Check Failed',
+      detail: `Input must start with "${req.requiredPrefix}".`,
+      charCount,
+      computedHashHex,
+      expectedHashHex: req.expectedHashHex,
+    };
+  }
+
+  if (req.hashAlgorithm && req.expectedHashHex && computedHashHex) {
+    if (computedHashHex.toLowerCase() !== req.expectedHashHex.toLowerCase()) {
+      const algoLabel = PrerequisiteHashAlgorithmLabel(req.hashAlgorithm);
+      return {
+        passed: false,
+        bypassed: false,
+        headline: `${algoLabel} Mismatch`,
+        detail: `${algoLabel} of "${input}" is ${computedHashHex}, but binary compares against ${req.expectedHashHex}.`,
+        charCount,
+        computedHashHex,
+        expectedHashHex: req.expectedHashHex,
+      };
+    }
+  }
+
+  if (req.kind === 'config_file' && !(/[./\\]/.test(input) || input === req.exampleValid)) {
+    return {
+      passed: false,
+      bypassed: false,
+      headline: 'Invalid File Path',
+      detail: `Expected a valid relative or absolute config file path (e.g. ${req.exampleValid}).`,
+      charCount,
+      computedHashHex,
+      expectedHashHex: req.expectedHashHex,
+    };
+  }
+
+  const hashSuffix =
+    req.hashAlgorithm && computedHashHex
+      ? ` (${PrerequisiteHashAlgorithmLabel(req.hashAlgorithm)} ${computedHashHex} matches)`
+      : '';
+  return {
+    passed: true,
+    bypassed: false,
+    headline: 'Passes All Checks',
+    detail: `Satisfies ${req.categoryLabel.toLowerCase()} (${charCount} chars)${hashSuffix}.`,
+    charCount,
+    computedHashHex,
+    expectedHashHex: req.expectedHashHex,
+  };
+}
+
+function inspectBranchPolarity(
+  bytes: Uint8Array,
+  branchOff: number,
+  branchSize: number
+): 'jumps_to_reject' | 'jumps_to_accept' {
+  // Check if fallthrough immediately sets eax = 0 (`31 c0` or `b8 00 00 00 00`) and returns (`c3`)
+  const fallOff = branchOff + branchSize;
+  const lookLimit = Math.min(bytes.length, fallOff + 10);
+  let sawZeroEax = false;
+  for (let p = fallOff; p + 1 < lookLimit; p++) {
+    if (bytes[p] === 0x31 && bytes[p + 1] === 0xc0) sawZeroEax = true;
+    if (
+      p + 4 < lookLimit &&
+      bytes[p] === 0xb8 &&
+      bytes[p + 1] === 0 &&
+      bytes[p + 2] === 0 &&
+      bytes[p + 3] === 0 &&
+      bytes[p + 4] === 0
+    ) {
+      sawZeroEax = true;
+    }
+    if (sawZeroEax && bytes[p] === 0xc3) {
+      return 'jumps_to_accept';
+    }
+  }
+  return 'jumps_to_reject';
+}
+
+interface ScannedFunctionChecks {
+  fn: BinaryFunction;
+  hasLengthLoop: boolean;
+  minLength?: number;
+  exactLength?: number;
+  lenBranch?: { branchVa: number; branchOff: number; branchSize: number };
+  hashAlgorithm?: PrerequisiteHashAlgorithm;
+  expectedHashHex?: string;
+  hashBranch?: { branchVa: number; branchOff: number; branchSize: number };
+}
+
+function scanFunctionForLengthAndHashChecks(
+  bytes: Uint8Array,
+  sections: BinarySection[],
+  fn: BinaryFunction
+): ScannedFunctionChecks | null {
+  const startOff = vaToFileOffset(sections, fn.va);
+  if (startOff < 0) return null;
+  const maxScan = Math.min(fn.size > 0 ? fn.size : 96, 320, bytes.length - startOff);
+  if (maxScan < 12) return null;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  let hashAlgorithm: PrerequisiteHashAlgorithm | undefined;
+  let expectedHashHex: string | undefined;
+  let hashBranch: { branchVa: number; branchOff: number; branchSize: number } | undefined;
+  let hasLengthLoop = false;
+  let minLength: number | undefined;
+  let exactLength: number | undefined;
+  let lenBranch: { branchVa: number; branchOff: number; branchSize: number } | undefined;
+
+  for (let i = 0; i + 4 <= maxScan; i++) {
+    const u32 = dv.getUint32(startOff + i, true);
+    if (u32 === 0x811c9dc5 || u32 === 0x01000193) {
+      hashAlgorithm = 'fnv1a32';
+    } else if (u32 === 0xedb88320) {
+      hashAlgorithm = 'crc32';
+    } else if (u32 === 5381 && !hashAlgorithm) {
+      hashAlgorithm = 'djb2';
+    }
+  }
+
+  for (let i = 0; i + 3 <= maxScan; i++) {
+    const b0 = bytes[startOff + i];
+    const b1 = bytes[startOff + i + 1];
+    const b2 = bytes[startOff + i + 2];
+    // movzx reg, byte ptr [...] (`0f b6 ...` or `4x 0f b6 ...`) inside backward loop -> length/hash scan loop
+    if ((b0 === 0x0f && b1 === 0xb6) || (b0 >= 0x40 && b0 <= 0x4f && b1 === 0x0f && b2 === 0xb6)) {
+      hasLengthLoop = true;
+    }
+
+    // cmp r8d..r15d, imm8 (`41 83 f8..ff imm8`) or cmp eax..edi, imm8 (`83 f8..ff imm8`)
+    const isRexCmpImm8 =
+      b0 === 0x41 && b1 === 0x83 && b2 >= 0xf8 && b2 <= 0xff && i + 6 <= maxScan;
+    const isStdCmpImm8 = b0 === 0x83 && b1 >= 0xf8 && b1 <= 0xff && i + 5 <= maxScan;
+    if (isRexCmpImm8 || isStdCmpImm8) {
+      const imm = bytes[startOff + i + (isRexCmpImm8 ? 3 : 2)];
+      const jccOff = i + (isRexCmpImm8 ? 4 : 3);
+      const jcc = bytes[startOff + jccOff];
+      if (imm >= 2 && imm <= 64 && jcc >= 0x70 && jcc <= 0x7f) {
+        if (jcc === 0x72 || jcc === 0x7c || jcc === 0x76 || jcc === 0x7e) {
+          const needed = jcc === 0x76 || jcc === 0x7e ? imm + 1 : imm;
+          minLength = Math.max(minLength ?? 0, needed);
+          lenBranch = {
+            branchVa: fn.va + jccOff,
+            branchOff: startOff + jccOff,
+            branchSize: 2,
+          };
+        } else if (jcc === 0x75 || jcc === 0x74) {
+          exactLength = imm;
+          lenBranch = {
+            branchVa: fn.va + jccOff,
+            branchOff: startOff + jccOff,
+            branchSize: 2,
+          };
+        }
+      }
+    }
+
+    // cmp eax, imm32 (`3d imm32`) followed by `74/75 rel8`
+    if (b0 === 0x3d && i + 7 <= maxScan) {
+      const imm32 = dv.getUint32(startOff + i + 1, true);
+      const jcc = bytes[startOff + i + 5];
+      if (imm32 > 0xffff && (jcc === 0x74 || jcc === 0x75)) {
+        expectedHashHex = `0x${imm32.toString(16).padStart(8, '0')}`;
+        hashBranch = {
+          branchVa: fn.va + i + 5,
+          branchOff: startOff + i + 5,
+          branchSize: 2,
+        };
+      }
+    }
+  }
+
+  if (!hashAlgorithm && !minLength && !exactLength) return null;
+  return {
+    fn,
+    hasLengthLoop,
+    minLength,
+    exactLength,
+    lenBranch,
+    hashAlgorithm,
+    expectedHashHex,
+    hashBranch,
+  };
+}
+
 function locateGateBranchInFunction(
   bytes: Uint8Array,
   sections: BinarySection[],
   fnVa: number,
   fnSize: number
-): { branchVa: number; branchOff: number; branchSize: number } | null {
+): {
+  branchVa: number;
+  branchOff: number;
+  branchSize: number;
+  polarity: 'jumps_to_reject' | 'jumps_to_accept';
+} | null {
   const startOff = vaToFileOffset(sections, fnVa);
   if (startOff < 0) return null;
-  const maxScan = Math.min(Math.max(fnSize, 96), 256, bytes.length - startOff);
+  const maxScan = Math.min(fnSize > 0 ? fnSize : 96, 256, bytes.length - startOff);
   for (let i = 0; i + 2 <= maxScan; i++) {
     const b0 = bytes[startOff + i];
-    const b1 = bytes[startOff + i + 1];
     // cmp/test followed by short jcc (0x74/0x75/0x7c/0x7d/0x7e/0x7f)
     if ((b0 === 0x85 || b0 === 0x39 || b0 === 0x3b) && i + 4 <= maxScan) {
       const jcc = bytes[startOff + i + 2];
       if (jcc >= 0x70 && jcc <= 0x7f) {
+        const branchOff = startOff + i + 2;
         return {
           branchVa: fnVa + i + 2,
-          branchOff: startOff + i + 2,
+          branchOff,
           branchSize: 2,
+          polarity: inspectBranchPolarity(bytes, branchOff, 2),
         };
       }
     }
@@ -399,10 +739,12 @@ function locateGateBranchInFunction(
       for (let len = 3; len <= 5; len++) {
         const jcc = bytes[startOff + i + len];
         if (jcc >= 0x70 && jcc <= 0x7f) {
+          const branchOff = startOff + i + len;
           return {
             branchVa: fnVa + i + len,
-            branchOff: startOff + i + len,
+            branchOff,
             branchSize: 2,
+            polarity: inspectBranchPolarity(bytes, branchOff, 2),
           };
         }
       }
@@ -411,10 +753,22 @@ function locateGateBranchInFunction(
   for (let i = 0; i + 2 <= maxScan; i++) {
     const b0 = bytes[startOff + i];
     if (b0 >= 0x70 && b0 <= 0x7f) {
-      return { branchVa: fnVa + i, branchOff: startOff + i, branchSize: 2 };
+      const branchOff = startOff + i;
+      return {
+        branchVa: fnVa + i,
+        branchOff,
+        branchSize: 2,
+        polarity: inspectBranchPolarity(bytes, branchOff, 2),
+      };
     }
     if (b0 === 0x0f && i + 6 <= maxScan && bytes[startOff + i + 1] >= 0x80 && bytes[startOff + i + 1] <= 0x8f) {
-      return { branchVa: fnVa + i, branchOff: startOff + i, branchSize: 6 };
+      const branchOff = startOff + i;
+      return {
+        branchVa: fnVa + i,
+        branchOff,
+        branchSize: 6,
+        polarity: inspectBranchPolarity(bytes, branchOff, 6),
+      };
     }
   }
   return null;
@@ -425,10 +779,13 @@ function buildPrereqPatchOptions(
   sections: BinarySection[],
   fnVa: number,
   fnSize: number,
-  matchedString: ExtractedString | undefined
+  entryPointVa: number,
+  matchedString: ExtractedString | undefined,
+  explicitBranch?: { branchVa: number; branchOff: number; branchSize: number }
 ): {
   gateBranchVa?: number;
   gateBranchSize?: number;
+  gatePolarity?: 'jumps_to_reject' | 'jumps_to_accept';
   stringLiteralVa?: number;
   stringLiteralCapacity?: number;
   patchOptions: PrerequisitePatchOption[];
@@ -444,50 +801,76 @@ function buildPrereqPatchOptions(
       stringLiteralCapacity = cap;
       patchOptions.push({
         mode: 'apply_example_data',
-        label: 'Patch Literal with Example',
+        label: 'Patch with Example',
         targetVa: matchedString.va,
         fileOffset: matchedString.fileOffset,
         byteCapacity: cap,
-        summary: `Writes candidate example into ${matchedString.section} @ 0x${matchedString.va.toString(16)} (${cap}B NUL-padded slot)`,
+        summary: `Writes a valid example (0x00-padded) into ${matchedString.section} @ 0x${matchedString.va.toString(16)} (${cap - 1} chars max) so the check succeeds naturally.`,
       });
     }
   }
 
-  const branch = locateGateBranchInFunction(bytes, sections, fnVa, fnSize);
+  const branch = explicitBranch
+    ? {
+        ...explicitBranch,
+        polarity: inspectBranchPolarity(bytes, explicitBranch.branchOff, explicitBranch.branchSize),
+      }
+    : locateGateBranchInFunction(bytes, sections, fnVa, fnSize);
+
   if (branch) {
-    patchOptions.push({
-      mode: 'bypass_gate_nop',
-      label: 'Bypass Gate (NOP)',
-      targetVa: branch.branchVa,
-      fileOffset: branch.branchOff,
-      byteCapacity: branch.branchSize,
-      summary: `Replaces ${branch.branchSize}B conditional gate at 0x${branch.branchVa.toString(16)} with NOPs`,
-    });
-    patchOptions.push({
-      mode: 'force_gate_pass',
-      label: 'Invert / Force Pass',
-      targetVa: branch.branchVa,
-      fileOffset: branch.branchOff,
-      byteCapacity: branch.branchSize,
-      summary: `Inverts conditional gate predicate at 0x${branch.branchVa.toString(16)} so check succeeds`,
-    });
-  } else {
-    const fnOff = vaToFileOffset(sections, fnVa);
-    if (fnOff >= 0) {
+    if (branch.polarity === 'jumps_to_reject') {
+      patchOptions.push({
+        mode: 'bypass_gate_nop',
+        label: 'Bypass Gate (NOP)',
+        targetVa: branch.branchVa,
+        fileOffset: branch.branchOff,
+        byteCapacity: branch.branchSize,
+        summary: `Replaces the ${branch.branchSize}-byte failure jump at 0x${branch.branchVa.toString(16)} with NOPs so execution falls straight through to the passing path without needing this prerequisite.`,
+      });
       patchOptions.push({
         mode: 'force_gate_pass',
-        label: 'Force Return 1',
-        targetVa: fnVa,
-        fileOffset: fnOff,
-        byteCapacity: Math.min(6, Math.max(1, bytes.length - fnOff)),
-        summary: `Patches function entry 0x${fnVa.toString(16)} with mov eax, 1; ret (B8 01 00 00 00 C3)`,
+        label: 'Invert Gate Branch',
+        targetVa: branch.branchVa,
+        fileOffset: branch.branchOff,
+        byteCapacity: branch.branchSize,
+        summary: `Flips the conditional jump condition at 0x${branch.branchVa.toString(16)} (reversing pass/fail branch behavior).`,
+      });
+    } else {
+      patchOptions.push({
+        mode: 'force_gate_pass',
+        label: 'Force Always-Pass Jump',
+        targetVa: branch.branchVa,
+        fileOffset: branch.branchOff,
+        byteCapacity: branch.branchSize,
+        summary: `Rewrites the conditional pass jump at 0x${branch.branchVa.toString(16)} into an unconditional JMP so execution always skips the failure return without needing this prerequisite.`,
+      });
+      patchOptions.push({
+        mode: 'bypass_gate_nop',
+        label: 'NOP Gate Branch',
+        targetVa: branch.branchVa,
+        fileOffset: branch.branchOff,
+        byteCapacity: branch.branchSize,
+        summary: `Replaces ${branch.branchSize}B conditional branch at 0x${branch.branchVa.toString(16)} with NOPs.`,
       });
     }
+  }
+
+  const fnOff = vaToFileOffset(sections, fnVa);
+  if (fnOff >= 0 && fnOff + 6 <= bytes.length && (fnVa !== entryPointVa || !branch)) {
+    patchOptions.push({
+      mode: 'force_fn_return_1',
+      label: 'Force Function Return 1',
+      targetVa: fnVa,
+      fileOffset: fnOff,
+      byteCapacity: 6,
+      summary: `Patches validator function entry 0x${fnVa.toString(16)} with mov eax, 1; ret (B8 01 00 00 00 C3) so every caller receives success without running the check.`,
+    });
   }
 
   return {
     gateBranchVa: branch?.branchVa,
     gateBranchSize: branch?.branchSize,
+    gatePolarity: branch?.polarity,
     stringLiteralVa,
     stringLiteralCapacity,
     patchOptions,
@@ -505,83 +888,225 @@ function discoverStartupPrerequisites(
   const lowerStrings = strings.map((s) => s.value.toLowerCase());
   const firstFn = functions[0];
   const verifyFn =
-    functions.find((f) => f.name.includes('verify') || f.name.includes('gate') || f.name.includes('auth')) ??
+    functions.find((f) => f.name.includes('verify_session') || f.name.includes('gate') || f.name.includes('auth')) ??
     functions[1] ??
     firstFn;
 
+  // 1. Login / Operator Identifier Check
   if (lowerStrings.some((s) => s.includes('login') || s.includes('operator') || s.includes('user'))) {
     const fn = functions.find((f) => f.name.includes('login') || f.name.includes('user')) ?? firstFn;
     const strHit =
       strings.find((s) => s.value === 'operator_alice') ??
       strings.find((s) => /operator|login|user/i.test(s.value) && s.value.length <= 48);
     const fnVa = fn?.va ?? entryPointVa;
-    const built = buildPrereqPatchOptions(bytes, sections, fnVa, fn?.size ?? 96, strHit);
+    const built = buildPrereqPatchOptions(bytes, sections, fnVa, fn?.size ?? 96, entryPointVa, strHit);
     reqs.push({
       id: 'login_name',
-      label: 'Login Operator Name',
+      label: 'Operator / Username Check',
       kind: 'login_name',
+      categoryLabel: 'Identifier & Length Check',
+      whatItDoes: `Checks that the caller passes a non-empty operator username string in RCX (at least 3 characters) before calling the session gate from ${fn?.name ?? 'entry'}.`,
+      ruleSteps: [
+        'Pointer check: RCX must be non-null and point to readable ASCII characters.',
+        'Length check: username must contain at least 3 characters before the NUL terminator.',
+      ],
+      onPassSummary: 'Continues past the startup gate at 0x' + (built.gateBranchVa ?? fnVa).toString(16) + ' to authorize the session.',
+      onFailSummary: 'Takes the denied branch ("Access denied") and exits with status 1.',
       gateVa: fnVa,
       ...built,
       functionName: fn?.name ?? 'entry',
       parameterReg: 'rcx',
       ruleSummary: 'Non-empty ASCII identifier with length >= 3 characters (RCX != NULL, strlen >= 3)',
+      minLength: 3,
       exampleValid: strHit && strHit.value.length <= 32 ? strHit.value : 'operator_alice',
       status: 'Enforced',
     });
   }
 
+  // 2. Instruction-decoded Input Length & Hash/Checksum Checks across discovered functions
+  for (const fn of functions) {
+    const scanned = scanFunctionForLengthAndHashChecks(bytes, sections, fn);
+    if (!scanned) continue;
+
+    // Resolve matching preimage from extracted binary strings when expected hash is present
+    let matchedHashPreimage: ExtractedString | undefined;
+    if (scanned.hashAlgorithm && scanned.expectedHashHex) {
+      matchedHashPreimage = strings.find(
+        (s) =>
+          s.value.length > 0 &&
+          s.value.length <= 64 &&
+          computePrerequisiteHashHex(scanned.hashAlgorithm!, s.value).toLowerCase() ===
+            scanned.expectedHashHex!.toLowerCase()
+      );
+    }
+
+    if (scanned.minLength !== undefined || scanned.exactLength !== undefined) {
+      const lenReq = scanned.exactLength ?? scanned.minLength ?? 8;
+      const lenDesc =
+        scanned.exactLength !== undefined
+          ? `exact length == ${scanned.exactLength} characters`
+          : `minimum length >= ${lenReq} characters`;
+      const exampleStr =
+        matchedHashPreimage?.value && matchedHashPreimage.value.length >= lenReq
+          ? matchedHashPreimage.value
+          : 'DS-2026-PRO-OK'.slice(0, Math.max(lenReq, 14));
+      const builtLen = buildPrereqPatchOptions(
+        bytes,
+        sections,
+        fn.va,
+        fn.size,
+        entryPointVa,
+        undefined,
+        scanned.lenBranch
+      );
+      reqs.push({
+        id: `input_length_${fn.va.toString(16)}`,
+        label: `Token Input Length Check (${scanned.exactLength !== undefined ? `== ${lenReq}` : `>= ${lenReq}`} chars)`,
+        kind: 'input_length',
+        categoryLabel: 'Input Length Check',
+        whatItDoes: `Counts characters in the input string (RCX) up to the NUL byte and verifies ${lenDesc} before running hash comparison in ${fn.name}.`,
+        ruleSteps: [
+          'Null guard: rejects NULL pointer in RCX immediately.',
+          `Character counter loop increments R8D until byte 0x00 and checks R8D ${scanned.exactLength !== undefined ? '==' : '>='} ${lenReq}.`,
+        ],
+        onPassSummary: `Proceeds to hash verification when input has ${scanned.exactLength !== undefined ? 'exactly' : 'at least'} ${lenReq} characters.`,
+        onFailSummary: `Jumps at 0x${(builtLen.gateBranchVa ?? fn.va).toString(16)} to return EAX = 0 (rejected as too short).`,
+        gateVa: fn.va,
+        ...builtLen,
+        functionName: fn.name,
+        parameterReg: 'rcx',
+        ruleSummary: `Input string in RCX must have ${lenDesc}`,
+        minLength: scanned.minLength,
+        exactLength: scanned.exactLength,
+        exampleValid: exampleStr,
+        status: 'Enforced',
+      });
+    }
+
+    if (scanned.hashAlgorithm) {
+      const algoLabel = PrerequisiteHashAlgorithmLabel(scanned.hashAlgorithm);
+      const targetHex = scanned.expectedHashHex ?? '0x00000000';
+      const preimageExample = matchedHashPreimage?.value ?? 'DS-2026-PRO-OK';
+      const builtHash = buildPrereqPatchOptions(
+        bytes,
+        sections,
+        fn.va,
+        fn.size,
+        entryPointVa,
+        matchedHashPreimage,
+        scanned.hashBranch
+      );
+      reqs.push({
+        id: `hash_check_${fn.va.toString(16)}`,
+        label: `${algoLabel} Hash Verification`,
+        kind: 'hash_checksum',
+        categoryLabel: `${algoLabel} Hash Check`,
+        whatItDoes: `Computes a rolling ${algoLabel} digest over the input bytes in RCX and checks whether the resulting 32-bit hash equals ${targetHex} in ${fn.name}.`,
+        ruleSteps: [
+          scanned.hashAlgorithm === 'fnv1a32'
+            ? 'Seeds EAX = 0x811c9dc5 (FNV offset basis), then for each byte: EAX = (EAX ^ byte) * 0x01000193.'
+            : `Computes rolling ${algoLabel} accumulator across every non-null byte of RCX.`,
+          `Final digest comparison: EAX must equal ${targetHex}${matchedHashPreimage ? ` (matches known string "${matchedHashPreimage.value}")` : ''}.`,
+        ],
+        onPassSummary: 'Returns EAX = 1 (hash verified).',
+        onFailSummary: `Branches to failure return (EAX = 0) at 0x${(builtHash.gateBranchVa ?? fn.va).toString(16)} on hash mismatch.`,
+        gateVa: fn.va,
+        ...builtHash,
+        functionName: fn.name,
+        parameterReg: 'rcx',
+        ruleSummary: `${algoLabel} digest of input in RCX must equal ${targetHex}`,
+        minLength: scanned.minLength,
+        exactLength: scanned.exactLength,
+        hashAlgorithm: scanned.hashAlgorithm,
+        expectedHashHex: scanned.expectedHashHex,
+        exampleValid: preimageExample,
+        status: 'Enforced',
+      });
+    }
+  }
+
+  // 3. Date Format & Delimiter Check
   if (lowerStrings.some((s) => s.includes('yyyy-mm-dd') || s.includes('2026-') || s.includes('date'))) {
     const fn = verifyFn ?? firstFn;
     const strHit =
       strings.find((s) => /^\d{4}-\d{2}-\d{2}$/.test(s.value)) ??
       strings.find((s) => s.value.toLowerCase().includes('2026-'));
     const fnVa = fn?.va ?? entryPointVa;
-    const built = buildPrereqPatchOptions(bytes, sections, fnVa, fn?.size ?? 96, strHit);
+    const built = buildPrereqPatchOptions(bytes, sections, fnVa, fn?.size ?? 96, entryPointVa, strHit);
     reqs.push({
       id: 'login_date',
-      label: 'Session ISO Date',
+      label: 'Session ISO Date & Clock Gate',
       kind: 'login_date',
+      categoryLabel: 'Date Format & Clock Check',
+      whatItDoes: `Loads a 10-character ISO-8601 date (R8) and queries GetLocalTime in ${fn?.name ?? 'verify_session_gate'} to verify the session date window.`,
+      ruleSteps: [
+        'Format check: 10-character YYYY-MM-DD date string with "-" delimiters at positions #5 and #8.',
+        'System clock gate: calls KERNEL32!GetLocalTime and verifies the returned SYSTEMTIME struct is non-zero.',
+      ],
+      onPassSummary: 'Jumps to ok_gate, records session grant, and returns EAX = 1.',
+      onFailSummary: 'Falls into early guard return (EAX = 0), blocking session startup.',
       gateVa: fnVa,
       ...built,
       functionName: fn?.name ?? 'entry',
       parameterReg: 'r8',
       ruleSummary: '10-byte ISO-8601 date string matching YYYY-MM-DD hyphen delimiters at offsets +4 and +7',
+      exactLength: 10,
       exampleValid: strHit && /^\d{4}-\d{2}-\d{2}$/.test(strHit.value) ? strHit.value : '2026-12-08',
       status: 'Enforced',
     });
   }
 
+  // 4. License / Token Prefix Format Check
   if (lowerStrings.some((s) => s.includes('ds-2026') || s.includes('license') || s.includes('serial') || s.includes('key'))) {
     const fn = verifyFn ?? firstFn;
     const strHit =
       strings.find((s) => s.value.startsWith('DS-2026')) ??
       strings.find((s) => /license|serial|token/i.test(s.value) && s.value.length <= 48);
     const fnVa = fn?.va ?? entryPointVa;
-    const built = buildPrereqPatchOptions(bytes, sections, fnVa, fn?.size ?? 96, strHit);
+    const built = buildPrereqPatchOptions(bytes, sections, fnVa, fn?.size ?? 96, entryPointVa, strHit);
     reqs.push({
       id: 'license_key',
-      label: 'Authorization Token',
+      label: 'Authorization Token Prefix Check',
       kind: 'license_key',
+      categoryLabel: 'Token Prefix & Format Check',
+      whatItDoes: `Checks that the authorization token passed in RDX starts with the product prefix "DS-2026-" (at least 10 characters) inside ${fn?.name ?? 'verify_session_gate'}.`,
+      ruleSteps: [
+        'Prefix check: leading characters must start with "DS-2026-".',
+        'Length check: token must be at least 10 characters long and fit inside the 15-byte literal slot if patched in-place.',
+      ],
+      onPassSummary: 'Accepts the license token and allows verify_session_gate to return 1.',
+      onFailSummary: 'Rejects authorization and triggers the invalid session token message.',
       gateVa: fnVa,
       ...built,
       functionName: fn?.name ?? 'entry',
       parameterReg: 'rdx',
       ruleSummary: 'Structured token prefix DS-2026-* verified before granting session portal access',
+      minLength: 10,
+      requiredPrefix: 'DS-2026-',
       exampleValid: strHit && strHit.value.startsWith('DS-') ? strHit.value : 'DS-2026-PRO-OK',
       status: 'Enforced',
     });
   }
 
+  // 5. Local Configuration File Existence Check
   if (lowerStrings.some((s) => s.includes('.json') || s.includes('.conf') || s.includes('config\\') || s.includes('config/'))) {
     const strHit = strings.find(
       (s) => s.value.endsWith('.json') || s.value.endsWith('.conf') || s.value.includes('config')
     );
     const fnVa = firstFn?.va ?? entryPointVa;
-    const built = buildPrereqPatchOptions(bytes, sections, fnVa, firstFn?.size ?? 96, strHit);
+    const built = buildPrereqPatchOptions(bytes, sections, fnVa, firstFn?.size ?? 96, entryPointVa, strHit);
     reqs.push({
       id: 'config_file',
-      label: 'Local Session Config',
+      label: 'Local Config File Existence Check',
       kind: 'config_file',
+      categoryLabel: 'Local File Existence Check',
+      whatItDoes: `Opens "${strHit ? strHit.value : 'config\\session.json'}" via CreateFileA / open during ${firstFn?.name ?? 'entry'} startup to load local session settings.`,
+      ruleSteps: [
+        `Path argument (RDX): expects "${strHit ? strHit.value : 'config\\session.json'}" on disk relative to the working directory.`,
+        'Can be redirected to another filename in-place or bypassed if missing.',
+      ],
+      onPassSummary: 'Obtains a valid file handle and continues startup initialization.',
+      onFailSummary: 'Returns INVALID_HANDLE_VALUE (-1) if the config file does not exist on disk.',
       gateVa: fnVa,
       ...built,
       functionName: firstFn?.name ?? 'entry',
@@ -957,9 +1482,14 @@ export function parseBinaryBuffer(
     if (fn.name.startsWith('sub_') && functions.length <= 256) {
       const fnOff = vaToFileOffset(sections, fn.va);
       if (fnOff >= 0 && fnOff + 16 <= bytes.length) {
+        const scannedChecks = scanFunctionForLengthAndHashChecks(bytes, sections, fn);
         const hasGetLocalTimeHint = strings.some((s) => /^\d{4}-\d{2}-\d{2}$/.test(s.value)) && i === 1;
         const hasAuditHint = strings.some((s) => s.value.includes('Session authorized')) && i === 2;
-        if (hasGetLocalTimeHint) {
+        if (scannedChecks?.hashAlgorithm) {
+          fn.name = 'verify_token_hash_and_len';
+          fn.guessed = true;
+          fn.guessReason = `Heuristic: contains ${PrerequisiteHashAlgorithmLabel(scannedChecks.hashAlgorithm)} loop and length guard`;
+        } else if (hasGetLocalTimeHint) {
           fn.name = 'verify_session_gate';
           fn.guessed = true;
           fn.guessReason = 'Heuristic: references ISO-8601 date & GetLocalTime gate';

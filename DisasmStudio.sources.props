@@ -255,12 +255,18 @@
       <AdditionalIncludeDirectories>$(ProjectDir)third_party\tree-sitter\lib\include;$(ProjectDir)third_party\tree-sitter-javascript\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </DsRuntimeSource>
     <DsRuntimeSource Include="src\Tabs\BinaryViewBehaviorSearch.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewCfg.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Tabs\BinaryViewEmulator.cpp" Component="Ui" />
     <DsRuntimeSource Include="src\Tabs\BinaryViewPrerequisites.cpp" Component="Ui" />
     <DsRuntimeSource Include="src\Tabs\CommunicationsManaged.cpp" Component="Ui" />
     <DsRuntimeSource Include="src\Tabs\SourcesTab.cpp" Component="Ui" />
+    <DsRuntimeSource Include="src\Core\CfgLayout.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\DisassemblyMinimap.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\PeRepack.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\SnippetEmulator.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\StackFrameAnalyzer.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\StartupRequirements.cpp" Component="Foundation" />
+    <DsRuntimeSource Include="src\Core\StringPatchPlanner.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\VerificationTargets.cpp" Component="Foundation" />
   </ItemGroup>
 </Project>

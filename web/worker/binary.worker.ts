@@ -1,11 +1,19 @@
 /// <reference lib="webworker" />
-import type { PrerequisitePatchMode, SnippetEmulationRequest } from '../types';
+import type {
+  CfgBlockDisplayMode,
+  PatchBundleExportOptions,
+  PrerequisitePatchMode,
+  SnippetEmulationRequest,
+  StringPatchRequest,
+} from '../types';
 import { BinaryAnalysisSession } from '../engine/workerEngineCore';
 
 export type WorkerRequestMessage =
   | { id: number; epoch: number; type: 'LOAD_BINARY'; fileName: string; buffer: ArrayBuffer }
   | { id: number; epoch: number; type: 'DECODE_PAGES'; pageIndices: number[] }
+  | { id: number; epoch: number; type: 'INSPECT_PATCH_TARGET'; va: number }
   | { id: number; epoch: number; type: 'APPLY_PATCH'; va: number; patchedBytes: number[]; description: string }
+  | { id: number; epoch: number; type: 'APPLY_STRING_PATCH'; request: StringPatchRequest }
   | {
       id: number;
       epoch: number;
@@ -14,15 +22,33 @@ export type WorkerRequestMessage =
       mode: PrerequisitePatchMode;
       candidateValue?: string;
     }
+  | { id: number; epoch: number; type: 'TOGGLE_PATCH_ENABLED'; va: number; enabled: boolean }
   | { id: number; epoch: number; type: 'REVERT_PATCH'; va: number }
+  | { id: number; epoch: number; type: 'REVERT_ALL_PATCHES' }
   | { id: number; epoch: number; type: 'STATIC_UNPACK' }
   | { id: number; epoch: number; type: 'SCAN_SIGNATURE'; pattern: string }
   | { id: number; epoch: number; type: 'DECOMPILE_FUNCTION'; functionVa: number }
+  | {
+      id: number;
+      epoch: number;
+      type: 'BUILD_FUNCTION_CFG';
+      functionVa: number;
+      displayMode?: CfgBlockDisplayMode;
+      foldedBlockVas?: number[];
+      searchQuery?: string;
+      overlayEmulation?: boolean;
+    }
   | { id: number; epoch: number; type: 'EMULATE_SNIPPET'; request: SnippetEmulationRequest }
   | { id: number; epoch: number; type: 'ANALYZE_STACK_FRAME'; functionVa: number }
   | { id: number; epoch: number; type: 'READ_HEX_SLICE'; startOffset: number; byteLength: number }
-  | { id: number; epoch: number; type: 'EXPORT_PATCH_BUNDLE' }
-  | { id: number; epoch: number; type: 'TEST_PATCH_BUNDLE'; usePackedOnlyFallback: boolean };
+  | { id: number; epoch: number; type: 'EXPORT_PATCH_BUNDLE'; options?: PatchBundleExportOptions }
+  | {
+      id: number;
+      epoch: number;
+      type: 'TEST_PATCH_BUNDLE';
+      usePackedOnlyFallback: boolean;
+      options?: PatchBundleExportOptions;
+    };
 
 export interface WorkerSuccessResponse {
   id: number;
@@ -57,18 +83,42 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
         workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: pages });
         return;
       }
+      case 'INSPECT_PATCH_TARGET': {
+        const info = session.inspectPatchTarget(msg.va);
+        workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: info });
+        return;
+      }
       case 'APPLY_PATCH': {
         const res = session.applyPatch(msg.va, msg.patchedBytes, msg.description);
         workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: res });
         return;
       }
+      case 'APPLY_STRING_PATCH': {
+        const res = session.applyStringPatch(msg.request);
+        workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: res });
+        return;
+      }
       case 'APPLY_PREREQ_PATCH': {
-        const res = session.applyPrerequisitePatch(msg.prerequisiteId, msg.mode, msg.candidateValue);
+        const res = session.applyPrerequisitePatch(
+          msg.prerequisiteId,
+          msg.mode,
+          msg.candidateValue
+        );
+        workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: res });
+        return;
+      }
+      case 'TOGGLE_PATCH_ENABLED': {
+        const res = session.togglePatchEnabled(msg.va, msg.enabled);
         workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: res });
         return;
       }
       case 'REVERT_PATCH': {
         const res = session.revertPatch(msg.va);
+        workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: res });
+        return;
+      }
+      case 'REVERT_ALL_PATCHES': {
+        const res = session.revertAllPatches();
         workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: res });
         return;
       }
@@ -87,6 +137,16 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
         workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: decomp });
         return;
       }
+      case 'BUILD_FUNCTION_CFG': {
+        const cfg = session.buildFunctionCfg(msg.functionVa, {
+          displayMode: msg.displayMode,
+          foldedBlockVas: msg.foldedBlockVas,
+          searchQuery: msg.searchQuery,
+          overlayEmulation: msg.overlayEmulation,
+        });
+        workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: cfg });
+        return;
+      }
       case 'EMULATE_SNIPPET': {
         const emu = session.emulateSnippet(msg.request);
         workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: emu });
@@ -103,7 +163,7 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
         return;
       }
       case 'EXPORT_PATCH_BUNDLE': {
-        const exported = session.exportPatchBundle();
+        const exported = session.exportPatchBundle(msg.options);
         if (!exported) {
           workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: null });
           return;
@@ -124,9 +184,11 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
         return;
       }
       case 'TEST_PATCH_BUNDLE': {
-        const runRes = session.testUnpackedPatchExecution(msg.usePackedOnlyFallback);
+        const runRes = session.testUnpackedPatchExecution(
+          msg.usePackedOnlyFallback,
+          msg.options
+        );
         if (runRes?.patchedBytesOut) {
-          // Strip raw binary buffer from RPC JSON summary to keep message tiny
           const { patchedBytesOut: _unused, ...cleanRes } = runRes;
           workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: cleanRes });
         } else {

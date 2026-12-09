@@ -207,16 +207,18 @@ void testUnpackedPatchLauncherCandidatesAndManifest() {
         "C:\\Tools\\DisasmStudio.exe",
         "upx_packed_client.dspatch",
         false);
-    CHECK(defaultScript.find("--run-patch-manifest") != std::string::npos);
-    CHECK(defaultScript.find("--prefer-unpacked") == std::string::npos);
-    CHECK(defaultScript.find("--unpacked") == std::string::npos);
+    CHECK(defaultScript.find("--run-patch-manifest \"%DS_MANIFEST%\"") != std::string::npos);
+    CHECK(defaultScript.find("--run-patch-manifest \"%DS_MANIFEST%\" --prefer-unpacked") == std::string::npos);
+    CHECK(defaultScript.find("--run-patch-manifest \"%DS_MANIFEST%\" --unpacked") == std::string::npos);
+    CHECK(defaultScript.find("set \"DS_PREFER_UNPACKED=0\"") != std::string::npos);
 
     // Explicit opt-in still supported when caller passes true
     const std::string optInScript = BuildPatchLauncherBatchScript(
         "C:\\Tools\\DisasmStudio.exe",
         "upx_packed_client.dspatch",
         true);
-    CHECK(optInScript.find("--unpacked") != std::string::npos);
+    CHECK(optInScript.find("--run-patch-manifest \"%DS_MANIFEST%\" --unpacked") != std::string::npos);
+    CHECK(optInScript.find("set \"DS_PREFER_UNPACKED=1\"") != std::string::npos);
 }
 
 void testPythonDecompilerTypeHintsAndIrSummary() {

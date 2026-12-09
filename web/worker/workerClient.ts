@@ -1,14 +1,19 @@
 import type {
   BinaryMetadataSnapshot,
   BytePatchRecord,
+  CfgBlockDisplayMode,
+  CfgVisualModel,
   DecodedCodePage,
   DecompileResult,
+  PatchBundleExportOptions,
   PatchExportBundle,
+  PatchTargetInspection,
   PrerequisitePatchMode,
   SignatureMatch,
   SnippetEmulationRequest,
   SnippetEmulationResult,
   StackFrameAnalysis,
+  StringPatchRequest,
   UnpackedPatchRunResult,
 } from '../types';
 import { BinaryAnalysisSession, type HexSliceResponse } from '../engine/workerEngineCore';
@@ -50,7 +55,9 @@ export class BinaryWorkerClient {
           }
         };
         this.worker.onerror = (event: ErrorEvent) => {
-          const reason = new Error(event.message || 'Binary analysis worker encountered a runtime error');
+          const reason = new Error(
+            event.message || 'Binary analysis worker encountered a runtime error'
+          );
           for (const call of this.pending.values()) {
             call.reject(reason);
           }
@@ -110,14 +117,16 @@ export class BinaryWorkerClient {
     });
   }
 
-  async loadBinary(bytes: Uint8Array, fileName: string): Promise<{ meta: BinaryMetadataSnapshot; epoch: number }> {
+  async loadBinary(
+    bytes: Uint8Array,
+    fileName: string
+  ): Promise<{ meta: BinaryMetadataSnapshot; epoch: number }> {
     this.currentEpoch++;
     const epoch = this.currentEpoch;
     if (this.fallbackSession) {
       const meta = this.fallbackSession.loadBinary(bytes, fileName);
       return { meta, epoch };
     }
-    // Transfer an owned ArrayBuffer to the worker so zero-copy ownership moves off the UI thread
     const ownedBuffer =
       bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
         ? (bytes.buffer as ArrayBuffer)
@@ -148,6 +157,18 @@ export class BinaryWorkerClient {
     return pages;
   }
 
+  async inspectPatchTarget(va: number): Promise<PatchTargetInspection | null> {
+    if (this.fallbackSession) {
+      return this.fallbackSession.inspectPatchTarget(va);
+    }
+    return this.callWorker((id, epoch) => ({
+      id,
+      epoch,
+      type: 'INSPECT_PATCH_TARGET',
+      va,
+    }));
+  }
+
   async applyPatch(
     va: number,
     patchedBytes: number[],
@@ -163,6 +184,20 @@ export class BinaryWorkerClient {
       va,
       patchedBytes,
       description,
+    }));
+  }
+
+  async applyStringPatch(
+    request: StringPatchRequest
+  ): Promise<{ patches: BytePatchRecord[]; meta: BinaryMetadataSnapshot } | null> {
+    if (this.fallbackSession) {
+      return this.fallbackSession.applyStringPatch(request);
+    }
+    return this.callWorker((id, epoch) => ({
+      id,
+      epoch,
+      type: 'APPLY_STRING_PATCH',
+      request,
     }));
   }
 
@@ -184,6 +219,22 @@ export class BinaryWorkerClient {
     }));
   }
 
+  async togglePatchEnabled(
+    va: number,
+    enabled: boolean
+  ): Promise<{ patches: BytePatchRecord[]; meta: BinaryMetadataSnapshot } | null> {
+    if (this.fallbackSession) {
+      return this.fallbackSession.togglePatchEnabled(va, enabled);
+    }
+    return this.callWorker((id, epoch) => ({
+      id,
+      epoch,
+      type: 'TOGGLE_PATCH_ENABLED',
+      va,
+      enabled,
+    }));
+  }
+
   async revertPatch(
     va: number
   ): Promise<{ patches: BytePatchRecord[]; meta: BinaryMetadataSnapshot } | null> {
@@ -195,6 +246,20 @@ export class BinaryWorkerClient {
       epoch,
       type: 'REVERT_PATCH',
       va,
+    }));
+  }
+
+  async revertAllPatches(): Promise<{
+    patches: BytePatchRecord[];
+    meta: BinaryMetadataSnapshot;
+  } | null> {
+    if (this.fallbackSession) {
+      return this.fallbackSession.revertAllPatches();
+    }
+    return this.callWorker((id, epoch) => ({
+      id,
+      epoch,
+      type: 'REVERT_ALL_PATCHES',
     }));
   }
 
@@ -236,6 +301,27 @@ export class BinaryWorkerClient {
     }));
   }
 
+  async buildFunctionCfg(
+    functionVa: number,
+    options: {
+      displayMode?: CfgBlockDisplayMode;
+      foldedBlockVas?: number[];
+      searchQuery?: string;
+      overlayEmulation?: boolean;
+    } = {}
+  ): Promise<CfgVisualModel | null> {
+    if (this.fallbackSession) {
+      return this.fallbackSession.buildFunctionCfg(functionVa, options);
+    }
+    return this.callWorker((id, epoch) => ({
+      id,
+      epoch,
+      type: 'BUILD_FUNCTION_CFG',
+      functionVa,
+      ...options,
+    }));
+  }
+
   async emulateSnippet(request: SnippetEmulationRequest): Promise<SnippetEmulationResult | null> {
     if (this.fallbackSession) {
       return this.fallbackSession.emulateSnippet(request);
@@ -273,12 +359,14 @@ export class BinaryWorkerClient {
     }));
   }
 
-  async exportPatchBundle(): Promise<{
+  async exportPatchBundle(
+    options?: PatchBundleExportOptions
+  ): Promise<{
     bundle: PatchExportBundle;
     patchedBinaryBytes: Uint8Array;
   } | null> {
     if (this.fallbackSession) {
-      return this.fallbackSession.exportPatchBundle();
+      return this.fallbackSession.exportPatchBundle(options);
     }
     const res = await this.callWorker<{
       bundle: PatchExportBundle;
@@ -287,6 +375,7 @@ export class BinaryWorkerClient {
       id,
       epoch,
       type: 'EXPORT_PATCH_BUNDLE',
+      options,
     }));
     if (!res) return null;
     return {
@@ -295,15 +384,19 @@ export class BinaryWorkerClient {
     };
   }
 
-  async testUnpackedPatchExecution(usePackedOnlyFallback = false): Promise<UnpackedPatchRunResult | null> {
+  async testUnpackedPatchExecution(
+    usePackedOnlyFallback = false,
+    options?: PatchBundleExportOptions
+  ): Promise<UnpackedPatchRunResult | null> {
     if (this.fallbackSession) {
-      return this.fallbackSession.testUnpackedPatchExecution(usePackedOnlyFallback);
+      return this.fallbackSession.testUnpackedPatchExecution(usePackedOnlyFallback, options);
     }
     return this.callWorker((id, epoch) => ({
       id,
       epoch,
       type: 'TEST_PATCH_BUNDLE',
       usePackedOnlyFallback,
+      options,
     }));
   }
 }

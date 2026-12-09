@@ -9,15 +9,20 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Search,
+  X,
 } from 'lucide-react';
 import type {
   BinaryMetadataSnapshot,
   BreakpointMode,
   BreakpointRecord,
   BytePatchRecord,
+  CfgBlockDisplayMode,
+  CfgVisualModel,
   DecodedInstruction,
   DecompileResult,
+  PatchBundleExportOptions,
   PatchExportBundle,
+  PatchTargetInspection,
   PrerequisitePatchMode,
   RepresentationTab,
   RowDensity,
@@ -25,6 +30,7 @@ import type {
   SnippetEmulationRequest,
   SnippetEmulationResult,
   StackFrameAnalysis,
+  StringPatchRequest,
   ThemeName,
   UnpackedPatchRunResult,
 } from './types';
@@ -34,8 +40,10 @@ import { VirtualDisassemblyTopology } from './engine/virtualTopology';
 import type { HexSliceResponse } from './engine/workerEngineCore';
 import { BinaryWorkerClient } from './worker/workerClient';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { ControlFlowGraphView } from './components/ControlFlowGraphView';
 import { InstructionInspectorRail, type SimulatedCpuState } from './components/InstructionInspectorRail';
 import { PatchCmdExportModal } from './components/PatchCmdExportModal';
+import { PatchStudioModal } from './components/PatchStudioModal';
 import { SecondaryWorkspaces } from './components/SecondaryWorkspaces';
 import { SnippetEmulatorWorkspace } from './components/SnippetEmulatorWorkspace';
 import { VirtualizedDisassemblyView } from './components/VirtualizedDisassemblyView';
@@ -79,6 +87,14 @@ export const App: React.FC = () => {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
   const [emulatorTargetVa, setEmulatorTargetVa] = useState<number | null>(null);
 
+  const [splitCfgOpen, setSplitCfgOpen] = useState<boolean>(false);
+  const [cfgDisplayMode, setCfgDisplayMode] = useState<CfgBlockDisplayMode>('assembly');
+  const [cfgModel, setCfgModel] = useState<CfgVisualModel | null>(null);
+  const [overlayEmulationInCfg, setOverlayEmulationInCfg] = useState<boolean>(true);
+  const [lastEmulationResult, setLastEmulationResult] = useState<SnippetEmulationResult | null>(null);
+
+  const [patchStudioInspection, setPatchStudioInspection] = useState<PatchTargetInspection | null>(null);
+
   const [meta, setMeta] = useState<BinaryMetadataSnapshot | null>(null);
   const [topology, setTopology] = useState<VirtualDisassemblyTopology | null>(null);
   const [topologyVersion, setTopologyVersion] = useState(0);
@@ -92,6 +108,7 @@ export const App: React.FC = () => {
 
   const [breakpoints, setBreakpoints] = useState<BreakpointRecord[]>([]);
   const [patches, setPatches] = useState<BytePatchRecord[]>([]);
+  const [patchRevision, setPatchRevision] = useState<number>(0);
 
   const [stackFrameOpen, setStackFrameOpen] = useState(false);
   const [stackFrameAnalysis, setStackFrameAnalysis] = useState<StackFrameAnalysis | null>(null);
@@ -192,9 +209,13 @@ export const App: React.FC = () => {
       setCpu(createInitialCpuState(loadedMeta.entryPointVa));
       setBreakpoints([{ va: loadedMeta.entryPointVa, mode: 'software', hits: 0, note: 'Entry OEP' }]);
       setPatches([]);
+      setPatchRevision((r) => r + 1);
       setSignatureMatches([]);
       setStackFrameAnalysis(null);
       setDecompileResult(null);
+      setCfgModel(null);
+      setLastEmulationResult(null);
+      setPatchStudioInspection(null);
       setHexSlice(null);
 
       if (entryHit) {
@@ -285,12 +306,15 @@ export const App: React.FC = () => {
       if (!topology) return;
       const client = getWorkerClient();
 
-      if (activeTab !== 'assembly' && activeTab !== 'pseudocode') {
+      if (activeTab !== 'assembly' && activeTab !== 'pseudocode' && activeTab !== 'cfg') {
         setActiveTab('assembly');
       }
 
       let loc = topology.vaToGlobalRow(targetVa);
-      if (!loc) return;
+      if (!loc) {
+        setSelectedVa(targetVa);
+        return;
+      }
 
       if (!topology.getCachedPage(loc.pageIndex)) {
         const pages = await client.decodePages([loc.pageIndex], client.epoch);
@@ -314,6 +338,55 @@ export const App: React.FC = () => {
     setActiveTab('emulator');
   }, []);
 
+  // Compute enclosing function VA for Decompiler & Visual CFG
+  const enclosingFunctionVa = useMemo(() => {
+    if (!meta || meta.functions.length === 0) return selectedVa;
+    const exactOrInside = meta.functions.find(
+      (fn) => selectedVa >= fn.va && selectedVa < fn.va + Math.max(fn.size, 32)
+    );
+    if (exactOrInside) return exactOrInside.va;
+
+    let bestBefore: number | null = null;
+    for (const fn of meta.functions) {
+      if (fn.va <= selectedVa) {
+        if (bestBefore === null || fn.va > bestBefore) bestBefore = fn.va;
+      }
+    }
+    return bestBefore ?? meta.functions[0].va ?? meta.entryPointVa;
+  }, [meta, selectedVa]);
+
+  // Refresh Visual CFG whenever standalone CFG or Split CFG is visible
+  const cfgVisible =
+    activeTab === 'cfg' ||
+    (splitCfgOpen && (activeTab === 'assembly' || activeTab === 'pseudocode'));
+
+  useEffect(() => {
+    if (!cfgVisible || !meta) return;
+    const client = getWorkerClient();
+    let cancelled = false;
+    void client
+      .buildFunctionCfg(enclosingFunctionVa, {
+        displayMode: cfgDisplayMode,
+        overlayEmulation: overlayEmulationInCfg,
+      })
+      .then((res) => {
+        if (!cancelled) setCfgModel(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    cfgVisible,
+    meta,
+    enclosingFunctionVa,
+    cfgDisplayMode,
+    overlayEmulationInCfg,
+    lastEmulationResult,
+    patchRevision,
+    getWorkerClient,
+  ]);
+
   // Refresh Stack Frame analysis whenever Stack Frame overlay is open and selectedVa changes
   useEffect(() => {
     if (!stackFrameOpen || !meta) return;
@@ -328,21 +401,29 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [stackFrameOpen, selectedVa, meta, patches.length, getWorkerClient]);
+  }, [stackFrameOpen, selectedVa, meta, patchRevision, getWorkerClient]);
 
-  // Refresh secondary workspace payloads when switching tabs
+  // Refresh secondary workspace payloads when switching tabs or editing patches
   useEffect(() => {
     if (!meta) return;
     const client = getWorkerClient();
     if (activeTab === 'pseudocode') {
-      void client.decompileFunction(selectedVa).then(setDecompileResult).catch(() => {});
+      void client.decompileFunction(enclosingFunctionVa).then(setDecompileResult).catch(() => {});
     } else if (activeTab === 'hex' && !hexSlice) {
       const firstOff = meta.sections[0]?.rawOffset ?? 0;
       void client.readHexSlice(firstOff, 1024).then(setHexSlice).catch(() => {});
     } else if (activeTab === 'signatures' && signatureMatches.length === 0) {
       void client.scanSignature('48 83 EC ??').then(setSignatureMatches).catch(() => {});
     }
-  }, [activeTab, meta, selectedVa, hexSlice, signatureMatches.length, patches.length, getWorkerClient]);
+  }, [
+    activeTab,
+    meta,
+    enclosingFunctionVa,
+    hexSlice,
+    signatureMatches.length,
+    patchRevision,
+    getWorkerClient,
+  ]);
 
   const handleToggleBreakpoint = useCallback(
     (va: number, mode: BreakpointMode = 'software', condition?: string) => {
@@ -370,7 +451,7 @@ export const App: React.FC = () => {
     async (va: number) => {
       if (!topology) return;
       const client = getWorkerClient();
-      const loc = topology.vaToGlobalRow(va);
+      const loc = topology.vaToGlobalRow(va) ?? topology.vaToGlobalRow(selectedVa);
       topology.invalidateCache();
       if (!loc) {
         setTopologyVersion((v) => v + 1);
@@ -381,10 +462,75 @@ export const App: React.FC = () => {
       const decoded = await client.decodePages(indices, client.epoch);
       for (const p of decoded) topology.ingestDecodedPage(p);
       setTopologyVersion((v) => v + 1);
-      const updatedInsn = findDecodedInstructionAtVa(topology, va);
+      const updatedInsn = findDecodedInstructionAtVa(topology, selectedVa);
       setSelectedInstruction(updatedInsn);
     },
-    [topology, findDecodedInstructionAtVa, getWorkerClient]
+    [topology, selectedVa, findDecodedInstructionAtVa, getWorkerClient]
+  );
+
+  const applyMutationResult = useCallback(
+    async (
+      res: { patches: BytePatchRecord[]; meta: BinaryMetadataSnapshot } | null,
+      refreshVa: number,
+      notice: string
+    ) => {
+      if (!res) return;
+      inflightPagesRef.current.clear();
+      setPatches(res.patches);
+      setMeta(res.meta);
+      setHexSlice(null);
+      setPatchRevision((r) => r + 1);
+      await refreshCachedPageAtVa(refreshVa);
+      setStatusNotice(notice);
+    },
+    [refreshCachedPageAtVa]
+  );
+
+  const handleOpenPatchStudio = useCallback(
+    async (va: number) => {
+      const client = getWorkerClient();
+      const inspection = await client.inspectPatchTarget(va);
+      if (inspection) {
+        setPatchStudioInspection(inspection);
+      } else {
+        setStatusNotice(`Address 0x${va.toString(16)} is outside raw file-backed section bytes.`);
+      }
+    },
+    [getWorkerClient]
+  );
+
+  const handleCommitRawPatch = useCallback(
+    async (va: number, bytes: number[], description: string) => {
+      const client = getWorkerClient();
+      const res = await client.applyPatch(va, bytes, description);
+      if (!res) {
+        throw new Error(`Patch span at 0x${va.toString(16)} exceeds raw section bounds.`);
+      }
+      await applyMutationResult(
+        res,
+        va,
+        `Applied ${bytes.length}B patch at 0x${va.toString(16)} (${description})`
+      );
+    },
+    [applyMutationResult, getWorkerClient]
+  );
+
+  const handleCommitStringPatch = useCallback(
+    async (req: StringPatchRequest) => {
+      const client = getWorkerClient();
+      const res = await client.applyStringPatch(req);
+      if (!res) {
+        throw new Error(
+          'String literal exceeds static slot capacity or lies outside mapped section bytes.'
+        );
+      }
+      await applyMutationResult(
+        res,
+        req.va,
+        `Patched string literal at 0x${req.va.toString(16)} with 0x00 zero-fill`
+      );
+    },
+    [applyMutationResult, getWorkerClient]
   );
 
   const handleApplyNopPatch = useCallback(
@@ -396,15 +542,13 @@ export const App: React.FC = () => {
         nops,
         `NOP ${insn.mnemonic} ${insn.operands}`.trim()
       );
-      if (res) {
-        setPatches(res.patches);
-        setMeta(res.meta);
-        setHexSlice(null);
-        await refreshCachedPageAtVa(insn.va);
-        setStatusNotice(`Patched ${insn.size}B NOP at 0x${insn.va.toString(16)}`);
-      }
+      await applyMutationResult(
+        res,
+        insn.va,
+        `Patched ${insn.size}B NOP at 0x${insn.va.toString(16)}`
+      );
     },
-    [refreshCachedPageAtVa, getWorkerClient]
+    [applyMutationResult, getWorkerClient]
   );
 
   const handleInvertBranchPatch = useCallback(
@@ -419,20 +563,14 @@ export const App: React.FC = () => {
       } else {
         return;
       }
-      const res = await client.applyPatch(
+      const res = await client.applyPatch(insn.va, bytes, `Invert Jcc (${insn.mnemonic})`);
+      await applyMutationResult(
+        res,
         insn.va,
-        bytes,
-        `Invert Jcc (${insn.mnemonic})`
+        `Inverted conditional branch at 0x${insn.va.toString(16)}`
       );
-      if (res) {
-        setPatches(res.patches);
-        setMeta(res.meta);
-        setHexSlice(null);
-        await refreshCachedPageAtVa(insn.va);
-        setStatusNotice(`Inverted conditional branch at 0x${insn.va.toString(16)}`);
-      }
     },
-    [refreshCachedPageAtVa, getWorkerClient]
+    [applyMutationResult, getWorkerClient]
   );
 
   const handleApplyPrerequisitePatch = useCallback(
@@ -444,34 +582,45 @@ export const App: React.FC = () => {
       const client = getWorkerClient();
       const res = await client.applyPrerequisitePatch(prerequisiteId, mode, candidateValue);
       if (!res) return false;
-      setPatches(res.patches);
-      setMeta(res.meta);
-      setHexSlice(null);
-      await refreshCachedPageAtVa(selectedVa);
-      setStatusNotice(
+      await applyMutationResult(
+        res,
+        selectedVa,
         mode === 'apply_example_data'
           ? `Applied example patch "${candidateValue ?? ''}" (${res.patches.length} active)`
           : `Updated startup prerequisite gate (${res.patches.length} active)`
       );
       return true;
     },
-    [getWorkerClient, refreshCachedPageAtVa, selectedVa]
+    [applyMutationResult, getWorkerClient, selectedVa]
+  );
+
+  const handleTogglePatchEnabled = useCallback(
+    async (va: number, enabled: boolean) => {
+      const client = getWorkerClient();
+      const res = await client.togglePatchEnabled(va, enabled);
+      await applyMutationResult(
+        res,
+        va,
+        `${enabled ? 'Enabled' : 'Disabled'} patch at 0x${va.toString(16)}`
+      );
+    },
+    [applyMutationResult, getWorkerClient]
   );
 
   const handleRevertPatch = useCallback(
     async (va: number) => {
       const client = getWorkerClient();
       const res = await client.revertPatch(va);
-      if (res) {
-        setPatches(res.patches);
-        setMeta(res.meta);
-        setHexSlice(null);
-        await refreshCachedPageAtVa(va);
-        setStatusNotice(`Reverted patch at 0x${va.toString(16)}`);
-      }
+      await applyMutationResult(res, va, `Reverted patch at 0x${va.toString(16)}`);
     },
-    [refreshCachedPageAtVa, getWorkerClient]
+    [applyMutationResult, getWorkerClient]
   );
+
+  const handleRevertAllPatches = useCallback(async () => {
+    const client = getWorkerClient();
+    const res = await client.revertAllPatches();
+    await applyMutationResult(res, selectedVa, 'Reverted all patches to pristine image bytes');
+  }, [applyMutationResult, getWorkerClient, selectedVa]);
 
   const handleStaticUnpack = useCallback(async () => {
     const client = getWorkerClient();
@@ -502,16 +651,34 @@ export const App: React.FC = () => {
     }
   }, [getWorkerClient]);
 
+  const handleRebuildExportBundle = useCallback(
+    async (options: PatchBundleExportOptions) => {
+      const client = getWorkerClient();
+      const exported = await client.exportPatchBundle(options);
+      if (exported) {
+        setExportModalData(exported);
+      }
+    },
+    [getWorkerClient]
+  );
+
   const handleRunSnippetEmulation = useCallback(
     async (req: SnippetEmulationRequest): Promise<SnippetEmulationResult | null> => {
-      return getWorkerClient().emulateSnippet(req);
+      const res = await getWorkerClient().emulateSnippet(req);
+      if (res) {
+        setLastEmulationResult(res);
+      }
+      return res;
     },
     [getWorkerClient]
   );
 
   const handleTestUnpackedExecution = useCallback(
-    async (usePackedOnlyFallback: boolean): Promise<UnpackedPatchRunResult | null> => {
-      return getWorkerClient().testUnpackedPatchExecution(usePackedOnlyFallback);
+    async (
+      usePackedOnlyFallback: boolean,
+      options?: PatchBundleExportOptions
+    ): Promise<UnpackedPatchRunResult | null> => {
+      return getWorkerClient().testUnpackedPatchExecution(usePackedOnlyFallback, options);
     },
     [getWorkerClient]
   );
@@ -605,14 +772,15 @@ export const App: React.FC = () => {
   const primaryNavLinks: Array<{ id: RepresentationTab; label: string }> = [
     { id: 'assembly', label: 'Disassembly' },
     { id: 'pseudocode', label: 'Decompiler' },
+    { id: 'cfg', label: 'CFG' },
     { id: 'emulator', label: 'Emulator' },
     { id: 'prerequisites', label: 'Triage' },
-    { id: 'diff', label: 'Patch Diff' },
   ];
 
   // Secondary Analytical Views accessible from the Workflow Toolbar
   const secondaryTools: Array<{ id: RepresentationTab; label: string }> = [
     { id: 'overview', label: 'Overview' },
+    { id: 'diff', label: 'Patch Diff' },
     { id: 'hex', label: 'Hex' },
     { id: 'signatures', label: 'Signatures' },
   ];
@@ -620,6 +788,34 @@ export const App: React.FC = () => {
   const patchedPrereqCount = meta
     ? meta.prerequisites.filter((r) => r.status !== 'Enforced').length
     : 0;
+  const enabledPatchCount = patches.filter((p) => p.enabled).length;
+
+  const renderCfgPane = (embeddedSplit: boolean) => {
+    if (!meta) return null;
+    return (
+      <ControlFlowGraphView
+        functions={meta.functions}
+        activeFunctionVa={enclosingFunctionVa}
+        selectedVa={selectedVa}
+        model={cfgModel}
+        displayMode={cfgDisplayMode}
+        hasEmulationResult={lastEmulationResult !== null}
+        overlayEmulation={overlayEmulationInCfg}
+        embeddedSplit={embeddedSplit}
+        onChangeDisplayMode={setCfgDisplayMode}
+        onSelectFunction={(fnVa) => {
+          void handleJumpToVa(fnVa);
+        }}
+        onSelectVa={(va) => {
+          void handleJumpToVa(va);
+        }}
+        onOpenPatchStudio={(va) => void handleOpenPatchStudio(va)}
+        onEmulateFunction={(fnVa) => handleEmulateAtVa(fnVa)}
+        onToggleOverlayEmulation={() => setOverlayEmulationInCfg((v) => !v)}
+        onCloseSplit={embeddedSplit ? () => setSplitCfgOpen(false) : undefined}
+      />
+    );
+  };
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--ds-bg0)] text-[var(--ds-text)]">
@@ -680,7 +876,7 @@ export const App: React.FC = () => {
             >
               <Download className="h-3.5 w-3.5" />
               <span>
-                Export Patched .cmd{patches.length > 0 ? ` (${patches.length})` : ''}
+                Export Patched .cmd{enabledPatchCount > 0 ? ` (${enabledPatchCount})` : ''}
               </span>
             </button>
           )}
@@ -739,6 +935,22 @@ export const App: React.FC = () => {
             <FolderOpen className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
             <span>Open</span>
           </button>
+
+          {statusNotice && (
+            <div className="hidden max-w-[260px] items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-0.5 text-[11px] text-[var(--ds-muted)] 2xl:inline-flex">
+              <span className="truncate" title={statusNotice}>
+                {statusNotice}
+              </span>
+              <button
+                type="button"
+                onClick={() => setStatusNotice(null)}
+                aria-label="Dismiss notice"
+                className="shrink-0 text-[var(--ds-faint)] hover:text-[var(--ds-text)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Center: Guided 5-Stage Workflow Pipeline */}
@@ -777,14 +989,14 @@ export const App: React.FC = () => {
           <ChevronRight className="h-3 w-3 shrink-0 text-[var(--ds-faint)]" />
           <button
             type="button"
-            onClick={() => setActiveTab('pseudocode')}
+            onClick={() => setActiveTab('cfg')}
             className={`px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap rounded transition-colors ${
-              activeTab === 'pseudocode'
+              activeTab === 'cfg' || activeTab === 'pseudocode'
                 ? 'bg-[var(--ds-selection)] text-[var(--ds-text)]'
                 : 'text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
             }`}
           >
-            03. IR &amp; Python
+            03. CFG &amp; IR
           </button>
           <ChevronRight className="h-3 w-3 shrink-0 text-[var(--ds-faint)]" />
           <button
@@ -804,7 +1016,7 @@ export const App: React.FC = () => {
             onClick={() => void handleOpenExportModal()}
             className="rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-[var(--ds-accent)] hover:bg-[var(--ds-selection)]"
           >
-            05. Export ({patches.length})
+            05. Export ({enabledPatchCount})
           </button>
         </div>
 
@@ -919,6 +1131,7 @@ export const App: React.FC = () => {
               selectedVa={selectedVa}
               entryPointVa={meta.entryPointVa}
               onJumpToVa={(va) => void handleJumpToVa(va)}
+              onPatchStringVa={(va) => void handleOpenPatchStudio(va)}
             />
           </div>
         )}
@@ -928,33 +1141,53 @@ export const App: React.FC = () => {
             <div className="flex flex-1 items-center justify-center bg-[var(--ds-code)] font-mono text-xs text-[var(--ds-muted)]">
               Decoding binary image and building virtual page topology...
             </div>
+          ) : activeTab === 'cfg' ? (
+            renderCfgPane(false)
           ) : activeTab === 'assembly' ? (
-            <VirtualizedDisassemblyView
-              meta={meta}
-              topology={topology}
-              topologyVersion={topologyVersion}
-              density={density}
-              selectedVa={selectedVa}
-              ripVa={cpu.rip}
-              breakpoints={breakpoints}
-              patches={patches}
-              minimapModel={minimapModel}
-              stackFrameOpen={stackFrameOpen}
-              stackFrameAnalysis={stackFrameAnalysis}
-              onToggleStackFrame={() => setStackFrameOpen((v) => !v)}
-              onSelectInstruction={(va, insn) => {
-                setSelectedVa(va);
-                if (insn) setSelectedInstruction(insn);
-              }}
-              onJumpToVa={(va) => void handleJumpToVa(va)}
-              onRequestPages={handleRequestPages}
-              onToggleBreakpoint={handleToggleBreakpoint}
-              onApplyNopPatch={(insn) => void handleApplyNopPatch(insn)}
-              onInvertBranchPatch={(insn) => void handleInvertBranchPatch(insn)}
-              onRevertPatch={(va) => void handleRevertPatch(va)}
-              onEmulateAtVa={handleEmulateAtVa}
-              scrollCommand={scrollCommand}
-            />
+            <div
+              className={`flex min-h-0 flex-1 overflow-hidden ${
+                splitCfgOpen
+                  ? 'grid grid-cols-1 divide-y divide-[var(--ds-border)] lg:grid-cols-2 lg:divide-x lg:divide-y-0'
+                  : 'flex-col'
+              }`}
+            >
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                <VirtualizedDisassemblyView
+                  meta={meta}
+                  topology={topology}
+                  topologyVersion={topologyVersion}
+                  density={density}
+                  selectedVa={selectedVa}
+                  ripVa={cpu.rip}
+                  breakpoints={breakpoints}
+                  patches={patches}
+                  minimapModel={minimapModel}
+                  stackFrameOpen={stackFrameOpen}
+                  stackFrameAnalysis={stackFrameAnalysis}
+                  onToggleStackFrame={() => setStackFrameOpen((v) => !v)}
+                  onSelectInstruction={(va, insn) => {
+                    setSelectedVa(va);
+                    if (insn) setSelectedInstruction(insn);
+                  }}
+                  onJumpToVa={(va) => void handleJumpToVa(va)}
+                  onRequestPages={handleRequestPages}
+                  onToggleBreakpoint={handleToggleBreakpoint}
+                  onApplyNopPatch={(insn) => void handleApplyNopPatch(insn)}
+                  onInvertBranchPatch={(insn) => void handleInvertBranchPatch(insn)}
+                  onRevertPatch={(va) => void handleRevertPatch(va)}
+                  onEmulateAtVa={handleEmulateAtVa}
+                  onOpenPatchStudio={(va) => void handleOpenPatchStudio(va)}
+                  splitCfgOpen={splitCfgOpen}
+                  onToggleSplitCfg={() => setSplitCfgOpen((v) => !v)}
+                  scrollCommand={scrollCommand}
+                />
+              </div>
+              {splitCfgOpen && (
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                  {renderCfgPane(true)}
+                </div>
+              )}
+            </div>
           ) : activeTab === 'emulator' ? (
             <SnippetEmulatorWorkspace
               meta={meta}
@@ -964,31 +1197,60 @@ export const App: React.FC = () => {
               onJumpToVa={(va) => void handleJumpToVa(va)}
             />
           ) : (
-            <SecondaryWorkspaces
-              activeTab={activeTab}
-              meta={meta}
-              selectedVa={selectedVa}
-              patches={patches}
-              decompileResult={decompileResult}
-              hexSlice={hexSlice}
-              signatureMatches={signatureMatches}
-              onJumpToVa={(va) => void handleJumpToVa(va)}
-              onSelectFunctionForPseudocode={(fnVa) => {
-                setSelectedVa(fnVa);
-                void getWorkerClient().decompileFunction(fnVa).then(setDecompileResult).catch(() => {});
-              }}
-              onRequestHexOffset={(off) => {
-                void getWorkerClient().readHexSlice(off, 1024).then(setHexSlice).catch(() => {});
-              }}
-              onRunSignatureScan={(pat) => {
-                void getWorkerClient().scanSignature(pat).then(setSignatureMatches).catch(() => {});
-              }}
-              onStaticUnpack={() => void handleStaticUnpack()}
-              onApplyPrerequisitePatch={handleApplyPrerequisitePatch}
-              onRevertPatch={(va) => void handleRevertPatch(va)}
-              onOpenExportModal={() => void handleOpenExportModal()}
-              onEmulateAtVa={handleEmulateAtVa}
-            />
+            <div
+              className={`flex min-h-0 flex-1 overflow-hidden ${
+                activeTab === 'pseudocode' && splitCfgOpen
+                  ? 'grid grid-cols-1 divide-y divide-[var(--ds-border)] lg:grid-cols-2 lg:divide-x lg:divide-y-0'
+                  : 'flex-col'
+              }`}
+            >
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                <SecondaryWorkspaces
+                  activeTab={activeTab}
+                  meta={meta}
+                  selectedVa={selectedVa}
+                  patches={patches}
+                  decompileResult={decompileResult}
+                  hexSlice={hexSlice}
+                  signatureMatches={signatureMatches}
+                  splitCfgOpen={splitCfgOpen}
+                  onToggleSplitCfg={() => setSplitCfgOpen((v) => !v)}
+                  onOpenPatchStudio={(va) => void handleOpenPatchStudio(va)}
+                  onTogglePatchEnabled={(va, enabled) => void handleTogglePatchEnabled(va, enabled)}
+                  onRevertAllPatches={() => void handleRevertAllPatches()}
+                  onJumpToVa={(va) => void handleJumpToVa(va)}
+                  onSelectFunctionForPseudocode={(fnVa) => {
+                    setSelectedVa(fnVa);
+                    void getWorkerClient()
+                      .decompileFunction(fnVa)
+                      .then(setDecompileResult)
+                      .catch(() => {});
+                  }}
+                  onRequestHexOffset={(off) => {
+                    void getWorkerClient()
+                      .readHexSlice(off, 1024)
+                      .then(setHexSlice)
+                      .catch(() => {});
+                  }}
+                  onRunSignatureScan={(pat) => {
+                    void getWorkerClient()
+                      .scanSignature(pat)
+                      .then(setSignatureMatches)
+                      .catch(() => {});
+                  }}
+                  onStaticUnpack={() => void handleStaticUnpack()}
+                  onApplyPrerequisitePatch={handleApplyPrerequisitePatch}
+                  onRevertPatch={(va) => void handleRevertPatch(va)}
+                  onOpenExportModal={() => void handleOpenExportModal()}
+                  onEmulateAtVa={handleEmulateAtVa}
+                />
+              </div>
+              {activeTab === 'pseudocode' && splitCfgOpen && (
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                  {renderCfgPane(true)}
+                </div>
+              )}
+            </div>
           )}
         </main>
 
@@ -1012,6 +1274,9 @@ export const App: React.FC = () => {
               onApplyNopPatch={(insn) => void handleApplyNopPatch(insn)}
               onInvertBranchPatch={(insn) => void handleInvertBranchPatch(insn)}
               onRevertPatch={(va) => void handleRevertPatch(va)}
+              onTogglePatchEnabled={(va, enabled) => void handleTogglePatchEnabled(va, enabled)}
+              onRevertAllPatches={() => void handleRevertAllPatches()}
+              onOpenPatchStudio={(va) => void handleOpenPatchStudio(va)}
               onEmulateAtVa={handleEmulateAtVa}
             />
           </div>
@@ -1022,18 +1287,36 @@ export const App: React.FC = () => {
       <CommandPaletteModal
         isOpen={commandPaletteOpen}
         meta={meta}
+        selectedVa={selectedVa}
         onClose={() => setCommandPaletteOpen(false)}
         onSelectTab={(tab) => setActiveTab(tab)}
         onJumpToVa={(va) => void handleJumpToVa(va)}
         onStaticUnpack={() => void handleStaticUnpack()}
         onOpenExportModal={() => void handleOpenExportModal()}
+        onOpenPatchStudio={(va) => void handleOpenPatchStudio(va)}
       />
+
+      {/* Safe String & Code Patch Studio Modal */}
+      {meta && (
+        <PatchStudioModal
+          isOpen={patchStudioInspection !== null}
+          arch={meta.arch}
+          sections={meta.sections}
+          imageBytesPreview={null}
+          inspection={patchStudioInspection}
+          onClose={() => setPatchStudioInspection(null)}
+          onCommitRawPatch={handleCommitRawPatch}
+          onCommitStringPatch={handleCommitStringPatch}
+        />
+      )}
 
       {/* Verified patch.cmd + Unpacked Target Runner Modal */}
       {exportModalData && (
         <PatchCmdExportModal
           bundle={exportModalData.bundle}
           patchedBinaryBytes={exportModalData.patchedBinaryBytes}
+          patches={patches}
+          onRebuildBundle={handleRebuildExportBundle}
           onTestUnpackedExecution={handleTestUnpackedExecution}
           onClose={() => setExportModalData(null)}
         />

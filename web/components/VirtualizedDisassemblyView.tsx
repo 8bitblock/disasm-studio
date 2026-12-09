@@ -4,10 +4,12 @@ import {
   Compass,
   CornerLeftDown,
   CornerLeftUp,
+  GitBranch,
   Layers,
   Map as MapIcon,
   Play,
   RotateCcw,
+  Wrench,
 } from 'lucide-react';
 import type {
   BinaryMetadataSnapshot,
@@ -44,6 +46,9 @@ interface VirtualizedDisassemblyViewProps {
   onInvertBranchPatch: (insn: DecodedInstruction) => void;
   onRevertPatch: (va: number) => void;
   onEmulateAtVa?: (va: number) => void;
+  onOpenPatchStudio?: (va: number) => void;
+  splitCfgOpen?: boolean;
+  onToggleSplitCfg?: () => void;
   scrollCommand: { row: number; token: number } | null;
 }
 
@@ -74,6 +79,9 @@ export const VirtualizedDisassemblyView: React.FC<VirtualizedDisassemblyViewProp
   onInvertBranchPatch,
   onRevertPatch,
   onEmulateAtVa,
+  onOpenPatchStudio,
+  splitCfgOpen = false,
+  onToggleSplitCfg,
   scrollCommand,
 }) => {
   const rowHeightPx = ROW_HEIGHT_BY_DENSITY[density];
@@ -297,6 +305,34 @@ export const VirtualizedDisassemblyView: React.FC<VirtualizedDisassemblyViewProp
             {totalRows.toLocaleString()} rows · {topology.cachedPageCount}/{topology.maxCachedPages} pages
           </span>
 
+          {onOpenPatchStudio && (
+            <button
+              type="button"
+              onClick={() => onOpenPatchStudio(selectedVa)}
+              title="Open Patch Studio for selected instruction or string/data slot (Shortcut: P)"
+              className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-0.5 text-xs font-medium whitespace-nowrap text-[var(--ds-warn)] hover:border-[var(--ds-warn)]"
+            >
+              <Wrench className="h-3.5 w-3.5" />
+              <span>Patch (P)</span>
+            </button>
+          )}
+
+          {onToggleSplitCfg && (
+            <button
+              type="button"
+              onClick={onToggleSplitCfg}
+              aria-pressed={splitCfgOpen}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-sm border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${
+                splitCfgOpen
+                  ? 'border-[var(--ds-accent)] bg-[var(--ds-selection)] text-[var(--ds-text)]'
+                  : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+              }`}
+            >
+              <GitBranch className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+              <span>Split CFG</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onToggleStackFrame}
@@ -421,7 +457,10 @@ export const VirtualizedDisassemblyView: React.FC<VirtualizedDisassemblyViewProp
                 scrubToRow(clampedFirstRow + Math.max(1, visibleRows - 6));
               } else if (e.key === 'PageUp') {
                 e.preventDefault();
-                scrubToRow(clampedFirstRow - Math.max(1, visibleRows - 6));
+                scrubToRow(clampedFirstRow - 6 < 0 ? 0 : clampedFirstRow - Math.max(1, visibleRows - 6));
+              } else if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey && onOpenPatchStudio) {
+                e.preventDefault();
+                onOpenPatchStudio(selectedVa);
               }
             }}
             className="relative min-h-0 flex-1 overflow-y-auto focus:outline-none"
@@ -636,6 +675,19 @@ export const VirtualizedDisassemblyView: React.FC<VirtualizedDisassemblyViewProp
 
                         {/* Inline Quick Patch Hover Actions */}
                         <div className="hidden shrink-0 items-center gap-1 pr-1 group-hover:flex">
+                          {onOpenPatchStudio && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenPatchStudio(insn.va);
+                              }}
+                              className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1.5 py-0 text-[10px] whitespace-nowrap text-[var(--ds-accent)] hover:border-[var(--ds-accent)]"
+                            >
+                              Patch
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             onClick={(e) => {
@@ -661,16 +713,18 @@ export const VirtualizedDisassemblyView: React.FC<VirtualizedDisassemblyViewProp
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onApplyNopPatch(insn);
-                            }}
-                            className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1.5 py-0 text-[10px] whitespace-nowrap text-[var(--ds-warn)] hover:border-[var(--ds-warn)]"
-                          >
-                            NOP
-                          </button>
+                          {hit.descriptor.executable && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onApplyNopPatch(insn);
+                              }}
+                              className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1.5 py-0 text-[10px] whitespace-nowrap text-[var(--ds-warn)] hover:border-[var(--ds-warn)]"
+                            >
+                              NOP
+                            </button>
+                          )}
 
                           {onEmulateAtVa && (
                             <button

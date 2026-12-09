@@ -51,6 +51,9 @@ interface InstructionInspectorRailProps {
   onApplyNopPatch: (insn: DecodedInstruction) => void;
   onInvertBranchPatch: (insn: DecodedInstruction) => void;
   onRevertPatch: (va: number) => void;
+  onTogglePatchEnabled?: (va: number, enabled: boolean) => void;
+  onRevertAllPatches?: () => void;
+  onOpenPatchStudio?: (va: number) => void;
   onEmulateAtVa?: (va: number) => void;
 }
 
@@ -74,6 +77,9 @@ export const InstructionInspectorRail: React.FC<InstructionInspectorRailProps> =
   onApplyNopPatch,
   onInvertBranchPatch,
   onRevertPatch,
+  onTogglePatchEnabled,
+  onRevertAllPatches,
+  onOpenPatchStudio,
   onEmulateAtVa,
 }) => {
   const registers: Array<[string, number, boolean]> =
@@ -245,6 +251,17 @@ export const InstructionInspectorRail: React.FC<InstructionInspectorRailProps> =
             </div>
 
             <div className="flex flex-wrap gap-1.5">
+              {onOpenPatchStudio && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPatchStudio(selectedInstruction.va)}
+                  className="inline-flex items-center gap-1 rounded-sm border border-[var(--ds-accent)] bg-[var(--ds-selection)] px-2 py-1 text-[11px] font-semibold text-[var(--ds-text)] hover:opacity-90"
+                >
+                  <Wrench className="h-3 w-3 text-[var(--ds-accent)]" />
+                  <span>Patch Studio</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => onToggleBreakpoint(selectedInstruction.va)}
@@ -254,14 +271,16 @@ export const InstructionInspectorRail: React.FC<InstructionInspectorRailProps> =
                 <span>Toggle BP</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => onApplyNopPatch(selectedInstruction)}
-                className="inline-flex items-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium text-[var(--ds-text)] hover:border-[var(--ds-warn)]"
-              >
-                <Wrench className="h-3 w-3 text-[var(--ds-warn)]" />
-                <span>NOP ({selectedInstruction.size}B)</span>
-              </button>
+              {selectedInstruction.mnemonic !== 'db' && (
+                <button
+                  type="button"
+                  onClick={() => onApplyNopPatch(selectedInstruction)}
+                  className="inline-flex items-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium text-[var(--ds-text)] hover:border-[var(--ds-warn)]"
+                >
+                  <Wrench className="h-3 w-3 text-[var(--ds-warn)]" />
+                  <span>NOP ({selectedInstruction.size}B)</span>
+                </button>
+              )}
 
               {canInvertBranch && (
                 <button
@@ -356,22 +375,44 @@ export const InstructionInspectorRail: React.FC<InstructionInspectorRailProps> =
       <section className="flex-1">
         <div className="flex items-center justify-between border-b border-[var(--ds-border)] bg-[var(--ds-header)] px-2.5 py-1.5">
           <span className="text-xs font-semibold text-[var(--ds-text)]">Active Patches</span>
-          <span className="font-mono text-[10px] text-[var(--ds-warn)] tabular-nums">
-            {patches.length}
-          </span>
+          <div className="flex items-center gap-2">
+            {patches.length > 0 && onRevertAllPatches && (
+              <button
+                type="button"
+                onClick={onRevertAllPatches}
+                className="text-[10px] font-medium text-[var(--ds-muted)] hover:text-[var(--ds-bad)]"
+              >
+                Revert All
+              </button>
+            )}
+            <span className="font-mono text-[10px] text-[var(--ds-warn)] tabular-nums">
+              {patches.filter((p) => p.enabled).length}/{patches.length}
+            </span>
+          </div>
         </div>
 
         <div className="divide-y divide-[var(--ds-border)]/40 bg-[var(--ds-code)]">
           {patches.length === 0 ? (
             <div className="px-2.5 py-2 text-xs text-[var(--ds-muted)]">
-              Pristine image (0 byte modifications). Apply NOP or Invert Jcc to generate verified patch bundles.
+              Pristine image (0 byte modifications). Press P or open Patch Studio to edit strings, instructions, or wildcard hex.
             </div>
           ) : (
             patches.map((patch) => (
               <div
                 key={patch.va}
-                className="flex items-center justify-between gap-2 px-2.5 py-1.5 font-mono text-[11px] tabular-nums"
+                className={`flex items-center justify-between gap-2 px-2.5 py-1.5 font-mono text-[11px] tabular-nums ${
+                  patch.enabled ? '' : 'opacity-55'
+                }`}
               >
+                {onTogglePatchEnabled && (
+                  <input
+                    type="checkbox"
+                    checked={patch.enabled}
+                    onChange={(e) => onTogglePatchEnabled(patch.va, e.target.checked)}
+                    aria-label={`Enable or disable patch at 0x${patch.va.toString(16)}`}
+                    className="shrink-0 rounded border-[var(--ds-border)]"
+                  />
+                )}
                 <button
                   type="button"
                   onClick={() => onJumpToVa(patch.va)}
@@ -384,9 +425,9 @@ export const InstructionInspectorRail: React.FC<InstructionInspectorRailProps> =
                     </span>
                   </div>
                   <div className="truncate text-[10px] text-[var(--ds-muted)]">
-                    {patch.originalBytes.map((b) => b.toString(16).padStart(2, '0')).join(' ')} →{' '}
+                    {patch.originalBytes.slice(0, 8).map((b) => b.toString(16).padStart(2, '0')).join(' ')} →{' '}
                     <span className="text-[var(--ds-good)]">
-                      {patch.patchedBytes.map((b) => b.toString(16).padStart(2, '0')).join(' ')}
+                      {patch.patchedBytes.slice(0, 8).map((b) => b.toString(16).padStart(2, '0')).join(' ')}
                     </span>
                   </div>
                 </button>

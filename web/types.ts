@@ -10,6 +10,7 @@ export type RepresentationTab =
   | 'overview'
   | 'assembly'
   | 'pseudocode'
+  | 'cfg'
   | 'emulator'
   | 'prerequisites'
   | 'diff'
@@ -72,7 +73,8 @@ export interface PackerTriage {
 export type PrerequisitePatchMode =
   | 'apply_example_data'
   | 'bypass_gate_nop'
-  | 'force_gate_pass';
+  | 'force_gate_pass'
+  | 'force_fn_return_1';
 
 export interface PrerequisitePatchOption {
   mode: PrerequisitePatchMode;
@@ -83,18 +85,48 @@ export interface PrerequisitePatchOption {
   summary: string;
 }
 
+export type PrerequisiteHashAlgorithm = 'fnv1a32' | 'crc32' | 'djb2' | 'add_sum' | 'xor_sum';
+
+export interface StartupPrerequisiteEvaluation {
+  passed: boolean;
+  bypassed: boolean;
+  headline: string;
+  detail: string;
+  charCount: number;
+  computedHashHex?: string;
+  expectedHashHex?: string;
+}
+
 export interface StartupPrerequisite {
   id: string;
   label: string;
-  kind: 'login_name' | 'login_date' | 'license_key' | 'config_file' | 'environment';
+  kind:
+    | 'login_name'
+    | 'login_date'
+    | 'license_key'
+    | 'config_file'
+    | 'environment'
+    | 'input_length'
+    | 'hash_checksum';
+  categoryLabel: string;
+  whatItDoes: string;
+  ruleSteps: string[];
+  onPassSummary: string;
+  onFailSummary: string;
   gateVa: number;
   gateBranchVa?: number;
   gateBranchSize?: number;
+  gatePolarity?: 'jumps_to_reject' | 'jumps_to_accept';
   stringLiteralVa?: number;
   stringLiteralCapacity?: number;
   functionName: string;
   parameterReg?: string;
   ruleSummary: string;
+  minLength?: number;
+  exactLength?: number;
+  requiredPrefix?: string;
+  hashAlgorithm?: PrerequisiteHashAlgorithm;
+  expectedHashHex?: string;
   exampleValid: string;
   appliedExampleValue?: string;
   status: 'Enforced' | 'BypassedByPatch' | 'PatchedWithExample' | 'ModifiedByPatch';
@@ -394,3 +426,106 @@ export interface SnippetEmulationResult {
   stackSnapshot: SnippetStackWord[];
   injectedStrings: Array<{ register: string; address: number; value: string }>;
 }
+
+export type CfgBlockDisplayMode = 'assembly' | 'ssa_ir' | 'python';
+
+export type CfgEdgePolarity = 'unconditional' | 'true' | 'false' | 'switch' | 'loop';
+
+export interface CfgBlockLine {
+  va: number;
+  bytesHex?: string;
+  mnemonic?: string;
+  text: string;
+  comment?: string;
+  patched?: boolean;
+  emulatedHits?: number;
+}
+
+export interface CfgVisualNode {
+  id: string;
+  startVa: number;
+  endVa: number;
+  label: string;
+  layer: number;
+  orderInLayer: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isEntry: boolean;
+  isReturn: boolean;
+  isLoopHeader: boolean;
+  isFolded: boolean;
+  matchesSearch: boolean;
+  emulatedVisits: number;
+  preds: number[];
+  succs: number[];
+  assemblyLines: CfgBlockLine[];
+  ssaIrLines: CfgBlockLine[];
+  pythonLines: CfgBlockLine[];
+}
+
+export interface CfgVisualEdge {
+  id: string;
+  fromVa: number;
+  toVa: number;
+  polarity: CfgEdgePolarity;
+  isBackEdge: boolean;
+  emulatedTraversed: boolean;
+  emulatedCount: number;
+  label?: string;
+  points: Array<{ x: number; y: number }>;
+}
+
+export interface CfgVisualModel {
+  functionVa: number;
+  functionName: string;
+  nodes: CfgVisualNode[];
+  edges: CfgVisualEdge[];
+  canvasWidth: number;
+  canvasHeight: number;
+  loopCount: number;
+  matchedBlockCount: number;
+}
+
+export type StringPatchEncoding = 'utf8' | 'utf16le';
+
+export type StringZeroFillPolicy = 'null_and_zero_fill' | 'null_preserve_tail' | 'exact_no_null';
+
+export interface PatchTargetInspection {
+  va: number;
+  fileOffset: number;
+  sectionName: string;
+  executableSection: boolean;
+  isStringSlot: boolean;
+  encoding: StringPatchEncoding;
+  slotStartVa: number;
+  slotFileOffset: number;
+  payloadBytes: number;
+  slotCapacityBytes: number;
+  maxWritableChars: number;
+  currentText: string;
+  escapedDraft: string;
+  originalBytes: number[];
+  activeBytes: number[];
+  instructionText: string;
+  instructionLength: number;
+}
+
+export interface StringPatchRequest {
+  va: number;
+  text: string;
+  encoding: StringPatchEncoding;
+  zeroFillPolicy: StringZeroFillPolicy;
+  interpretEscapes: boolean;
+  allowOverflow: boolean;
+  description?: string;
+}
+
+export interface PatchBundleExportOptions {
+  selectedPatchVas?: number[];
+  settleDelayMs?: number;
+  timeoutMs?: number;
+  simulatedLiveModuleBase?: number;
+}
+

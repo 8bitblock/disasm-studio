@@ -19,10 +19,18 @@ struct BatchDocumentPatches {
     bool appendAffectedInOrder = false;
     std::optional<PjHotPatch> source;
 };
+// Atomically replaces an entire file-backed byte span [address, address + bytes.size())
+// within `setId`, consolidating or trimming any existing overlapping patches in the same
+// patch set while preserving true pristine original bytes and full undo/redo history.
+struct ReplaceSpanDocumentPatch {
+    ImageVA address;
+    uint64_t setId = 0;
+    std::vector<uint8_t> bytes;
+};
 using DocumentPatchCommand = std::variant<UpsertDocumentPatch, RemoveDocumentPatch,
     CreateDocumentPatchSet, RenameDocumentPatchSet, EnableDocumentPatchSet,
     DeleteEmptyDocumentPatchSet, ReassignDocumentPatchSet, RemoveDocumentPatchSetMembers,
-    BatchDocumentPatches>;
+    BatchDocumentPatches, ReplaceSpanDocumentPatch>;
 
 class DocumentContext;
 // The native provisional-write decision cannot allocate an error string after

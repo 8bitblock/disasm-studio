@@ -34,6 +34,8 @@ enum class StartupReqKind : uint8_t {
     NetworkEndpoint,
     EnvironmentCheck,
     PackedHidden,
+    InputLength,
+    HashChecksum,
 };
 
 enum class StartupByteOp : uint8_t {
@@ -59,6 +61,19 @@ enum class StartupGateMode : uint8_t {
     NotApplicable,
 };
 
+enum class StartupPatchStrategy : uint8_t {
+    PatchValidExample = 0,
+    SmartBypassGate,
+    ForceValidatorReturnTrue,
+};
+
+struct StartupBypassSuggestion {
+    StartupPatchStrategy strategy = StartupPatchStrategy::SmartBypassGate;
+    std::string label;
+    std::string plainExplanation;
+    uint64_t targetVA = 0;
+};
+
 struct StartupFunctionSpan {
     uint64_t address = 0;
     uint32_t size = 0;
@@ -74,7 +89,12 @@ struct StartupRequirement {
     std::string id;
     StartupReqKind kind = StartupReqKind::LoginName;
     std::string title;
+    std::string checkCategoryLabel;
+    std::string whatItChecks;
     std::string plainSummary;
+    std::vector<std::string> plainRuleSteps;
+    std::string onPassOutcome;
+    std::string onFailOutcome;
     std::string parameterLocation;
     std::string expectedFormat;
     std::string validExample;
@@ -84,11 +104,18 @@ struct StartupRequirement {
     bool hasCheckVA = false;
     uint64_t gateVA = 0;
     bool hasGateVA = false;
+    bool gateJumpsToAccept = false;
     StartupGateMode gateMode = StartupGateMode::NotApplicable;
     bool rejectNonNullRequired = false;
     uint32_t minLength = 0;
+    uint32_t exactLength = 0;
+    bool hasHashCheck = false;
+    std::string hashAlgorithmName;
+    uint64_t expectedHashValue = 0;
+    bool hasExpectedHashValue = false;
     std::vector<StartupByteConstraint> byteConstraints;
     std::vector<std::string> requiredSubstrings;
+    std::vector<StartupBypassSuggestion> bypassSuggestions;
     std::vector<std::string> evidence;
 };
 
@@ -164,6 +191,8 @@ inline const char* StartupReqKindName(StartupReqKind kind) noexcept {
     case StartupReqKind::NetworkEndpoint:  return "Network Endpoint";
     case StartupReqKind::EnvironmentCheck: return "Environment Check";
     case StartupReqKind::PackedHidden:     return "Packed Image";
+    case StartupReqKind::InputLength:      return "Length Check";
+    case StartupReqKind::HashChecksum:     return "Hash / Checksum";
     }
     return "Prerequisite";
 }
@@ -289,12 +318,29 @@ struct StartupRequirementPatchPlan {
     std::string error;
 };
 
-// Build a checked FILE patch plan from a discovered StartupRequirement:
-//  - When `preferLiteralPatch` is true and `candidateExample` is non-empty, attempts
-//    an in-place NUL-padded data-section string slot replacement or verified `cmp ..., imm8`
-//    immediate update matching `candidateExample`, falling back to conditional gate NOP bypass
-//    only if no literal/immediate slot is available.
-//  - When `preferLiteralPatch` is false, builds an instruction-exact NOP bypass at `req.gateVA`.
+// Compute a recognized 32/64-bit hash or rolling checksum ("FNV-1a 32-bit",
+// "FNV-1a 64-bit", "DJB2 32-bit", "CRC32", "Additive Byte Sum", "XOR Byte Checksum")
+// over `text`. Returns true when `algorithmName` is supported.
+bool ComputeKnownPrerequisiteHash(
+    std::string_view algorithmName,
+    std::string_view text,
+    uint64_t& digestOut) noexcept;
+
+// Build a checked FILE patch plan from a discovered StartupRequirement using an
+// explicit strategy:
+//  - PatchValidExample: writes `candidateExample` into an in-place 0x00-padded
+//    data string slot or verified `cmp ..., imm8` immediate sequence.
+//  - SmartBypassGate: polarity-aware gate neutralization at `req.gateVA` (NOPs a
+//    jump-to-reject branch, or rewrites a jump-to-accept branch into unconditional JMP).
+//  - ForceValidatorReturnTrue: rewrites the validator function entry at `req.checkVA`
+//    with `mov eax, 1; ret` (`B8 01 00 00 00 C3`) so every caller sees success.
+StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    const StartupRequirement& req,
+    std::string_view candidateExample,
+    StartupPatchStrategy strategy);
+
 StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
     const BinaryFile& binary,
     IDisassembler* decoder,

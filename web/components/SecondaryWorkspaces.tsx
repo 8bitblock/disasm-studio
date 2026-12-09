@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Download,
   FileDiff,
+  GitBranch,
   KeyRound,
   PackageOpen,
   Play,
@@ -18,20 +19,30 @@ import type {
   DecompiledLine,
   DecompileResult,
   PrerequisitePatchMode,
+  PrerequisitePatchOption,
   RepresentationTab,
   SignatureMatch,
   StartupPrerequisite,
 } from '../types';
+import {
+  PrerequisiteHashAlgorithmLabel,
+  evaluatePrerequisiteCandidate,
+} from '../engine/binaryParser';
 import type { HexSliceResponse } from '../engine/workerEngineCore';
 
 interface SecondaryWorkspacesProps {
-  activeTab: Exclude<RepresentationTab, 'assembly' | 'emulator'>;
+  activeTab: Exclude<RepresentationTab, 'assembly' | 'emulator' | 'cfg'>;
   meta: BinaryMetadataSnapshot;
   selectedVa: number;
   patches: BytePatchRecord[];
   decompileResult: DecompileResult | null;
   hexSlice: HexSliceResponse | null;
   signatureMatches: SignatureMatch[];
+  splitCfgOpen?: boolean;
+  onToggleSplitCfg?: () => void;
+  onOpenPatchStudio?: (va: number) => void;
+  onTogglePatchEnabled?: (va: number, enabled: boolean) => void;
+  onRevertAllPatches?: () => void;
   onJumpToVa: (va: number) => void;
   onSelectFunctionForPseudocode: (fnVa: number) => void;
   onRequestHexOffset: (startOffset: number) => void;
@@ -52,9 +63,11 @@ type DecompilerLayoutMode = 'split_ir_py' | 'python' | 'ir' | 'c';
 const PREREQ_STATUS_LABELS: Record<StartupPrerequisite['status'], string> = {
   Enforced: 'Enforced',
   PatchedWithExample: 'Patched with Example',
-  BypassedByPatch: 'Bypassed (NOP)',
+  BypassedByPatch: 'Bypassed by Patch',
   ModifiedByPatch: 'Gate Modified',
 };
+
+type PrereqCategoryFilter = 'all' | 'length_format' | 'hash' | 'file_clock' | 'enforced';
 
 export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   activeTab,
@@ -64,6 +77,11 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   decompileResult,
   hexSlice,
   signatureMatches,
+  splitCfgOpen = false,
+  onToggleSplitCfg,
+  onOpenPatchStudio,
+  onTogglePatchEnabled,
+  onRevertAllPatches,
   onJumpToVa,
   onSelectFunctionForPseudocode,
   onRequestHexOffset,
@@ -80,6 +98,8 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   const [hexOffsetInput, setHexOffsetInput] = useState('0x400');
   const [prereqInputs, setPrereqInputs] = useState<Record<string, string>>({});
   const [prereqFeedback, setPrereqFeedback] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const [prereqFilter, setPrereqFilter] = useState<PrereqCategoryFilter>('all');
+  const [hoveredPatchExplain, setHoveredPatchExplain] = useState<Record<string, string>>({});
 
   useEffect(() => {
     const defaults: Record<string, string> = {};
@@ -422,6 +442,33 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
               ))}
             </div>
 
+            {onToggleSplitCfg && (
+              <button
+                type="button"
+                onClick={onToggleSplitCfg}
+                aria-pressed={splitCfgOpen}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                  splitCfgOpen
+                    ? 'border-[var(--ds-accent)] bg-[var(--ds-selection)] text-[var(--ds-text)]'
+                    : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+                }`}
+              >
+                <GitBranch className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+                <span>Split CFG</span>
+              </button>
+            )}
+
+            {onOpenPatchStudio && (
+              <button
+                type="button"
+                onClick={() => onOpenPatchStudio(selectedVa)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1 text-xs font-medium whitespace-nowrap text-[var(--ds-warn)] hover:border-[var(--ds-warn)]"
+              >
+                <Wrench className="h-3.5 w-3.5" />
+                <span>Patch</span>
+              </button>
+            )}
+
             {decompileResult && (
               <button
                 type="button"
@@ -589,13 +636,24 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                         0x{absOff.toString(16).padStart(8, '0')}
                       </td>
                       <td className="py-1 pr-4 text-[var(--ds-accent)]">
-                        <button
-                          type="button"
-                          onClick={() => onJumpToVa(va)}
-                          className="hover:underline"
-                        >
-                          0x{va.toString(16)}
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onJumpToVa(va)}
+                            className="hover:underline"
+                          >
+                            0x{va.toString(16)}
+                          </button>
+                          {onOpenPatchStudio && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenPatchStudio(va)}
+                              className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1.5 py-0 text-[10px] text-[var(--ds-warn)] hover:border-[var(--ds-warn)]"
+                            >
+                              Patch
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td className="py-1 pr-4">
                         {chunk.map((b, i) => {
@@ -738,26 +796,39 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenExportModal}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-4 py-2 text-xs font-semibold whitespace-nowrap text-white hover:opacity-90"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>Export Patched .cmd</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {patches.length > 0 && onRevertAllPatches && (
+                <button
+                  type="button"
+                  onClick={onRevertAllPatches}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-3 py-2 text-xs font-medium whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-bad)]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Revert All</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenExportModal}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-4 py-2 text-xs font-semibold whitespace-nowrap text-white hover:opacity-90"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export Patched .cmd</span>
+              </button>
+            </div>
           </div>
 
           {patches.length === 0 ? (
             <div className="rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-8 text-center text-[var(--ds-muted)]">
-              No byte patches applied yet. Apply a prerequisite example patch in <strong>Triage</strong> or click{' '}
-              <strong>NOP</strong> / <strong>Invert</strong> on any branch in <strong>Disassembly</strong>.
+              No byte patches applied yet. Press <strong>P</strong> on any instruction or string literal (such as in <strong>Strings</strong> or <strong>Disassembly</strong>) or apply an example in <strong>Triage</strong>.
             </div>
           ) : (
             <div className="overflow-hidden rounded border border-[var(--ds-border)] bg-[var(--ds-panel)]">
               <table className="w-full border-collapse text-left font-mono text-xs tabular-nums">
                 <thead>
                   <tr className="border-b border-[var(--ds-border)] bg-[var(--ds-header)] text-[11px] font-medium text-[var(--ds-muted)]">
+                    <th className="px-4 py-2.5">Active</th>
                     <th className="px-4 py-2.5">Virtual Address</th>
                     <th className="px-4 py-2.5">File Offset</th>
                     <th className="px-4 py-2.5">Pristine Bytes</th>
@@ -768,7 +839,23 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                 </thead>
                 <tbody className="divide-y divide-[var(--ds-border)]/40">
                   {patches.map((p) => (
-                    <tr key={p.va} className="hover:bg-[var(--ds-bg2)]">
+                    <tr
+                      key={p.va}
+                      className={`hover:bg-[var(--ds-bg2)] ${p.enabled ? '' : 'opacity-60'}`}
+                    >
+                      <td className="px-4 py-2.5">
+                        {onTogglePatchEnabled ? (
+                          <input
+                            type="checkbox"
+                            checked={p.enabled}
+                            onChange={(e) => onTogglePatchEnabled(p.va, e.target.checked)}
+                            aria-label={`Toggle patch at 0x${p.va.toString(16)}`}
+                            className="rounded border-[var(--ds-border)]"
+                          />
+                        ) : (
+                          <span>{p.enabled ? 'Yes' : 'No'}</span>
+                        )}
+                      </td>
                       <td className="px-4 py-2.5">
                         <button
                           type="button"
@@ -791,14 +878,26 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                       </td>
                       <td className="px-4 py-2.5 font-sans text-[var(--ds-text)]">{p.description}</td>
                       <td className="px-4 py-2.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() => onRevertPatch(p.va)}
-                          className="inline-flex items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1 font-sans text-xs whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-bad)]"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          <span>Revert</span>
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          {onOpenPatchStudio && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenPatchStudio(p.va)}
+                              className="inline-flex items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 font-sans text-xs whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                            >
+                              <Wrench className="h-3 w-3 text-[var(--ds-accent)]" />
+                              <span>Edit</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onRevertPatch(p.va)}
+                            className="inline-flex items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1 font-sans text-xs whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-bad)]"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>Revert</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -811,11 +910,27 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
     );
   }
 
-  // 6. TRIAGE & STARTUP PREREQUISITES WORKSPACE (Examples as Patches -> Export)
+  // 6. TRIAGE & STARTUP PREREQUISITES WORKSPACE (Plain-English Explanations, Live Hash/Length Tester & Auto-Patches)
   const enforcedCount = meta.prerequisites.filter((r) => r.status === 'Enforced').length;
   const patchedPrereqCount = meta.prerequisites.length - enforcedCount;
 
-  const handleApplyPrereq = async (req: StartupPrerequisite, mode: PrerequisitePatchMode) => {
+  const filteredPrerequisites = meta.prerequisites.filter((r) => {
+    if (prereqFilter === 'enforced') return r.status === 'Enforced';
+    if (prereqFilter === 'hash') return r.kind === 'hash_checksum' || Boolean(r.hashAlgorithm);
+    if (prereqFilter === 'length_format') {
+      return r.kind === 'input_length' || r.kind === 'login_name' || r.kind === 'license_key';
+    }
+    if (prereqFilter === 'file_clock') {
+      return r.kind === 'config_file' || r.kind === 'login_date' || r.kind === 'environment';
+    }
+    return true;
+  });
+
+  const handleApplyPrereq = async (
+    req: StartupPrerequisite,
+    option: PrerequisitePatchOption
+  ) => {
+    const mode = option.mode;
     const candidate = (prereqInputs[req.id] ?? '').trim();
     if (mode === 'apply_example_data') {
       if (!candidate) {
@@ -825,12 +940,16 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
         }));
         return;
       }
-      if (req.stringLiteralCapacity !== undefined && candidate.length > req.stringLiteralCapacity) {
+      const maxWritable =
+        req.stringLiteralCapacity !== undefined
+          ? Math.max(1, req.stringLiteralCapacity - 1)
+          : undefined;
+      if (maxWritable !== undefined && candidate.length > maxWritable) {
         setPrereqFeedback((prev) => ({
           ...prev,
           [req.id]: {
             ok: false,
-            text: `Example length (${candidate.length}) exceeds in-place string slot capacity (${req.stringLiteralCapacity} chars).`,
+            text: `Example length (${candidate.length}) exceeds in-place string slot capacity (${maxWritable} chars max).`,
           },
         }));
         return;
@@ -845,10 +964,14 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
             ok: true,
             text:
               mode === 'apply_example_data'
-                ? `Patched binary literal with example "${candidate || req.exampleValid}" — ready to export.`
+                ? `Patched binary literal slot with "${candidate || req.exampleValid}" (0x00-padded) — ready to export.`
                 : mode === 'bypass_gate_nop'
-                  ? 'Bypassed conditional gate with instruction-aligned NOPs.'
-                  : 'Inverted conditional gate branch to force pass.',
+                  ? `Bypassed conditional gate at 0x${option.targetVa.toString(16)} with instruction-aligned NOPs.`
+                  : mode === 'force_fn_return_1'
+                    ? `Patched validator function entry 0x${option.targetVa.toString(16)} to always return 1 (mov eax, 1; ret).`
+                    : req.gatePolarity === 'jumps_to_accept'
+                      ? `Rewrote conditional gate at 0x${option.targetVa.toString(16)} into an unconditional always-pass JMP.`
+                      : `Inverted conditional gate branch at 0x${option.targetVa.toString(16)}.`,
           }
         : { ok: false, text: 'Unable to apply prerequisite patch on current section layout.' },
     }));
@@ -856,52 +979,95 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--ds-code)] p-5 text-xs">
-      <div className="mx-auto max-w-5xl space-y-4">
-        {/* Triage Header & Export Action */}
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-4">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <KeyRound className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
-              <h2 className="text-sm font-semibold text-[var(--ds-text)]">
-                Triage &amp; Startup Prerequisites
-              </h2>
-              <span className="text-xs text-[var(--ds-muted)]">
-                · {meta.prerequisites.length} discovered · {enforcedCount} enforced · {patchedPrereqCount} patched
-              </span>
+      <div className="mx-auto max-w-6xl space-y-4">
+        {/* Triage Header, Category Filter & Export Action */}
+        <div className="space-y-3 rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <KeyRound className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
+                <h2 className="text-sm font-semibold text-[var(--ds-text)]">
+                  Startup Prerequisites, Input Checks &amp; Auto-Bypasses
+                </h2>
+                <span className="text-xs text-[var(--ds-muted)] tabular-nums">
+                  · {meta.prerequisites.length} checks explained · {enforcedCount} active · {patchedPrereqCount} bypassed or patched
+                </span>
+              </div>
+              <p className="max-w-3xl text-xs text-[var(--ds-muted)]">
+                Inspect what each startup check actually verifies (input character length, rolling hash digest, date/prefix format, or local config file), test candidate values live, or apply an auto-patch so the binary runs without needing the prerequisite.
+              </p>
             </div>
-            <p className="text-xs text-[var(--ds-muted)]">
-              Apply valid prerequisite examples directly into binary data slots or bypass controlling gate branches, then export and run the verified{' '}
-              <code className="text-[var(--ds-text)]">_patch.cmd</code> bundle on the real target executable.
-            </p>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onEmulateAtVa(meta.entryPointVa)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-3 py-2 text-xs font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+              >
+                <Play className="h-3.5 w-3.5 text-[var(--ds-call)]" />
+                <span>Emulate Entry Flow</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenExportModal}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-4 py-2 text-xs font-semibold whitespace-nowrap text-white hover:opacity-90"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>
+                  Export Patched .cmd{patches.length > 0 ? ` (${patches.length})` : ''}
+                </span>
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onEmulateAtVa(meta.entryPointVa)}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-3 py-2 text-xs font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--ds-border)] pt-3">
+            <div
+              role="group"
+              aria-label="Filter prerequisites by check type"
+              className="flex flex-wrap items-center gap-1 rounded bg-[var(--ds-code)] p-1"
             >
-              <Play className="h-3.5 w-3.5 text-[var(--ds-call)]" />
-              <span>Emulate Gates</span>
-            </button>
+              {(
+                [
+                  { id: 'all', label: `All Checks (${meta.prerequisites.length})` },
+                  { id: 'length_format', label: 'Length & Format' },
+                  { id: 'hash', label: 'Hash & Checksum' },
+                  { id: 'file_clock', label: 'File & Clock' },
+                  { id: 'enforced', label: `Enforced (${enforcedCount})` },
+                ] as Array<{ id: PrereqCategoryFilter; label: string }>
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setPrereqFilter(tab.id)}
+                  className={`shrink-0 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors tabular-nums ${
+                    prereqFilter === tab.id
+                      ? 'bg-[var(--ds-panel)] text-[var(--ds-text)]'
+                      : 'text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
 
-            <button
-              type="button"
-              onClick={onOpenExportModal}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-4 py-2 text-xs font-semibold whitespace-nowrap text-white hover:opacity-90"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>
-                Export Patched .cmd{patches.length > 0 ? ` (${patches.length})` : ''}
-              </span>
-            </button>
+            {patches.length > 0 && onRevertAllPatches && (
+              <button
+                type="button"
+                onClick={onRevertAllPatches}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1 text-xs font-medium whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-bad)]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Revert All Patches ({patches.length})</span>
+              </button>
+            )}
           </div>
         </div>
 
         {meta.packer.canStaticUnpack && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-4">
             <div className="text-xs text-[var(--ds-warn)]">
-              Inner startup prerequisite checks are compressed inside the UPX1 section. Unpack statically first to expose literal slots and gate branches.
+              Inner startup prerequisite checks are compressed inside the UPX1 section. Unpack statically first to expose length checks, hash loops, literal slots, and gate branches.
             </div>
             <button
               type="button"
@@ -909,217 +1075,362 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
               className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white hover:opacity-90"
             >
               <PackageOpen className="h-3.5 w-3.5" />
-              <span>Unpack UPX1 to Expose Gates</span>
+              <span>Unpack UPX1 to Expose Checks</span>
             </button>
           </div>
         )}
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {meta.prerequisites.map((req) => {
-            const candidate = (prereqInputs[req.id] ?? '').trim();
-            const isPatched = req.status !== 'Enforced';
-            const expectedVal = req.appliedExampleValue ?? req.exampleValid;
-            const validMatch =
-              isPatched ||
-              candidate === expectedVal ||
-              (req.kind === 'login_date' && /^\d{4}-\d{2}-\d{2}$/.test(candidate));
+        {filteredPrerequisites.length === 0 ? (
+          <div className="rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-6 text-center text-xs text-[var(--ds-muted)]">
+            No prerequisites match the selected filter. Switch back to All Checks to inspect every discovered startup condition.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {filteredPrerequisites.map((req) => {
+              const rawCandidate = prereqInputs[req.id] ?? '';
+              const evalRes = evaluatePrerequisiteCandidate(req, rawCandidate);
 
-            const hasLiteralPatchOption = req.patchOptions.some(
-              (o) => o.mode === 'apply_example_data'
-            );
-            const hasBypassOption = req.patchOptions.some((o) => o.mode === 'bypass_gate_nop');
-            const hasForceOption = req.patchOptions.some((o) => o.mode === 'force_gate_pass');
-            const linkedPatch = patches.find(
-              (p) =>
-                p.prerequisiteId === req.id ||
-                (req.stringLiteralVa !== undefined && p.va === req.stringLiteralVa) ||
-                (req.gateBranchVa !== undefined && p.va === req.gateBranchVa) ||
-                p.va === req.gateVa
-            );
-            const owningFn = meta.functions.find((fn) => fn.name === req.functionName);
-            const feedback = prereqFeedback[req.id];
+              const linkedPatch = patches.find(
+                (p) =>
+                  p.prerequisiteId === req.id ||
+                  (req.stringLiteralVa !== undefined && p.va === req.stringLiteralVa) ||
+                  (req.gateBranchVa !== undefined && p.va === req.gateBranchVa) ||
+                  p.va === req.gateVa ||
+                  req.patchOptions.some((opt) => p.va === opt.targetVa)
+              );
+              const owningFn = meta.functions.find((fn) => fn.name === req.functionName);
+              const feedback = prereqFeedback[req.id];
 
-            return (
-              <div
-                key={req.id}
-                className="flex flex-col justify-between space-y-3 rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-4"
-              >
-                <div className="space-y-1.5">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <h3 className="text-sm font-semibold text-[var(--ds-text)]">{req.label}</h3>
-                    <span
-                      className={`font-mono text-xs font-medium whitespace-nowrap ${
-                        req.status === 'Enforced'
-                          ? 'text-[var(--ds-accent)]'
-                          : 'text-[var(--ds-good)]'
-                      }`}
-                    >
-                      {PREREQ_STATUS_LABELS[req.status]}
-                    </span>
-                  </div>
+              // Recommended primary option: polarity-smart gate bypass or literal example patch
+              const primaryBypassOption =
+                req.gatePolarity === 'jumps_to_accept'
+                  ? req.patchOptions.find((o) => o.mode === 'force_gate_pass') ?? req.patchOptions[0]
+                  : req.patchOptions.find((o) => o.mode === 'apply_example_data') ??
+                    req.patchOptions.find((o) => o.mode === 'bypass_gate_nop') ??
+                    req.patchOptions[0];
+              const activeOptionSummary =
+                hoveredPatchExplain[req.id] ?? primaryBypassOption?.summary ?? '';
 
-                  <p className="text-xs text-[var(--ds-muted)]">{req.ruleSummary}</p>
-
-                  {/* Clean unboxed metadata separated by · */}
-                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
-                    <span className="text-[var(--ds-call)]">{req.functionName}</span>
-                    {req.parameterReg && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>{req.parameterReg.toUpperCase()}</span>
-                      </>
-                    )}
-                    <span aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      onClick={() => onJumpToVa(req.gateBranchVa ?? req.gateVa)}
-                      className="text-[var(--ds-accent)] hover:underline"
-                    >
-                      Gate 0x{(req.gateBranchVa ?? req.gateVa).toString(16)}
-                    </button>
-                    {req.stringLiteralVa !== undefined && (
-                      <>
+              return (
+                <div
+                  key={req.id}
+                  className="flex flex-col justify-between space-y-3.5 rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-5"
+                >
+                  {/* Section 1: Check Category, Title, Plain-English "What It Does" & Locations */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ds-muted)] tabular-nums">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-[var(--ds-text)]">
+                          {req.categoryLabel || 'Startup Check'}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <button
                           type="button"
-                          onClick={() => onJumpToVa(req.stringLiteralVa!)}
-                          className="text-[var(--ds-str)] hover:underline"
+                          onClick={() => onJumpToVa(owningFn?.va ?? req.gateVa)}
+                          className="font-mono text-[var(--ds-call)] hover:underline"
                         >
-                          Slot 0x{req.stringLiteralVa.toString(16)} ({req.stringLiteralCapacity} chars max)
+                          {req.functionName}
                         </button>
-                      </>
-                    )}
-                  </div>
-                </div>
+                        {req.parameterReg && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">
+                              Input {req.parameterReg.toUpperCase()}
+                            </span>
+                          </>
+                        )}
+                      </div>
 
-                {/* Example Value Input & Patch Controls */}
-                <div className="space-y-2.5 border-t border-[var(--ds-border)] pt-3">
-                  <div className="flex items-center justify-between">
-                    <label
-                      htmlFor={`prereq-input-${req.id}`}
-                      className="text-xs font-medium text-[var(--ds-muted)]"
-                    >
-                      Example / Patch Value
-                    </label>
-                    <span
-                      className={`inline-flex items-center gap-1 font-mono text-xs font-medium ${
-                        validMatch ? 'text-[var(--ds-good)]' : 'text-[var(--ds-bad)]'
-                      }`}
-                    >
-                      {validMatch ? (
-                        <>
-                          <ShieldCheck className="h-3.5 w-3.5" />
-                          <span>Valid</span>
-                        </>
-                      ) : (
-                        <>
-                          <ShieldAlert className="h-3.5 w-3.5" />
-                          <span>Rejected</span>
-                        </>
-                      )}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <input
-                      id={`prereq-input-${req.id}`}
-                      type="text"
-                      value={prereqInputs[req.id] ?? ''}
-                      onChange={(e) =>
-                        setPrereqInputs((prev) => ({ ...prev, [req.id]: e.target.value }))
-                      }
-                      className="min-w-0 flex-1 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2.5 py-1.5 font-mono text-xs text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPrereqInputs((prev) => ({ ...prev, [req.id]: req.exampleValid }))
-                      }
-                      className="shrink-0 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-text)]"
-                    >
-                      Reset Example
-                    </button>
-                  </div>
-
-                  {/* Action Buttons: Patch with Example / Bypass Gate / Force Pass / Emulate / Revert */}
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    {hasLiteralPatchOption && (
-                      <button
-                        type="button"
-                        onClick={() => void handleApplyPrereq(req, 'apply_example_data')}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-3 py-1.5 text-xs font-semibold whitespace-nowrap text-white hover:opacity-90"
-                      >
-                        <Wrench className="h-3 w-3" />
-                        <span>Patch with Example</span>
-                      </button>
-                    )}
-
-                    {hasBypassOption && (
-                      <button
-                        type="button"
-                        onClick={() => void handleApplyPrereq(req, 'bypass_gate_nop')}
-                        className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
-                          !hasLiteralPatchOption
-                            ? 'border-[var(--ds-accent)] bg-[var(--ds-accent)] font-semibold text-white hover:opacity-90'
-                            : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-text)] hover:border-[var(--ds-accent)]'
+                      <span
+                        className={`font-mono text-xs font-medium whitespace-nowrap ${
+                          req.status === 'Enforced'
+                            ? 'text-[var(--ds-accent)]'
+                            : 'text-[var(--ds-good)]'
                         }`}
                       >
-                        <Wrench className="h-3 w-3" />
-                        <span>{hasLiteralPatchOption ? 'Bypass Gate (NOP)' : 'Patch & Bypass Gate'}</span>
-                      </button>
+                        {PREREQ_STATUS_LABELS[req.status]}
+                      </span>
+                    </div>
+
+                    <h3 className="text-sm font-semibold text-[var(--ds-text)]">{req.label}</h3>
+
+                    <p className="text-xs leading-relaxed text-[var(--ds-text)]">
+                      {req.whatItDoes || req.ruleSummary}
+                    </p>
+
+                    {/* Step-by-step plain-English conditions */}
+                    {req.ruleSteps && req.ruleSteps.length > 0 && (
+                      <ol className="space-y-1 pt-0.5 text-xs text-[var(--ds-muted)]">
+                        {req.ruleSteps.map((step, idx) => (
+                          <li key={idx} className="flex items-baseline gap-2">
+                            <span className="shrink-0 font-mono text-[11px] text-[var(--ds-accent)] tabular-nums">
+                              0{idx + 1}.
+                            </span>
+                            <span>{step}</span>
+                          </li>
+                        ))}
+                      </ol>
                     )}
 
-                    {hasForceOption && (
+                    {/* Pass vs Fail Outcomes */}
+                    {(req.onPassSummary || req.onFailSummary) && (
+                      <div className="space-y-1 border-t border-[var(--ds-border)] pt-2.5 text-xs">
+                        {req.onPassSummary && (
+                          <div className="flex items-baseline gap-2">
+                            <span className="shrink-0 font-medium text-[var(--ds-good)]">
+                              When valid:
+                            </span>
+                            <span className="text-[var(--ds-muted)]">{req.onPassSummary}</span>
+                          </div>
+                        )}
+                        {req.onFailSummary && (
+                          <div className="flex items-baseline gap-2">
+                            <span className="shrink-0 font-medium text-[var(--ds-warn)]">
+                              When rejected:
+                            </span>
+                            <span className="text-[var(--ds-muted)]">{req.onFailSummary}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Unboxed Code / Data Navigation Links */}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
                       <button
                         type="button"
-                        onClick={() => void handleApplyPrereq(req, 'force_gate_pass')}
-                        className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                        onClick={() => onJumpToVa(req.gateVa)}
+                        className="text-[var(--ds-accent)] hover:underline whitespace-nowrap"
                       >
-                        <span>Invert Gate</span>
+                        Validator 0x{req.gateVa.toString(16)}
                       </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => onEmulateAtVa(owningFn?.va ?? req.gateVa)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
-                    >
-                      <Play className="h-3 w-3 text-[var(--ds-call)]" />
-                      <span>Emulate</span>
-                    </button>
-
-                    {linkedPatch && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onRevertPatch(linkedPatch.va);
-                          setPrereqFeedback((prev) => ({
-                            ...prev,
-                            [req.id]: { ok: true, text: 'Reverted prerequisite patch to pristine bytes.' },
-                          }));
-                        }}
-                        className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-bad)]"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        <span>Revert</span>
-                      </button>
-                    )}
+                      {req.gateBranchVa !== undefined && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            onClick={() => onJumpToVa(req.gateBranchVa!)}
+                            className="text-[var(--ds-accent)] hover:underline whitespace-nowrap"
+                          >
+                            Gate Branch 0x{req.gateBranchVa.toString(16)}
+                          </button>
+                          {req.gatePolarity && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {req.gatePolarity === 'jumps_to_accept'
+                                  ? 'jumps on pass'
+                                  : 'jumps on fail'}
+                              </span>
+                            </>
+                          )}
+                        </>
+                      )}
+                      {req.stringLiteralVa !== undefined && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            onClick={() => onJumpToVa(req.stringLiteralVa!)}
+                            className="text-[var(--ds-str)] hover:underline whitespace-nowrap"
+                          >
+                            Data Slot 0x{req.stringLiteralVa.toString(16)} (
+                            {Math.max(1, (req.stringLiteralCapacity ?? 1) - 1)} chars max)
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
 
-                  {feedback && (
-                    <div
+                  {/* Section 2: Interactive Input Tester (Live Length & Hash Diagnostics) */}
+                  <div className="space-y-2.5 border-t border-[var(--ds-border)] pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor={`prereq-input-${req.id}`}
+                        className="text-xs font-medium text-[var(--ds-text)]"
+                      >
+                        Test Candidate Input or Valid Example
+                      </label>
+
+                      <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                        <span className="text-[var(--ds-muted)]">
+                          {evalRes.charCount} chars
+                          {req.exactLength !== undefined
+                            ? ` / exact ${req.exactLength}`
+                            : req.minLength !== undefined
+                              ? ` / min ${req.minLength}`
+                              : ''}
+                        </span>
+                        <span aria-hidden="true" className="text-[var(--ds-muted)]">
+                          ·
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 font-medium ${
+                            evalRes.passed ? 'text-[var(--ds-good)]' : 'text-[var(--ds-bad)]'
+                          }`}
+                        >
+                          {evalRes.passed ? (
+                            <>
+                              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                              <span>{evalRes.headline}</span>
+                            </>
+                          ) : (
+                            <>
+                              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                              <span>{evalRes.headline}</span>
+                            </>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        id={`prereq-input-${req.id}`}
+                        type="text"
+                        value={prereqInputs[req.id] ?? ''}
+                        placeholder={`Valid example: ${req.exampleValid}`}
+                        onChange={(e) =>
+                          setPrereqInputs((prev) => ({ ...prev, [req.id]: e.target.value }))
+                        }
+                        className="min-w-0 flex-1 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2.5 py-1.5 font-mono text-xs text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPrereqInputs((prev) => ({ ...prev, [req.id]: req.exampleValid }))
+                        }
+                        className="shrink-0 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-text)]"
+                      >
+                        Use Valid Example
+                      </button>
+                    </div>
+
+                    {/* Live Hash Digest Comparison & Specific Diagnostic */}
+                    {req.hashAlgorithm && evalRes.computedHashHex && (
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
+                        <span>{PrerequisiteHashAlgorithmLabel(req.hashAlgorithm)}:</span>
+                        <span
+                          className={
+                            evalRes.computedHashHex.toLowerCase() ===
+                            (evalRes.expectedHashHex ?? '').toLowerCase()
+                              ? 'text-[var(--ds-good)]'
+                              : 'text-[var(--ds-warn)]'
+                          }
+                        >
+                          Input = {evalRes.computedHashHex}
+                        </span>
+                        {evalRes.expectedHashHex && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-[var(--ds-text)]">
+                              Expected = {evalRes.expectedHashHex}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    <p
                       className={`text-xs ${
-                        feedback.ok ? 'text-[var(--ds-good)]' : 'text-[var(--ds-bad)]'
+                        evalRes.passed ? 'text-[var(--ds-muted)]' : 'text-[var(--ds-bad)]'
                       }`}
                     >
-                      {feedback.text}
+                      {evalRes.detail}
+                    </p>
+                  </div>
+
+                  {/* Section 3: Auto-Patches & Ways to Not Need This Prerequisite */}
+                  <div className="space-y-2 border-t border-[var(--ds-border)] pt-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[var(--ds-text)]">
+                        Auto-Patches (Skip or Pre-Satisfy Prerequisite)
+                      </span>
+                      <span className="font-mono text-[11px] text-[var(--ds-muted)]">
+                        Valid example: {req.exampleValid}
+                      </span>
                     </div>
-                  )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {req.patchOptions.map((opt) => {
+                        const isPrimary = primaryBypassOption?.mode === opt.mode;
+                        return (
+                          <button
+                            key={`${opt.mode}-${opt.targetVa}`}
+                            type="button"
+                            onMouseEnter={() =>
+                              setHoveredPatchExplain((prev) => ({
+                                ...prev,
+                                [req.id]: opt.summary,
+                              }))
+                            }
+                            onFocus={() =>
+                              setHoveredPatchExplain((prev) => ({
+                                ...prev,
+                                [req.id]: opt.summary,
+                              }))
+                            }
+                            onClick={() => void handleApplyPrereq(req, opt)}
+                            className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-3 py-1.5 text-xs whitespace-nowrap transition-colors ${
+                              isPrimary
+                                ? 'border-[var(--ds-accent)] bg-[var(--ds-accent)] font-semibold text-white hover:opacity-90'
+                                : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] font-medium text-[var(--ds-text)] hover:border-[var(--ds-accent)]'
+                            }`}
+                          >
+                            <Wrench className="h-3 w-3 shrink-0" />
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+
+                      <button
+                        type="button"
+                        onClick={() => onEmulateAtVa(owningFn?.va ?? req.gateVa)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                      >
+                        <Play className="h-3 w-3 shrink-0 text-[var(--ds-call)]" />
+                        <span>Emulate</span>
+                      </button>
+
+                      {linkedPatch && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onRevertPatch(linkedPatch.va);
+                            setPrereqFeedback((prev) => ({
+                              ...prev,
+                              [req.id]: {
+                                ok: true,
+                                text: 'Reverted prerequisite patch back to pristine bytes.',
+                              },
+                            }));
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-bad)]"
+                        >
+                          <RotateCcw className="h-3 w-3 shrink-0" />
+                          <span>Revert</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {activeOptionSummary && (
+                      <p className="text-[11px] text-[var(--ds-muted)]">{activeOptionSummary}</p>
+                    )}
+
+                    {feedback && (
+                      <div
+                        className={`text-xs ${
+                          feedback.ok ? 'text-[var(--ds-good)]' : 'text-[var(--ds-bad)]'
+                        }`}
+                      >
+                        {feedback.text}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

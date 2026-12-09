@@ -414,7 +414,7 @@ export function decodeSingleInstruction(
     const rList = isByte ? REG8 : gpr;
     mnemonic = 'test';
     operands = `${m.rmText}, ${rList[m.regIdx]}`;
-  } else if ((op & 0xc4) === 0x00 && (op & 7) <= 5) {
+  } else if ((op & 0xc0) === 0x00 && (op & 7) <= 5) {
     // Standard ALU r/m, r | r, r/m | al/eax, imm
     const alu = ALU_OPS[(op >>> 3) & 7];
     const mode = op & 7;

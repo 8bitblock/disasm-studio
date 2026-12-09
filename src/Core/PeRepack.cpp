@@ -2099,7 +2099,8 @@ PeInPlaceIntegrityRepairResult RepairPatchedPeIntegrityHeadersInPlace(
 namespace {
 
 constexpr uint64_t kPatchManifestMagic = 0x314D505344534400ULL; // "\0DSDSPM1"
-constexpr uint32_t kPatchManifestVersion = 1u;
+constexpr uint32_t kPatchManifestVersionV1 = 1u;
+constexpr uint32_t kPatchManifestVersion   = 2u;
 constexpr size_t   kMaxManifestStringLen = 32768u;
 constexpr size_t   kMaxManifestRules = 16u;
 constexpr size_t   kMaxManifestSpans = 4096u;
@@ -2149,7 +2150,153 @@ bool readManifestVec(std::span<const uint8_t> buf, size_t& cursor, std::vector<u
     return true;
 }
 
+int parseHexNibbleChar(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool decodeHexStringBytes(std::string_view hexStr, std::vector<uint8_t>& out) {
+    out.clear();
+    int hi = -1;
+    for (char c : hexStr) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '-') continue;
+        const int nib = parseHexNibbleChar(c);
+        if (nib < 0) return false;
+        if (hi < 0) hi = nib;
+        else {
+            out.push_back(static_cast<uint8_t>((hi << 4) | nib));
+            hi = -1;
+        }
+    }
+    return hi < 0;
+}
+
+bool matchBytesWithAslrRelocation(
+    std::span<const uint8_t> expected,
+    std::span<const uint8_t> liveBytes,
+    bool is64Bit,
+    uint64_t sourceImageBase,
+    uint32_t sourceSizeOfImage,
+    uint64_t liveModuleBase,
+    std::vector<size_t>* relocatedOffsetsOut) {
+    if (relocatedOffsetsOut) relocatedOffsetsOut->clear();
+    if (expected.size() != liveBytes.size()) return false;
+    if (std::equal(expected.begin(), expected.end(), liveBytes.begin())) return true;
+
+    if (sourceImageBase == 0 || liveModuleBase == 0 || liveModuleBase == sourceImageBase) {
+        return false;
+    }
+    const uint32_t effSize = sourceSizeOfImage != 0 ? sourceSizeOfImage : 0x08000000u;
+    const size_t ptrSize = is64Bit ? 8u : 4u;
+    const uint64_t delta = liveModuleBase - sourceImageBase;
+
+    size_t idx = 0;
+    while (idx < expected.size()) {
+        // IMPORTANT: Windows PE ImageBases are 64 KB (0x10000) aligned, so the low 2 bytes
+        // of a relocated pointer in `liveBytes` match `expected`! Always check whether
+        // [idx .. idx + ptrSize) is a relocated in-image pointer BEFORE checking 1-byte equality.
+        if (idx + ptrSize <= expected.size()) {
+            if (is64Bit) {
+                uint64_t expPtr = 0, livePtr = 0;
+                (void)readLe(expected, idx, expPtr);
+                (void)readLe(liveBytes, idx, livePtr);
+                if (expPtr >= sourceImageBase && expPtr < sourceImageBase + effSize &&
+                    livePtr == expPtr + delta) {
+                    if (relocatedOffsetsOut) relocatedOffsetsOut->push_back(idx);
+                    idx += 8;
+                    continue;
+                }
+            } else {
+                uint32_t expPtr = 0, livePtr = 0;
+                (void)readLe(expected, idx, expPtr);
+                (void)readLe(liveBytes, idx, livePtr);
+                const uint32_t expectedLive32 = static_cast<uint32_t>(expPtr + static_cast<uint32_t>(delta));
+                if (expPtr >= static_cast<uint32_t>(sourceImageBase) &&
+                    static_cast<uint64_t>(expPtr) < sourceImageBase + effSize &&
+                    livePtr == expectedLive32) {
+                    if (relocatedOffsetsOut) relocatedOffsetsOut->push_back(idx);
+                    idx += 4;
+                    continue;
+                }
+            }
+        }
+        if (expected[idx] == liveBytes[idx]) {
+            ++idx;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 } // namespace
+
+PatchSpanLiveMatchStatus MatchAndRebasePatchSpanForLiveBase(
+    const PeRepackPatchSpan& span,
+    std::span<const uint8_t> liveBytes,
+    bool is64Bit,
+    uint64_t sourceImageBase,
+    uint32_t sourceSizeOfImage,
+    uint64_t liveModuleBase,
+    std::vector<uint8_t>& rebasedPatchedOut) {
+    rebasedPatchedOut = span.patchedBytes;
+    if (liveBytes.size() < span.origBytes.size() || span.origBytes.empty()) {
+        return PatchSpanLiveMatchStatus::Mismatch;
+    }
+
+    const size_t ptrSize = is64Bit ? 8u : 4u;
+    const uint32_t effSize = sourceSizeOfImage != 0 ? sourceSizeOfImage : 0x08000000u;
+    const bool hasAslrDelta = (sourceImageBase != 0 && liveModuleBase != 0 && liveModuleBase != sourceImageBase);
+    const uint64_t delta = hasAslrDelta ? (liveModuleBase - sourceImageBase) : 0;
+
+    // Rebase any in-image absolute pointer inside `rebasedPatchedOut` that corresponds to an
+    // ASLR-relocated slot or was authored against `sourceImageBase`.
+    auto rebasePatchedBuffer = [&](const std::vector<size_t>& origRelocSlots) {
+        if (!hasAslrDelta) return;
+        for (size_t off : origRelocSlots) {
+            if (off + ptrSize > rebasedPatchedOut.size()) continue;
+            if (is64Bit) {
+                uint64_t pVal = 0;
+                (void)readLe(std::span<const uint8_t>(rebasedPatchedOut), off, pVal);
+                if (pVal >= sourceImageBase && pVal < sourceImageBase + effSize) {
+                    putLe<uint64_t>(rebasedPatchedOut, off, pVal + delta);
+                }
+            } else {
+                uint32_t pVal = 0;
+                (void)readLe(std::span<const uint8_t>(rebasedPatchedOut), off, pVal);
+                if (pVal >= static_cast<uint32_t>(sourceImageBase) &&
+                    static_cast<uint64_t>(pVal) < sourceImageBase + effSize) {
+                    putLe<uint32_t>(rebasedPatchedOut, off, static_cast<uint32_t>(pVal + static_cast<uint32_t>(delta)));
+                }
+            }
+        }
+    };
+
+    std::vector<size_t> origRelocs;
+    const auto liveOrigSlice = liveBytes.subspan(0, span.origBytes.size());
+    if (matchBytesWithAslrRelocation(span.origBytes, liveOrigSlice, is64Bit,
+                                     sourceImageBase, sourceSizeOfImage, liveModuleBase, &origRelocs)) {
+        rebasePatchedBuffer(origRelocs);
+        if (liveBytes.size() >= rebasedPatchedOut.size() &&
+            std::equal(rebasedPatchedOut.begin(), rebasedPatchedOut.end(), liveBytes.begin())) {
+            return PatchSpanLiveMatchStatus::AlreadyPatched;
+        }
+        return PatchSpanLiveMatchStatus::MatchedOriginal;
+    }
+
+    if (liveBytes.size() >= span.patchedBytes.size()) {
+        const auto livePatchSlice = liveBytes.subspan(0, span.patchedBytes.size());
+        if (matchBytesWithAslrRelocation(span.patchedBytes, livePatchSlice, is64Bit,
+                                         sourceImageBase, sourceSizeOfImage, liveModuleBase, nullptr)) {
+            rebasedPatchedOut.assign(livePatchSlice.begin(), livePatchSlice.end());
+            return PatchSpanLiveMatchStatus::AlreadyPatched;
+        }
+    }
+
+    return PatchSpanLiveMatchStatus::Mismatch;
+}
 
 bool SerializePatchLauncherManifest(const PatchLauncherManifest& manifest,
                                     std::vector<uint8_t>& bytesOut,
@@ -2173,7 +2320,7 @@ bool SerializePatchLauncherManifest(const PatchLauncherManifest& manifest,
         return fail("Patch manifest exceeds supported rule or span count limits.");
 
     std::vector<uint8_t> body;
-    body.reserve(512);
+    body.reserve(544);
     appendLe<uint64_t>(body, kPatchManifestMagic);
     appendLe<uint32_t>(body, kPatchManifestVersion);
 
@@ -2182,9 +2329,13 @@ bool SerializePatchLauncherManifest(const PatchLauncherManifest& manifest,
     if (manifest.immediateDebugLaunch) flags |= 2u;
     if (manifest.useMemoryWriteFallback) flags |= 4u;
     if (manifest.preferUnpackedTarget) flags |= 8u;
+    if (manifest.isUnpackedTarget) flags |= 16u;
+    if (manifest.hasSelfIntegrityCheck) flags |= 32u;
     appendLe<uint32_t>(body, flags);
     appendLe<uint32_t>(body, manifest.settleDelayMs);
     appendLe<uint32_t>(body, manifest.timeoutMs);
+    appendLe<uint64_t>(body, manifest.sourceImageBase);
+    appendLe<uint32_t>(body, manifest.sourceSizeOfImage);
 
     if (!appendManifestStr(body, manifest.targetFileName) ||
         !appendManifestStr(body, manifest.targetFallbackPath))
@@ -2237,9 +2388,212 @@ bool SerializePatchLauncherManifest(const PatchLauncherManifest& manifest,
     return true;
 }
 
+bool ParseJsonPatchLauncherManifest(std::string_view jsonText,
+                                    PatchLauncherManifest& manifestOut,
+                                    std::string* errorOut) {
+    manifestOut = {};
+    auto fail = [&](std::string msg) {
+        if (errorOut) *errorOut = std::move(msg);
+        manifestOut = {};
+        return false;
+    };
+
+    auto extractStringField = [&](std::string_view src, std::string_view key, std::string& out) -> bool {
+        const std::string needle = "\"" + std::string(key) + "\"";
+        size_t pos = src.find(needle);
+        if (pos == std::string_view::npos) return false;
+        pos = src.find(':', pos + needle.size());
+        if (pos == std::string_view::npos) return false;
+        ++pos;
+        while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
+        if (pos >= src.size() || src[pos] != '"') return false;
+        ++pos;
+        std::string val;
+        while (pos < src.size() && src[pos] != '"') {
+            if (src[pos] == '\\' && pos + 1 < src.size()) {
+                ++pos;
+                if (src[pos] == 'n') val.push_back('\n');
+                else if (src[pos] == 'r') val.push_back('\r');
+                else if (src[pos] == 't') val.push_back('\t');
+                else val.push_back(src[pos]);
+            } else {
+                val.push_back(src[pos]);
+            }
+            ++pos;
+        }
+        out = std::move(val);
+        return true;
+    };
+
+    auto extractBoolField = [&](std::string_view src, std::string_view key, bool& out) -> bool {
+        const std::string needle = "\"" + std::string(key) + "\"";
+        size_t pos = src.find(needle);
+        if (pos == std::string_view::npos) return false;
+        pos = src.find(':', pos + needle.size());
+        if (pos == std::string_view::npos) return false;
+        ++pos;
+        while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
+        if (src.substr(pos).rfind("true", 0) == 0) { out = true; return true; }
+        if (src.substr(pos).rfind("false", 0) == 0) { out = false; return true; }
+        return false;
+    };
+
+    auto extractU64Field = [&](std::string_view src, std::string_view key, uint64_t& out) -> bool {
+        const std::string needle = "\"" + std::string(key) + "\"";
+        size_t pos = src.find(needle);
+        if (pos == std::string_view::npos) return false;
+        pos = src.find(':', pos + needle.size());
+        if (pos == std::string_view::npos) return false;
+        ++pos;
+        while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
+        bool quoted = false;
+        if (pos < src.size() && src[pos] == '"') { quoted = true; ++pos; }
+        int base = 10;
+        if (pos + 2 <= src.size() && src[pos] == '0' && (src[pos + 1] == 'x' || src[pos + 1] == 'X')) {
+            base = 16;
+            pos += 2;
+        }
+        uint64_t acc = 0;
+        bool any = false;
+        while (pos < src.size()) {
+            const char c = src[pos];
+            int d = -1;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (base == 16 && c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+            else if (base == 16 && c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+            if (d < 0 || d >= base) break;
+            acc = acc * static_cast<uint64_t>(base) + static_cast<uint64_t>(d);
+            any = true;
+            ++pos;
+        }
+        if (!any) return false;
+        (void)quoted;
+        out = acc;
+        return true;
+    };
+
+    if (!extractStringField(jsonText, "targetBinary", manifestOut.targetFileName)) {
+        if (!extractStringField(jsonText, "targetFileName", manifestOut.targetFileName)) {
+            (void)extractStringField(jsonText, "realNormalTarget", manifestOut.targetFileName);
+        }
+    }
+    (void)extractStringField(jsonText, "targetFallbackPath", manifestOut.targetFallbackPath);
+    if (manifestOut.targetFileName.empty() && manifestOut.targetFallbackPath.empty()) {
+        return fail("JSON patch manifest is missing targetBinary / targetFileName / realNormalTarget.");
+    }
+
+    if (!extractBoolField(jsonText, "isUnpackedTarget", manifestOut.isUnpackedTarget)) {
+        (void)extractBoolField(jsonText, "isUnpackedApp", manifestOut.isUnpackedTarget);
+    }
+    (void)extractBoolField(jsonText, "preferUnpackedTarget", manifestOut.preferUnpackedTarget);
+    (void)extractBoolField(jsonText, "targetIs64", manifestOut.targetIs64);
+    uint64_t imgBase = 0, imgSize = 0, settle = 0, timeout = 0;
+    if (extractU64Field(jsonText, "imageBase", imgBase) ||
+        extractU64Field(jsonText, "sourceImageBase", imgBase)) {
+        manifestOut.sourceImageBase = imgBase;
+        if (imgBase > 0xFFFFFFFFull) manifestOut.targetIs64 = true;
+    }
+    if (extractU64Field(jsonText, "sizeOfImage", imgSize) ||
+        extractU64Field(jsonText, "sourceSizeOfImage", imgSize)) {
+        manifestOut.sourceSizeOfImage = static_cast<uint32_t>(imgSize);
+    }
+    if (extractU64Field(jsonText, "settleDelayMs", settle)) {
+        manifestOut.settleDelayMs = static_cast<uint32_t>(settle);
+    }
+    if (extractU64Field(jsonText, "timeoutMs", timeout) && timeout >= 250) {
+        manifestOut.timeoutMs = static_cast<uint32_t>(timeout);
+    }
+
+    const size_t patchesKey = jsonText.find("\"patches\"");
+    if (patchesKey == std::string_view::npos) {
+        return fail("JSON patch manifest contains no \"patches\" array.");
+    }
+    const size_t arrOpen = jsonText.find('[', patchesKey);
+    const size_t arrClose = jsonText.rfind(']');
+    if (arrOpen == std::string_view::npos || arrClose == std::string_view::npos || arrClose <= arrOpen) {
+        return fail("Malformed \"patches\" array in JSON patch manifest.");
+    }
+
+    const std::string_view arrBody = jsonText.substr(arrOpen + 1, arrClose - arrOpen - 1);
+    size_t scan = 0;
+    while (scan < arrBody.size()) {
+        const size_t objOpen = arrBody.find('{', scan);
+        if (objOpen == std::string_view::npos) break;
+        int depth = 0;
+        size_t objClose = objOpen;
+        bool inQuotes = false;
+        for (; objClose < arrBody.size(); ++objClose) {
+            const char ch = arrBody[objClose];
+            if (ch == '"' && (objClose == 0 || arrBody[objClose - 1] != '\\')) inQuotes = !inQuotes;
+            if (inQuotes) continue;
+            if (ch == '{') ++depth;
+            else if (ch == '}') {
+                if (--depth == 0) break;
+            }
+        }
+        if (objClose >= arrBody.size()) return fail("Unterminated patch object in JSON manifest.");
+        const std::string_view obj = arrBody.substr(objOpen, objClose - objOpen + 1);
+        scan = objClose + 1;
+
+        bool enabled = true;
+        (void)extractBoolField(obj, "enabled", enabled);
+        if (!enabled) continue;
+
+        uint64_t rvaVal = 0;
+        if (!extractU64Field(obj, "rva", rvaVal)) {
+            uint64_t vaVal = 0;
+            if (extractU64Field(obj, "va", vaVal) && manifestOut.sourceImageBase != 0 &&
+                vaVal >= manifestOut.sourceImageBase) {
+                rvaVal = vaVal - manifestOut.sourceImageBase;
+            } else {
+                return fail("JSON patch entry is missing an RVA field.");
+            }
+        }
+
+        std::string origHex, patchHex;
+        if (!extractStringField(obj, "originalHex", origHex))
+            (void)extractStringField(obj, "originalBytes", origHex);
+        if (!extractStringField(obj, "patchedHex", patchHex))
+            (void)extractStringField(obj, "patchedBytes", patchHex);
+
+        PeRepackPatchSpan sp;
+        sp.rva = static_cast<uint32_t>(rvaVal);
+        if (!decodeHexStringBytes(origHex, sp.origBytes) ||
+            !decodeHexStringBytes(patchHex, sp.patchedBytes) ||
+            sp.patchedBytes.empty()) {
+            return fail("JSON patch entry contains invalid hex bytes.");
+        }
+        if (sp.origBytes.empty()) sp.origBytes = sp.patchedBytes;
+        manifestOut.memoryWriteSpans.push_back(std::move(sp));
+    }
+
+    if (manifestOut.memoryWriteSpans.empty()) {
+        return fail("JSON patch manifest contains zero active patch spans.");
+    }
+    manifestOut.useMemoryWriteFallback = true;
+    return true;
+}
+
 bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
                                 PatchLauncherManifest& manifestOut,
                                 std::string* errorOut) {
+    // Auto-detect UTF-8 JSON `.patch.json` manifests as well as binary `.dspatch` manifests.
+    size_t firstNonWs = 0;
+    if (bytes.size() >= 3 && bytes[0] == 0xEFu && bytes[1] == 0xBBu && bytes[2] == 0xBFu) {
+        firstNonWs = 3;
+    }
+    while (firstNonWs < bytes.size() &&
+           (bytes[firstNonWs] == ' ' || bytes[firstNonWs] == '\t' ||
+            bytes[firstNonWs] == '\r' || bytes[firstNonWs] == '\n')) {
+        ++firstNonWs;
+    }
+    if (firstNonWs < bytes.size() && bytes[firstNonWs] == '{') {
+        const std::string_view jsonSv(
+            reinterpret_cast<const char*>(bytes.data() + firstNonWs),
+            bytes.size() - firstNonWs);
+        return ParseJsonPatchLauncherManifest(jsonSv, manifestOut, errorOut);
+    }
+
     manifestOut = {};
     auto fail = [&](std::string msg) {
         if (errorOut) *errorOut = std::move(msg);
@@ -2266,7 +2620,7 @@ bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
     uint32_t version = 0, flags = 0;
     if (!take(magic) || magic != kPatchManifestMagic)
         return fail("Invalid patch manifest header magic.");
-    if (!take(version) || version != kPatchManifestVersion)
+    if (!take(version) || (version != kPatchManifestVersionV1 && version != kPatchManifestVersion))
         return fail("Unsupported patch manifest version.");
     if (!take(flags) || !take(manifestOut.settleDelayMs) || !take(manifestOut.timeoutMs))
         return fail("Truncated patch manifest header fields.");
@@ -2275,6 +2629,13 @@ bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
     manifestOut.immediateDebugLaunch = (flags & 2u) != 0;
     manifestOut.useMemoryWriteFallback = (flags & 4u) != 0;
     manifestOut.preferUnpackedTarget = (flags & 8u) != 0;
+    manifestOut.isUnpackedTarget = (flags & 16u) != 0;
+    manifestOut.hasSelfIntegrityCheck = (flags & 32u) != 0;
+
+    if (version >= 2u) {
+        if (!take(manifestOut.sourceImageBase) || !take(manifestOut.sourceSizeOfImage))
+            return fail("Truncated DSPM v2 ASLR image metadata.");
+    }
 
     if (!readManifestStr(payload, cur, manifestOut.targetFileName) ||
         !readManifestStr(payload, cur, manifestOut.targetFallbackPath))
@@ -2338,6 +2699,58 @@ bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
         return fail("Patch manifest has zero register patch rules.");
     if (manifestOut.useMemoryWriteFallback && manifestOut.memoryWriteSpans.empty())
         return fail("Patch manifest has zero memory patch spans.");
+    return true;
+}
+
+bool ApplyPatchManifestOfflineToPeBytes(const PatchLauncherManifest& manifest,
+                                        std::vector<uint8_t>& peBytesInOut,
+                                        bool allowUnpackedArtifactWrite,
+                                        size_t* appliedSpanCountOut,
+                                        std::string* errorOut) {
+    if (appliedSpanCountOut) *appliedSpanCountOut = 0;
+    auto fail = [&](std::string msg) {
+        if (errorOut) *errorOut = std::move(msg);
+        return false;
+    };
+    if (manifest.isUnpackedTarget && !allowUnpackedArtifactWrite) {
+        return fail("Offline disk modification (--copy / --in-place) is blocked for packed executables because RVA spans exist only in memory after runtime unpacking. Run patch.cmd directly for non-destructive live patching, or pass --unpacked to patch an unpacked artifact on disk.");
+    }
+    if (manifest.memoryWriteSpans.empty()) {
+        return fail("Patch manifest contains no byte patch spans for offline PE patching.");
+    }
+    ParsedPeInfo pe;
+    std::string parseErr;
+    if (!parseDiskPeBasic(peBytesInOut, pe, &parseErr)) {
+        return fail("Target file is not a valid PE32/PE32+ image: " + parseErr);
+    }
+
+    std::vector<uint8_t> working = peBytesInOut;
+    size_t applied = 0;
+    for (const auto& sp : manifest.memoryWriteSpans) {
+        if (sp.patchedBytes.empty()) continue;
+        size_t fileOff = 0;
+        if (!peRvaToFileOffset(pe, working.size(), sp.rva, fileOff) ||
+            fileOff + sp.patchedBytes.size() > working.size()) {
+            return fail("Patch span at RVA 0x" + std::to_string(sp.rva) + " is not backed by raw PE section bytes on disk.");
+        }
+        const auto curSlice = std::span<const uint8_t>(working.data() + fileOff, sp.patchedBytes.size());
+        if (!sp.origBytes.empty() && sp.origBytes.size() == sp.patchedBytes.size()) {
+            const bool matchesOrig = std::equal(sp.origBytes.begin(), sp.origBytes.end(), curSlice.begin());
+            const bool matchesPatched = std::equal(sp.patchedBytes.begin(), sp.patchedBytes.end(), curSlice.begin());
+            if (!matchesOrig && !matchesPatched) {
+                return fail("On-disk bytes at RVA 0x" + std::to_string(sp.rva) + " do not match expected original or patched bytes.");
+            }
+            if (matchesPatched) continue;
+        }
+        std::memcpy(working.data() + fileOff, sp.patchedBytes.data(), sp.patchedBytes.size());
+        ++applied;
+    }
+
+    if (applied > 0) {
+        (void)RepairPatchedPeIntegrityHeadersInPlace(working, /*binaryWasPatched=*/true, /*stripInvalidatedAuthenticode=*/true);
+    }
+    peBytesInOut = std::move(working);
+    if (appliedSpanCountOut) *appliedSpanCountOut = applied;
     return true;
 }
 
@@ -2454,11 +2867,12 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     const std::string unpackedArg = preferUnpackedTarget ? " --unpacked" : "";
 
     std::string out;
-    out.reserve(3800);
+    out.reserve(4600);
     out += "@echo off\r\n";
     out += "setlocal EnableExtensions DisableDelayedExpansion\r\n";
     out += "set \"DS_HOST=" + safeHost + "\"\r\n";
     out += "set \"DS_MANIFEST=%~dp0" + safeManifest + "\"\r\n";
+    out += "set \"DS_PREFER_UNPACKED=" + std::string(preferUnpackedTarget ? "1" : "0") + "\"\r\n";
     out += "set \"DS_RUNNER=%TEMP%\\WinAppPatchHost.exe\"\r\n";
     out += "set \"DS_SYNC=\"\r\n";
     out += "if defined DS_PATCH_LOG (\r\n";
@@ -2474,10 +2888,17 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "if /I \"%~1\"==\"--help\" goto :ds_help\r\n";
     out += "if /I \"%~1\"==\"-h\" goto :ds_help\r\n";
     out += "if \"%~1\"==\"/?\" goto :ds_help\r\n";
-    out += "if /I \"%~1\"==\"--wait\" set \"DS_SYNC=1\"\r\n";
-    out += "if /I \"%~1\"==\"--verify\" set \"DS_SYNC=1\"\r\n";
-    out += "if /I \"%~1\"==\"--status\" set \"DS_SYNC=1\"\r\n";
-    out += "if /I \"%~1\"==\"--dry-run\" set \"DS_SYNC=1\"\r\n";
+    out += "for %%A in (%*) do (\r\n";
+    out += "    if /I \"%%~A\"==\"--wait\" set \"DS_SYNC=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--verify\" set \"DS_SYNC=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--status\" set \"DS_SYNC=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--dry-run\" set \"DS_SYNC=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--list\" set \"DS_SYNC=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--copy\" set \"DS_SYNC=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--in-place\" set \"DS_SYNC=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--rollback\" set \"DS_SYNC=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--restore\" set \"DS_SYNC=1\"\r\n";
+    out += ")\r\n";
     out += "call :ds_log \"INFO\" \"INIT\" \"Patch launcher invoked for manifest %DS_MANIFEST%\"\r\n";
     out += "if not exist \"%DS_MANIFEST%\" (\r\n";
     out += "    call :ds_log \"ERROR\" \"PREFLIGHT\" \"Patch manifest not found at %DS_MANIFEST%\"\r\n";
@@ -2485,6 +2906,8 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "    echo Audit log: \"%DS_LOG%\"\r\n";
     out += "    exit /b 2\r\n";
     out += ")\r\n";
+    out += "if not exist \"%DS_HOST%\" if exist \"%~dp0DisasmStudio.exe\" set \"DS_HOST=%~dp0DisasmStudio.exe\"\r\n";
+    out += "if not exist \"%DS_HOST%\" if exist \"%~dp0build\\Release\\DisasmStudio.exe\" set \"DS_HOST=%~dp0build\\Release\\DisasmStudio.exe\"\r\n";
     out += "if exist \"%DS_HOST%\" (\r\n";
     out += "    copy /Y \"%DS_HOST%\" \"%DS_RUNNER%\" >nul 2>nul\r\n";
     out += "    if not errorlevel 1 if exist \"%DS_RUNNER%\" (\r\n";
@@ -2544,11 +2967,19 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "exit /b 1\r\n";
     out += "\r\n";
     out += ":ds_help\r\n";
-    out += "echo Usage: %~nx0 [--verify^|--status^|--dry-run^|--wait] [--dr] [--no-proc-check] [target args...]\r\n";
+    out += "echo Usage: %~nx0 [mode] [options] [target args...]\r\n";
+    out += "echo   --list               Print manifest target, ASLR image base, and RVA patch spans\r\n";
     out += "echo   --verify / --status  Validate manifest FNV-1a and on-disk baseline spans without launching\r\n";
     out += "echo   --dry-run            Validate manifest, target resolution, and patch span counts without launching\r\n";
+    out += "echo   --copy [out.exe]     Write an offline patched copy with repaired PE CheckSum (non-packed targets)\r\n";
+    out += "echo   --in-place           Create .bak backup and apply patches directly on disk (non-packed targets)\r\n";
+    out += "echo   --rollback           Restore untouched executable from .bak backup\r\n";
+    out += "echo   --settle-ms N        Override post-unpack settle delay in milliseconds (default 0)\r\n";
+    out += "echo   --timeout-ms N       Override unpack readiness timeout in milliseconds (default 20000)\r\n";
+    out += "echo   --target PATH        Override target executable path\r\n";
     out += "echo   --wait               Run patch host synchronously and propagate exit code\r\n";
     out += "echo   --dr                 Force hardware DR0-DR3 virtual-patch session mode\r\n";
+    out += "echo   --force-ram          Force non-debug runtime RAM patching mode\r\n";
     out += "echo   --no-proc-check      Skip interactive preflight process check\r\n";
     out += "echo   Audit log: \"%DS_LOG%\"\r\n";
     out += "exit /b 0\r\n";

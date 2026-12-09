@@ -53,6 +53,10 @@
 #include "../Core/Cond.h"              // CondOperand (compiled Watch expressions)
 #include "../Core/TracePlan.h"         // exact, gap-preserving native trace coverage
 #include "../Core/SnippetEmulator.h"   // deterministic sandboxed x86/x64 snippet emulator
+#include "../Core/CfgLayout.h"         // Sugiyama CFG visual model & multi-mode block cards
+#include "../Core/StringPatchPlanner.h"// safe 0x00-padded string & data literal patching
+#include "../Core/StackFrameAnalyzer.h"// static function stack-frame layout analyzer
+#include "../Core/DisassemblyMinimap.h"// 96-bin section/entropy/patch/BP minimap model
 #include <cstdint>
 #include <deque>
 #include <list>
@@ -475,6 +479,10 @@ private:
     void renderHex(AppContext& ctx);
     void hexCommitByte(AppContext& ctx, uint64_t off, uint8_t value);   // route an edit into the patch system
     void renderGraph(AppContext& ctx);
+    void renderCfgCanvas(AppContext& ctx, bool embeddedSplit);
+    void renderDisassemblyMinimapBar(AppContext& ctx);
+    void renderEmulatorWorkspace(AppContext& ctx, bool compactDrawer = false);
+    void renderEmulatorTab(AppContext& ctx);
     // Execution-coverage control and display. Site discovery walks the immutable
     // listing index in bounded slices; no whole-image CFG build occurs in render.
     void beginTraceSeedPlan(AppContext& ctx);
@@ -641,9 +649,9 @@ private:
     bool     cursorLive_ = false; // cursorVA_ is a debugger-session VA, independent of selected view
     uint64_t staticCursorVA_ = 0; // last mapped FILE focus, retained while browsing Live
     bool     staticCursorValid_ = false;
-    int      mainView_  = 0;     // 0=asm 1=pseudo 2=hex 3=graph 4=live 5=callgraph 7=overview (6 is legacy)
+    int      mainView_  = 0;     // 0=asm 1=pseudo 2=hex 3=graph 4=live 5=callgraph 7=overview 8=emulator
     int      workflowPreset_ = 0;
-    DocumentLocation viewPins_[8]{};
+    DocumentLocation viewPins_[9]{};
     uint64_t viewPinsImage_ = 0;
     bool     focusTypesTab_ = false;
     bool     focusResourcesTab_ = false;
@@ -741,6 +749,9 @@ private:
     bool followStaticInstruction(AppContext& ctx, uint64_t address);
     bool restoreListingInstructionBoundary(AppContext& ctx, uint64_t address, std::string& error);
     bool beginStaticInstructionPatch(AppContext& ctx, uint64_t address);
+    bool beginStaticDataOrStringPatch(AppContext& ctx, uint64_t address, uint32_t hintLen = 0);
+    bool applyStaticSpanPatch(AppContext& ctx, uint64_t address, std::vector<uint8_t> replacement,
+                              PatchApplyOutcome* outcome = nullptr);
     bool beginLiveInstructionPatch(AppContext& ctx, const DbgSnapshot& snap, uint64_t address);
     bool prepareInstructionPatchDraft(const std::vector<Instruction>& instructions, Arch arch);
     bool applyStaticInstructionPatch(AppContext& ctx, uint64_t address,
@@ -1046,6 +1057,13 @@ private:
     uint32_t              patchPopupPid_ = 0;
     uint64_t              patchPopupSessionGeneration_ = 0;
     bool                  patchPadNop_ = true;   // NOP-pad a short encoding up to the original length
+    bool                  patchIsDataLiteral_ = false;
+    DetectedStringSlot    patchDetectedString_;
+    char                  patchStringBuf_[1024] = "";
+    int                   patchStringEncoding_ = 0;   // 0=ASCII/UTF-8, 1=UTF-16LE
+    int                   patchStringNullPolicy_ = 0; // 0=NUL+0x00 fill, 1=NUL preserve tail, 2=exact no NUL
+    bool                  patchStringEscapes_ = true;
+    bool                  patchStringAllowOverflow_ = false;
     // Destination for newly-created patch records. A disabled destination is
     // intentionally selectable so mutually-exclusive alternatives can be
     // authored without changing the current static/live experiment.
@@ -1599,6 +1617,32 @@ private:
     // bytes change (see renderGraph) rather than every frame.
     ControlFlowGraph      cfgCache_;
     uint64_t              cfgCacheSig_ = ~0ull;
+    CfgVisualModel        cfgVisualModel_;
+    uint64_t              cfgVisualSig_ = ~0ull;
+    DecompResult          cfgFallbackC_;
+    DecompResult          cfgFallbackPy_;
+    DecompileIRFunction   cfgFallbackIr_;
+    uint64_t              cfgFallbackSig_ = ~0ull;
+    CfgBlockDisplayMode   cfgDisplayMode_ = CfgBlockDisplayMode::Assembly;
+    char                  cfgSearchBuf_[96] = "";
+    std::unordered_set<uint64_t> cfgFoldedBlocks_;
+    bool                  cfgOverlayEmulator_ = true;
+    bool                  splitCfgOpen_ = false;
+    float                 splitCfgWidth_ = 0.0f;
+    DisassemblyMinimapModel minimapCache_;
+    uint64_t              minimapCacheSig_ = ~0ull;
+    SnippetEmulatorRegisters emuInitRegs_{};
+    bool                  emuCustomRegs_ = false;
+    int                   emuMaxSteps_ = 128;
+    int                   emuStepCursor_ = 0;
+    bool                  emuFollowCalls_ = true;
+    uint64_t              emuStubRet_ = 1;
+    char                  emuStopVaBuf_[32] = "";
+    char                  emuSeedRcx_[128] = "";
+    char                  emuSeedRdx_[128] = "";
+    SnippetEmulatorResult emuResult_;
+    bool                  emuHasResult_ = false;
+    bool                  emuFocus_ = false;
 
     // Trace coverage is session-only debugger state. Basic-block candidates are
     // derived incrementally from lazy CodePages, then grouped by owning page and
