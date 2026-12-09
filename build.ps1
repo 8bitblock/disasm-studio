@@ -64,7 +64,9 @@ param(
     [ValidateRange(1, 64)] [int] $MaxParallelProjects = 1,
     [ValidateRange(1, 64)] [int] $MaxCompileProcesses = 2,
     [ValidateSet('quiet', 'minimal', 'normal', 'detailed', 'diagnostic')]
-    [string] $Verbosity = 'minimal'
+    [string] $Verbosity = 'minimal',
+    [switch] $Launch,
+    [switch] $PreflightOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,12 +74,44 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $solution = Join-Path $root 'DisasmStudio.sln'
 if (-not (Test-Path $solution)) { Write-Error "Solution not found: $solution"; exit 1 }
 
+# Auto-scale compiler worker count on local desktop runs when not explicitly set.
+$isCiEnvironment = (-not [string]::IsNullOrWhiteSpace($env:CI)) -or (-not [string]::IsNullOrWhiteSpace($env:GITHUB_ACTIONS))
+if (-not $PSBoundParameters.ContainsKey('MaxCompileProcesses') -and -not $isCiEnvironment) {
+    $logicalCores = [Math]::Max(1, [Environment]::ProcessorCount)
+    $ramCap = 6
+    try {
+        $osInfo = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+        if ($osInfo -and $osInfo.TotalVisibleMemorySize) {
+            $totalGiB = [double]$osInfo.TotalVisibleMemorySize / (1024.0 * 1024.0)
+            $ramCap = [Math]::Max(2, [int][Math]::Floor($totalGiB / 2.5))
+        }
+    } catch {
+        # Keep conservative cap if WMI/CIM is unavailable.
+    }
+    $MaxCompileProcesses = [Math]::Min(6, [Math]::Min($logicalCores, $ramCap))
+    $MaxCompileProcesses = [Math]::Max(2, $MaxCompileProcesses)
+}
+
 # One toolchain selection is shared with all test entry points.
 . (Join-Path $root 'tools\BuildToolchain.ps1')
 $toolchain = Get-DsBuildToolchain -VisualStudioPath $VisualStudioPath
 $selectedVisualStudio = $toolchain.VisualStudio
 $toolsetVersion = $toolchain.Version
 $msbuild = $toolchain.MSBuild
+
+# Check whether MSBuild user-wide vcpkg integration is active, and auto-discover a
+# local vcpkg checkout if needed so fresh machines build without extra setup.
+$localAppData = [Environment]::GetEnvironmentVariable('LOCALAPPDATA')
+$vcpkgUserTargets = if ($localAppData) { Join-Path $localAppData 'vcpkg\vcpkg.user.targets' } else { $null }
+$hasIntegratedVcpkg = $false
+if ($vcpkgUserTargets -and (Test-Path -LiteralPath $vcpkgUserTargets -PathType Leaf)) {
+    $userTargetsText = [IO.File]::ReadAllText($vcpkgUserTargets)
+    $m = [regex]::Match($userTargetsText, 'Project="([^"]+vcpkg\.targets)"', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($m.Success -and (Test-Path -LiteralPath $m.Groups[1].Value -PathType Leaf)) {
+        $hasIntegratedVcpkg = $true
+    }
+}
+
 $resolvedVcpkgRoot = $null
 if ($VcpkgRoot) {
     $candidateVcpkgRoot = if ([IO.Path]::IsPathRooted($VcpkgRoot)) {
@@ -90,10 +124,103 @@ if ($VcpkgRoot) {
         Write-Error "vcpkg.exe was not found under VcpkgRoot: $resolvedVcpkgRoot"
         exit 1
     }
+} elseif (-not $hasIntegratedVcpkg) {
+    $searchCandidates = @(
+        [Environment]::GetEnvironmentVariable('VCPKG_ROOT'),
+        (Join-Path $root '.vcpkg'),
+        (Join-Path $root 'vcpkg'),
+        (if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'vcpkg' } else { $null }),
+        'C:\vcpkg',
+        'C:\src\vcpkg',
+        'C:\dev\vcpkg',
+        (Join-Path $selectedVisualStudio 'VC\vcpkg')
+    )
+    foreach ($cand in $searchCandidates) {
+        if ([string]::IsNullOrWhiteSpace($cand)) { continue }
+        $fullCand = [IO.Path]::GetFullPath($cand).TrimEnd([char[]]'\/')
+        if ((Test-Path -LiteralPath (Join-Path $fullCand 'vcpkg.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $fullCand 'scripts\buildsystems\msbuild\vcpkg.targets') -PathType Leaf)) {
+            $resolvedVcpkgRoot = $fullCand
+            break
+        }
+    }
+    if (-not $resolvedVcpkgRoot) {
+        Write-Host "ERROR: vcpkg was not found (and MSBuild global vcpkg integration is not configured)." -ForegroundColor Red
+        Write-Host "Install and integrate vcpkg once with:" -ForegroundColor Yellow
+        Write-Host "  git clone https://github.com/microsoft/vcpkg C:\vcpkg"
+        Write-Host "  C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics"
+        Write-Host "  C:\vcpkg\vcpkg.exe integrate install"
+        Write-Host "Or pass an existing checkout via: .\build.ps1 -VcpkgRoot <path-to-vcpkg>"
+        exit 1
+    }
 }
 
-# --- Pick the target -----------------------------------------------------------
+$installedTree = $null
+if ($VcpkgInstalledDir) {
+    $installedTree = if ([IO.Path]::IsPathRooted($VcpkgInstalledDir)) { $VcpkgInstalledDir }
+                     else { Join-Path $root $VcpkgInstalledDir }
+    $installedTree = [IO.Path]::GetFullPath($installedTree).TrimEnd([char[]]'\/')
+}
+
+function Get-DsVcpkgHeaderFingerprint {
+    param([string]$RepoRoot, [string]$ExplicitInstalledDir)
+    $manifestPath = Join-Path $RepoRoot 'vcpkg.json'
+    $manifestHash = if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        (Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash
+    } else {
+        'no-manifest'
+    }
+    $incRoot = if ($ExplicitInstalledDir) {
+        Join-Path $ExplicitInstalledDir 'x64-windows-static\include'
+    } else {
+        Join-Path $RepoRoot 'vcpkg_installed\x64-windows-static\include'
+    }
+    if (-not (Test-Path -LiteralPath $incRoot -PathType Container)) {
+        return "manifest=$manifestHash|headers=not-installed-yet"
+    }
+    $headers = @(Get-ChildItem -LiteralPath $incRoot -Recurse -File -Filter '*.h' -ErrorAction SilentlyContinue)
+    $latestTicks = 0L
+    foreach ($h in $headers) {
+        if ($h.LastWriteTimeUtc.Ticks -gt $latestTicks) {
+            $latestTicks = $h.LastWriteTimeUtc.Ticks
+        }
+    }
+    return "manifest=$manifestHash|count=$($headers.Count)|latestUtcTicks=$latestTicks"
+}
+
+if ($PreflightOnly) {
+    Write-Host "=== DisasmStudio Windows Build Preflight ===" -ForegroundColor Cyan
+    Write-Host "MSBuild : $msbuild"
+    Write-Host "VS root : $selectedVisualStudio"
+    Write-Host "v143    : $toolsetVersion"
+    if ($resolvedVcpkgRoot) {
+        Write-Host "vcpkg   : $resolvedVcpkgRoot (auto-bound)"
+    } elseif ($hasIntegratedVcpkg) {
+        Write-Host "vcpkg   : MSBuild user integration ($vcpkgUserTargets)"
+    }
+    $dotnetCmd = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+    if ($dotnetCmd) {
+        Write-Host ".NET SDK: $($dotnetCmd.Source)"
+    } else {
+        Write-Host ".NET SDK: not on PATH (optional unless rebuilding managed debugger adapter from source)" -ForegroundColor Yellow
+    }
+    & (Join-Path $root 'tools\validate_build_sources.ps1') -SourceRoot $root
+    Write-Host "`nPreflight PASSED. Run .\build.cmd (or .\build.ps1) to build DisasmStudio.exe." -ForegroundColor Green
+    exit 0
+}
+
+# --- Pick the target (and guard against stale .obj files after vcpkg header updates) ---
 $target = if ($Clean) { 'Clean' } elseif ($Rebuild) { 'Rebuild' } else { 'Build' }
+$intRoot = Join-Path $root 'build\int'
+$stampFile = Join-Path $intRoot "vcpkg-header-stamp-$Configuration.txt"
+$preBuildStamp = Get-DsVcpkgHeaderFingerprint -RepoRoot $root -ExplicitInstalledDir $installedTree
+if ($target -eq 'Build' -and (Test-Path -LiteralPath $stampFile -PathType Leaf)) {
+    $previousStamp = ([IO.File]::ReadAllText($stampFile)).Trim()
+    if ($previousStamp -and $previousStamp -ne $preBuildStamp -and -not $preBuildStamp.EndsWith('not-installed-yet')) {
+        Write-Host "Detected vcpkg manifest/header change since last $Configuration build; promoting to Rebuild to avoid stale .obj layouts." -ForegroundColor Yellow
+        $target = 'Rebuild'
+    }
+}
 
 Write-Host "MSBuild : $msbuild"
 Write-Host "VS root : $selectedVisualStudio"
@@ -119,11 +246,16 @@ $arguments = @(
 )
 if ($resolvedVcpkgRoot) {
     $arguments += "/p:VcpkgRoot=$resolvedVcpkgRoot\"
+    if (-not $hasIntegratedVcpkg) {
+        $vcpkgProps = Join-Path $resolvedVcpkgRoot 'scripts\buildsystems\msbuild\vcpkg.props'
+        $vcpkgTargets = Join-Path $resolvedVcpkgRoot 'scripts\buildsystems\msbuild\vcpkg.targets'
+        if ((Test-Path -LiteralPath $vcpkgProps -PathType Leaf) -and (Test-Path -LiteralPath $vcpkgTargets -PathType Leaf)) {
+            $arguments += "/p:ForceImportBeforeCppProps=$vcpkgProps"
+            $arguments += "/p:ForceImportAfterCppTargets=$vcpkgTargets"
+        }
+    }
 }
-if ($VcpkgInstalledDir) {
-    $installedTree = if ([IO.Path]::IsPathRooted($VcpkgInstalledDir)) { $VcpkgInstalledDir }
-                     else { Join-Path $root $VcpkgInstalledDir }
-    $installedTree = [IO.Path]::GetFullPath($installedTree).TrimEnd([char[]]'\/')
+if ($installedTree) {
     $arguments += "/p:VcpkgInstalledDir=$installedTree\"
 }
 if ($PSVersionTable.PSEdition -eq 'Core') {
@@ -144,12 +276,27 @@ try {
 
 if ($code -eq 0) {
     if ($target -ne 'Clean') {
+        try {
+            New-Item -ItemType Directory -Force -Path $intRoot | Out-Null
+            $postBuildStamp = Get-DsVcpkgHeaderFingerprint -RepoRoot $root -ExplicitInstalledDir $installedTree
+            [IO.File]::WriteAllText($stampFile, $postBuildStamp, [Text.UTF8Encoding]::new($false))
+        } catch {
+            # Non-fatal stamp update
+        }
         $exe = Join-Path $root "build\$Configuration\DisasmStudio.exe"
-        Write-Host "`nBuild succeeded -> $exe"
+        Write-Host "`nBuild succeeded -> $exe" -ForegroundColor Green
+        if ($Launch -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            Write-Host "Launching $exe ..."
+            Start-Process -FilePath $exe
+        }
     } else {
+        if (Test-Path -LiteralPath $stampFile -PathType Leaf) {
+            Remove-Item -LiteralPath $stampFile -Force -ErrorAction SilentlyContinue
+        }
         Write-Host "`nClean succeeded."
     }
 } else {
     Write-Host "`nBuild FAILED (MSBuild exit code $code)." -ForegroundColor Red
+    Write-Host "Tip: If dependency headers recently changed, run '.\build.cmd rebuild' (or '.\build.ps1 -Rebuild')." -ForegroundColor Yellow
 }
 exit $code

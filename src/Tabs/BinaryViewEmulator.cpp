@@ -103,12 +103,12 @@ void BinaryViewTab::renderEmulatorWorkspace(AppContext& ctx, bool compactDrawer)
     ImGui::SameLine(0, 8.0f * scale);
     if (ImGui::SmallButton("Seed Prereq Inputs")) {
         const auto& rep = ensureStartupRequirements(ctx);
-        for (const auto& item : rep.items) {
-            if (!item.validExamples.empty()) {
+        for (const auto& item : rep.requirements) {
+            if (!item.validExample.empty()) {
                 if (emuSeedRcx_[0] == '\0')
-                    std::snprintf(emuSeedRcx_, sizeof(emuSeedRcx_), "%s", item.validExamples.front().c_str());
+                    std::snprintf(emuSeedRcx_, sizeof(emuSeedRcx_), "%s", item.validExample.c_str());
                 else if (emuSeedRdx_[0] == '\0')
-                    std::snprintf(emuSeedRdx_, sizeof(emuSeedRdx_), "%s", item.validExamples.front().c_str());
+                    std::snprintf(emuSeedRdx_, sizeof(emuSeedRdx_), "%s", item.validExample.c_str());
             }
         }
     }

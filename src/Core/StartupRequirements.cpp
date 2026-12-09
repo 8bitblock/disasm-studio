@@ -1649,7 +1649,7 @@ StartupValidationResult ValidateStartupCandidate(
         size_t failed = 0;
         for (const auto& c : res.checks) if (!c.passed) ++failed;
         res.summary = std::to_string(failed) + " of " + std::to_string(res.checks.size()) +
-                      " startup prerequisite check(s) failed — use a valid example or apply an auto-bypass patch.";
+                      " startup prerequisite check(s) failed -- use a valid example or apply an auto-bypass patch.";
     }
     return res;
 }
@@ -1926,7 +1926,7 @@ PlainFunctionGuide BuildPlainFunctionGuide(
     }
 
     for (int slot : usedParams)
-        guide.parameters.push_back(paramNameForSlot(binary, slot) + " — read before overwrite");
+        guide.parameters.push_back(paramNameForSlot(binary, slot) + " - read before overwrite");
     if (guide.parameters.empty())
         guide.parameters.push_back("No direct register parameters observed in first 80 instructions.");
 
@@ -2671,7 +2671,7 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
         plan.patchedLiteral = false;
         plan.targetVA = req.checkVA;
         plan.summary = "Forced validator routine at " + hexVa(req.checkVA) +
-                       " to return 1 (`mov eax, 1; ret`) — prerequisite check skipped.";
+                       " to return 1 (`mov eax, 1; ret`) -- prerequisite check skipped.";
         return plan;
     }
 

@@ -380,9 +380,20 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                                 : "NOPs out this conditional failure jump so execution always falls through to the passing path without needing the prerequisite.");
                     }
                 }
-                const Section* checkSec = r.hasCheckVA ? bin.sectionContainingVA(r.checkVA) : nullptr;
+                bool checkInExec = false;
+                uint64_t checkFileOff = 0;
+                if (r.hasCheckVA && bin.vaToOffset(r.checkVA, checkFileOff)) {
+                    for (const auto& sec : bin.sections()) {
+                        if (sec.executable &&
+                            checkFileOff >= sec.rawOffset &&
+                            checkFileOff - sec.rawOffset < sec.rawSize) {
+                            checkInExec = true;
+                            break;
+                        }
+                    }
+                }
                 const bool canForceFnReturn =
-                    checkSec && checkSec->executable &&
+                    checkInExec &&
                     r.kind != StartupReqKind::ConfigFile &&
                     r.kind != StartupReqKind::RegistryState &&
                     r.kind != StartupReqKind::NetworkEndpoint &&
