@@ -633,8 +633,8 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         bakIn.close();
         const auto res = ds::WriteArtifactBytes(targetFs, bakBytes);
         if (!res.success) {
-            audit.write("ERROR", "ROLLBACK_WRITE_FAIL", res.message);
-            EmitPatchLauncherConsoleText("ERROR: Could not restore backup: " + res.message + "\r\n");
+            audit.write("ERROR", "ROLLBACK_WRITE_FAIL", res.error);
+            EmitPatchLauncherConsoleText("ERROR: Could not restore backup: " + res.error + "\r\n");
             return 1;
         }
         audit.write("INFO", "ROLLBACK_OK", "Restored pristine executable from .bak backup");
@@ -672,8 +672,8 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             if (!std::filesystem::exists(bakFs, ec)) {
                 const auto bakWrite = ds::WriteArtifactBytes(bakFs, originalDiskBytes);
                 if (!bakWrite.success) {
-                    audit.write("ERROR", "OFFLINE_BAK_FAIL", bakWrite.message);
-                    EmitPatchLauncherConsoleText("ERROR: Failed creating .bak backup: " + bakWrite.message + "\r\n");
+                    audit.write("ERROR", "OFFLINE_BAK_FAIL", bakWrite.error);
+                    EmitPatchLauncherConsoleText("ERROR: Failed creating .bak backup: " + bakWrite.error + "\r\n");
                     return 1;
                 }
             }
@@ -687,8 +687,8 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         }
         const auto writeRes = ds::WriteArtifactBytes(outFs, peBytes);
         if (!writeRes.success) {
-            audit.write("ERROR", "OFFLINE_WRITE_FAIL", writeRes.message);
-            EmitPatchLauncherConsoleText("ERROR: Failed writing patched executable: " + writeRes.message + "\r\n");
+            audit.write("ERROR", "OFFLINE_WRITE_FAIL", writeRes.error);
+            EmitPatchLauncherConsoleText("ERROR: Failed writing patched executable: " + writeRes.error + "\r\n");
             return 1;
         }
         const std::string outUtf8 = Utf8FromWide(outFs.wstring().c_str());

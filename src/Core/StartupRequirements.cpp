@@ -1175,7 +1175,7 @@ bool ComputeKnownPrerequisiteHash(
                 crc = (crc >> 1) ^ (0xEDB88320u & mask);
             }
         }
-        digestOut = ~crc;
+        digestOut = static_cast<uint64_t>(crc ^ 0xFFFFFFFFu);
         return true;
     }
     if (alg.find("additive") != std::string::npos) {
