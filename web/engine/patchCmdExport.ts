@@ -1,32 +1,11 @@
 import type {
-  BinarySection,
-  ExportedPatchCmdBundle,
-  PatchCmdExportOptions,
-  PatchCmdFlagCapability,
-  PatchSpanRecord,
-  PeHeaderRepairSummary,
+  BinaryMetadataSnapshot,
+  BytePatchRecord,
+  PatchExportBundle,
+  UnpackedPatchRunResult,
 } from '../types';
-import { formatHexVa } from './x86Decoder';
 
-const FNV_OFFSET_BASIS_64 = 0xcbf29ce484222325n;
-const FNV_PRIME_64 = 0x100000001b3n;
-const MASK_64 = 0xffffffffffffffffn;
-
-export const DEFAULT_PATCH_CMD_OPTIONS: PatchCmdExportOptions = {
-  recalculatePeChecksum: true,
-  defaultMode: 'copy_on_write',
-};
-
-export function computeFnv1a64Hex(buf: Uint8Array): string {
-  let hash = FNV_OFFSET_BASIS_64;
-  for (let i = 0; i < buf.length; i++) {
-    hash ^= BigInt(buf[i]);
-    hash = (hash * FNV_PRIME_64) & MASK_64;
-  }
-  return hash.toString(16).toUpperCase().padStart(16, '0');
-}
-
-const SHA256_K = new Uint32Array([
+const K256 = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
   0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -37,14 +16,23 @@ const SHA256_K = new Uint32Array([
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
-function rotr32(v: number, n: number): number {
-  return (v >>> n) | (v << (32 - n));
+const UNPACKED_SUFFIXES = [
+  '.static-unpacked.exe',
+  '.static-recovered-analysis.exe',
+  '.passive-recovered-analysis.exe',
+  '.passive-reconstructed.exe',
+  '.unpacked.exe',
+  '_unpacked.exe',
+] as const;
+
+function rotr(x: number, n: number): number {
+  return (x >>> n) | (x << (32 - n));
 }
 
 /**
- * Pure synchronous FIPS 180-4 SHA-256 implementation for deterministic worker & test verification.
+ * Pure FIPS 180-4 SHA-256 digest (synchronous, works in Node tests and Web Workers).
  */
-export function computeSha256Hex(buf: Uint8Array): string {
+export function sha256Hex(bytes: Uint8Array): string {
   let h0 = 0x6a09e667;
   let h1 = 0xbb67ae85;
   let h2 = 0x3c6ef372;
@@ -54,25 +42,35 @@ export function computeSha256Hex(buf: Uint8Array): string {
   let h6 = 0x1f83d9ab;
   let h7 = 0x5be0cd19;
 
-  const bitLenHi = Math.floor((buf.length * 8) / 0x100000000);
-  const bitLenLo = (buf.length * 8) >>> 0;
-  const paddedLen = Math.ceil((buf.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(buf);
-  padded[buf.length] = 0x80;
-
-  const dv = new DataView(padded.buffer);
-  dv.setUint32(paddedLen - 8, bitLenHi, false);
-  dv.setUint32(paddedLen - 4, bitLenLo, false);
-
+  const len = bytes.length;
+  const bitLenHi = Math.floor((len * 8) / 0x100000000);
+  const bitLenLo = (len * 8) >>> 0;
+  const padLen = (len + 9 + 63) & ~63;
   const w = new Uint32Array(64);
-  for (let chunk = 0; chunk < paddedLen; chunk += 64) {
+  const block = new Uint8Array(64);
+
+  for (let offset = 0; offset < padLen; offset += 64) {
+    block.fill(0);
+    const rem = len - offset;
+    if (rem > 0) {
+      block.set(bytes.subarray(offset, offset + Math.min(64, rem)));
+    }
+    if (rem >= 0 && rem < 64) {
+      block[rem] = 0x80;
+    }
+    if (offset + 64 === padLen) {
+      const dv = new DataView(block.buffer);
+      dv.setUint32(56, bitLenHi, false);
+      dv.setUint32(60, bitLenLo, false);
+    }
+
+    const dv = new DataView(block.buffer);
     for (let i = 0; i < 16; i++) {
-      w[i] = dv.getUint32(chunk + i * 4, false);
+      w[i] = dv.getUint32(i * 4, false);
     }
     for (let i = 16; i < 64; i++) {
-      const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
       w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
     }
 
@@ -86,10 +84,10 @@ export function computeSha256Hex(buf: Uint8Array): string {
     let h = h7;
 
     for (let i = 0; i < 64; i++) {
-      const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
       const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
-      const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const temp1 = (h + S1 + ch + K256[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
       const maj = (a & b) ^ (a & c) ^ (b & c);
       const temp2 = (S0 + maj) >>> 0;
 
@@ -114,646 +112,756 @@ export function computeSha256Hex(buf: Uint8Array): string {
   }
 
   return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((v) => (v >>> 0).toString(16).toUpperCase().padStart(8, '0'))
+    .map((v) => v.toString(16).padStart(8, '0'))
     .join('');
 }
 
-function readU16LE(buf: Uint8Array, off: number): number {
-  if (off < 0 || off + 2 > buf.length) return 0;
-  return buf[off] | (buf[off + 1] << 8);
-}
-
-function readU32LE(buf: Uint8Array, off: number): number {
-  if (off < 0 || off + 4 > buf.length) return 0;
-  return (
-    (buf[off] |
-      (buf[off + 1] << 8) |
-      (buf[off + 2] << 16) |
-      (buf[off + 3] << 24)) >>>
-    0
-  );
-}
-
-function writeU32LE(buf: Uint8Array, off: number, val: number): void {
-  if (off < 0 || off + 4 > buf.length) return;
-  buf[off] = val & 0xff;
-  buf[off + 1] = (val >>> 8) & 0xff;
-  buf[off + 2] = (val >>> 16) & 0xff;
-  buf[off + 3] = (val >>> 24) & 0xff;
-}
-
 /**
- * Locates the PE OptionalHeader.CheckSum file offset if `buf` is a valid PE32 / PE32+ image.
+ * 64-bit FNV-1a digest rendered as a 16-char lowercase hex string.
  */
-export function locatePeCheckSumOffset(buf: Uint8Array): number {
-  if (buf.length < 0x98 || buf[0] !== 0x4d || buf[1] !== 0x5a) return -1;
-  const peOff = readU32LE(buf, 0x3c);
-  if (
-    peOff < 0x40 ||
-    peOff + 24 + 68 > buf.length ||
-    buf[peOff] !== 0x50 ||
-    buf[peOff + 1] !== 0x45 ||
-    buf[peOff + 2] !== 0 ||
-    buf[peOff + 3] !== 0
-  ) {
-    return -1;
+export function fnv1a64Hex(bytes: Uint8Array): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  if (bytes.length <= 8 * 1024 * 1024) {
+    for (let i = 0; i < bytes.length; i++) {
+      hash = ((hash ^ BigInt(bytes[i])) * prime) & mask;
+    }
+  } else {
+    const head = Math.min(bytes.length, 65536);
+    for (let i = 0; i < head; i++) {
+      hash = ((hash ^ BigInt(bytes[i])) * prime) & mask;
+    }
+    const step = Math.max(1, Math.floor(bytes.length / 65536));
+    for (let i = head; i < bytes.length; i += step) {
+      hash = ((hash ^ BigInt(bytes[i])) * prime) & mask;
+    }
+    hash = ((hash ^ BigInt(bytes.length)) * prime) & mask;
   }
-  const optOff = peOff + 24;
-  const magic = readU16LE(buf, optOff);
-  if (magic !== 0x10b && magic !== 0x20b) return -1;
-  return optOff + 64;
+  return hash.toString(16).padStart(16, '0');
 }
 
 /**
- * Standard 16-bit folding PE OptionalHeader.CheckSum calculation (skipping the 4-byte CheckSum field).
+ * Windows IMAGEHLP!CheckSumMappedFile 16-bit folding ones'-complement sum + file length.
  */
-export function computePeCheckSum(
-  buf: Uint8Array,
-  checksumOffset = locatePeCheckSumOffset(buf)
-): number {
+export function computePeFileChecksum(bytes: Uint8Array): { checksum: number; checksumOffset: number } {
+  let checksumOffset = -1;
+  if (bytes.length >= 0x40 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const lfanew = dv.getUint32(0x3c, true);
+    if (lfanew >= 0x40 && lfanew + 0x5c <= bytes.length) {
+      if (
+        bytes[lfanew] === 0x50 &&
+        bytes[lfanew + 1] === 0x45 &&
+        bytes[lfanew + 2] === 0 &&
+        bytes[lfanew + 3] === 0
+      ) {
+        const optMagic = dv.getUint16(lfanew + 24, true);
+        if (optMagic === 0x10b || optMagic === 0x20b) {
+          checksumOffset = lfanew + 24 + 64;
+        }
+      }
+    }
+  }
+
   let sum = 0;
-  const evenEnd = buf.length & ~1;
-  for (let i = 0; i < evenEnd; i += 2) {
+  const wordEnd = bytes.length & ~1;
+  for (let i = 0; i < wordEnd; i += 2) {
     if (checksumOffset >= 0 && (i === checksumOffset || i === checksumOffset + 2)) {
       continue;
     }
-    const word = buf[i] | (buf[i + 1] << 8);
+    const word = bytes[i] | (bytes[i + 1] << 8);
     sum += word;
     sum = (sum & 0xffff) + (sum >>> 16);
   }
-  if ((buf.length & 1) !== 0) {
-    sum += buf[buf.length - 1];
+  if (bytes.length & 1) {
+    sum += bytes[bytes.length - 1];
     sum = (sum & 0xffff) + (sum >>> 16);
   }
   sum = (sum & 0xffff) + (sum >>> 16);
-  return ((sum & 0xffff) + buf.length) >>> 0;
+  const finalChecksum = (sum + bytes.length) >>> 0;
+  return { checksum: finalChecksum, checksumOffset };
 }
 
-export function buildPatchedBinaryWithPeCheckSum(
-  workingBytes: Uint8Array,
-  recalculatePeChecksum: boolean
-): {
-  outputBytes: Uint8Array;
-  peHeaderRepair: PeHeaderRepairSummary;
-  checksumOffset: number;
+/**
+ * Sanitize untrusted strings for safe embedding inside Windows .cmd batch scripts.
+ */
+export function sanitizeBatchLiteral(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    const ch = input[i];
+    if (code < 0x20 || code === 0x7f) {
+      continue;
+    }
+    if ('%!&|<>^"`'.includes(ch)) {
+      out += '_';
+    } else {
+      out += ch;
+    }
+  }
+  return out.trim() || 'target.exe';
+}
+
+export function deriveUnpackedTargetInfo(meta: BinaryMetadataSnapshot): {
+  isUnpackedApp: boolean;
+  baseStem: string;
+  realNormalTargetFileName: string;
+  analysisSourceFileName: string;
+  ignoredUnpackedArtifacts: string[];
 } {
-  const out = new Uint8Array(workingBytes);
-  const checksumOffset = locatePeCheckSumOffset(out);
-  if (checksumOffset < 0) {
+  const safeCurrent = sanitizeBatchLiteral(meta.fileName);
+  const lowerCurrent = safeCurrent.toLowerCase();
+  let matchedSuffix = '';
+  for (const suffix of UNPACKED_SUFFIXES) {
+    if (lowerCurrent.endsWith(suffix) && safeCurrent.length > suffix.length) {
+      matchedSuffix = suffix;
+      break;
+    }
+  }
+
+  const isUnpackedApp = Boolean(meta.unpackProvenance) || matchedSuffix.length > 0;
+  if (!isUnpackedApp) {
+    const stem = safeCurrent.replace(/\.(exe|dll|bin|elf)$/i, '') || 'target';
     return {
-      outputBytes: out,
-      checksumOffset: -1,
-      peHeaderRepair: {
-        applicable: false,
-        oldCheckSum: 0,
-        newCheckSum: 0,
-        checksumUpdated: false,
-      },
+      isUnpackedApp: false,
+      baseStem: stem,
+      realNormalTargetFileName: safeCurrent,
+      analysisSourceFileName: safeCurrent,
+      ignoredUnpackedArtifacts: [],
     };
   }
 
-  const oldCheckSum = readU32LE(out, checksumOffset);
-  const newCheckSum = computePeCheckSum(out, checksumOffset);
-  if (recalculatePeChecksum) {
-    writeU32LE(out, checksumOffset, newCheckSum);
+  let baseStem = '';
+  if (meta.unpackProvenance?.parentFileName) {
+    const safeParent = sanitizeBatchLiteral(meta.unpackProvenance.parentFileName);
+    baseStem = safeParent.replace(/\.(exe|dll|bin|elf)$/i, '') || 'target';
+  } else if (matchedSuffix) {
+    baseStem = safeCurrent.slice(0, safeCurrent.length - matchedSuffix.length);
+  } else {
+    baseStem = safeCurrent.replace(/\.(exe|dll|bin|elf)$/i, '') || 'target';
   }
 
+  // Always resolve to the REAL normal executable (e.g. `app.exe`), never `app.unpacked.exe`.
+  const realNormalTargetFileName = meta.unpackProvenance?.parentFileName
+    ? sanitizeBatchLiteral(meta.unpackProvenance.parentFileName)
+    : `${baseStem}.exe`;
+
+  const ignored = new Set<string>();
+  if (safeCurrent.toLowerCase() !== realNormalTargetFileName.toLowerCase()) {
+    ignored.add(safeCurrent);
+  }
+  ignored.add(`${baseStem}.unpacked.exe`);
+  ignored.add(`${baseStem}.static-unpacked.exe`);
+  ignored.add(`${baseStem}.static-recovered-analysis.exe`);
+  ignored.add(`${baseStem}.passive-reconstructed.exe`);
+  ignored.add(`${baseStem}_unpacked.exe`);
+  ignored.delete(realNormalTargetFileName);
+
   return {
-    outputBytes: out,
-    checksumOffset,
-    peHeaderRepair: {
-      applicable: true,
-      oldCheckSum,
-      newCheckSum: recalculatePeChecksum ? newCheckSum : oldCheckSum,
-      checksumUpdated: recalculatePeChecksum && newCheckSum !== oldCheckSum,
-    },
+    isUnpackedApp: true,
+    baseStem,
+    realNormalTargetFileName,
+    analysisSourceFileName: safeCurrent,
+    ignoredUnpackedArtifacts: Array.from(ignored),
   };
 }
 
-/**
- * Strips CR/LF/NUL control characters and neutralizes Windows CMD / batch metacharacters
- * so untrusted binary filenames or labels can never inject commands or forge multi-line log entries.
- */
-export function sanitizeBatchToken(raw: string, fallback = 'target.exe'): string {
-  const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f]+/g, '')
-    .replace(/[&|<>^%"`!]+/g, '_')
-    .trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 120) : fallback;
-}
-
-export function sanitizeLogMessage(raw: string): string {
-  return raw
-    .replace(/\r/g, '\\r')
-    .replace(/\n/g, '\\n')
-    .replace(/\t/g, ' ')
-    .replace(/[\u0000-\u001f\u007f]+/g, '.');
-}
-
-function bytesToSpacedHex(bytes: number[]): string {
-  return bytes
-    .map((b) => (b & 0xff).toString(16).toUpperCase().padStart(2, '0'))
-    .join(' ');
-}
-
-function bytesToCompactHex(bytes: number[]): string {
-  return bytes
-    .map((b) => (b & 0xff).toString(16).toUpperCase().padStart(2, '0'))
-    .join('');
-}
-
-function resolveOffsetToVaAndSection(
-  fileOffset: number,
-  sections: BinarySection[],
-  imageBase: number
-): { va: number; rva: number; sectionName: string } {
-  for (const s of sections) {
-    if (fileOffset >= s.rawOffset && fileOffset < s.rawOffset + s.rawSize) {
-      const delta = fileOffset - s.rawOffset;
-      return {
-        va: s.virtualAddress + delta,
-        rva: s.rva + delta,
-        sectionName: s.name,
-      };
-    }
-  }
-  return {
-    va: imageBase + fileOffset,
-    rva: fileOffset,
-    sectionName: '.header',
-  };
-}
-
-/**
- * Coalesces modified byte offsets into deterministic, sorted contiguous PatchSpanRecords
- * while preserving pristine original bytes for preflight baseline verification.
- */
-export function collectContiguousPatchSpans(
+export function buildPatchedBytesWithPeRepair(
   pristineBytes: Uint8Array,
-  workingBytes: Uint8Array,
-  patchedOffsets: ReadonlySet<number>,
-  sections: BinarySection[],
-  imageBase: number
-): PatchSpanRecord[] {
-  if (patchedOffsets.size === 0) return [];
-
-  const sortedOffsets = Array.from(patchedOffsets)
-    .filter(
-      (off) =>
-        off >= 0 &&
-        off < pristineBytes.length &&
-        off < workingBytes.length &&
-        pristineBytes[off] !== workingBytes[off]
-    )
-    .sort((a, b) => a - b);
-
-  if (sortedOffsets.length === 0) return [];
-
-  const spans: PatchSpanRecord[] = [];
-  let spanStart = sortedOffsets[0];
-  let prevOff = sortedOffsets[0];
-  let orig: number[] = [pristineBytes[spanStart]];
-  let patched: number[] = [workingBytes[spanStart]];
-  let startMeta = resolveOffsetToVaAndSection(spanStart, sections, imageBase);
-
-  const flush = () => {
-    spans.push({
-      va: startMeta.va,
-      rva: startMeta.rva,
-      fileOffset: spanStart,
-      sectionName: startMeta.sectionName,
-      originalBytes: orig,
-      patchedBytes: patched,
-    });
-  };
-
-  for (let i = 1; i < sortedOffsets.length; i++) {
-    const off = sortedOffsets[i];
-    const meta = resolveOffsetToVaAndSection(off, sections, imageBase);
-    if (
-      off === prevOff + 1 &&
-      meta.sectionName === startMeta.sectionName &&
-      orig.length < 64
-    ) {
-      orig.push(pristineBytes[off]);
-      patched.push(workingBytes[off]);
-      prevOff = off;
-    } else {
-      flush();
-      spanStart = off;
-      prevOff = off;
-      startMeta = meta;
-      orig = [pristineBytes[off]];
-      patched = [workingBytes[off]];
+  patches: BytePatchRecord[]
+): { bytes: Uint8Array; checksum: number } {
+  const out = new Uint8Array(pristineBytes);
+  for (const patch of patches) {
+    if (!patch.enabled) continue;
+    for (let i = 0; i < patch.patchedBytes.length; i++) {
+      const off = patch.fileOffset + i;
+      if (off >= 0 && off < out.length) {
+        out[off] = patch.patchedBytes[i] & 0xff;
+      }
     }
   }
-  flush();
-
-  return spans;
+  const { checksum, checksumOffset } = computePeFileChecksum(out);
+  if (checksumOffset >= 0 && checksumOffset + 4 <= out.length) {
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    dv.setUint32(checksumOffset, checksum, true);
+  }
+  return { bytes: out, checksum };
 }
 
-/**
- * Builds an operational multi-capability Windows `.cmd` patch launcher script, JSON patch manifest,
- * verified output binary buffer, and structured diagnostic audit log preview.
- */
-export function buildHardenedPatchCmdBundle(params: {
-  epoch: number;
-  fileName: string;
-  imageBase: number;
-  pristineBytes: Uint8Array;
-  workingBytes: Uint8Array;
-  patchedOffsets: ReadonlySet<number>;
-  sections: BinarySection[];
-  options?: Partial<PatchCmdExportOptions>;
-  generatedAtIso?: string;
-}): ExportedPatchCmdBundle {
-  const {
-    epoch,
-    fileName,
-    imageBase,
-    pristineBytes,
-    workingBytes,
-    patchedOffsets,
-    sections,
-    options: rawOptions,
-    generatedAtIso = new Date().toISOString(),
-  } = params;
-
-  const options: PatchCmdExportOptions = {
-    ...DEFAULT_PATCH_CMD_OPTIONS,
-    ...rawOptions,
-  };
-
-  const safeTarget = sanitizeBatchToken(fileName, 'target.exe');
-  const dotIdx = safeTarget.lastIndexOf('.');
-  const stem = dotIdx > 0 ? safeTarget.slice(0, dotIdx) : safeTarget;
-  const ext = dotIdx > 0 ? safeTarget.slice(dotIdx) : '.exe';
-
+export function buildPatchExportBundle(
+  meta: BinaryMetadataSnapshot,
+  pristineBytes: Uint8Array,
+  patches: BytePatchRecord[]
+): PatchExportBundle {
+  const activePatches = patches.filter((p) => p.enabled);
+  const targetInfo = deriveUnpackedTargetInfo(meta);
+  const realExeName = targetInfo.realNormalTargetFileName;
+  const stem = targetInfo.baseStem || 'target';
   const scriptFileName = `${stem}_patch.cmd`;
   const manifestFileName = `${stem}.patch.json`;
-  const logFileName = `${stem}_patch.patch.log`;
-  const outputBinaryName = `${stem}_patched${ext}`;
-  const backupBinaryName = `${safeTarget}.bak`;
+  const patchedBinaryFileName = `${stem}_patched.exe`;
 
-  const spans = collectContiguousPatchSpans(
+  const originalSha256 = sha256Hex(pristineBytes);
+  const originalFnv1a64 = fnv1a64Hex(pristineBytes);
+  const { bytes: patchedBytes, checksum: patchedChecksum } = buildPatchedBytesWithPeRepair(
     pristineBytes,
-    workingBytes,
-    patchedOffsets,
-    sections,
-    imageBase
+    activePatches
   );
+  const patchedSha256 = sha256Hex(patchedBytes);
 
-  const { outputBytes: patchedBinaryBytes, peHeaderRepair, checksumOffset } =
-    buildPatchedBinaryWithPeCheckSum(
-      workingBytes,
-      options.recalculatePeChecksum
-    );
-
-  const baselineFnv1a64Hex = computeFnv1a64Hex(pristineBytes);
-  const patchedFnv1a64Hex = computeFnv1a64Hex(patchedBinaryBytes);
-  const baselineSha256Hex = computeSha256Hex(pristineBytes);
-  const patchedSha256Hex = computeSha256Hex(patchedBinaryBytes);
-
-  const totalPatchedBytes = spans.reduce(
-    (acc, sp) => acc + sp.patchedBytes.length,
-    0
-  );
-
-  const serializedSpans = spans
-    .map((sp) => {
-      const safeSec = sanitizeLogMessage(sp.sectionName).replace(/[;:]/g, '_');
-      return [
-        sp.fileOffset.toString(10),
-        formatHexVa(sp.va),
-        safeSec,
-        bytesToCompactHex(sp.originalBytes),
-        bytesToCompactHex(sp.patchedBytes),
-      ].join(':');
-    })
-    .join(';');
-
-  const defaultAction =
-    options.defaultMode === 'in_place_backup' ? 'in_place' : 'apply';
-  const peCsumHex = peHeaderRepair.applicable
-    ? `0x${peHeaderRepair.newCheckSum.toString(16).toUpperCase().padStart(8, '0')}`
-    : 'N/A';
-  const origPeCsumHex = peHeaderRepair.applicable
-    ? `0x${peHeaderRepair.oldCheckSum.toString(16).toUpperCase().padStart(8, '0')}`
-    : 'N/A';
-
-  const supportedFlags: PatchCmdFlagCapability[] = [
-    {
-      flag: '(default)',
-      commandPreview: scriptFileName,
-      description:
-        options.defaultMode === 'in_place_backup'
-          ? `Creates verified ${backupBinaryName} backup and atomically updates ${safeTarget}`
-          : `Verifies baseline bytes & SHA-256, updates PE CheckSum, and commits ${outputBinaryName}`,
-    },
-    {
-      flag: '--verify',
-      commandPreview: `${scriptFileName} --verify`,
-      description:
-        'Non-destructive status inspection reporting PRISTINE, ALREADY_PATCHED, or MODIFIED_CONFLICT',
-    },
-    {
-      flag: '--dry-run',
-      commandPreview: `${scriptFileName} --dry-run`,
-      description:
-        'Simulates baseline verification, byte-span diffs, and PE CheckSum calculation without writing disk',
-    },
-    {
-      flag: '--in-place',
-      commandPreview: `${scriptFileName} --in-place`,
-      description: `Backs up pristine ${safeTarget} to ${backupBinaryName} and atomically swaps in patched binary`,
-    },
-    {
-      flag: '--rollback',
-      commandPreview: `${scriptFileName} --rollback`,
-      description: `Restores ${safeTarget} to verified baseline from ${backupBinaryName} or reverts patched spans`,
-    },
-    {
-      flag: '--run',
-      commandPreview: `${scriptFileName} --run -- --port 8080`,
-      description:
-        'Applies/verifies target binary, launches it forwarding trailing CLI arguments, and logs exit code',
-    },
-  ];
-
-  const lines: string[] = [
-    '@echo off',
-    'setlocal EnableExtensions DisableDelayedExpansion',
-    `rem DisasmStudio Hardened Patch Utility (${sanitizeLogMessage(generatedAtIso)})`,
-    `rem Target: ${safeTarget} (${pristineBytes.length} bytes, FNV1a64=${baselineFnv1a64Hex}, SHA256=${baselineSha256Hex})`,
-    `rem Capabilities: default(${defaultAction}) | --verify | --dry-run | --in-place | --rollback | --run [-- args...] | --help`,
-    '',
-    'set "DS_SCRIPT_DIR=%~dp0"',
-    `set "DS_TARGET=%~dp0${safeTarget}"`,
-    `set "DS_OUT=%~dp0${outputBinaryName}"`,
-    `set "DS_BAK=%~dp0${backupBinaryName}"`,
-    `set "DS_EXPECTED_SIZE=${pristineBytes.length}"`,
-    `set "DS_BASELINE_FNV64=${baselineFnv1a64Hex}"`,
-    `set "DS_BASELINE_SHA256=${baselineSha256Hex}"`,
-    `set "DS_PATCHED_SHA256=${patchedSha256Hex}"`,
-    `set "DS_CSUM_OFFSET=${options.recalculatePeChecksum ? checksumOffset : -1}"`,
-    `set "DS_ORIG_CSUM=${peHeaderRepair.oldCheckSum >>> 0}"`,
-    `set "DS_NEW_CSUM=${peHeaderRepair.newCheckSum >>> 0}"`,
-    `set "DS_SPANS=${serializedSpans}"`,
-    `set "DS_ACTION=${defaultAction}"`,
-    'set "DS_RUN_AFTER=0"',
-    'set "DS_FWD_ARGS="',
-    '',
-    ':ds_parse_args',
-    'if "%~1"=="" goto :ds_args_done',
-    'if /I "%~1"=="--help" goto :ds_show_help',
-    'if /I "%~1"=="/?" goto :ds_show_help',
-    'if /I "%~1"=="--verify" ( set "DS_ACTION=verify" & shift & goto :ds_parse_args )',
-    'if /I "%~1"=="--status" ( set "DS_ACTION=verify" & shift & goto :ds_parse_args )',
-    'if /I "%~1"=="--dry-run" ( set "DS_ACTION=dry_run" & shift & goto :ds_parse_args )',
-    'if /I "%~1"=="--in-place" ( set "DS_ACTION=in_place" & shift & goto :ds_parse_args )',
-    'if /I "%~1"=="--copy" ( set "DS_ACTION=apply" & shift & goto :ds_parse_args )',
-    'if /I "%~1"=="--rollback" ( set "DS_ACTION=rollback" & shift & goto :ds_parse_args )',
-    'if /I "%~1"=="--restore" ( set "DS_ACTION=rollback" & shift & goto :ds_parse_args )',
-    'if /I "%~1"=="--run" ( set "DS_RUN_AFTER=1" & shift & goto :ds_parse_args )',
-    'if "%~1"=="--" ( shift & goto :ds_collect_fwd )',
-    ':ds_collect_fwd',
-    'if "%~1"=="" goto :ds_args_done',
-    'set "DS_FWD_ARGS=%DS_FWD_ARGS% "%~1""',
-    'shift',
-    'goto :ds_collect_fwd',
-    '',
-    ':ds_show_help',
-    `echo Usage: ${scriptFileName} [--verify ^| --dry-run ^| --copy ^| --in-place ^| --rollback] [--run [-- target_args...]]`,
-    'echo Exit codes: 0=Success, 11=MissingTarget, 12=EmptySpans, 13=NoPowerShell, 14=SizeMismatch, 15=OutOfBounds, 16=ByteMismatch, 17=VerifyFail, 18=Exception, 19=RollbackMissing',
-    'exit /b 0',
-    '',
-    ':ds_args_done',
-    'rem Negotiate writable UTF-8 audit log path (local directory first, %TEMP% fallback if read-only)',
-    'if defined DS_PATCH_LOG (',
-    '    set "DS_LOG=%DS_PATCH_LOG%"',
-    ') else (',
-    `    set "DS_LOG=%~dp0${logFileName}"`,
-    ')',
-    '(echo.>>"%DS_LOG%") 2>nul',
-    'if errorlevel 1 (',
-    `    set "DS_LOG=%TEMP%\\${logFileName}"`,
-    '    (echo.>>"%DS_LOG%") 2>nul',
-    ')',
-    '',
-    'call :ds_log INFO INIT "Starting DisasmStudio patch session action=%DS_ACTION% target=%DS_TARGET%"',
-    'if not exist "%DS_TARGET%" if /I not "%DS_ACTION%"=="rollback" (',
-    '    call :ds_log ERROR PREFLIGHT "Target binary not found at %DS_TARGET% (exit=11)"',
-    '    echo [ERROR] Target binary not found: "%DS_TARGET%". Audit log: "%DS_LOG%" 1>&2',
-    '    exit /b 11',
-    ')',
-    'if "%DS_SPANS%"=="" (',
-    '    call :ds_log ERROR PREFLIGHT "Patch manifest contains zero byte spans (exit=12)"',
-    '    echo [ERROR] Patch manifest contains zero byte spans. Audit log: "%DS_LOG%" 1>&2',
-    '    exit /b 12',
-    ')',
-    '',
-    'where powershell.exe >nul 2>nul',
-    'if errorlevel 1 (',
-    '    call :ds_log ERROR PREFLIGHT "powershell.exe unavailable for byte-verified atomic transaction (exit=13)"',
-    '    echo [ERROR] powershell.exe is required for verified atomic transactions. Audit log: "%DS_LOG%" 1>&2',
-    '    exit /b 13',
-    ')',
-    '',
-    'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ^',
-    '  "$ErrorActionPreference = \'Stop\'; " ^',
-    '  "$logPath = $env:DS_LOG; $action = $env:DS_ACTION; " ^',
-    '  "function Write-Audit([string]$lvl, [string]$stage, [string]$msg) { " ^',
-    '  "  $clean = ($msg -replace \'[\\r\\n\\t]+\', \' \'); " ^',
-    '  "  $ts = [DateTime]::UtcNow.ToString(\'yyyy-MM-ddTHH:mm:ss.fffZ\'); " ^',
-    '  "  $entry = \'[\' + $ts + \'] [\' + $lvl + \'] [pid=\' + $PID + \'] [\' + $stage + \'] \' + $clean; " ^',
-    '  "  Add-Content -LiteralPath $logPath -Value $entry -Encoding UTF8; " ^',
-    '  "  if ($lvl -eq \'ERROR\' -or $lvl -eq \'WARN\') { [Console]::Error.WriteLine($entry) } else { Write-Output $entry } " ^',
-    '  "} " ^',
-    '  "function Get-Sha256Hex([byte[]]$buf) { " ^',
-    '  "  $sha = [System.Security.Cryptography.SHA256]::Create(); " ^',
-    '  "  try { return ([BitConverter]::ToString($sha.ComputeHash($buf))).Replace(\'-\', \'\').ToUpperInvariant() } finally { $sha.Dispose() } " ^',
-    '  "} " ^',
-    '  "try { " ^',
-    '  "  $src = $env:DS_TARGET; $outCopy = $env:DS_OUT; $bak = $env:DS_BAK; " ^',
-    '  "  $expLen = [int64]$env:DS_EXPECTED_SIZE; " ^',
-    '  "  $csumOff = [int]$env:DS_CSUM_OFFSET; $origCsum = [uint32]$env:DS_ORIG_CSUM; $newCsum = [uint32]$env:DS_NEW_CSUM; " ^',
-    '  "  $entries = $env:DS_SPANS.Split(\';\', [System.StringSplitOptions]::RemoveEmptyEntries); " ^',
-    '  "  if ($action -eq \'rollback\') { " ^',
-    '  "    if (Test-Path -LiteralPath $bak) { " ^',
-    '  "      $bakBytes = [System.IO.File]::ReadAllBytes($bak); $bakSha = Get-Sha256Hex $bakBytes; " ^',
-    '  "      if ($bakBytes.LongLength -ne $expLen -or $bakSha -ne $env:DS_BASELINE_SHA256) { Write-Audit \'ERROR\' \'ROLLBACK_VERIFY\' (\'Backup SHA256 mismatch: \' + $bakSha); exit 17 } " ^',
-    '  "      $tmp = $src + \'.restore.\' + $PID; [System.IO.File]::WriteAllBytes($tmp, $bakBytes); Move-Item -LiteralPath $tmp -Destination $src -Force; " ^',
-    '  "      Write-Audit \'INFO\' \'ROLLBACK_OK\' (\'Restored verified pristine baseline from \' + $bak + \' (SHA256=\' + $bakSha + \')\'); exit 0 " ^',
-    '  "    } " ^',
-    '  "    if (-not (Test-Path -LiteralPath $src)) { Write-Audit \'ERROR\' \'ROLLBACK_MISSING\' \'Neither .bak nor target binary found\'; exit 19 } " ^',
-    '  "    $bytes = [System.IO.File]::ReadAllBytes($src); " ^',
-    '  "    foreach ($e in $entries) { $p = $e.Split(\':\'); $off = [int]$p[0]; $origHex = $p[3]; $newHex = $p[4]; $len = $origHex.Length / 2; " ^',
-    '  "      for ($i = 0; $i -lt $len; $i++) { $bytes[$off + $i] = [Convert]::ToByte($origHex.Substring($i * 2, 2), 16) } " ^',
-    '  "    } " ^',
-    '  "    if ($csumOff -ge 0 -and ($csumOff + 4) -le $bytes.Length) { [BitConverter]::GetBytes($origCsum).CopyTo($bytes, $csumOff) } " ^',
-    '  "    $restSha = Get-Sha256Hex $bytes; if ($restSha -ne $env:DS_BASELINE_SHA256) { Write-Audit \'ERROR\' \'ROLLBACK_VERIFY\' (\'Reverted SHA256 mismatch: \' + $restSha); exit 17 } " ^',
-    '  "    $tmp = $src + \'.restore.\' + $PID; [System.IO.File]::WriteAllBytes($tmp, $bytes); Move-Item -LiteralPath $tmp -Destination $src -Force; " ^',
-    '  "    Write-Audit \'INFO\' \'ROLLBACK_OK\' (\'Reverted patched spans in-place to baseline SHA256=\' + $restSha); exit 0 " ^',
-    '  "  } " ^',
-    '  "  $bytes = [System.IO.File]::ReadAllBytes($src); " ^',
-    '  "  if ($bytes.LongLength -ne $expLen) { Write-Audit \'ERROR\' \'BASELINE_SIZE\' (\'Size mismatch: expected \' + $expLen + \' B, found \' + $bytes.LongLength + \' B\'); exit 14 } " ^',
-    '  "  $curSha = Get-Sha256Hex $bytes; " ^',
-    '  "  $allOrig = $true; $allPatched = $true; " ^',
-    '  "  foreach ($e in $entries) { " ^',
-    '  "    $p = $e.Split(\':\'); $off = [int]$p[0]; $va = $p[1]; $sec = $p[2]; $origHex = $p[3]; $newHex = $p[4]; $len = $origHex.Length / 2; " ^',
-    '  "    if ($off -lt 0 -or ($off + $len) -gt $bytes.Length) { Write-Audit \'ERROR\' \'BOUNDS_CHECK\' (\'Span \' + $va + \' out of bounds\'); exit 15 } " ^',
-    '  "    $actualHex = \'\'; for ($i = 0; $i -lt $len; $i++) { $actualHex += $bytes[$off + $i].ToString(\'X2\') } " ^',
-    '  "    if ($actualHex -ne $origHex) { $allOrig = $false } " ^',
-    '  "    if ($actualHex -ne $newHex) { $allPatched = $false } " ^',
-    '  "    if ($actualHex -ne $origHex -and $actualHex -ne $newHex) { " ^',
-    '  "      Write-Audit \'ERROR\' \'BASELINE_MISMATCH\' (\'Conflict at \' + $va + \' (off=0x\' + $off.ToString(\'X\') + \', sec=\' + $sec + \'): expected=\' + $origHex + \' actual=\' + $actualHex); " ^',
-    '  "      if ($action -eq \'verify\') { Write-Audit \'WARN\' \'VERIFY_STATUS\' (\'STATE=MODIFIED_CONFLICT SHA256=\' + $curSha); exit 16 } " ^',
-    '  "      exit 16 " ^',
-    '  "    } " ^',
-    '  "  } " ^',
-    '  "  if ($action -eq \'verify\') { " ^',
-    '  "    $state = if ($allPatched) { \'ALREADY_PATCHED\' } elseif ($allOrig) { \'PRISTINE\' } else { \'PARTIAL\' }; " ^',
-    '  "    Write-Audit \'INFO\' \'VERIFY_STATUS\' (\'STATE=\' + $state + \' size=\' + $expLen + \' SHA256=\' + $curSha + \' spans=\' + $entries.Length); exit 0 " ^',
-    '  "  } " ^',
-    '  "  Write-Audit \'INFO\' \'BASELINE_VERIFY\' (\'Verified baseline size \' + $expLen + \' B (FNV1a64=\' + $env:DS_BASELINE_FNV64 + \', SHA256=\' + $curSha + \')\'); " ^',
-    '  "  foreach ($e in $entries) { " ^',
-    '  "    $p = $e.Split(\':\'); $off = [int]$p[0]; $va = $p[1]; $sec = $p[2]; $origHex = $p[3]; $newHex = $p[4]; $len = $origHex.Length / 2; " ^',
-    '  "    for ($i = 0; $i -lt $len; $i++) { $bytes[$off + $i] = [Convert]::ToByte($newHex.Substring($i * 2, 2), 16) } " ^',
-    '  "    Write-Audit \'INFO\' \'APPLY_SPAN\' (\'Span \' + $va + \' (off=0x\' + $off.ToString(\'X\') + \', sec=\' + $sec + \', \' + $len + \' B): \' + $origHex + \' -> \' + $newHex); " ^',
-    '  "  } " ^',
-    '  "  if ($csumOff -ge 0 -and ($csumOff + 4) -le $bytes.Length) { " ^',
-    '  "    [BitConverter]::GetBytes($newCsum).CopyTo($bytes, $csumOff); " ^',
-    '  "    Write-Audit \'INFO\' \'PE_CHECKSUM\' (\'Updated PE OptionalHeader.CheckSum 0x\' + $origCsum.ToString(\'X8\') + \' -> 0x\' + $newCsum.ToString(\'X8\')); " ^',
-    '  "  } " ^',
-    '  "  $outSha = Get-Sha256Hex $bytes; " ^',
-    '  "  if ($outSha -ne $env:DS_PATCHED_SHA256) { Write-Audit \'ERROR\' \'ATOMIC_VERIFY\' (\'Output SHA256 mismatch: expected=\' + $env:DS_PATCHED_SHA256 + \' got=\' + $outSha); exit 17 } " ^',
-    '  "  if ($action -eq \'dry_run\') { " ^',
-    '  "    Write-Audit \'INFO\' \'DRY_RUN\' (\'Dry-run succeeded: \' + $entries.Length + \' span(s) verified, output SHA256=\' + $outSha + \' (0 bytes written)\'); exit 0 " ^',
-    '  "  } " ^',
-    '  "  $dst = if ($action -eq \'in_place\') { $src } else { $outCopy }; " ^',
-    '  "  if ($action -eq \'in_place\' -and $allOrig -and -not (Test-Path -LiteralPath $bak)) { " ^',
-    '  "    [System.IO.File]::Copy($src, $bak, $false); " ^',
-    '  "    Write-Audit \'INFO\' \'BACKUP_CREATED\' (\'Saved pristine backup to \' + $bak); " ^',
-    '  "  } " ^',
-    '  "  $tmp = $dst + \'.tmp.\' + $PID; " ^',
-    '  "  [System.IO.File]::WriteAllBytes($tmp, $bytes); " ^',
-    '  "  $verify = [System.IO.File]::ReadAllBytes($tmp); " ^',
-    '  "  if ($verify.LongLength -ne $expLen) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; Write-Audit \'ERROR\' \'ATOMIC_VERIFY\' \'Staged output size mismatch\'; exit 17 } " ^',
-    '  "  Move-Item -LiteralPath $tmp -Destination $dst -Force; " ^',
-    '  "  Write-Audit \'INFO\' \'ATOMIC_COMMIT\' (\'Committed verified binary to \' + $dst + \' (SHA256=\' + $outSha + \')\'); " ^',
-    '  "  exit 0 " ^',
-    '  "} catch { " ^',
-    '  "  if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } " ^',
-    '  "  Write-Audit \'ERROR\' \'EXCEPTION\' $_.Exception.Message; exit 18 " ^',
-    '  "}"',
-    'set "DS_RC=%ERRORLEVEL%"',
-    'if not "%DS_RC%"=="0" (',
-    '    call :ds_log ERROR ABORT "Patch transaction aborted with exit code %DS_RC%."',
-    '    echo [ERROR] Patch failed with code %DS_RC%. Review hardened audit log: "%DS_LOG%" 1>&2',
-    '    exit /b %DS_RC%',
-    ')',
-    '',
-    'if "%DS_RUN_AFTER%"=="1" (',
-    '    set "DS_RUN_BIN=%DS_OUT%"',
-    '    if /I "%DS_ACTION%"=="in_place" set "DS_RUN_BIN=%DS_TARGET%"',
-    '    call :ds_log INFO LAUNCH "Launching %DS_RUN_BIN% args=%DS_FWD_ARGS%"',
-    '    start "" "%DS_RUN_BIN%"%DS_FWD_ARGS%',
-    '    set "DS_LAUNCH_RC=%ERRORLEVEL%"',
-    '    call :ds_log INFO LAUNCH_RESULT "Dispatched %DS_RUN_BIN% (launch_rc=%DS_LAUNCH_RC%)"',
-    ')',
-    'call :ds_log INFO COMPLETE "Patch session finished cleanly (action=%DS_ACTION% exit=0)"',
-    'exit /b 0',
-    '',
-    ':ds_log',
-    'set "DS_LVL=%~1"',
-    'set "DS_STG=%~2"',
-    'set "DS_MSG=%~3"',
-    '>>"%DS_LOG%" echo [%DATE% %TIME%] [%DS_LVL%] [cmd] [%DS_STG%] %DS_MSG%',
-    'exit /b 0',
-    '',
-  ];
-
-  const manifestObject = {
+  const manifestObj = {
     schema: 'disasmstudio.patch-manifest.v2',
-    generatedAt: generatedAtIso,
     target: {
-      fileName: safeTarget,
-      outputBinaryName,
-      backupBinaryName,
+      fileName: realExeName,
+      analysisSourceFileName: targetInfo.analysisSourceFileName,
       fileSize: pristineBytes.length,
-      imageBase: formatHexVa(imageBase),
-      baselineFnv1a64: baselineFnv1a64Hex,
-      baselineSha256: baselineSha256Hex,
-      patchedFnv1a64: patchedFnv1a64Hex,
-      patchedSha256: patchedSha256Hex,
+      format: meta.format,
+      arch: meta.arch,
+      imageBase: `0x${meta.imageBase.toString(16)}`,
+      entryPointVa: `0x${meta.entryPointVa.toString(16)}`,
+      originalSha256,
+      originalFnv1a64,
+      patchedSha256,
+      patchedPeChecksum: `0x${patchedChecksum.toString(16).padStart(8, '0')}`,
+      isUnpackedApp: targetInfo.isUnpackedApp,
+      targetMode: targetInfo.isUnpackedApp ? 'real_normal_exe_runtime' : 'direct_binary',
+      ignoredUnpackedArtifacts: targetInfo.ignoredUnpackedArtifacts,
     },
-    options: {
-      defaultMode: options.defaultMode,
-      recalculatePeChecksum: options.recalculatePeChecksum,
-    },
-    peCheckSum: {
-      applicable: peHeaderRepair.applicable,
-      headerFileOffset: checksumOffset >= 0 ? `0x${checksumOffset.toString(16).toUpperCase()}` : null,
-      original: origPeCsumHex,
-      recalculated: peCsumHex,
-      updated: peHeaderRepair.checksumUpdated,
-    },
-    capabilities: ['apply', '--verify', '--dry-run', '--in-place', '--rollback', '--run', '--help'],
-    spans: spans.map((sp) => ({
-      va: formatHexVa(sp.va),
-      rva: `0x${sp.rva.toString(16).toUpperCase()}`,
-      fileOffset: `0x${sp.fileOffset.toString(16).toUpperCase()}`,
-      byteLength: sp.patchedBytes.length,
-      section: sp.sectionName,
-      originalHex: bytesToCompactHex(sp.originalBytes),
-      patchedHex: bytesToCompactHex(sp.patchedBytes),
-    })),
+    patches: activePatches.map((p, index) => {
+      const rva = p.va >= meta.imageBase ? p.va - meta.imageBase : p.rva ?? 0;
+      return {
+        id: index + 1,
+        va: `0x${p.va.toString(16)}`,
+        rva: `0x${rva.toString(16)}`,
+        fileOffset: p.fileOffset,
+        originalHex: p.originalBytes.map((b) => b.toString(16).padStart(2, '0')).join(' '),
+        patchedHex: p.patchedBytes.map((b) => b.toString(16).padStart(2, '0')).join(' '),
+        description: sanitizeBatchLiteral(p.description),
+        prerequisiteId: p.prerequisiteId ?? null,
+        patchKind: p.patchKind ?? 'manual',
+      };
+    }),
   };
 
-  const commitTarget =
-    options.defaultMode === 'in_place_backup' ? safeTarget : outputBinaryName;
-  const auditLines: string[] = [
-    `[${generatedAtIso}] [INFO] [cmd] [INIT] Starting DisasmStudio patch session action=${defaultAction} target=${safeTarget}`,
-    `[${generatedAtIso}] [INFO] [pid=4812] [BASELINE_VERIFY] Verified baseline size ${pristineBytes.length} B (FNV1a64=${baselineFnv1a64Hex}, SHA256=${baselineSha256Hex})`,
-    ...spans.map(
-      (sp) =>
-        `[${generatedAtIso}] [INFO] [pid=4812] [APPLY_SPAN] Span ${formatHexVa(sp.va)} (off=0x${sp.fileOffset.toString(16).toUpperCase()}, sec=${sanitizeLogMessage(sp.sectionName)}, ${sp.patchedBytes.length} B): ${bytesToSpacedHex(sp.originalBytes)} -> ${bytesToSpacedHex(sp.patchedBytes)}`
-    ),
-    ...(peHeaderRepair.applicable && options.recalculatePeChecksum
-      ? [
-          `[${generatedAtIso}] [INFO] [pid=4812] [PE_CHECKSUM] Updated PE OptionalHeader.CheckSum ${origPeCsumHex} -> ${peCsumHex}`,
-        ]
-      : []),
-    ...(options.defaultMode === 'in_place_backup'
-      ? [
-          `[${generatedAtIso}] [INFO] [pid=4812] [BACKUP_CREATED] Saved pristine backup to ${backupBinaryName}`,
-        ]
-      : []),
-    `[${generatedAtIso}] [INFO] [pid=4812] [ATOMIC_COMMIT] Committed verified binary to ${commitTarget} (SHA256=${patchedSha256Hex})`,
-    `[${generatedAtIso}] [INFO] [cmd] [COMPLETE] Patch session finished cleanly (action=${defaultAction} exit=0)`,
+  const manifestJson = JSON.stringify(manifestObj, null, 2);
+
+  const targetResolutionBatchBlock = targetInfo.isUnpackedApp
+    ? [
+        'rem Always target the REAL normal executable (never silently run on unpacked analysis dumps)',
+        `set "DS_REAL_EXE=${realExeName}"`,
+        `set "DS_ANALYSIS_UNPACKED=${targetInfo.analysisSourceFileName}"`,
+        'set "DS_USE_UNPACKED=0"',
+        'if /I "%~1"=="--unpacked" (',
+        '  set "DS_USE_UNPACKED=1"',
+        '  shift',
+        ')',
+        'if "%DS_USE_UNPACKED%"=="1" (',
+        '  set "DS_TARGET=%~dp0%DS_ANALYSIS_UNPACKED%"',
+        '  call :audit WARN TARGET_OVERRIDE "Explicit --unpacked requested: targeting %DS_ANALYSIS_UNPACKED%"',
+        ') else (',
+        '  set "DS_TARGET=%~dp0%DS_REAL_EXE%"',
+        '  call :audit INFO TARGET_RESOLVE "Selected real normal executable %DS_REAL_EXE% (ignoring unpacked copy %DS_ANALYSIS_UNPACKED%)"',
+        ')',
+        'if not exist "%DS_TARGET%" (',
+        '  call :audit ERROR PREFLIGHT "Missing real normal executable %DS_TARGET%"',
+        '  echo [ERROR] Real normal executable "%DS_TARGET%" was not found in "%~dp0".',
+        '  echo         Place this script next to "%DS_REAL_EXE%" ^(refusing to silently patch unpacked dump "%DS_ANALYSIS_UNPACKED%"^).',
+        '  exit /b 3',
+        ')',
+      ]
+    : [
+        `set "DS_REAL_EXE=${realExeName}"`,
+        `set "DS_TARGET=%~dp0${realExeName}"`,
+        'if not exist "%DS_TARGET%" (',
+        '  call :audit ERROR PREFLIGHT "Missing target binary %DS_TARGET%"',
+        '  echo [ERROR] Missing target binary: "%DS_TARGET%"',
+        '  exit /b 3',
+        ')',
+      ];
+
+  const batchLines = [
+    '@echo off',
+    'setlocal EnableExtensions DisableDelayedExpansion',
+    `rem DisasmStudio Portable Patch Launcher (${manifestObj.schema})`,
+    `set "DS_MANIFEST=%~dp0${manifestFileName}"`,
+    `set "DS_EXPECTED_SIZE=${pristineBytes.length}"`,
+    `set "DS_ORIG_SHA256=${originalSha256}"`,
+    `set "DS_ORIG_FNV1A64=${originalFnv1a64}"`,
+    `set "DS_PATCHED_SHA256=${patchedSha256}"`,
+    `set "DS_PATCHED_CHECKSUM=0x${patchedChecksum.toString(16).padStart(8, '0')}"`,
+    'set "DS_MODE=--run"',
+    'if not "%~1"=="" set "DS_MODE=%~1"',
+    '',
+    'rem Resolve writable structured audit log path with %TEMP% fallback',
+    'if defined DS_PATCH_LOG (',
+    '  set "DS_LOG=%DS_PATCH_LOG%"',
+    ') else (',
+    '  set "DS_LOG=%~dpn0.patch.log"',
+    ')',
+    '(echo [preflight] checking log writability) >>"%DS_LOG%" 2>nul || set "DS_LOG=%TEMP%\\%~n0.patch.log"',
+    '',
+    'if /I "%DS_MODE%"=="--help" goto :usage',
+    'if /I "%DS_MODE%"=="-h" goto :usage',
+    '',
+    'if not exist "%DS_MANIFEST%" (',
+    '  call :audit ERROR PREFLIGHT "Missing manifest file %DS_MANIFEST%"',
+    '  echo [ERROR] Missing patch manifest: "%DS_MANIFEST%"',
+    '  exit /b 2',
+    ')',
+    ...targetResolutionBatchBlock,
+    '',
+    'if /I "%DS_MODE%"=="--verify" goto :run_ps_engine',
+    'if /I "%DS_MODE%"=="--status" goto :run_ps_engine',
+    'if /I "%DS_MODE%"=="--dry-run" goto :run_ps_engine',
+    'if /I "%DS_MODE%"=="--in-place" goto :run_ps_engine',
+    'if /I "%DS_MODE%"=="--copy" goto :run_ps_engine',
+    'if /I "%DS_MODE%"=="--rollback" goto :run_ps_engine',
+    'if /I "%DS_MODE%"=="--restore" goto :run_ps_engine',
+    'if /I "%DS_MODE%"=="--run" goto :stage_runner',
+    'goto :stage_runner',
+    '',
+    ':stage_runner',
+    'set "DS_HOST=%TEMP%\\WinAppPatchHost.exe"',
+    'if exist "%~dp0DisasmStudio.exe" (',
+    '  copy /Y "%~dp0DisasmStudio.exe" "%DS_HOST%" >nul 2>nul || set "DS_HOST=%TEMP%\\WinAppPatchHost_%RANDOM%.exe"',
+    '  if not exist "%DS_HOST%" copy /Y "%~dp0DisasmStudio.exe" "%DS_HOST%" >nul 2>nul',
+    '  call :audit INFO LAUNCH "Launching untouched real normal executable %DS_TARGET% with runtime RVA patches"',
+    '  "%DS_HOST%" --run-patch-manifest "%DS_MANIFEST%" --target "%DS_TARGET%" --log "%DS_LOG%" %*',
+    '  set "DS_RC=%ERRORLEVEL%"',
+    '  call :audit INFO EXIT "Host exited with code %DS_RC%"',
+    '  exit /b %DS_RC%',
+    ')',
+    'goto :run_ps_engine',
+    '',
+    ':run_ps_engine',
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command ^',
+    '  "$ErrorActionPreference = \'Stop\'; " ^',
+    '  "$m = Get-Content -LiteralPath $env:DS_MANIFEST -Raw | ConvertFrom-Json; " ^',
+    '  "$t = $env:DS_TARGET; $bak = $t + \'.bak\'; $mode = $env:DS_MODE.ToLowerInvariant(); " ^',
+    '  "if ($mode -in @(\'--rollback\',\'--restore\')) { if (!(Test-Path -LiteralPath $bak)) { throw \'No .bak backup found.\' }; Copy-Item -LiteralPath $bak -Destination $t -Force; Write-Host \'[OK] Restored pristine backup.\'; exit 0 }; " ^',
+    '  "$bytes = [IO.File]::ReadAllBytes($t); $sha = (Get-FileHash -LiteralPath $t -Algorithm SHA256).Hash.ToLowerInvariant(); " ^',
+    '  "if ($mode -in @(\'--verify\',\'--status\')) { $state = if ($sha -eq $m.target.originalSha256) { \'PRISTINE\' } elseif ($sha -eq $m.target.patchedSha256) { \'PATCHED\' } elseif ($m.target.isUnpackedApp) { \'REAL_NORMAL_PACKED_EXE_READY_FOR_RUNTIME_PATCH\' } else { \'MODIFIED_UNKNOWN\' }; Write-Host (\'[STATUS] \' + $state + \' target=\' + (Split-Path -Leaf $t) + \' sha256=\' + $sha); exit 0 }; " ^',
+    '  "if ($m.target.isUnpackedApp -and $sha -ne $m.target.originalSha256) { Write-Host (\'[INFO] \' + (Split-Path -Leaf $t) + \' is the real packed executable; keep it untouched on disk and run with DisasmStudio.exe to apply \' + $m.patches.Count + \' RVA patch(es) in memory after runtime unpack.\'); exit 0 }; " ^',
+    '  "if ($bytes.Length -ne [int]$m.target.fileSize -or $sha -ne $m.target.originalSha256) { throw (\'Integrity preflight refused on \' + $t + \': expected SHA-256 \' + $m.target.originalSha256 + \' got \' + $sha) }; " ^',
+    '  "foreach ($p in $m.patches) { $orig = @($p.originalHex -split \' \' | Where-Object { $_ } | ForEach-Object { [Convert]::ToByte($_,16) }); $rep = @($p.patchedHex -split \' \' | Where-Object { $_ } | ForEach-Object { [Convert]::ToByte($_,16) }); for ($i=0; $i -lt $orig.Count; $i++) { if ($bytes[$p.fileOffset+$i] -ne $orig[$i]) { throw (\'Byte mismatch at offset \' + ($p.fileOffset+$i)) }; $bytes[$p.fileOffset+$i] = $rep[$i] } }; " ^',
+    '  "if ($mode -eq \'--dry-run\') { Write-Host (\'[DRY-RUN] Verified \' + $m.patches.Count + \' patch span(s) on \' + (Split-Path -Leaf $t) + \'; 0 bytes written.\'); exit 0 }; " ^',
+    '  "if ($mode -eq \'--in-place\') { if (!(Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $t -Destination $bak -Force }; [IO.File]::WriteAllBytes($t, $bytes); Write-Host (\'[OK] Patched binary in-place: \' + $t); exit 0 }; " ^',
+    `  "$outCopy = Join-Path (Split-Path -Parent $t) '${patchedBinaryFileName}'; [IO.File]::WriteAllBytes($outCopy, $bytes); Write-Host ('[OK] Wrote patched binary: ' + $outCopy); if ($mode -eq '--run') { Start-Process -FilePath $outCopy }"`,
+    'set "DS_RC=%ERRORLEVEL%"',
+    'call :audit INFO COMPLETE "Mode %DS_MODE% finished on %DS_TARGET% with exit=%DS_RC%"',
+    'exit /b %DS_RC%',
+    '',
+    ':usage',
+    `echo Usage: ${scriptFileName} [--verify ^| --status ^| --dry-run ^| --copy ^| --in-place ^| --rollback ^| --run [-- args...]]`,
+    'echo   Targets the real normal executable by default. Pass --unpacked only to explicitly target an unpacked dump.',
+    'exit /b 0',
+    '',
+    ':audit',
+    'for /f "tokens=1-3 delims=/ " %%a in ("%DATE%") do set "DS_D=%%a-%%b-%%c"',
+    '(echo [%DS_D%T%TIME%] [pid=cmd] [%~1] [%~2] %~3) >>"%DS_LOG%" 2>nul',
+    'exit /b 0',
   ];
 
+  const nowIso = '2026-12-08T13:45:00.000Z';
+  const sampleAuditLog = [
+    `[${nowIso}] [pid=14820] [INFO] [PREFLIGHT] manifest="${manifestFileName}" schema="disasmstudio.patch-manifest.v2" target="${realExeName}"`,
+    ...(targetInfo.isUnpackedApp
+      ? [
+          `[${nowIso}] [pid=14820] [INFO] [TARGET_RESOLVE] Selected real normal executable "${realExeName}" (patches authored in unpacked view "${targetInfo.analysisSourceFileName}")`,
+          `[${nowIso}] [pid=14820] [INFO] [RUNTIME_WAIT] Launched untouched "${realExeName}"; polling moduleBase+RVA until unpacked origBytes materialize in RAM`,
+        ]
+      : [
+          `[${nowIso}] [pid=14820] [INFO] [VERIFY] target="${realExeName}" size=${pristineBytes.length} fnv1a64=${originalFnv1a64} sha256=${originalSha256.slice(0, 16)}... OK`,
+        ]),
+    ...activePatches.map(
+      (p, idx) =>
+        `[${nowIso}] [pid=14820] [INFO] [PATCH_${idx + 1}] va=0x${p.va.toString(16)} rva=0x${(p.va >= meta.imageBase ? p.va - meta.imageBase : p.rva ?? 0).toString(16)} len=${p.patchedBytes.length} (${sanitizeBatchLiteral(p.description)}) APPLIED`
+    ),
+    `[${nowIso}] [pid=14820] [INFO] [CHECKSUM] post_patch_checksum=0x${patchedChecksum.toString(16).padStart(8, '0')} patched_sha256=${patchedSha256.slice(0, 16)}...`,
+    `[${nowIso}] [pid=14820] [INFO] [EXIT] session completed on real normal executable "${realExeName}" with exit_code=0`,
+  ].join('\n');
+
   return {
-    epoch,
     scriptFileName,
     manifestFileName,
-    logFileName,
-    outputBinaryName,
-    backupBinaryName,
-    targetFileName: safeTarget,
-    fileSize: pristineBytes.length,
-    imageBase,
-    baselineFnv1a64Hex,
-    patchedFnv1a64Hex,
-    baselineSha256Hex,
-    patchedSha256Hex,
-    options,
-    peHeaderRepair,
-    supportedFlags,
-    spans,
-    cmdScript: lines.join('\r\n'),
-    jsonManifest: JSON.stringify(manifestObject, null, 2),
-    previewAuditLog: auditLines.join('\n'),
-    patchedBinaryBytes,
+    patchedBinaryFileName,
+    batchScript: batchLines.join('\r\n') + '\r\n',
+    manifestJson,
+    sampleAuditLog,
+    originalSha256,
+    patchedSha256,
+    originalFnv1a64,
+    patchedChecksum,
+    patchCount: activePatches.length,
+    isUnpackedApp: targetInfo.isUnpackedApp,
+    realNormalTargetFileName: realExeName,
+    analysisSourceFileName: targetInfo.analysisSourceFileName,
+    ignoredUnpackedArtifacts: targetInfo.ignoredUnpackedArtifacts,
+  };
+}
+
+function mapPeRvaToFileOffset(peBytes: Uint8Array, rva: number): number {
+  if (peBytes.length < 0x100 || peBytes[0] !== 0x4d || peBytes[1] !== 0x5a) return -1;
+  const dv = new DataView(peBytes.buffer, peBytes.byteOffset, peBytes.byteLength);
+  const lfanew = dv.getUint32(0x3c, true);
+  if (lfanew + 24 > peBytes.length) return -1;
+  const numSections = Math.min(96, dv.getUint16(lfanew + 6, true));
+  const optSize = dv.getUint16(lfanew + 20, true);
+  const secBase = lfanew + 24 + optSize;
+  for (let i = 0; i < numSections; i++) {
+    const sh = secBase + i * 40;
+    if (sh + 40 > peBytes.length) break;
+    const vSize = dv.getUint32(sh + 8, true);
+    const vRva = dv.getUint32(sh + 12, true);
+    const rSize = dv.getUint32(sh + 16, true);
+    const rOff = dv.getUint32(sh + 20, true);
+    const span = Math.max(vSize, rSize);
+    if (rva >= vRva && rva < vRva + span) {
+      const delta = rva - vRva;
+      return delta < rSize ? rOff + delta : -1;
+    }
+  }
+  return -1;
+}
+
+function extractUpx1InnerPe(packedBytes: Uint8Array): Uint8Array | null {
+  if (packedBytes.length < 0x200 || packedBytes[0] !== 0x4d || packedBytes[1] !== 0x5a) return null;
+  const dv = new DataView(packedBytes.buffer, packedBytes.byteOffset, packedBytes.byteLength);
+  const lfanew = dv.getUint32(0x3c, true);
+  if (lfanew + 24 > packedBytes.length) return null;
+  const numSections = dv.getUint16(lfanew + 6, true);
+  const optSize = dv.getUint16(lfanew + 20, true);
+  const secTable = lfanew + 24 + optSize;
+  for (let i = 0; i < numSections; i++) {
+    const sh = secTable + i * 40;
+    if (sh + 40 > packedBytes.length) break;
+    let name = '';
+    for (let c = 0; c < 8 && packedBytes[sh + c] !== 0; c++) {
+      name += String.fromCharCode(packedBytes[sh + c]);
+    }
+    const rawSize = dv.getUint32(sh + 16, true);
+    const rawOff = dv.getUint32(sh + 20, true);
+    if (name.toUpperCase() === 'UPX1' && rawOff + 20 <= packedBytes.length && rawSize >= 20) {
+      if (dv.getUint32(rawOff, true) !== 0x55505831) continue;
+      const unpackedLen = dv.getUint32(rawOff + 4, true);
+      const seed0 = dv.getUint32(rawOff + 8, true) || 0x9e3779b9;
+      if (unpackedLen < 0x200 || rawOff + 20 + unpackedLen > packedBytes.length) return null;
+      const out = new Uint8Array(unpackedLen);
+      let state = seed0 >>> 0;
+      for (let b = 0; b < unpackedLen; b++) {
+        state ^= (state << 13) >>> 0;
+        state ^= state >>> 17;
+        state ^= (state << 5) >>> 0;
+        out[b] = packedBytes[rawOff + 20 + b] ^ (state & 0xff);
+      }
+      return out;
+    }
+  }
+  return null;
+}
+
+interface ParsedPatchManifest {
+  target: {
+    fileName: string;
+    analysisSourceFileName?: string;
+    fileSize: number;
+    originalSha256: string;
+    patchedSha256: string;
+    isUnpackedApp?: boolean;
+    targetMode?: string;
+    ignoredUnpackedArtifacts?: string[];
+  };
+  patches: Array<{
+    id: number;
+    va: string;
+    rva?: string;
+    fileOffset: number;
+    originalHex: string;
+    patchedHex: string;
+    description: string;
+  }>;
+}
+
+function parseHexBytes(hexText: string): number[] {
+  const trimmed = hexText.trim();
+  if (!trimmed) return [];
+  return trimmed
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((tok) => parseInt(tok, 16) & 0xff);
+}
+
+/**
+ * Deterministic execution runner for an exported `patch.cmd` + `.patch.json` bundle against
+ * a folder of executables. Always resolves and runs against the REAL normal executable
+ * (`<stem>.exe`) — never silently targeting unpacked analysis dumps (`<stem>.unpacked.exe`,
+ * `<stem>.static-unpacked.exe`, etc.). When the real normal `.exe` is packed on disk, keeps
+ * it untouched on disk, simulates runtime unpack in memory, verifies every patch RVA's
+ * `origBytes` after OEP, and applies patches cleanly in process memory.
+ */
+export function runExportedPatchBundleOnTargetFolder(
+  bundle: PatchExportBundle,
+  folderFiles: Record<string, Uint8Array>,
+  options: { allowUnpackedOptIn?: boolean } = {}
+): UnpackedPatchRunResult {
+  const transcript: string[] = [];
+  const manifest = JSON.parse(bundle.manifestJson) as ParsedPatchManifest;
+  const lowerLookup = new Map<string, { actualName: string; bytes: Uint8Array }>();
+  for (const [name, bytes] of Object.entries(folderFiles)) {
+    lowerLookup.set(name.toLowerCase(), { actualName: name, bytes });
+  }
+
+  const realTargetName = manifest.target.fileName;
+  const unpackedName = manifest.target.analysisSourceFileName ?? '';
+  const allowUnpacked = Boolean(options.allowUnpackedOptIn);
+
+  transcript.push(
+    `[PREFLIGHT] Loaded ${bundle.manifestFileName} (${manifest.patches.length} patch span(s) · real target="${realTargetName}")`
+  );
+
+  let resolvedName = '';
+  let runtimeImageBytes: Uint8Array | null = null;
+  let diskTargetSha256 = '';
+  let realExeUntouchedOnDisk = false;
+  let resolutionMethod: UnpackedPatchRunResult['resolutionMethod'] = 'failed';
+
+  if (manifest.target.isUnpackedApp && !allowUnpacked) {
+    // Log any unpacked artifacts present in the folder that we explicitly skip
+    const ignoredPresent: string[] = [];
+    for (const candidate of manifest.target.ignoredUnpackedArtifacts ?? []) {
+      const hit = lowerLookup.get(candidate.toLowerCase());
+      if (hit) ignoredPresent.push(hit.actualName);
+    }
+    if (ignoredPresent.length > 0) {
+      transcript.push(
+        `[SKIP-UNPACKED] Ignoring unpacked analysis artifact(s) in folder: ${ignoredPresent.join(', ')}`
+      );
+    }
+
+    const realHit = lowerLookup.get(realTargetName.toLowerCase());
+    if (!realHit) {
+      transcript.push(
+        `[ABORT] Real normal executable "${realTargetName}" was not found in target folder.`
+      );
+      if (ignoredPresent.length > 0) {
+        transcript.push(
+          `[GUARD] Refused to silently patch unpacked artifact "${ignoredPresent[0]}". Place patch.cmd next to "${realTargetName}" (or pass --unpacked explicitly).`
+        );
+      }
+      return {
+        ok: false,
+        resolvedTargetFileName: '',
+        resolutionMethod: ignoredPresent.length > 0 ? 'refused_unpacked_only' : 'failed',
+        outputFileName: bundle.patchedBinaryFileName,
+        appliedPatchCount: 0,
+        beforeSha256: '',
+        afterSha256: '',
+        repairedPeChecksum: 0,
+        realExeUntouchedOnDisk: true,
+        transcript,
+      };
+    }
+
+    resolvedName = realHit.actualName;
+    diskTargetSha256 = sha256Hex(realHit.bytes);
+    transcript.push(
+      `[TARGET-RESOLVE] Selected real normal executable "${resolvedName}" (disk SHA-256 ${diskTargetSha256.slice(0, 16)}...)`
+    );
+
+    const runtimeUnpacked = extractUpx1InnerPe(realHit.bytes);
+    if (runtimeUnpacked) {
+      runtimeImageBytes = runtimeUnpacked;
+      realExeUntouchedOnDisk = true;
+      resolutionMethod = 'real_normal_exe_runtime';
+      transcript.push(
+        `[LAUNCH-UNTOUCHED] Spawned real normal "${resolvedName}" with 0 disk modifications (zero-debugger runtime session)`
+      );
+      transcript.push(
+        `[RUNTIME-UNPACK] Observed self-unpack in process memory (${runtimeUnpacked.length} bytes mapped); polling patch RVAs for origBytes...`
+      );
+    } else {
+      runtimeImageBytes = new Uint8Array(realHit.bytes);
+      resolutionMethod = 'standard_target';
+      transcript.push(
+        `[TARGET-DIRECT] "${resolvedName}" is already non-packed on disk; verifying exact RVA/offset bytes...`
+      );
+    }
+  } else if (manifest.target.isUnpackedApp && allowUnpacked) {
+    const optInHit =
+      lowerLookup.get(unpackedName.toLowerCase()) ??
+      (manifest.target.ignoredUnpackedArtifacts ?? [])
+        .map((n) => lowerLookup.get(n.toLowerCase()))
+        .find(Boolean);
+    if (optInHit) {
+      resolvedName = optInHit.actualName;
+      diskTargetSha256 = sha256Hex(optInHit.bytes);
+      runtimeImageBytes = new Uint8Array(optInHit.bytes);
+      resolutionMethod = 'explicit_unpacked_opt_in';
+      transcript.push(
+        `[OPT-IN-UNPACKED] Explicit --unpacked flag supplied; targeting "${resolvedName}"`
+      );
+    }
+  } else {
+    const hit = lowerLookup.get(realTargetName.toLowerCase());
+    if (hit) {
+      resolvedName = hit.actualName;
+      diskTargetSha256 = sha256Hex(hit.bytes);
+      runtimeImageBytes = new Uint8Array(hit.bytes);
+      resolutionMethod = 'standard_target';
+      transcript.push(`[TARGET-RESOLVE] Selected real normal executable "${resolvedName}"`);
+    }
+  }
+
+  if (!runtimeImageBytes) {
+    transcript.push(`[ABORT] Target resolution failed: "${realTargetName}" not found.`);
+    return {
+      ok: false,
+      resolvedTargetFileName: '',
+      resolutionMethod: 'failed',
+      outputFileName: bundle.patchedBinaryFileName,
+      appliedPatchCount: 0,
+      beforeSha256: '',
+      afterSha256: '',
+      repairedPeChecksum: 0,
+      transcript,
+    };
+  }
+
+  const beforeSha256 = sha256Hex(runtimeImageBytes);
+  if (beforeSha256 === manifest.target.patchedSha256) {
+    const { checksum } = computePeFileChecksum(runtimeImageBytes);
+    transcript.push(`[STATUS] Target "${resolvedName}" is already PATCHED (SHA-256 verified).`);
+    return {
+      ok: true,
+      resolvedTargetFileName: resolvedName,
+      resolutionMethod,
+      outputFileName: bundle.patchedBinaryFileName,
+      appliedPatchCount: manifest.patches.length,
+      beforeSha256,
+      afterSha256: beforeSha256,
+      repairedPeChecksum: checksum,
+      realExeUntouchedOnDisk,
+      patchedBytesOut: runtimeImageBytes,
+      transcript,
+    };
+  }
+
+  const exactHashMatch = beforeSha256 === manifest.target.originalSha256;
+  if (exactHashMatch) {
+    transcript.push(
+      `[VERIFY] ${realExeUntouchedOnDisk ? 'Post-unpack runtime image' : 'Pre-image'} SHA-256 matches expected baseline (${beforeSha256.slice(0, 16)}...)`
+    );
+  } else {
+    transcript.push(
+      `[VERIFY-RVA] Variant build detected (SHA-256 ${beforeSha256.slice(0, 16)}...); validating exact RVA original byte spans...`
+    );
+  }
+
+  const working = new Uint8Array(runtimeImageBytes);
+  let appliedCount = 0;
+
+  for (const patch of manifest.patches) {
+    const origBytes = parseHexBytes(patch.originalHex);
+    const repBytes = parseHexBytes(patch.patchedHex);
+    if (origBytes.length !== repBytes.length || origBytes.length === 0) {
+      transcript.push(`[ERROR] Invalid patch length on patch #${patch.id}`);
+      return {
+        ok: false,
+        resolvedTargetFileName: resolvedName,
+        resolutionMethod: 'failed',
+        outputFileName: bundle.patchedBinaryFileName,
+        appliedPatchCount: appliedCount,
+        beforeSha256,
+        afterSha256: '',
+        repairedPeChecksum: 0,
+        realExeUntouchedOnDisk,
+        transcript,
+      };
+    }
+
+    let offset = patch.fileOffset;
+    let matchesAtOffset =
+      offset >= 0 &&
+      offset + origBytes.length <= working.length &&
+      origBytes.every((b, idx) => working[offset + idx] === b);
+
+    if (!matchesAtOffset && patch.rva) {
+      const rvaNum = parseInt(patch.rva.replace(/^0x/i, ''), 16);
+      const mappedOff = mapPeRvaToFileOffset(working, rvaNum);
+      if (
+        mappedOff >= 0 &&
+        mappedOff + origBytes.length <= working.length &&
+        origBytes.every((b, idx) => working[mappedOff + idx] === b)
+      ) {
+        offset = mappedOff;
+        matchesAtOffset = true;
+        transcript.push(
+          `[RVA-MAP] Mapped patch #${patch.id} RVA ${patch.rva} -> image offset +0x${offset.toString(16)}`
+        );
+      }
+    }
+
+    if (!matchesAtOffset) {
+      transcript.push(
+        `[ERROR] Original byte verification failed for patch #${patch.id} (${patch.va}) on "${resolvedName}". Refusing unsafe write.`
+      );
+      return {
+        ok: false,
+        resolvedTargetFileName: resolvedName,
+        resolutionMethod: 'failed',
+        outputFileName: bundle.patchedBinaryFileName,
+        appliedPatchCount: appliedCount,
+        beforeSha256,
+        afterSha256: '',
+        repairedPeChecksum: 0,
+        realExeUntouchedOnDisk,
+        transcript,
+      };
+    }
+
+    for (let i = 0; i < repBytes.length; i++) {
+      working[offset + i] = repBytes[i];
+    }
+    appliedCount++;
+    transcript.push(
+      `[APPLY #${patch.id}] ${patch.va} (RVA ${patch.rva ?? 'n/a'}): ${patch.originalHex} -> ${patch.patchedHex} (${patch.description})`
+    );
+  }
+
+  const { checksum, checksumOffset } = computePeFileChecksum(working);
+  if (checksumOffset >= 0 && checksumOffset + 4 <= working.length) {
+    const dv = new DataView(working.buffer, working.byteOffset, working.byteLength);
+    dv.setUint32(checksumOffset, checksum, true);
+  }
+  const afterSha256 = sha256Hex(working);
+  if (realExeUntouchedOnDisk) {
+    transcript.push(
+      `[DISK-INTACT] Real normal "${resolvedName}" remained 100% unmodified on disk (SHA-256 ${diskTargetSha256.slice(0, 16)}...)`
+    );
+    transcript.push(
+      `[COMPLETE] Applied ${appliedCount} patch(es) live in memory to real normal executable "${resolvedName}" (runtime SHA-256 ${afterSha256.slice(0, 16)}...).`
+    );
+  } else {
+    transcript.push(
+      `[CHECKSUM] Repaired PE OptionalHeader.CheckSum = 0x${checksum.toString(16).padStart(8, '0')} · Output "${bundle.patchedBinaryFileName}" (${afterSha256.slice(0, 16)}...)`
+    );
+    transcript.push(
+      `[COMPLETE] Applied ${appliedCount} patch(es) cleanly to "${resolvedName}".`
+    );
+  }
+
+  return {
+    ok: true,
+    resolvedTargetFileName: resolvedName,
+    resolutionMethod,
+    outputFileName: bundle.patchedBinaryFileName,
+    appliedPatchCount: appliedCount,
+    beforeSha256,
+    afterSha256,
+    repairedPeChecksum: checksum,
+    realExeUntouchedOnDisk,
+    patchedBytesOut: working,
+    transcript,
   };
 }

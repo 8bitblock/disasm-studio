@@ -127,6 +127,7 @@ struct PatchLauncherManifest {
     bool targetIs64 = true;
     bool immediateDebugLaunch = false;
     bool useMemoryWriteFallback = false;
+    bool preferUnpackedTarget = false; // explicit opt-in only; default false targets the real normal .exe
     uint32_t settleDelayMs = 1500;
     uint32_t timeoutMs = 20000;
     std::vector<uint64_t> pinnedRvas;
@@ -134,6 +135,19 @@ struct PatchLauncherManifest {
     std::vector<PeRepackPatchSpan> memoryWriteSpans;
     std::vector<PatchSessionBaselineSpan> baselineSpans;
 };
+
+// Strip unpacked/recovered artifact suffixes (e.g. `.unpacked.exe`, `.static-unpacked.exe`,
+// `.static-recovered-analysis.exe`, `.passive-reconstructed.exe`, `_unpacked.exe`, `.repacked.exe`)
+// to obtain the real normal executable leaf name (e.g. `MyApp.exe`).
+std::string ResolveRealNormalExecutableName(std::string_view fileNameOrPath,
+                                            bool* wasUnpackedNameOut = nullptr);
+
+// Same as ResolveRealNormalExecutableName, preserving any leading directory path.
+std::string ResolveRealNormalExecutablePath(std::string_view fullPath,
+                                            bool* wasUnpackedNameOut = nullptr);
+
+// Return explicit opt-in unpacked candidate leaf filenames for `--unpacked` / `--prefer-unpacked`.
+std::vector<std::string> BuildOrderedUnpackedCandidateNames(std::string_view primaryOrPackedName);
 
 // Serialize/deserialize a `.dspatch` binary manifest for running an unmodified baseline
 // executable under DisasmStudio's non-destructive register/memory patch session runner.
@@ -146,9 +160,10 @@ bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
                                 std::string* errorOut = nullptr);
 
 // Build a companion `.cmd` launcher script that invokes `DisasmStudio.exe --run-patch-manifest`
-// with the saved `.dspatch` manifest and forwards command-line arguments.
+// targeting the real normal executable by default (or an unpacked copy only if explicitly opted in).
 std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExePath,
-                                          const std::string& manifestFileName);
+                                          const std::string& manifestFileName,
+                                          bool preferUnpackedTarget = false);
 
 // Build a runnable UPX0/UPX1 PE32 or PE32+ container from `sourcePe` (or
 // `pristinePe` when options.mode == PristineBaseline) and immediately verify

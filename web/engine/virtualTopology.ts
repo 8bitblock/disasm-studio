@@ -1,442 +1,296 @@
-import type {
-  CodePageDescriptor,
-  DecodedCodePage,
-  DecodedInstructionRow,
-} from '../types';
+import type { BinarySection, DecodedCodePage, DecodedInstruction } from '../types';
 
-/**
- * Browser engines (Chromium / Gecko / WebKit) clamp CSS layout heights around
- * 16,777,216px - 33,554,432px. A 64 MB binary (~16,777,216 instructions * 24px
- * = 402,653,184px) overflows native DOM scroll containers if unscaled.
- *
- * Keeping MAX_SCROLL_HEIGHT_PX = 8_000_000 guarantees crisp sub-pixel precision
- * and 100% scrollable reach across arbitrarily large binaries (64 MB - 512+ MB).
- */
+export const CODE_PAGE_BYTES = 4096;
+export const MAX_CACHED_CODE_PAGES = 32;
 export const MAX_SCROLL_HEIGHT_PX = 8_000_000;
 
-export interface VisibleDisassemblyItem {
-  virtualRowIndex: number;
+export interface PageDescriptor {
   pageIndex: number;
-  rowOffsetInPage: number;
-  page: CodePageDescriptor;
-  instruction: DecodedInstructionRow | null; // null while worker page decode is in-flight
+  sectionName: string;
+  executable: boolean;
+  startVa: number;
+  endVa: number;
+  rawOffset: number;
+  byteLength: number;
+}
+
+export interface VirtualRowHit {
+  pageIndex: number;
+  rowInPage: number;
+  globalRow: number;
+  descriptor: PageDescriptor;
+  instruction?: DecodedInstruction;
 }
 
 /**
- * Fenwick-tree / prefix-sum backed Virtual Topology Index over 4 KiB CodePages.
- * Allows O(log P) virtual-row -> CodePage lookup, O(log P) VA -> virtual-row lookup,
- * dynamic row-count refinement when a 4 KiB page is decoded (replacing its estimated
- * row weight with exact decoded instruction count), and bounded LRU page caching.
+ * VirtualDisassemblyTopology maintains a Float64Array Fenwick-tree (Binary Indexed Tree)
+ * over 4 KiB CodePages so binaries up to 64+ MB (> 16.7M virtual rows) resolve row <-> VA
+ * in O(log P) time while capping resident decoded pages to a 32-page LRU cache (< 128 KiB).
  */
 export class VirtualDisassemblyTopology {
-  private readonly pages: CodePageDescriptor[];
-  private readonly weights: Int32Array;
-  private readonly bit: Float64Array; // 1-indexed Fenwick tree supporting > 2^31 rows safely
-  private totalRowsCount = 0;
+  readonly descriptors: PageDescriptor[];
+  private readonly pageCount: number;
+  private readonly rowCounts: Float64Array;
+  private readonly bitTree: Float64Array;
+  private totalRowsValue = 0;
+  private readonly lruPages = new Map<number, DecodedCodePage>();
+  readonly maxCachedPages: number;
 
-  private readonly cache = new Map<number, DecodedCodePage>();
-  private readonly maxCachedPages: number;
+  constructor(sections: BinarySection[], maxCachedPages = MAX_CACHED_CODE_PAGES) {
+    this.maxCachedPages = maxCachedPages;
+    const descs: PageDescriptor[] = [];
+    const ordered = [...sections]
+      .filter((s) => s.rawSize > 0)
+      .sort((a, b) => a.virtualAddress - b.virtualAddress);
 
-  constructor(pages: CodePageDescriptor[], maxCachedPages = 32) {
-    this.pages = pages;
-    this.maxCachedPages = Math.max(8, maxCachedPages);
-    this.weights = new Int32Array(pages.length);
-    this.bit = new Float64Array(pages.length + 1);
+    for (const sec of ordered) {
+      let off = 0;
+      while (off < sec.rawSize) {
+        const chunk = Math.min(CODE_PAGE_BYTES, sec.rawSize - off);
+        const startVa = sec.virtualAddress + off;
+        descs.push({
+          pageIndex: descs.length,
+          sectionName: sec.name,
+          executable: sec.executable,
+          startVa,
+          endVa: startVa + chunk,
+          rawOffset: sec.rawOffset + off,
+          byteLength: chunk,
+        });
+        off += chunk;
+      }
+    }
 
-    for (let i = 0; i < pages.length; i++) {
-      const w = Math.max(1, pages[i].estimatedRows);
-      this.weights[i] = w;
-      this.totalRowsCount += w;
-      this.bitAdd(i + 1, w);
+    this.descriptors = descs;
+    this.pageCount = descs.length;
+    this.rowCounts = new Float64Array(this.pageCount);
+    this.bitTree = new Float64Array(this.pageCount + 1);
+
+    // Initial conservative row estimate (~1 row per 3 bytes on executable pages, 16 bytes/row on data pages)
+    for (let i = 0; i < this.pageCount; i++) {
+      const d = descs[i];
+      const est = d.executable
+        ? Math.max(1, Math.ceil(d.byteLength / 3))
+        : Math.max(1, Math.ceil(d.byteLength / 16));
+      this.rowCounts[i] = est;
+      this.totalRowsValue += est;
+    }
+
+    // Build Fenwick tree in O(P)
+    for (let i = 1; i <= this.pageCount; i++) {
+      this.bitTree[i] += this.rowCounts[i - 1];
+      const parent = i + (i & -i);
+      if (parent <= this.pageCount) {
+        this.bitTree[parent] += this.bitTree[i];
+      }
     }
   }
 
-  get pageCount(): number {
-    return this.pages.length;
+  get totalPages(): number {
+    return this.pageCount;
   }
 
   get totalRows(): number {
-    return this.totalRowsCount;
+    return this.totalRowsValue;
   }
 
   get cachedPageCount(): number {
-    return this.cache.size;
+    return this.lruPages.size;
   }
 
-  get maxCacheLimit(): number {
-    return this.maxCachedPages;
-  }
-
-  private bitAdd(idx1: number, delta: number): void {
-    const n = this.pages.length;
-    for (let i = idx1; i <= n; i += i & -i) {
-      this.bit[i] += delta;
+  private bitAdd(zeroBasedIndex: number, delta: number): void {
+    let idx = zeroBasedIndex + 1;
+    while (idx <= this.pageCount) {
+      this.bitTree[idx] += delta;
+      idx += idx & -idx;
     }
   }
 
-  private bitPrefixSum(idx1: number): number {
+  /**
+   * Sum of row counts strictly before `pageIndex` in O(log P).
+   */
+  getPageStartRow(pageIndex: number): number {
+    const clamped = Math.max(0, Math.min(this.pageCount, pageIndex));
     let sum = 0;
-    for (let i = idx1; i > 0; i -= i & -i) {
-      sum += this.bit[i];
+    let idx = clamped;
+    while (idx > 0) {
+      sum += this.bitTree[idx];
+      idx -= idx & -idx;
     }
     return sum;
   }
 
-  getPageStartRow(pageIndex: number): number {
-    if (pageIndex <= 0) return 0;
-    if (pageIndex >= this.pages.length) return this.totalRowsCount;
-    return this.bitPrefixSum(pageIndex);
-  }
-
-  getPageWeight(pageIndex: number): number {
-    if (pageIndex < 0 || pageIndex >= this.weights.length) return 0;
-    return this.weights[pageIndex];
-  }
-
-  getPageDescriptor(pageIndex: number): CodePageDescriptor | undefined {
-    return this.pages[pageIndex];
+  getPageRowCount(pageIndex: number): number {
+    if (pageIndex < 0 || pageIndex >= this.pageCount) return 0;
+    return this.rowCounts[pageIndex];
   }
 
   /**
-   * Binary-lifting search on Fenwick tree: finds (pageIndex, rowOffsetInPage)
-   * for any virtualRow in O(log N) time.
+   * Ingest a worker-decoded 4 KiB CodePage, updating the Fenwick tree with exact instruction count
+   * and enforcing the 32-page LRU cap.
    */
-  locateVirtualRow(virtualRow: number): {
-    pageIndex: number;
-    rowOffsetInPage: number;
-  } | null {
-    const n = this.pages.length;
-    if (n === 0 || this.totalRowsCount <= 0) return null;
+  ingestDecodedPage(page: DecodedCodePage): void {
+    const idx = page.pageIndex;
+    if (idx < 0 || idx >= this.pageCount) return;
 
-    const clamped = Math.max(
-      0,
-      Math.min(this.totalRowsCount - 1, Math.floor(virtualRow))
-    );
-
-    let idx = 0;
-    let remaining = clamped;
-    let bitMask = 1;
-    while (bitMask * 2 <= n) bitMask *= 2;
-
-    for (let step = bitMask; step > 0; step >>= 1) {
-      const next = idx + step;
-      if (next <= n && this.bit[next] <= remaining) {
-        idx = next;
-        remaining -= this.bit[next];
-      }
-    }
-
-    const pageIndex = Math.min(n - 1, idx);
-    return {
-      pageIndex,
-      rowOffsetInPage: Math.max(0, Math.floor(remaining)),
-    };
-  }
-
-  /**
-   * Binary search by VA across sorted CodePages in O(log P).
-   * If the page is cached, locates the exact instruction row inside the page;
-   * otherwise interpolates proportionally within the 4 KiB page.
-   */
-  locateAddress(va: number): {
-    pageIndex: number;
-    virtualRow: number;
-    exact: boolean;
-  } | null {
-    const n = this.pages.length;
-    if (n === 0) return null;
-
-    let lo = 0;
-    let hi = n - 1;
-    let best = -1;
-
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      const p = this.pages[mid];
-      if (va < p.startVa) {
-        hi = mid - 1;
-      } else if (va >= p.startVa + p.byteLength) {
-        best = mid;
-        lo = mid + 1;
-      } else {
-        best = mid;
-        break;
-      }
-    }
-
-    if (best < 0) best = 0;
-    const page = this.pages[best];
-    const pageStartRow = this.getPageStartRow(best);
-    const cached = this.cache.get(best);
-
-    if (cached && cached.rows.length > 0) {
-      // Binary search exact decoded instructions
-      let rLo = 0;
-      let rHi = cached.rows.length - 1;
-      let rBest = 0;
-      while (rLo <= rHi) {
-        const rMid = (rLo + rHi) >>> 1;
-        const row = cached.rows[rMid];
-        if (va < row.va) {
-          rHi = rMid - 1;
-        } else if (va >= row.va + row.length) {
-          rBest = rMid;
-          rLo = rMid + 1;
-        } else {
-          rBest = rMid;
-          break;
-        }
-      }
-      const matched = cached.rows[rBest];
-      return {
-        pageIndex: best,
-        virtualRow: pageStartRow + rBest,
-        exact: matched.va === va,
-      };
-    }
-
-    const clampedDelta = Math.max(
-      0,
-      Math.min(page.byteLength - 1, va - page.startVa)
-    );
-    const ratio = page.byteLength > 0 ? clampedDelta / page.byteLength : 0;
-    const estOffset = Math.min(
-      this.weights[best] - 1,
-      Math.floor(ratio * this.weights[best])
-    );
-
-    return {
-      pageIndex: best,
-      virtualRow: pageStartRow + Math.max(0, estOffset),
-      exact: false,
-    };
-  }
-
-  /**
-   * Adopts a worker-decoded 4 KiB CodePage into the bounded LRU cache and updates
-   * the Fenwick tree weight if the exact decoded row count differs from the estimate.
-   * Returns any row delta that occurred strictly BEFORE `anchorPageIndex` so the
-   * caller can keep the user's current viewport anchor completely stationary!
-   */
-  ingestDecodedPage(
-    decoded: DecodedCodePage,
-    anchorPageIndex = -1
-  ): number {
-    const idx = decoded.pageIndex;
-    if (idx < 0 || idx >= this.pages.length) return 0;
-
-    // Refresh LRU position
-    if (this.cache.has(idx)) {
-      this.cache.delete(idx);
-    }
-    this.cache.set(idx, decoded);
-
-    while (this.cache.size > this.maxCachedPages) {
-      const oldestKey = this.cache.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.cache.delete(oldestKey);
-    }
-
-    const actualRows = Math.max(1, decoded.rows.length);
-    const prevWeight = this.weights[idx];
-    const delta = actualRows - prevWeight;
+    const exactCount = Math.max(1, page.instructions.length);
+    const delta = exactCount - this.rowCounts[idx];
     if (delta !== 0) {
-      this.weights[idx] = actualRows;
-      this.totalRowsCount += delta;
-      this.bitAdd(idx + 1, delta);
-      if (anchorPageIndex > idx) {
-        return delta;
-      }
+      this.rowCounts[idx] = exactCount;
+      this.totalRowsValue += delta;
+      this.bitAdd(idx, delta);
     }
-    return 0;
-  }
 
-  invalidatePage(pageIndex: number): void {
-    this.cache.delete(pageIndex);
+    if (this.lruPages.has(idx)) {
+      this.lruPages.delete(idx);
+    }
+    this.lruPages.set(idx, page);
+
+    while (this.lruPages.size > this.maxCachedPages) {
+      const oldestKey = this.lruPages.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.lruPages.delete(oldestKey);
+    }
   }
 
   getCachedPage(pageIndex: number): DecodedCodePage | undefined {
-    const hit = this.cache.get(pageIndex);
+    const hit = this.lruPages.get(pageIndex);
     if (hit) {
-      // Touch LRU
-      this.cache.delete(pageIndex);
-      this.cache.set(pageIndex, hit);
+      this.lruPages.delete(pageIndex);
+      this.lruPages.set(pageIndex, hit);
     }
     return hit;
   }
 
+  invalidateCache(): void {
+    this.lruPages.clear();
+  }
+
   /**
-   * Computes the exact slice of visible rows [startRow, startRow + count)
-   * and returns the list of missing 4 KiB page indices to request from the Web Worker.
+   * O(log P) binary lifting over the Fenwick tree to locate `(pageIndex, rowInPage)` for any global row.
    */
-  queryViewportSlice(
-    startVirtualRow: number,
-    rowCount: number
-  ): {
-    items: VisibleDisassemblyItem[];
-    missingPages: number[];
-  } {
-    const items: VisibleDisassemblyItem[] = [];
-    const missingSet = new Set<number>();
+  locateRow(globalRow: number): VirtualRowHit | null {
+    if (this.pageCount === 0 || this.totalRowsValue <= 0) return null;
+    const target = Math.max(0, Math.min(this.totalRowsValue - 1, Math.floor(globalRow)));
 
-    if (this.pages.length === 0 || this.totalRowsCount <= 0 || rowCount <= 0) {
-      return { items, missingPages: [] };
+    let idx = 0;
+    let acc = 0;
+    let bitMask = 1;
+    while (bitMask * 2 <= this.pageCount) bitMask *= 2;
+
+    while (bitMask > 0) {
+      const next = idx + bitMask;
+      if (next <= this.pageCount && acc + this.bitTree[next] <= target) {
+        idx = next;
+        acc += this.bitTree[next];
+      }
+      bitMask = Math.floor(bitMask / 2);
     }
 
-    const firstRow = Math.max(0, Math.floor(startVirtualRow));
-    const endRow = Math.min(this.totalRowsCount, firstRow + rowCount);
-    if (firstRow >= endRow) return { items, missingPages: [] };
-
-    const loc = this.locateVirtualRow(firstRow);
-    if (!loc) return { items, missingPages: [] };
-
-    let pIdx = loc.pageIndex;
-    let offsetInPage = loc.rowOffsetInPage;
-
-    for (let r = firstRow; r < endRow && pIdx < this.pages.length; r++) {
-      const pageDesc = this.pages[pIdx];
-      const pageWeight = this.weights[pIdx];
-      const cached = this.cache.get(pIdx);
-
-      let insn: DecodedInstructionRow | null = null;
-      if (cached) {
-        insn = cached.rows[offsetInPage] ?? null;
-      } else {
-        missingSet.add(pIdx);
-      }
-
-      items.push({
-        virtualRowIndex: r,
-        pageIndex: pIdx,
-        rowOffsetInPage: offsetInPage,
-        page: pageDesc,
-        instruction: insn,
-      });
-
-      offsetInPage++;
-      if (offsetInPage >= pageWeight) {
-        pIdx++;
-        offsetInPage = 0;
-      }
-    }
-
-    // Also prefetch +/- 1 adjacent page when available for seamless kinetic scrolling
-    if (items.length > 0) {
-      const firstPage = items[0].pageIndex;
-      const lastPage = items[items.length - 1].pageIndex;
-      if (firstPage > 0 && !this.cache.has(firstPage - 1)) {
-        missingSet.add(firstPage - 1);
-      }
-      if (lastPage + 1 < this.pages.length && !this.cache.has(lastPage + 1)) {
-        missingSet.add(lastPage + 1);
-      }
-    }
+    const pageIndex = Math.min(this.pageCount - 1, idx);
+    const rowInPage = Math.max(0, target - acc);
+    const cached = this.lruPages.get(pageIndex);
+    const instruction =
+      cached && rowInPage < cached.instructions.length
+        ? cached.instructions[rowInPage]
+        : undefined;
 
     return {
-      items,
-      missingPages: Array.from(missingSet),
+      pageIndex,
+      rowInPage,
+      globalRow: target,
+      descriptor: this.descriptors[pageIndex],
+      instruction,
     };
   }
-}
 
-export interface VirtualScrollMetrics {
-  totalRows: number;
-  rowHeightPx: number;
-  viewportHeightPx: number;
-  unscaledHeightPx: number;
-  scrollTrackHeightPx: number;
-  scaleFactor: number;
-}
+  /**
+   * O(log P) binary search for the 4 KiB CodePage owning `va`, returning exact global row
+   * when cached or proportional intra-page row estimate otherwise.
+   */
+  vaToGlobalRow(va: number): { pageIndex: number; globalRow: number } | null {
+    if (this.pageCount === 0) return null;
+    let lo = 0;
+    let hi = this.pageCount - 1;
+    let matchIdx = 0;
 
-export function computeVirtualScrollMetrics(
-  totalRows: number,
-  rowHeightPx: number,
-  viewportHeightPx: number
-): VirtualScrollMetrics {
-  const safeRows = Math.max(0, totalRows);
-  const unscaledHeightPx = safeRows * rowHeightPx;
-  const scrollTrackHeightPx = Math.min(MAX_SCROLL_HEIGHT_PX, unscaledHeightPx);
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const d = this.descriptors[mid];
+      if (va < d.startVa) {
+        hi = mid - 1;
+      } else if (va >= d.endVa) {
+        matchIdx = mid;
+        lo = mid + 1;
+      } else {
+        matchIdx = mid;
+        break;
+      }
+    }
 
-  const maxScrollableRows = Math.max(
-    1,
-    safeRows - Math.floor(viewportHeightPx / Math.max(1, rowHeightPx))
-  );
-  const maxScrollTopPx = Math.max(1, scrollTrackHeightPx - viewportHeightPx);
+    const desc = this.descriptors[matchIdx];
+    const pageStartRow = this.getPageStartRow(matchIdx);
+    const cached = this.lruPages.get(matchIdx);
 
-  const scaleFactor =
-    unscaledHeightPx <= MAX_SCROLL_HEIGHT_PX
-      ? 1
-      : (maxScrollableRows * rowHeightPx) / maxScrollTopPx;
+    if (cached && cached.instructions.length > 0) {
+      let insLo = 0;
+      let insHi = cached.instructions.length - 1;
+      let insBest = 0;
+      while (insLo <= insHi) {
+        const mid = (insLo + insHi) >>> 1;
+        const insVa = cached.instructions[mid].va;
+        if (insVa <= va) {
+          insBest = mid;
+          insLo = mid + 1;
+        } else {
+          insHi = mid - 1;
+        }
+      }
+      return { pageIndex: matchIdx, globalRow: pageStartRow + insBest };
+    }
 
-  return {
-    totalRows: safeRows,
-    rowHeightPx,
-    viewportHeightPx,
-    unscaledHeightPx,
-    scrollTrackHeightPx,
-    scaleFactor,
-  };
-}
-
-export function scrollTopToFirstRow(
-  scrollTopPx: number,
-  metrics: VirtualScrollMetrics
-): { firstRow: number; subRowOffsetPx: number } {
-  if (metrics.totalRows <= 0) return { firstRow: 0, subRowOffsetPx: 0 };
-
-  if (metrics.unscaledHeightPx <= MAX_SCROLL_HEIGHT_PX) {
-    const firstRow = Math.max(
-      0,
-      Math.min(
-        metrics.totalRows - 1,
-        Math.floor(scrollTopPx / metrics.rowHeightPx)
-      )
+    const clampedOffset = Math.max(0, Math.min(desc.byteLength - 1, va - desc.startVa));
+    const ratio = desc.byteLength > 1 ? clampedOffset / desc.byteLength : 0;
+    const estInPage = Math.min(
+      Math.max(0, this.rowCounts[matchIdx] - 1),
+      Math.floor(ratio * this.rowCounts[matchIdx])
     );
-    const subRowOffsetPx = Math.max(
-      0,
-      scrollTopPx - firstRow * metrics.rowHeightPx
-    );
-    return { firstRow, subRowOffsetPx };
+    return { pageIndex: matchIdx, globalRow: pageStartRow + estInPage };
   }
 
-  const maxScrollTopPx = Math.max(
-    1,
-    metrics.scrollTrackHeightPx - metrics.viewportHeightPx
-  );
-  const visibleRows = Math.max(
-    1,
-    Math.floor(metrics.viewportHeightPx / metrics.rowHeightPx)
-  );
-  const maxFirstRow = Math.max(0, metrics.totalRows - visibleRows);
-  const ratio = Math.max(0, Math.min(1, scrollTopPx / maxScrollTopPx));
-  const exactRow = ratio * maxFirstRow;
-  const firstRow = Math.min(maxFirstRow, Math.round(exactRow));
-  return {
-    firstRow,
-    subRowOffsetPx: 0,
-  };
-}
-
-export function firstRowToScrollTop(
-  firstRow: number,
-  metrics: VirtualScrollMetrics
-): number {
-  if (metrics.totalRows <= 0) return 0;
-
-  if (metrics.unscaledHeightPx <= MAX_SCROLL_HEIGHT_PX) {
-    const clampedRow = Math.max(0, Math.min(metrics.totalRows - 1, firstRow));
-    return clampedRow * metrics.rowHeightPx;
+  /**
+   * Bijective scaled scroll height & row <-> scrollTop mapping capped at 8,000,000 CSS px
+   * so browsers never clamp scroll container layout heights on 64+ MB binaries.
+   */
+  getScrollContainerHeight(rowHeightPx: number, viewportHeightPx: number): number {
+    const natural = this.totalRowsValue * rowHeightPx;
+    if (natural <= MAX_SCROLL_HEIGHT_PX) {
+      return Math.max(viewportHeightPx, natural);
+    }
+    return MAX_SCROLL_HEIGHT_PX;
   }
 
-  const visibleRows = Math.max(
-    1,
-    Math.floor(metrics.viewportHeightPx / metrics.rowHeightPx)
-  );
-  const maxFirstRow = Math.max(1, metrics.totalRows - visibleRows);
-  const clampedRow = Math.max(0, Math.min(maxFirstRow, firstRow));
-  const maxScrollTopPx = Math.max(
-    0,
-    metrics.scrollTrackHeightPx - metrics.viewportHeightPx
-  );
-  return (clampedRow / maxFirstRow) * maxScrollTopPx;
+  rowToScrollTop(row: number, rowHeightPx: number, viewportHeightPx: number): number {
+    const visibleRows = Math.max(1, Math.floor(viewportHeightPx / rowHeightPx));
+    const maxFirstRow = Math.max(0, this.totalRowsValue - visibleRows);
+    const clampedRow = Math.max(0, Math.min(maxFirstRow, row));
+    const naturalHeight = this.totalRowsValue * rowHeightPx;
+    if (naturalHeight <= MAX_SCROLL_HEIGHT_PX || maxFirstRow === 0) {
+      return clampedRow * rowHeightPx;
+    }
+    const maxScrollTop = Math.max(1, MAX_SCROLL_HEIGHT_PX - viewportHeightPx);
+    return (clampedRow / maxFirstRow) * maxScrollTop;
+  }
+
+  scrollTopToRow(scrollTop: number, rowHeightPx: number, viewportHeightPx: number): number {
+    const visibleRows = Math.max(1, Math.floor(viewportHeightPx / rowHeightPx));
+    const maxFirstRow = Math.max(0, this.totalRowsValue - visibleRows);
+    const naturalHeight = this.totalRowsValue * rowHeightPx;
+    if (naturalHeight <= MAX_SCROLL_HEIGHT_PX || maxFirstRow === 0) {
+      return Math.max(0, Math.min(maxFirstRow, Math.floor(scrollTop / rowHeightPx)));
+    }
+    const maxScrollTop = Math.max(1, MAX_SCROLL_HEIGHT_PX - viewportHeightPx);
+    const clampedScroll = Math.max(0, Math.min(maxScrollTop, scrollTop));
+    return Math.max(0, Math.min(maxFirstRow, Math.round((clampedScroll / maxScrollTop) * maxFirstRow)));
+  }
 }

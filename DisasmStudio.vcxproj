@@ -552,6 +552,7 @@
     <ClInclude Include="src\Core\PeEntryRecovery.h" />
     <ClInclude Include="src\Core\PeRepack.h" />
     <ClInclude Include="src\Core\ReturnHistory.h" />
+    <ClInclude Include="src\Core\SnippetEmulator.h" />
     <ClInclude Include="src\Core\StartupRequirements.h" />
     <ClInclude Include="src\Core\VerificationTargets.h" />
   </ItemGroup>

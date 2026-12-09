@@ -1,23 +1,34 @@
 {
   "name": "disasmstudio",
   "version": "1.0.0",
+  "description": "Windows C++20 reverse-engineering workbench with Dear ImGui and Direct3D 11",
   "builtin-baseline": "abb6dda5cc32914d2e64d7d72b974dc301d1fc8a",
   "dependencies": [
     {
       "name": "imgui",
       "features": [
         "docking-experimental",
-        "dx11-binding",
-        "win32-binding"
+        "win32-binding",
+        "dx11-binding"
       ]
     },
     "zydis",
-    "capstone",
+    {
+      "name": "capstone",
+      "features": [
+        "arm",
+        "arm64",
+        "mips",
+        "ppc",
+        "riscv",
+        "x86"
+      ]
+    },
     "keystone"
   ],
   "features": {
     "engines": {
-      "description": "Opt-in Triton + Z3 symbolic execution engines (DsEngines=true)",
+      "description": "Optional symbolic execution and constraint solving backends (Triton + Z3)",
       "dependencies": [
         "triton",
         "z3"

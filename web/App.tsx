@@ -1,581 +1,658 @@
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
-import { InstructionInspectorRail } from './components/InstructionInspectorRail';
-import { PatchCmdExportModal } from './components/PatchCmdExportModal';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArchitectureDiagnosticsWorkspace,
-  PseudocodeWorkspace,
-  SectionsAndImportsWorkspace,
-  VirtualizedHexWorkspace,
-} from './components/SecondaryWorkspaces';
+  ChevronRight,
+  Download,
+  FolderOpen,
+  PackageOpen,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Search,
+} from 'lucide-react';
+import type {
+  BinaryMetadataSnapshot,
+  BreakpointMode,
+  BreakpointRecord,
+  BytePatchRecord,
+  DecodedInstruction,
+  DecompileResult,
+  PatchExportBundle,
+  PrerequisitePatchMode,
+  RepresentationTab,
+  RowDensity,
+  SignatureMatch,
+  SnippetEmulationRequest,
+  SnippetEmulationResult,
+  StackFrameAnalysis,
+  ThemeName,
+  UnpackedPatchRunResult,
+} from './types';
+import { buildMinimapModel } from './engine/minimapModel';
+import { SAMPLE_BINARIES } from './engine/sampleBinaries';
+import { VirtualDisassemblyTopology } from './engine/virtualTopology';
+import type { HexSliceResponse } from './engine/workerEngineCore';
+import { BinaryWorkerClient } from './worker/workerClient';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { InstructionInspectorRail, type SimulatedCpuState } from './components/InstructionInspectorRail';
+import { PatchCmdExportModal } from './components/PatchCmdExportModal';
+import { SecondaryWorkspaces } from './components/SecondaryWorkspaces';
+import { SnippetEmulatorWorkspace } from './components/SnippetEmulatorWorkspace';
 import { VirtualizedDisassemblyView } from './components/VirtualizedDisassemblyView';
 import { VirtualizedNavigatorSidebar } from './components/VirtualizedNavigatorSidebar';
-import { DEFAULT_PATCH_CMD_OPTIONS } from './engine/patchCmdExport';
-import { VirtualDisassemblyTopology } from './engine/virtualTopology';
-import { formatHexVa } from './engine/x86Decoder';
-import type {
-  DecodedCodePage,
-  DecodedInstructionRow,
-  DecompiledFunctionResult,
-  ExportedPatchCmdBundle,
-  FunctionBoundarySpan,
-  HexSliceResult,
-  ParsedBinarySummary,
-  PatchCmdExportOptions,
-  RowDensity,
-  SamplePresetId,
-  SearchMatch,
-  StackFrameAnalysisResult,
-  StackFrameSlot,
-  WorkerTelemetry,
-  WorkspaceTab,
-} from './types';
-import { BinaryWorkerClient } from './worker/workerClient';
 
-const MAX_LRU_PAGES = 32;
+const LIGHT_THEMES = new Set<ThemeName>(['light', 'paper']);
+
+function createInitialCpuState(entryVa: number): SimulatedCpuState {
+  return {
+    rip: entryVa,
+    rsp: 0x00007ffef000,
+    rbp: 0x00007ffef040,
+    rax: 0x000000000001,
+    rbx: 0x000014000000,
+    rcx: entryVa,
+    rdx: 0x00007ffef080,
+    r8: 0x000000000000,
+    r9: 0x000000000000,
+    zf: false,
+    cf: false,
+    sf: false,
+    of: false,
+    pf: true,
+    df: false,
+    stepCount: 0,
+  };
+}
 
 export const App: React.FC = () => {
-  const [darkMode, setDarkMode] = useState(true);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('disassembly');
-  const [density, setDensity] = useState<RowDensity>('compact');
-  const [selectedPreset, setSelectedPreset] =
-    useState<SamplePresetId>('session_portal');
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
-
-  const [summary, setSummary] = useState<ParsedBinarySummary | null>(null);
-  const [topologyVersion, setTopologyVersion] = useState(0);
-  const [firstVirtualRow, setFirstVirtualRow] = useState(0);
-  const [renderedDomRows, setRenderedDomRows] = useState(0);
-  const [selectedInstruction, setSelectedInstruction] =
-    useState<DecodedInstructionRow | null>(null);
-
-  const [breakpoints, setBreakpoints] = useState<Set<number>>(() => new Set());
-  const [navHistory, setNavHistory] = useState<number[]>([]);
-  const [navHistoryIdx, setNavHistoryIdx] = useState(-1);
-
-  const [decompiled, setDecompiled] =
-    useState<DecompiledFunctionResult | null>(null);
-  const [stackFrame, setStackFrame] =
-    useState<StackFrameAnalysisResult | null>(null);
-  const [stackOverlayOpen, setStackOverlayOpen] = useState(false);
-  const [activeStackSlotId, setActiveStackSlotId] = useState<string | null>(
-    null
-  );
-  const [activeBoundaryKey, setActiveBoundaryKey] = useState<string | null>(
-    null
-  );
-  const [hexSlice, setHexSlice] = useState<HexSliceResult | null>(null);
-  const [patchExportOptions, setPatchExportOptions] =
-    useState<PatchCmdExportOptions>(DEFAULT_PATCH_CMD_OPTIONS);
-  const [exportedPatchBundle, setExportedPatchBundle] =
-    useState<ExportedPatchCmdBundle | null>(null);
-
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
-  const [searchOpen, setSearchOpen] = useState(false);
-
-  const [workerBusy, setWorkerBusy] = useState(true);
-  const [workerStage, setWorkerStage] = useState('Initializing Web Worker');
-  const [workerProgress, setWorkerProgress] = useState(0);
-  const [lastPageDecodeMs, setLastPageDecodeMs] = useState(0);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
-
-  const topologyRef = useRef<VirtualDisassemblyTopology>(
-    new VirtualDisassemblyTopology([], MAX_LRU_PAGES)
-  );
   const workerRef = useRef<BinaryWorkerClient | null>(null);
-  const firstRowRef = useRef(0);
-  firstRowRef.current = firstVirtualRow;
-  const pendingJumpVaRef = useRef<number | null>(null);
-  const selectedVaRef = useRef<number | null>(null);
-  selectedVaRef.current = selectedInstruction?.va ?? null;
+  const inflightPagesRef = useRef<Set<number>>(new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Sync dark mode class cleanly on <html> and <body>
+  const [sampleId, setSampleId] = useState<string>(SAMPLE_BINARIES[0].id);
+  const [theme, setTheme] = useState<ThemeName>('midnight');
+  const [density, setDensity] = useState<RowDensity>('comfortable');
+  const [activeTab, setActiveTab] = useState<RepresentationTab>('assembly');
+
+  const [leftNavOpen, setLeftNavOpen] = useState<boolean>(true);
+  const [rightInspectorOpen, setRightInspectorOpen] = useState<boolean>(true);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
+  const [emulatorTargetVa, setEmulatorTargetVa] = useState<number | null>(null);
+
+  const [meta, setMeta] = useState<BinaryMetadataSnapshot | null>(null);
+  const [topology, setTopology] = useState<VirtualDisassemblyTopology | null>(null);
+  const [topologyVersion, setTopologyVersion] = useState(0);
+  const [isLoadingBinary, setIsLoadingBinary] = useState(true);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  const [selectedVa, setSelectedVa] = useState<number>(0x140001000);
+  const [selectedInstruction, setSelectedInstruction] = useState<DecodedInstruction | null>(null);
+  const [cpu, setCpu] = useState<SimulatedCpuState>(() => createInitialCpuState(0x140001000));
+  const [scrollCommand, setScrollCommand] = useState<{ row: number; token: number } | null>(null);
+
+  const [breakpoints, setBreakpoints] = useState<BreakpointRecord[]>([]);
+  const [patches, setPatches] = useState<BytePatchRecord[]>([]);
+
+  const [stackFrameOpen, setStackFrameOpen] = useState(false);
+  const [stackFrameAnalysis, setStackFrameAnalysis] = useState<StackFrameAnalysis | null>(null);
+  const [decompileResult, setDecompileResult] = useState<DecompileResult | null>(null);
+  const [hexSlice, setHexSlice] = useState<HexSliceResponse | null>(null);
+  const [signatureMatches, setSignatureMatches] = useState<SignatureMatch[]>([]);
+
+  const [exportModalData, setExportModalData] = useState<{
+    bundle: PatchExportBundle;
+    patchedBinaryBytes: Uint8Array;
+  } | null>(null);
+
+  // Sync theme attributes on <html> (`data-theme` + `.dark` class for Tailwind v4)
   useEffect(() => {
     const root = document.documentElement;
-    if (darkMode) {
-      root.classList.add('dark');
-      document.body.className =
-        'bg-[#0b0e14] text-slate-100 antialiased overflow-hidden';
-    } else {
+    root.setAttribute('data-theme', theme);
+    if (LIGHT_THEMES.has(theme)) {
       root.classList.remove('dark');
-      document.body.className =
-        'bg-slate-100 text-slate-900 antialiased overflow-hidden';
+    } else {
+      root.classList.add('dark');
     }
-  }, [darkMode]);
+  }, [theme]);
 
-  // Boot dedicated Web Worker once on mount
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette
   useEffect(() => {
-    const client = new BinaryWorkerClient({
-      onProgress: (stage, percent) => {
-        setWorkerBusy(percent < 100);
-        setWorkerStage(stage);
-        setWorkerProgress(percent);
-      },
-      onBinaryLoaded: (loadedSummary, initialPages) => {
-        const topo = new VirtualDisassemblyTopology(
-          loadedSummary.pages,
-          MAX_LRU_PAGES
-        );
-        let latestDecodeMs = 0;
-        let firstDecodedRow: DecodedInstructionRow | null = null;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
-        for (const page of initialPages) {
-          topo.ingestDecodedPage(page, -1);
-          latestDecodeMs = page.decodeDurationMs;
-          if (!firstDecodedRow && page.rows.length > 0) {
-            firstDecodedRow =
-              page.rows.find((r) => r.va === loadedSummary.entryPointVa) ??
-              page.rows[0];
-          }
-        }
+  const getWorkerClient = useCallback((): BinaryWorkerClient => {
+    if (!workerRef.current || workerRef.current.isDisposed) {
+      workerRef.current = new BinaryWorkerClient();
+    }
+    return workerRef.current;
+  }, []);
 
-        topologyRef.current = topo;
-        setSummary(loadedSummary);
-        setLastPageDecodeMs(latestDecodeMs);
-        setWorkerBusy(false);
-        setWorkerStage('Ready');
-        setWorkerProgress(100);
-        setErrorBanner(null);
-        setHexSlice(null);
-        setExportedPatchBundle(null);
-        setActiveStackSlotId(null);
-        setActiveBoundaryKey(null);
-        setSearchMatches([]);
-        setSearchOpen(false);
-
-        const entryLoc = topo.locateAddress(loadedSummary.entryPointVa);
-        const startRow = entryLoc ? entryLoc.virtualRow : 0;
-        setFirstVirtualRow(startRow);
-        setSelectedInstruction(firstDecodedRow);
-        setNavHistory([loadedSummary.entryPointVa]);
-        setNavHistoryIdx(0);
-        setTopologyVersion((v) => v + 1);
-
-        // Pre-lift entry function Pseudo-C and analyze entry Stack Frame in background worker
-        client.decompileFunction(loadedSummary.entryPointVa);
-        client.analyzeStackFrame(
-          firstDecodedRow?.va ?? loadedSummary.entryPointVa
-        );
-      },
-      onPagesDecoded: (pages: DecodedCodePage[]) => {
-        const topo = topologyRef.current;
-        const currentLoc = topo.locateVirtualRow(firstRowRef.current);
-        const anchorPage = currentLoc ? currentLoc.pageIndex : -1;
-
-        let rowShift = 0;
-        let decodeMs = 0;
-        for (const p of pages) {
-          rowShift += topo.ingestDecodedPage(p, anchorPage);
-          decodeMs = p.decodeDurationMs;
-        }
-        if (decodeMs > 0) setLastPageDecodeMs(decodeMs);
-
-        if (pendingJumpVaRef.current !== null) {
-          const targetVa = pendingJumpVaRef.current;
-          const loc = topo.locateAddress(targetVa);
-          if (loc && loc.exact) {
-            pendingJumpVaRef.current = null;
-            setFirstVirtualRow(loc.virtualRow);
-            const cachedPage = topo.getCachedPage(loc.pageIndex);
-            const exactRow = cachedPage?.rows.find((r) => r.va === targetVa);
-            if (exactRow) setSelectedInstruction(exactRow);
-          } else if (loc) {
-            setFirstVirtualRow(loc.virtualRow);
-          }
-        } else if (rowShift !== 0) {
-          setFirstVirtualRow((prev) => Math.max(0, prev + rowShift));
-        }
-
-        setTopologyVersion((v) => v + 1);
-      },
-      onFunctionDecompiled: (result) => {
-        setDecompiled(result);
-      },
-      onStackFrameAnalyzed: (result) => {
-        setStackFrame((prev) => {
-          if (prev?.functionVa !== result?.functionVa) {
-            setActiveStackSlotId(null);
-            setActiveBoundaryKey(null);
-          }
-          return result;
-        });
-      },
-      onHexSlice: (slice) => {
-        setHexSlice(slice);
-      },
-      onSearchResults: (matches) => {
-        setSearchMatches(matches);
-        setSearchOpen(true);
-      },
-      onPatchApplied: (patchCount, affectedPages) => {
-        const topo = topologyRef.current;
-        for (const p of affectedPages) {
-          topo.ingestDecodedPage(p, -1);
-        }
-        setSummary((prev) => (prev ? { ...prev, patchCount } : prev));
-        setSelectedInstruction((prev) => {
-          if (!prev) return null;
-          for (const p of affectedPages) {
-            const hit = p.rows.find((r) => r.va === prev.va);
-            if (hit) return hit;
-          }
-          return prev;
-        });
-        setHexSlice(null);
-        setTopologyVersion((v) => v + 1);
-        if (selectedVaRef.current !== null) {
-          client.analyzeStackFrame(selectedVaRef.current);
-        }
-      },
-      onPatchCmdExported: (bundle) => {
-        setExportedPatchBundle(bundle);
-      },
-      onError: (message) => {
-        setWorkerBusy(false);
-        setErrorBanner(message);
-      },
-    });
-
-    workerRef.current = client;
-    client.loadPreset('session_portal');
-
+  useEffect(() => {
     return () => {
-      client.dispose();
+      workerRef.current?.dispose();
       workerRef.current = null;
     };
   }, []);
 
-  const handleLoadPreset = useCallback((preset: SamplePresetId) => {
-    setSelectedPreset(preset);
-    setWorkerBusy(true);
-    setWorkerStage('Dispatching binary job to Web Worker');
-    setWorkerProgress(5);
-    setErrorBanner(null);
-    workerRef.current?.loadPreset(preset);
-  }, []);
-
-  const handleFileUpload = useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      e.target.value = '';
-      if (!file) return;
-      try {
-        setWorkerBusy(true);
-        setWorkerStage(`Reading ${file.name}`);
-        setWorkerProgress(5);
-        setErrorBanner(null);
-        const buffer = await file.arrayBuffer();
-        workerRef.current?.loadArrayBuffer(file.name, buffer);
-      } catch (err) {
-        setWorkerBusy(false);
-        setErrorBanner(
-          err instanceof Error ? err.message : 'Failed to read binary file.'
-        );
-      }
-    },
-    []
-  );
-
-  const jumpToVa = useCallback(
-    (targetVa: number, recordHistory = true, switchToDisasm = true) => {
-      const topo = topologyRef.current;
-      const loc = topo.locateAddress(targetVa);
-      if (switchToDisasm) {
-        setActiveTab('disassembly');
-      }
-      setMobileNavOpen(false);
-
-      if (!loc) {
-        // Might be a data-section VA (e.g. .rdata string) — open Hex View if outside executable CodePages
-        if (summary) {
-          const rva = targetVa - summary.imageBase;
-          if (rva >= 0 && rva < summary.fileSize) {
-            setActiveTab('hex');
-            workerRef.current?.requestHexSlice(
-              Math.floor(rva / 2048) * 2048,
-              4096
-            );
-          }
-        }
-        return;
-      }
-
-      const pageDesc = topo.getPageDescriptor(loc.pageIndex);
-      if (
-        pageDesc &&
-        (targetVa < pageDesc.startVa ||
-          targetVa >= pageDesc.startVa + pageDesc.byteLength)
-      ) {
-        // Target VA lies in non-executable section (e.g. .rdata string literal): jump Hex View to its offset
-        if (summary) {
-          const sec = summary.sections.find(
-            (s) =>
-              targetVa >= s.virtualAddress &&
-              targetVa < s.virtualAddress + Math.max(s.virtualSize, s.rawSize)
-          );
-          if (sec && !sec.executable) {
-            const fileOff = sec.rawOffset + (targetVa - sec.virtualAddress);
-            setActiveTab('hex');
-            workerRef.current?.requestHexSlice(
-              Math.max(0, Math.floor(fileOff / 2048) * 2048),
-              4096
-            );
-            return;
-          }
-        }
-      }
-
-      if (!loc.exact) {
-        pendingJumpVaRef.current = targetVa;
-        workerRef.current?.requestPages([loc.pageIndex]);
-      } else {
-        pendingJumpVaRef.current = null;
-        const cached = topo.getCachedPage(loc.pageIndex);
-        const exactRow = cached?.rows.find((r) => r.va === targetVa);
-        if (exactRow) setSelectedInstruction(exactRow);
-      }
-
-      setFirstVirtualRow(loc.virtualRow);
-
-      if (recordHistory) {
-        setNavHistory((prev) => {
-          const base = prev.slice(0, navHistoryIdx + 1);
-          if (base[base.length - 1] === targetVa) return base;
-          const next = [...base, targetVa];
-          setNavHistoryIdx(next.length - 1);
-          return next;
-        });
-      }
-    },
-    [navHistoryIdx, summary]
-  );
-
-  const handleHistoryBack = () => {
-    if (navHistoryIdx > 0) {
-      const nextIdx = navHistoryIdx - 1;
-      setNavHistoryIdx(nextIdx);
-      jumpToVa(navHistory[nextIdx], false, true);
-    }
-  };
-
-  const handleHistoryForward = () => {
-    if (navHistoryIdx + 1 < navHistory.length) {
-      const nextIdx = navHistoryIdx + 1;
-      setNavHistoryIdx(nextIdx);
-      jumpToVa(navHistory[nextIdx], false, true);
-    }
-  };
-
-  const handleSearchSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const q = searchQuery.trim();
-    if (!q) return;
-
-    // Direct Go-To-Address when input is an explicit hex VA (e.g. 0x142000000 or 140001060h)
-    const hexMatch =
-      /^0x([0-9a-fA-F]{1,16})$/i.exec(q) ??
-      /^([0-9a-fA-F]{7,16})h?$/i.exec(q);
-    if (hexMatch) {
-      const parsedVa = Number.parseInt(hexMatch[1], 16);
-      if (Number.isFinite(parsedVa) && parsedVa >= 0) {
-        setSearchOpen(false);
-        jumpToVa(parsedVa, true, true);
-        return;
-      }
-    }
-
-    workerRef.current?.searchBinary(q);
-  };
-
-  const handleDecompileFunction = useCallback(
-    (va: number) => {
-      // Snap VA to enclosing function start if known
-      let targetFnVa = va;
-      if (summary) {
-        for (let i = summary.functions.length - 1; i >= 0; i--) {
-          const fn = summary.functions[i];
-          if (va >= fn.va && va < fn.va + Math.max(16, fn.size)) {
-            targetFnVa = fn.va;
-            break;
-          }
-        }
-      }
-      workerRef.current?.decompileFunction(targetFnVa);
-      setActiveTab('pseudocode');
-      setMobileNavOpen(false);
-    },
-    [summary]
-  );
-
-  const handleToggleBreakpoint = useCallback((va: number) => {
-    setBreakpoints((prev) => {
-      const next = new Set(prev);
-      if (next.has(va)) next.delete(va);
-      else next.add(va);
-      return next;
-    });
-  }, []);
-
-  const querySlice = useCallback(
-    (startRow: number, count: number) =>
-      topologyRef.current.queryViewportSlice(startRow, count),
-    []
-  );
-
-  const locateAddress = useCallback(
-    (va: number) => topologyRef.current.locateAddress(va),
-    []
-  );
-
-  const getPageStartRow = useCallback(
-    (pageIndex: number) => topologyRef.current.getPageStartRow(pageIndex),
-    []
-  );
-
-  const getPageWeight = useCallback(
-    (pageIndex: number) => topologyRef.current.getPageWeight(pageIndex),
-    []
-  );
-
-  const requestMissingPages = useCallback((pageIndices: number[]) => {
-    workerRef.current?.requestPages(pageIndices);
-  }, []);
-
-  const requestHexSlice = useCallback(
-    (startOffset: number, byteLength: number) => {
-      workerRef.current?.requestHexSlice(startOffset, byteLength);
-    },
-    []
-  );
-
-  const handleExportPatchCmd = useCallback(() => {
-    workerRef.current?.exportPatchCmd(patchExportOptions);
-  }, [patchExportOptions]);
-
-  const handleUpdatePatchExportOptions = useCallback(
-    (nextOpts: PatchCmdExportOptions) => {
-      setPatchExportOptions(nextOpts);
-      workerRef.current?.exportPatchCmd(nextOpts);
-    },
-    []
-  );
-
-  // Re-analyze containing function stack frame whenever selectedInstruction moves outside current analyzed function
-  useEffect(() => {
-    const selVa = selectedInstruction?.va;
-    if (selVa === undefined || selVa === null) return;
-    if (
-      stackFrame &&
-      stackFrame.epoch === summary?.epoch &&
-      selVa >= stackFrame.functionVa &&
-      selVa < stackFrame.functionEndVa
-    ) {
-      return;
-    }
-    workerRef.current?.analyzeStackFrame(selVa);
-  }, [selectedInstruction?.va, stackFrame, summary?.epoch]);
-
-  const handleToggleStackOverlay = useCallback(() => {
-    setStackOverlayOpen((v) => !v);
-  }, []);
-
-  const handleSelectStackSlot = useCallback((slot: StackFrameSlot | null) => {
-    setActiveStackSlotId(slot ? slot.id : null);
-  }, []);
-
-  const handleSelectBoundary = useCallback(
-    (boundary: FunctionBoundarySpan | null) => {
-      setActiveBoundaryKey(
-        boundary ? `${boundary.kind}-${boundary.index}` : null
+  const findDecodedInstructionAtVa = useCallback(
+    (topo: VirtualDisassemblyTopology, va: number): DecodedInstruction | null => {
+      const loc = topo.vaToGlobalRow(va);
+      if (!loc) return null;
+      const page = topo.getCachedPage(loc.pageIndex);
+      if (!page) return null;
+      return (
+        page.instructions.find((ins) => ins.va === va) ??
+        page.instructions.find((ins) => va >= ins.va && va < ins.va + ins.size) ??
+        page.instructions[0] ??
+        null
       );
     },
     []
   );
 
-  const telemetry: WorkerTelemetry = useMemo(
-    () => ({
-      workerBusy,
-      activeStage: workerStage,
-      progressPercent: workerProgress,
-      lastParseMs: summary?.parseDurationMs ?? 0,
-      lastPageDecodeMs,
-      cachedPages: topologyRef.current.cachedPageCount,
-      maxCachedPages: topologyRef.current.maxCacheLimit,
-      totalVirtualRows: topologyRef.current.totalRows,
-      renderedDomRows,
-      workerBytesOwned: summary?.fileSize ?? 0,
-    }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [
-      workerBusy,
-      workerStage,
-      workerProgress,
-      summary,
-      lastPageDecodeMs,
-      renderedDomRows,
-      topologyVersion,
-    ]
+  const adoptLoadedMetadata = useCallback(
+    async (client: BinaryWorkerClient, loadedMeta: BinaryMetadataSnapshot, epoch: number) => {
+      if (client.isDisposed || workerRef.current !== client) return;
+
+      inflightPagesRef.current.clear();
+      const newTopo = new VirtualDisassemblyTopology(loadedMeta.sections);
+      const entryLoc = newTopo.vaToGlobalRow(loadedMeta.entryPointVa);
+      const initialPages: number[] = [];
+      if (entryLoc) {
+        initialPages.push(entryLoc.pageIndex);
+        if (entryLoc.pageIndex + 1 < newTopo.totalPages) {
+          initialPages.push(entryLoc.pageIndex + 1);
+        }
+      } else if (newTopo.totalPages > 0) {
+        initialPages.push(0);
+      }
+
+      if (initialPages.length > 0) {
+        const decoded = await client.decodePages(initialPages, epoch);
+        if (client.isDisposed || workerRef.current !== client || client.epoch !== epoch) return;
+        for (const p of decoded) newTopo.ingestDecodedPage(p);
+      }
+
+      const entryHit = newTopo.vaToGlobalRow(loadedMeta.entryPointVa);
+      const entryInsn = findDecodedInstructionAtVa(newTopo, loadedMeta.entryPointVa);
+
+      setMeta(loadedMeta);
+      setTopology(newTopo);
+      setTopologyVersion((v) => v + 1);
+      setSelectedVa(loadedMeta.entryPointVa);
+      setEmulatorTargetVa(loadedMeta.entryPointVa);
+      setSelectedInstruction(entryInsn);
+      setCpu(createInitialCpuState(loadedMeta.entryPointVa));
+      setBreakpoints([{ va: loadedMeta.entryPointVa, mode: 'software', hits: 0, note: 'Entry OEP' }]);
+      setPatches([]);
+      setSignatureMatches([]);
+      setStackFrameAnalysis(null);
+      setDecompileResult(null);
+      setHexSlice(null);
+
+      if (entryHit) {
+        setScrollCommand({ row: Math.max(0, entryHit.globalRow), token: Date.now() });
+      }
+    },
+    [findDecodedInstructionAtVa]
   );
 
-  const navItems: Array<{ id: WorkspaceTab; label: string }> = [
-    { id: 'disassembly', label: 'Disassembly' },
-    { id: 'pseudocode', label: 'Pseudocode' },
-    { id: 'hex', label: 'Hex View' },
-    { id: 'sections', label: 'Sections & Imports' },
-    { id: 'architecture', label: 'Architecture' },
+  const loadBinaryImage = useCallback(
+    async (bytes: Uint8Array, fileName: string) => {
+      const client = getWorkerClient();
+      setIsLoadingBinary(true);
+      setStatusNotice(null);
+      try {
+        const { meta: loadedMeta, epoch } = await client.loadBinary(bytes, fileName);
+        if (client.isDisposed || workerRef.current !== client || client.epoch !== epoch) {
+          return;
+        }
+        await adoptLoadedMetadata(client, loadedMeta, epoch);
+      } catch (err) {
+        if (client.isDisposed || workerRef.current !== client) {
+          return;
+        }
+        setStatusNotice(err instanceof Error ? err.message : 'Failed to parse binary image');
+      } finally {
+        if (!client.isDisposed && workerRef.current === client) {
+          setIsLoadingBinary(false);
+        }
+      }
+    },
+    [adoptLoadedMetadata, getWorkerClient]
+  );
+
+  useEffect(() => {
+    const initial = SAMPLE_BINARIES[0];
+    void loadBinaryImage(initial.build(), initial.name);
+  }, [loadBinaryImage]);
+
+  const handleSelectSample = async (nextId: string) => {
+    setSampleId(nextId);
+    const descriptor = SAMPLE_BINARIES.find((s) => s.id === nextId);
+    if (!descriptor) return;
+    setActiveTab('assembly');
+    await loadBinaryImage(descriptor.build(), descriptor.name);
+  };
+
+  const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const ab = await file.arrayBuffer();
+    setSampleId('custom_upload');
+    await loadBinaryImage(new Uint8Array(ab), file.name);
+    e.target.value = '';
+  };
+
+  const handleRequestPages = useCallback(
+    (pageIndices: number[]) => {
+      if (!topology) return;
+      const client = getWorkerClient();
+      const toFetch = pageIndices.filter(
+        (idx) => !topology.getCachedPage(idx) && !inflightPagesRef.current.has(idx)
+      );
+      if (toFetch.length === 0) return;
+
+      const epoch = client.epoch;
+      for (const idx of toFetch) inflightPagesRef.current.add(idx);
+
+      void client
+        .decodePages(toFetch, epoch)
+        .then((pages) => {
+          for (const idx of toFetch) inflightPagesRef.current.delete(idx);
+          if (pages.length === 0) return;
+          for (const page of pages) {
+            topology.ingestDecodedPage(page);
+          }
+          setTopologyVersion((v) => v + 1);
+        })
+        .catch(() => {
+          for (const idx of toFetch) inflightPagesRef.current.delete(idx);
+        });
+    },
+    [topology, getWorkerClient]
+  );
+
+  const handleJumpToVa = useCallback(
+    async (targetVa: number) => {
+      if (!topology) return;
+      const client = getWorkerClient();
+
+      if (activeTab !== 'assembly' && activeTab !== 'pseudocode') {
+        setActiveTab('assembly');
+      }
+
+      let loc = topology.vaToGlobalRow(targetVa);
+      if (!loc) return;
+
+      if (!topology.getCachedPage(loc.pageIndex)) {
+        const pages = await client.decodePages([loc.pageIndex], client.epoch);
+        for (const p of pages) topology.ingestDecodedPage(p);
+        setTopologyVersion((v) => v + 1);
+        loc = topology.vaToGlobalRow(targetVa) ?? loc;
+      }
+
+      const insn = findDecodedInstructionAtVa(topology, targetVa);
+      const exactVa = insn ? insn.va : targetVa;
+      setSelectedVa(exactVa);
+      setSelectedInstruction(insn);
+      setScrollCommand({ row: Math.max(0, loc.globalRow - 3), token: Date.now() });
+    },
+    [topology, activeTab, findDecodedInstructionAtVa, getWorkerClient]
+  );
+
+  const handleEmulateAtVa = useCallback((va: number) => {
+    setEmulatorTargetVa(va);
+    setSelectedVa(va);
+    setActiveTab('emulator');
+  }, []);
+
+  // Refresh Stack Frame analysis whenever Stack Frame overlay is open and selectedVa changes
+  useEffect(() => {
+    if (!stackFrameOpen || !meta) return;
+    const client = getWorkerClient();
+    let cancelled = false;
+    void client
+      .analyzeStackFrame(selectedVa)
+      .then((res) => {
+        if (!cancelled) setStackFrameAnalysis(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [stackFrameOpen, selectedVa, meta, patches.length, getWorkerClient]);
+
+  // Refresh secondary workspace payloads when switching tabs
+  useEffect(() => {
+    if (!meta) return;
+    const client = getWorkerClient();
+    if (activeTab === 'pseudocode') {
+      void client.decompileFunction(selectedVa).then(setDecompileResult).catch(() => {});
+    } else if (activeTab === 'hex' && !hexSlice) {
+      const firstOff = meta.sections[0]?.rawOffset ?? 0;
+      void client.readHexSlice(firstOff, 1024).then(setHexSlice).catch(() => {});
+    } else if (activeTab === 'signatures' && signatureMatches.length === 0) {
+      void client.scanSignature('48 83 EC ??').then(setSignatureMatches).catch(() => {});
+    }
+  }, [activeTab, meta, selectedVa, hexSlice, signatureMatches.length, patches.length, getWorkerClient]);
+
+  const handleToggleBreakpoint = useCallback(
+    (va: number, mode: BreakpointMode = 'software', condition?: string) => {
+      setBreakpoints((prev) => {
+        const existing = prev.find((b) => b.va === va);
+        if (existing && condition === undefined && mode === 'software') {
+          return prev.filter((b) => b.va !== va);
+        }
+        const record: BreakpointRecord = {
+          va,
+          mode,
+          condition,
+          hits: existing?.hits ?? 0,
+        };
+        if (existing) {
+          return prev.map((b) => (b.va === va ? record : b));
+        }
+        return [...prev, record].sort((a, b) => a.va - b.va);
+      });
+    },
+    []
+  );
+
+  const refreshCachedPageAtVa = useCallback(
+    async (va: number) => {
+      if (!topology) return;
+      const client = getWorkerClient();
+      const loc = topology.vaToGlobalRow(va);
+      topology.invalidateCache();
+      if (!loc) {
+        setTopologyVersion((v) => v + 1);
+        return;
+      }
+      const indices = [loc.pageIndex];
+      if (loc.pageIndex + 1 < topology.totalPages) indices.push(loc.pageIndex + 1);
+      const decoded = await client.decodePages(indices, client.epoch);
+      for (const p of decoded) topology.ingestDecodedPage(p);
+      setTopologyVersion((v) => v + 1);
+      const updatedInsn = findDecodedInstructionAtVa(topology, va);
+      setSelectedInstruction(updatedInsn);
+    },
+    [topology, findDecodedInstructionAtVa, getWorkerClient]
+  );
+
+  const handleApplyNopPatch = useCallback(
+    async (insn: DecodedInstruction) => {
+      const client = getWorkerClient();
+      const nops = new Array<number>(insn.size).fill(0x90);
+      const res = await client.applyPatch(
+        insn.va,
+        nops,
+        `NOP ${insn.mnemonic} ${insn.operands}`.trim()
+      );
+      if (res) {
+        setPatches(res.patches);
+        setMeta(res.meta);
+        setHexSlice(null);
+        await refreshCachedPageAtVa(insn.va);
+        setStatusNotice(`Patched ${insn.size}B NOP at 0x${insn.va.toString(16)}`);
+      }
+    },
+    [refreshCachedPageAtVa, getWorkerClient]
+  );
+
+  const handleInvertBranchPatch = useCallback(
+    async (insn: DecodedInstruction) => {
+      if (insn.flow !== 'jcc') return;
+      const client = getWorkerClient();
+      const bytes = [...insn.rawBytes];
+      if (bytes.length === 2 && bytes[0] >= 0x70 && bytes[0] <= 0x7f) {
+        bytes[0] ^= 0x01;
+      } else if (bytes.length === 6 && bytes[0] === 0x0f && bytes[1] >= 0x80 && bytes[1] <= 0x8f) {
+        bytes[1] ^= 0x01;
+      } else {
+        return;
+      }
+      const res = await client.applyPatch(
+        insn.va,
+        bytes,
+        `Invert Jcc (${insn.mnemonic})`
+      );
+      if (res) {
+        setPatches(res.patches);
+        setMeta(res.meta);
+        setHexSlice(null);
+        await refreshCachedPageAtVa(insn.va);
+        setStatusNotice(`Inverted conditional branch at 0x${insn.va.toString(16)}`);
+      }
+    },
+    [refreshCachedPageAtVa, getWorkerClient]
+  );
+
+  const handleApplyPrerequisitePatch = useCallback(
+    async (
+      prerequisiteId: string,
+      mode: PrerequisitePatchMode,
+      candidateValue?: string
+    ): Promise<boolean> => {
+      const client = getWorkerClient();
+      const res = await client.applyPrerequisitePatch(prerequisiteId, mode, candidateValue);
+      if (!res) return false;
+      setPatches(res.patches);
+      setMeta(res.meta);
+      setHexSlice(null);
+      await refreshCachedPageAtVa(selectedVa);
+      setStatusNotice(
+        mode === 'apply_example_data'
+          ? `Applied example patch "${candidateValue ?? ''}" (${res.patches.length} active)`
+          : `Updated startup prerequisite gate (${res.patches.length} active)`
+      );
+      return true;
+    },
+    [getWorkerClient, refreshCachedPageAtVa, selectedVa]
+  );
+
+  const handleRevertPatch = useCallback(
+    async (va: number) => {
+      const client = getWorkerClient();
+      const res = await client.revertPatch(va);
+      if (res) {
+        setPatches(res.patches);
+        setMeta(res.meta);
+        setHexSlice(null);
+        await refreshCachedPageAtVa(va);
+        setStatusNotice(`Reverted patch at 0x${va.toString(16)}`);
+      }
+    },
+    [refreshCachedPageAtVa, getWorkerClient]
+  );
+
+  const handleStaticUnpack = useCallback(async () => {
+    const client = getWorkerClient();
+    setIsLoadingBinary(true);
+    try {
+      const { meta: unpackedMeta, epoch } = await client.staticUnpack();
+      if (unpackedMeta) {
+        await adoptLoadedMetadata(client, unpackedMeta, epoch);
+        setActiveTab('prerequisites');
+        setStatusNotice(
+          `Recovered unpacked executable ${unpackedMeta.fileName} at OEP 0x${unpackedMeta.entryPointVa.toString(16)}`
+        );
+      } else {
+        setStatusNotice('Image does not contain an unpackable UPX1 stream.');
+      }
+    } finally {
+      if (!client.isDisposed && workerRef.current === client) {
+        setIsLoadingBinary(false);
+      }
+    }
+  }, [adoptLoadedMetadata, getWorkerClient]);
+
+  const handleOpenExportModal = useCallback(async () => {
+    const client = getWorkerClient();
+    const exported = await client.exportPatchBundle();
+    if (exported) {
+      setExportModalData(exported);
+    }
+  }, [getWorkerClient]);
+
+  const handleRunSnippetEmulation = useCallback(
+    async (req: SnippetEmulationRequest): Promise<SnippetEmulationResult | null> => {
+      return getWorkerClient().emulateSnippet(req);
+    },
+    [getWorkerClient]
+  );
+
+  const handleTestUnpackedExecution = useCallback(
+    async (usePackedOnlyFallback: boolean): Promise<UnpackedPatchRunResult | null> => {
+      return getWorkerClient().testUnpackedPatchExecution(usePackedOnlyFallback);
+    },
+    [getWorkerClient]
+  );
+
+  // Deterministic static execution trace stepping (Step Into / Step Over / Step Out)
+  const executeSimulatedStep = useCallback(
+    async (mode: 'into' | 'over' | 'out') => {
+      if (!topology || !meta) return;
+      const curInsn = findDecodedInstructionAtVa(topology, cpu.rip);
+      if (!curInsn) {
+        await handleJumpToVa(cpu.rip);
+        return;
+      }
+
+      let nextRip = curInsn.va + curInsn.size;
+      let nextRsp = cpu.rsp;
+      let nextRbp = cpu.rbp;
+      let nextRax = cpu.rax;
+      let nextZf = cpu.zf;
+
+      if (curInsn.mnemonic === 'push') {
+        nextRsp -= 8;
+      } else if (curInsn.mnemonic === 'pop') {
+        nextRsp += 8;
+      } else if (curInsn.mnemonic === 'mov' && curInsn.operands === 'rbp, rsp') {
+        nextRbp = nextRsp;
+      } else if (curInsn.mnemonic === 'sub' && curInsn.operands.startsWith('rsp,')) {
+        const imm = parseInt(curInsn.operands.split(',')[1]?.trim().replace(/^0x/, '') ?? '0', 16);
+        if (!Number.isNaN(imm)) nextRsp -= imm;
+      } else if (curInsn.mnemonic === 'add' && curInsn.operands.startsWith('rsp,')) {
+        const imm = parseInt(curInsn.operands.split(',')[1]?.trim().replace(/^0x/, '') ?? '0', 16);
+        if (!Number.isNaN(imm)) nextRsp += imm;
+      } else if (curInsn.mnemonic === 'xor' && curInsn.operands.startsWith('eax, eax')) {
+        nextRax = 0;
+        nextZf = true;
+      } else if (curInsn.mnemonic === 'test' || curInsn.mnemonic === 'cmp') {
+        nextZf = nextRax === 0;
+      }
+
+      if (mode === 'into') {
+        if (
+          (curInsn.flow === 'call' || curInsn.flow === 'jmp') &&
+          curInsn.targetVa !== undefined &&
+          meta.sections.some(
+            (s) =>
+              curInsn.targetVa! >= s.virtualAddress &&
+              curInsn.targetVa! < s.virtualAddress + s.virtualSize &&
+              s.executable
+          )
+        ) {
+          if (curInsn.flow === 'call') nextRsp -= 8;
+          nextRip = curInsn.targetVa;
+        } else if (curInsn.flow === 'jcc' && curInsn.targetVa !== undefined) {
+          const take =
+            (curInsn.mnemonic === 'je' && nextZf) ||
+            (curInsn.mnemonic === 'jne' && !nextZf);
+          if (take) nextRip = curInsn.targetVa;
+        }
+      } else if (mode === 'out') {
+        const owning = meta.functions.find(
+          (f) => cpu.rip >= f.va && cpu.rip < f.va + Math.max(f.size, 64)
+        );
+        if (owning) {
+          nextRip = owning.va + Math.max(owning.size - 1, 1);
+        }
+      }
+
+      setCpu((prev) => ({
+        ...prev,
+        rip: nextRip,
+        rsp: nextRsp,
+        rbp: nextRbp,
+        rax: nextRax,
+        zf: nextZf,
+        stepCount: prev.stepCount + 1,
+      }));
+      await handleJumpToVa(nextRip);
+    },
+    [topology, meta, cpu, findDecodedInstructionAtVa, handleJumpToVa]
+  );
+
+  const minimapModel = useMemo(() => {
+    if (!meta || !topology) {
+      return { binCount: 96, totalRows: 1, bins: [], orderedBreakpoints: [] };
+    }
+    void topologyVersion;
+    return buildMinimapModel(meta, topology, breakpoints, patches, selectedVa, 96);
+  }, [meta, topology, topologyVersion, breakpoints, patches, selectedVa]);
+
+  // 5 Primary Navigation Links for the 3-Zone Top Bar
+  const primaryNavLinks: Array<{ id: RepresentationTab; label: string }> = [
+    { id: 'assembly', label: 'Disassembly' },
+    { id: 'pseudocode', label: 'Decompiler' },
+    { id: 'emulator', label: 'Emulator' },
+    { id: 'prerequisites', label: 'Triage' },
+    { id: 'diff', label: 'Patch Diff' },
   ];
 
-  return (
-    <div
-      data-state={workerBusy ? 'loading' : 'ready'}
-      className="flex flex-col h-screen w-screen overflow-hidden bg-slate-100 dark:bg-[#0b0e14] text-slate-900 dark:text-slate-100"
-    >
-      {/* Hidden File Input */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".exe,.dll,.sys,.elf,.so,.bin,.o,.dylib,application/octet-stream"
-        onChange={handleFileUpload}
-        className="hidden"
-      />
+  // Secondary Analytical Views accessible from the Workflow Toolbar
+  const secondaryTools: Array<{ id: RepresentationTab; label: string }> = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'hex', label: 'Hex' },
+    { id: 'signatures', label: 'Signatures' },
+  ];
 
-      {/* Top Bar Contract: 1-row, 3-zone header separated by gap-8 */}
-      <header className="flex items-center justify-between gap-8 px-5 h-13 bg-white dark:bg-[#0f141d] border-b border-slate-200 dark:border-slate-800 shrink-0">
-        {/* Zone 1: Single text element Brand Wordmark */}
+  const patchedPrereqCount = meta
+    ? meta.prerequisites.filter((r) => r.status !== 'Enforced').length
+    : 0;
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--ds-bg0)] text-[var(--ds-text)]">
+      {/* Strict 1-Row, 3-Zone Top Bar Contract */}
+      <header className="flex items-center justify-between gap-8 border-b border-[var(--ds-border)] bg-[var(--ds-header)] px-5 py-2.5">
+        {/* Zone 1: Single text element wordmark */}
         <a
           href="#disassembly"
           onClick={(e) => {
             e.preventDefault();
-            setActiveTab('disassembly');
+            setActiveTab('assembly');
           }}
-          className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0"
+          className="text-base font-bold tracking-tight whitespace-nowrap text-[var(--ds-text)] shrink-0"
         >
           DisasmStudio
         </a>
 
-        {/* Zone 2: 5 single-line navigation links */}
+        {/* Zone 2: 5 concise single-line text navigation links */}
         <nav
-          aria-label="Primary workspaces"
-          className="hidden md:flex items-center gap-6 text-sm font-medium"
+          aria-label="Primary workbench views"
+          className="hidden items-center gap-6 text-xs font-medium md:flex"
         >
-          {navItems.map((item) => {
+          {primaryNavLinks.map((item) => {
             const active = activeTab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`py-3.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                className={`border-b-2 py-1 whitespace-nowrap shrink-0 transition-colors ${
                   active
-                    ? 'border-sky-500 text-slate-900 dark:text-white font-semibold'
-                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'border-[var(--ds-accent)] font-semibold text-[var(--ds-text)]'
+                    : 'border-transparent text-[var(--ds-muted)] hover:border-[var(--ds-border)] hover:text-[var(--ds-text)]'
                 }`}
               >
                 {item.label}
@@ -586,387 +663,383 @@ export const App: React.FC = () => {
 
         {/* Zone 3: 1 primary action */}
         <div className="flex items-center shrink-0">
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="px-4 py-1.5 text-xs font-medium rounded-md bg-slate-900 dark:bg-sky-600 text-white hover:bg-slate-800 dark:hover:bg-sky-500 transition-colors whitespace-nowrap shrink-0"
-          >
-            Open Binary
-          </button>
+          {meta?.packer.canStaticUnpack ? (
+            <button
+              type="button"
+              onClick={() => void handleStaticUnpack()}
+              className="inline-flex items-center gap-1.5 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white shrink-0 transition-opacity hover:opacity-90"
+            >
+              <PackageOpen className="h-3.5 w-3.5" />
+              <span>Unpack UPX1</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleOpenExportModal()}
+              className="inline-flex items-center gap-1.5 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white shrink-0 transition-opacity hover:opacity-90"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>
+                Export Patched .cmd{patches.length > 0 ? ` (${patches.length})` : ''}
+              </span>
+            </button>
+          )}
         </div>
       </header>
 
-      {/* Mobile Workspace Nav Switcher (< md) */}
-      <div className="flex md:hidden items-center gap-2 px-3 py-1.5 overflow-x-auto bg-white dark:bg-[#0f141d] border-b border-slate-200 dark:border-slate-800 shrink-0">
-        <button
-          type="button"
-          onClick={() => setMobileNavOpen((o) => !o)}
-          className="px-2.5 py-1 text-xs font-medium rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
-        >
-          {mobileNavOpen ? 'Hide Symbols' : 'Symbols'}
-        </button>
-        {navItems.map((item) => (
+      {/* Workspace Toolbar & Guided 5-Stage Engineering Workflow Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ds-border)] bg-[var(--ds-bg1)] px-3 py-1.5 text-xs xl:flex-nowrap">
+        {/* Left: Target Binary Selector + File Open + Collapsible Navigator Toggle */}
+        <div className="flex min-w-0 items-center gap-1.5">
           <button
-            key={item.id}
             type="button"
-            onClick={() => {
-              setActiveTab(item.id);
-              setMobileNavOpen(false);
-            }}
-            className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === item.id
-                ? 'bg-sky-600 text-white'
-                : 'text-slate-600 dark:text-slate-400'
+            onClick={() => setLeftNavOpen((v) => !v)}
+            aria-label={leftNavOpen ? 'Hide symbol navigator' : 'Show symbol navigator'}
+            title={leftNavOpen ? 'Hide Functions & Strings Navigator' : 'Show Functions & Strings Navigator'}
+            className="hidden shrink-0 items-center justify-center rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] p-1.5 text-[var(--ds-muted)] hover:text-[var(--ds-text)] md:inline-flex"
+          >
+            {leftNavOpen ? (
+              <PanelLeftClose className="h-3.5 w-3.5" />
+            ) : (
+              <PanelLeftOpen className="h-3.5 w-3.5" />
+            )}
+          </button>
+
+          <label htmlFor="target-binary-select" className="sr-only">
+            Select target binary image
+          </label>
+          <select
+            id="target-binary-select"
+            value={sampleId}
+            onChange={(e) => void handleSelectSample(e.target.value)}
+            className="w-[185px] truncate rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-1 font-mono text-xs text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none sm:w-[215px]"
+          >
+            {SAMPLE_BINARIES.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name} ({s.badge} · {s.sizeLabel})
+              </option>
+            ))}
+            {sampleId === 'custom_upload' && meta && (
+              <option value="custom_upload">{meta.fileName} (Uploaded)</option>
+            )}
+          </select>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            onChange={(e) => void handleUploadFile(e)}
+            className="hidden"
+            aria-label="Upload local PE, ELF, Mach-O, or raw binary file"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-xs font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+            <span>Open</span>
+          </button>
+        </div>
+
+        {/* Center: Guided 5-Stage Workflow Pipeline */}
+        <div
+          className="hidden shrink-0 items-center gap-0.5 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-1 py-0.5 xl:flex"
+          role="group"
+          aria-label="Reverse engineering workflow pipeline"
+        >
+          <button
+            type="button"
+            onClick={() =>
+              meta?.packer.canStaticUnpack ? void handleStaticUnpack() : setActiveTab('overview')
+            }
+            className={`px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap rounded transition-colors ${
+              activeTab === 'overview'
+                ? 'bg-[var(--ds-selection)] text-[var(--ds-text)]'
+                : meta?.packer.canStaticUnpack
+                  ? 'text-[var(--ds-warn)] hover:text-[var(--ds-text)]'
+                  : 'text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
             }`}
           >
-            {item.label}
+            01. {meta?.packer.canStaticUnpack ? 'Unpack UPX1' : meta?.unpackProvenance ? 'Unpacked' : 'Target'}
           </button>
-        ))}
-      </div>
-
-      {/* Workspace Control & Unboxed Telemetry Toolbar */}
-      <div className="flex flex-wrap xl:flex-nowrap items-center justify-between gap-2.5 px-4 py-2 bg-slate-50 dark:bg-[#0c1018] border-b border-slate-200 dark:border-slate-800 shrink-0">
-        {/* Left: Target selector, UPX unpack, Back/Forward, Go-to-VA / AOB Search */}
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
-          <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
-            <span className="sr-only">Target binary preset</span>
-            <select
-              aria-label="Target binary preset"
-              value={selectedPreset}
-              onChange={(e) =>
-                handleLoadPreset(e.target.value as SamplePresetId)
-              }
-              className="max-w-52 xl:max-w-56 truncate px-2.5 py-1.5 text-xs font-medium rounded-md bg-white dark:bg-[#131a26] border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-sky-500"
-            >
-              <option value="session_portal">
-                session_portal_x64.exe (16 KB PE32+)
-              </option>
-              <option value="upx_packed">
-                upx_packed_client.exe (Packed UPX1)
-              </option>
-              <option value="unpacked_32mb">
-                unpacked_engine_32mb_x64.exe (32 MB Stress)
-              </option>
-              <option value="unpacked_64mb">
-                unpacked_engine_64mb_x64.exe (64 MB Stress)
-              </option>
-            </select>
-          </label>
-
-          {summary?.packer.canStaticUnpack && (
-            <button
-              type="button"
-              onClick={() => workerRef.current?.unpackCurrent()}
-              className="px-3 py-1.5 text-xs font-medium rounded-md bg-amber-600 text-white hover:bg-amber-500 transition-colors whitespace-nowrap shrink-0"
-            >
-              Static Unpack UPX
-            </button>
-          )}
-
-          {summary && summary.patchCount > 0 && (
-            <button
-              type="button"
-              onClick={handleExportPatchCmd}
-              className="xl:hidden px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131a26] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#192334] transition-colors whitespace-nowrap shrink-0"
-            >
-              Export Patch .cmd ({summary.patchCount} B)
-            </button>
-          )}
-
-          <div className="hidden sm:flex items-center gap-1">
-            <button
-              type="button"
-              onClick={handleHistoryBack}
-              disabled={navHistoryIdx <= 0}
-              aria-label="Navigate back"
-              className="px-2 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131a26] text-slate-700 dark:text-slate-200 disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-[#192334] whitespace-nowrap shrink-0"
-            >
-              Back
-            </button>
-            <button
-              type="button"
-              onClick={handleHistoryForward}
-              disabled={navHistoryIdx < 0 || navHistoryIdx + 1 >= navHistory.length}
-              aria-label="Navigate forward"
-              className="px-2 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131a26] text-slate-700 dark:text-slate-200 disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-[#192334] whitespace-nowrap shrink-0"
-            >
-              Forward
-            </button>
-          </div>
-
-          {/* Search / Go to VA / AOB Wildcard Form */}
-          <div className="relative">
-            <form onSubmit={handleSearchSubmit} className="flex items-center gap-1">
-              <label className="block">
-                <span className="sr-only">Go to VA, symbol, or AOB pattern</span>
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    if (!e.target.value.trim()) setSearchOpen(false);
-                  }}
-                  placeholder="Go to VA (0x140001060), symbol, or AOB"
-                  className="w-48 sm:w-56 xl:w-60 px-2.5 py-1.5 text-xs font-mono rounded-md bg-white dark:bg-[#090c12] text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-                />
-              </label>
-              <button
-                type="submit"
-                className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131a26] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#192334] transition-colors whitespace-nowrap shrink-0"
-              >
-                Find
-              </button>
-            </form>
-
-            {searchOpen && (
-              <div className="absolute left-0 top-full mt-1 z-30 w-80 sm:w-96 max-h-72 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111722] shadow-lg divide-y divide-slate-100 dark:divide-slate-800">
-                <div className="flex items-center justify-between px-3 py-1.5 text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-[#0d121a]">
-                  <span>Worker search matches ({searchMatches.length})</span>
-                  <button
-                    type="button"
-                    onClick={() => setSearchOpen(false)}
-                    className="hover:text-slate-900 dark:hover:text-white"
-                  >
-                    Close
-                  </button>
-                </div>
-                {searchMatches.length === 0 ? (
-                  <div className="p-3 text-xs text-slate-500 dark:text-slate-400">
-                    No matching VA, symbol, string, or byte pattern found.
-                  </div>
-                ) : (
-                  searchMatches.map((m, idx) => (
-                    <button
-                      key={`${m.va}-${m.kind}-${idx}`}
-                      type="button"
-                      onClick={() => {
-                        setSearchOpen(false);
-                        jumpToVa(m.va, true, m.kind !== 'string');
-                      }}
-                      className="w-full px-3 py-2 text-left hover:bg-slate-50 dark:hover:bg-[#172030] transition-colors block"
-                    >
-                      <div className="text-xs font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
-                        {m.label}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {m.kind} · {m.detail}
-                      </div>
-                    </button>
-                  ))
-                )}
-              </div>
-            )}
-          </div>
+          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--ds-faint)]" />
+          <button
+            type="button"
+            onClick={() => setActiveTab('prerequisites')}
+            className={`px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap rounded transition-colors ${
+              activeTab === 'prerequisites'
+                ? 'bg-[var(--ds-selection)] text-[var(--ds-text)]'
+                : 'text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+            }`}
+          >
+            02. Triage ({patchedPrereqCount}/{meta?.prerequisites.length ?? 0})
+          </button>
+          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--ds-faint)]" />
+          <button
+            type="button"
+            onClick={() => setActiveTab('pseudocode')}
+            className={`px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap rounded transition-colors ${
+              activeTab === 'pseudocode'
+                ? 'bg-[var(--ds-selection)] text-[var(--ds-text)]'
+                : 'text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+            }`}
+          >
+            03. IR &amp; Python
+          </button>
+          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--ds-faint)]" />
+          <button
+            type="button"
+            onClick={() => setActiveTab('emulator')}
+            className={`px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap rounded transition-colors ${
+              activeTab === 'emulator'
+                ? 'bg-[var(--ds-selection)] text-[var(--ds-text)]'
+                : 'text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+            }`}
+          >
+            04. Emulator
+          </button>
+          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--ds-faint)]" />
+          <button
+            type="button"
+            onClick={() => void handleOpenExportModal()}
+            className="rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-[var(--ds-accent)] hover:bg-[var(--ds-selection)]"
+          >
+            05. Export ({patches.length})
+          </button>
         </div>
 
-        {/* Right: Clean Unboxed Metadata + Density + Theme */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          {summary && (
-            <div
-              data-testid="binary-telemetry-summary"
-              className="hidden xl:flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap"
-            >
-              <span className="font-medium text-slate-800 dark:text-slate-200">
-                {summary.format} {summary.arch}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {(summary.fileSize / (1024 * 1024) >= 1
-                  ? `${(summary.fileSize / (1024 * 1024)).toFixed(2)} MB`
-                  : `${(summary.fileSize / 1024).toFixed(1)} KB`)}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {telemetry.totalVirtualRows.toLocaleString()} rows ({telemetry.renderedDomRows} DOM)
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                Worker {summary.parseDurationMs} ms
-              </span>
-            </div>
-          )}
-
-          <div className="flex items-center gap-1 p-0.5 rounded-md bg-slate-200/70 dark:bg-[#131a26]">
-            <button
-              type="button"
-              onClick={() => setDensity('compact')}
-              className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                density === 'compact'
-                  ? 'bg-white dark:bg-[#1c2638] text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              Compact
-            </button>
-            <button
-              type="button"
-              onClick={() => setDensity('comfortable')}
-              className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                density === 'comfortable'
-                  ? 'bg-white dark:bg-[#1c2638] text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              Comfort
-            </button>
+        {/* Right: Secondary Views, Command Palette, Density, Theme, Inspector Toggle */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex items-center gap-1" role="group" aria-label="Secondary binary tools">
+            {secondaryTools.map((tool) => (
+              <button
+                key={tool.id}
+                type="button"
+                onClick={() => setActiveTab(tool.id)}
+                className={`rounded border px-2 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                  activeTab === tool.id
+                    ? 'border-[var(--ds-accent)] bg-[var(--ds-selection)] text-[var(--ds-text)]'
+                    : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+                }`}
+              >
+                {tool.label}
+              </button>
+            ))}
           </div>
 
           <button
             type="button"
-            onClick={() => setDarkMode((d) => !d)}
-            aria-label={darkMode ? 'Switch to Light theme' : 'Switch to Midnight theme'}
-            className="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131a26] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#192334] transition-colors whitespace-nowrap shrink-0"
+            onClick={() => setCommandPaletteOpen(true)}
+            aria-label="Open command palette"
+            className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-1 text-[11px] whitespace-nowrap text-[var(--ds-muted)] hover:border-[var(--ds-accent)] hover:text-[var(--ds-text)]"
           >
-            {darkMode ? 'Light' : 'Midnight'}
+            <Search className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+            <span className="hidden font-mono text-[10px] text-[var(--ds-faint)] sm:inline">
+              Ctrl+K
+            </span>
+          </button>
+
+          <label htmlFor="density-select" className="sr-only">
+            Row density
+          </label>
+          <select
+            id="density-select"
+            value={density}
+            onChange={(e) => setDensity(e.target.value as RowDensity)}
+            className="hidden rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-1.5 py-1 text-[11px] text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none 2xl:inline-block"
+          >
+            <option value="compact">Compact</option>
+            <option value="comfortable">Comfortable</option>
+            <option value="spacious">Spacious</option>
+          </select>
+
+          <label htmlFor="theme-select" className="sr-only">
+            Color theme
+          </label>
+          <select
+            id="theme-select"
+            value={theme}
+            onChange={(e) => setTheme(e.target.value as ThemeName)}
+            className="rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-1.5 py-1 text-[11px] text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none"
+          >
+            <option value="midnight">Midnight</option>
+            <option value="axiom">Axiom</option>
+            <option value="slate">Slate</option>
+            <option value="light">Light</option>
+            <option value="paper">Paper</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setRightInspectorOpen((v) => !v)}
+            aria-label={rightInspectorOpen ? 'Hide register inspector' : 'Show register inspector'}
+            title={rightInspectorOpen ? 'Hide Registers & Patch Inspector' : 'Show Registers & Patch Inspector'}
+            className="hidden shrink-0 items-center justify-center rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] p-1.5 text-[var(--ds-muted)] hover:text-[var(--ds-text)] xl:inline-flex"
+          >
+            {rightInspectorOpen ? (
+              <PanelRightClose className="h-3.5 w-3.5" />
+            ) : (
+              <PanelRightOpen className="h-3.5 w-3.5" />
+            )}
           </button>
         </div>
       </div>
 
-      {/* Non-blocking Worker Progress / Error Notice */}
-      {(workerBusy || errorBanner || summary?.unpackedFrom) && (
-        <div className="flex items-center justify-between gap-4 px-4 py-1.5 text-xs border-b border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-[#101622] shrink-0">
-          {errorBanner ? (
-            <div className="flex items-center justify-between w-full text-rose-700 dark:text-rose-400">
-              <span>Worker notice: {errorBanner}</span>
-              <button
-                type="button"
-                onClick={() => setErrorBanner(null)}
-                className="underline whitespace-nowrap shrink-0"
-              >
-                Dismiss
-              </button>
-            </div>
-          ) : workerBusy ? (
-            <div className="flex items-center gap-3 text-sky-700 dark:text-sky-300 tabular-nums">
-              <span className="font-medium">Web Worker processing:</span>
-              <span>{workerStage}</span>
-              <span aria-hidden="true">·</span>
-              <span>{workerProgress}%</span>
-            </div>
-          ) : summary?.unpackedFrom ? (
-            <div className="text-emerald-700 dark:text-emerald-400">
-              Restored unpacked image from <span className="font-mono">{summary.unpackedFrom}</span> at OEP <span className="font-mono">{formatHexVa(summary.entryPointVa)}</span> ({summary.sections.length} sections, {summary.imports.length} imports recovered).
-            </div>
-          ) : null}
-        </div>
-      )}
+      {/* Mobile Primary View Switcher (visible only below md breakpoint) */}
+      <nav
+        aria-label="Mobile workspace switcher"
+        className="flex items-center gap-1 overflow-x-auto border-b border-[var(--ds-border)] bg-[var(--ds-panel)] px-3 py-1.5 md:hidden"
+      >
+        {primaryNavLinks.map((item) => {
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 ${
+                active
+                  ? 'bg-[var(--ds-selection)] font-semibold text-[var(--ds-text)]'
+                  : 'text-[var(--ds-muted)]'
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </nav>
 
-      {/* Main 3-Pane Workbench Body */}
-      <main className="flex flex-1 min-h-0 overflow-hidden relative">
-        {/* Left Navigator Sidebar (Desktop permanent, Mobile drawer toggle) */}
-        <div
-          className={`${
-            mobileNavOpen
-              ? 'absolute inset-y-0 left-0 z-20 flex w-72 shadow-xl'
-              : 'hidden md:flex'
-          } h-full min-h-0 shrink-0`}
-        >
-          <VirtualizedNavigatorSidebar
-            functions={summary?.functions ?? []}
-            strings={summary?.strings ?? []}
-            selectedVa={selectedInstruction?.va ?? null}
-            onJumpToVa={(va, toDisasm) => jumpToVa(va, true, toDisasm)}
-            onDecompileFunction={handleDecompileFunction}
-          />
-        </div>
+      {/* 3-Pane Workbench Body: Collapsible Left Navigator | Center Canvas | Collapsible Right Inspector */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {meta && leftNavOpen && (
+          <div className="hidden h-full w-64 shrink-0 md:block">
+            <VirtualizedNavigatorSidebar
+              functions={meta.functions}
+              strings={meta.strings}
+              selectedVa={selectedVa}
+              entryPointVa={meta.entryPointVa}
+              onJumpToVa={(va) => void handleJumpToVa(va)}
+            />
+          </div>
+        )}
 
-        {/* Center Active Workspace */}
-        <section
-          aria-label="Active analysis view"
-          className="flex-1 min-w-0 min-h-0 h-full overflow-hidden"
-        >
-          {activeTab === 'disassembly' && (
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {isLoadingBinary || !meta || !topology ? (
+            <div className="flex flex-1 items-center justify-center bg-[var(--ds-code)] font-mono text-xs text-[var(--ds-muted)]">
+              Decoding binary image and building virtual page topology...
+            </div>
+          ) : activeTab === 'assembly' ? (
             <VirtualizedDisassemblyView
-              summary={summary}
-              totalRows={topologyRef.current.totalRows}
-              density={density}
-              firstVirtualRow={firstVirtualRow}
-              onFirstVirtualRowChange={setFirstVirtualRow}
-              querySlice={querySlice}
-              locateAddress={locateAddress}
-              getPageStartRow={getPageStartRow}
-              getPageWeight={getPageWeight}
-              onRequestMissingPages={requestMissingPages}
-              selectedVa={selectedInstruction?.va ?? null}
-              onSelectInstruction={setSelectedInstruction}
-              onNavigateToVa={(va) => jumpToVa(va, true, true)}
-              breakpoints={breakpoints}
-              onToggleBreakpoint={handleToggleBreakpoint}
-              onRenderedRowCountChange={setRenderedDomRows}
+              meta={meta}
+              topology={topology}
               topologyVersion={topologyVersion}
-              stackFrame={stackFrame}
-              stackOverlayOpen={stackOverlayOpen}
-              onToggleStackOverlay={handleToggleStackOverlay}
-              activeStackSlotId={activeStackSlotId}
-              activeBoundaryKey={activeBoundaryKey}
-              onSelectStackSlot={handleSelectStackSlot}
-              onSelectBoundary={handleSelectBoundary}
-            />
-          )}
-
-          {activeTab === 'pseudocode' && (
-            <PseudocodeWorkspace
-              functions={summary?.functions ?? []}
-              decompiled={decompiled}
-              onSelectFunction={handleDecompileFunction}
-              onJumpToDisassemblyVa={(va) => jumpToVa(va, true, true)}
-            />
-          )}
-
-          {activeTab === 'hex' && summary && (
-            <VirtualizedHexWorkspace
-              fileSize={summary.fileSize}
-              imageBase={summary.imageBase}
-              hexSlice={hexSlice}
-              onRequestHexSlice={requestHexSlice}
-            />
-          )}
-
-          {activeTab === 'sections' && summary && (
-            <SectionsAndImportsWorkspace
-              summary={summary}
-              onJumpToVa={(va) => jumpToVa(va, true, true)}
-            />
-          )}
-
-          {activeTab === 'architecture' && summary && (
-            <ArchitectureDiagnosticsWorkspace
-              summary={summary}
-              telemetry={telemetry}
-              onLoadPreset={(preset) => {
-                handleLoadPreset(preset);
-                setActiveTab('disassembly');
+              density={density}
+              selectedVa={selectedVa}
+              ripVa={cpu.rip}
+              breakpoints={breakpoints}
+              patches={patches}
+              minimapModel={minimapModel}
+              stackFrameOpen={stackFrameOpen}
+              stackFrameAnalysis={stackFrameAnalysis}
+              onToggleStackFrame={() => setStackFrameOpen((v) => !v)}
+              onSelectInstruction={(va, insn) => {
+                setSelectedVa(va);
+                if (insn) setSelectedInstruction(insn);
               }}
-              onJumpToVa={(va) => jumpToVa(va, true, true)}
+              onJumpToVa={(va) => void handleJumpToVa(va)}
+              onRequestPages={handleRequestPages}
+              onToggleBreakpoint={handleToggleBreakpoint}
+              onApplyNopPatch={(insn) => void handleApplyNopPatch(insn)}
+              onInvertBranchPatch={(insn) => void handleInvertBranchPatch(insn)}
+              onRevertPatch={(va) => void handleRevertPatch(va)}
+              onEmulateAtVa={handleEmulateAtVa}
+              scrollCommand={scrollCommand}
+            />
+          ) : activeTab === 'emulator' ? (
+            <SnippetEmulatorWorkspace
+              meta={meta}
+              selectedVa={selectedVa}
+              initialTargetVa={emulatorTargetVa}
+              onRunEmulation={handleRunSnippetEmulation}
+              onJumpToVa={(va) => void handleJumpToVa(va)}
+            />
+          ) : (
+            <SecondaryWorkspaces
+              activeTab={activeTab}
+              meta={meta}
+              selectedVa={selectedVa}
+              patches={patches}
+              decompileResult={decompileResult}
+              hexSlice={hexSlice}
+              signatureMatches={signatureMatches}
+              onJumpToVa={(va) => void handleJumpToVa(va)}
+              onSelectFunctionForPseudocode={(fnVa) => {
+                setSelectedVa(fnVa);
+                void getWorkerClient().decompileFunction(fnVa).then(setDecompileResult).catch(() => {});
+              }}
+              onRequestHexOffset={(off) => {
+                void getWorkerClient().readHexSlice(off, 1024).then(setHexSlice).catch(() => {});
+              }}
+              onRunSignatureScan={(pat) => {
+                void getWorkerClient().scanSignature(pat).then(setSignatureMatches).catch(() => {});
+              }}
+              onStaticUnpack={() => void handleStaticUnpack()}
+              onApplyPrerequisitePatch={handleApplyPrerequisitePatch}
+              onRevertPatch={(va) => void handleRevertPatch(va)}
+              onOpenExportModal={() => void handleOpenExportModal()}
+              onEmulateAtVa={handleEmulateAtVa}
             />
           )}
-        </section>
+        </main>
 
-        {/* Right Instruction Inspector & Virtualization Budget Rail */}
-        <InstructionInspectorRail
-          selectedInstruction={selectedInstruction}
-          summary={summary}
-          telemetry={telemetry}
-          stackFrame={stackFrame}
-          stackOverlayOpen={stackOverlayOpen}
-          onToggleStackOverlay={handleToggleStackOverlay}
-          hasBreakpoint={
-            selectedInstruction ? breakpoints.has(selectedInstruction.va) : false
-          }
-          onToggleBreakpoint={handleToggleBreakpoint}
-          onJumpToVa={(va) => jumpToVa(va, true, true)}
-          onDecompileNearby={handleDecompileFunction}
-          onPatchBytes={(va, bytes) => workerRef.current?.patchBytes(va, bytes)}
-          onRestorePatches={() => workerRef.current?.restoreAllPatches()}
-          onExportPatchCmd={handleExportPatchCmd}
-        />
-      </main>
+        {meta && rightInspectorOpen && (
+          <div className="hidden h-full w-72 shrink-0 xl:block">
+            <InstructionInspectorRail
+              arch={meta.arch}
+              cpu={cpu}
+              selectedInstruction={selectedInstruction}
+              breakpoints={breakpoints}
+              patches={patches}
+              onStepInto={() => void executeSimulatedStep('into')}
+              onStepOver={() => void executeSimulatedStep('over')}
+              onStepOut={() => void executeSimulatedStep('out')}
+              onResetCpu={() => {
+                setCpu(createInitialCpuState(meta.entryPointVa));
+                void handleJumpToVa(meta.entryPointVa);
+              }}
+              onJumpToVa={(va) => void handleJumpToVa(va)}
+              onToggleBreakpoint={(va) => handleToggleBreakpoint(va)}
+              onApplyNopPatch={(insn) => void handleApplyNopPatch(insn)}
+              onInvertBranchPatch={(insn) => void handleInvertBranchPatch(insn)}
+              onRevertPatch={(va) => void handleRevertPatch(va)}
+              onEmulateAtVa={handleEmulateAtVa}
+            />
+          </div>
+        )}
+      </div>
 
-      <PatchCmdExportModal
-        bundle={exportedPatchBundle}
-        onUpdateOptions={handleUpdatePatchExportOptions}
-        onClose={() => setExportedPatchBundle(null)}
+      {/* Command Palette (Ctrl+K) */}
+      <CommandPaletteModal
+        isOpen={commandPaletteOpen}
+        meta={meta}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectTab={(tab) => setActiveTab(tab)}
+        onJumpToVa={(va) => void handleJumpToVa(va)}
+        onStaticUnpack={() => void handleStaticUnpack()}
+        onOpenExportModal={() => void handleOpenExportModal()}
       />
+
+      {/* Verified patch.cmd + Unpacked Target Runner Modal */}
+      {exportModalData && (
+        <PatchCmdExportModal
+          bundle={exportModalData.bundle}
+          patchedBinaryBytes={exportModalData.patchedBinaryBytes}
+          onTestUnpackedExecution={handleTestUnpackedExecution}
+          onClose={() => setExportModalData(null)}
+        />
+      )}
     </div>
   );
 };
+
+export default App;

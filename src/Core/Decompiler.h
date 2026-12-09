@@ -539,8 +539,13 @@ std::string Decompile(const std::vector<CFGCodeChunk>& chunks,
 // each result owns its parallel lineVA map (braces and scaffolding differ).
 struct DecompilePythonOptions {
     bool explainEvidence = false;
+    bool emitTypeHints = false;
+    bool emitIrSummary = false;
 };
 DecompResult DecompileToPython(const DecompResult& c,
                               const DecompilePythonOptions& options = {});
+
+// Render a concise human-readable SSA/CFG block summary from a normalized decompiler IR graph.
+std::string FormatNormalizedDecompilerIRSummary(const DecompileIRFunction& ir);
 
 } // namespace ds

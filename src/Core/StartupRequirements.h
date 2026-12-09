@@ -279,4 +279,27 @@ std::vector<PeRepackPatchSpan> BuildInstructionAlignedPatchSpans(
     std::span<const VirtualPatchInputRange> patchRanges,
     IDisassembler* decoder);
 
+struct StartupRequirementPatchPlan {
+    bool ok = false;
+    bool patchedLiteral = false;
+    uint64_t targetVA = 0;
+    std::vector<uint8_t> origBytes;
+    std::vector<uint8_t> patchedBytes;
+    std::string summary;
+    std::string error;
+};
+
+// Build a checked FILE patch plan from a discovered StartupRequirement:
+//  - When `preferLiteralPatch` is true and `candidateExample` is non-empty, attempts
+//    an in-place NUL-padded data-section string slot replacement or verified `cmp ..., imm8`
+//    immediate update matching `candidateExample`, falling back to conditional gate NOP bypass
+//    only if no literal/immediate slot is available.
+//  - When `preferLiteralPatch` is false, builds an instruction-exact NOP bypass at `req.gateVA`.
+StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    const StartupRequirement& req,
+    std::string_view candidateExample,
+    bool preferLiteralPatch);
+
 } // namespace ds

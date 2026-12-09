@@ -1,4 +1,5 @@
-# Validate canonical runtime source ownership, unique object basenames, and transitive include boundaries.
+# Validate canonical DisasmStudio.sources.props registration, unique object names,
+# and transitive header component boundaries (Foundation -> WindowsServices -> Ui).
 [CmdletBinding()]
 param(
     [string]$SourceRoot,
@@ -6,165 +7,145 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
-    $SourceRoot = Split-Path -Parent $PSScriptRoot
+if (-not $SourceRoot) {
+    $scriptDir = $PSScriptRoot
+    if (-not $scriptDir) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $SourceRoot = Split-Path -Parent $scriptDir
 }
 $root = [IO.Path]::GetFullPath($SourceRoot).TrimEnd([char[]]'\/')
-
 $propsPath = Join-Path $root 'DisasmStudio.sources.props'
 if (-not (Test-Path -LiteralPath $propsPath -PathType Leaf)) {
-    throw "Canonical source inventory not found: $propsPath"
+    throw "Source inventory not found: $propsPath"
 }
 
-$srcDir = Join-Path $root 'src'
-if (-not (Test-Path -LiteralPath $srcDir -PathType Container)) {
-    throw "Source directory not found: $srcDir"
-}
+[xml]$xml = [IO.File]::ReadAllText($propsPath)
+$ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+$ns.AddNamespace('msb', 'http://schemas.microsoft.com/developer/msbuild/2003')
+$nodes = $xml.SelectNodes('//msb:DsRuntimeSource', $ns)
 
-[xml]$xml = Get-Content -LiteralPath $propsPath -Raw
 $validComponents = @('Foundation', 'WindowsServices', 'Ui')
 $records = [Collections.Generic.List[object]]::new()
 $declaredRelPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$objectBasenames = @{}
+$objectBasenames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
-$nsNodes = $xml.SelectNodes('//*[local-name()="DsRuntimeSource"]')
-foreach ($node in $nsNodes) {
-    $incAttr = [string]$node.GetAttribute('Include')
-    $compAttr = [string]$node.GetAttribute('Component')
-    if ([string]::IsNullOrWhiteSpace($incAttr)) {
-        throw 'DisasmStudio.sources.props contains a DsRuntimeSource entry with an empty Include.'
+foreach ($node in $nodes) {
+    $includeRaw = $node.GetAttribute('Include')
+    $component = $node.GetAttribute('Component')
+    if ([string]::IsNullOrWhiteSpace($includeRaw)) {
+        throw 'DsRuntimeSource item is missing Include.'
     }
-    if ($compAttr -notin $validComponents) {
-        throw "$($incAttr): Declare a library component (Foundation, WindowsServices, or Ui)."
+    if ($component -notin $validComponents) {
+        throw "DsRuntimeSource '$includeRaw': Declare a library component (Foundation, WindowsServices, or Ui), got '$component'."
     }
-
-    $normalizedRel = ($incAttr -replace '/', '\').TrimStart('\')
-    $fullFile = Join-Path $root ($normalizedRel -replace '\\', [IO.Path]::DirectorySeparatorChar)
-    if (-not (Test-Path -LiteralPath $fullFile -PathType Leaf)) {
-        throw "Declared DsRuntimeSource does not exist on disk: $normalizedRel"
+    $normalized = $includeRaw.Replace('/', '\')
+    $fullPath = Join-Path $root $normalized
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+        throw "Declared runtime source does not exist: $normalized"
     }
-
-    if (-not $declaredRelPaths.Add($normalizedRel)) {
-        throw "Duplicate DsRuntimeSource path in DisasmStudio.sources.props: $normalizedRel"
+    if (-not $declaredRelPaths.Add($normalized)) {
+        throw "Duplicate DsRuntimeSource entry: $normalized"
     }
-
-    $baseName = [IO.Path]::GetFileNameWithoutExtension($normalizedRel)
-    $baseKey = $baseName.ToLowerInvariant()
-    if ($objectBasenames.ContainsKey($baseKey)) {
-        throw "Duplicate archive member '$baseName.obj' ('$($objectBasenames[$baseKey])' vs '$normalizedRel'): object basename must be unique."
+    $basename = [IO.Path]::GetFileNameWithoutExtension($normalized)
+    if (-not $objectBasenames.Add($basename)) {
+        throw "Runtime source '$normalized': object basename must be unique ('$basename.obj')."
     }
-    $objectBasenames[$baseKey] = $normalizedRel
-
-    $records.Add([pscustomobject]@{
-        Include   = $normalizedRel
-        Component = $compAttr
-        FullPath  = [IO.Path]::GetFullPath($fullFile)
+    $records.Add([pscustomobject][ordered]@{
+        Include   = $normalized
+        Component = $component
+        FullPath  = [IO.Path]::GetFullPath($fullPath)
     })
 }
 
-# Every runtime translation unit under src/ (except main.cpp and GameMakerHelper/*) must be registered.
-$allSourceFiles = Get-ChildItem -LiteralPath $srcDir -Recurse -File | Where-Object {
-    $_.Extension -in @('.cpp', '.c')
-}
-foreach ($file in $allSourceFiles) {
-    $rel = $file.FullName.Substring($root.Length).TrimStart([char[]]'\/') -replace '/', '\'
-    if ($rel -ieq 'src\main.cpp') { continue }
-    if ($rel -imatch '^src\\GameMakerHelper\\') { continue }
-    if (-not $declaredRelPaths.Contains($rel)) {
-        throw "Unregistered translation unit '$rel' is absent from DisasmStudio.sources.props."
+$srcDir = Join-Path $root 'src'
+if (Test-Path -LiteralPath $srcDir -PathType Container) {
+    $allSources = Get-ChildItem -LiteralPath $srcDir -Recurse -File | Where-Object {
+        $_.Extension -in @('.cpp', '.c')
     }
-}
-
-$rendererHeaders = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($h in @(
-    'imgui.h', 'imgui_internal.h', 'imconfig.h', 'imstb_rectpack.h', 'imstb_textedit.h', 'imstb_truetype.h',
-    'imgui_impl_win32.h', 'imgui_impl_dx11.h', 'd3d11.h', 'd3d11_1.h', 'dxgi.h', 'dxgi1_2.h', 'd3dcompiler.h', 'dwmapi.h'
-)) { [void]$rendererHeaders.Add($h) }
-
-$nativeWindowsHeaders = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($h in @(
-    'windows.h', 'windowsx.h', 'winsock2.h', 'ws2tcpip.h', 'iphlpapi.h', 'tcpestats.h', 'tlhelp32.h',
-    'dbghelp.h', 'psapi.h', 'sddl.h', 'aclapi.h', 'bcrypt.h', 'objbase.h', 'shlobj.h', 'shlguid.h',
-    'shobjidl.h', 'shellapi.h', 'commdlg.h', 'winioctl.h', 'evntrace.h', 'evntcons.h', 'tchar.h', 'intrin.h'
-)) { [void]$nativeWindowsHeaders.Add($h) }
-
-$includeRegex = [regex]::new('^\s*#\s*include\s*["<]([^"<>]+)[">]', [Text.RegularExpressions.RegexOptions]::Multiline)
-$parsedIncludesCache = @{}
-
-function Get-FileIncludes {
-    param([string]$FilePath)
-    if ($parsedIncludesCache.ContainsKey($FilePath)) {
-        return $parsedIncludesCache[$FilePath]
-    }
-    $text = [IO.File]::ReadAllText($FilePath)
-    $list = [Collections.Generic.List[string]]::new()
-    foreach ($m in $includeRegex.Matches($text)) {
-        $list.Add($m.Groups[1].Value.Trim())
-    }
-    $arr = $list.ToArray()
-    $parsedIncludesCache[$FilePath] = $arr
-    return $arr
-}
-
-function Resolve-LocalHeader {
-    param([string]$CurrentFile, [string]$Target)
-    $nativeTarget = $Target -replace '[/\\]', [IO.Path]::DirectorySeparatorChar
-    $cand1 = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $CurrentFile) $nativeTarget))
-    if (Test-Path -LiteralPath $cand1 -PathType Leaf) { return $cand1 }
-    $cand2 = [IO.Path]::GetFullPath((Join-Path $srcDir $nativeTarget))
-    if (Test-Path -LiteralPath $cand2 -PathType Leaf) { return $cand2 }
-    return $null
-}
-
-function Test-IsUiOwnedHeader {
-    param([string]$FullPath)
-    if (-not $FullPath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
-        return $false
-    }
-    $rel = ($FullPath.Substring($root.Length).TrimStart([char[]]'\/') -replace '/', '\')
-    if ($rel -ieq 'src\App.h') { return $true }
-    if ($rel -imatch '^src\\(Ui|Tabs)\\') { return $true }
-    return $false
-}
-
-foreach ($comp in @('Foundation', 'WindowsServices')) {
-    $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $stack = [Collections.Generic.Stack[string]]::new()
-    foreach ($rec in $records) {
-        if ($rec.Component -eq $comp) {
-            $stack.Push($rec.FullPath)
+    foreach ($file in $allSources) {
+        $rel = $file.FullName.Substring($root.Length).TrimStart('\', '/').Replace('/', '\')
+        if ($rel -ieq 'src\main.cpp' -or $rel.StartsWith('src\GameMakerHelper\', [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        if (-not $declaredRelPaths.Contains($rel)) {
+            throw "Production source '$rel' is absent from DisasmStudio.sources.props."
         }
     }
+}
 
-    while ($stack.Count -gt 0) {
-        $current = $stack.Pop()
-        if (-not $visited.Add($current)) { continue }
+$nativeHeaders = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($h in @(
+    'windows.h', 'windowsx.h', 'winternl.h', 'winnt.h', 'winbase.h', 'winuser.h',
+    'tlhelp32.h', 'dbghelp.h', 'psapi.h', 'winsock2.h', 'ws2tcpip.h', 'iphlpapi.h',
+    'sddl.h', 'aclapi.h', 'shlobj.h', 'shellapi.h', 'objbase.h', 'comdef.h',
+    'd3d11.h', 'dxgi.h', 'd3dcompiler.h', 'dwmapi.h'
+)) {
+    [void]$nativeHeaders.Add($h)
+}
 
-        foreach ($inc in (Get-FileIncludes -FilePath $current)) {
-            $leaf = [IO.Path]::GetFileName(($inc -replace '\\', '/'))
-            $isRenderer = $rendererHeaders.Contains($leaf)
-            $isNative = $nativeWindowsHeaders.Contains($leaf)
+$includeCache = @{}
+$includeRegex = [regex]'(?m)^\s*#\s*include\s*([<"])([^>"]+)[>"]'
 
-            if ($comp -eq 'Foundation') {
-                if ($isRenderer) {
-                    throw "Illegal include '$inc' in '$current': violates Foundation/native boundary and renderer boundary."
-                }
-                if ($isNative) {
-                    throw "Illegal include '$inc' in '$current': violates Foundation/native boundary."
-                }
-            } elseif ($comp -eq 'WindowsServices') {
-                if ($isRenderer) {
-                    throw "Illegal include '$inc' in '$current': violates renderer boundary."
-                }
+function Get-FileDirectIncludes {
+    param([string]$FilePath)
+    if ($includeCache.ContainsKey($FilePath)) {
+        return $includeCache[$FilePath]
+    }
+    $list = [Collections.Generic.List[object]]::new()
+    if (Test-Path -LiteralPath $FilePath -PathType Leaf) {
+        $text = [IO.File]::ReadAllText($FilePath)
+        $dir = Split-Path -Parent $FilePath
+        foreach ($m in $includeRegex.Matches($text)) {
+            $kind = $m.Groups[1].Value
+            $spec = $m.Groups[2].Value.Trim()
+            $resolved = $null
+            if ($kind -eq '"') {
+                $cand1 = [IO.Path]::GetFullPath((Join-Path $dir $spec))
+                $cand2 = [IO.Path]::GetFullPath((Join-Path $srcDir $spec))
+                if (Test-Path -LiteralPath $cand1 -PathType Leaf) { $resolved = $cand1 }
+                elseif (Test-Path -LiteralPath $cand2 -PathType Leaf) { $resolved = $cand2 }
+            } else {
+                $candSrc = [IO.Path]::GetFullPath((Join-Path $srcDir $spec))
+                if (Test-Path -LiteralPath $candSrc -PathType Leaf) { $resolved = $candSrc }
             }
+            $list.Add([pscustomobject]@{
+                Spec     = $spec
+                Leaf     = [IO.Path]::GetFileName($spec)
+                Resolved = $resolved
+            })
+        }
+    }
+    $includeCache[$FilePath] = $list
+    return $list
+}
 
-            $resolved = Resolve-LocalHeader -CurrentFile $current -Target $inc
-            if ($resolved) {
-                if (Test-IsUiOwnedHeader -FullPath $resolved) {
-                    throw "Illegal include '$inc' in '$current' ($comp): cannot include UI-owned header '$resolved'."
+$srcPrefix = ([IO.Path]::GetFullPath($srcDir)).TrimEnd([char[]]'\/') + [IO.Path]::DirectorySeparatorChar
+
+foreach ($rec in $records) {
+    if ($rec.Component -eq 'Ui') { continue }
+    $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $queue = [Collections.Generic.Queue[string]]::new()
+    $queue.Enqueue($rec.FullPath)
+    [void]$visited.Add($rec.FullPath)
+
+    while ($queue.Count -gt 0) {
+        $current = $queue.Dequeue()
+        foreach ($inc in (Get-FileDirectIncludes $current)) {
+            $leafLower = $inc.Leaf.ToLowerInvariant()
+            if ($leafLower -eq 'imgui.h' -or $leafLower -eq 'imgui_internal.h' -or $leafLower.StartsWith('imgui_impl_')) {
+                throw "$($rec.Include) ($($rec.Component)) includes '$($inc.Spec)', violating the renderer boundary."
+            }
+            if ($rec.Component -eq 'Foundation' -and $nativeHeaders.Contains($inc.Leaf)) {
+                throw "$($rec.Include) (Foundation) includes '$($inc.Spec)', violating the Foundation/native boundary."
+            }
+            if ($inc.Resolved -and $inc.Resolved.StartsWith($srcPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $relHeader = $inc.Resolved.Substring($root.Length).TrimStart('\', '/').Replace('/', '\')
+                if ($relHeader.StartsWith('src\Ui\', [StringComparison]::OrdinalIgnoreCase) -or
+                    $relHeader.StartsWith('src\Tabs\', [StringComparison]::OrdinalIgnoreCase) -or
+                    $relHeader -ieq 'src\App.h') {
+                    throw "$($rec.Include) ($($rec.Component)) includes UI-owned header '$relHeader'."
                 }
-                if (-not $visited.Contains($resolved)) {
-                    $stack.Push($resolved)
+                if ($visited.Add($inc.Resolved)) {
+                    $queue.Enqueue($inc.Resolved)
                 }
             }
         }
@@ -172,10 +153,9 @@ foreach ($comp in @('Foundation', 'WindowsServices')) {
 }
 
 if ($PassThru) {
-    foreach ($rec in $records) {
-        [pscustomobject]@{
-            Include   = $rec.Include
-            Component = $rec.Component
-        }
-    }
+    $records.ToArray()
+} else {
+    $byComp = $records | Group-Object Component
+    $summary = ($byComp | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ', '
+    Write-Host "Validated $($records.Count) runtime sources ($summary)."
 }

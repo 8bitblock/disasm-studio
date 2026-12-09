@@ -1,462 +1,408 @@
-import React, { useEffect, useState } from 'react';
-import { formatSignedHexOffset } from '../engine/stackFrameAnalyzer';
-import { formatHexVa } from '../engine/x86Decoder';
+import React from 'react';
+import {
+  ArrowDownToLine,
+  ArrowRightToLine,
+  ArrowUpFromLine,
+  Cpu,
+  Crosshair,
+  Play,
+  RotateCcw,
+  Trash2,
+  Wrench,
+} from 'lucide-react';
 import type {
-  ControlFlowStringRole,
-  DecodedInstructionRow,
-  ParsedBinarySummary,
-  StackFrameAnalysisResult,
-  WorkerTelemetry,
+  ArchitectureMode,
+  BreakpointRecord,
+  BytePatchRecord,
+  DecodedInstruction,
 } from '../types';
 
-export interface InstructionInspectorRailProps {
-  selectedInstruction: DecodedInstructionRow | null;
-  summary: ParsedBinarySummary | null;
-  telemetry: WorkerTelemetry;
-  stackFrame: StackFrameAnalysisResult | null;
-  stackOverlayOpen: boolean;
-  onToggleStackOverlay: () => void;
-  hasBreakpoint: boolean;
-  onToggleBreakpoint: (va: number) => void;
+export interface SimulatedCpuState {
+  rip: number;
+  rsp: number;
+  rbp: number;
+  rax: number;
+  rbx: number;
+  rcx: number;
+  rdx: number;
+  r8: number;
+  r9: number;
+  zf: boolean;
+  cf: boolean;
+  sf: boolean;
+  of: boolean;
+  pf: boolean;
+  df: boolean;
+  stepCount: number;
+}
+
+interface InstructionInspectorRailProps {
+  arch: ArchitectureMode;
+  cpu: SimulatedCpuState;
+  selectedInstruction: DecodedInstruction | null;
+  breakpoints: BreakpointRecord[];
+  patches: BytePatchRecord[];
+  onStepInto: () => void;
+  onStepOver: () => void;
+  onStepOut: () => void;
+  onResetCpu: () => void;
   onJumpToVa: (va: number) => void;
-  onDecompileNearby: (va: number) => void;
-  onPatchBytes: (va: number, bytes: number[]) => void;
-  onRestorePatches: () => void;
-  onExportPatchCmd: () => void;
+  onToggleBreakpoint: (va: number) => void;
+  onApplyNopPatch: (insn: DecodedInstruction) => void;
+  onInvertBranchPatch: (insn: DecodedInstruction) => void;
+  onRevertPatch: (va: number) => void;
+  onEmulateAtVa?: (va: number) => void;
 }
 
-function formatStringRoleLabel(
-  role: ControlFlowStringRole,
-  slotLabel?: string
-): string {
-  switch (role) {
-    case 'direct':
-      return 'Direct String Ref';
-    case 'pointer_indirection':
-      return 'Pointer Slot -> String';
-    case 'call_arg':
-      return slotLabel ? `Call Arg (${slotLabel})` : 'Propagated Call Arg';
-    case 'branch_target':
-      return 'Branch Target Preview';
-    case 'callee_target':
-      return 'Callee Entry Preview';
-  }
+function formatRegHex(value: number, arch: ArchitectureMode): string {
+  const width = arch === 'x64' ? 12 : 8;
+  return `0x${Math.max(0, Math.floor(value)).toString(16).padStart(width, '0')}`;
 }
 
-export const InstructionInspectorRail: React.FC<
-  InstructionInspectorRailProps
-> = ({
+export const InstructionInspectorRail: React.FC<InstructionInspectorRailProps> = ({
+  arch,
+  cpu,
   selectedInstruction,
-  summary,
-  telemetry,
-  stackFrame,
-  stackOverlayOpen,
-  onToggleStackOverlay,
-  hasBreakpoint,
-  onToggleBreakpoint,
+  breakpoints,
+  patches,
+  onStepInto,
+  onStepOver,
+  onStepOut,
+  onResetCpu,
   onJumpToVa,
-  onDecompileNearby,
-  onPatchBytes,
-  onRestorePatches,
-  onExportPatchCmd,
+  onToggleBreakpoint,
+  onApplyNopPatch,
+  onInvertBranchPatch,
+  onRevertPatch,
+  onEmulateAtVa,
 }) => {
-  const [hexDraft, setHexDraft] = useState('');
-  const [patchError, setPatchError] = useState<string | null>(null);
+  const registers: Array<[string, number, boolean]> =
+    arch === 'x64'
+      ? [
+          ['RIP', cpu.rip, true],
+          ['RSP', cpu.rsp, false],
+          ['RBP', cpu.rbp, false],
+          ['RAX', cpu.rax, false],
+          ['RCX', cpu.rcx, false],
+          ['RDX', cpu.rdx, false],
+          ['RBX', cpu.rbx, false],
+          ['R8', cpu.r8, false],
+          ['R9', cpu.r9, false],
+        ]
+      : [
+          ['EIP', cpu.rip, true],
+          ['ESP', cpu.rsp, false],
+          ['EBP', cpu.rbp, false],
+          ['EAX', cpu.rax, false],
+          ['ECX', cpu.rcx, false],
+          ['EDX', cpu.rdx, false],
+          ['EBX', cpu.rbx, false],
+        ];
 
-  useEffect(() => {
-    if (selectedInstruction) {
-      setHexDraft(selectedInstruction.bytesHex.replace(/\s*\.\.$/, ''));
-      setPatchError(null);
-    }
-  }, [selectedInstruction]);
+  const flags: Array<[string, boolean]> = [
+    ['ZF', cpu.zf],
+    ['PF', cpu.pf],
+    ['CF', cpu.cf],
+    ['SF', cpu.sf],
+    ['OF', cpu.of],
+    ['DF', cpu.df],
+  ];
 
-  const handleApplyHexPatch = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedInstruction) return;
-    const tokens = hexDraft.trim().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) {
-      setPatchError('Enter one or more hex bytes (e.g. 90 90).');
-      return;
-    }
-    const parsed: number[] = [];
-    for (const t of tokens) {
-      if (!/^[0-9a-fA-F]{2}$/.test(t)) {
-        setPatchError(`Invalid hex byte "${t}". Use 2-digit hex tokens.`);
-        return;
-      }
-      parsed.push(Number.parseInt(t, 16));
-    }
-    setPatchError(null);
-    onPatchBytes(selectedInstruction.va, parsed);
-  };
-
-  const handleNopInstruction = () => {
-    if (!selectedInstruction) return;
-    const nops = new Array(selectedInstruction.length).fill(0x90);
-    onPatchBytes(selectedInstruction.va, nops);
-  };
-
-  const retainedPageKb = Math.round(telemetry.cachedPages * 4);
-  const totalMb = (telemetry.workerBytesOwned / (1024 * 1024)).toFixed(2);
-  const flowStrings = selectedInstruction?.flowStrings ?? [];
-  const activePatchCount = summary?.patchCount ?? 0;
+  const canInvertBranch =
+    selectedInstruction !== null &&
+    selectedInstruction.flow === 'jcc' &&
+    (selectedInstruction.size === 2 || selectedInstruction.size === 6);
 
   return (
     <aside
-      aria-label="Instruction inspector and memory budget"
-      className="hidden xl:flex flex-col h-full min-h-0 w-[312px] shrink-0 bg-slate-50 dark:bg-[#0d121a] border-l border-slate-200 dark:border-slate-800 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800"
+      aria-label="Registers, Instruction Inspector, Breakpoints, and Patches"
+      className="flex h-full w-full flex-col overflow-y-auto border-l border-[var(--ds-border)] bg-[var(--ds-panel)]"
     >
-      {/* Selected Instruction Details */}
-      <section className="p-4 space-y-3">
-        <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-          Selected Instruction
-        </h2>
-
-        {!selectedInstruction ? (
-          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Click any disassembled row to inspect its encoding, follow control-flow targets, or patch bytes inside the Web Worker.
-          </p>
-        ) : (
-          <div className="space-y-3 text-xs">
-            <dl className="grid grid-cols-[88px_1fr] gap-y-1.5 font-mono tabular-nums">
-              <dt className="font-sans text-slate-500 dark:text-slate-400">Address</dt>
-              <dd className="text-slate-900 dark:text-slate-100 font-medium">
-                {formatHexVa(selectedInstruction.va)}
-              </dd>
-
-              <dt className="font-sans text-slate-500 dark:text-slate-400">File Offset</dt>
-              <dd className="text-slate-700 dark:text-slate-300">
-                0x{selectedInstruction.fileOffset.toString(16).toUpperCase()} ({selectedInstruction.length} B)
-              </dd>
-
-              <dt className="font-sans text-slate-500 dark:text-slate-400">Encoding</dt>
-              <dd className="text-slate-700 dark:text-slate-300 break-all">
-                {selectedInstruction.bytesHex}
-              </dd>
-
-              <dt className="font-sans text-slate-500 dark:text-slate-400">Decoded</dt>
-              <dd className="text-sky-700 dark:text-sky-300 font-medium break-words">
-                {selectedInstruction.mnemonic} {selectedInstruction.operands}
-              </dd>
-            </dl>
-
-            <div className="flex flex-wrap gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => onToggleBreakpoint(selectedInstruction.va)}
-                className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131b28] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1a2436] transition-colors whitespace-nowrap shrink-0"
-              >
-                {hasBreakpoint ? 'Clear Breakpoint' : 'Set Breakpoint'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onDecompileNearby(selectedInstruction.va)}
-                className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131b28] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1a2436] transition-colors whitespace-nowrap shrink-0"
-              >
-                Decompile Function
-              </button>
-
-              {selectedInstruction.targetVa !== null && (
-                <button
-                  type="button"
-                  onClick={() => onJumpToVa(selectedInstruction.targetVa!)}
-                  className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-sky-600 text-white hover:bg-sky-500 transition-colors whitespace-nowrap shrink-0"
-                >
-                  Jump to {formatHexVa(selectedInstruction.targetVa)}
-                </button>
-              )}
-            </div>
+      {/* 1. Compact Step Into / Step Over / Step Out Bar + Registers */}
+      <section className="border-b border-[var(--ds-border)]">
+        <div className="flex items-center justify-between border-b border-[var(--ds-border)] bg-[var(--ds-header)] px-2.5 py-1.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--ds-text)]">
+            <Cpu className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+            <span>Registers ({arch.toUpperCase()})</span>
           </div>
-        )}
-      </section>
-
-      {/* Function Stack Frame & Prologue/Epilogue Summary */}
-      <section
-        data-testid="inspector-stack-frame"
-        className="p-4 space-y-2.5"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-            Function Stack Frame
-          </h2>
-          {stackFrame && (
-            <button
-              type="button"
-              onClick={onToggleStackOverlay}
-              aria-expanded={stackOverlayOpen}
-              className="text-[11px] font-medium text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap shrink-0"
-            >
-              {stackOverlayOpen ? 'Hide Overlay' : 'Open Overlay'}
-            </button>
-          )}
+          <span className="font-mono text-[10px] text-[var(--ds-muted)] tabular-nums">
+            Trace #{cpu.stepCount}
+          </span>
         </div>
 
-        {!stackFrame ? (
-          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Select an instruction inside an executable function to inspect local variable offsets and prologue/epilogue spans.
-          </p>
-        ) : (
-          <div className="space-y-2 text-xs">
-            <dl className="grid grid-cols-[96px_1fr] gap-y-1.5 tabular-nums">
-              <dt className="text-slate-500 dark:text-slate-400">Function</dt>
-              <dd className="font-mono text-slate-900 dark:text-slate-100 truncate">
-                {stackFrame.functionName}
-              </dd>
+        {/* Original compact Step Into / Over / Out button strip */}
+        <div className="grid grid-cols-4 gap-1 border-b border-[var(--ds-border)] bg-[var(--ds-bg1)] p-1.5">
+          <button
+            type="button"
+            onClick={onStepInto}
+            title="Step Into (F7) — follow direct CALL/branch target"
+            className="inline-flex items-center justify-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1 py-1 text-[11px] font-semibold whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+          >
+            <ArrowDownToLine className="h-3 w-3 shrink-0 text-[var(--ds-call)]" />
+            <span>Step In</span>
+          </button>
 
-              <dt className="text-slate-500 dark:text-slate-400">Frame Mode</dt>
-              <dd className="text-slate-700 dark:text-slate-300">
-                {stackFrame.hasFramePointer
-                  ? `${stackFrame.framePointerReg.toUpperCase()}-framed`
-                  : `${stackFrame.stackPointerReg.toUpperCase()}-framed (FPO)`}{' '}
-                · 0x{stackFrame.totalFrameBytes.toString(16).toUpperCase()} B
-              </dd>
+          <button
+            type="button"
+            onClick={onStepOver}
+            title="Step Over (F8) — advance to next linear instruction"
+            className="inline-flex items-center justify-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1 py-1 text-[11px] font-semibold whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+          >
+            <ArrowRightToLine className="h-3 w-3 shrink-0 text-[var(--ds-accent)]" />
+            <span>Over</span>
+          </button>
 
-              <dt className="text-slate-500 dark:text-slate-400">Local Slots</dt>
-              <dd className="font-mono text-slate-700 dark:text-slate-300">
-                {stackFrame.slots.filter((s) => s.category === 'local_var').length} locals ·{' '}
-                {stackFrame.savedRegisters.length} saved
-              </dd>
+          <button
+            type="button"
+            onClick={onStepOut}
+            title="Step Out — advance to enclosing function epilogue/return"
+            className="inline-flex items-center justify-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1 py-1 text-[11px] font-semibold whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+          >
+            <ArrowUpFromLine className="h-3 w-3 shrink-0 text-[var(--ds-warn)]" />
+            <span>Out</span>
+          </button>
 
-              {stackFrame.prologue && (
-                <>
-                  <dt className="text-slate-500 dark:text-slate-400">Prologue</dt>
-                  <dd className="font-mono">
-                    <button
-                      type="button"
-                      onClick={() => onJumpToVa(stackFrame.prologue!.startVa)}
-                      className="text-sky-700 dark:text-sky-400 hover:underline"
-                    >
-                      {formatHexVa(stackFrame.prologue.startVa)}–
-                      {formatHexVa(stackFrame.prologue.endVa)}
-                    </button>{' '}
-                    ({stackFrame.prologue.byteLength} B)
-                  </dd>
-                </>
-              )}
+          <button
+            type="button"
+            onClick={onResetCpu}
+            title="Reset RIP to image entry point"
+            className="inline-flex items-center justify-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1 py-1 text-[11px] font-medium whitespace-nowrap text-[var(--ds-muted)] hover:border-[var(--ds-accent)] hover:text-[var(--ds-text)]"
+          >
+            <RotateCcw className="h-3 w-3 shrink-0" />
+            <span>Entry</span>
+          </button>
+        </div>
 
-              {stackFrame.epilogues.length > 0 && (
-                <>
-                  <dt className="text-slate-500 dark:text-slate-400">
-                    Epilogue{stackFrame.epilogues.length > 1 ? 's' : ''}
-                  </dt>
-                  <dd className="font-mono">
-                    <button
-                      type="button"
-                      onClick={() => onJumpToVa(stackFrame.epilogues[0].startVa)}
-                      className="text-emerald-700 dark:text-emerald-400 hover:underline"
-                    >
-                      {formatHexVa(stackFrame.epilogues[0].startVa)}–
-                      {formatHexVa(stackFrame.epilogues[0].endVa)}
-                    </button>
-                    {stackFrame.epilogues.length > 1
-                      ? ` (+${stackFrame.epilogues.length - 1})`
-                      : ` (${stackFrame.epilogues[0].byteLength} B)`}
-                  </dd>
-                </>
-              )}
+        {/* Register Value Grid */}
+        <div className="grid grid-cols-1 divide-y divide-[var(--ds-border)]/40 bg-[var(--ds-code)] px-2.5 py-1 font-mono text-[11px] tabular-nums">
+          {registers.map(([name, val, highlight]) => (
+            <div key={name} className="flex items-center justify-between py-0.5">
+              <span className="font-semibold text-[var(--ds-muted)]">{name}</span>
+              <button
+                type="button"
+                onClick={() => onJumpToVa(val)}
+                className={`hover:underline ${
+                  highlight ? 'font-semibold text-[var(--ds-accent)]' : 'text-[var(--ds-text)]'
+                }`}
+              >
+                {formatRegHex(val, arch)}
+              </button>
+            </div>
+          ))}
+        </div>
 
-              {selectedInstruction &&
-                stackFrame.instructionStates[selectedInstruction.va] && (
-                  <>
-                    <dt className="text-slate-500 dark:text-slate-400">Active SP Δ</dt>
-                    <dd className="font-mono text-slate-800 dark:text-slate-200">
-                      {stackFrame.stackPointerReg.toUpperCase()}{' '}
-                      {formatSignedHexOffset(
-                        stackFrame.instructionStates[selectedInstruction.va].spDelta
-                      )}{' '}
-                      ·{' '}
-                      <span className="font-sans capitalize">
-                        {stackFrame.instructionStates[selectedInstruction.va].phase}
-                      </span>
-                    </dd>
-                  </>
-                )}
-            </dl>
-
-            <button
-              type="button"
-              onClick={onToggleStackOverlay}
-              aria-expanded={stackOverlayOpen}
-              className="w-full px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131b28] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1a2436] transition-colors whitespace-nowrap"
+        {/* CPU Flags Strip (clean unboxed metadata) */}
+        <div className="flex flex-wrap items-center justify-between border-t border-[var(--ds-border)] bg-[var(--ds-bg1)] px-2.5 py-1.5 font-mono text-[11px] tabular-nums">
+          {flags.map(([flag, set]) => (
+            <span
+              key={flag}
+              className={set ? 'font-semibold text-[var(--ds-good)]' : 'text-[var(--ds-faint)]'}
             >
-              {stackOverlayOpen
-                ? 'Hide Stack Frame Overlay'
-                : 'Inspect Stack Frame Overlay'}
-            </button>
-          </div>
-        )}
+              {flag}={set ? 1 : 0}
+            </span>
+          ))}
+        </div>
       </section>
 
-      {/* Control-Flow String Context */}
-      <section
-        data-testid="inspector-flow-strings"
-        className="p-4 space-y-2.5"
-      >
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-            Control-Flow String Context
-          </h2>
-          {flowStrings.length > 0 && (
-            <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-              {flowStrings.length} resolved
+      {/* 2. Selected Instruction & Patch Actions */}
+      <section className="border-b border-[var(--ds-border)]">
+        <div className="flex items-center justify-between border-b border-[var(--ds-border)] bg-[var(--ds-header)] px-2.5 py-1.5">
+          <span className="text-xs font-semibold text-[var(--ds-text)]">Selected Instruction</span>
+          {selectedInstruction && (
+            <span className="font-mono text-[10px] text-[var(--ds-accent)] tabular-nums">
+              0x{selectedInstruction.va.toString(16)} (+0x{selectedInstruction.fileOffset.toString(16)})
             </span>
           )}
         </div>
 
-        {flowStrings.length === 0 ? (
-          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Direct literals, pointer slots, propagated call arguments, and branch-target string previews appear here while tracing control flow.
-          </p>
-        ) : (
-          <div className="space-y-2.5">
-            {flowStrings.map((clue, idx) => (
-              <div
-                key={`${clue.role}-${clue.stringVa}-${clue.sourceVa}-${idx}`}
-                className="space-y-1 text-xs pb-2 border-b border-slate-200/70 dark:border-slate-800/70 last:border-b-0 last:pb-0"
-              >
-                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                  <span className="font-medium text-slate-700 dark:text-slate-300">
-                    {formatStringRoleLabel(clue.role, clue.slotLabel)}
-                  </span>
-                  <span>{clue.encoding.toUpperCase()}</span>
-                </div>
-                <div className="font-mono text-[11.5px] text-emerald-700 dark:text-emerald-400 break-words leading-snug">
-                  &ldquo;{clue.text}&rdquo;
-                </div>
-                <div className="flex items-center gap-3 text-[11px] tabular-nums pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => onJumpToVa(clue.stringVa)}
-                    className="font-mono text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
-                  >
-                    Data {formatHexVa(clue.stringVa)}
-                  </button>
-                  {selectedInstruction && clue.sourceVa !== selectedInstruction.va && (
-                    <>
-                      <span aria-hidden="true" className="text-slate-400">·</span>
-                      <button
-                        type="button"
-                        onClick={() => onJumpToVa(clue.sourceVa)}
-                        className="font-mono text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap"
-                      >
-                        From {formatHexVa(clue.sourceVa)}
-                      </button>
-                    </>
-                  )}
-                </div>
+        {selectedInstruction ? (
+          <div className="space-y-2 bg-[var(--ds-code)] p-2.5 text-xs">
+            <div className="rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg1)] p-2 font-mono">
+              <div className="text-[11px] font-semibold text-[var(--ds-text)]">
+                {selectedInstruction.mnemonic}{' '}
+                <span className="font-normal text-[var(--ds-muted)]">
+                  {selectedInstruction.operands}
+                </span>
               </div>
-            ))}
+              <div className="mt-1 text-[10px] text-[var(--ds-faint)] tabular-nums">
+                Bytes ({selectedInstruction.size} B): {selectedInstruction.bytesHex}
+              </div>
+              {selectedInstruction.symbolComment && (
+                <div className="mt-1 text-[10px] text-[var(--ds-call)]">
+                  Target: {selectedInstruction.symbolComment}
+                </div>
+              )}
+              {selectedInstruction.stringPreview && (
+                <div className="mt-1 break-all text-[10px] text-[var(--ds-str)]">
+                  String: {selectedInstruction.stringPreview}
+                </div>
+              )}
+              {selectedInstruction.calleePreview && (
+                <div className="mt-0.5 break-all text-[10px] text-[var(--ds-warn)]">
+                  Preview: {selectedInstruction.calleePreview}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => onToggleBreakpoint(selectedInstruction.va)}
+                className="inline-flex items-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium text-[var(--ds-text)] hover:border-[var(--ds-bad)]"
+              >
+                <Crosshair className="h-3 w-3 text-[var(--ds-bad)]" />
+                <span>Toggle BP</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onApplyNopPatch(selectedInstruction)}
+                className="inline-flex items-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium text-[var(--ds-text)] hover:border-[var(--ds-warn)]"
+              >
+                <Wrench className="h-3 w-3 text-[var(--ds-warn)]" />
+                <span>NOP ({selectedInstruction.size}B)</span>
+              </button>
+
+              {canInvertBranch && (
+                <button
+                  type="button"
+                  onClick={() => onInvertBranchPatch(selectedInstruction)}
+                  className="inline-flex items-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                >
+                  <span>Invert Jcc</span>
+                </button>
+              )}
+
+              {selectedInstruction.patched && (
+                <button
+                  type="button"
+                  onClick={() => onRevertPatch(selectedInstruction.va)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-bad)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium whitespace-nowrap text-[var(--ds-bad)] hover:bg-[var(--ds-bg3)]"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Revert</span>
+                </button>
+              )}
+
+              {onEmulateAtVa && (
+                <button
+                  type="button"
+                  onClick={() => onEmulateAtVa(selectedInstruction.va)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                >
+                  <Play className="h-3 w-3 text-[var(--ds-call)]" />
+                  <span>Emulate VA</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="p-2.5 text-xs text-[var(--ds-muted)]">
+            Select any assembly row to inspect bytes, symbols, and patch controls.
           </div>
         )}
       </section>
 
-      {/* Off-Thread Copy-on-Write Byte Patching & Hardened patch.cmd Export */}
-      <section className="p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-            Copy-on-Write Patch
-          </h2>
-          {activePatchCount > 0 && (
-            <button
-              type="button"
-              onClick={onRestorePatches}
-              className="text-[11px] font-medium text-amber-700 dark:text-amber-400 hover:underline whitespace-nowrap shrink-0"
-            >
-              Restore ({activePatchCount} B)
-            </button>
-          )}
+      {/* 3. Active Breakpoints List */}
+      <section className="border-b border-[var(--ds-border)]">
+        <div className="flex items-center justify-between border-b border-[var(--ds-border)] bg-[var(--ds-header)] px-2.5 py-1.5">
+          <span className="text-xs font-semibold text-[var(--ds-text)]">Breakpoints</span>
+          <span className="font-mono text-[10px] text-[var(--ds-muted)] tabular-nums">
+            {breakpoints.length}
+          </span>
         </div>
 
-        {selectedInstruction ? (
-          <form onSubmit={handleApplyHexPatch} className="space-y-2.5">
-            <label className="block">
-              <span className="sr-only">Hex patch bytes</span>
-              <input
-                type="text"
-                value={hexDraft}
-                onChange={(e) => setHexDraft(e.target.value)}
-                placeholder="90 90 90"
-                className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md bg-white dark:bg-[#090c12] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 focus:outline-none focus:border-sky-500"
-              />
-            </label>
-            {patchError && (
-              <p className="text-[11px] text-rose-600 dark:text-rose-400">
-                {patchError}
-              </p>
-            )}
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="submit"
-                className="px-3 py-1.5 text-xs font-medium rounded-md bg-slate-900 dark:bg-sky-600 text-white hover:bg-slate-800 dark:hover:bg-sky-500 transition-colors whitespace-nowrap shrink-0"
-              >
-                Apply Bytes
-              </button>
-              <button
-                type="button"
-                onClick={handleNopInstruction}
-                className="px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131b28] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1a2436] transition-colors whitespace-nowrap shrink-0"
-              >
-                Fill NOPs ({selectedInstruction.length} B)
-              </button>
+        <div className="divide-y divide-[var(--ds-border)]/40 bg-[var(--ds-code)]">
+          {breakpoints.length === 0 ? (
+            <div className="px-2.5 py-2 text-xs text-[var(--ds-muted)]">
+              Click the BP column on any instruction to set software or conditional breakpoints.
             </div>
-          </form>
-        ) : (
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Select an instruction to edit bytes in the worker image without blocking UI frames.
-          </p>
-        )}
-
-        <div className="pt-1">
-          <button
-            type="button"
-            disabled={activePatchCount === 0}
-            onClick={onExportPatchCmd}
-            className="w-full px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131b28] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1a2436] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
-          >
-            {activePatchCount > 0
-              ? `Export Patch .cmd (${activePatchCount} B)`
-              : 'Export Patch .cmd (apply patch first)'}
-          </button>
+          ) : (
+            breakpoints.map((bp) => (
+              <div
+                key={bp.va}
+                className="flex items-center justify-between gap-2 px-2.5 py-1.5 font-mono text-[11px] tabular-nums"
+              >
+                <button
+                  type="button"
+                  onClick={() => onJumpToVa(bp.va)}
+                  className="min-w-0 flex-1 truncate text-left text-[var(--ds-bad)] hover:underline"
+                >
+                  <span>0x{bp.va.toString(16)}</span>
+                  <span className="ml-1.5 text-[10px] text-[var(--ds-muted)]">
+                    [{bp.mode === 'hardware_dr0' ? 'DR0' : bp.mode === 'conditional' ? 'COND' : 'INT3'}]
+                  </span>
+                  {bp.condition && (
+                    <span className="ml-1 text-[10px] text-[var(--ds-warn)]">
+                      if ({bp.condition})
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onToggleBreakpoint(bp.va)}
+                  aria-label={`Remove breakpoint at 0x${bp.va.toString(16)}`}
+                  className="text-[var(--ds-muted)] hover:text-[var(--ds-bad)]"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
+            ))
+          )}
         </div>
       </section>
 
-      {/* Live Virtualization & Worker Budget */}
-      <section className="p-4 space-y-2.5">
-        <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-          Virtualization &amp; Worker Budget
-        </h2>
-        <dl className="grid grid-cols-[136px_1fr] gap-y-1.5 text-xs tabular-nums">
-          <dt className="text-slate-500 dark:text-slate-400">Virtual Rows</dt>
-          <dd className="text-right font-mono text-slate-900 dark:text-slate-100">
-            {telemetry.totalVirtualRows.toLocaleString()}
-          </dd>
+      {/* 4. Active Byte Patches List */}
+      <section className="flex-1">
+        <div className="flex items-center justify-between border-b border-[var(--ds-border)] bg-[var(--ds-header)] px-2.5 py-1.5">
+          <span className="text-xs font-semibold text-[var(--ds-text)]">Active Patches</span>
+          <span className="font-mono text-[10px] text-[var(--ds-warn)] tabular-nums">
+            {patches.length}
+          </span>
+        </div>
 
-          <dt className="text-slate-500 dark:text-slate-400">Mounted DOM Rows</dt>
-          <dd className="text-right font-mono text-emerald-700 dark:text-emerald-400 font-semibold">
-            {telemetry.renderedDomRows}
-          </dd>
-
-          <dt className="text-slate-500 dark:text-slate-400">LRU Decoded Cache</dt>
-          <dd className="text-right font-mono text-slate-800 dark:text-slate-200">
-            {telemetry.cachedPages} / {telemetry.maxCachedPages} ({retainedPageKb} KiB)
-          </dd>
-
-          <dt className="text-slate-500 dark:text-slate-400">Worker Image Buffer</dt>
-          <dd className="text-right font-mono text-slate-800 dark:text-slate-200">
-            {totalMb} MB
-          </dd>
-
-          <dt className="text-slate-500 dark:text-slate-400">Worker Parse Time</dt>
-          <dd className="text-right font-mono text-slate-800 dark:text-slate-200">
-            {telemetry.lastParseMs} ms
-          </dd>
-
-          <dt className="text-slate-500 dark:text-slate-400">Page Decode Time</dt>
-          <dd className="text-right font-mono text-slate-800 dark:text-slate-200">
-            {telemetry.lastPageDecodeMs} ms
-          </dd>
-        </dl>
+        <div className="divide-y divide-[var(--ds-border)]/40 bg-[var(--ds-code)]">
+          {patches.length === 0 ? (
+            <div className="px-2.5 py-2 text-xs text-[var(--ds-muted)]">
+              Pristine image (0 byte modifications). Apply NOP or Invert Jcc to generate verified patch bundles.
+            </div>
+          ) : (
+            patches.map((patch) => (
+              <div
+                key={patch.va}
+                className="flex items-center justify-between gap-2 px-2.5 py-1.5 font-mono text-[11px] tabular-nums"
+              >
+                <button
+                  type="button"
+                  onClick={() => onJumpToVa(patch.va)}
+                  className="min-w-0 flex-1 truncate text-left hover:underline"
+                >
+                  <div className="text-[var(--ds-warn)]">
+                    0x{patch.va.toString(16)}{' '}
+                    <span className="font-sans text-[10px] text-[var(--ds-text)]">
+                      {patch.description}
+                    </span>
+                  </div>
+                  <div className="truncate text-[10px] text-[var(--ds-muted)]">
+                    {patch.originalBytes.map((b) => b.toString(16).padStart(2, '0')).join(' ')} →{' '}
+                    <span className="text-[var(--ds-good)]">
+                      {patch.patchedBytes.map((b) => b.toString(16).padStart(2, '0')).join(' ')}
+                    </span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRevertPatch(patch.va)}
+                  aria-label={`Revert patch at 0x${patch.va.toString(16)}`}
+                  title="Restore pristine original bytes"
+                  className="rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] p-1 text-[var(--ds-muted)] hover:text-[var(--ds-bad)]"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
       </section>
     </aside>
   );

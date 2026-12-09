@@ -1,333 +1,285 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Search, X } from 'lucide-react';
-import {
-  BinaryDocument,
-  FeatureWorkspace,
-  Representation,
-  ThemeName,
-} from '../types';
-import { formatVa } from '../engine/x86Decoder';
-import type { NativeModalId } from './NativeDialogs';
+import { ArrowRight, Code2, Cpu, Download, KeyRound, PackageOpen, Play, Search, X } from 'lucide-react';
+import type { BinaryMetadataSnapshot, RepresentationTab } from '../types';
 
-export interface CommandPaletteItem {
-  id: string;
-  label: string;
-  group: string;
-  action: () => void;
+interface CommandPaletteModalProps {
+  isOpen: boolean;
+  meta: BinaryMetadataSnapshot | null;
+  onClose: () => void;
+  onSelectTab: (tab: RepresentationTab) => void;
+  onJumpToVa: (va: number) => void;
+  onStaticUnpack: () => void;
+  onOpenExportModal: () => void;
 }
 
-export interface CommandPaletteModalProps {
-  open: boolean;
-  initialQuery: string;
-  doc: BinaryDocument;
-  onClose: () => void;
-  onSelectFeature: (f: FeatureWorkspace) => void;
-  onSelectRepresentation: (r: Representation) => void;
-  onSelectDetailTab: (tab: string) => void;
-  onSelectTheme: (t: ThemeName) => void;
-  onOpenNativeModal: (m: NativeModalId) => void;
-  onNavigateVa: (va: bigint) => void;
-  onRunDebugCommand: (cmd: 'continue' | 'stepInto' | 'stepOver' | 'stepOut' | 'runToCursor' | 'trace') => void;
-  onUnpackDocument: () => void;
-  onExportBinary: () => void;
+interface PaletteActionItem {
+  id: string;
+  category: 'Workflow' | 'Function' | 'String' | 'Address';
+  title: string;
+  subtitle: string;
+  icon: React.ReactNode;
+  run: () => void;
 }
 
 export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
-  open,
-  initialQuery,
-  doc,
+  isOpen,
+  meta,
   onClose,
-  onSelectFeature,
-  onSelectRepresentation,
-  onSelectDetailTab,
-  onSelectTheme,
-  onOpenNativeModal,
-  onNavigateVa,
-  onRunDebugCommand,
-  onUnpackDocument,
-  onExportBinary,
+  onSelectTab,
+  onJumpToVa,
+  onStaticUnpack,
+  onOpenExportModal,
 }) => {
-  const [query, setQuery] = useState(initialQuery);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (open) {
-      setQuery(initialQuery);
-      setTimeout(() => inputRef.current?.focus(), 10);
-    }
-  }, [open, initialQuery]);
+    if (!isOpen) return;
+    setQuery('');
+    setActiveIndex(0);
+    const id = window.setTimeout(() => inputRef.current?.focus(), 10);
+    return () => window.clearTimeout(id);
+  }, [isOpen]);
 
-  const items = useMemo<CommandPaletteItem[]>(() => {
-    const list: CommandPaletteItem[] = [];
+  const items: PaletteActionItem[] = useMemo(() => {
+    if (!isOpen) return [];
+    const q = query.trim().toLowerCase();
+    const list: PaletteActionItem[] = [];
 
-    if (doc.packer.canStaticUnpack) {
+    // Direct hex VA jump if query looks like an address
+    const cleanedHex = q.replace(/^0x/, '');
+    if (cleanedHex.length >= 3 && /^[0-9a-f]+$/.test(cleanedHex)) {
+      const parsedVa = Number.parseInt(cleanedHex, 16);
       list.push({
-        id: 'cmd-unpack',
-        label: doc.repackProvenance
-          ? `Re-Unpack with Context (${doc.name})`
-          : `Unpack & Recover Context (${doc.name})`,
-        group: 'Unpacker',
-        action: () => onUnpackDocument(),
+        id: `jump-va-${parsedVa}`,
+        category: 'Address',
+        title: `Jump to Virtual Address 0x${parsedVa.toString(16)}`,
+        subtitle: 'Open Disassembly at exact address',
+        icon: <ArrowRight className="h-4 w-4 text-[var(--ds-accent)]" />,
+        run: () => {
+          onSelectTab('assembly');
+          onJumpToVa(parsedVa);
+          onClose();
+        },
       });
     }
 
-    list.push(
+    const workflowActions: PaletteActionItem[] = [];
+    if (meta?.packer.canStaticUnpack) {
+      workflowActions.push({
+        id: 'wf-unpack',
+        category: 'Workflow',
+        title: 'Unpack UPX1 Executable Stream',
+        subtitle: 'Recover original entry point (OEP), imports, strings, and startup gates',
+        icon: <PackageOpen className="h-4 w-4 text-[var(--ds-warn)]" />,
+        run: () => {
+          onStaticUnpack();
+          onClose();
+        },
+      });
+    }
+
+    workflowActions.push(
       {
-        id: 'dlg-repack',
-        label:
-          doc.packer.verdict === 'Packed'
-            ? `Post-Repack Smoke Test Runner (${doc.name})`
-            : `Repack & Continue Testing... (Ctrl+Shift+R)`,
-        group: 'Repacker',
-        action: () => onOpenNativeModal('repackBinary'),
+        id: 'wf-triage',
+        category: 'Workflow',
+        title: 'Open Triage & Startup Prerequisites',
+        subtitle: 'Patch gates using discovered valid examples and validate startup rules',
+        icon: <KeyRound className="h-4 w-4 text-[var(--ds-accent)]" />,
+        run: () => {
+          onSelectTab('prerequisites');
+          onClose();
+        },
       },
       {
-        id: 'dlg-hide',
-        label: 'Hide Debugger / Anti-Anti-Debug Policy...',
-        group: 'Native Dialog',
-        action: () => onOpenNativeModal('hideDebugger'),
+        id: 'wf-decompiler',
+        category: 'Workflow',
+        title: 'Open SSA Micro-IR & Python 3 Decompiler',
+        subtitle: 'Inspect lifted SSA IR basic blocks alongside structured Python 3 pseudocode',
+        icon: <Code2 className="h-4 w-4 text-[var(--ds-good)]" />,
+        run: () => {
+          onSelectTab('pseudocode');
+          onClose();
+        },
       },
       {
-        id: 'dlg-unpack',
-        label: 'Static Packed-PE Recovery...',
-        group: 'Native Dialog',
-        action: () => onOpenNativeModal('staticUnpack'),
+        id: 'wf-emulator',
+        category: 'Workflow',
+        title: 'Open Sandboxed Snippet Emulator',
+        subtitle: 'Emulate x86/x64 functions with scratch-heap strings and active byte patches',
+        icon: <Play className="h-4 w-4 text-[var(--ds-call)]" />,
+        run: () => {
+          onSelectTab('emulator');
+          onClose();
+        },
       },
       {
-        id: 'dlg-dump',
-        label: 'Passive Process Dump...',
-        group: 'Native Dialog',
-        action: () => onOpenNativeModal('passiveDump'),
+        id: 'wf-disasm',
+        category: 'Workflow',
+        title: 'Open Disassembly Listing',
+        subtitle: 'Virtualized instruction listing, stack frame layout, and branch patching',
+        icon: <Cpu className="h-4 w-4 text-[var(--ds-accent)]" />,
+        run: () => {
+          onSelectTab('assembly');
+          onClose();
+        },
       },
       {
-        id: 'dlg-openapp',
-        label: 'Open Installed / Running App (Ctrl+Shift+O)',
-        group: 'Native Dialog',
-        action: () => onOpenNativeModal('openApp'),
-      },
-      {
-        id: 'dlg-sym',
-        label: 'Symbol Settings...',
-        group: 'Native Dialog',
-        action: () => onOpenNativeModal('symbolSettings'),
+        id: 'wf-export',
+        category: 'Workflow',
+        title: 'Export & Test Patched .cmd Bundle',
+        subtitle: 'Generate unpacked-aware patch.cmd script and test execution against unpacked targets',
+        icon: <Download className="h-4 w-4 text-[var(--ds-accent)]" />,
+        run: () => {
+          onOpenExportModal();
+          onClose();
+        },
       }
     );
 
-    for (const req of doc.startupRequirements) {
-      list.push({
-        id: `req-${req.id}`,
-        label: `Prerequisite: ${req.label} (${req.expectedFormat})`,
-        group: 'Startup Requirement',
-        action: () => {
-          onSelectFeature(FeatureWorkspace.BinaryView);
-          onSelectRepresentation(Representation.Prerequisites);
-        },
-      });
+    for (const wf of workflowActions) {
+      if (!q || wf.title.toLowerCase().includes(q) || wf.subtitle.toLowerCase().includes(q)) {
+        list.push(wf);
+      }
     }
 
-    for (const fw of Object.values(FeatureWorkspace)) {
-      list.push({
-        id: `fw-${fw}`,
-        label: fw,
-        group: 'Top-Level Tab',
-        action: () => onSelectFeature(fw),
-      });
-    }
+    if (meta) {
+      let fnMatches = 0;
+      for (const fn of meta.functions) {
+        if (fnMatches >= 16) break;
+        const hex = `0x${fn.va.toString(16)}`;
+        if (!q || fn.name.toLowerCase().includes(q) || hex.includes(q)) {
+          fnMatches++;
+          list.push({
+            id: `fn-${fn.va}`,
+            category: 'Function',
+            title: fn.name,
+            subtitle: `${hex} · ${fn.size} B · ${fn.origin}`,
+            icon: <Code2 className="h-4 w-4 text-[var(--ds-call)]" />,
+            run: () => {
+              onJumpToVa(fn.va);
+              onClose();
+            },
+          });
+        }
+      }
 
-    for (const rp of Object.values(Representation)) {
-      list.push({
-        id: `rp-${rp}`,
-        label: rp,
-        group: 'Binary View Tab',
-        action: () => {
-          onSelectFeature(FeatureWorkspace.BinaryView);
-          onSelectRepresentation(rp);
-        },
-      });
-    }
-
-    for (const th of Object.values(ThemeName)) {
-      list.push({
-        id: `th-${th}`,
-        label: `Theme: ${th}`,
-        group: 'Palette (Theme.cpp)',
-        action: () => onSelectTheme(th),
-      });
-    }
-
-    const drawerTools = [
-      'Breakpoints',
-      'Registers',
-      'Watch',
-      'Threads',
-      'Call Stack',
-      'Patches',
-      'Imports',
-      'Notes',
-      'Hotkeys',
-      'Triage',
-      'Xrefs',
-      'Modules',
-      'Debug Output',
-      'Address Inspector',
-      'Algorithms',
-    ];
-    for (const dt of drawerTools) {
-      list.push({
-        id: `dt-${dt}`,
-        label: `Drawer: ${dt}`,
-        group: 'Bottom Tool Drawer',
-        action: () => {
-          onSelectFeature(FeatureWorkspace.BinaryView);
-          onSelectDetailTab(dt);
-        },
-      });
-    }
-
-    list.push(
-      { id: 'cmd-cont', label: 'Continue / Pause (F5)', group: 'Debug', action: () => onRunDebugCommand('continue') },
-      { id: 'cmd-in', label: 'Step Into (F11)', group: 'Debug', action: () => onRunDebugCommand('stepInto') },
-      { id: 'cmd-over', label: 'Step Over (F10)', group: 'Debug', action: () => onRunDebugCommand('stepOver') },
-      { id: 'cmd-out', label: 'Step Out (Shift+F11)', group: 'Debug', action: () => onRunDebugCommand('stepOut') },
-      { id: 'cmd-rtc', label: 'Run to Cursor (Ctrl+F9)', group: 'Debug', action: () => onRunDebugCommand('runToCursor') },
-      { id: 'cmd-trace', label: 'Toggle Trace Coverage', group: 'Debug', action: () => onRunDebugCommand('trace') },
-      { id: 'cmd-save', label: 'Save Patched Binary As...', group: 'File', action: () => onExportBinary() }
-    );
-
-    for (const fn of doc.functions) {
-      list.push({
-        id: `fn-${fn.va.toString()}`,
-        label: `${fn.defaultName} (0x${formatVa(fn.va, doc.arch)})`,
-        group: 'Function',
-        action: () => {
-          onSelectFeature(FeatureWorkspace.BinaryView);
-          onNavigateVa(fn.va);
-        },
-      });
-    }
-
-    for (const str of doc.strings.slice(0, 40)) {
-      list.push({
-        id: `str-${str.fileOffset}`,
-        label: `"${str.value}" (0x${formatVa(str.va, doc.arch)})`,
-        group: 'String',
-        action: () => {
-          onSelectFeature(FeatureWorkspace.BinaryView);
-          onNavigateVa(str.va);
-        },
-      });
+      if (q.length >= 2) {
+        let strMatches = 0;
+        for (const str of meta.strings) {
+          if (strMatches >= 12) break;
+          const hex = `0x${str.va.toString(16)}`;
+          if (str.value.toLowerCase().includes(q) || hex.includes(q)) {
+            strMatches++;
+            list.push({
+              id: `str-${str.va}-${strMatches}`,
+              category: 'String',
+              title: `"${str.value}"`,
+              subtitle: `${hex} · ${str.section}`,
+              icon: <Search className="h-4 w-4 text-[var(--ds-str)]" />,
+              run: () => {
+                onJumpToVa(str.va);
+                onClose();
+              },
+            });
+          }
+        }
+      }
     }
 
     return list;
-  }, [
-    doc,
-    onSelectFeature,
-    onSelectRepresentation,
-    onSelectDetailTab,
-    onSelectTheme,
-    onOpenNativeModal,
-    onNavigateVa,
-    onRunDebugCommand,
-    onUnpackDocument,
-    onExportBinary,
-  ]);
+  }, [isOpen, query, meta, onSelectTab, onJumpToVa, onClose, onStaticUnpack, onOpenExportModal]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return items.slice(0, 48);
-
-    const directHex = q.replace(/^0x/, '');
-    const hexJump: CommandPaletteItem[] = [];
-    if (/^[0-9a-f]{4,16}$/.test(directHex)) {
-      const targetVa = BigInt('0x' + directHex);
-      hexJump.push({
-        id: `goto-${directHex}`,
-        label: `Go to address 0x${targetVa.toString(16).toUpperCase()}`,
-        group: 'Direct VA',
-        action: () => {
-          onSelectFeature(FeatureWorkspace.BinaryView);
-          onNavigateVa(targetVa);
-        },
-      });
-    }
-
-    return [
-      ...hexJump,
-      ...items.filter(
-        (it) => it.label.toLowerCase().includes(q) || it.group.toLowerCase().includes(q)
-      ),
-    ];
-  }, [items, query, onNavigateVa, onSelectFeature]);
-
-  if (!open) return null;
+  if (!isOpen) return null;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Search commands, symbols, themes, and addresses"
+      aria-label="Workbench Command Palette"
       onClick={onClose}
-      className="fixed inset-0 z-50 bg-black/60 flex items-start justify-center pt-16 px-4"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 p-4 pt-16"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-[660px] max-w-full ds-popup rounded-[6px] overflow-hidden text-[var(--ds-text)]"
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            onClose();
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setActiveIndex((i) => (items.length > 0 ? (i + 1) % items.length : 0));
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setActiveIndex((i) => (items.length > 0 ? (i - 1 + items.length) % items.length : 0));
+          } else if (e.key === 'Enter' && items[activeIndex]) {
+            e.preventDefault();
+            items[activeIndex].run();
+          }
+        }}
+        className="flex max-h-[72vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-[var(--ds-border)] bg-[var(--ds-panel)] shadow-2xl"
       >
-        <div className="p-3 ds-chrome border-b flex items-center gap-2.5">
-          <Search className="w-4 h-4 text-[var(--ds-link)] shrink-0" />
+        <div className="flex items-center gap-2.5 border-b border-[var(--ds-border)] bg-[var(--ds-header)] px-4 py-3">
+          <Search className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
           <input
             ref={inputRef}
+            type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') onClose();
-              if (e.key === 'Enter' && filtered[0]) {
-                filtered[0].action();
-                onClose();
-              }
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIndex(0);
             }}
-            placeholder="Search commands, 10 themes, unpack, login_name, login_date, functions, or 0xVA..."
-            className="flex-1 bg-transparent border-0 outline-none text-[13px] text-[var(--ds-text)] min-w-0"
+            aria-label="Search commands, functions, strings, or virtual addresses"
+            placeholder="Jump to function, string, hex VA (0x140001000), or run workflow command..."
+            className="min-w-0 flex-1 bg-transparent text-sm text-[var(--ds-text)] placeholder:text-[var(--ds-faint)] focus:outline-none"
           />
           <button
             type="button"
             onClick={onClose}
             aria-label="Close command palette"
-            className="w-6 h-6 rounded-[3px] grid place-items-center text-[var(--ds-secondary)] hover:bg-[var(--ds-bg2)]"
+            className="rounded p-1 text-[var(--ds-muted)] hover:text-[var(--ds-text)]"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="max-h-[52vh] overflow-y-auto p-1.5">
-          {filtered.length === 0 ? (
-            <div className="p-3 text-[12px] text-[var(--ds-secondary)]">
-              No matching commands, themes, symbols, or hex addresses.
+        <div className="min-h-0 flex-1 divide-y divide-[var(--ds-border)]/40 overflow-y-auto bg-[var(--ds-code)]">
+          {items.length === 0 ? (
+            <div className="p-6 text-center text-xs text-[var(--ds-muted)]">
+              No matching commands, functions, or strings found for &quot;{query}&quot;.
             </div>
           ) : (
-            filtered.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  item.action();
-                  onClose();
-                }}
-                className="w-full px-2.5 py-1.5 rounded-[4px] flex items-center gap-2.5 text-left text-[12px] hover:bg-[var(--ds-bg2)]"
-              >
-                <ArrowRight className="w-3.5 h-3.5 text-[var(--ds-faint)] shrink-0" />
-                <span className="truncate font-medium">{item.label}</span>
-                <span className="ml-auto text-[10.5px] font-mono-code text-[var(--ds-secondary)] shrink-0">
-                  {item.group}
-                </span>
-              </button>
-            ))
+            items.map((item, idx) => {
+              const selected = idx === activeIndex;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={item.run}
+                  className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors ${
+                    selected ? 'bg-[var(--ds-selection)]' : 'hover:bg-[var(--ds-bg1)]'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="shrink-0">{item.icon}</span>
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-medium text-[var(--ds-text)]">
+                        {item.title}
+                      </div>
+                      <div className="truncate font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
+                        {item.subtitle}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-[11px] text-[var(--ds-muted)]">
+                    {item.category}
+                  </span>
+                </button>
+              );
+            })
           )}
-        </div>
-
-        <div className="px-3 py-1.5 ds-chrome border-t text-[11px] text-[var(--ds-secondary)] flex items-center justify-between">
-          <span>10 workspaces · 10 Dear ImGui themes · native dialogs · symbols</span>
-          <span className="font-mono-code">Enter select · Esc close</span>
         </div>
       </div>
     </div>

@@ -123,6 +123,15 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
     if (validPe) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Repack & Continue Testing...")) ctx.requestedRepackPopup = true;
+        if (!ctx.staticProject().patches.empty()) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Export Patch Launcher (.cmd)..."))
+                ctx.requestedSavePatchLauncher = true;
+        }
+    }
+    if (!prereqPatchStatus_.empty()) {
+        ImGui::TextColored(prereqPatchStatusOk_ ? theme::col::good() : theme::col::warn(),
+                           "%s", prereqPatchStatus_.c_str());
     }
     ImGui::Separator();
 
@@ -184,6 +193,44 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
         ImGui::EndChild();
     }
 
+    auto candidateForRequirement = [&](const StartupRequirement& r) -> std::string {
+        switch (r.kind) {
+        case StartupReqKind::LoginName:
+            return prereqLoginName_[0] ? std::string(prereqLoginName_) : r.validExample;
+        case StartupReqKind::LoginDate:
+            return prereqLoginDate_[0] ? std::string(prereqLoginDate_) : r.validExample;
+        case StartupReqKind::LicenseKey:
+            return prereqLicenseKey_[0] ? std::string(prereqLicenseKey_) : r.validExample;
+        case StartupReqKind::CommandLineArg:
+            return prereqCmdArgs_[0] ? std::string(prereqCmdArgs_) : r.validExample;
+        default:
+            return r.validExample;
+        }
+    };
+
+    auto applyRequirementPlan = [&](const StartupRequirement& r, bool preferLiteral) {
+        const std::string candVal = candidateForRequirement(r);
+        const StartupRequirementPatchPlan plan = BuildStartupRequirementPatchPlan(
+            bin, ctx.staticDisassembler(), r, candVal, preferLiteral);
+        if (!plan.ok) {
+            prereqPatchStatusOk_ = false;
+            prereqPatchStatus_ = plan.error;
+            return;
+        }
+        if (applyPatchBytes(ctx, PatchTarget{ImageVA{plan.targetVA}}, plan.patchedBytes,
+                            static_cast<uint32_t>(plan.origBytes.size()), false)) {
+            prereqPatchStatusOk_ = true;
+            prereqPatchStatus_ = plan.summary;
+            prereqOwner_ = {};
+            prereqValidationDirty_ = true;
+            prereqSmoke_ = {};
+        } else {
+            prereqPatchStatusOk_ = false;
+            prereqPatchStatus_ = "Failed to commit FILE patch at 0x" +
+                ([](uint64_t v) { char b[32]; std::snprintf(b, sizeof(b), "%llX", static_cast<unsigned long long>(v)); return std::string(b); })(plan.targetVA) + ".";
+        }
+    };
+
     // 1. Discovered Startup Requirements table
     ImGui::SeparatorText("Discovered Startup Prerequisites");
     if (report.requirements.empty()) {
@@ -194,9 +241,9 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
         ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 118.0f * scale);
         ImGui::TableSetupColumn("Requirement & ABI", ImGuiTableColumnFlags_WidthStretch, 1.8f);
         ImGui::TableSetupColumn("Expected Format", ImGuiTableColumnFlags_WidthStretch, 1.2f);
-        ImGui::TableSetupColumn("Valid Example", ImGuiTableColumnFlags_WidthFixed, 145.0f * scale);
-        ImGui::TableSetupColumn("Gate State", ImGuiTableColumnFlags_WidthFixed, 125.0f * scale);
-        ImGui::TableSetupColumn("Navigate", ImGuiTableColumnFlags_WidthFixed, 120.0f * scale);
+        ImGui::TableSetupColumn("Valid Example & Patch", ImGuiTableColumnFlags_WidthFixed, 180.0f * scale);
+        ImGui::TableSetupColumn("Gate State", ImGuiTableColumnFlags_WidthFixed, 130.0f * scale);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 165.0f * scale);
         ImGui::TableHeadersRow();
 
         for (size_t i = 0; i < report.requirements.size(); ++i) {
@@ -243,6 +290,15 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                         prereqValidationDirty_ = true;
                     }
                 }
+                if (!bin.isMappedImage() && r.kind != StartupReqKind::PackedHidden) {
+                    if (r.kind == StartupReqKind::LoginName || r.kind == StartupReqKind::LoginDate ||
+                        r.kind == StartupReqKind::LicenseKey || r.kind == StartupReqKind::CommandLineArg) {
+                        ImGui::SameLine();
+                    }
+                    if (ImGui::SmallButton("Patch Example")) {
+                        applyRequirementPlan(r, true);
+                    }
+                }
             } else {
                 ImGui::TextDisabled("-");
             }
@@ -268,6 +324,12 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     prerequisitesOpen_ = false;
                     mainView_ = 0;
                     navigateTo(ImageVA{r.gateVA});
+                }
+                if (!bin.isMappedImage() && r.gateMode == StartupGateMode::Enforced) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Bypass")) {
+                        applyRequirementPlan(r, false);
+                    }
                 }
             }
             ImGui::PopID();
@@ -405,6 +467,68 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                            "%s", prereqSmoke_.headline.c_str());
         for (const auto& step : prereqSmoke_.traceSteps)
             ImGui::TextDisabled("  %s", step.c_str());
+    }
+
+    // 4. Deterministic Sandboxed Snippet Emulator
+    if (ctx.staticDisassembler() && !report.packedHidden) {
+        ImGui::SeparatorText("Sandboxed Snippet Emulator (x86/x64)");
+        uint64_t emuStartVA = bin.hasEntryPoint() ? bin.entryPointVA() : 0;
+        for (const auto& r : report.requirements) {
+            if (r.hasCheckVA && r.kind != StartupReqKind::ConfigFile &&
+                r.kind != StartupReqKind::RegistryState && r.kind != StartupReqKind::NetworkEndpoint) {
+                emuStartVA = r.checkVA;
+                break;
+            }
+        }
+        if (staticCursorValid_ && !cursorLive_) {
+            if (const Func* fn = funcContaining(staticCursorVA_))
+                emuStartVA = fn->address;
+        }
+        ImGui::SetNextItemWidth(100.0f * scale);
+        ImGui::InputInt("Max Steps##pr_emu_steps", &prereqSnippetMaxSteps_, 16, 64);
+        prereqSnippetMaxSteps_ = std::clamp(prereqSnippetMaxSteps_, 8, 512);
+        ImGui::SameLine();
+        ImGui::Checkbox("Follow Internal Calls##pr_emu_calls", &prereqSnippetFollowCalls_);
+        ImGui::SameLine();
+        char emuBtn[64];
+        std::snprintf(emuBtn, sizeof(emuBtn), "Emulate Snippet @ 0x%llX",
+                      static_cast<unsigned long long>(emuStartVA));
+        if (emuStartVA != 0 && ImGui::SmallButton(emuBtn)) {
+            SnippetEmulatorRequest emuReq;
+            emuReq.startVA = emuStartVA;
+            emuReq.maxSteps = static_cast<uint32_t>(prereqSnippetMaxSteps_);
+            emuReq.followInternalCalls = prereqSnippetFollowCalls_;
+            const bool win64 = bin.is64Bit() &&
+                (bin.format() == BinFormat::PE32Plus || bin.format() == BinFormat::PE32);
+            if (prereqLoginName_[0])
+                emuReq.stringSeeds.push_back({ win64 ? "rcx" : "rdi", prereqLoginName_ });
+            if (prereqLoginDate_[0])
+                emuReq.stringSeeds.push_back({ win64 ? "rdx" : "rsi", prereqLoginDate_ });
+            if (prereqLicenseKey_[0])
+                emuReq.stringSeeds.push_back({ win64 ? "r8" : "rdx", prereqLicenseKey_ });
+            prereqSnippetResult_ = EmulateBinarySnippet(bin, ctx.staticDisassembler(), emuReq);
+        }
+        if (prereqSnippetResult_.ok) {
+            ui::PushMono();
+            ImGui::Text("Steps: %u | Stop: %s | Final RIP: 0x%llX | RAX: 0x%llX",
+                        prereqSnippetResult_.stepsExecuted,
+                        SnippetStopReasonName(prereqSnippetResult_.stopReason),
+                        static_cast<unsigned long long>(prereqSnippetResult_.finalVA),
+                        static_cast<unsigned long long>(prereqSnippetResult_.finalRegisters.rax));
+            ui::PopMono();
+            const size_t previewRows = std::min<size_t>(prereqSnippetResult_.trace.size(), 16u);
+            for (size_t s = 0; s < previewRows; ++s) {
+                const auto& tr = prereqSnippetResult_.trace[s];
+                ui::PushMono();
+                ImGui::TextDisabled("#%02u 0x%llX  %-30s  %s %s",
+                                    tr.step,
+                                    static_cast<unsigned long long>(tr.va),
+                                    tr.instructionText.c_str(),
+                                    tr.regDeltaSummary.c_str(),
+                                    tr.note.c_str());
+                ui::PopMono();
+            }
+        }
     }
 
     ImGui::PopTextWrapPos();

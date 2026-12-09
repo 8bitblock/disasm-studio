@@ -1,643 +1,726 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  computeVirtualScrollMetrics,
-  firstRowToScrollTop,
-  scrollTopToFirstRow,
-  type VisibleDisassemblyItem,
-} from '../engine/virtualTopology';
-import { formatHexVa } from '../engine/x86Decoder';
+  ArrowRight,
+  Compass,
+  CornerLeftDown,
+  CornerLeftUp,
+  Layers,
+  Map as MapIcon,
+  Play,
+  RotateCcw,
+} from 'lucide-react';
 import type {
-  DecodedInstructionRow,
-  FunctionBoundarySpan,
-  ParsedBinarySummary,
+  BinaryMetadataSnapshot,
+  BreakpointMode,
+  BreakpointRecord,
+  BytePatchRecord,
+  DecodedInstruction,
+  MinimapModel,
   RowDensity,
-  StackFrameAnalysisResult,
-  StackFrameSlot,
+  StackFrameAnalysis,
 } from '../types';
+import type { VirtualDisassemblyTopology, VirtualRowHit } from '../engine/virtualTopology';
 import { DisassemblyMinimapOverlay } from './DisassemblyMinimapOverlay';
 import { StackFrameOverlay } from './StackFrameOverlay';
 
-export interface VirtualizedDisassemblyViewProps {
-  summary: ParsedBinarySummary | null;
-  totalRows: number;
-  density: RowDensity;
-  firstVirtualRow: number;
-  onFirstVirtualRowChange: (nextFirstRow: number) => void;
-  querySlice: (
-    startRow: number,
-    count: number
-  ) => {
-    items: VisibleDisassemblyItem[];
-    missingPages: number[];
-  };
-  locateAddress: (va: number) => {
-    pageIndex: number;
-    virtualRow: number;
-    exact: boolean;
-  } | null;
-  getPageStartRow: (pageIndex: number) => number;
-  getPageWeight: (pageIndex: number) => number;
-  onRequestMissingPages: (pageIndices: number[]) => void;
-  selectedVa: number | null;
-  onSelectInstruction: (row: DecodedInstructionRow) => void;
-  onNavigateToVa: (targetVa: number) => void;
-  breakpoints: Set<number>;
-  onToggleBreakpoint: (va: number) => void;
-  onRenderedRowCountChange?: (count: number) => void;
+interface VirtualizedDisassemblyViewProps {
+  meta: BinaryMetadataSnapshot;
+  topology: VirtualDisassemblyTopology;
   topologyVersion: number;
-  stackFrame: StackFrameAnalysisResult | null;
-  stackOverlayOpen: boolean;
-  onToggleStackOverlay: () => void;
-  activeStackSlotId: string | null;
-  activeBoundaryKey: string | null;
-  onSelectStackSlot: (slot: StackFrameSlot | null) => void;
-  onSelectBoundary: (boundary: FunctionBoundarySpan | null) => void;
+  density: RowDensity;
+  selectedVa: number;
+  ripVa: number;
+  breakpoints: BreakpointRecord[];
+  patches: BytePatchRecord[];
+  minimapModel: MinimapModel;
+  stackFrameOpen: boolean;
+  stackFrameAnalysis: StackFrameAnalysis | null;
+  onToggleStackFrame: () => void;
+  onSelectInstruction: (va: number, insn?: DecodedInstruction) => void;
+  onJumpToVa: (va: number) => void;
+  onRequestPages: (pageIndices: number[]) => void;
+  onToggleBreakpoint: (va: number, mode?: BreakpointMode, condition?: string) => void;
+  onApplyNopPatch: (insn: DecodedInstruction) => void;
+  onInvertBranchPatch: (insn: DecodedInstruction) => void;
+  onRevertPatch: (va: number) => void;
+  onEmulateAtVa?: (va: number) => void;
+  scrollCommand: { row: number; token: number } | null;
 }
 
-const OVERSCAN_ROWS = 8;
+const ROW_HEIGHT_BY_DENSITY: Record<RowDensity, number> = {
+  compact: 22,
+  comfortable: 26,
+  spacious: 30,
+};
 
-export const VirtualizedDisassemblyView: React.FC<
-  VirtualizedDisassemblyViewProps
-> = ({
-  summary,
-  totalRows,
-  density,
-  firstVirtualRow,
-  onFirstVirtualRowChange,
-  querySlice,
-  locateAddress,
-  getPageStartRow,
-  getPageWeight,
-  onRequestMissingPages,
-  selectedVa,
-  onSelectInstruction,
-  onNavigateToVa,
-  breakpoints,
-  onToggleBreakpoint,
-  onRenderedRowCountChange,
+export const VirtualizedDisassemblyView: React.FC<VirtualizedDisassemblyViewProps> = ({
+  meta,
+  topology,
   topologyVersion,
-  stackFrame,
-  stackOverlayOpen,
-  onToggleStackOverlay,
-  activeStackSlotId,
-  activeBoundaryKey,
-  onSelectStackSlot,
-  onSelectBoundary,
+  density,
+  selectedVa,
+  ripVa,
+  breakpoints,
+  patches,
+  minimapModel,
+  stackFrameOpen,
+  stackFrameAnalysis,
+  onToggleStackFrame,
+  onSelectInstruction,
+  onJumpToVa,
+  onRequestPages,
+  onToggleBreakpoint,
+  onApplyNopPatch,
+  onInvertBranchPatch,
+  onRevertPatch,
+  onEmulateAtVa,
+  scrollCommand,
 }) => {
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const trackRef = useRef<HTMLDivElement | null>(null);
+  const rowHeightPx = ROW_HEIGHT_BY_DENSITY[density];
+  const [viewportHeightPx, setViewportHeightPx] = useState(540);
+  const [firstRow, setFirstRow] = useState(0);
+  const [showMinimap, setShowMinimap] = useState(true);
+  const [gotoInput, setGotoInput] = useState('');
+  const [gotoError, setGotoError] = useState<string | null>(null);
+  const [editingBpVa, setEditingBpVa] = useState<number | null>(null);
+  const [bpConditionDraft, setBpConditionDraft] = useState('');
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const spacerRef = useRef<HTMLDivElement | null>(null);
   const windowRef = useRef<HTMLDivElement | null>(null);
-  const syncingScrollRef = useRef(false);
-  const [viewportHeight, setViewportHeight] = useState(640);
-  const [mobileMinimapOpen, setMobileMinimapOpen] = useState(false);
+  const programmaticScrollRef = useRef(false);
 
-  const rowHeightPx = density === 'compact' ? 24 : 30;
-  const rowHeightClass = density === 'compact' ? 'h-6' : 'h-[30px]';
+  const visibleRows = Math.max(8, Math.ceil(viewportHeightPx / rowHeightPx) + 6);
+  const totalRows = Math.max(1, topology.totalRows);
+  const clampedFirstRow = Math.max(0, Math.min(Math.max(0, totalRows - 1), firstRow));
+  const scrollHeightPx = topology.getScrollContainerHeight(rowHeightPx, viewportHeightPx);
 
-  useEffect(() => {
-    const el = scrollRef.current;
+  const bpByVa = useMemo(() => {
+    const map = new Map<number, BreakpointRecord>();
+    for (const bp of breakpoints) map.set(bp.va, bp);
+    return map;
+  }, [breakpoints]);
+
+  // Measure viewport height
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
     if (!el) return;
-    const updateSize = () => {
-      const h = el.clientHeight;
-      if (h > 0) setViewportHeight(h);
+    const measure = () => {
+      if (el.clientHeight > 0) setViewportHeightPx(el.clientHeight);
     };
-    updateSize();
-    const ro = new ResizeObserver(updateSize);
+    measure();
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
-  const metrics = useMemo(
-    () => computeVirtualScrollMetrics(totalRows, rowHeightPx, viewportHeight),
-    [totalRows, rowHeightPx, viewportHeight]
-  );
-
-  // Sync external jumps (Go to VA, Function click, Minimap scrub, Back/Forward) to DOM scrollTop
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const desiredTop = firstRowToScrollTop(firstVirtualRow, metrics);
-    if (Math.abs(el.scrollTop - desiredTop) > 1.5) {
-      syncingScrollRef.current = true;
-      el.scrollTop = desiredTop;
+  // Apply external jump/scroll commands (`scrollCommand`)
+  useLayoutEffect(() => {
+    if (!scrollCommand) return;
+    const targetRow = Math.max(0, Math.min(Math.max(0, totalRows - 1), scrollCommand.row));
+    setFirstRow(targetRow);
+    const el = scrollContainerRef.current;
+    if (el) {
+      programmaticScrollRef.current = true;
+      el.scrollTop = topology.rowToScrollTop(targetRow, rowHeightPx, viewportHeightPx);
       requestAnimationFrame(() => {
-        syncingScrollRef.current = false;
+        programmaticScrollRef.current = false;
       });
     }
-  }, [firstVirtualRow, metrics]);
+  }, [scrollCommand, topology, totalRows, rowHeightPx, viewportHeightPx]);
 
-  const visibleRowsNoOverscan = Math.max(
-    1,
-    Math.ceil(viewportHeight / rowHeightPx)
-  );
-  const visibleCount = visibleRowsNoOverscan + OVERSCAN_ROWS * 2;
-  const sliceStartRow = Math.max(0, firstVirtualRow - OVERSCAN_ROWS);
-
-  const { items, missingPages } = useMemo(
-    () => querySlice(sliceStartRow, visibleCount),
-    // topologyVersion forces re-slice when worker pages arrive
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [querySlice, sliceStartRow, visibleCount, topologyVersion]
-  );
-
-  useEffect(() => {
-    if (missingPages.length > 0) {
-      onRequestMissingPages(missingPages);
+  // Locate windowed virtual rows and request any uncached 4 KiB CodePages from the worker
+  const windowedHits: VirtualRowHit[] = useMemo(() => {
+    void topologyVersion;
+    const hits: VirtualRowHit[] = [];
+    const endRow = Math.min(totalRows, clampedFirstRow + visibleRows);
+    for (let r = clampedFirstRow; r < endRow; r++) {
+      const hit = topology.locateRow(r);
+      if (hit) hits.push(hit);
     }
-  }, [missingPages, onRequestMissingPages]);
+    return hits;
+  }, [topology, topologyVersion, totalRows, clampedFirstRow, visibleRows]);
 
-  useEffect(() => {
-    onRenderedRowCountChange?.(items.length);
-  }, [items.length, onRenderedRowCountChange]);
-
-  const activeBoundaryVas = useMemo(() => {
-    if (!stackFrame || !activeBoundaryKey) return null;
-    if (activeBoundaryKey === 'prologue-0' && stackFrame.prologue) {
-      return new Set(stackFrame.prologue.instructionVas);
-    }
-    for (const epi of stackFrame.epilogues) {
-      if (`epilogue-${epi.index}` === activeBoundaryKey) {
-        return new Set(epi.instructionVas);
+  useLayoutEffect(() => {
+    const needed = new Set<number>();
+    for (const hit of windowedHits) {
+      if (!hit.instruction) {
+        needed.add(hit.pageIndex);
+        if (hit.pageIndex + 1 < topology.totalPages && !topology.getCachedPage(hit.pageIndex + 1)) {
+          needed.add(hit.pageIndex + 1);
+        }
       }
     }
-    return null;
-  }, [stackFrame, activeBoundaryKey]);
+    if (needed.size > 0) {
+      onRequestPages(Array.from(needed));
+    }
+  }, [windowedHits, topology, onRequestPages]);
+
+  // Sync virtual scroll container spacer height & window translateY imperatively (zero inline style attributes in JSX)
+  useLayoutEffect(() => {
+    if (spacerRef.current) {
+      spacerRef.current.style.height = `${scrollHeightPx}px`;
+    }
+    const el = scrollContainerRef.current;
+    if (windowRef.current && el) {
+      const naturalHeight = totalRows * rowHeightPx;
+      const offsetTop =
+        naturalHeight <= scrollHeightPx
+          ? clampedFirstRow * rowHeightPx
+          : el.scrollTop;
+      windowRef.current.style.transform = `translateY(${Math.max(0, offsetTop)}px)`;
+    }
+  }, [scrollHeightPx, clampedFirstRow, rowHeightPx, totalRows, topologyVersion]);
 
   const handleScroll = useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
-      if (syncingScrollRef.current) return;
       const top = e.currentTarget.scrollTop;
-      const { firstRow } = scrollTopToFirstRow(top, metrics);
-      if (firstRow !== firstVirtualRow) {
-        onFirstVirtualRowChange(firstRow);
-      }
-    },
-    [metrics, firstVirtualRow, onFirstVirtualRowChange]
-  );
-
-  // When scaleFactor > 1 (e.g. 32 MB / 64 MB unpacked binary with 8M-17M instructions),
-  // native pixel wheel delta would jump thousands of rows per notch. Intercept wheel
-  // to step smoothly by exact instruction rows while keeping scrollbar thumb 100% draggable!
-  const handleWheel = useCallback(
-    (e: React.WheelEvent<HTMLDivElement>) => {
-      if (metrics.scaleFactor <= 1.05) return;
-      e.preventDefault();
-      const rowDelta =
-        e.deltaMode === 1
-          ? Math.round(e.deltaY * 3)
-          : Math.round(e.deltaY / rowHeightPx) || (e.deltaY > 0 ? 1 : -1);
-      const maxFirst = Math.max(
-        0,
-        totalRows - Math.floor(viewportHeight / rowHeightPx)
-      );
-      const next = Math.max(0, Math.min(maxFirst, firstVirtualRow + rowDelta));
-      if (next !== firstVirtualRow) {
-        onFirstVirtualRowChange(next);
-      }
-    },
-    [
-      metrics.scaleFactor,
-      rowHeightPx,
-      totalRows,
-      viewportHeight,
-      firstVirtualRow,
-      onFirstVirtualRowChange,
-    ]
-  );
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLDivElement>) => {
-      const pageRows = Math.max(1, Math.floor(viewportHeight / rowHeightPx) - 2);
-      const maxFirst = Math.max(0, totalRows - pageRows);
-
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        onFirstVirtualRowChange(Math.min(maxFirst, firstVirtualRow + 1));
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        onFirstVirtualRowChange(Math.max(0, firstVirtualRow - 1));
-      } else if (e.key === 'PageDown') {
-        e.preventDefault();
-        onFirstVirtualRowChange(Math.min(maxFirst, firstVirtualRow + pageRows));
-      } else if (e.key === 'PageUp') {
-        e.preventDefault();
-        onFirstVirtualRowChange(Math.max(0, firstVirtualRow - pageRows));
-      } else if (e.key === 'Home') {
-        e.preventDefault();
-        onFirstVirtualRowChange(0);
-      } else if (e.key === 'End') {
-        e.preventDefault();
-        onFirstVirtualRowChange(maxFirst);
-      } else if (e.key === 'F2' && selectedVa !== null) {
-        e.preventDefault();
-        onToggleBreakpoint(selectedVa);
-      } else if (e.key === 'Enter' && selectedVa !== null) {
-        const hit = items.find((it) => it.instruction?.va === selectedVa);
-        if (hit?.instruction?.targetVa) {
-          e.preventDefault();
-          onNavigateToVa(hit.instruction.targetVa);
+      if (windowRef.current) {
+        const naturalHeight = totalRows * rowHeightPx;
+        if (naturalHeight > scrollHeightPx) {
+          windowRef.current.style.transform = `translateY(${Math.max(0, top)}px)`;
         }
       }
+      if (programmaticScrollRef.current) return;
+      const nextRow = topology.scrollTopToRow(top, rowHeightPx, viewportHeightPx);
+      setFirstRow(nextRow);
     },
-    [
-      viewportHeight,
-      rowHeightPx,
-      totalRows,
-      firstVirtualRow,
-      onFirstVirtualRowChange,
-      selectedVa,
-      items,
-      onNavigateToVa,
-      onToggleBreakpoint,
-    ]
+    [topology, rowHeightPx, viewportHeightPx, totalRows, scrollHeightPx]
   );
 
-  // Position the rendered window inside the virtual scroll track
-  const windowOffsetTopPx = useMemo(() => {
-    if (metrics.unscaledHeightPx <= metrics.scrollTrackHeightPx) {
-      return sliceStartRow * rowHeightPx;
-    }
-    const baseTop = firstRowToScrollTop(firstVirtualRow, metrics);
-    const overscanDeltaPx = (firstVirtualRow - sliceStartRow) * rowHeightPx;
-    return Math.max(0, baseTop - overscanDeltaPx);
-  }, [metrics, sliceStartRow, rowHeightPx, firstVirtualRow]);
+  const scrubToRow = useCallback(
+    (targetRow: number) => {
+      const clamped = Math.max(0, Math.min(Math.max(0, totalRows - 1), targetRow));
+      setFirstRow(clamped);
+      const el = scrollContainerRef.current;
+      if (el) {
+        programmaticScrollRef.current = true;
+        el.scrollTop = topology.rowToScrollTop(clamped, rowHeightPx, viewportHeightPx);
+        requestAnimationFrame(() => {
+          programmaticScrollRef.current = false;
+        });
+      }
+    },
+    [topology, totalRows, rowHeightPx, viewportHeightPx]
+  );
 
-  React.useLayoutEffect(() => {
-    if (trackRef.current) {
-      trackRef.current.style.height = `${Math.max(viewportHeight, metrics.scrollTrackHeightPx)}px`;
-    }
-    if (windowRef.current) {
-      windowRef.current.style.transform = `translate3d(0, ${windowOffsetTopPx}px, 0)`;
-    }
-  }, [viewportHeight, metrics.scrollTrackHeightPx, windowOffsetTopPx]);
+  const handleGotoSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = gotoInput.trim();
+    if (!raw) return;
 
-  const mnemonicColorClass = (row: DecodedInstructionRow): string => {
-    switch (row.flow) {
+    // Support hex VA (`0x140001000` or `140001000`), `entry`, or symbol name match
+    if (raw.toLowerCase() === 'entry' || raw.toLowerCase() === 'oep') {
+      setGotoError(null);
+      onJumpToVa(meta.entryPointVa);
+      return;
+    }
+
+    const byName = meta.functions.find(
+      (f) => f.name.toLowerCase() === raw.toLowerCase()
+    );
+    if (byName) {
+      setGotoError(null);
+      onJumpToVa(byName.va);
+      return;
+    }
+
+    const cleaned = raw.replace(/^0x/i, '');
+    if (/^[0-9a-fA-F]+$/.test(cleaned)) {
+      const parsedVa = parseInt(cleaned, 16);
+      setGotoError(null);
+      onJumpToVa(parsedVa);
+      return;
+    }
+
+    setGotoError(`Unrecognized VA or symbol "${raw}"`);
+  };
+
+  const renderMnemonicColor = (insn: DecodedInstruction): string => {
+    switch (insn.flow) {
       case 'call':
-        return 'text-sky-700 dark:text-sky-400 font-semibold';
-      case 'cond_jump':
-        return 'text-amber-700 dark:text-amber-300 font-semibold';
-      case 'jump':
-        return 'text-violet-700 dark:text-violet-400 font-semibold';
+        return 'text-[var(--ds-call)] font-semibold';
+      case 'jcc':
+        return 'text-[var(--ds-branch)] font-semibold';
+      case 'jmp':
+        return 'text-[var(--ds-jump)] font-semibold';
       case 'ret':
+        return 'text-[var(--ds-bad)] font-semibold';
       case 'trap':
-        return 'text-rose-700 dark:text-rose-400 font-semibold';
-      case 'syscall':
-        return 'text-emerald-700 dark:text-emerald-400 font-semibold';
+        return 'text-[var(--ds-faint)]';
       default:
-        return 'text-slate-900 dark:text-slate-100 font-medium';
+        return insn.mnemonic === 'nop'
+          ? 'text-[var(--ds-muted)]'
+          : 'text-[var(--ds-text)] font-medium';
     }
   };
 
-  const rowGridCols =
-    'grid grid-cols-[44px_118px_66px_minmax(0,1fr)] sm:grid-cols-[50px_128px_128px_72px_minmax(0,1fr)] lg:grid-cols-[48px_126px_126px_70px_minmax(135px,195px)_minmax(0,1fr)]';
-
   return (
-    <div className="flex h-full min-h-0 bg-white dark:bg-[#090c12] relative overflow-hidden">
-      {/* Left Main Listing Column */}
-      <div className="flex flex-col flex-1 min-w-0 min-h-0 h-full relative overflow-hidden">
-        {/* Column Header */}
-        <div
-          className={`${rowGridCols} gap-x-2 items-center px-3 h-8 text-[11px] font-medium text-slate-500 dark:text-slate-400 bg-slate-100/90 dark:bg-[#0c1017] border-b border-slate-200 dark:border-slate-800 select-none shrink-0`}
-          role="row"
+    <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--ds-code)]">
+      {/* Assembly Action & Go-to-VA Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ds-border)] bg-[var(--ds-header)] px-3 py-1.5 lg:flex-nowrap">
+        <form onSubmit={handleGotoSubmit} className="flex min-w-0 items-center gap-1.5">
+          <Compass className="h-3.5 w-3.5 shrink-0 text-[var(--ds-accent)]" />
+          <input
+            type="text"
+            value={gotoInput}
+            onChange={(e) => {
+              setGotoInput(e.target.value);
+              if (gotoError) setGotoError(null);
+            }}
+            aria-label="Go to virtual address or function symbol"
+            placeholder={`Go to VA (0x${meta.entryPointVa.toString(16)}) or symbol`}
+            className="w-36 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-0.5 font-mono text-xs text-[var(--ds-text)] placeholder:text-[var(--ds-faint)] focus:border-[var(--ds-accent)] focus:outline-none sm:w-44"
+          />
+          <button
+            type="submit"
+            className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-0.5 text-xs font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+          >
+            <span>Jump</span>
+            <ArrowRight className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onJumpToVa(meta.entryPointVa)}
+            className="shrink-0 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-0.5 font-mono text-[11px] whitespace-nowrap text-[var(--ds-good)] hover:border-[var(--ds-good)]"
+            title="Jump to image Entry Point (OEP)"
+          >
+            OEP 0x{meta.entryPointVa.toString(16)}
+          </button>
+          {gotoError && (
+            <span className="truncate text-[11px] text-[var(--ds-bad)]">{gotoError}</span>
+          )}
+        </form>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="hidden font-mono text-[11px] whitespace-nowrap text-[var(--ds-muted)] tabular-nums 2xl:inline">
+            {totalRows.toLocaleString()} rows · {topology.cachedPageCount}/{topology.maxCachedPages} pages
+          </span>
+
+          <button
+            type="button"
+            onClick={onToggleStackFrame}
+            aria-pressed={stackFrameOpen}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-sm border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${
+              stackFrameOpen
+                ? 'border-[var(--ds-accent)] bg-[var(--ds-selection)] text-[var(--ds-text)]'
+                : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+            <span>Stack Frame</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowMinimap((v) => !v)}
+            aria-pressed={showMinimap}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-sm border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${
+              showMinimap
+                ? 'border-[var(--ds-accent)] bg-[var(--ds-selection)] text-[var(--ds-text)]'
+                : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+            }`}
+          >
+            <MapIcon className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
+            <span>Minimap</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Collapsible RBP/RSP Stack Frame & Prologue/Epilogue Overlay */}
+      {stackFrameOpen && (
+        <StackFrameOverlay
+          analysis={stackFrameAnalysis}
+          selectedVa={selectedVa}
+          onJumpToVa={onJumpToVa}
+          onClose={onToggleStackFrame}
+        />
+      )}
+
+      {/* Breakpoint Condition Quick Bar when editing a breakpoint */}
+      {editingBpVa !== null && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const cond = bpConditionDraft.trim();
+            onToggleBreakpoint(
+              editingBpVa,
+              cond ? 'conditional' : 'software',
+              cond || undefined
+            );
+            setEditingBpVa(null);
+          }}
+          className="flex items-center justify-between gap-2 border-b border-[var(--ds-border)] bg-[var(--ds-bg1)] px-3 py-1.5 text-xs"
         >
-          <span>BP</span>
-          <span>Address</span>
-          <span className="hidden sm:inline">Bytes</span>
-          <span>Mnemonic</span>
-          <div className="flex items-center justify-between gap-1.5 min-w-0">
-            <span>Operands</span>
-            <div className="flex items-center gap-1 lg:hidden">
-              <button
-                type="button"
-                onClick={onToggleStackOverlay}
-                aria-expanded={stackOverlayOpen}
-                className={`px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
-                  stackOverlayOpen
-                    ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                    : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800'
-                }`}
-              >
-                {stackOverlayOpen ? 'Hide Frame' : 'Stack Frame'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setMobileMinimapOpen((v) => !v)}
-                aria-expanded={mobileMinimapOpen}
-                className="sm:hidden px-1.5 py-0.5 rounded text-[10px] font-medium border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
-              >
-                {mobileMinimapOpen ? 'Hide Map' : 'Minimap'}
-              </button>
-            </div>
-          </div>
-          <div className="hidden lg:flex items-center justify-between gap-2 min-w-0">
-            <span className="truncate">Control-Flow &amp; Strings</span>
+          <div className="flex flex-1 items-center gap-2">
+            <span className="font-mono font-semibold text-[var(--ds-bad)]">
+              BP @ 0x{editingBpVa.toString(16)}
+            </span>
+            <input
+              type="text"
+              value={bpConditionDraft}
+              onChange={(e) => setBpConditionDraft(e.target.value)}
+              aria-label="Conditional breakpoint expression"
+              placeholder="Optional condition (e.g. rax == 0 || rcx != 0)"
+              className="max-w-md flex-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-0.5 font-mono text-xs text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="rounded-sm border border-[var(--ds-accent)] bg-[var(--ds-selection)] px-2 py-0.5 text-xs font-medium text-[var(--ds-text)]"
+            >
+              Save BP
+            </button>
             <button
               type="button"
-              data-testid="toggle-stack-frame-overlay"
-              onClick={onToggleStackOverlay}
-              aria-expanded={stackOverlayOpen}
-              aria-label={
-                stackOverlayOpen
-                  ? 'Hide stack frame visualization overlay'
-                  : stackFrame
-                    ? `Show stack frame overlay for ${stackFrame.functionName}`
-                    : 'Show stack frame visualization overlay'
-              }
-              title={
-                stackFrame
-                  ? `Stack frame visualization (${stackFrame.functionName})`
-                  : 'Stack frame visualization'
-              }
-              className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
-                stackOverlayOpen
-                  ? 'border-sky-500 bg-sky-500/15 text-sky-800 dark:text-sky-300'
-                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#131a26] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#192334]'
-              }`}
+              onClick={() => {
+                onToggleBreakpoint(editingBpVa, 'hardware_dr0');
+                setEditingBpVa(null);
+              }}
+              className="rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-0.5 font-mono text-[11px] text-[var(--ds-warn)]"
             >
-              {stackOverlayOpen ? 'Hide Frame' : 'Stack Frame'}
+              Set HW DR0
             </button>
           </div>
-        </div>
+          <button
+            type="button"
+            onClick={() => setEditingBpVa(null)}
+            className="text-xs text-[var(--ds-muted)] hover:text-[var(--ds-text)]"
+          >
+            Cancel
+          </button>
+        </form>
+      )}
 
-        {/* Interactive Floating Stack Frame Visualization Overlay */}
-        {stackOverlayOpen && (
-          <div className="absolute top-9 bottom-3 right-2 sm:right-3 left-2 sm:left-auto z-20 flex justify-end items-start pointer-events-none">
-            <div className="pointer-events-auto max-h-full flex">
-              <StackFrameOverlay
-                analysis={stackFrame}
-                selectedVa={selectedVa}
-                activeSlotId={activeStackSlotId}
-                activeBoundaryKey={activeBoundaryKey}
-                onSelectSlot={onSelectStackSlot}
-                onSelectBoundary={onSelectBoundary}
-                onNavigateToVa={onNavigateToVa}
-                onClose={onToggleStackOverlay}
-              />
-            </div>
+      {/* Main Assembly Canvas + Right-Edge 96-Bin Minimap */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* Fixed 5-Column Header: FLOW | ADDRESS | BYTES (sm+) | BP | INSTRUCTION */}
+          <div className="grid grid-cols-[36px_94px_32px_minmax(0,1fr)] items-center border-b border-[var(--ds-border)] bg-[var(--ds-bg1)] px-2 py-1 font-mono text-[10px] font-semibold tracking-wider text-[var(--ds-muted)] uppercase select-none sm:grid-cols-[50px_114px_146px_42px_minmax(0,1fr)]">
+            <span>Flow</span>
+            <span>Address</span>
+            <span className="hidden sm:inline">Bytes</span>
+            <span className="text-center">BP</span>
+            <span>Instruction / Evidence</span>
           </div>
-        )}
 
-        {/* Virtualized Scroll Viewport */}
-        <div
-          ref={scrollRef}
-          tabIndex={0}
-          role="grid"
-          aria-label="Virtualized disassembly display list"
-          aria-rowcount={totalRows}
-          data-testid="virtual-disassembly-viewport"
-          onScroll={handleScroll}
-          onWheel={handleWheel}
-          onKeyDown={handleKeyDown}
-          className="relative flex-1 min-h-0 overflow-y-auto overflow-x-hidden sm:overflow-x-auto focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-500 font-mono text-[12px] sm:text-[12.5px] tabular-nums"
-        >
-          {totalRows === 0 ? (
-            <div className="flex items-center justify-center h-full text-sm text-slate-500 dark:text-slate-400 p-6">
-              No executable instructions mapped in this binary image.
-            </div>
-          ) : (
-            <div
-              ref={trackRef}
-              className="relative w-full min-w-0 sm:min-w-[600px]"
-            >
-              <div
-                ref={windowRef}
-                className="absolute inset-x-0 top-0 will-change-transform"
-              >
-                {items.map((item) => {
-                  const insn = item.instruction;
+          {/* Windowed Virtual Scroll Viewport */}
+          <div
+            ref={scrollContainerRef}
+            onScroll={handleScroll}
+            tabIndex={0}
+            aria-label="Virtualized x86/x64 disassembly listing"
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                scrubToRow(clampedFirstRow + 1);
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                scrubToRow(clampedFirstRow - 1);
+              } else if (e.key === 'PageDown') {
+                e.preventDefault();
+                scrubToRow(clampedFirstRow + Math.max(1, visibleRows - 6));
+              } else if (e.key === 'PageUp') {
+                e.preventDefault();
+                scrubToRow(clampedFirstRow - Math.max(1, visibleRows - 6));
+              }
+            }}
+            className="relative min-h-0 flex-1 overflow-y-auto focus:outline-none"
+          >
+            <div ref={spacerRef} className="relative w-full">
+              <div ref={windowRef} className="absolute top-0 right-0 left-0">
+                {windowedHits.map((hit) => {
+                  const insn = hit.instruction;
                   if (!insn) {
-                    const approxVa =
-                      item.page.startVa + item.rowOffsetInPage * 4;
+                    const estVa =
+                      hit.descriptor.startVa +
+                      Math.floor(
+                        (hit.rowInPage / Math.max(1, topology.getPageRowCount(hit.pageIndex))) *
+                          hit.descriptor.byteLength
+                      );
                     return (
                       <div
-                        key={`pending-${item.pageIndex}-${item.rowOffsetInPage}`}
-                        role="row"
-                        aria-rowindex={item.virtualRowIndex + 1}
-                        className={`${rowHeightClass} ${rowGridCols} gap-x-2 items-center px-3 border-b border-slate-100 dark:border-slate-900/70 text-slate-400 dark:text-slate-600`}
+                        key={`pending-${hit.globalRow}`}
+                        className="grid h-[24px] grid-cols-[36px_94px_32px_minmax(0,1fr)] items-center border-b border-[var(--ds-border)]/20 px-2 font-mono text-xs text-[var(--ds-faint)] tabular-nums sm:grid-cols-[50px_114px_146px_42px_minmax(0,1fr)]"
                       >
-                        <span>·</span>
-                        <span className="truncate">{formatHexVa(approxVa)}</span>
-                        <span className="hidden sm:inline">.. .. .. ..</span>
-                        <span className="truncate">decoding</span>
-                        <span className="truncate">worker page #{item.pageIndex}</span>
-                        <span className="hidden lg:inline truncate">{item.page.sectionName}</span>
+                        <span>···</span>
+                        <span>0x{estVa.toString(16)}</span>
+                        <span className="hidden sm:inline">decoding page #{hit.pageIndex}</span>
+                        <span />
+                        <span>[{hit.descriptor.sectionName}]</span>
                       </div>
                     );
                   }
 
-                  const isSelected = selectedVa === insn.va;
-                  const hasBp = breakpoints.has(insn.va);
-                  const frameState = stackFrame?.instructionStates[insn.va] ?? null;
-                  const isSlotRefHighlight =
-                    activeStackSlotId !== null &&
-                    (frameState?.slotIds.includes(activeStackSlotId) ?? false);
-                  const isBoundaryHighlight =
-                    activeBoundaryVas !== null && activeBoundaryVas.has(insn.va);
+                  const isSelected = insn.va === selectedVa;
+                  const isRip = insn.va === ripVa;
+                  const bp = bpByVa.get(insn.va);
+                  const rowHeightClass =
+                    density === 'compact'
+                      ? 'h-[22px]'
+                      : density === 'comfortable'
+                        ? 'h-[26px]'
+                        : 'h-[30px]';
 
-                  const flowGlyph =
-                    insn.flow === 'call'
-                      ? '→'
-                      : insn.flow === 'cond_jump' || insn.flow === 'jump'
-                        ? insn.targetVa !== null && insn.targetVa < insn.va
-                          ? '↑'
-                          : '↓'
-                        : insn.flow === 'ret'
-                          ? '⇤'
-                          : '';
-
-                  const boundaryTag =
-                    frameState?.phase === 'prologue'
-                      ? 'PRO'
-                      : frameState?.phase === 'epilogue'
-                        ? 'EPI'
-                        : null;
-
-                  const annotationDisplay = insn.patched
-                    ? `; patched${insn.annotation ? ` · ${insn.annotation}` : ''}`
-                    : insn.annotation
-                      ? `; ${insn.annotation}`
-                      : '';
+                  const isBackEdge =
+                    (insn.flow === 'jcc' || insn.flow === 'jmp') &&
+                    insn.targetVa !== undefined &&
+                    insn.targetVa < insn.va;
+                  const isFwdEdge =
+                    (insn.flow === 'jcc' || insn.flow === 'jmp') &&
+                    insn.targetVa !== undefined &&
+                    insn.targetVa > insn.va;
 
                   return (
                     <div
-                      key={`insn-${insn.va}`}
-                      role="row"
-                      aria-rowindex={item.virtualRowIndex + 1}
-                      aria-selected={isSelected}
-                      onClick={() => onSelectInstruction(insn)}
-                      onDoubleClick={() => {
-                        if (insn.targetVa !== null) {
-                          onNavigateToVa(insn.targetVa);
-                        }
-                      }}
-                      className={`${rowHeightClass} ${rowGridCols} gap-x-2 items-center px-3 border-b transition-colors cursor-pointer select-text ${
+                      key={`${hit.pageIndex}-${insn.va}-${hit.rowInPage}`}
+                      onClick={() => onSelectInstruction(insn.va, insn)}
+                      className={`group grid ${rowHeightClass} cursor-pointer grid-cols-[36px_94px_32px_minmax(0,1fr)] items-center border-b border-[var(--ds-border)]/25 px-2 font-mono text-xs tabular-nums sm:grid-cols-[50px_114px_146px_42px_minmax(0,1fr)] ${
                         isSelected
-                          ? 'bg-sky-500/15 dark:bg-sky-500/20 border-sky-500/30'
-                          : isSlotRefHighlight
-                            ? 'bg-amber-500/15 dark:bg-amber-500/20 border-amber-500/30'
-                            : isBoundaryHighlight
-                              ? frameState?.phase === 'prologue'
-                                ? 'bg-sky-500/10 dark:bg-sky-500/12 border-sky-500/25'
-                                : 'bg-emerald-500/10 dark:bg-emerald-500/12 border-emerald-500/25'
-                              : insn.functionHeader
-                                ? 'bg-slate-100/75 dark:bg-[#111722] border-slate-200/80 dark:border-slate-800/80 hover:bg-slate-200/60 dark:hover:bg-[#161e2c]'
-                                : 'border-slate-100 dark:border-slate-900/60 hover:bg-slate-50 dark:hover:bg-[#0f141e]'
+                          ? 'bg-[var(--ds-selection)]'
+                          : isRip
+                            ? 'bg-[var(--ds-bg2)]/80'
+                            : 'hover:bg-[var(--ds-bg1)]'
                       }`}
                     >
-                      {/* Column 1: Breakpoint toggle + control-flow direction */}
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          aria-label={
-                            hasBp
-                              ? `Clear breakpoint at ${formatHexVa(insn.va)}`
-                              : `Set breakpoint at ${formatHexVa(insn.va)}`
-                          }
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            onToggleBreakpoint(insn.va);
-                          }}
-                          className={`w-4 h-4 flex items-center justify-center rounded text-[10px] transition-colors ${
-                            hasBp
-                              ? 'bg-rose-600 text-white font-bold'
-                              : 'text-slate-300 dark:text-slate-700 hover:text-rose-500 dark:hover:text-rose-400'
-                          }`}
-                        >
-                          {hasBp ? 'B' : '·'}
-                        </button>
-                        <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                          {flowGlyph}
-                        </span>
-                      </div>
-
-                      {/* Column 2: Virtual Address + Prologue/Epilogue Structural Marker */}
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span
-                          className={`truncate ${
-                            isSelected
-                              ? 'text-sky-700 dark:text-sky-300 font-semibold'
-                              : 'text-slate-500 dark:text-slate-400'
-                          }`}
-                        >
-                          {formatHexVa(insn.va)}
-                        </span>
-                        {boundaryTag && (
+                      {/* Column 1: Control-Flow Gutter + PRO/EPI Stack Boundary Marker */}
+                      <div className="flex items-center gap-1">
+                        {isRip && (
                           <span
-                            className={`text-[9.5px] font-semibold tracking-tight shrink-0 ${
-                              boundaryTag === 'PRO'
-                                ? 'text-sky-700 dark:text-sky-400'
-                                : 'text-emerald-700 dark:text-emerald-400'
-                            }`}
-                            title={
-                              boundaryTag === 'PRO'
-                                ? `${stackFrame?.functionName} Prologue`
-                                : `${stackFrame?.functionName} Epilogue`
-                            }
+                            title="Current simulated RIP"
+                            className="text-[10px] font-bold text-[var(--ds-accent)]"
                           >
-                            {boundaryTag}
+                            RIP
                           </span>
+                        )}
+                        {!isRip && insn.stackRole === 'prologue' && (
+                          <span
+                            title="Function prologue frame setup"
+                            className="text-[10px] font-medium text-[var(--ds-good)]"
+                          >
+                            PRO
+                          </span>
+                        )}
+                        {!isRip && insn.stackRole === 'epilogue' && (
+                          <span
+                            title="Function epilogue stack restore"
+                            className="text-[10px] font-medium text-[var(--ds-warn)]"
+                          >
+                            EPI
+                          </span>
+                        )}
+                        {isBackEdge && (
+                          <CornerLeftUp
+                            className="h-3 w-3 text-[var(--ds-jump)]"
+                            aria-label="Backward branch"
+                          />
+                        )}
+                        {isFwdEdge && (
+                          <CornerLeftDown
+                            className="h-3 w-3 text-[var(--ds-branch)]"
+                            aria-label="Forward branch"
+                          />
                         )}
                       </div>
 
-                      {/* Column 3: Encoded Bytes */}
-                      <span
-                        className={`hidden sm:inline truncate pr-2 ${
-                          insn.patched
-                            ? 'text-amber-700 dark:text-amber-300 font-semibold'
-                            : 'text-slate-400 dark:text-slate-500'
+                      {/* Column 2: Virtual Address */}
+                      <div className="truncate text-[var(--ds-muted)]">
+                        <span className={insn.functionHeader ? 'font-semibold text-[var(--ds-accent)]' : ''}>
+                          0x{insn.va.toString(16)}
+                        </span>
+                      </div>
+
+                      {/* Column 3: Instruction Bytes (Amber highlight when patched, hidden on <sm mobile) */}
+                      <div
+                        className={`hidden truncate pr-2 text-[11px] sm:block ${
+                          insn.patched ? 'font-semibold text-[var(--ds-warn)]' : 'text-[var(--ds-faint)]'
                         }`}
+                        title={
+                          insn.patched && insn.originalBytes
+                            ? `Patched (pristine: ${insn.originalBytes
+                                .map((b) => b.toString(16).padStart(2, '0'))
+                                .join(' ')})`
+                            : insn.bytesHex
+                        }
                       >
                         {insn.bytesHex}
-                      </span>
-
-                      {/* Column 4: Mnemonic */}
-                      <span className={`truncate ${mnemonicColorClass(insn)}`}>
-                        {insn.mnemonic}
-                      </span>
-
-                      {/* Column 5: Operands + inline clickable target jump (+ compact string clue below lg) */}
-                      <div className="flex items-center gap-2 min-w-0 pr-2">
-                        {insn.functionHeader && (
-                          <span
-                            className={`text-[11px] font-semibold shrink-0 ${
-                              insn.functionGuessed
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : 'text-sky-700 dark:text-sky-400'
-                            }`}
-                          >
-                            {insn.functionHeader}:
-                          </span>
-                        )}
-                        {insn.targetVa !== null &&
-                        (insn.flow === 'call' ||
-                          insn.flow === 'jump' ||
-                          insn.flow === 'cond_jump') ? (
-                          <button
-                            type="button"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              onNavigateToVa(insn.targetVa!);
-                            }}
-                            className="truncate text-left text-sky-700 dark:text-sky-400 hover:underline focus:outline-none focus-visible:underline"
-                            title={`Jump to ${formatHexVa(insn.targetVa)}`}
-                          >
-                            {insn.operands}
-                          </button>
-                        ) : (
-                          <span className="truncate text-slate-700 dark:text-slate-200">
-                            {insn.operands}
-                          </span>
-                        )}
-
-                        {annotationDisplay && (
-                          <span
-                            className="lg:hidden truncate text-[11px] text-emerald-700 dark:text-emerald-400/90"
-                            title={annotationDisplay}
-                          >
-                            {annotationDisplay}
-                          </span>
-                        )}
                       </div>
 
-                      {/* Column 6: Reference / Propagated Control-Flow Strings / Patch Annotation */}
-                      <span
-                        className="hidden lg:inline truncate text-[11.5px] text-emerald-700 dark:text-emerald-400/95"
-                        title={annotationDisplay || undefined}
-                      >
-                        {annotationDisplay}
-                      </span>
+                      {/* Column 4: Interactive Breakpoint Badge */}
+                      <div className="flex items-center justify-center">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleBreakpoint(insn.va);
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setEditingBpVa(insn.va);
+                            setBpConditionDraft(bp?.condition ?? '');
+                          }}
+                          aria-label={
+                            bp
+                              ? `Remove or edit breakpoint at 0x${insn.va.toString(16)}`
+                              : `Set breakpoint at 0x${insn.va.toString(16)}`
+                          }
+                          title="Click to toggle INT3 breakpoint · Right-click for condition / HW DR0"
+                          className={`flex h-4 w-7 items-center justify-center rounded-sm border text-[9px] font-bold ${
+                            bp
+                              ? 'border-[var(--ds-bad)] bg-[var(--ds-bad)] text-white'
+                              : 'border-transparent text-[var(--ds-faint)] opacity-0 group-hover:border-[var(--ds-border)] group-hover:opacity-100'
+                          }`}
+                        >
+                          {bp
+                            ? bp.mode === 'hardware_dr0'
+                              ? 'DR0'
+                              : bp.mode === 'conditional'
+                                ? 'IF'
+                                : 'BP'
+                            : '+'}
+                        </button>
+                      </div>
+
+                      {/* Column 5: Function Label + Mnemonic + Operands + Inline String/Symbol Comments + Quick Patch */}
+                      <div className="flex min-w-0 items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+                          {insn.functionHeader && (
+                            <span className="hidden shrink-0 text-[11px] font-semibold text-[var(--ds-accent)] md:inline">
+                              {insn.functionHeader}:
+                            </span>
+                          )}
+
+                          <span className={`w-11 shrink-0 sm:w-13 ${renderMnemonicColor(insn)}`}>
+                            {insn.mnemonic}
+                          </span>
+
+                          {insn.targetVa !== undefined &&
+                          (insn.flow === 'call' || insn.flow === 'jcc' || insn.flow === 'jmp') ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onJumpToVa(insn.targetVa!);
+                              }}
+                              className="shrink-0 text-left whitespace-nowrap text-[var(--ds-text)] underline decoration-[var(--ds-accent)]/60 underline-offset-2 hover:text-[var(--ds-accent)]"
+                              title={`Follow target 0x${insn.targetVa.toString(16)}`}
+                            >
+                              {insn.operands}
+                            </button>
+                          ) : (
+                            <span className="shrink-0 whitespace-nowrap text-[var(--ds-text)]">
+                              {insn.operands}
+                            </span>
+                          )}
+
+                          {(insn.symbolComment || insn.stringPreview || insn.calleePreview) && (
+                            <div className="min-w-0 flex-1 truncate text-[11px]">
+                              {insn.symbolComment && !insn.operands.includes(insn.symbolComment) && (
+                                <span className="mr-2 text-[var(--ds-call)]">
+                                  ; {insn.symbolComment}
+                                </span>
+                              )}
+                              {insn.stringPreview && (
+                                <span className="mr-2 text-[var(--ds-str)]">
+                                  ; {insn.stringPreview}
+                                </span>
+                              )}
+                              {insn.calleePreview && (
+                                <span className="text-[var(--ds-warn)]">
+                                  ; {insn.calleePreview}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Inline Quick Patch Hover Actions */}
+                        <div className="hidden shrink-0 items-center gap-1 pr-1 group-hover:flex">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingBpVa(insn.va);
+                              setBpConditionDraft(bp?.condition ?? '');
+                            }}
+                            className="rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1.5 py-0 text-[10px] text-[var(--ds-muted)] hover:text-[var(--ds-text)]"
+                          >
+                            Cond
+                          </button>
+
+                          {insn.flow === 'jcc' && (insn.size === 2 || insn.size === 6) && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onInvertBranchPatch(insn);
+                              }}
+                              className="rounded-sm border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1.5 py-0 text-[10px] text-[var(--ds-branch)] hover:border-[var(--ds-branch)]"
+                            >
+                              Invert
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onApplyNopPatch(insn);
+                            }}
+                            className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1.5 py-0 text-[10px] whitespace-nowrap text-[var(--ds-warn)] hover:border-[var(--ds-warn)]"
+                          >
+                            NOP
+                          </button>
+
+                          {onEmulateAtVa && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onEmulateAtVa(insn.va);
+                              }}
+                              title="Emulate snippet starting from this instruction"
+                              className="inline-flex items-center gap-0.5 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-1.5 py-0 text-[10px] whitespace-nowrap text-[var(--ds-call)] hover:border-[var(--ds-accent)]"
+                            >
+                              <Play className="h-2.5 w-2.5" />
+                              <span>Emu</span>
+                            </button>
+                          )}
+
+                          {insn.patched && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRevertPatch(insn.va);
+                              }}
+                              title="Revert patch"
+                              className="rounded border border-[var(--ds-bad)] bg-[var(--ds-bg2)] px-1 py-0 text-[10px] text-[var(--ds-bad)]"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   );
                 })}
               </div>
             </div>
-          )}
+          </div>
         </div>
-      </div>
 
-      {/* Right Docked Minimap Overlay (permanent on sm+, toggleable drawer on mobile < sm) */}
-      <div
-        className={`${
-          mobileMinimapOpen
-            ? 'absolute inset-y-0 right-0 z-20 flex shadow-lg'
-            : 'hidden sm:flex'
-        } h-full shrink-0`}
-      >
-        <DisassemblyMinimapOverlay
-          summary={summary}
-          totalRows={totalRows}
-          firstVirtualRow={firstVirtualRow}
-          visibleRows={visibleRowsNoOverscan}
-          selectedVa={selectedVa}
-          breakpoints={breakpoints}
-          topologyVersion={topologyVersion}
-          locateAddress={locateAddress}
-          getPageStartRow={getPageStartRow}
-          getPageWeight={getPageWeight}
-          onScrubToFirstRow={onFirstVirtualRowChange}
-          onNavigateToVa={onNavigateToVa}
-        />
+        {/* Right-Edge 96-Bin Disassembly Minimap */}
+        {showMinimap && (
+          <DisassemblyMinimapOverlay
+            model={minimapModel}
+            viewportStartRow={clampedFirstRow}
+            visibleRowCount={visibleRows}
+            selectedVa={selectedVa}
+            onScrubToRow={scrubToRow}
+            onJumpToVa={onJumpToVa}
+          />
+        )}
       </div>
     </div>
   );

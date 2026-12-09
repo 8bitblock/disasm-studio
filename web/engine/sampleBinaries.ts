@@ -1,559 +1,597 @@
-import { UPX_STREAM_MAGIC } from './binaryParser';
+import { computePeFileChecksum } from './patchCmdExport';
 
-function writeU16LE(buf: Uint8Array, off: number, val: number): void {
-  buf[off] = val & 0xff;
-  buf[off + 1] = (val >>> 8) & 0xff;
+export interface SampleBinaryDescriptor {
+  id: string;
+  name: string;
+  subtitle: string;
+  badge: string;
+  sizeLabel: string;
+  build: () => Uint8Array;
 }
 
-function writeU32LE(buf: Uint8Array, off: number, val: number): void {
-  buf[off] = val & 0xff;
-  buf[off + 1] = (val >>> 8) & 0xff;
-  buf[off + 2] = (val >>> 16) & 0xff;
-  buf[off + 3] = (val >>> 24) & 0xff;
-}
-
-function writeU64LE(buf: Uint8Array, off: number, lo: number, hi: number): void {
-  writeU32LE(buf, off, lo);
-  writeU32LE(buf, off + 4, hi);
-}
-
-function writeAscii(buf: Uint8Array, off: number, text: string): number {
-  for (let i = 0; i < text.length; i++) {
-    buf[off + i] = text.charCodeAt(i) & 0x7f;
+function writeAscii(buf: Uint8Array, offset: number, text: string, nullTerminate = true): number {
+  let i = 0;
+  for (; i < text.length && offset + i < buf.length; i++) {
+    buf[offset + i] = text.charCodeAt(i) & 0xff;
   }
-  buf[off + text.length] = 0;
-  return text.length + 1;
+  if (nullTerminate && offset + i < buf.length) {
+    buf[offset + i] = 0;
+    return i + 1;
+  }
+  return i;
 }
 
-function emitBytes(buf: Uint8Array, off: number, bytes: number[]): number {
-  for (let i = 0; i < bytes.length; i++) {
-    buf[off + i] = bytes[i] & 0xff;
-  }
-  return off + bytes.length;
+function emitRel32(buf: Uint8Array, immOffset: number, nextInsnRva: number, targetRva: number): void {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  dv.setInt32(immOffset, targetRva - nextInsnRva, true);
 }
 
 /**
- * Builds a clean, realistic unpacked PE32+ x64 executable (`session_portal_x64.exe`)
- * containing `.text`, `.rdata` (imports + strings), `.data`, and `.pdata` exception records.
+ * Deterministic PE32+ x64 binary (`session_portal_x64.exe`, 16 KiB) with valid headers,
+ * `.text`, `.rdata`, `.idata`, `.pdata`, imports, RIP-relative strings, pointer-to-string indirection,
+ * control-escaped strings (`\t`, `\n`), RBP-framed and RSP-framed (FPO) functions, and conditional gates.
  */
-export function buildSessionPortalPe64(): Uint8Array {
-  const totalSize = 0x4000; // 16 KiB crisp initial sample
-  const buf = new Uint8Array(totalSize);
+export function createSessionPortalPe64(): Uint8Array {
+  const size = 0x4000; // 16 KiB
+  const buf = new Uint8Array(size);
+  const dv = new DataView(buf.buffer);
+  const imageBase = 0x140000000n;
 
   // DOS Header
   buf[0] = 0x4d; // 'M'
   buf[1] = 0x5a; // 'Z'
-  writeU32LE(buf, 0x3c, 0x80);
+  dv.setUint32(0x3c, 0x80, true); // e_lfanew
 
   // PE Signature
   const pe = 0x80;
-  buf[pe] = 0x50; // 'P'
-  buf[pe + 1] = 0x45; // 'E'
+  writeAscii(buf, pe, 'PE', false);
+  dv.setUint16(pe + 4, 0x8664, true); // IMAGE_FILE_MACHINE_AMD64
+  dv.setUint16(pe + 6, 4, true); // 4 sections: .text, .rdata, .idata, .pdata
+  dv.setUint32(pe + 8, 0x67554210, true); // TimeDateStamp
+  dv.setUint16(pe + 20, 0xf0, true); // SizeOfOptionalHeader (PE32+)
+  dv.setUint16(pe + 22, 0x0022, true); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
 
-  // COFF Header (x86-64, 3 sections: .text, .rdata, .pdata)
-  writeU16LE(buf, pe + 4, 0x8664);
-  writeU16LE(buf, pe + 6, 3);
-  writeU32LE(buf, pe + 8, 0x67541000);
-  writeU16LE(buf, pe + 20, 0xf0); // SizeOfOptionalHeader (PE32+)
-  writeU16LE(buf, pe + 22, 0x0022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
-
-  // Optional Header PE32+
+  // Optional Header (PE32+)
   const opt = pe + 24;
-  writeU16LE(buf, opt + 0, 0x20b); // PE32+
-  buf[opt + 2] = 14;
-  writeU32LE(buf, opt + 4, 0x1000); // SizeOfCode
-  writeU32LE(buf, opt + 16, 0x1000); // AddressOfEntryPoint (.text)
-  writeU32LE(buf, opt + 20, 0x1000); // BaseOfCode
-  writeU64LE(buf, opt + 24, 0x40000000, 0x00000001); // ImageBase = 0x140000000
-  writeU32LE(buf, opt + 32, 0x1000); // SectionAlignment
-  writeU32LE(buf, opt + 36, 0x1000); // FileAlignment
-  writeU16LE(buf, opt + 40, 6);
-  writeU16LE(buf, opt + 48, 6);
-  writeU32LE(buf, opt + 56, 0x5000); // SizeOfImage
-  writeU32LE(buf, opt + 60, 0x400); // SizeOfHeaders
-  writeU16LE(buf, opt + 68, 3); // CONSOLE
-  writeU16LE(buf, opt + 70, 0x8160); // DYNAMIC_BASE | NX_COMPAT | HIGH_ENTROPY_VA
-  writeU32LE(buf, opt + 108, 16); // NumberOfRvaAndSizes
+  dv.setUint16(opt + 0, 0x020b, true); // PE32+
+  buf[opt + 2] = 14; // Linker major
+  buf[opt + 3] = 40;
+  dv.setUint32(opt + 4, 0x1000, true); // SizeOfCode
+  dv.setUint32(opt + 8, 0x2400, true); // SizeOfInitializedData
+  dv.setUint32(opt + 16, 0x1000, true); // AddressOfEntryPoint (.text @ RVA 0x1000)
+  dv.setUint32(opt + 20, 0x1000, true); // BaseOfCode
+  dv.setBigUint64(opt + 24, imageBase, true);
+  dv.setUint32(opt + 32, 0x1000, true); // SectionAlignment
+  dv.setUint32(opt + 36, 0x0200, true); // FileAlignment
+  dv.setUint16(opt + 40, 6, true); // MajorOperatingSystemVersion
+  dv.setUint16(opt + 48, 6, true); // MajorSubsystemVersion
+  dv.setUint32(opt + 56, 0x5000, true); // SizeOfImage
+  dv.setUint32(opt + 60, 0x0400, true); // SizeOfHeaders
+  dv.setUint16(opt + 68, 3, true); // IMAGE_SUBSYSTEM_WINDOWS_CUI
+  dv.setUint16(opt + 70, 0x8160, true); // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+  dv.setBigUint64(opt + 72, 0x100000n, true);
+  dv.setBigUint64(opt + 80, 0x1000n, true);
+  dv.setBigUint64(opt + 88, 0x100000n, true);
+  dv.setBigUint64(opt + 96, 0x1000n, true);
+  dv.setUint32(opt + 108, 16, true); // NumberOfRvaAndSizes
 
+  // Data Directories (opt + 112)
   const dd = opt + 112;
-  // Export Directory at RVA 0x2500
-  writeU32LE(buf, dd + 0, 0x2500);
-  writeU32LE(buf, dd + 4, 0x80);
-  // Import Directory at RVA 0x2000
-  writeU32LE(buf, dd + 8, 0x2000);
-  writeU32LE(buf, dd + 12, 60);
-  // Exception Directory (.pdata) at RVA 0x3000
-  writeU32LE(buf, dd + 24, 0x3000);
-  writeU32LE(buf, dd + 28, 4 * 12);
+  // Import Directory (index 1) -> .idata RVA 0x3000
+  dv.setUint32(dd + 1 * 8, 0x3000, true);
+  dv.setUint32(dd + 1 * 8 + 4, 60, true);
+  // Exception Directory / .pdata (index 3) -> RVA 0x4000 (3 RUNTIME_FUNCTION entries = 36 bytes)
+  dv.setUint32(dd + 3 * 8, 0x4000, true);
+  dv.setUint32(dd + 3 * 8 + 4, 36, true);
 
-  // Section Headers
-  const sh = opt + 0xf0;
-  const writeSec = (
-    idx: number,
-    name: string,
-    vsize: number,
-    rva: number,
-    rawSize: number,
-    rawOff: number,
-    chars: number
-  ) => {
-    const o = sh + idx * 40;
-    writeAscii(buf, o, name);
-    writeU32LE(buf, o + 8, vsize);
-    writeU32LE(buf, o + 12, rva);
-    writeU32LE(buf, o + 16, rawSize);
-    writeU32LE(buf, o + 20, rawOff);
-    writeU32LE(buf, o + 36, chars);
-  };
-
-  writeSec(0, '.text', 0x1000, 0x1000, 0x1000, 0x1000, 0x60000020);
-  writeSec(1, '.rdata', 0x1000, 0x2000, 0x1000, 0x2000, 0x40000040);
-  writeSec(2, '.pdata', 0x1000, 0x3000, 0x1000, 0x3000, 0x40000040);
-
-  // .rdata (file offset 0x2000 = RVA 0x2000)
-  // Import descriptors: KERNEL32.dll & WINHTTP.dll
-  // Descriptor 0: KERNEL32.dll (ILT=0x2080, Name=0x2100, IAT=0x20C0)
-  writeU32LE(buf, 0x2000, 0x2080);
-  writeU32LE(buf, 0x2000 + 12, 0x2100);
-  writeU32LE(buf, 0x2000 + 16, 0x20c0);
-  // Descriptor 1: WINHTTP.dll (ILT=0x20A0, Name=0x2110, IAT=0x20E0)
-  writeU32LE(buf, 0x2014, 0x20a0);
-  writeU32LE(buf, 0x2014 + 12, 0x2110);
-  writeU32LE(buf, 0x2014 + 16, 0x20e0);
-
-  writeAscii(buf, 0x2100, 'KERNEL32.dll');
-  writeAscii(buf, 0x2110, 'WINHTTP.dll');
-
-  // Hint/Names
-  writeU16LE(buf, 0x2130, 0x112);
-  writeAscii(buf, 0x2132, 'GetLocalTime');
-  writeU16LE(buf, 0x2150, 0x09a);
-  writeAscii(buf, 0x2152, 'CreateFileW');
-  writeU16LE(buf, 0x2170, 0x041);
-  writeAscii(buf, 0x2172, 'ExitProcess');
-  writeU16LE(buf, 0x2190, 0x014);
-  writeAscii(buf, 0x2192, 'WinHttpOpen');
-  writeU16LE(buf, 0x21b0, 0x022);
-  writeAscii(buf, 0x21b2, 'WinHttpSendRequest');
-
-  // ILT & IAT
-  writeU64LE(buf, 0x2080, 0x2130, 0);
-  writeU64LE(buf, 0x2088, 0x2150, 0);
-  writeU64LE(buf, 0x2090, 0x2170, 0);
-  writeU64LE(buf, 0x20c0, 0x2130, 0); // IAT 0x1400020C0 = GetLocalTime
-  writeU64LE(buf, 0x20c8, 0x2150, 0); // IAT 0x1400020C8 = CreateFileW
-  writeU64LE(buf, 0x20d0, 0x2170, 0); // IAT 0x1400020D0 = ExitProcess
-
-  writeU64LE(buf, 0x20a0, 0x2190, 0);
-  writeU64LE(buf, 0x20a8, 0x21b0, 0);
-  writeU64LE(buf, 0x20e0, 0x2190, 0); // IAT 0x1400020E0 = WinHttpOpen
-  writeU64LE(buf, 0x20e8, 0x21b0, 0); // IAT 0x1400020E8 = WinHttpSendRequest
-
-  // Strings in .rdata at 0x2200+
-  writeAscii(buf, 0x2200, 'DisasmStudio Session Portal v2.4 - Auth Ready');
-  writeAscii(buf, 0x2240, 'config\\session_manifest.json');
-  writeAscii(buf, 0x2270, 'https://telemetry.internal.corp/api/v2/verify');
-  writeAscii(buf, 0x22b0, 'Session license verified: active token accepted');
-  writeAscii(buf, 0x22f0, 'ERR_AUTH_GATE: startup token signature mismatch');
-
-  // Export table at 0x2500 exporting VerifyPortalSession (0x1060) & DispatchTelemetry (0x10C0)
-  writeU32LE(buf, 0x2500 + 12, 0x2540); // Name RVA
-  writeU32LE(buf, 0x2500 + 16, 1); // Base ordinal
-  writeU32LE(buf, 0x2500 + 20, 2); // NumberOfFunctions
-  writeU32LE(buf, 0x2500 + 24, 2); // NumberOfNames
-  writeU32LE(buf, 0x2500 + 28, 0x2528); // AddressOfFunctions
-  writeU32LE(buf, 0x2500 + 32, 0x2530); // AddressOfNames
-  writeU32LE(buf, 0x2500 + 36, 0x2538); // AddressOfNameOrdinals
-  writeU32LE(buf, 0x2528, 0x1060);
-  writeU32LE(buf, 0x252c, 0x10c0);
-  writeU32LE(buf, 0x2530, 0x2558);
-  writeU32LE(buf, 0x2534, 0x2570);
-  writeU16LE(buf, 0x2538, 0);
-  writeU16LE(buf, 0x253a, 1);
-  writeAscii(buf, 0x2540, 'session_portal_x64.exe');
-  writeAscii(buf, 0x2558, 'VerifyPortalSession');
-  writeAscii(buf, 0x2570, 'DispatchTelemetry');
-
-  // .text code at 0x1000 (RVA 0x1000, VA 0x140001000)
-  // Helper for RIP-relative disp32 from nextVa to targetRva
-  const ripDispBytes = (nextRva: number, targetRva: number): number[] => {
-    const d = targetRva - nextRva;
-    return [d & 0xff, (d >> 8) & 0xff, (d >> 16) & 0xff, (d >> 24) & 0xff];
-  };
-
-  // Function 1: entry_point @ RVA 0x1000 (RBP-framed: push rbp; mov rbp, rsp; sub rsp, 0x40)
-  let p = 0x1000;
-  p = emitBytes(buf, p, [0xf3, 0x0f, 0x1e, 0xfa]); // endbr64
-  p = emitBytes(buf, p, [0x55]); // push rbp
-  p = emitBytes(buf, p, [0x48, 0x89, 0xe5]); // mov rbp, rsp
-  p = emitBytes(buf, p, [0x48, 0x83, 0xec, 0x40]); // sub rsp, 0x40
-  p = emitBytes(buf, p, [0x48, 0x89, 0x4d, 0x10]); // mov [rbp + 0x10], rcx (Win64 caller home slot)
-  // lea rcx, [rip -> 0x2200] ("DisasmStudio Session Portal v2.4 - Auth Ready")
-  p = emitBytes(buf, p, [0x48, 0x8d, 0x0d, ...ripDispBytes(p + 7, 0x2200)]);
-  p = emitBytes(buf, p, [0x48, 0x89, 0x4d, 0xf8]); // mov [rbp - 0x08], rcx (local banner ptr)
-  // lea rdx, [rip -> 0x2240] ("config\session_manifest.json")
-  p = emitBytes(buf, p, [0x48, 0x8d, 0x15, ...ripDispBytes(p + 7, 0x2240)]);
-  p = emitBytes(buf, p, [0x48, 0x89, 0x55, 0xf0]); // mov [rbp - 0x10], rdx (local manifest ptr)
-  // call VerifyPortalSession (0x1060)
-  p = emitBytes(buf, p, [0xe8, ...ripDispBytes(p + 5, 0x1060)]);
-  p = emitBytes(buf, p, [0x89, 0x45, 0xe8]); // mov [rbp - 0x18], eax (local auth status)
-  p = emitBytes(buf, p, [0x48, 0x85, 0xc0]); // test rax, rax
-  p = emitBytes(buf, p, [0x74, 0x0f]); // je +0x0F (fail branch)
-  // call DispatchTelemetry (0x10C0)
-  p = emitBytes(buf, p, [0xe8, ...ripDispBytes(p + 5, 0x10c0)]);
-  p = emitBytes(buf, p, [0x31, 0xc9]); // xor ecx, ecx
-  // call [rip -> IAT ExitProcess 0x20D0]
-  p = emitBytes(buf, p, [0xff, 0x15, ...ripDispBytes(p + 6, 0x20d0)]);
-  p = emitBytes(buf, p, [0xeb, 0x10]); // jmp +0x10 (epilogue)
-  // fail branch:
-  p = emitBytes(buf, p, [0x48, 0x8d, 0x0d, ...ripDispBytes(p + 7, 0x22f0)]); // ERR_AUTH_GATE
-  p = emitBytes(buf, p, [0x48, 0x89, 0x4d, 0xf8]); // mov [rbp - 0x08], rcx (update diagnostic msg ptr)
-  p = emitBytes(buf, p, [0xb9, 0x02, 0x00, 0x00, 0x00]); // mov ecx, 2
-  // epilogue:
-  p = emitBytes(buf, p, [0x48, 0x83, 0xc4, 0x40]); // add rsp, 0x40
-  p = emitBytes(buf, p, [0x5d, 0xc3]); // pop rbp; ret
-  while (p < 0x1060) buf[p++] = 0xcc;
-
-  // Function 2: VerifyPortalSession @ RVA 0x1060 (RSP-framed / FPO: push rbx; sub rsp, 0x20; 2 epilogues)
-  p = emitBytes(buf, p, [0xf3, 0x0f, 0x1e, 0xfa]); // endbr64
-  p = emitBytes(buf, p, [0x53]); // push rbx
-  p = emitBytes(buf, p, [0x48, 0x83, 0xec, 0x20]); // sub rsp, 0x20
-  p = emitBytes(buf, p, [0x48, 0x89, 0x4c, 0x24, 0x30]); // mov [rsp + 0x30], rcx (caller shadow arg1)
-  p = emitBytes(buf, p, [0x48, 0x89, 0x54, 0x24, 0x18]); // mov [rsp + 0x18], rdx (local manifest path)
-  p = emitBytes(buf, p, [0x48, 0x89, 0xcb]); // mov rbx, rcx
-  p = emitBytes(buf, p, [0x48, 0x85, 0xc9]); // test rcx, rcx
-  p = emitBytes(buf, p, [0x74, 0x29]); // je +0x29 (fail epilogue)
-  // call [rip -> IAT GetLocalTime 0x20C0]
-  p = emitBytes(buf, p, [0xff, 0x15, ...ripDispBytes(p + 6, 0x20c0)]);
-  // call [rip -> IAT CreateFileW 0x20C8]
-  p = emitBytes(buf, p, [0xff, 0x15, ...ripDispBytes(p + 6, 0x20c8)]);
-  p = emitBytes(buf, p, [0x48, 0x89, 0x44, 0x24, 0x10]); // mov [rsp + 0x10], rax (local file handle)
-  p = emitBytes(buf, p, [0x48, 0x83, 0xf8, 0xff]); // cmp rax, -1
-  p = emitBytes(buf, p, [0x74, 0x12]); // je fail epilogue
-  p = emitBytes(buf, p, [0x48, 0x8d, 0x05, ...ripDispBytes(p + 7, 0x22b0)]); // "Session license verified..."
-  p = emitBytes(buf, p, [0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
-  p = emitBytes(buf, p, [0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]); // add rsp, 0x20; pop rbx; ret
-  // fail:
-  p = emitBytes(buf, p, [0x31, 0xc0]); // xor eax, eax
-  p = emitBytes(buf, p, [0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]); // add rsp, 0x20; pop rbx; ret
-  while (p < 0x10c0) buf[p++] = 0xcc;
-
-  // Function 3: DispatchTelemetry @ RVA 0x10C0 (FPO without pushed GPRs: sub rsp, 0x28)
-  p = emitBytes(buf, p, [0xf3, 0x0f, 0x1e, 0xfa]); // endbr64
-  p = emitBytes(buf, p, [0x48, 0x83, 0xec, 0x28]); // sub rsp, 0x28
-  p = emitBytes(buf, p, [0x48, 0x8d, 0x0d, ...ripDispBytes(p + 7, 0x2270)]); // https://telemetry...
-  p = emitBytes(buf, p, [0x48, 0x89, 0x4c, 0x24, 0x20]); // mov [rsp + 0x20], rcx (local endpoint URL)
-  p = emitBytes(buf, p, [0xff, 0x15, ...ripDispBytes(p + 6, 0x20e0)]); // call WinHttpOpen
-  p = emitBytes(buf, p, [0x48, 0x89, 0x44, 0x24, 0x18]); // mov [rsp + 0x18], rax (local hSession)
-  p = emitBytes(buf, p, [0x48, 0x85, 0xc0]); // test rax, rax
-  p = emitBytes(buf, p, [0x74, 0x0a]); // je +0x0a
-  p = emitBytes(buf, p, [0x48, 0x89, 0xc1]); // mov rcx, rax
-  p = emitBytes(buf, p, [0xff, 0x15, ...ripDispBytes(p + 6, 0x20e8)]); // call WinHttpSendRequest
-  p = emitBytes(buf, p, [0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp, 0x28; ret
-  while (p < 0x1110) buf[p++] = 0xcc;
-
-  // Fill remainder of .text with 28 structured helper functions so browsing is rich out-of-the-box
-  let fnIdx = 0;
-  while (p + 56 <= 0x1ff0) {
-    const fnStartRva = p;
-    p = emitBytes(buf, p, [
-      0x55,
-      0x48, 0x89, 0xe5,
-      0x48, 0x83, 0xec, 0x20,
-      0x48, 0x89, 0x4d, 0xf8, // mov [rbp - 0x08], rcx
-      0x48, 0x89, 0x55, 0xf0, // mov [rbp - 0x10], rdx
-      0x48, 0x89, 0xc8,
-      0x48, 0x31, 0xd0,
-      0x48, 0xc1, 0xe0, 0x03,
-      0x48, 0x83, 0xc0, (fnIdx * 7 + 3) & 0x7f,
-      0x48, 0x89, 0x45, 0xe8, // mov [rbp - 0x18], rax
-      0x48, 0x83, 0xf8, 0x40,
-      0x7c, 0x04,
-      0x48, 0x29, 0xd0,
-      0x90,
-      0x48, 0x83, 0xc4, 0x20,
-      0x5d,
-      0xc3,
-    ]);
-    while ((p & 0x0f) !== 0 && p < 0x1ff8) buf[p++] = 0xcc;
-    fnIdx++;
-    void fnStartRva;
-  }
-
-  // .pdata records at 0x3000
-  const pdataFns = [
-    [0x1000, 0x1055],
-    [0x1060, 0x10b8],
-    [0x10c0, 0x1105],
-    [0x1110, 0x1138],
+  // Section Headers (opt + 0xf0 = 0x188)
+  const shBase = opt + 0xf0;
+  const defs = [
+    { name: '.text', vSize: 0x1000, vRva: 0x1000, rSize: 0x1000, rOff: 0x0400, chars: 0x60000020 },
+    { name: '.rdata', vSize: 0x1000, vRva: 0x2000, rSize: 0x1000, rOff: 0x1400, chars: 0x40000040 },
+    { name: '.idata', vSize: 0x1000, vRva: 0x3000, rSize: 0x1000, rOff: 0x2400, chars: 0x40000040 },
+    { name: '.pdata', vSize: 0x1000, vRva: 0x4000, rSize: 0x0c00, rOff: 0x3400, chars: 0x40000040 },
   ];
-  pdataFns.forEach(([bRva, eRva], idx) => {
-    writeU32LE(buf, 0x3000 + idx * 12, bRva);
-    writeU32LE(buf, 0x3000 + idx * 12 + 4, eRva);
-    writeU32LE(buf, 0x3000 + idx * 12 + 8, 0x2800);
+  defs.forEach((s, idx) => {
+    const sh = shBase + idx * 40;
+    writeAscii(buf, sh, s.name, false);
+    dv.setUint32(sh + 8, s.vSize, true);
+    dv.setUint32(sh + 12, s.vRva, true);
+    dv.setUint32(sh + 16, s.rSize, true);
+    dv.setUint32(sh + 20, s.rOff, true);
+    dv.setUint32(sh + 36, s.chars, true);
   });
 
-  return buf;
-}
-
-/**
- * Wraps `buildSessionPortalPe64()` inside a UPX0/UPX1 PE32+ packed container
- * so clicking "Static Unpack UPX" in the worker decompresses and switches to the
- * clean multi-section unpacked PE32+ image!
- */
-export function buildUpxPackedPe64(): Uint8Array {
-  const inner = buildSessionPortalPe64();
-  const payloadAligned = (inner.length + 32 + 0xfff) & ~0xfff;
-  const totalSize = 0x1000 + payloadAligned;
-  const buf = new Uint8Array(totalSize);
-
-  buf[0] = 0x4d;
-  buf[1] = 0x5a;
-  writeU32LE(buf, 0x3c, 0x80);
-
-  const pe = 0x80;
-  buf[pe] = 0x50;
-  buf[pe + 1] = 0x45;
-  writeU16LE(buf, pe + 4, 0x8664);
-  writeU16LE(buf, pe + 6, 2); // UPX0, UPX1
-  writeU16LE(buf, pe + 20, 0xf0);
-  writeU16LE(buf, pe + 22, 0x0022);
-
-  const opt = pe + 24;
-  writeU16LE(buf, opt + 0, 0x20b);
-  writeU32LE(buf, opt + 16, 0x5000); // stub entry in UPX1
-  writeU64LE(buf, opt + 24, 0x40000000, 0x00000001);
-  writeU32LE(buf, opt + 32, 0x1000);
-  writeU32LE(buf, opt + 36, 0x1000);
-  writeU32LE(buf, opt + 56, 0x5000 + payloadAligned);
-  writeU32LE(buf, opt + 60, 0x400);
-  writeU32LE(buf, opt + 108, 16);
-
-  const sh = opt + 0xf0;
-  // UPX0: virtual-only unpacked target region
-  writeAscii(buf, sh, 'UPX0');
-  writeU32LE(buf, sh + 8, 0x4000);
-  writeU32LE(buf, sh + 12, 0x1000);
-  writeU32LE(buf, sh + 16, 0);
-  writeU32LE(buf, sh + 20, 0x1000);
-  writeU32LE(buf, sh + 36, 0xe0000080);
-
-  // UPX1: stub + compressed stream
-  writeAscii(buf, sh + 40, 'UPX1');
-  writeU32LE(buf, sh + 48, payloadAligned);
-  writeU32LE(buf, sh + 52, 0x5000);
-  writeU32LE(buf, sh + 56, payloadAligned);
-  writeU32LE(buf, sh + 60, 0x1000);
-  writeU32LE(buf, sh + 76, 0xe0000060);
-
-  // Realistic x64 UPX unpacker stub @ 0x1000 (VA 0x140005000) ending in tail-jump `jmp 0x140001000`
-  let p = 0x1000;
-  p = emitBytes(buf, p, [
-    0x53, 0x56, 0x57, 0x55, // push rbx, rsi, rdi, rbp
-    0x48, 0x8d, 0x35, 0x29, 0x00, 0x00, 0x00, // lea rsi, [rip+0x29]
-    0x48, 0x8d, 0x3d, 0xe8, 0xbf, 0xff, 0xff, // lea rdi, [UPX0]
-    0xb9, 0x00, 0x40, 0x00, 0x00, // mov ecx, 0x4000
-    0x8a, 0x06, // decode_loop: mov al, [rsi]
-    0x34, 0x5a, // xor al, 0x5A
-    0x88, 0x07, // mov [rdi], al
-    0x48, 0xff, 0xc6, // inc rsi
-    0x48, 0xff, 0xc7, // inc rdi
-    0xff, 0xc9, // dec ecx
-    0x75, 0xf1, // jne decode_loop
-    0x5d, 0x5f, 0x5e, 0x5b, // pop rbp, rdi, rsi, rbx
-    0xe9, 0xc9, 0xbf, 0xff, 0xff, // jmp OEP (0x140001000)
-  ]);
-
-  const streamOff = 0x1040;
-  const seedInit = 0x74b1c923;
-  writeU32LE(buf, streamOff, UPX_STREAM_MAGIC);
-  writeU32LE(buf, streamOff + 4, 0x53445055);
-  writeU32LE(buf, streamOff + 8, inner.length);
-  writeU32LE(buf, streamOff + 12, seedInit);
-
-  let state = seedInit >>> 0;
-  for (let k = 0; k < inner.length; k++) {
-    if ((k & 3) === 0) {
-      state ^= state << 13;
-      state ^= state >>> 17;
-      state ^= state << 5;
-      state >>>= 0;
-    }
-    const mask = (state >>> ((k & 3) * 8)) & 0xff;
-    buf[streamOff + 16 + k] = inner[k] ^ mask;
-  }
-
-  return buf;
-}
-
-/**
- * Worker-side large unpacked PE32+ x64 stress generator (e.g. 32 MB or 64 MB).
- * Synthesizes a valid multi-section PE32+ executable filled with realistic, structured
- * 64-byte x86-64 functions (~8.5 million - ~17 million instructions!) in < 120 ms inside
- * the Web Worker using 64 KiB block stamping so memory stays flat and UI never blocks.
- */
-export function buildLargeUnpackedPeStressImage(
-  sizeMb: number,
-  onProgress?: (stage: string, pct: number) => void
-): Uint8Array {
-  const clampedMb = Math.max(4, Math.min(128, Math.floor(sizeMb)));
-  const totalBytes = clampedMb * 1024 * 1024;
-  const headerSize = 0x1000;
-  const rdataSize = 0x10000; // 64 KiB .rdata
-  const textSize = totalBytes - headerSize - rdataSize;
-
-  onProgress?.(`Allocating ${clampedMb} MB unpacked PE32+ image in Web Worker`, 5);
-  const buf = new Uint8Array(totalBytes);
-
-  // DOS + PE32+ Header
-  buf[0] = 0x4d;
-  buf[1] = 0x5a;
-  writeU32LE(buf, 0x3c, 0x80);
-
-  const pe = 0x80;
-  buf[pe] = 0x50;
-  buf[pe + 1] = 0x45;
-  writeU16LE(buf, pe + 4, 0x8664);
-  writeU16LE(buf, pe + 6, 2); // .text + .rdata
-  writeU16LE(buf, pe + 20, 0xf0);
-  writeU16LE(buf, pe + 22, 0x0022);
-
-  const opt = pe + 24;
-  writeU16LE(buf, opt + 0, 0x20b);
-  writeU32LE(buf, opt + 4, textSize);
-  writeU32LE(buf, opt + 16, 0x1000); // EntryPoint RVA
-  writeU32LE(buf, opt + 20, 0x1000);
-  writeU64LE(buf, opt + 24, 0x40000000, 0x00000001); // 0x140000000
-  writeU32LE(buf, opt + 32, 0x1000);
-  writeU32LE(buf, opt + 36, 0x1000);
-  writeU32LE(buf, opt + 56, totalBytes + 0x1000);
-  writeU32LE(buf, opt + 60, 0x400);
-  writeU32LE(buf, opt + 108, 16);
-
-  const rdataRva = 0x1000 + textSize;
-  const dd = opt + 112;
-  writeU32LE(buf, dd + 8, rdataRva); // Import Directory
-  writeU32LE(buf, dd + 12, 40);
-
-  const sh = opt + 0xf0;
-  writeAscii(buf, sh, '.text');
-  writeU32LE(buf, sh + 8, textSize);
-  writeU32LE(buf, sh + 12, 0x1000);
-  writeU32LE(buf, sh + 16, textSize);
-  writeU32LE(buf, sh + 20, 0x1000);
-  writeU32LE(buf, sh + 36, 0x60000020);
-
-  writeAscii(buf, sh + 40, '.rdata');
-  writeU32LE(buf, sh + 48, rdataSize);
-  writeU32LE(buf, sh + 52, rdataRva);
-  writeU32LE(buf, sh + 56, rdataSize);
-  writeU32LE(buf, sh + 60, rdataRva);
-  writeU32LE(buf, sh + 76, 0x40000040);
-
-  // Populate .rdata imports & diagnostic strings
-  writeU32LE(buf, rdataRva, rdataRva + 0x40);
-  writeU32LE(buf, rdataRva + 12, rdataRva + 0x80);
-  writeU32LE(buf, rdataRva + 16, rdataRva + 0x60);
-  writeAscii(buf, rdataRva + 0x80, 'KERNEL32.dll');
-  writeU16LE(buf, rdataRva + 0xa0, 0x10);
-  writeAscii(buf, rdataRva + 0xa2, 'QueryPerformanceCounter');
-  writeU16LE(buf, rdataRva + 0xd0, 0x24);
-  writeAscii(buf, rdataRva + 0xd2, 'VirtualProtect');
-  writeU64LE(buf, rdataRva + 0x40, rdataRva + 0xa0, 0);
-  writeU64LE(buf, rdataRva + 0x48, rdataRva + 0xd0, 0);
-  writeU64LE(buf, rdataRva + 0x60, rdataRva + 0xa0, 0);
-  writeU64LE(buf, rdataRva + 0x68, rdataRva + 0xd0, 0);
-
-  const stringRvas: number[] = [];
-  let strCursor = rdataRva + 0x120;
-  for (let s = 0; s < 120 && strCursor + 96 < totalBytes; s++) {
-    stringRvas.push(strCursor);
-    strCursor += writeAscii(
-      buf,
-      strCursor,
-      `[module::subsystem_${s.toString().padStart(3, '0')}] unpacked worker dispatch frame ready`
-    );
-  }
-
-  // Build three 64 KiB templates (high-density 48B functions, medium 80B functions, sparse 192B functions)
-  // so the 32 MB / 64 MB stress image exhibits realistic undulating subsystem density across the minimap!
-  const blockSize = 65536;
-  const buildTemplateWithStride = (fnStride: number): Uint8Array => {
-    const tpl = new Uint8Array(blockSize);
-    tpl.fill(0xcc);
-    const count = Math.floor(blockSize / fnStride);
-    for (let fn = 0; fn < count; fn++) {
-      const base = fn * fnStride;
-      const imm = (fn * 13 + 7) & 0x7f;
-      const relNextFn = fn + 1 < count ? fnStride - 33 : -fnStride - 33;
-      let c = base;
-      c = emitBytes(tpl, c, [
-        0xf3, 0x0f, 0x1e, 0xfa, // endbr64 (offset +0)
-        0x55, // push rbp (+4)
-        0x48, 0x89, 0xe5, // mov rbp, rsp (+5)
-        0x48, 0x83, 0xec, 0x20, // sub rsp, 0x20 (+8)
-        0x48, 0x8d, 0x0d, 0x00, 0x00, 0x00, 0x00, // lea rcx, [rip + disp32] (+12..+19, patched per block to .rdata string!)
-        0x48, 0x89, 0x4d, 0xf8, // mov [rbp - 0x08], rcx (+19..+23)
-        0x48, 0x85, 0xc9, // test rcx, rcx (+23..+26)
-        0x74, 0x19, // je +0x19 -> add rsp, 0x20 (+26..+28)
-        0xe8,
-        relNextFn & 0xff,
-        (relNextFn >> 8) & 0xff,
-        (relNextFn >> 16) & 0xff,
-        (relNextFn >> 24) & 0xff, // call neighbor function (+28..+33)
-        0x48, 0x83, 0xc0, imm, // add rax, imm8 (+33..+37)
-        0x48, 0x89, 0x45, 0xf0, // mov [rbp - 0x10], rax (+37..+41)
-        0x48, 0x31, 0xd0, // xor rax, rdx (+41..+44)
-        0x48, 0x83, 0xf8, 0x20, // cmp rax, 0x20 (+44..+48)
-        0x7f, 0x03, // jg +3 (+48..+50)
-        0x48, 0x89, 0xd0, // mov rax, rdx (+50..+53)
-        0x48, 0x83, 0xc4, 0x20, // add rsp, 0x20 (+53..+57)
-        0x5d, // pop rbp (+57..+58)
-        0xc3, // ret (+58..+59)
-      ]);
-      void c;
-    }
-    return tpl;
+  // Populate .rdata (raw 0x1400, RVA 0x2000)
+  const rdataRaw = 0x1400;
+  const strMap: Record<string, number> = {};
+  let strCursor = 0x20;
+  const addStr = (key: string, val: string) => {
+    strMap[key] = 0x2000 + strCursor;
+    strCursor += writeAscii(buf, rdataRaw + strCursor, val, true);
+    while (strCursor & 7) strCursor++;
   };
 
-  const denseTpl = buildTemplateWithStride(64);
-  const mediumTpl = buildTemplateWithStride(96);
-  const sparseTpl = buildTemplateWithStride(192);
+  addStr('banner', 'DisasmStudio Session Portal v2.6\t[x64]\n');
+  addStr('user', 'operator_alice');
+  addStr('date', '2026-12-08');
+  addStr('license', 'DS-2026-PRO-OK');
+  addStr('config', 'config\\session.json');
+  addStr('granted', 'Session authorized\t[OK]\n');
+  addStr('denied', 'Access denied: invalid session token or date\r\n');
+  addStr('indirectTarget', ' IndirectVaultPolicy::EnforceStrictCheck ');
 
-  onProgress?.(`Synthesizing ${(textSize / (1024 * 1024)).toFixed(1)} MB x86-64 .text section`, 20);
-  let dest = 0x1000;
-  const textEnd = 0x1000 + textSize;
-  let stamped = 0;
-  while (dest < textEnd) {
-    const chunk = Math.min(blockSize, textEnd - dest);
-    const wave = stamped % 8;
-    const chosenTpl =
-      wave === 0 || wave === 1 || wave === 4
-        ? denseTpl
-        : wave === 3 || wave === 7
-          ? sparseTpl
-          : mediumTpl;
-    const chosenStride =
-      chosenTpl === denseTpl ? 64 : chosenTpl === sparseTpl ? 192 : 96;
+  // Pointer-to-string indirection slot at RVA 0x2300 -> points to VA of `indirectTarget`
+  const ptrSlotRva = 0x2300;
+  dv.setBigUint64(rdataRaw + 0x300, imageBase + BigInt(strMap.indirectTarget), true);
 
-    buf.set(chosenTpl.subarray(0, chunk), dest);
+  // Populate .idata (raw 0x2400, RVA 0x3000)
+  const idataRaw = 0x2400;
+  // 2 descriptors (KERNEL32.dll, USER32.dll) + null terminator (3 * 20 = 60 bytes)
+  // KERNEL32 ILT @ 0x3080, IAT @ 0x3100, Name @ 0x3180
+  dv.setUint32(idataRaw + 0, 0x3080, true);
+  dv.setUint32(idataRaw + 12, 0x3180, true);
+  dv.setUint32(idataRaw + 16, 0x3100, true);
+  // USER32 ILT @ 0x30b0, IAT @ 0x3130, Name @ 0x3198
+  dv.setUint32(idataRaw + 20 + 0, 0x30b0, true);
+  dv.setUint32(idataRaw + 20 + 12, 0x3198, true);
+  dv.setUint32(idataRaw + 20 + 16, 0x3130, true);
 
-    // Patch all functions in each 64 KiB block with real RIP-relative disp32 into .rdata strings
-    if (stringRvas.length > 0) {
-      const patchFns = Math.floor(chunk / chosenStride);
-      for (let f = 0; f < patchFns; f++) {
-        const leaOff = dest + f * chosenStride + 12;
-        if (leaOff + 7 <= textEnd) {
-          const targetStrRva = stringRvas[(stamped * 7 + f) % stringRvas.length];
-          const disp = targetStrRva - (leaOff + 7);
-          writeU32LE(buf, leaOff + 3, disp >>> 0);
-        }
-      }
-    }
+  writeAscii(buf, idataRaw + 0x180, 'KERNEL32.dll', true);
+  writeAscii(buf, idataRaw + 0x198, 'USER32.dll', true);
 
-    dest += chunk;
-    stamped++;
+  // Hint/Name entries
+  dv.setUint16(idataRaw + 0x200, 0x0110, true);
+  writeAscii(buf, idataRaw + 0x202, 'GetLocalTime', true);
+  dv.setUint16(idataRaw + 0x220, 0x0084, true);
+  writeAscii(buf, idataRaw + 0x222, 'CreateFileA', true);
+  dv.setUint16(idataRaw + 0x240, 0x00b2, true);
+  writeAscii(buf, idataRaw + 0x242, 'ExitProcess', true);
+  dv.setUint16(idataRaw + 0x260, 0x0214, true);
+  writeAscii(buf, idataRaw + 0x262, 'MessageBoxA', true);
+
+  // KERNEL32 thunks (IAT RVA: GetLocalTime=0x3100, CreateFileA=0x3108, ExitProcess=0x3110)
+  dv.setBigUint64(idataRaw + 0x080, 0x3200n, true);
+  dv.setBigUint64(idataRaw + 0x088, 0x3220n, true);
+  dv.setBigUint64(idataRaw + 0x090, 0x3240n, true);
+  dv.setBigUint64(idataRaw + 0x100, 0x3200n, true);
+  dv.setBigUint64(idataRaw + 0x108, 0x3220n, true);
+  dv.setBigUint64(idataRaw + 0x110, 0x3240n, true);
+
+  // USER32 thunk (IAT RVA: MessageBoxA=0x3130)
+  dv.setBigUint64(idataRaw + 0x0b0, 0x3260n, true);
+  dv.setBigUint64(idataRaw + 0x130, 0x3260n, true);
+
+  // Populate .text (raw 0x0400, RVA 0x1000)
+  const textRaw = 0x0400;
+  buf.fill(0xcc, textRaw, textRaw + 0x0300);
+
+  // Function 1 @ RVA 0x1000 (`entry`, RBP-framed, 16-byte ABI aligned: 8 ret + 8 rbp + 8 rbx + 0x28 sub = 64 B)
+  let c = 0;
+  const emit = (...bytes: number[]) => {
+    for (const b of bytes) buf[textRaw + c++] = b & 0xff;
+  };
+
+  // Prologue: push rbp; mov rbp, rsp; push rbx; sub rsp, 0x28
+  emit(0x55); // push rbp
+  emit(0x48, 0x89, 0xe5); // mov rbp, rsp
+  emit(0x53); // push rbx
+  emit(0x48, 0x83, 0xec, 0x28); // sub rsp, 0x28
+
+  // lea rcx, [rip + banner]
+  emit(0x48, 0x8d, 0x0d, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.banner);
+
+  // mov qword ptr [rbp - 0x18], rcx
+  emit(0x48, 0x89, 0x4d, 0xe8);
+
+  // lea rdx, [rip + config]
+  emit(0x48, 0x8d, 0x15, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.config);
+
+  // call qword ptr [rip + KERNEL32!CreateFileA (0x3108)]
+  emit(0xff, 0x15, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, 0x3108);
+
+  // lea rcx, [rip + user]; lea rdx, [rip + license]; call verify_session_gate (RVA 0x1080)
+  emit(0x48, 0x8d, 0x0d, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.user);
+  emit(0x48, 0x8d, 0x15, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.license);
+  emit(0xe8, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, 0x1080);
+
+  // test eax, eax; je denied_branch
+  emit(0x85, 0xc0); // test eax, eax
+  const jeOff = c;
+  emit(0x74, 0x00); // je +rel8 (patched below)
+
+  // Authorized path: lea rdx, [rip + granted]; xor ecx, ecx; call USER32!MessageBoxA (0x3130); xor eax, eax; jmp epilogue
+  emit(0x48, 0x8d, 0x15, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.granted);
+  emit(0x31, 0xc9); // xor ecx, ecx
+  emit(0xff, 0x15, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, 0x3130);
+  emit(0x31, 0xc0); // xor eax, eax
+  const jmpEpiOff = c;
+  emit(0xeb, 0x00); // jmp short epilogue
+
+  // Denied branch target
+  const deniedRvaOff = c;
+  buf[textRaw + jeOff + 1] = (deniedRvaOff - (jeOff + 2)) & 0xff;
+  emit(0x48, 0x8d, 0x15, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.denied);
+  emit(0xb8, 0x01, 0x00, 0x00, 0x00); // mov eax, 1
+
+  // Epilogue: add rsp, 0x28; pop rbx; pop rbp; ret
+  const epiOff = c;
+  buf[textRaw + jmpEpiOff + 1] = (epiOff - (jmpEpiOff + 2)) & 0xff;
+  emit(0x48, 0x83, 0xc4, 0x28); // add rsp, 0x28
+  emit(0x5b); // pop rbx
+  emit(0x5d); // pop rbp
+  emit(0xc3); // ret
+  const fn1End = 0x1000 + c;
+
+  // Function 2 @ RVA 0x1080 (`verify_session_gate`, RSP-framed FPO: 8 ret + 0x28 sub = 48 B -> 16-byte aligned!)
+  c = 0x80;
+  emit(0x48, 0x83, 0xec, 0x28); // sub rsp, 0x28
+  emit(0x48, 0x89, 0x4c, 0x24, 0x10); // mov qword ptr [rsp + 0x10], rcx
+  emit(0x48, 0x89, 0x54, 0x24, 0x18); // mov qword ptr [rsp + 0x18], rdx
+
+  // Pointer-to-string indirection load: mov rax, qword ptr [rip + ptrSlotRva]
+  emit(0x48, 0x8b, 0x05, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, ptrSlotRva);
+
+  // lea r8, [rip + date]
+  emit(0x4c, 0x8d, 0x05, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.date);
+
+  // lea rcx, [rsp + 0x10]; call KERNEL32!GetLocalTime (0x3100)
+  emit(0x48, 0x8d, 0x4c, 0x24, 0x10);
+  emit(0xff, 0x15, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, 0x3100);
+
+  // cmp dword ptr [rsp + 0x10], 0; jne ok_gate
+  emit(0x83, 0x7c, 0x24, 0x10, 0x00);
+  emit(0x75, 0x07); // jne +7
+  emit(0x31, 0xc0); // xor eax, eax
+  emit(0x48, 0x83, 0xc4, 0x28); // add rsp, 0x28
+  emit(0xc3); // ret (early guard epilogue 1)
+
+  // ok_gate: call audit_helper (0x1100); mov eax, 1; add rsp, 0x28; ret (epilogue 2)
+  emit(0xe8, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, 0x1100);
+  emit(0xb8, 0x01, 0x00, 0x00, 0x00);
+  emit(0x48, 0x83, 0xc4, 0x28);
+  emit(0xc3);
+  const fn2End = 0x1000 + c;
+
+  // Function 3 @ RVA 0x1100 (`audit_telemetry_tick`, RBP-framed leaf)
+  c = 0x100;
+  emit(0x55); // push rbp
+  emit(0x48, 0x89, 0xe5); // mov rbp, rsp
+  emit(0x48, 0x83, 0xec, 0x20); // sub rsp, 0x20
+  emit(0x48, 0x8d, 0x05, 0, 0, 0, 0); // lea rax, [rip + granted]
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.granted);
+  emit(0x48, 0x89, 0x45, 0xf8); // mov qword ptr [rbp - 0x8], rax
+  emit(0xc9); // leave
+  emit(0xc3); // ret
+  const fn3End = 0x1000 + c;
+
+  // Populate .pdata RUNTIME_FUNCTION entries (BeginAddress, EndAddress, UnwindInfoAddress)
+  const pdataRaw = 0x3400;
+  const rtFns = [
+    [0x1000, fn1End, 0x2500],
+    [0x1080, fn2End, 0x2510],
+    [0x1100, fn3End, 0x2520],
+  ];
+  rtFns.forEach(([begin, end, unwind], idx) => {
+    dv.setUint32(pdataRaw + idx * 12 + 0, begin, true);
+    dv.setUint32(pdataRaw + idx * 12 + 4, end, true);
+    dv.setUint32(pdataRaw + idx * 12 + 8, unwind, true);
+  });
+
+  // Stamp valid PE CheckSum
+  const { checksum, checksumOffset } = computePeFileChecksum(buf);
+  if (checksumOffset >= 0) {
+    dv.setUint32(checksumOffset, checksum, true);
   }
+  return buf;
+}
+
+/**
+ * Deterministic UPX-packed PE32+ container (`upx_packed_client.exe`) wrapping `session_portal_x64.exe`
+ * inside a `0x55505831` (`UPX1`) xorshift32 high-entropy stream so 1-click Static Unpack recovers
+ * the inner PE32+ image byte-identically.
+ */
+export function createUpxPackedSample(): Uint8Array {
+  const inner = createSessionPortalPe64();
+  const upx1RawSize = Math.ceil((20 + inner.length) / 0x200) * 0x200;
+  const totalSize = 0x400 + 0x200 + upx1RawSize;
+  const buf = new Uint8Array(totalSize);
+  const dv = new DataView(buf.buffer);
+  const imageBase = 0x140000000n;
+
+  buf[0] = 0x4d;
+  buf[1] = 0x5a;
+  dv.setUint32(0x3c, 0x80, true);
+
+  const pe = 0x80;
+  writeAscii(buf, pe, 'PE', false);
+  dv.setUint16(pe + 4, 0x8664, true);
+  dv.setUint16(pe + 6, 2, true); // UPX0, UPX1
+  dv.setUint32(pe + 8, 0x67554299, true);
+  dv.setUint16(pe + 20, 0xf0, true);
+  dv.setUint16(pe + 22, 0x0022, true);
+
+  const opt = pe + 24;
+  dv.setUint16(opt + 0, 0x020b, true);
+  dv.setUint32(opt + 4, upx1RawSize, true);
+  dv.setUint32(opt + 16, 0x9000, true); // Stub entry point in UPX1 @ RVA 0x9000
+  dv.setUint32(opt + 20, 0x1000, true);
+  dv.setBigUint64(opt + 24, imageBase, true);
+  dv.setUint32(opt + 32, 0x1000, true);
+  dv.setUint32(opt + 36, 0x0200, true);
+  dv.setUint16(opt + 40, 6, true);
+  dv.setUint16(opt + 48, 6, true);
+  dv.setUint32(opt + 56, 0x10000, true);
+  dv.setUint32(opt + 60, 0x0400, true);
+  dv.setUint16(opt + 68, 3, true);
+  dv.setUint32(opt + 108, 16, true);
+
+  const shBase = opt + 0xf0;
+  // Section 0: UPX0 (virtual reservation, minimal raw stub)
+  writeAscii(buf, shBase, 'UPX0', false);
+  dv.setUint32(shBase + 8, 0x8000, true);
+  dv.setUint32(shBase + 12, 0x1000, true);
+  dv.setUint32(shBase + 16, 0x0200, true);
+  dv.setUint32(shBase + 20, 0x0400, true);
+  dv.setUint32(shBase + 36, 0xe0000080, true);
+
+  // Section 1: UPX1 (compressed stream + unpacker stub)
+  const sh1 = shBase + 40;
+  writeAscii(buf, sh1, 'UPX1', false);
+  dv.setUint32(sh1 + 8, Math.max(0x5000, upx1RawSize), true);
+  dv.setUint32(sh1 + 12, 0x9000, true);
+  dv.setUint32(sh1 + 16, upx1RawSize, true);
+  dv.setUint32(sh1 + 20, 0x0600, true);
+  dv.setUint32(sh1 + 36, 0xe0000040, true);
+
+  writeAscii(buf, 0x0410, 'UPX! 4.24 stub loader', true);
+
+  // UPX1 stream header @ raw 0x0600: magic 0x55505831, unpackedLen, seed
+  const upxRaw = 0x0600;
+  const seed0 = 0x9e3779b9;
+  dv.setUint32(upxRaw + 0, 0x55505831, true);
+  dv.setUint32(upxRaw + 4, inner.length, true);
+  dv.setUint32(upxRaw + 8, seed0, true);
+  // Embed small valid x64 unpacker stub instructions in bytes 12..19 so RVA 0x900c decodes cleanly too
+  buf.set([0x53, 0x56, 0x57, 0x48, 0x31, 0xc0, 0xeb, 0xfe], upxRaw + 12);
+
+  let state = seed0 >>> 0;
+  for (let i = 0; i < inner.length; i++) {
+    state ^= (state << 13) >>> 0;
+    state ^= state >>> 17;
+    state ^= (state << 5) >>> 0;
+    buf[upxRaw + 20 + i] = inner[i] ^ (state & 0xff);
+  }
+
+  const { checksum, checksumOffset } = computePeFileChecksum(buf);
+  if (checksumOffset >= 0) {
+    dv.setUint32(checksumOffset, checksum, true);
+  }
+  return buf;
+}
+
+/**
+ * Deterministic ELF64 x86-64 Linux daemon sample (`telemetry_daemon_elf64`, 8 KiB).
+ */
+export function createElf64Sample(): Uint8Array {
+  const buf = new Uint8Array(0x2000);
+  const dv = new DataView(buf.buffer);
+
+  // ELF64 Header
+  buf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+  dv.setUint16(16, 2, true); // ET_EXEC
+  dv.setUint16(18, 0x3e, true); // EM_X86_64
+  dv.setUint32(20, 1, true);
+  dv.setBigUint64(24, 0x401000n, true); // e_entry
+  dv.setBigUint64(32, 64n, true); // e_phoff
+  dv.setBigUint64(40, 0x1800n, true); // e_shoff
+  dv.setUint16(52, 64, true);
+  dv.setUint16(54, 56, true);
+  dv.setUint16(56, 1, true);
+  dv.setUint16(58, 64, true);
+  dv.setUint16(60, 4, true); // null, .text, .rodata, .shstrtab
+  dv.setUint16(62, 3, true); // e_shstrndx
+
+  // .shstrtab @ 0x1700
+  const shstr = 0x1700;
+  buf[shstr] = 0;
+  writeAscii(buf, shstr + 1, '.text', true); // 1
+  writeAscii(buf, shstr + 7, '.rodata', true); // 7
+  writeAscii(buf, shstr + 15, '.shstrtab', true); // 15
+
+  // Section Headers @ 0x1800 (64 bytes each)
+  const writeSh64 = (
+    idx: number,
+    nameOff: number,
+    type: number,
+    flags: bigint,
+    addr: bigint,
+    off: bigint,
+    size: bigint
+  ) => {
+    const base = 0x1800 + idx * 64;
+    dv.setUint32(base + 0, nameOff, true);
+    dv.setUint32(base + 4, type, true);
+    dv.setBigUint64(base + 8, flags, true);
+    dv.setBigUint64(base + 16, addr, true);
+    dv.setBigUint64(base + 24, off, true);
+    dv.setBigUint64(base + 32, size, true);
+  };
+  writeSh64(1, 1, 1, 0x6n, 0x401000n, 0x0400n, 0x0800n); // .text
+  writeSh64(2, 7, 1, 0x2n, 0x402000n, 0x0c00n, 0x0800n); // .rodata
+  writeSh64(3, 15, 3, 0x0n, 0n, 0x1700n, 0x0040n); // .shstrtab
+
+  // .rodata strings @ raw 0x0c00 (VA 0x402000)
+  writeAscii(buf, 0x0c20, 'disasmstudio-telemetryd/2.6\tready\n', true);
+  writeAscii(buf, 0x0c50, '/etc/telemetryd/agent.conf', true);
+  writeAscii(buf, 0x0c80, 'heartbeat_interval_ms=2500', true);
+
+  // .text @ raw 0x0400 (VA 0x401000)
+  const code = [
+    0x55, // push rbp
+    0x48, 0x89, 0xe5, // mov rbp, rsp
+    0x48, 0x83, 0xec, 0x20, // sub rsp, 0x20
+    0x48, 0x8d, 0x3d, 0x11, 0x10, 0x00, 0x00, // lea rdi, [rip + 0x1011] -> 0x402020
+    0x48, 0x8d, 0x35, 0x3a, 0x10, 0x00, 0x00, // lea rsi, [rip + 0x103a] -> 0x402050
+    0xe8, 0x13, 0x00, 0x00, 0x00, // call 0x401030
+    0x31, 0xc0, // xor eax, eax
+    0xc9, // leave
+    0xc3, // ret
+  ];
+  buf.set(code, 0x0400);
+
+  // Helper function @ VA 0x401030
+  const helper = [
+    0x55,
+    0x48, 0x89, 0xe5,
+    0x48, 0x8d, 0x05, 0x45, 0x10, 0x00, 0x00, // lea rax, [rip + 0x1045] -> 0x402080
+    0x5d,
+    0xc3,
+  ];
+  buf.set(helper, 0x0430);
 
   return buf;
 }
+
+/**
+ * On-demand 64 MiB PE32+ x64 stress binary (`unpacked_engine_64mb_x64.exe`) with > 16.7M virtual rows
+ * across 16,384 4 KiB CodePages to exercise O(log P) Fenwick virtualization and 32-page LRU memory bounds.
+ */
+export function create64MbStressPeBinary(): Uint8Array {
+  const totalBytes = 64 * 1024 * 1024; // 67,108,864 bytes
+  const buf = new Uint8Array(totalBytes);
+  const dv = new DataView(buf.buffer);
+  const imageBase = 0x140000000n;
+
+  buf[0] = 0x4d;
+  buf[1] = 0x5a;
+  dv.setUint32(0x3c, 0x80, true);
+
+  const pe = 0x80;
+  writeAscii(buf, pe, 'PE', false);
+  dv.setUint16(pe + 4, 0x8664, true);
+  dv.setUint16(pe + 6, 2, true); // .text (63.5 MiB), .rdata (512 KiB - 1 KiB headers)
+  dv.setUint32(pe + 8, 0x67559900, true);
+  dv.setUint16(pe + 20, 0xf0, true);
+  dv.setUint16(pe + 22, 0x0022, true);
+
+  const textRawOff = 0x0400;
+  const textRawSize = 0x03f80000; // 63.5 MiB (~22.1M estimated virtual rows!)
+  const rdataRawOff = textRawOff + textRawSize;
+  const rdataRawSize = totalBytes - rdataRawOff;
+  const rdataRva = 0x1000 + textRawSize;
+
+  const opt = pe + 24;
+  dv.setUint16(opt + 0, 0x020b, true);
+  dv.setUint32(opt + 4, textRawSize, true);
+  dv.setUint32(opt + 8, rdataRawSize, true);
+  dv.setUint32(opt + 16, 0x1000, true);
+  dv.setUint32(opt + 20, 0x1000, true);
+  dv.setBigUint64(opt + 24, imageBase, true);
+  dv.setUint32(opt + 32, 0x1000, true);
+  dv.setUint32(opt + 36, 0x0200, true);
+  dv.setUint32(opt + 56, rdataRva + 0x80000, true);
+  dv.setUint32(opt + 60, 0x0400, true);
+  dv.setUint16(opt + 68, 3, true);
+  dv.setUint32(opt + 108, 16, true);
+
+  const shBase = opt + 0xf0;
+  writeAscii(buf, shBase, '.text', false);
+  dv.setUint32(shBase + 8, textRawSize, true);
+  dv.setUint32(shBase + 12, 0x1000, true);
+  dv.setUint32(shBase + 16, textRawSize, true);
+  dv.setUint32(shBase + 20, textRawOff, true);
+  dv.setUint32(shBase + 36, 0x60000020, true);
+
+  const sh1 = shBase + 40;
+  writeAscii(buf, sh1, '.rdata', false);
+  dv.setUint32(sh1 + 8, rdataRawSize, true);
+  dv.setUint32(sh1 + 12, rdataRva, true);
+  dv.setUint32(sh1 + 16, rdataRawSize, true);
+  dv.setUint32(sh1 + 20, rdataRawOff, true);
+  dv.setUint32(sh1 + 36, 0x40000040, true);
+
+  // Stamp realistic x64 function blocks every 64 KiB across the 63.5 MiB .text section
+  // and fill the page lead-ins with clean multi-byte x64 sequences (including 4 KiB crossing instructions)
+  const blockTemplate = new Uint8Array([
+    0x55, // push rbp
+    0x48, 0x89, 0xe5, // mov rbp, rsp
+    0x48, 0x83, 0xec, 0x20, // sub rsp, 0x20
+    0x48, 0x89, 0x4d, 0xf8, // mov [rbp-8], rcx
+    0x48, 0x85, 0xc9, // test rcx, rcx
+    0x74, 0x07, // je +7
+    0x48, 0x83, 0xc1, 0x01, // add rcx, 1
+    0x48, 0x89, 0xc8, // mov rax, rcx
+    0xc9, // leave
+    0xc3, // ret
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // alignment nops (32 bytes total)
+  ]);
+
+  // Fast 4 KiB tile fill using `TypedArray.set` doubling so 64 MiB initializes in < 25 ms
+  const tile4k = new Uint8Array(4096);
+  for (let off = 0; off < 4096; off += 32) {
+    tile4k.set(blockTemplate, off);
+  }
+  buf.set(tile4k, textRawOff);
+  let filled = 4096;
+  while (filled < textRawSize) {
+    const copyLen = Math.min(filled, textRawSize - filled);
+    buf.copyWithin(textRawOff + filled, textRawOff, textRawOff + copyLen);
+    filled += copyLen;
+  }
+
+  // Place landmark strings in .rdata
+  writeAscii(buf, rdataRawOff + 0x20, 'Engine64MB::StreamingWorldRenderer::Init\t[OK]\n', true);
+  writeAscii(buf, rdataRawOff + 0x60, 'Engine64MB::ShaderPipelineCache::WarmupComplete', true);
+  writeAscii(buf, rdataRawOff + 0xa0, 'config\\engine_64mb_profile.json', true);
+
+  return buf;
+}
+
+export const SAMPLE_BINARIES: SampleBinaryDescriptor[] = [
+  {
+    id: 'session_portal_x64',
+    name: 'session_portal_x64.exe',
+    subtitle: 'PE32+ x64 auth gate, pointer strings & RBP/FPO frames',
+    badge: 'PE32+ x64',
+    sizeLabel: '16 KB',
+    build: createSessionPortalPe64,
+  },
+  {
+    id: 'upx_packed_client',
+    name: 'upx_packed_client.exe',
+    subtitle: 'UPX1 high-entropy packed PE32+ (1-click Static Unpack)',
+    badge: 'UPX1 Packed',
+    sizeLabel: '18 KB',
+    build: createUpxPackedSample,
+  },
+  {
+    id: 'telemetry_daemon_elf64',
+    name: 'telemetry_daemon_elf64',
+    subtitle: 'ELF64 SysV x86-64 Linux daemon (.text + .rodata)',
+    badge: 'ELF64',
+    sizeLabel: '8 KB',
+    build: createElf64Sample,
+  },
+  {
+    id: 'unpacked_engine_64mb_x64',
+    name: 'unpacked_engine_64mb_x64.exe',
+    subtitle: '64 MB PE32+ stress image (>22M virtual rows, 32-page LRU)',
+    badge: '64 MB Stress',
+    sizeLabel: '64 MB',
+    build: create64MbStressPeBinary,
+  },
+];

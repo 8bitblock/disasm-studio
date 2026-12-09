@@ -5,10 +5,12 @@
 // docking + 3D-accelerated (hardware) rendering enabled.
 //
 #include "App.h"
+#include "Core/ArtifactWrite.h"
 #include "Core/PeRepack.h"
 #include "Core/Preferences.h"
 #include "Core/ProcessManager.h"
 #include "Core/ProcessMemorySession.h"
+#include "Core/UpxUnpack.h"
 #include "Core/WindowsPrivilege.h"
 #include "Ui/Fonts.h"
 #include "resource.h"
@@ -374,7 +376,8 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                                            bool skipProcCheck,
                                            const std::wstring& explicitLogPathW = {},
                                            bool verifyOnly = false,
-                                           bool dryRunOnly = false) {
+                                           bool dryRunOnly = false,
+                                           bool preferUnpackedCli = false) {
     const bool headlessPreflightOnly = verifyOnly || dryRunOnly;
     PatchLauncherAuditLogger audit(manifestPathW, explicitLogPathW);
     audit.write("INFO", "INIT",
@@ -383,6 +386,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                 " skipProcCheck=" + (skipProcCheck ? "1" : "0") +
                 " verifyOnly=" + (verifyOnly ? "1" : "0") +
                 " dryRunOnly=" + (dryRunOnly ? "1" : "0") +
+                " preferUnpackedCli=" + (preferUnpackedCli ? "1" : "0") +
                 " forwardedArgsLen=" + std::to_string(forwardedArgsW.size()));
 
     const std::filesystem::path manifestFs(manifestPathW);
@@ -431,9 +435,74 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                 " settleMs=" + std::to_string(manifest.settleDelayMs) +
                 " timeoutMs=" + std::to_string(manifest.timeoutMs));
 
+    const bool explicitUnpackedCli = preferUnpackedCli;
     std::filesystem::path targetFs;
     std::error_code ec;
-    if (!manifest.targetFileName.empty()) {
+    bool redirectedUnpackedToNormal = false;
+
+    if (explicitUnpackedCli) {
+        const auto unpackedCandidates = ds::BuildOrderedUnpackedCandidateNames(
+            !manifest.targetFileName.empty() ? manifest.targetFileName : manifest.targetFallbackPath);
+        for (const auto& candName : unpackedCandidates) {
+            ec.clear();
+            const std::filesystem::path candPath = manifestFs.parent_path() / WideFromUtf8(candName);
+            if (std::filesystem::exists(candPath, ec) && !ec) {
+                targetFs = candPath;
+                audit.write("INFO", "UNPACKED_OPT_IN_RESOLVE",
+                            "Explicit --unpacked requested: selected \"" + candName + "\"");
+                break;
+            }
+        }
+    } else {
+        // Default behavior: ALWAYS prioritize the real normal executable (e.g. `MyApp.exe`)
+        // over any unpacked analysis artifact (`MyApp.unpacked.exe`, `MyApp.static-unpacked.exe`,
+        // `MyApp.passive-reconstructed.exe`, etc.), even if an older manifest recorded the unpacked name.
+        bool targetWasUnpackedName = false;
+        const std::string normalTargetName =
+            ds::ResolveRealNormalExecutableName(manifest.targetFileName, &targetWasUnpackedName);
+
+        bool fallbackWasUnpackedName = false;
+        const std::string normalFallbackPath =
+            ds::ResolveRealNormalExecutablePath(manifest.targetFallbackPath, &fallbackWasUnpackedName);
+
+        if (!normalTargetName.empty()) {
+            ec.clear();
+            const std::filesystem::path normalSibling = manifestFs.parent_path() / WideFromUtf8(normalTargetName);
+            if (std::filesystem::exists(normalSibling, ec) && !ec) {
+                targetFs = normalSibling;
+                if (targetWasUnpackedName) {
+                    redirectedUnpackedToNormal = true;
+                    audit.write("INFO", "NORMAL_TARGET_RESOLVE",
+                                "Redirected unpacked manifest target \"" + manifest.targetFileName +
+                                "\" -> real normal executable \"" + normalTargetName + "\"");
+                }
+            }
+        }
+        if (targetFs.empty() && !normalFallbackPath.empty()) {
+            ec.clear();
+            const std::filesystem::path normalFb(WideFromUtf8(normalFallbackPath));
+            const std::filesystem::path normalFbSibling = manifestFs.parent_path() / normalFb.filename();
+            if (std::filesystem::exists(normalFbSibling, ec) && !ec) {
+                targetFs = normalFbSibling;
+                if (targetWasUnpackedName || fallbackWasUnpackedName) {
+                    redirectedUnpackedToNormal = true;
+                    audit.write("INFO", "NORMAL_TARGET_RESOLVE",
+                                "Resolved real normal executable sibling \"" +
+                                Utf8FromWide(normalFbSibling.wstring().c_str()) + "\"");
+                }
+            } else if (std::filesystem::exists(normalFb, ec) && !ec) {
+                targetFs = normalFb;
+                if (targetWasUnpackedName || fallbackWasUnpackedName) {
+                    redirectedUnpackedToNormal = true;
+                    audit.write("INFO", "NORMAL_TARGET_RESOLVE",
+                                "Resolved real normal executable fallback \"" + normalFallbackPath + "\"");
+                }
+            }
+        }
+    }
+
+    if (targetFs.empty() && !manifest.targetFileName.empty()) {
+        ec.clear();
         const std::filesystem::path sibling = manifestFs.parent_path() / WideFromUtf8(manifest.targetFileName);
         if (std::filesystem::exists(sibling, ec) && !ec) targetFs = sibling;
     }
@@ -449,7 +518,9 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         std::wstring msg = L"Could not locate target executable '" +
                            WideFromUtf8(manifest.targetFileName) +
                            L"' next to the manifest or at its original path.";
-        ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+        if (!headlessPreflightOnly) {
+            ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+        }
         return 1;
     }
 
@@ -457,7 +528,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
     const std::string targetUtf8 = Utf8FromWide(targetW.c_str());
     audit.write("INFO", "TARGET_RESOLVED", "Resolved target executable=\"" + targetUtf8 + "\"");
 
-    if (!manifest.baselineSpans.empty()) {
+    if (!manifest.baselineSpans.empty() && !redirectedUnpackedToNormal) {
         std::ifstream diskIn(targetFs, std::ios::binary);
         if (!diskIn) {
             audit.write("ERROR", "BASELINE_OPEN",
@@ -488,6 +559,10 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         }
         audit.write("INFO", "BASELINE_OK",
                     "Verified " + std::to_string(manifest.baselineSpans.size()) + " baseline integrity span(s)");
+    } else if (!manifest.baselineSpans.empty() && redirectedUnpackedToNormal) {
+        audit.write("INFO", "BASELINE_SKIP_REDIRECTED",
+                    "Skipped unpacked disk-offset baseline check after redirecting to real normal executable; "
+                    "runtime RVA origBytes verification will gate live patch writes after unpack.");
     }
 
     if (headlessPreflightOnly) {
@@ -960,9 +1035,15 @@ static int RunApplication(HINSTANCE hInstance) {
                     manifestPathW = argv[i + 1];
                     const int nextIdx = i + 2;
                     bool sawDoubleDash = false;
+                    bool manifestPreferUnpacked = false;
                     for (int j = nextIdx; j < argc; ++j) {
                         if (!sawDoubleDash && std::wcscmp(argv[j], L"--") == 0) {
                             sawDoubleDash = true;
+                            continue;
+                        }
+                        if (std::wcscmp(argv[j], L"--unpacked") == 0 ||
+                            std::wcscmp(argv[j], L"--prefer-unpacked") == 0) {
+                            manifestPreferUnpacked = true;
                             continue;
                         }
                         if (std::wcscmp(argv[j], L"--dr") == 0) {
@@ -992,6 +1073,19 @@ static int RunApplication(HINSTANCE hInstance) {
                         if (!forwardedArgsW.empty()) forwardedArgsW.push_back(L' ');
                         forwardedArgsW += QuoteWin32CommandArg(argv[j]);
                     }
+                    if (manifestPathW.empty()) {
+                        ::MessageBoxW(nullptr,
+                                      L"Usage: DisasmStudio.exe --run-patch-manifest <path.dspatch> [--prefer-unpacked] [--log <path.log>] [-- [--verify|--status|--dry-run|--wait] [--dr] [--no-proc-check] <target args...>]",
+                                      L"Patch Launcher", MB_OK | MB_ICONERROR);
+                        ::LocalFree(argv);
+                        return 1;
+                    }
+                    ::LocalFree(argv);
+                    return RunPatchLauncherManifestSession(manifestPathW, forwardedArgsW,
+                                                           manifestForceDrMode, manifestSkipProcCheck,
+                                                           manifestLogPathW,
+                                                           manifestVerifyOnly, manifestDryRunOnly,
+                                                           manifestPreferUnpacked);
                 }
                 break;
             }
@@ -1009,14 +1103,15 @@ static int RunApplication(HINSTANCE hInstance) {
     if (runManifestMode) {
         if (manifestPathW.empty()) {
             ::MessageBoxW(nullptr,
-                          L"Usage: DisasmStudio.exe --run-patch-manifest <path.dspatch> [--log <path.log>] [-- [--verify|--status|--dry-run|--wait] [--dr] [--no-proc-check] <target args...>]",
+                          L"Usage: DisasmStudio.exe --run-patch-manifest <path.dspatch> [--prefer-unpacked] [--log <path.log>] [-- [--verify|--status|--dry-run|--wait] [--dr] [--no-proc-check] <target args...>]",
                           L"Patch Launcher", MB_OK | MB_ICONERROR);
             return 1;
         }
         return RunPatchLauncherManifestSession(manifestPathW, forwardedArgsW,
                                                manifestForceDrMode, manifestSkipProcCheck,
                                                manifestLogPathW,
-                                               manifestVerifyOnly, manifestDryRunOnly);
+                                               manifestVerifyOnly, manifestDryRunOnly,
+                                               false);
     }
 
     // Check persisted Stealth Mode before creating any window so running-process

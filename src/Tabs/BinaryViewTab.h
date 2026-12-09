@@ -52,6 +52,7 @@
 #include "../Core/PathExplore.h"       // PathTree ("Path Explorer" lower tab)
 #include "../Core/Cond.h"              // CondOperand (compiled Watch expressions)
 #include "../Core/TracePlan.h"         // exact, gap-preserving native trace coverage
+#include "../Core/SnippetEmulator.h"   // deterministic sandboxed x86/x64 snippet emulator
 #include <cstdint>
 #include <deque>
 #include <list>
@@ -1223,6 +1224,11 @@ private:
     StartupValidationResult prereqValidation_;
     StartupSmokeTestResult prereqSmoke_;
     bool prereqValidationDirty_ = true;
+    std::string prereqPatchStatus_;
+    bool prereqPatchStatusOk_ = true;
+    SnippetEmulatorResult prereqSnippetResult_;
+    int prereqSnippetMaxSteps_ = 96;
+    bool prereqSnippetFollowCalls_ = true;
 
     std::vector<std::string> decompPythonSplitLines_;
 

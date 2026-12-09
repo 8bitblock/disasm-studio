@@ -2078,4 +2078,206 @@ std::vector<PeRepackPatchSpan> BuildInstructionAlignedPatchSpans(
     return out;
 }
 
+StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    const StartupRequirement& req,
+    std::string_view candidateExample,
+    bool preferLiteralPatch) {
+
+    StartupRequirementPatchPlan plan;
+    if (!binary.loaded() || binary.isMappedImage()) {
+        plan.error = "Static file-backed binary is required to build a prerequisite patch.";
+        return plan;
+    }
+
+    auto tryDataStringSlotAt = [&](uint64_t stringVA) -> bool {
+        if (candidateExample.empty()) return false;
+        uint64_t fileOff = 0;
+        if (!binary.vaToOffset(stringVA, fileOff)) return false;
+        const auto& bytes = binary.bytes();
+        if (fileOff >= bytes.size()) return false;
+
+        // Ensure VA resides in a non-executable section so we never overwrite code with ASCII text.
+        bool inNonExecSection = false;
+        uint64_t secEndOff = bytes.size();
+        for (const auto& sec : binary.sections()) {
+            if (fileOff >= sec.rawOffset && fileOff < sec.rawOffset + sec.rawSize) {
+                if (sec.executable) return false;
+                inNonExecSection = true;
+                secEndOff = std::min<uint64_t>(bytes.size(), sec.rawOffset + sec.rawSize);
+                break;
+            }
+        }
+        if (!inNonExecSection) return false;
+
+        size_t pos = static_cast<size_t>(fileOff);
+        const size_t limit = static_cast<size_t>(secEndOff);
+        size_t printableLen = 0;
+        while (pos + printableLen < limit && printableLen < 512) {
+            const uint8_t b = bytes[pos + printableLen];
+            if (b >= 0x20 && b < 0x7F) ++printableLen;
+            else break;
+        }
+        if (printableLen == 0) return false;
+        // Must be NUL-terminated to safely measure in-place string slot capacity.
+        if (pos + printableLen >= limit || bytes[pos + printableLen] != 0x00) return false;
+
+        size_t nulRun = 0;
+        while (pos + printableLen + nulRun < limit && nulRun < 256 &&
+               bytes[pos + printableLen + nulRun] == 0x00) {
+            ++nulRun;
+        }
+        const size_t totalSlot = printableLen + nulRun;
+        if (candidateExample.size() + 1 > totalSlot) {
+            plan.error = "Candidate example exceeds in-place string slot capacity (" +
+                         std::to_string(totalSlot - 1) + " chars max).";
+            return false;
+        }
+
+        const size_t writeLen = std::max<size_t>(printableLen + 1, candidateExample.size() + 1);
+        plan.origBytes.assign(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
+                              bytes.begin() + static_cast<std::ptrdiff_t>(pos + writeLen));
+        plan.patchedBytes.assign(writeLen, 0x00);
+        std::memcpy(plan.patchedBytes.data(), candidateExample.data(), candidateExample.size());
+        if (plan.origBytes == plan.patchedBytes) {
+            plan.error = "Target literal slot already matches the candidate example.";
+            return false;
+        }
+        plan.ok = true;
+        plan.patchedLiteral = true;
+        plan.targetVA = stringVA;
+        plan.summary = "Patched literal slot at " + hexVa(stringVA) + " with \"" +
+                       std::string(candidateExample) + "\".";
+        plan.error.clear();
+        return true;
+    };
+
+    if (preferLiteralPatch && !candidateExample.empty()) {
+        // 1. Direct data-section string anchor on req.checkVA (e.g. ConfigFile / Registry / Endpoint).
+        if (req.hasCheckVA && tryDataStringSlotAt(req.checkVA))
+            return plan;
+
+        // 2. Match requiredSubstrings in non-executable sections.
+        if (!req.requiredSubstrings.empty()) {
+            const auto localStrs = scanLocalStrings(binary, 1024);
+            for (const auto& sub : req.requiredSubstrings) {
+                if (sub.empty()) continue;
+                for (const auto& s : localStrs) {
+                    if (s.text.find(sub) != std::string::npos && tryDataStringSlotAt(s.address))
+                        return plan;
+                }
+            }
+        }
+
+        // 3. Verified `cmp ..., imm8` immediate byte updates for instruction byteConstraints.
+        if (decoder && !req.byteConstraints.empty()) {
+            struct ImmEdit {
+                uint64_t insnVA = 0;
+                uint32_t insnLen = 0;
+                uint8_t oldImm = 0;
+                uint8_t newImm = 0;
+            };
+            std::vector<ImmEdit> edits;
+            uint64_t minVA = ~uint64_t{0};
+            uint64_t maxEndVA = 0;
+            bool allValid = true;
+
+            for (const auto& c : req.byteConstraints) {
+                if (c.op != StartupByteOp::Eq || c.insnVA == 0) continue;
+                if (c.offset >= candidateExample.size()) { allValid = false; break; }
+                const auto insns = decodeSpan(binary, decoder, {}, c.insnVA, 16, 1);
+                if (insns.empty() || toLower(insns.front().mnemonic) != "cmp" || insns.front().length < 2) {
+                    allValid = false;
+                    break;
+                }
+                const auto& ins = insns.front();
+                size_t avail = 0;
+                const uint8_t* raw = binary.ptrFromVA(c.insnVA, avail);
+                if (!raw || avail < ins.length || raw[ins.length - 1] != c.value) {
+                    allValid = false;
+                    break;
+                }
+                const uint8_t replacement = static_cast<uint8_t>(candidateExample[c.offset]);
+                std::vector<uint8_t> probe(raw, raw + ins.length);
+                probe.back() = replacement;
+                const auto redec = decoder->disassemble(probe.data(), probe.size(), c.insnVA, 1);
+                if (redec.empty() || redec.front().length != ins.length ||
+                    toLower(redec.front().mnemonic) != "cmp") {
+                    allValid = false;
+                    break;
+                }
+                edits.push_back({ c.insnVA, ins.length, c.value, replacement });
+                minVA = std::min(minVA, c.insnVA);
+                maxEndVA = std::max(maxEndVA, c.insnVA + ins.length);
+            }
+
+            if (allValid && !edits.empty() && maxEndVA > minVA && (maxEndVA - minVA) <= 96) {
+                size_t spanAvail = 0;
+                const uint8_t* spanPtr = binary.ptrFromVA(minVA, spanAvail);
+                const size_t spanLen = static_cast<size_t>(maxEndVA - minVA);
+                if (spanPtr && spanAvail >= spanLen) {
+                    std::vector<uint8_t> orig(spanPtr, spanPtr + spanLen);
+                    std::vector<uint8_t> patched = orig;
+                    for (const auto& e : edits) {
+                        const size_t relEnd = static_cast<size_t>((e.insnVA - minVA) + e.insnLen - 1);
+                        if (relEnd < patched.size()) patched[relEnd] = e.newImm;
+                    }
+                    if (patched != orig) {
+                        plan.ok = true;
+                        plan.patchedLiteral = true;
+                        plan.targetVA = minVA;
+                        plan.origBytes = std::move(orig);
+                        plan.patchedBytes = std::move(patched);
+                        plan.summary = "Updated " + std::to_string(edits.size()) +
+                                       " immediate byte check(s) at " + hexVa(minVA) +
+                                       " to match \"" + std::string(candidateExample) + "\".";
+                        plan.error.clear();
+                        return plan;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Conditional gate NOP bypass at req.gateVA.
+    if (decoder && req.hasGateVA) {
+        const auto insns = decodeSpan(binary, decoder, {}, req.gateVA, 16, 1);
+        if (insns.empty() || insns.front().length == 0) {
+            plan.error = "Unable to decode gate instruction at " + hexVa(req.gateVA) + ".";
+            return plan;
+        }
+        const auto& gateInsn = insns.front();
+        const std::string mnem = toLower(gateInsn.mnemonic);
+        if (!isConditionalBranchInsn(gateInsn) && mnem != "nop") {
+            plan.error = "Gate instruction at " + hexVa(req.gateVA) + " (" +
+                         InstructionText(gateInsn) + ") is not a conditional branch.";
+            return plan;
+        }
+        size_t avail = 0;
+        const uint8_t* raw = binary.ptrFromVA(req.gateVA, avail);
+        if (!raw || avail < gateInsn.length) {
+            plan.error = "Gate bytes at " + hexVa(req.gateVA) + " are not file-backed.";
+            return plan;
+        }
+        plan.origBytes.assign(raw, raw + gateInsn.length);
+        plan.patchedBytes.assign(gateInsn.length, 0x90u);
+        if (plan.origBytes == plan.patchedBytes) {
+            plan.error = "Gate at " + hexVa(req.gateVA) + " is already bypassed with NOPs.";
+            return plan;
+        }
+        plan.ok = true;
+        plan.patchedLiteral = false;
+        plan.targetVA = req.gateVA;
+        plan.summary = "Bypassed startup gate at " + hexVa(req.gateVA) +
+                       " (" + InstructionText(gateInsn) + " -> NOP).";
+        plan.error.clear();
+        return plan;
+    }
+
+    if (plan.error.empty())
+        plan.error = "No patchable literal slot or conditional gate branch was proven for this prerequisite.";
+    return plan;
+}
+
 } // namespace ds

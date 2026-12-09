@@ -262,6 +262,7 @@ struct AppContext {
     bool                           requestedAutoUnpack    = false;
     bool                           requestedAdaptiveUnpack = false;
     bool                           requestedRepackPopup   = false;
+    bool                           requestedSavePatchLauncher = false;
     bool                           requestedStartupPrerequisites = false;
     // The Binary View builds trace breakpoint sites in small bounded slices from
     // its already-indexed listing. These mirrors let the global status bar expose

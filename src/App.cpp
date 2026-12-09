@@ -3182,9 +3182,29 @@ bool App::savePatchLauncher(bool immediateMode) {
     manifest.timeoutMs = static_cast<uint32_t>(std::clamp(repackPopup_.liveTimeoutMs, 1000, 60000));
     manifest.pinnedRvas = ctx_.debug.antiDebugPolicy().pinnedDirectSyscallRvas;
 
-    std::string targetExe = ctx_.findOriginalPackedExecutable();
-    const bool usingPackedSibling = !targetExe.empty();
-    if (targetExe.empty()) targetExe = bin.path();
+    const std::string normalSibling = ctx_.findOriginalPackedExecutable();
+    bool isUnpackedPathName = false;
+    const std::string derivedNormalPath =
+        ds::ResolveRealNormalExecutablePath(bin.path(), &isUnpackedPathName);
+    const bool isUnpackedBinary =
+        ctx_.staticRuntimeMetadata().unpackProvenance.present ||
+        !normalSibling.empty() ||
+        isUnpackedPathName;
+
+    // When exporting a Patch Launcher from an unpacked analysis binary (e.g.
+    // `MyApp.unpacked.exe`, `MyApp.static-unpacked.exe`, `MyApp.passive-reconstructed.exe`),
+    // ALWAYS target the real normal executable (`MyApp.exe`) so the exported `.cmd` launches
+    // the real untouched `.exe` and applies RVA patches live in memory after runtime unpack
+    // instead of attempting to launch/patch the unpacked dump.
+    std::string targetExe;
+    bool usingPackedSibling = false;
+    if (isUnpackedBinary) {
+        targetExe = !normalSibling.empty() ? normalSibling : derivedNormalPath;
+        usingPackedSibling = true;
+    } else {
+        targetExe = bin.path();
+    }
+    manifest.preferUnpackedTarget = false;
     if (targetExe.empty()) {
         repackPopup_.error = "Target executable path is empty.";
         ui::Toast(ui::ToastKind::Error, repackPopup_.error);
@@ -3321,7 +3341,8 @@ bool App::savePatchLauncher(bool immediateMode) {
         ui::Toast(ui::ToastKind::Error, repackPopup_.error);
         return false;
     }
-    const std::string cmdScript = BuildPatchLauncherBatchScript(hostUtf8, manifestLeafUtf8);
+    const std::string cmdScript = BuildPatchLauncherBatchScript(
+        hostUtf8, manifestLeafUtf8, manifest.preferUnpackedTarget);
     std::vector<uint8_t> cmdBytes(cmdScript.begin(), cmdScript.end());
 
     const std::filesystem::path targetPathFs = pathFromUtf8(targetExe);
@@ -6963,6 +6984,7 @@ std::string AppContext::findOriginalPackedExecutable() const {
         ".passive-recovered-analysis.exe",
         ".passive-reconstructed.exe",
         ".unpacked.exe",
+        "_unpacked.exe",
         ".repacked.exe",
     };
     std::string lower = path;
@@ -11417,6 +11439,10 @@ void App::render() {
     if (ctx_.requestedRepackPopup) {
         ctx_.requestedRepackPopup = false;
         repackPopup_.open = true;
+    }
+    if (ctx_.requestedSavePatchLauncher) {
+        ctx_.requestedSavePatchLauncher = false;
+        (void)savePatchLauncher(false);
     }
     renderRawLoadPopup();
     renderDllDebugPopup();

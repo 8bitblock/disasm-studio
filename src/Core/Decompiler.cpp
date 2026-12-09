@@ -6940,13 +6940,17 @@ DecompResult DecompileToPython(const DecompResult& c, const DecompilePythonOptio
                     while (std::find(usedNames.begin(), usedNames.end(), unique) != usedNames.end())
                         unique = bare + "_" + std::to_string(suffix++);
                     usedNames.push_back(unique);
-                    paramName = variadic ? "*" + unique : unique;
+                    paramName = variadic ? "*" + unique : (opt.emitTypeHints ? (unique + ": int") : unique);
                     if (!alist.empty()) alist += ", ";
                     alist += paramName;
                 }
                 std::string nameComment;
                 if (!rawName.empty() && rawName != name) nameComment = "  # symbol: " + rawName;
-                emitAt(ind, "def " + name + "(" + alist + "):" + cmt + nameComment, va);
+                const std::string retAnnot = opt.emitTypeHints ? ") -> int:" : "):";
+                emitAt(ind, "def " + name + "(" + alist + retAnnot + cmt + nameComment, va);
+                if (opt.emitIrSummary && c.normalizedIR) {
+                    emitAt(ind + 4, "# " + FormatNormalizedDecompilerIRSummary(*c.normalizedIR), va);
+                }
                 continue;
             }
         }
@@ -7287,6 +7291,19 @@ DecompResult DecompileToPython(const DecompResult& c, const DecompilePythonOptio
     RebuildDecompileProvenance(r);
     bindDecompileValueTokens(r);
     return r;
+}
+
+std::string FormatNormalizedDecompilerIRSummary(const DecompileIRFunction& ir) {
+    size_t phiCount = 0;
+    size_t opCount = 0;
+    for (const auto& blk : ir.blocks) {
+        phiCount += blk.entryPhis.size();
+        opCount += blk.operations.size();
+    }
+    return "IR summary: " + std::to_string(ir.blocks.size()) + " blocks, " +
+           std::to_string(ir.values.size()) + " SSA values, " +
+           std::to_string(opCount) + " ops, " +
+           std::to_string(phiCount) + " phis";
 }
 
 } // namespace ds

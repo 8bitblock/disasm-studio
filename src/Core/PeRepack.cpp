@@ -2181,6 +2181,7 @@ bool SerializePatchLauncherManifest(const PatchLauncherManifest& manifest,
     if (manifest.targetIs64) flags |= 1u;
     if (manifest.immediateDebugLaunch) flags |= 2u;
     if (manifest.useMemoryWriteFallback) flags |= 4u;
+    if (manifest.preferUnpackedTarget) flags |= 8u;
     appendLe<uint32_t>(body, flags);
     appendLe<uint32_t>(body, manifest.settleDelayMs);
     appendLe<uint32_t>(body, manifest.timeoutMs);
@@ -2273,6 +2274,7 @@ bool ParsePatchLauncherManifest(std::span<const uint8_t> bytes,
     manifestOut.targetIs64 = (flags & 1u) != 0;
     manifestOut.immediateDebugLaunch = (flags & 2u) != 0;
     manifestOut.useMemoryWriteFallback = (flags & 4u) != 0;
+    manifestOut.preferUnpackedTarget = (flags & 8u) != 0;
 
     if (!readManifestStr(payload, cur, manifestOut.targetFileName) ||
         !readManifestStr(payload, cur, manifestOut.targetFallbackPath))
@@ -2354,14 +2356,105 @@ static std::string SanitizeBatchLiteral(const std::string& raw, bool stripPathSe
     return clean;
 }
 
+namespace {
+struct UnpackedSuffixRule {
+    std::string_view suffix;
+    std::string_view normalExt;
+};
+
+static constexpr UnpackedSuffixRule kUnpackedSuffixRules[] = {
+    { ".static-unpacked.exe", ".exe" },
+    { ".static-recovered-analysis.exe", ".exe" },
+    { ".passive-recovered-analysis.exe", ".exe" },
+    { ".passive-reconstructed.exe", ".exe" },
+    { ".unpacked.exe", ".exe" },
+    { "_unpacked.exe", ".exe" },
+    { ".repacked.exe", ".exe" },
+    { ".static-unpacked.dll", ".dll" },
+    { ".static-recovered-analysis.dll", ".dll" },
+    { ".passive-recovered-analysis.dll", ".dll" },
+    { ".passive-reconstructed.dll", ".dll" },
+    { ".unpacked.dll", ".dll" },
+    { "_unpacked.dll", ".dll" },
+    { ".repacked.dll", ".dll" },
+};
+} // namespace
+
+std::string ResolveRealNormalExecutableName(std::string_view fileNameOrPath,
+                                            bool* wasUnpackedNameOut) {
+    if (wasUnpackedNameOut) *wasUnpackedNameOut = false;
+    const size_t slash = fileNameOrPath.find_last_of("/\\");
+    std::string leaf(slash == std::string_view::npos
+        ? fileNameOrPath
+        : fileNameOrPath.substr(slash + 1));
+    if (leaf.empty()) return {};
+
+    std::string lower = leaf;
+    for (char& ch : lower) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+
+    for (const auto& rule : kUnpackedSuffixRules) {
+        if (lower.size() > rule.suffix.size() &&
+            std::string_view(lower).substr(lower.size() - rule.suffix.size()) == rule.suffix) {
+            if (wasUnpackedNameOut) *wasUnpackedNameOut = true;
+            return leaf.substr(0, leaf.size() - rule.suffix.size()) + std::string(rule.normalExt);
+        }
+    }
+    return leaf;
+}
+
+std::string ResolveRealNormalExecutablePath(std::string_view fullPath,
+                                            bool* wasUnpackedNameOut) {
+    if (wasUnpackedNameOut) *wasUnpackedNameOut = false;
+    if (fullPath.empty()) return {};
+    const size_t slash = fullPath.find_last_of("/\\");
+    const std::string_view dir =
+        (slash == std::string_view::npos) ? std::string_view{} : fullPath.substr(0, slash + 1);
+    const std::string normalLeaf = ResolveRealNormalExecutableName(fullPath, wasUnpackedNameOut);
+    return std::string(dir) + normalLeaf;
+}
+
+std::vector<std::string> BuildOrderedUnpackedCandidateNames(std::string_view primaryOrPackedName) {
+    const size_t slash = primaryOrPackedName.find_last_of("/\\");
+    std::string leaf(slash == std::string_view::npos
+        ? primaryOrPackedName
+        : primaryOrPackedName.substr(slash + 1));
+    if (leaf.empty()) leaf = "target.exe";
+
+    bool primaryIsUnpacked = false;
+    const std::string normalLeaf = ResolveRealNormalExecutableName(leaf, &primaryIsUnpacked);
+    const size_t dot = normalLeaf.find_last_of('.');
+    const std::string stem = (dot != std::string::npos && dot > 0) ? normalLeaf.substr(0, dot) : normalLeaf;
+
+    std::vector<std::string> out;
+    auto pushUnique = [&](std::string cand) {
+        if (cand.empty()) return;
+        for (const auto& existing : out) {
+            if (existing == cand) return;
+        }
+        out.push_back(std::move(cand));
+    };
+
+    if (primaryIsUnpacked) pushUnique(leaf);
+    pushUnique(stem + ".unpacked.exe");
+    pushUnique(stem + ".static-unpacked.exe");
+    pushUnique(stem + ".passive-reconstructed.exe");
+    pushUnique(stem + ".static-recovered-analysis.exe");
+    pushUnique(stem + "_unpacked.exe");
+    return out;
+}
+
 std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExePath,
-                                          const std::string& manifestFileName) {
+                                          const std::string& manifestFileName,
+                                          bool preferUnpackedTarget) {
     const std::string safeHost = SanitizeBatchLiteral(hostDisasmStudioExePath, /*stripPathSeparators=*/false);
     std::string safeManifest = SanitizeBatchLiteral(manifestFileName, /*stripPathSeparators=*/true);
     if (safeManifest.empty()) safeManifest = "patch.dspatch";
+    const std::string unpackedArg = preferUnpackedTarget ? " --unpacked" : "";
 
     std::string out;
-    out.reserve(3600);
+    out.reserve(3800);
     out += "@echo off\r\n";
     out += "setlocal EnableExtensions DisableDelayedExpansion\r\n";
     out += "set \"DS_HOST=" + safeHost + "\"\r\n";
@@ -2397,10 +2490,10 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "    if not errorlevel 1 if exist \"%DS_RUNNER%\" (\r\n";
     out += "        call :ds_log \"INFO\" \"STAGE\" \"Staged runner %DS_RUNNER% from configured host\"\r\n";
     out += "        if defined DS_SYNC (\r\n";
-    out += "            \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "            \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "            exit /b %ERRORLEVEL%\r\n";
     out += "        )\r\n";
-    out += "        start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "        exit /b 0\r\n";
     out += "    )\r\n";
     out += "    set \"DS_RUNNER_ALT=%TEMP%\\WinAppPatchHost_%RANDOM%.exe\"\r\n";
@@ -2408,18 +2501,18 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "    if not errorlevel 1 if exist \"%DS_RUNNER_ALT%\" (\r\n";
     out += "        call :ds_log \"WARN\" \"STAGE\" \"Primary runner locked; staged fallback runner %DS_RUNNER_ALT%\"\r\n";
     out += "        if defined DS_SYNC (\r\n";
-    out += "            \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "            \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "            exit /b %ERRORLEVEL%\r\n";
     out += "        )\r\n";
-    out += "        start \"\" \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        start \"\" \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "        exit /b 0\r\n";
     out += "    )\r\n";
     out += "    call :ds_log \"WARN\" \"STAGE\" \"Runner staging copy failed; dispatching direct host %DS_HOST%\"\r\n";
     out += "    if defined DS_SYNC (\r\n";
-    out += "        \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "        exit /b %ERRORLEVEL%\r\n";
     out += "    )\r\n";
-    out += "    start \"\" \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "    start \"\" \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "    exit /b 0\r\n";
     out += ")\r\n";
     out += "where DisasmStudio.exe >nul 2>nul\r\n";
@@ -2429,19 +2522,19 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "        if not errorlevel 1 if exist \"%DS_RUNNER%\" (\r\n";
     out += "            call :ds_log \"INFO\" \"STAGE\" \"Staged runner %DS_RUNNER% from PATH host %%~fI\"\r\n";
     out += "            if defined DS_SYNC (\r\n";
-    out += "                \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "                \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "                exit /b %ERRORLEVEL%\r\n";
     out += "            )\r\n";
-    out += "            start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "            start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "            exit /b 0\r\n";
     out += "        )\r\n";
     out += "    )\r\n";
     out += "    call :ds_log \"WARN\" \"STAGE\" \"PATH runner copy failed; dispatching DisasmStudio.exe directly\"\r\n";
     out += "    if defined DS_SYNC (\r\n";
-    out += "        DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "        exit /b %ERRORLEVEL%\r\n";
     out += "    )\r\n";
-    out += "    start \"\" DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\" --log \"%DS_LOG%\" -- %*\r\n";
+    out += "    start \"\" DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
     out += "    exit /b 0\r\n";
     out += ")\r\n";
     out += "call :ds_log \"ERROR\" \"HOST_MISSING\" \"DisasmStudio.exe not found at %DS_HOST% or in PATH\"\r\n";
