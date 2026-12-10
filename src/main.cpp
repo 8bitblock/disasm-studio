@@ -1314,6 +1314,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             const bool timedOut = (nowMs - startMs >= timeoutMs);
             if (settled || (timedOut && unpackedMatched)) {
                 session.close();
+                applyHybridDataSpansToPid(childPid, id.creationTime100ns, moduleBase);
                 std::string polErr;
                 if (!dbg.setAntiDebugPolicy(pol, &polErr)) {
                     audit.write("ERROR", "DR_POLICY", "setAntiDebugPolicy failed before attach: " + polErr);
@@ -1338,7 +1339,6 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                     ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
                     return 1;
                 }
-                applyHybridDataSpansToPid(childPid, id.creationTime100ns, moduleBase);
                 audit.write("INFO", "DR_ATTACH",
                             "Attached hardware DR virtual-patch session to childPid=" +
                             std::to_string(childPid) + " moduleBase=" + FormatHexU64(moduleBase));
@@ -1407,7 +1407,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                             unpackedObservedTickMs = nowMs;
                         }
                         if (nowMs - unpackedObservedTickMs >= settleDelayMs) {
-                            applyHybridDataSpansToPid(targetId.pid, targetId.creationTime100ns, base);
+                            applyHybridDataSpansToPid(targetId.pid, dbg.processCreationTimeForSession(targetId), base);
                             syncRequested = dbg.requestVirtualPatchSync(targetId);
                             if (syncRequested) {
                                 audit.write("INFO", "DR_SYNC",
