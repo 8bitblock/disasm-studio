@@ -1,6 +1,7 @@
 import type {
   BinaryMetadataSnapshot,
   BytePatchRecord,
+  PatchAntiTamperStrategy,
   PatchBundleExportOptions,
   PatchExportBundle,
   UnpackedPatchRunResult,
@@ -268,19 +269,70 @@ export function deriveUnpackedTargetInfo(meta: BinaryMetadataSnapshot): {
   };
 }
 
+export function stripInvalidatedPeAuthenticodeAndForceIntegrity(bytes: Uint8Array): boolean {
+  if (bytes.length < 0x100 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) return false;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const lfanew = dv.getUint32(0x3c, true);
+  if (
+    lfanew < 0x40 ||
+    lfanew + 0x98 > bytes.length ||
+    bytes[lfanew] !== 0x50 ||
+    bytes[lfanew + 1] !== 0x45 ||
+    bytes[lfanew + 2] !== 0 ||
+    bytes[lfanew + 3] !== 0
+  ) {
+    return false;
+  }
+  const optOff = lfanew + 24;
+  const optMagic = dv.getUint16(optOff, true);
+  if (optMagic !== 0x10b && optMagic !== 0x20b) return false;
+  let changed = false;
+
+  // Clear IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY (0x0080) so Windows loader accepts modified bytes
+  const dllCharsOff = optOff + 70;
+  if (dllCharsOff + 2 <= bytes.length) {
+    const dllChars = dv.getUint16(dllCharsOff, true);
+    if ((dllChars & 0x0080) !== 0) {
+      dv.setUint16(dllCharsOff, dllChars & ~0x0080, true);
+      changed = true;
+    }
+  }
+
+  // Zero out invalidated Authenticode Security DataDirectory[4] entry
+  const dataDirStart = optMagic === 0x20b ? optOff + 112 : optOff + 96;
+  const numDirsOff = optMagic === 0x20b ? optOff + 108 : optOff + 92;
+  const numDirs = numDirsOff + 4 <= bytes.length ? dv.getUint32(numDirsOff, true) : 0;
+  const secDirOff = dataDirStart + 4 * 8;
+  if (numDirs > 4 && secDirOff + 8 <= bytes.length) {
+    const certOff = dv.getUint32(secDirOff, true);
+    const certSize = dv.getUint32(secDirOff + 4, true);
+    if (certOff !== 0 || certSize !== 0) {
+      dv.setUint32(secDirOff, 0, true);
+      dv.setUint32(secDirOff + 4, 0, true);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export function buildPatchedBytesWithPeRepair(
   pristineBytes: Uint8Array,
   patches: BytePatchRecord[]
 ): { bytes: Uint8Array; checksum: number } {
   const out = new Uint8Array(pristineBytes);
+  let touched = false;
   for (const patch of patches) {
     if (!patch.enabled) continue;
     for (let i = 0; i < patch.patchedBytes.length; i++) {
       const off = patch.fileOffset + i;
       if (off >= 0 && off < out.length) {
         out[off] = patch.patchedBytes[i] & 0xff;
+        touched = true;
       }
     }
+  }
+  if (touched) {
+    stripInvalidatedPeAuthenticodeAndForceIntegrity(out);
   }
   const { checksum, checksumOffset } = computePeFileChecksum(out);
   if (checksumOffset >= 0 && checksumOffset + 4 <= out.length) {
@@ -420,6 +472,27 @@ export function buildPatchExportBundle(
   );
   const patchedSha256 = sha256Hex(patchedBytes);
 
+  let codePatchCount = 0;
+  let dataPatchCount = 0;
+  for (const p of activePatches) {
+    const sec = meta.sections.find(
+      (s) =>
+        p.va >= s.virtualAddress &&
+        p.va < s.virtualAddress + Math.max(s.virtualSize, s.rawSize, 1)
+    );
+    if (!sec || sec.executable) {
+      codePatchCount++;
+    } else {
+      dataPatchCount++;
+    }
+  }
+  const patchStrategy: PatchAntiTamperStrategy =
+    codePatchCount > 0 && codePatchCount <= 4
+      ? dataPatchCount > 0
+        ? 'hybrid_dr_plus_data'
+        : 'zero_byte_dr_virtual'
+      : 'ram_live_untouched_disk';
+
   const manifestObj = {
     schema: 'disasmstudio.patch-manifest.v2',
     target: {
@@ -436,6 +509,9 @@ export function buildPatchExportBundle(
       patchedSha256,
       patchedPeChecksum: `0x${patchedChecksum.toString(16).padStart(8, '0')}`,
       isUnpackedApp: targetInfo.isUnpackedApp,
+      patchStrategy,
+      codePatchCount,
+      dataPatchCount,
       settleDelayMs,
       timeoutMs,
       targetMode: targetInfo.isUnpackedApp ? 'real_normal_exe_runtime' : 'direct_binary',
@@ -496,15 +572,22 @@ export function buildPatchExportBundle(
   const batchLines = [
     '@echo off',
     'setlocal EnableExtensions DisableDelayedExpansion',
-    `rem DisasmStudio Portable Patch Launcher (${manifestObj.schema})`,
+    `rem DisasmStudio Portable Patch Launcher (${manifestObj.schema} · strategy=${patchStrategy})`,
     `set "DS_MANIFEST=%~dp0${manifestFileName}"`,
     `set "DS_EXPECTED_SIZE=${pristineBytes.length}"`,
     `set "DS_ORIG_SHA256=${originalSha256}"`,
     `set "DS_ORIG_FNV1A64=${originalFnv1a64}"`,
     `set "DS_PATCHED_SHA256=${patchedSha256}"`,
     `set "DS_PATCHED_CHECKSUM=0x${patchedChecksum.toString(16).padStart(8, '0')}"`,
+    `set "DS_STRATEGY=${patchStrategy}"`,
     'set "DS_MODE=--run"',
     'if not "%~1"=="" set "DS_MODE=%~1"',
+    '',
+    'rem Discover DisasmStudio.exe host for zero-byte hardware DR0-DR3 anti-tamper launching',
+    'set "DS_ENGINE="',
+    'if exist "%~dp0DisasmStudio.exe" set "DS_ENGINE=%~dp0DisasmStudio.exe"',
+    'if not defined DS_ENGINE if exist "%~dp0build\\Release\\DisasmStudio.exe" set "DS_ENGINE=%~dp0build\\Release\\DisasmStudio.exe"',
+    'if not defined DS_ENGINE for /f "delims=" %%I in (\'where DisasmStudio.exe 2^>nul\') do if not defined DS_ENGINE set "DS_ENGINE=%%I"',
     '',
     'rem Resolve writable structured audit log path with %TEMP% fallback',
     'if defined DS_PATCH_LOG (',
@@ -536,30 +619,31 @@ export function buildPatchExportBundle(
     'goto :stage_runner',
     '',
     ':stage_or_ps_list',
-    'if exist "%~dp0DisasmStudio.exe" (',
-    '  "%~dp0DisasmStudio.exe" --run-patch-manifest "%DS_MANIFEST%" --list',
+    'if defined DS_ENGINE (',
+    '  "%DS_ENGINE%" --run-patch-manifest "%DS_MANIFEST%" --list',
     '  exit /b %ERRORLEVEL%',
     ')',
     'goto :run_ps_engine',
     '',
     ':stage_or_ps_offline',
-    'if exist "%~dp0DisasmStudio.exe" (',
-    '  "%~dp0DisasmStudio.exe" --run-patch-manifest "%DS_MANIFEST%" --target "%DS_TARGET%" %DS_MODE%',
+    'if defined DS_ENGINE (',
+    '  "%DS_ENGINE%" --run-patch-manifest "%DS_MANIFEST%" --target "%DS_TARGET%" %DS_MODE%',
     '  exit /b %ERRORLEVEL%',
     ')',
     'goto :run_ps_engine',
     '',
     ':stage_runner',
     'set "DS_HOST=%TEMP%\\WinAppPatchHost.exe"',
-    'if exist "%~dp0DisasmStudio.exe" (',
-    '  copy /Y "%~dp0DisasmStudio.exe" "%DS_HOST%" >nul 2>nul || set "DS_HOST=%TEMP%\\WinAppPatchHost_%RANDOM%.exe"',
-    '  if not exist "%DS_HOST%" copy /Y "%~dp0DisasmStudio.exe" "%DS_HOST%" >nul 2>nul',
-    '  call :audit INFO LAUNCH "Launching untouched real normal executable %DS_TARGET% with ASLR-aware runtime RVA patches"',
+    'if defined DS_ENGINE (',
+    '  copy /Y "%DS_ENGINE%" "%DS_HOST%" >nul 2>nul || set "DS_HOST=%TEMP%\\WinAppPatchHost_%RANDOM%.exe"',
+    '  if not exist "%DS_HOST%" copy /Y "%DS_ENGINE%" "%DS_HOST%" >nul 2>nul',
+    '  call :audit INFO LAUNCH "Launching untouched %DS_TARGET% via DisasmStudio zero-byte hardware DR / anti-tamper host (strategy=%DS_STRATEGY%)"',
     `  "%DS_HOST%" --run-patch-manifest "%DS_MANIFEST%" --target "%DS_TARGET%" --settle-ms ${settleDelayMs} --timeout-ms ${timeoutMs} --log "%DS_LOG%" %*`,
     '  set "DS_RC=%ERRORLEVEL%"',
     '  call :audit INFO EXIT "Host exited with code %DS_RC%"',
     '  exit /b %DS_RC%',
     ')',
+    'call :audit WARN FALLBACK "DisasmStudio.exe not found next to script or on PATH; falling back to PE-checksum-repaired offline copy (self-CRC apps require DisasmStudio.exe for zero-byte DR0-DR3)."',
     'goto :run_ps_engine',
     '',
     ':run_ps_engine',
@@ -569,20 +653,21 @@ export function buildPatchExportBundle(
     '  "$t = $env:DS_TARGET; $bak = $t + \'.bak\'; $mode = $env:DS_MODE.ToLowerInvariant(); " ^',
     '  "if ($mode -in @(\'--rollback\',\'--restore\')) { if (!(Test-Path -LiteralPath $bak)) { throw \'No .bak backup found.\' }; Copy-Item -LiteralPath $bak -Destination $t -Force; Write-Host \'[OK] Restored pristine backup.\'; exit 0 }; " ^',
     '  "$bytes = [IO.File]::ReadAllBytes($t); $sha = (Get-FileHash -LiteralPath $t -Algorithm SHA256).Hash.ToLowerInvariant(); " ^',
-    '  "if ($mode -in @(\'--verify\',\'--status\')) { $state = if ($sha -eq $m.target.originalSha256) { \'PRISTINE\' } elseif ($sha -eq $m.target.patchedSha256) { \'PATCHED\' } elseif ($m.target.isUnpackedApp) { \'REAL_NORMAL_PACKED_EXE_READY_FOR_RUNTIME_PATCH\' } else { \'MODIFIED_UNKNOWN\' }; Write-Host (\'[STATUS] \' + $state + \' target=\' + (Split-Path -Leaf $t) + \' sha256=\' + $sha); exit 0 }; " ^',
-    '  "if ($m.target.isUnpackedApp -and $sha -ne $m.target.originalSha256) { Write-Host (\'[INFO] \' + (Split-Path -Leaf $t) + \' is the real packed executable; keep it untouched on disk and run with DisasmStudio.exe to apply \' + $m.patches.Count + \' RVA patch(es) in memory after runtime unpack.\'); exit 0 }; " ^',
+    '  "if ($mode -in @(\'--verify\',\'--status\')) { $state = if ($sha -eq $m.target.originalSha256) { \'PRISTINE\' } elseif ($sha -eq $m.target.patchedSha256) { \'PATCHED\' } elseif ($m.target.isUnpackedApp) { \'REAL_NORMAL_PACKED_EXE_READY_FOR_RUNTIME_PATCH\' } else { \'MODIFIED_UNKNOWN\' }; Write-Host (\'[STATUS] \' + $state + \' target=\' + (Split-Path -Leaf $t) + \' strategy=\' + $env:DS_STRATEGY + \' sha256=\' + $sha); exit 0 }; " ^',
+    '  "if ($m.target.isUnpackedApp -and $sha -ne $m.target.originalSha256) { Write-Host (\'[INFO] \' + (Split-Path -Leaf $t) + \' is the real packed executable; keep it untouched on disk and run with DisasmStudio.exe to apply \' + $m.patches.Count + \' zero-byte DR / RVA patch(es) in memory after runtime unpack.\'); exit 0 }; " ^',
     '  "if ($bytes.Length -ne [int]$m.target.fileSize -or $sha -ne $m.target.originalSha256) { throw (\'Integrity preflight refused on \' + $t + \': expected SHA-256 \' + $m.target.originalSha256 + \' got \' + $sha) }; " ^',
     '  "foreach ($p in $m.patches) { $orig = @($p.originalHex -split \' \' | Where-Object { $_ } | ForEach-Object { [Convert]::ToByte($_,16) }); $rep = @($p.patchedHex -split \' \' | Where-Object { $_ } | ForEach-Object { [Convert]::ToByte($_,16) }); for ($i=0; $i -lt $orig.Count; $i++) { if ($bytes[$p.fileOffset+$i] -ne $orig[$i]) { throw (\'Byte mismatch at offset \' + ($p.fileOffset+$i)) }; $bytes[$p.fileOffset+$i] = $rep[$i] } }; " ^',
     '  "if ($mode -eq \'--dry-run\') { Write-Host (\'[DRY-RUN] Verified \' + $m.patches.Count + \' patch span(s) on \' + (Split-Path -Leaf $t) + \'; 0 bytes written.\'); exit 0 }; " ^',
-    '  "if ($mode -eq \'--in-place\') { if (!(Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $t -Destination $bak -Force }; [IO.File]::WriteAllBytes($t, $bytes); Write-Host (\'[OK] Patched binary in-place: \' + $t); exit 0 }; " ^',
-    `  "$outCopy = Join-Path (Split-Path -Parent $t) '${patchedBinaryFileName}'; [IO.File]::WriteAllBytes($outCopy, $bytes); Write-Host ('[OK] Wrote patched binary: ' + $outCopy); if ($mode -eq '--run') { Start-Process -FilePath $outCopy }"`,
+    '  "if ($bytes.Length -ge 0x100 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) { $lf = [BitConverter]::ToUInt32($bytes, 0x3C); if ($lf -ge 0x40 -and ($lf + 0x98) -le $bytes.Length -and $bytes[$lf] -eq 0x50 -and $bytes[$lf+1] -eq 0x45) { $oo = $lf + 24; $om = [BitConverter]::ToUInt16($bytes, $oo); $dc = [BitConverter]::ToUInt16($bytes, $oo + 70) -band (-bnot 0x0080); [Array]::Copy([BitConverter]::GetBytes([UInt16]$dc), 0, $bytes, $oo + 70, 2); $dd = if ($om -eq 0x20B) { $oo + 112 + 32 } else { $oo + 96 + 32 }; if (($dd + 8) -le $bytes.Length) { for ($k=0; $k -lt 8; $k++) { $bytes[$dd + $k] = 0 } }; $csOff = $oo + 64; $sum = [UInt32]0; $we = $bytes.Length -band (-bnot 1); for ($i=0; $i -lt $we; $i += 2) { if ($i -eq $csOff -or $i -eq ($csOff + 2)) { continue }; $sum += ([UInt32]$bytes[$i] -bor ([UInt32]$bytes[$i+1] -shl 8)); $sum = ($sum -band 0xFFFF) + ($sum -shr 16) }; if (($bytes.Length -band 1) -ne 0) { $sum += [UInt32]$bytes[$bytes.Length-1]; $sum = ($sum -band 0xFFFF) + ($sum -shr 16) }; $sum = (($sum -band 0xFFFF) + ($sum -shr 16) + [UInt32]$bytes.Length); [Array]::Copy([BitConverter]::GetBytes([UInt32]$sum), 0, $bytes, $csOff, 4) } }; " ^',
+    '  "if ($mode -eq \'--in-place\') { if (!(Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $t -Destination $bak -Force }; [IO.File]::WriteAllBytes($t, $bytes); Write-Host (\'[OK] Patched binary in-place (PE checksum & Authenticode repaired): \' + $t); exit 0 }; " ^',
+    `  "$outCopy = Join-Path (Split-Path -Parent $t) '${patchedBinaryFileName}'; [IO.File]::WriteAllBytes($outCopy, $bytes); Write-Host ('[OK] Wrote PE-repaired patched binary: ' + $outCopy + ' (For self-CRC / file-corrupt apps, place DisasmStudio.exe alongside for zero-byte hardware DR0-DR3)'); if ($mode -eq '--run') { Start-Process -FilePath $outCopy }"`,
     'set "DS_RC=%ERRORLEVEL%"',
     'call :audit INFO COMPLETE "Mode %DS_MODE% finished on %DS_TARGET% with exit=%DS_RC%"',
     'exit /b %DS_RC%',
     '',
     ':usage',
     `echo Usage: ${scriptFileName} [--list ^| --verify ^| --status ^| --dry-run ^| --copy ^| --in-place ^| --rollback ^| --run [-- args...]]`,
-    'echo   Targets the real normal executable by default (0ms instant ASLR-aware readiness). Pass --unpacked only to explicitly target an unpacked dump.',
+    'echo   Targets the real normal executable untouched on disk via zero-byte hardware DR0-DR3 when DisasmStudio.exe is present (avoids file-corrupt self-CRC checks).',
     'exit /b 0',
     '',
     ':audit',
@@ -593,7 +678,7 @@ export function buildPatchExportBundle(
 
   const nowIso = '2026-12-08T13:45:00.000Z';
   const sampleAuditLog = [
-    `[${nowIso}] [pid=14820] [INFO] [PREFLIGHT] manifest="${manifestFileName}" schema="disasmstudio.patch-manifest.v2" target="${realExeName}"`,
+    `[${nowIso}] [pid=14820] [INFO] [PREFLIGHT] manifest="${manifestFileName}" schema="disasmstudio.patch-manifest.v2" target="${realExeName}" strategy="${patchStrategy}"`,
     ...(targetInfo.isUnpackedApp
       ? [
           `[${nowIso}] [pid=14820] [INFO] [TARGET_RESOLVE] Selected real normal executable "${realExeName}" (patches authored in unpacked view "${targetInfo.analysisSourceFileName}")`,
@@ -602,6 +687,15 @@ export function buildPatchExportBundle(
       : [
           `[${nowIso}] [pid=14820] [INFO] [VERIFY] target="${realExeName}" size=${pristineBytes.length} fnv1a64=${originalFnv1a64} sha256=${originalSha256.slice(0, 16)}... OK`,
         ]),
+    ...(patchStrategy === 'zero_byte_dr_virtual'
+      ? [
+          `[${nowIso}] [pid=14820] [INFO] [ANTI_TAMPER] Armed ${codePatchCount} zero-byte hardware DR0-DR3 rule(s) — 0 bytes modified on disk or in .text RAM`,
+        ]
+      : patchStrategy === 'hybrid_dr_plus_data'
+      ? [
+          `[${nowIso}] [pid=14820] [INFO] [ANTI_TAMPER] Armed ${codePatchCount} zero-byte .text DR0-DR3 rule(s) + ${dataPatchCount} .rdata/.data span(s) — disk & .text remain 100% untouched`,
+        ]
+      : []),
     ...activePatches.map(
       (p, idx) =>
         `[${nowIso}] [pid=14820] [INFO] [PATCH_${idx + 1}] va=0x${p.va.toString(16)} rva=0x${(p.va >= meta.imageBase ? p.va - meta.imageBase : p.rva ?? 0).toString(16)} len=${p.patchedBytes.length} (${sanitizeBatchLiteral(p.description)}) APPLIED`
@@ -623,6 +717,9 @@ export function buildPatchExportBundle(
     patchedChecksum,
     patchCount: activePatches.length,
     isUnpackedApp: targetInfo.isUnpackedApp,
+    patchStrategy,
+    codePatchCount,
+    dataPatchCount,
     realNormalTargetFileName: realExeName,
     analysisSourceFileName: targetInfo.analysisSourceFileName,
     ignoredUnpackedArtifacts: targetInfo.ignoredUnpackedArtifacts,

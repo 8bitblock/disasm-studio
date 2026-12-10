@@ -36,6 +36,7 @@ enum class StartupReqKind : uint8_t {
     PackedHidden,
     InputLength,
     HashChecksum,
+    StateGate,
 };
 
 enum class StartupByteOp : uint8_t {
@@ -85,6 +86,34 @@ struct StartupStringRef {
     std::string text;
 };
 
+struct StartupStateWriter {
+    uint64_t writeVA = 0;
+    uint64_t functionVA = 0;
+    std::string functionName;
+    std::string instructionText;
+    std::string valueWritten;
+    bool isEnablingWrite = true;
+    uint64_t enablerGateVA = 0;
+    bool hasEnablerGate = false;
+    uint32_t enablerGateSize = 0;
+    bool enablerGateJumpsToAccept = false;
+    std::string enablerGateInsn;
+    std::string enablerSummary;
+};
+
+struct StartupDependencyTrace {
+    bool valid = false;
+    uint64_t checkedVarVA = 0;
+    bool hasCheckedVarVA = false;
+    std::string checkedVarLabel;
+    uint64_t errorCheckVA = 0;
+    bool hasErrorCheckVA = false;
+    std::string errorString;
+    std::string whyNaivePatchFails;
+    std::vector<StartupStateWriter> writers;
+    std::vector<std::string> stepByStepGuide;
+};
+
 struct StartupRequirement {
     std::string id;
     StartupReqKind kind = StartupReqKind::LoginName;
@@ -117,6 +146,7 @@ struct StartupRequirement {
     std::vector<std::string> requiredSubstrings;
     std::vector<StartupBypassSuggestion> bypassSuggestions;
     std::vector<std::string> evidence;
+    StartupDependencyTrace dependencyTrace;
 };
 
 struct StartupGateSummary {
@@ -193,6 +223,7 @@ inline const char* StartupReqKindName(StartupReqKind kind) noexcept {
     case StartupReqKind::PackedHidden:     return "Packed Image";
     case StartupReqKind::InputLength:      return "Length Check";
     case StartupReqKind::HashChecksum:     return "Hash / Checksum";
+    case StartupReqKind::StateGate:        return "State / Init Gate";
     }
     return "Prerequisite";
 }
@@ -253,6 +284,18 @@ PlainFunctionGuide BuildPlainFunctionGuide(
     const std::string& displayName,
     bool heuristicName,
     const StartupRequirementsReport* reqReport = nullptr);
+
+// Trace backward from a downstream state/error check (string VA, branch VA, or
+// state variable VA) to locate the checked global state variable, every upstream
+// instruction that writes/initializes it, and the upstream enabler branch gate
+// that decides whether that producer stage executes.
+StartupDependencyTrace TracePrerequisiteStateDependency(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    uint64_t targetVA,
+    std::span<const StartupFunctionSpan> functions = {},
+    std::span<const StartupStringRef> strings = {},
+    std::string_view errorHint = {});
 
 enum class IntegritySanitizeKind : uint8_t {
     ForceIntegrityFlag = 0,

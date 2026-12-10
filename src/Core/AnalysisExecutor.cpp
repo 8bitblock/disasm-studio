@@ -2,6 +2,7 @@
 // AnalysisService.cpp — see AnalysisService.h.
 //
 #include "AnalysisExecutor.h"
+#include "PersistentAnalysisCache.h"
 #include "LibraryCodeDatabase.h"
 #include "AnalysisDependencies.h"
 #include "AnalysisDigest.h"
@@ -747,11 +748,31 @@ void ExecuteAnalysisPasses(const AnalysisExecutionRequest& job, AnalysisExecutio
         return MakeAnalysisCacheKey(pristineHash, job.orderedPatchDigest,
                                     decoder, guess, authority, pass, framedInputs.finish());
     };
+    const bool allowDiskCache = !job.bin->isMappedImage() && pristineHash != 0;
     AnalysisDependenciesState dependencies;
     auto cacheLookup = [&](const AnalysisCacheKey& key, AnalysisResult& result) {
         bool hit = false;
         auto load = [&]<class T>() {
-            if (auto cached = context.cache.find<T>(key)) {
+            std::shared_ptr<const T> cached = context.cache.find<T>(key);
+            if (!cached && allowDiskCache) {
+                if constexpr (std::is_same_v<T, StringsAnalysisOutput> ||
+                              std::is_same_v<T, FunctionsAnalysisOutput> ||
+                              std::is_same_v<T, XrefAnalysisOutput> ||
+                              std::is_same_v<T, CallGraphAnalysisOutput> ||
+                              std::is_same_v<T, IntentAnalysisOutput>) {
+                    T diskVal;
+                    if (LoadPersistentAnalysisCache(key, diskVal)) {
+                        auto diskPtr = std::make_shared<const T>(std::move(diskVal));
+                        const size_t diskBytes = EstimateAnalysisOutputBytes(*diskPtr);
+                        try {
+                            if (context.cache.canStore(diskBytes))
+                                context.cache.put<T>(key, diskPtr, diskBytes);
+                        } catch (...) { /* Optional RAM warm-up. */ }
+                        cached = std::move(diskPtr);
+                    }
+                }
+            }
+            if (cached) {
                 T value = *cached; // exclusive delivery clone on this worker
                 if constexpr (requires { value.codeData; }) {
                     if (value.codeData && value.codeData->imageRevision != job.bin->imageRevision()) {
@@ -802,6 +823,16 @@ void ExecuteAnalysisPasses(const AnalysisExecutionRequest& job, AnalysisExecutio
                 } else {
                     try { if (context.cache.canStore(bytes)) context.cache.put<T>(key, std::make_shared<const T>(output), bytes); }
                     catch (...) { /* Optional cache retention. */ }
+                }
+                if (allowDiskCache) {
+                    if constexpr (std::is_same_v<T, StringsAnalysisOutput> ||
+                                  std::is_same_v<T, FunctionsAnalysisOutput> ||
+                                  std::is_same_v<T, XrefAnalysisOutput> ||
+                                  std::is_same_v<T, CallGraphAnalysisOutput> ||
+                                  std::is_same_v<T, IntentAnalysisOutput>) {
+                        try { (void)SavePersistentAnalysisCache(key, output); }
+                        catch (...) { /* Best-effort disk persistence. */ }
+                    }
                 }
             }
         }, result.payload);

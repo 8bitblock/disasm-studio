@@ -2515,6 +2515,8 @@ bool ParseJsonPatchLauncherManifest(std::string_view jsonText,
     }
 
     const std::string_view arrBody = jsonText.substr(arrOpen + 1, arrClose - arrOpen - 1);
+    std::vector<PeRepackPatchSpan> allSpans;
+    std::vector<bool> spanIsExec;
     size_t scan = 0;
     while (scan < arrBody.size()) {
         const size_t objOpen = arrBody.find('{', scan);
@@ -2551,10 +2553,15 @@ bool ParseJsonPatchLauncherManifest(std::string_view jsonText,
         }
 
         std::string origHex, patchHex;
-        if (!extractStringField(obj, "originalHex", origHex))
-            (void)extractStringField(obj, "originalBytes", origHex);
+        if (!extractStringField(obj, "originalHex", origHex)) {
+            if (!extractStringField(obj, "origHex", origHex))
+                (void)extractStringField(obj, "originalBytes", origHex);
+        }
         if (!extractStringField(obj, "patchedHex", patchHex))
             (void)extractStringField(obj, "patchedBytes", patchHex);
+
+        bool isExec = true;
+        (void)extractBoolField(obj, "isExecutableCode", isExec);
 
         PeRepackPatchSpan sp;
         sp.rva = static_cast<uint32_t>(rvaVal);
@@ -2564,13 +2571,47 @@ bool ParseJsonPatchLauncherManifest(std::string_view jsonText,
             return fail("JSON patch entry contains invalid hex bytes.");
         }
         if (sp.origBytes.empty()) sp.origBytes = sp.patchedBytes;
-        manifestOut.memoryWriteSpans.push_back(std::move(sp));
+        allSpans.push_back(std::move(sp));
+        spanIsExec.push_back(isExec);
     }
 
-    if (manifestOut.memoryWriteSpans.empty()) {
+    if (allSpans.empty()) {
         return fail("JSON patch manifest contains zero active patch spans.");
     }
-    manifestOut.useMemoryWriteFallback = true;
+    // Attempt to compile executable code spans into zero-byte DR0-DR3 virtual rules so even
+    // web-exported `.patch.json` manifests avoid mutating `.text` bytes in RAM
+    // (which triggers self-CRC / "file corrupt" tamper checks). Non-executable data spans
+    // remain in `memoryWriteSpans` for hybrid DR + data application.
+    std::vector<VirtualPatchRule> compiledRules;
+    std::vector<PeRepackPatchSpan> dataSpans;
+    bool allExecCompiled = true;
+    for (size_t i = 0; i < allSpans.size(); ++i) {
+        const auto& sp = allSpans[i];
+        if (!spanIsExec[i]) {
+            dataSpans.push_back(sp);
+            continue;
+        }
+        if (compiledRules.size() >= kDirectSyscallMaxDrSlots) {
+            allExecCompiled = false;
+            continue;
+        }
+        VirtualPatchRule rule;
+        if (CompileVirtualPatchRule(sp.rva, sp.origBytes, sp.patchedBytes,
+                                    manifestOut.targetIs64, rule)) {
+            compiledRules.push_back(std::move(rule));
+        } else {
+            allExecCompiled = false;
+        }
+    }
+    if (!compiledRules.empty() && allExecCompiled) {
+        manifestOut.virtualRules = std::move(compiledRules);
+        manifestOut.memoryWriteSpans = std::move(dataSpans);
+        manifestOut.useMemoryWriteFallback = false;
+    } else {
+        manifestOut.virtualRules.clear();
+        manifestOut.memoryWriteSpans = std::move(allSpans);
+        manifestOut.useMemoryWriteFallback = true;
+    }
     return true;
 }
 

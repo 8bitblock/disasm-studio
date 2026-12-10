@@ -7,7 +7,9 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace ds {
@@ -368,6 +370,14 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     navigateTo(ImageVA{r.gateVA});
                 }
             }
+            if (r.hasGateVA || r.hasCheckVA) {
+                ImGui::SameLine();
+                const uint64_t bmVa = r.hasGateVA ? r.gateVA : r.checkVA;
+                const bool bookmarked = hasBookmarkAt(bmVa);
+                if (ImGui::SmallButton(bookmarked ? "Bookmarked" : "Bookmark")) {
+                    addOrToggleBookmark(ctx, bmVa, r.title, true);
+                }
+            }
             if (!bin.isMappedImage() && r.kind != StartupReqKind::PackedHidden) {
                 if (r.hasGateVA && r.gateMode == StartupGateMode::Enforced) {
                     if (ImGui::SmallButton("Auto-Bypass Gate")) {
@@ -536,6 +546,200 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                            "%s", prereqSmoke_.headline.c_str());
         for (const auto& step : prereqSmoke_.traceSteps)
             ImGui::TextDisabled("  %s", step.c_str());
+    }
+
+    // 3b. Backward State-Gate & Producer Dependency Tracer
+    if (!report.packedHidden) {
+        ImGui::SeparatorText("Backward State-Gate Tracer (Find Where a Missing Stage Starts)");
+        ImGui::TextWrapped(
+            "When a crackme stage fails with a message like \"hashing algorithm hasn't started\", flipping that error jump "
+            "alone only hides the message without starting the algorithm. Enter the error string, check VA, or state flag VA "
+            "below to trace backward to every upstream writer and controlling enabler branch.");
+
+        ImGui::SetNextItemWidth(260.0f * scale);
+        const bool enterTrace = ImGui::InputTextWithHint(
+            "##prereq_trace_input",
+            "Hex VA (0x14000...) or error substring (e.g. hasn't started)",
+            prereqTraceTarget_, sizeof(prereqTraceTarget_),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        const bool runTrace = ImGui::SmallButton("Trace Backward") || enterTrace;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Use Cursor VA") && staticCursorValid_ && !cursorLive_) {
+            std::snprintf(prereqTraceTarget_, sizeof(prereqTraceTarget_), "0x%llX",
+                          static_cast<unsigned long long>(staticCursorVA_));
+        }
+
+        if (runTrace && prereqTraceTarget_[0] != '\0') {
+            std::vector<StartupFunctionSpan> funcSpans;
+            funcSpans.reserve(functions_.size());
+            for (const auto& f : functions_) {
+                const std::string custom = annName(ctx, f.address);
+                funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+            }
+            std::vector<StartupStringRef> strRefs;
+            strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
+            for (size_t i = 0; i < strings_.size() && i < 2048; ++i)
+                strRefs.push_back({ strings_[i].address, strings_[i].text });
+
+            uint64_t resolvedVA = 0;
+            std::string matchedHint;
+            const std::string query(prereqTraceTarget_);
+            // Parse hex VA or match substring in strings_
+            char* endPtr = nullptr;
+            const uint64_t parsed = std::strtoull(query.c_str(), &endPtr, 16);
+            if (endPtr && endPtr != query.c_str() && *endPtr == '\0' && parsed != 0) {
+                resolvedVA = parsed;
+            } else {
+                std::string lq = query;
+                for (char& ch : lq) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                for (const auto& s : strRefs) {
+                    std::string ls = s.text;
+                    for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (ls.find(lq) != std::string::npos) {
+                        resolvedVA = s.address;
+                        matchedHint = s.text;
+                        break;
+                    }
+                }
+            }
+            if (resolvedVA != 0) {
+                prereqCustomTrace_ = TracePrerequisiteStateDependency(
+                    bin, ctx.staticDisassembler(), resolvedVA, funcSpans, strRefs, matchedHint);
+                if (!prereqCustomTrace_.valid) {
+                    prereqPatchStatusOk_ = false;
+                    prereqPatchStatus_ = "No global state flag check found near the supplied address/string.";
+                }
+            } else {
+                prereqCustomTrace_ = {};
+                prereqPatchStatusOk_ = false;
+                prereqPatchStatus_ = "Could not match \"" + query + "\" to a valid hex VA or binary string.";
+            }
+        }
+
+        auto renderTraceCard = [&](const StartupDependencyTrace& tr, const char* cardId) {
+            if (!tr.valid) return;
+            ImGui::PushID(cardId);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::panelHeader());
+            if (ImGui::BeginChild("##dep_trace_card", ImVec2(0, 0),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                if (!tr.errorString.empty())
+                    ImGui::TextColored(theme::col::warn(), "Downstream Error: \"%s\"", tr.errorString.c_str());
+                ImGui::TextColored(theme::col::warn(), "Why flipping the error branch alone fails:");
+                ImGui::TextWrapped("%s", tr.whyNaivePatchFails.c_str());
+
+                if (tr.hasCheckedVarVA) {
+                    ImGui::Text("Checked State Variable: ");
+                    ImGui::SameLine();
+                    ui::PushMono();
+                    ImGui::TextColored(theme::col::accent(), "0x%llX (%s)",
+                                       static_cast<unsigned long long>(tr.checkedVarVA),
+                                       tr.checkedVarLabel.c_str());
+                    ui::PopMono();
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Bookmark Flag")) {
+                        addOrToggleBookmark(ctx, tr.checkedVarVA, tr.checkedVarLabel, false);
+                    }
+                }
+                for (const auto& step : tr.stepByStepGuide) {
+                    ImGui::Bullet();
+                    ImGui::TextWrapped("%s", step.c_str());
+                }
+
+                if (!tr.writers.empty() && ui::BeginDataTable("##dep_writers", 4,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("Upstream Writer", ImGuiTableColumnFlags_WidthStretch, 1.3f);
+                    ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+                    ImGui::TableSetupColumn("Controlling Enabler Gate", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+                    ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 290.0f * scale);
+                    ImGui::TableHeadersRow();
+
+                    for (size_t wi = 0; wi < tr.writers.size(); ++wi) {
+                        const auto& w = tr.writers[wi];
+                        ImGui::TableNextRow();
+                        ImGui::PushID(static_cast<int>(wi));
+
+                        ImGui::TableSetColumnIndex(0);
+                        ui::PushMono();
+                        ImGui::Text("0x%llX", static_cast<unsigned long long>(w.writeVA));
+                        ui::PopMono();
+                        ImGui::TextDisabled("%s (%s)", w.functionName.c_str(),
+                                            w.isEnablingWrite ? "Starts stage" : "Resets flag");
+
+                        ImGui::TableSetColumnIndex(1);
+                        ui::PushMono();
+                        ImGui::TextWrapped("%s", w.instructionText.c_str());
+                        ui::PopMono();
+
+                        ImGui::TableSetColumnIndex(2);
+                        if (w.hasEnablerGate) {
+                            ui::PushMono();
+                            ImGui::TextColored(theme::col::accent(), "0x%llX: %s",
+                                               static_cast<unsigned long long>(w.enablerGateVA),
+                                               w.enablerGateInsn.c_str());
+                            ui::PopMono();
+                            ImGui::TextWrapped("%s", w.enablerSummary.c_str());
+                        } else {
+                            ImGui::TextDisabled("Unconditional write inside %s (inspect callers)", w.functionName.c_str());
+                        }
+
+                        ImGui::TableSetColumnIndex(3);
+                        if (ImGui::SmallButton("Jump Writer")) {
+                            prerequisitesOpen_ = false;
+                            mainView_ = 0;
+                            navigateTo(ImageVA{w.writeVA});
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("BM Writer")) {
+                            addOrToggleBookmark(ctx, w.writeVA, "Writer: " + w.functionName, false);
+                        }
+                        if (w.hasEnablerGate) {
+                            if (ImGui::SmallButton("Jump Gate")) {
+                                prerequisitesOpen_ = false;
+                                mainView_ = 0;
+                                navigateTo(ImageVA{w.enablerGateVA});
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("BM Gate")) {
+                                addOrToggleBookmark(ctx, w.enablerGateVA, "Enabler Gate: " + w.functionName, false);
+                            }
+                            if (!bin.isMappedImage() && w.isEnablingWrite) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Auto-Bypass Gate")) {
+                                    StartupRequirement synth;
+                                    synth.id = "enabler_gate_patch";
+                                    synth.kind = StartupReqKind::StateGate;
+                                    synth.hasGateVA = true;
+                                    synth.gateVA = w.enablerGateVA;
+                                    synth.gateJumpsToAccept = w.enablerGateJumpsToAccept;
+                                    applyRequirementPlan(synth, StartupPatchStrategy::SmartBypassGate);
+                                }
+                            }
+                        }
+                        ImGui::PopID();
+                    }
+                    ui::EndDataTable();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+        };
+
+        int autoCount = 0;
+        for (size_t ri = 0; ri < report.requirements.size(); ++ri) {
+            if (report.requirements[ri].dependencyTrace.valid) {
+                char cid[32];
+                std::snprintf(cid, sizeof(cid), "auto_trace_%zu", ri);
+                renderTraceCard(report.requirements[ri].dependencyTrace, cid);
+                ++autoCount;
+            }
+        }
+        if (prereqCustomTrace_.valid) {
+            renderTraceCard(prereqCustomTrace_, "custom_trace");
+        } else if (autoCount == 0) {
+            ImGui::TextDisabled("No uninitialized-stage error strings auto-detected yet — enter an error string or check VA above to trace backward.");
+        }
     }
 
     // 4. Deterministic Sandboxed Snippet Emulator

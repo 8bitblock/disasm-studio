@@ -80,9 +80,9 @@ export function createSessionPortalPe64(): Uint8Array {
   // Import Directory (index 1) -> .idata RVA 0x3000
   dv.setUint32(dd + 1 * 8, 0x3000, true);
   dv.setUint32(dd + 1 * 8 + 4, 60, true);
-  // Exception Directory / .pdata (index 3) -> RVA 0x4000 (4 RUNTIME_FUNCTION entries = 48 bytes)
+  // Exception Directory / .pdata (index 3) -> RVA 0x4000 (6 RUNTIME_FUNCTION entries = 72 bytes)
   dv.setUint32(dd + 3 * 8, 0x4000, true);
-  dv.setUint32(dd + 3 * 8 + 4, 48, true);
+  dv.setUint32(dd + 3 * 8 + 4, 72, true);
 
   // Section Headers (opt + 0xf0 = 0x188)
   const shBase = opt + 0xf0;
@@ -121,10 +121,16 @@ export function createSessionPortalPe64(): Uint8Array {
   addStr('denied', 'Access denied: invalid session token or date\r\n');
   addStr('secret', 'OMG YOU FOUND ME');
   addStr('indirectTarget', ' IndirectVaultPolicy::EnforceStrictCheck ');
+  addStr('hashNotStarted', "Hashing algorithm hasn't started - complete username stage first");
+  addStr('hashStageReady', 'Username hashing stage initialized');
 
   // Pointer-to-string indirection slot at RVA 0x2300 -> points to VA of `indirectTarget`
   const ptrSlotRva = 0x2300;
   dv.setBigUint64(rdataRaw + 0x300, imageBase + BigInt(strMap.indirectTarget), true);
+
+  // Global 2-stage state flag at RVA 0x2340 (0 = hashing algorithm has not started, 1 = started)
+  const hashStateFlagRva = 0x2340;
+  buf[rdataRaw + 0x340] = 0x00;
 
   // Populate .idata (raw 0x2400, RVA 0x3000)
   const idataRaw = 0x2400;
@@ -335,6 +341,57 @@ export function createSessionPortalPe64(): Uint8Array {
   emit(0xc3); // ret
   const fn4End = 0x1000 + c;
 
+  // Function 5 @ RVA 0x11c0 (`init_username_hasher_stage`: Stage 1 checks username gate, then sets g_hash_stage_started = 1)
+  c = 0x1c0;
+  emit(0x55); // push rbp
+  emit(0x48, 0x89, 0xe5); // mov rbp, rsp
+  emit(0x48, 0x83, 0xec, 0x20); // sub rsp, 0x20
+  // call verify_token_hash_and_len (RVA 0x1140)
+  emit(0xe8, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, 0x1140);
+  // test eax, eax; je skip_hash_start (enabler gate skipping state initialization!)
+  emit(0x85, 0xc0);
+  const fn5JeSkip = c;
+  emit(0x74, 0x00);
+  // lea rdx, [rip + hashStageReady]
+  emit(0x48, 0x8d, 0x15, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.hashStageReady);
+  // mov byte ptr [rip + hashStateFlagRva], 1  (c6 05 disp32 01)
+  emit(0xc6, 0x05, 0, 0, 0, 0, 0x01);
+  emitRel32(buf, textRaw + c - 5, 0x1000 + c, hashStateFlagRva);
+  emit(0xb8, 0x01, 0x00, 0x00, 0x00); // mov eax, 1
+  emit(0xc9); // leave
+  emit(0xc3); // ret
+  const fn5Skip = c;
+  buf[textRaw + fn5JeSkip + 1] = (fn5Skip - (fn5JeSkip + 2)) & 0xff;
+  emit(0x31, 0xc0); // xor eax, eax
+  emit(0xc9); // leave
+  emit(0xc3); // ret
+  const fn5End = 0x1000 + c;
+
+  // Function 6 @ RVA 0x1220 (`submit_hash_stage_check`: Stage 2 checks g_hash_stage_started != 0; otherwise reports error)
+  c = 0x220;
+  emit(0x55); // push rbp
+  emit(0x48, 0x89, 0xe5); // mov rbp, rsp
+  // cmp byte ptr [rip + hashStateFlagRva], 0  (80 3d disp32 00)
+  emit(0x80, 0x3d, 0, 0, 0, 0, 0x00);
+  emitRel32(buf, textRaw + c - 5, 0x1000 + c, hashStateFlagRva);
+  // je not_started
+  const fn6JeNotStarted = c;
+  emit(0x74, 0x00);
+  emit(0xb8, 0x01, 0x00, 0x00, 0x00); // mov eax, 1
+  emit(0x5d); // pop rbp
+  emit(0xc3); // ret
+  const fn6NotStarted = c;
+  buf[textRaw + fn6JeNotStarted + 1] = (fn6NotStarted - (fn6JeNotStarted + 2)) & 0xff;
+  // lea rdx, [rip + hashNotStarted]
+  emit(0x48, 0x8d, 0x15, 0, 0, 0, 0);
+  emitRel32(buf, textRaw + c - 4, 0x1000 + c, strMap.hashNotStarted);
+  emit(0x31, 0xc0); // xor eax, eax
+  emit(0x5d); // pop rbp
+  emit(0xc3); // ret
+  const fn6End = 0x1000 + c;
+
   // Populate .pdata RUNTIME_FUNCTION entries (BeginAddress, EndAddress, UnwindInfoAddress)
   const pdataRaw = 0x3400;
   const rtFns = [
@@ -342,6 +399,8 @@ export function createSessionPortalPe64(): Uint8Array {
     [0x1080, fn2End, 0x2510],
     [0x1100, fn3End, 0x2520],
     [0x1140, fn4End, 0x2530],
+    [0x11c0, fn5End, 0x2540],
+    [0x1220, fn6End, 0x2550],
   ];
   rtFns.forEach(([begin, end, unwind], idx) => {
     dv.setUint32(pdataRaw + idx * 12 + 0, begin, true);

@@ -84,6 +84,16 @@ void BinaryViewTab::renderOverview(AppContext& ctx) {
         const bool canStaticUnpack = !binary.isMappedImage() &&
             (binary.format() == BinFormat::PE32 || binary.format() == BinFormat::PE32Plus);
         if (packer.verdict == PackerVerdict::Packed && canStaticUnpack) {
+            const std::string savedUnpacked = ctx.findSavedUnpackedCreation();
+            if (!savedUnpacked.empty()) {
+                ImGui::TextColored(theme::col::good(),
+                    "Saved unpacked creation found: %s", savedUnpacked.c_str());
+                if (ImGui::SmallButton("Open Saved Unpacked Creation")) {
+                    (void)ctx.loadBinaryPath(savedUnpacked);
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Reopen your previously unpacked binary and its persisted discoveries/patches immediately without unpacking again.");
+            }
             auto packWrap = [&](const char* label) {
                 const float w = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
                 ui::SameLineIfFits(w);

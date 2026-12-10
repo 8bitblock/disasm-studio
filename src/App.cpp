@@ -21,6 +21,8 @@
 #include "Core/PeArtifactType.h"
 #include "Core/AttachImagePolicy.h"
 #include "Core/AddressInspector.h"
+#include "Core/AnalysisDigest.h"
+#include "Core/PersistentAnalysisCache.h"
 #include "Core/WindowsPrivilege.h"
 
 #include "Ui/Theme.h"
@@ -2045,44 +2047,79 @@ AppContext::BinaryLoadCandidate AppContext::buildBinaryLoadCandidate(
             return result;
         }
     }
-    // Cheap metadata still runs on the load worker: large archives and firmware
-    // probes must not monopolize the Win32/ImGui thread.
-    DocumentRuntimeMetadata metadata;
-    metadata.java = ScanJava(candidate);
-    if (cancellationRequested()) {
-        result.cancelled = true;
-        result.error = "Binary load cancelled.";
-        return result;
-    }
-    metadata.runtime = ScanRuntimes(candidate, metadata.java);
-    if (cancellationRequested()) {
-        result.cancelled = true;
-        result.error = "Binary load cancelled.";
-        return result;
-    }
-    metadata.packer = DetectPacker(candidate, {}, cancellationRequested);
-    if (cancellationRequested()) {
-        result.cancelled = true;
-        result.error = "Binary load cancelled.";
-        return result;
-    }
-    constexpr size_t kFirmwareUiProbeCap = 512ull * 1024ull * 1024ull;
-    metadata.firmware = candidate.format() == BinFormat::Raw &&
-                        candidate.bytes().size() <= kFirmwareUiProbeCap
-                      ? SniffFirmware(candidate.bytes()) : FirmwareDetection{};
+    // Prime the pristine identity on this worker first so both persistent
+    // static-discovery cache lookup and project staging reuse one file hash.
+    const uint64_t pristineHash = candidate.contentHash();
     if (cancellationRequested()) {
         result.cancelled = true;
         result.error = "Binary load cancelled.";
         return result;
     }
 
-    // Prime the pristine identity on this worker; project staging and saves
-    // must not perform the first whole-file hash on the render thread.
-    (void)candidate.contentHash();
-    if (cancellationRequested()) {
-        result.cancelled = true;
-        result.error = "Binary load cancelled.";
-        return result;
+    PassDigest mappingDigest;
+    mappingDigest.u8(static_cast<uint8_t>(candidate.format()));
+    mappingDigest.u64(candidate.imageBase());
+    mappingDigest.u8(candidate.hasEntryPoint() ? 1u : 0u);
+    mappingDigest.u64(candidate.entryPoint());
+    mappingDigest.u64(static_cast<uint64_t>(candidate.sections().size()));
+    for (const auto& sec : candidate.sections()) {
+        mappingDigest.text(sec.name);
+        mappingDigest.u64(sec.virtualAddress);
+        mappingDigest.u64(sec.rawOffset);
+        mappingDigest.u64(sec.rawSize);
+    }
+    PersistentStaticDiscoveryKey discoveryKey;
+    discoveryKey.pristineHash = pristineHash;
+    discoveryKey.orderedPatchDigest = 0;
+    discoveryKey.mappingDigest = mappingDigest.finish();
+
+    DocumentRuntimeMetadata metadata;
+    PersistentStaticDiscoverySnapshot cachedDiscovery;
+    const bool allowDiscoveryCache = !candidate.isMappedImage() && pristineHash != 0;
+    if (allowDiscoveryCache && LoadPersistentStaticDiscovery(discoveryKey, cachedDiscovery)) {
+        metadata.java = std::move(cachedDiscovery.java);
+        metadata.runtime = std::move(cachedDiscovery.runtime);
+        metadata.packer = std::move(cachedDiscovery.packer);
+        metadata.firmware = std::move(cachedDiscovery.firmware);
+    } else {
+        // Static application discovery runs on the load worker and is persisted
+        // to disk so reopening the binary does not rescan archives/packers/firmware.
+        metadata.java = ScanJava(candidate);
+        if (cancellationRequested()) {
+            result.cancelled = true;
+            result.error = "Binary load cancelled.";
+            return result;
+        }
+        metadata.runtime = ScanRuntimes(candidate, metadata.java);
+        if (cancellationRequested()) {
+            result.cancelled = true;
+            result.error = "Binary load cancelled.";
+            return result;
+        }
+        metadata.packer = DetectPacker(candidate, {}, cancellationRequested);
+        if (cancellationRequested()) {
+            result.cancelled = true;
+            result.error = "Binary load cancelled.";
+            return result;
+        }
+        constexpr size_t kFirmwareUiProbeCap = 512ull * 1024ull * 1024ull;
+        metadata.firmware = candidate.format() == BinFormat::Raw &&
+                            candidate.bytes().size() <= kFirmwareUiProbeCap
+                          ? SniffFirmware(candidate.bytes()) : FirmwareDetection{};
+        if (cancellationRequested()) {
+            result.cancelled = true;
+            result.error = "Binary load cancelled.";
+            return result;
+        }
+        if (allowDiscoveryCache && !metadata.packer.cancelled) {
+            PersistentStaticDiscoverySnapshot snap;
+            snap.java = metadata.java;
+            snap.runtime = metadata.runtime;
+            snap.packer = metadata.packer;
+            snap.firmware = metadata.firmware;
+            try { (void)SavePersistentStaticDiscovery(discoveryKey, snap); }
+            catch (...) { /* Best-effort persistent discovery cache write. */ }
+        }
     }
     result.browseArchive = metadata.runtime.isStandaloneArchive &&
                            !metadata.java.entries.empty();
@@ -3203,7 +3240,15 @@ bool App::savePatchLauncher(bool immediateMode) {
         !normalSibling.empty() ||
         isUnpackedPathName;
     manifest.isUnpackedTarget = isUnpackedBinary;
-    manifest.hasSelfIntegrityCheck = !repackPopup_.sanitizeSelected.empty();
+    {
+        bool detectedSelfCheck = !repackPopup_.sanitizeSelected.empty();
+        if (!detectedSelfCheck) {
+            const IntegritySanitizeReport scan =
+                ScanPeIntegrityChecks(bin, ctx_.staticDisassembler(), ctx_.staticRuntimeMetadata().packer);
+            detectedSelfCheck = scan.hasVirtualizedSelfCrc || !scan.findings.empty();
+        }
+        manifest.hasSelfIntegrityCheck = detectedSelfCheck;
+    }
 
     // When exporting a Patch Launcher from an unpacked analysis binary (e.g.
     // `MyApp.unpacked.exe`, `MyApp.static-unpacked.exe`, `MyApp.passive-reconstructed.exe`),
@@ -3230,9 +3275,6 @@ bool App::savePatchLauncher(bool immediateMode) {
         manifest.targetFileName = slash == std::string::npos ? targetExe : targetExe.substr(slash + 1);
     }
 
-    std::string drCompileErr;
-    const bool compiledVirtualRules = compileActiveVirtualPatchRules(manifest.virtualRules, drCompileErr);
-
     std::vector<VirtualPatchInputRange> inputRanges;
     for (const auto& p : proj.patches) {
         bool enabled = true;
@@ -3255,12 +3297,65 @@ bool App::savePatchLauncher(bool immediateMode) {
         if (probe.ok) manifest.memoryWriteSpans = std::move(probe.mappedPatchSpans);
     }
 
-    if (!manifest.memoryWriteSpans.empty() && (!immediateMode || !compiledVirtualRules)) {
-        // Default exported .cmd launchers to zero-debugger runtime patching so kernel
-        // DebugPort / DebugObject anti-debug probes see no debugger attached. Compiled
-        // virtualRules are still stored in the manifest for explicit `--dr` runs.
+    // Partition spans by section executability: compile executable (.text) code spans
+    // into zero-byte DR0-DR3 virtual rules so 0 bytes are ever modified in `.text` RAM
+    // (defeating in-memory self-CRC / "file corrupt" tamper detectors), even when
+    // non-executable `.rdata`/`.data` string patches are also present (hybrid mode).
+    auto isRvaExecutable = [&](uint32_t rva) -> bool {
+        for (const auto& sec : bin.sections()) {
+            const uint64_t span = (std::max)(sec.virtualSize, sec.rawSize);
+            if (rva >= sec.virtualAddress && rva < sec.virtualAddress + span)
+                return sec.executable;
+        }
+        return true;
+    };
+    std::string drCompileErr;
+    bool allCodeSpansCompiledToDr = false;
+    size_t execSpanCount = 0;
+    size_t dataSpanCount = 0;
+    if (!manifest.memoryWriteSpans.empty()) {
+        std::vector<VirtualPatchRule> compiledCodeRules;
+        bool codeOk = true;
+        for (const auto& sp : manifest.memoryWriteSpans) {
+            if (!isRvaExecutable(sp.rva)) {
+                ++dataSpanCount;
+                continue;
+            }
+            ++execSpanCount;
+            if (compiledCodeRules.size() >= kDirectSyscallMaxDrSlots) {
+                codeOk = false;
+                drCompileErr = "More than 4 executable code patch spans exceed hardware DR0-DR3 slots.";
+                continue;
+            }
+            VirtualPatchRule rule;
+            std::string reason;
+            if (CompileVirtualPatchRule(sp.rva, sp.origBytes, sp.patchedBytes,
+                                        bin.is64Bit(), rule, &reason)) {
+                compiledCodeRules.push_back(std::move(rule));
+            } else {
+                codeOk = false;
+                drCompileErr = reason;
+            }
+        }
+        if (codeOk && !compiledCodeRules.empty()) {
+            manifest.virtualRules = std::move(compiledCodeRules);
+            allCodeSpansCompiledToDr = true;
+        }
+    }
+    if (!allCodeSpansCompiledToDr) {
+        // Fallback check via standard full-rule compiler in case spans came from custom layout
+        manifest.virtualRules.clear();
+        allCodeSpansCompiledToDr = compileActiveVirtualPatchRules(manifest.virtualRules, drCompileErr);
+    }
+
+    if (allCodeSpansCompiledToDr && !manifest.virtualRules.empty()) {
+        // Default to zero-byte hardware DR0-DR3 virtual patching (0 bytes modified on disk
+        // or in `.text` RAM) so self-CRC / integrity checks never report "file corrupt".
+        // Any non-executable `.rdata`/`.data` spans remain in memoryWriteSpans for hybrid apply.
+        manifest.useMemoryWriteFallback = false;
+    } else if (!manifest.memoryWriteSpans.empty()) {
         manifest.useMemoryWriteFallback = true;
-    } else if (!compiledVirtualRules) {
+    } else {
         repackPopup_.error = drCompileErr.empty()
             ? "No enabled byte patches exist in mapped sections to export."
             : drCompileErr;
@@ -3361,7 +3456,9 @@ bool App::savePatchLauncher(bool immediateMode) {
 
     const std::filesystem::path targetPathFs = pathFromUtf8(targetExe);
     const bool usedRamFallback = manifest.useMemoryWriteFallback;
-    const size_t patchCount = usedRamFallback ? manifest.memoryWriteSpans.size() : manifest.virtualRules.size();
+    const size_t drRuleCount = manifest.virtualRules.size();
+    const size_t dataSpanCount = usedRamFallback ? 0 : manifest.memoryWriteSpans.size();
+    const size_t patchCount = usedRamFallback ? manifest.memoryWriteSpans.size() : drRuleCount;
 
     std::string message;
     const bool queued = ctx_.queueArtifactWrite(
@@ -3381,15 +3478,20 @@ bool App::savePatchLauncher(bool immediateMode) {
             return WriteArtifactBytes(cmdDest, cmdBytes);
         },
         message,
-        [usedRamFallback, patchCount, restoreBaselineToTarget](const ArtifactWriteResult& saved) {
+        [usedRamFallback, patchCount, dataSpanCount, restoreBaselineToTarget](const ArtifactWriteResult& saved) {
             if (!saved.success) return;
             std::string note = restoreBaselineToTarget
                 ? "Restored untouched original .exe and saved Patch Launcher ("
                 : "Saved Patch Launcher (";
             note += std::to_string(patchCount);
-            note += usedRamFallback
-                ? " debugger-free runtime patch span(s); disk .exe stays untouched, pass --dr for hardware DR mode)."
-                : " zero-byte hardware DR rule(s); 0 bytes modified on disk or in RAM).";
+            if (usedRamFallback) {
+                note += " debugger-free runtime patch span(s); disk .exe stays untouched, pass --dr for hardware DR mode).";
+            } else if (dataSpanCount > 0) {
+                note += " zero-byte .text DR rule(s) + " + std::to_string(dataSpanCount) +
+                        " .rdata/.data span(s); disk & .text stay 100% untouched against self-CRC).";
+            } else {
+                note += " zero-byte hardware DR rule(s); 0 bytes modified on disk or in .text RAM).";
+            }
             ui::Toast(ui::ToastKind::Success, note);
         });
     if (!queued && !message.empty()) {
@@ -7019,6 +7121,37 @@ std::string AppContext::findOriginalPackedExecutable() const {
         const std::string candidate = path.substr(0, path.size() - suffixLen) + ".exe";
         std::error_code ec;
         if (std::filesystem::is_regular_file(pathFromUtf8(candidate), ec))
+            return candidate;
+    }
+    return {};
+}
+
+std::string AppContext::findSavedUnpackedCreation() const {
+    if (!staticBinary().loaded() || staticBinary().isMappedImage()) return {};
+    const std::string& path = staticBinary().path();
+    if (path.empty()) return {};
+    // Only suggest an unpacked creation when we aren't already inside one.
+    if (!findOriginalPackedExecutable().empty()) return {};
+
+    std::string stem = path;
+    std::string lower = path;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) {
+        stem = path.substr(0, path.size() - 4);
+    }
+    static const char* const kUnpackedCreations[] = {
+        ".static-unpacked.exe",
+        ".unpacked.exe",
+        ".passive-reconstructed.exe",
+        ".static-recovered-analysis.exe",
+        ".passive-recovered-analysis.exe",
+        "_unpacked.exe",
+    };
+    for (const char* suffix : kUnpackedCreations) {
+        const std::string candidate = stem + suffix;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(pathFromUtf8(candidate), ec) && !ec)
             return candidate;
     }
     return {};

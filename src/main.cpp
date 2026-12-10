@@ -633,8 +633,9 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         bakIn.close();
         const auto res = ds::WriteArtifactBytes(targetFs, bakBytes);
         if (!res.success) {
-            audit.write("ERROR", "ROLLBACK_WRITE_FAIL", res.error);
-            EmitPatchLauncherConsoleText("ERROR: Could not restore backup: " + res.error + "\r\n");
+            const std::string& writeMsg = res.diagnosticMessage();
+            audit.write("ERROR", "ROLLBACK_WRITE_FAIL", writeMsg);
+            EmitPatchLauncherConsoleText("ERROR: Could not restore backup: " + writeMsg + "\r\n");
             return 1;
         }
         audit.write("INFO", "ROLLBACK_OK", "Restored pristine executable from .bak backup");
@@ -672,8 +673,9 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             if (!std::filesystem::exists(bakFs, ec)) {
                 const auto bakWrite = ds::WriteArtifactBytes(bakFs, originalDiskBytes);
                 if (!bakWrite.success) {
-                    audit.write("ERROR", "OFFLINE_BAK_FAIL", bakWrite.error);
-                    EmitPatchLauncherConsoleText("ERROR: Failed creating .bak backup: " + bakWrite.error + "\r\n");
+                    const std::string& bakMsg = bakWrite.diagnosticMessage();
+                    audit.write("ERROR", "OFFLINE_BAK_FAIL", bakMsg);
+                    EmitPatchLauncherConsoleText("ERROR: Failed creating .bak backup: " + bakMsg + "\r\n");
                     return 1;
                 }
             }
@@ -687,8 +689,9 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         }
         const auto writeRes = ds::WriteArtifactBytes(outFs, peBytes);
         if (!writeRes.success) {
-            audit.write("ERROR", "OFFLINE_WRITE_FAIL", writeRes.error);
-            EmitPatchLauncherConsoleText("ERROR: Failed writing patched executable: " + writeRes.error + "\r\n");
+            const std::string& outMsg = writeRes.diagnosticMessage();
+            audit.write("ERROR", "OFFLINE_WRITE_FAIL", outMsg);
+            EmitPatchLauncherConsoleText("ERROR: Failed writing patched executable: " + outMsg + "\r\n");
             return 1;
         }
         const std::string outUtf8 = Utf8FromWide(outFs.wstring().c_str());
@@ -711,25 +714,101 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             }
             return 1;
         }
+        bool baselineMismatch = false;
+        uint64_t mismatchOffset = 0;
+        size_t mismatchLen = 0;
         for (const auto& bs : manifest.baselineSpans) {
             if (bs.pristineBytes.empty()) continue;
             std::vector<uint8_t> cur(bs.pristineBytes.size(), 0);
             diskIn.seekg(static_cast<std::streamoff>(bs.fileOffset));
             if (!diskIn.read(reinterpret_cast<char*>(cur.data()), static_cast<std::streamsize>(cur.size())) ||
                 cur != bs.pristineBytes) {
-                audit.write("ERROR", "BASELINE_MISMATCH",
-                            "On-disk target differs from expected baseline at fileOffset=" +
-                            FormatHexU64(bs.fileOffset) + " spanLen=" +
-                            std::to_string(bs.pristineBytes.size()));
-                if (!headlessMode) {
-                    std::wostringstream oss;
-                    oss << L"The on-disk executable contains modified bytes at file offset 0x"
-                        << std::hex << bs.fileOffset
-                        << L", which causes self-integrity checks ('file is corrupted / manipulated') to fail.\n\n"
-                        << L"Re-save the Patch Launcher in DisasmStudio (File > Save Patch Launcher) and choose "
-                        << L"'Yes' when asked to restore the untouched baseline .exe.";
-                    ::MessageBoxW(nullptr, oss.str().c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONWARNING);
+                baselineMismatch = true;
+                mismatchOffset = bs.fileOffset;
+                mismatchLen = bs.pristineBytes.size();
+                break;
+            }
+        }
+        diskIn.close();
+        if (baselineMismatch) {
+            audit.write("WARN", "BASELINE_MISMATCH",
+                        "On-disk target differs from expected baseline at fileOffset=" +
+                        FormatHexU64(mismatchOffset) + " spanLen=" +
+                        std::to_string(mismatchLen));
+            bool shouldHeal = false;
+            if (!headlessMode) {
+                std::wostringstream oss;
+                oss << L"The on-disk executable contains modified bytes at file offset 0x"
+                    << std::hex << mismatchOffset
+                    << L", which causes self-integrity checks ('file is corrupted / manipulated') to fail.\n\n"
+                    << L"Restore the untouched original bytes back to the .exe on disk now and continue launching "
+                    << L"with zero-byte runtime patches?";
+                const int ans = ::MessageBoxW(
+                    nullptr, oss.str().c_str(), L"DisasmStudio Patch Launcher",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1);
+                shouldHeal = (ans == IDYES);
+            }
+            if (shouldHeal) {
+                std::vector<uint8_t> diskBytes;
+                std::string readErr;
+                bool healed = false;
+                const std::filesystem::path bakPath = targetFs.wstring() + L".bak";
+                std::error_code bakEc;
+                if (std::filesystem::is_regular_file(bakPath, bakEc) && !bakEc) {
+                    std::ifstream bakIn(bakPath, std::ios::binary | std::ios::ate);
+                    if (bakIn) {
+                        const auto sz = bakIn.tellg();
+                        if (sz > 0) {
+                            diskBytes.resize(static_cast<size_t>(sz));
+                            bakIn.seekg(0);
+                            if (bakIn.read(reinterpret_cast<char*>(diskBytes.data()), sz)) {
+                                const auto w = ds::WriteArtifactBytes(targetFs, diskBytes);
+                                healed = w.success;
+                                readErr = w.error;
+                            }
+                        }
+                    }
                 }
+                if (!healed) {
+                    std::ifstream origIn(targetFs, std::ios::binary | std::ios::ate);
+                    if (origIn) {
+                        const auto sz = origIn.tellg();
+                        if (sz > 0) {
+                            diskBytes.resize(static_cast<size_t>(sz));
+                            origIn.seekg(0);
+                            if (origIn.read(reinterpret_cast<char*>(diskBytes.data()), sz)) {
+                                bool spansFit = true;
+                                for (const auto& bs : manifest.baselineSpans) {
+                                    if (bs.fileOffset <= diskBytes.size() &&
+                                        bs.pristineBytes.size() <= diskBytes.size() - static_cast<size_t>(bs.fileOffset)) {
+                                        std::memcpy(diskBytes.data() + static_cast<size_t>(bs.fileOffset),
+                                                    bs.pristineBytes.data(), bs.pristineBytes.size());
+                                    } else {
+                                        spansFit = false;
+                                        break;
+                                    }
+                                }
+                                if (spansFit) {
+                                    const auto w = ds::WriteArtifactBytes(targetFs, diskBytes);
+                                    healed = w.success;
+                                    readErr = w.error;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!healed) {
+                    audit.write("ERROR", "BASELINE_HEAL_FAIL", readErr);
+                    if (!headlessMode) {
+                        std::wstring msg = L"Could not restore untouched baseline bytes to target .exe:\n" +
+                                           WideFromUtf8(readErr);
+                        ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
+                    }
+                    return 1;
+                }
+                audit.write("INFO", "BASELINE_HEALED",
+                            "Restored untouched pristine bytes on disk before zero-byte launch");
+            } else {
                 return 1;
             }
         }
@@ -826,7 +905,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         !cliOpts.forceDrMode &&
         (cliOpts.forceRamMode ||
          manifest.useMemoryWriteFallback ||
-         (!manifest.immediateDebugLaunch && !manifest.memoryWriteSpans.empty()));
+         manifest.virtualRules.empty());
 
     audit.write("INFO", "MODE_SELECT",
                 useNonDebugRamMode ? "Selected mode=non_debug_ram_patch" : "Selected mode=hardware_dr_virtual_patch");
@@ -1052,6 +1131,58 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
     pol.pinnedDirectSyscallRvas = manifest.pinnedRvas;
     pol.virtualPatchRules = manifest.virtualRules;
 
+    // Hybrid data-only spans (e.g. `.rdata`/`.data` string edits) that are not covered
+    // by DR0-DR3 code rules. Applying only non-code spans keeps `.text` 100% zero-byte.
+    std::vector<ds::PeRepackPatchSpan> hybridDataSpans;
+    for (const auto& sp : manifest.memoryWriteSpans) {
+        bool coveredByDr = false;
+        for (const auto& rule : manifest.virtualRules) {
+            if (rule.rva == sp.rva) { coveredByDr = true; break; }
+        }
+        if (!coveredByDr) hybridDataSpans.push_back(sp);
+    }
+    bool hybridDataApplied = hybridDataSpans.empty();
+    auto applyHybridDataSpansToPid = [&](uint32_t pid, uint64_t creationTime100ns, uint64_t liveBase) {
+        if (hybridDataApplied || hybridDataSpans.empty() || liveBase == 0) return;
+        ds::ProcessMemorySession dataSession;
+        ds::ProcessMemoryOpenOptions dataOpen;
+        dataOpen.requestWrite = true;
+        dataOpen.allowReadOnlyFallback = false;
+        std::string dataErr;
+        if (!dataSession.open(pid, dataOpen, &dataErr)) return;
+        const auto dataId = dataSession.snapshot().identity;
+        if (creationTime100ns != 0 && dataId.creationTime100ns != creationTime100ns) {
+            dataSession.close();
+            return;
+        }
+        ds::ProcessMemoryWriteOptions writeOpts;
+        writeOpts.allowProtectionChange = true;
+        std::vector<uint8_t> rebased;
+        size_t applied = 0;
+        for (const auto& sp : hybridDataSpans) {
+            std::vector<uint8_t> cur(sp.origBytes.size(), 0);
+            if (dataSession.read(dataId, liveBase + sp.rva, cur.data(), cur.size()) == cur.size()) {
+                const auto st = ds::MatchAndRebasePatchSpanForLiveBase(
+                    sp, cur, manifest.targetIs64,
+                    manifest.sourceImageBase, manifest.sourceSizeOfImage,
+                    liveBase, rebased);
+                if (st == ds::PatchSpanLiveMatchStatus::AlreadyPatched) { ++applied; continue; }
+                if (st == ds::PatchSpanLiveMatchStatus::Mismatch) rebased = sp.patchedBytes;
+            } else {
+                rebased = sp.patchedBytes;
+            }
+            if (dataSession.write(dataId, liveBase + sp.rva, rebased.data(), rebased.size(), writeOpts).ok())
+                ++applied;
+        }
+        dataSession.close();
+        if (applied > 0) {
+            hybridDataApplied = true;
+            audit.write("INFO", "DR_HYBRID_DATA_APPLIED",
+                        "Applied " + std::to_string(applied) +
+                        " non-code data/string span(s) while keeping .text 0-byte via DR0-DR3");
+        }
+    };
+
     auto startDirectSessionLaunch = [&]() -> bool {
         std::string polErr;
         if (!dbg.setAntiDebugPolicy(pol, &polErr)) {
@@ -1207,6 +1338,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                     ::MessageBoxW(nullptr, msg.c_str(), L"DisasmStudio Patch Launcher", MB_OK | MB_ICONERROR);
                     return 1;
                 }
+                applyHybridDataSpansToPid(childPid, id.creationTime100ns, moduleBase);
                 audit.write("INFO", "DR_ATTACH",
                             "Attached hardware DR virtual-patch session to childPid=" +
                             std::to_string(childPid) + " moduleBase=" + FormatHexU64(moduleBase));
@@ -1275,6 +1407,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                             unpackedObservedTickMs = nowMs;
                         }
                         if (nowMs - unpackedObservedTickMs >= settleDelayMs) {
+                            applyHybridDataSpansToPid(targetId.pid, targetId.creationTime100ns, base);
                             syncRequested = dbg.requestVirtualPatchSync(targetId);
                             if (syncRequested) {
                                 audit.write("INFO", "DR_SYNC",

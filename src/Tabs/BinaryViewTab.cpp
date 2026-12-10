@@ -22308,7 +22308,21 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             ImGui::SameLine();
             if (ImGui::Checkbox("Guess", &guessNames_)) analyzeFunctions(ctx);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Heuristically name unknown functions\n(read_file, net_send, j_CreateFileW, start, ...)\nFull-body library signature matching remains automatic.");
+                ImGui::SetTooltip("Heuristically name unknown functions\n(read_file, net_send, j_CreateFileW, fnv1a_32_hash_candidate, ...)\nFull-body library signature matching remains automatic.");
+            ImGui::Separator();
+            if (ImGui::MenuItem("Pin all guessed names to project")) {
+                size_t pinned = 0;
+                for (const auto& fn : funcs_) {
+                    if (!fn.guessed || fn.name.empty()) continue;
+                    if (names_.count(fn.address)) continue;
+                    if (applyProjectEdit(ctx, SetDocumentName{ImageVA{fn.address}, fn.name}, "pin guessed name"))
+                        ++pinned;
+                }
+                ui::Toast(pinned > 0 ? ui::ToastKind::Success : ui::ToastKind::Info,
+                    pinned > 0
+                        ? ("Pinned " + std::to_string(pinned) + " guessed function name(s) into project state.")
+                        : "No unpinned guessed function names to save.");
+            }
             if (ImGui::BeginMenu("Columns")) {
                 if (ImGuiTable* table = ImGui::TableFindByID(functionTableId); table && table->ColumnsCount == 3) {
                     if (ImGui::MenuItem("Address", nullptr, table->Columns[1].IsUserEnabled))
@@ -22982,9 +22996,36 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             const bool bookmarkHereExact = bookmarkAddressExact &&
                 (cursorLive_ || !asmFullProgram_ ||
                  listingInstructionBoundaryExact(cursorVA_));
+            const bool cursorBookmarked = cursorValid_ && bookmarkHereExact && hasBookmarkAt(bookmarkHereVA);
+            ImGui::SetNextItemWidth(std::max(100.0f * sideScale, ImGui::GetContentRegionAvail().x - 86.0f * sideScale));
+            const bool submittedLabel = ImGui::InputTextWithHint(
+                "##bm_new_label", "Label (optional, Ctrl+B / M)...",
+                bookmarkLabelDraft_, sizeof(bookmarkLabelDraft_),
+                ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
             ImGui::BeginDisabled(!ctx.staticBinary().loaded() || !cursorValid_ || !bookmarkHereExact);
-            if (ImGui::SmallButton("+ here")) {
-                applyProjectEdit(ctx, AddDocumentBookmarks{{{bookmarkHereVA, "bookmark"}}}, "bookmark");
+            if (ImGui::SmallButton(cursorBookmarked ? "- Remove" : "+ Bookmark") || submittedLabel) {
+                std::string label = bookmarkLabelDraft_;
+                if (label.empty()) {
+                    if (const Func* fn = funcContaining(bookmarkHereVA); fn && !fn->name.empty()) {
+                        char autoLbl[128];
+                        if (bookmarkHereVA == fn->address)
+                            std::snprintf(autoLbl, sizeof(autoLbl), "%s", fn->name.c_str());
+                        else
+                            std::snprintf(autoLbl, sizeof(autoLbl), "%s+0x%llX",
+                                          fn->name.c_str(),
+                                          static_cast<unsigned long long>(bookmarkHereVA - fn->address));
+                        label = autoLbl;
+                    } else {
+                        char autoLbl[48];
+                        std::snprintf(autoLbl, sizeof(autoLbl), "mark_0x%llX",
+                                      static_cast<unsigned long long>(bookmarkHereVA));
+                        label = autoLbl;
+                    }
+                }
+                if (addOrToggleBookmark(ctx, bookmarkHereVA, label, /*toggleIfPresent=*/!submittedLabel)) {
+                    bookmarkLabelDraft_[0] = '\0';
+                }
             }
             ImGui::EndDisabled();
             if (!bookmarkHereExact && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -22993,7 +23034,10 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 else
                     ImGui::SetTooltip("A provisional listing row cannot be persisted as an instruction bookmark.");
             }
-            ImGui::SameLine(); ImGui::TextDisabled("(persists with the project)");
+            if (bookmarks_.size() > 4) {
+                ImGui::SetNextItemWidth(-1);
+                ui::SearchBox("##bm_filter", "Filter bookmarks...", bookmarkFilter_, sizeof(bookmarkFilter_), 0.0f);
+            }
             int removeAt = -1;
             std::optional<SetDocumentBookmarkLabel> bookmarkLabelEdit;
             if (!bookmarks_.empty() && ui::BeginDataTable(
@@ -23005,21 +23049,31 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 ImGui::TableSetupColumn("Label");
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableHeadersRow();
+                std::string filterLow = bookmarkFilter_;
+                std::transform(filterLow.begin(), filterLow.end(), filterLow.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                 for (int i = 0; i < (int)bookmarks_.size(); ++i) {
                     auto& b = bookmarks_[i];
-                    ImGui::PushID(i);
-                    ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);
                     char address[32];
                     std::snprintf(address, sizeof(address), "0x%llX",
                                   (unsigned long long)b.address);
-                    if (ImGui::Selectable(address, false,
+                    if (!filterLow.empty()) {
+                        std::string hay = std::string(address) + " " + b.label;
+                        std::transform(hay.begin(), hay.end(), hay.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (hay.find(filterLow) == std::string::npos) continue;
+                    }
+                    ImGui::PushID(i);
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    const bool isCur = cursorValid_ && b.address == cursorVA_;
+                    if (ImGui::Selectable(address, isCur,
                                           ImGuiSelectableFlags_SpanAllColumns))
                         gotoStatic(ctx, ds::ImageVA{b.address});
                     if (ImGui::BeginPopupContextItem("bmctx")) {
                         if (ImGui::MenuItem("Go to")) gotoStatic(ctx, ds::ImageVA{b.address});
                         ImGui::SetNextItemWidth(180);
-                        char nameTmp[64];
+                        char nameTmp[96];
                         std::snprintf(nameTmp, sizeof(nameTmp), "%s", b.label.c_str());
                         if (ImGui::InputText("label", nameTmp, sizeof(nameTmp),
                                              ImGuiInputTextFlags_EnterReturnsTrue) && b.label != nameTmp) {
@@ -23041,7 +23095,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             }
             if (bookmarks_.empty())
                 ui::EmptyState(DS_ICON_BOOKMARKS, "No bookmarks yet",
-                    "Choose an instruction and use + here to keep a place in this investigation.");
+                    "Press M or Ctrl+B on any instruction (or use + Bookmark) to save addresses across sessions.");
             ImGui::EndTabItem();
         }
         if ((navigatorOptionalMask_ & navSearch) && ImGui::BeginTabItem("Search")) {
@@ -28712,6 +28766,11 @@ void BinaryViewTab::render(AppContext& ctx) {
         if (kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_B) && loadedB) {
             behaviorGuideOpen_ = true; behaviorGuideFocus_ = true;
         }
+        if (!kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_B, false) && loadedB && cursorValid_) {
+            uint64_t fileVA = cursorVA_;
+            if (!cursorLive_ || exactLiveToStaticVA(ctx, cursorVA_, fileVA))
+                (void)addOrToggleBookmark(ctx, fileVA, {}, /*toggleIfPresent=*/true);
+        }
         if (!kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false)) undoProjectEdit(ctx, false);
         if (ImGui::IsKeyPressed(ImGuiKey_Y, false) ||
             (kio.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false))) undoProjectEdit(ctx, true);
@@ -28736,6 +28795,11 @@ void BinaryViewTab::render(AppContext& ctx) {
             dispatchContextAction(ctx, ContextAction::Comment, cursorActionTarget(ctx));
         if ((mainView_ != 2 || !hexAsciiCol_) && ImGui::IsKeyPressed(ImGuiKey_N))
             dispatchContextAction(ctx, ContextAction::Rename, cursorActionTarget(ctx));
+        if ((mainView_ != 2 || !hexAsciiCol_) && ImGui::IsKeyPressed(ImGuiKey_M, false)) {
+            uint64_t fileVA = cursorVA_;
+            if (!cursorLive_ || exactLiveToStaticVA(ctx, cursorVA_, fileVA))
+                (void)addOrToggleBookmark(ctx, fileVA, {}, /*toggleIfPresent=*/true);
+        }
         if ((mainView_ != 2 || !hexAsciiCol_) && ImGui::IsKeyPressed(ImGuiKey_X, false))
             startXrefSearch(ctx, cursorVA_, cursorLive_);
         if (ImGui::IsKeyPressed(ImGuiKey_B, false) && mainView_ != 2) {
@@ -28880,6 +28944,61 @@ void BinaryViewTab::render(AppContext& ctx) {
             }
         }
     }
+}
+
+bool BinaryViewTab::hasBookmarkAt(uint64_t fileVA) const {
+    return std::any_of(bookmarks_.begin(), bookmarks_.end(),
+                       [&](const Bookmark& b) { return b.address == fileVA; });
+}
+
+bool BinaryViewTab::addOrToggleBookmark(AppContext& ctx, uint64_t fileVA,
+                                        const std::string& label, bool toggleIfPresent) {
+    if (!ctx.staticBinary().loaded()) return false;
+    for (size_t i = 0; i < bookmarks_.size(); ++i) {
+        if (bookmarks_[i].address == fileVA) {
+            if (toggleIfPresent) {
+                const bool ok = applyProjectEdit(ctx, RemoveDocumentBookmark{i}, "bookmark removal");
+                if (ok) {
+                    char msg[96];
+                    std::snprintf(msg, sizeof(msg), "Removed bookmark at 0x%llX",
+                                  static_cast<unsigned long long>(fileVA));
+                    ui::Toast(ui::ToastKind::Info, msg);
+                }
+                return ok;
+            }
+            if (!label.empty() && bookmarks_[i].label != label) {
+                return applyProjectEdit(ctx, SetDocumentBookmarkLabel{i, label}, "bookmark label");
+            }
+            return true;
+        }
+    }
+    std::string finalLabel = label;
+    if (finalLabel.empty()) {
+        if (const Func* fn = funcContaining(fileVA); fn && !fn->name.empty()) {
+            char autoLbl[128];
+            if (fileVA == fn->address)
+                std::snprintf(autoLbl, sizeof(autoLbl), "%s", fn->name.c_str());
+            else
+                std::snprintf(autoLbl, sizeof(autoLbl), "%s+0x%llX",
+                              fn->name.c_str(),
+                              static_cast<unsigned long long>(fileVA - fn->address));
+            finalLabel = autoLbl;
+        } else {
+            char autoLbl[48];
+            std::snprintf(autoLbl, sizeof(autoLbl), "mark_0x%llX",
+                          static_cast<unsigned long long>(fileVA));
+            finalLabel = autoLbl;
+        }
+    }
+    const bool ok = applyProjectEdit(ctx, AddDocumentBookmarks{{{fileVA, finalLabel}}}, "bookmark");
+    if (ok) {
+        navigatorOptionalMask_ |= (1u << 0); // ensure Bookmarks tab is visible
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "Bookmarked 0x%llX (%s)",
+                      static_cast<unsigned long long>(fileVA), finalLabel.c_str());
+        ui::Toast(ui::ToastKind::Success, msg);
+    }
+    return ok;
 }
 
 } // namespace ds

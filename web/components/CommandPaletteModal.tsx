@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Bookmark,
   Code2,
   Cpu,
   Download,
@@ -12,18 +13,20 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { BinaryMetadataSnapshot, RepresentationTab } from '../types';
+import type { BinaryMetadataSnapshot, BookmarkRecord, RepresentationTab } from '../types';
 
 interface CommandPaletteModalProps {
   isOpen: boolean;
   meta: BinaryMetadataSnapshot | null;
   selectedVa?: number;
+  bookmarks?: BookmarkRecord[];
   onClose: () => void;
   onSelectTab: (tab: RepresentationTab) => void;
   onJumpToVa: (va: number) => void;
   onStaticUnpack: () => void;
   onOpenExportModal: () => void;
   onOpenPatchStudio?: (va: number) => void;
+  onToggleBookmark?: (va: number) => void;
 }
 
 interface PaletteActionItem {
@@ -39,12 +42,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   isOpen,
   meta,
   selectedVa,
+  bookmarks = [],
   onClose,
   onSelectTab,
   onJumpToVa,
   onStaticUnpack,
   onOpenExportModal,
   onOpenPatchStudio,
+  onToggleBookmark,
 }) => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -152,6 +157,33 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           onClose();
         },
       },
+      ...(onToggleBookmark && selectedVa !== undefined
+        ? [
+            {
+              id: 'wf-toggle-bookmark',
+              category: 'Workflow' as const,
+              title: `Toggle Address Bookmark at 0x${selectedVa.toString(16)} (B)`,
+              subtitle: 'Save or remove a persistent address bookmark for quick return',
+              icon: <Bookmark className="h-4 w-4 text-[var(--ds-warn)]" />,
+              run: () => {
+                onToggleBookmark(selectedVa);
+                onClose();
+              },
+            },
+          ]
+        : []),
+      ...bookmarks.slice(0, 12).map((bm) => ({
+        id: `bm-${bm.va}`,
+        category: 'Address' as const,
+        title: `Bookmark: ${bm.label}`,
+        subtitle: `Jump to saved address 0x${bm.va.toString(16)}`,
+        icon: <Bookmark className="h-4 w-4 text-[var(--ds-warn)]" />,
+        run: () => {
+          onSelectTab('assembly');
+          onJumpToVa(bm.va);
+          onClose();
+        },
+      })),
       ...(onOpenPatchStudio && selectedVa !== undefined
         ? [
             {

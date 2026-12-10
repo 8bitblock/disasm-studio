@@ -115,6 +115,7 @@
     <DsRuntimeSource Include="src\Core\TriageImageEvidence.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\TriageFunctionEvidence.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\AnalysisExecutor.cpp" Component="WindowsServices" />
+    <DsRuntimeSource Include="src\Core\PersistentAnalysisCache.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\AnalysisCache.cpp" Component="Foundation" />
     <DsRuntimeSource Include="src\Core\DocumentContext.cpp" Component="WindowsServices" />
     <DsRuntimeSource Include="src\Core\DocumentPatch.cpp" Component="WindowsServices" />

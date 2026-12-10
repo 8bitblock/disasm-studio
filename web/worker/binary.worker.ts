@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 import type {
+  BinaryMetadataSnapshot,
   CfgBlockDisplayMode,
   PatchBundleExportOptions,
   PrerequisitePatchMode,
@@ -9,7 +10,14 @@ import type {
 import { BinaryAnalysisSession } from '../engine/workerEngineCore';
 
 export type WorkerRequestMessage =
-  | { id: number; epoch: number; type: 'LOAD_BINARY'; fileName: string; buffer: ArrayBuffer }
+  | {
+      id: number;
+      epoch: number;
+      type: 'LOAD_BINARY';
+      fileName: string;
+      buffer: ArrayBuffer;
+      cachedMeta?: BinaryMetadataSnapshot | null;
+    }
   | { id: number; epoch: number; type: 'DECODE_PAGES'; pageIndices: number[] }
   | { id: number; epoch: number; type: 'INSPECT_PATCH_TARGET'; va: number }
   | { id: number; epoch: number; type: 'APPLY_PATCH'; va: number; patchedBytes: number[]; description: string }
@@ -48,7 +56,18 @@ export type WorkerRequestMessage =
       type: 'TEST_PATCH_BUNDLE';
       usePackedOnlyFallback: boolean;
       options?: PatchBundleExportOptions;
-    };
+    }
+  | { id: number; epoch: number; type: 'TRACE_STATE_DEPENDENCY'; query: string | number }
+  | {
+      id: number;
+      epoch: number;
+      type: 'BYPASS_ENABLER_GATE';
+      gateVa: number;
+      gateSize: number;
+      jumpsToAccept: boolean;
+      label: string;
+    }
+  | { id: number; epoch: number; type: 'GET_PRISTINE_BYTES' };
 
 export interface WorkerSuccessResponse {
   id: number;
@@ -74,8 +93,17 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
   try {
     switch (msg.type) {
       case 'LOAD_BINARY': {
-        const meta = session.loadBinary(new Uint8Array(msg.buffer), msg.fileName);
-        workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: meta });
+        const meta = session.loadBinary(
+          new Uint8Array(msg.buffer),
+          msg.fileName,
+          msg.cachedMeta ?? null
+        );
+        workerScope.postMessage({
+          id: msg.id,
+          epoch: msg.epoch,
+          ok: true,
+          payload: { meta, fromDiscoveryCache: session.wasLastLoadFromDiscoveryCache() },
+        });
         return;
       }
       case 'DECODE_PAGES': {
@@ -194,6 +222,31 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
         } else {
           workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: runRes });
         }
+        return;
+      }
+      case 'TRACE_STATE_DEPENDENCY': {
+        const tr = session.traceStateDependency(msg.query);
+        workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: tr });
+        return;
+      }
+      case 'BYPASS_ENABLER_GATE': {
+        const res = session.bypassEnablerGate(
+          msg.gateVa,
+          msg.gateSize,
+          msg.jumpsToAccept,
+          msg.label
+        );
+        workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: res });
+        return;
+      }
+      case 'GET_PRISTINE_BYTES': {
+        const raw = session.getPristineBytes();
+        if (!raw) {
+          workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: null });
+          return;
+        }
+        const buf = raw.slice().buffer;
+        workerScope.postMessage({ id: msg.id, epoch: msg.epoch, ok: true, payload: buf }, [buf]);
         return;
       }
     }

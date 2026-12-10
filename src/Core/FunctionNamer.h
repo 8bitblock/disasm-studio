@@ -215,7 +215,14 @@ struct FuncEvidence {
     bool isRawStart   = false;          // analyst-selected base of a raw mapping
     bool retOnly      = false;          // body is just ret / leave;ret / nop*;ret  (no calls)
     bool retZero      = false;          // sets eax/rax=0 then returns, no calls
+    bool retOne       = false;          // sets eax/rax=1 then returns, no calls
     bool bodySampled  = false;          // bounded window omitted reachable/remaining body bytes
+    // Exact algorithmic constant/loop evidence (e.g. "fnv1a_32", "crc32", "sha256", "djb2",
+    // "tea_xtea", "xor_loop", "strlen_loop") collected directly from decoded machine code.
+    std::string detectedAlgorithm;
+    // Resolved single internal callee name for compact wrapper/thunk propagation.
+    std::string singleCalleeName;
+    bool singleCalleeIsTailJump = false;
     // Strong connectivity predicates are named only when their Boolean result
     // has an observable predicate-shaped use.  These are deliberately separate
     // from generic API-set evidence so socket/HTTP workers never become checks.

@@ -15,6 +15,7 @@ import type {
   SnippetEmulationRequest,
   SnippetEmulationResult,
   StackFrameAnalysis,
+  StartupDependencyTrace,
   StringPatchRequest,
   UnpackedPatchRunResult,
 } from '../types';
@@ -23,6 +24,7 @@ import {
   fileOffsetToVa,
   parseBinaryBuffer,
   staticUnpackUpxStream,
+  tracePrerequisiteStateDependency,
   vaToFileOffset,
   type ParsedBinaryImage,
 } from './binaryParser';
@@ -30,6 +32,7 @@ import { buildCfgVisualModel } from './cfgLayout';
 import {
   buildPatchedBytesWithPeRepair,
   buildPatchExportBundle,
+  fnv1a64Hex,
   runExportedPatchBundleOnTargetFolder,
 } from './patchCmdExport';
 import { emulateBinarySnippet } from './snippetEmulator';
@@ -83,11 +86,44 @@ export class BinaryAnalysisSession {
   private readonly decompileCache = new Map<string, DecompileResult>();
   private readonly cfgCache = new Map<string, CfgVisualModel>();
 
-  loadBinary(bytes: Uint8Array, fileName: string): BinaryMetadataSnapshot {
+  private lastLoadUsedDiscoveryCache = false;
+
+  loadBinary(
+    bytes: Uint8Array,
+    fileName: string,
+    cachedMeta?: BinaryMetadataSnapshot | null
+  ): BinaryMetadataSnapshot {
     this.packedParentImage = null;
+    if (
+      cachedMeta &&
+      cachedMeta.fileSize === bytes.length &&
+      cachedMeta.fnv1a64 &&
+      cachedMeta.fnv1a64 === fnv1a64Hex(bytes) &&
+      Array.isArray(cachedMeta.sections) &&
+      Array.isArray(cachedMeta.functions)
+    ) {
+      const workingBytes = new Uint8Array(bytes);
+      const pristineBytes = new Uint8Array(bytes);
+      const hydratedMeta: BinaryMetadataSnapshot = {
+        ...cachedMeta,
+        fileName,
+      };
+      this.lastLoadUsedDiscoveryCache = true;
+      this.adoptParsedImage({
+        bytes: workingBytes,
+        pristineBytes,
+        meta: hydratedMeta,
+      });
+      return hydratedMeta;
+    }
+    this.lastLoadUsedDiscoveryCache = false;
     const parsed = parseBinaryBuffer(bytes, fileName);
     this.adoptParsedImage(parsed);
     return parsed.meta;
+  }
+
+  wasLastLoadFromDiscoveryCache(): boolean {
+    return this.lastLoadUsedDiscoveryCache;
   }
 
   private adoptParsedImage(parsed: ParsedBinaryImage): void {
@@ -1128,5 +1164,62 @@ export class BinaryAnalysisSession {
     return runExportedPatchBundleOnTargetFolder(bundle, folderFiles, {
       simulatedLiveModuleBase: options?.simulatedLiveModuleBase,
     });
+  }
+
+  traceStateDependency(query: string | number): StartupDependencyTrace | null {
+    if (!this.image) return null;
+    return tracePrerequisiteStateDependency(
+      this.image.bytes,
+      this.image.meta.sections,
+      this.image.meta.strings,
+      this.image.meta.functions,
+      query
+    );
+  }
+
+  bypassEnablerGate(
+    gateVa: number,
+    gateSize: number,
+    jumpsToAccept: boolean,
+    label: string
+  ): { patches: BytePatchRecord[]; meta: BinaryMetadataSnapshot } | null {
+    if (!this.image) return null;
+    const off = vaToFileOffset(this.image.meta.sections, gateVa);
+    if (off < 0 || off + Math.max(2, gateSize) > this.image.pristineBytes.length) return null;
+    const b0 = this.image.pristineBytes[off];
+    const b1 = this.image.pristineBytes[off + 1];
+    let patchBytes: number[];
+    if (jumpsToAccept) {
+      if (gateSize === 2 && b0 >= 0x70 && b0 <= 0x7f) {
+        patchBytes = [0xeb, b1];
+      } else if (gateSize >= 6 && b0 === 0x0f && b1 >= 0x80 && b1 <= 0x8f) {
+        const dv = new DataView(
+          this.image.pristineBytes.buffer,
+          this.image.pristineBytes.byteOffset,
+          this.image.pristineBytes.byteLength
+        );
+        const adjDisp = dv.getInt32(off + 2, true) + 1;
+        patchBytes = [
+          0xe9,
+          adjDisp & 0xff,
+          (adjDisp >>> 8) & 0xff,
+          (adjDisp >>> 16) & 0xff,
+          (adjDisp >>> 24) & 0xff,
+          0x90,
+        ];
+      } else {
+        patchBytes = new Array<number>(Math.max(2, gateSize)).fill(0x90);
+      }
+    } else {
+      patchBytes = new Array<number>(Math.max(2, gateSize)).fill(0x90);
+    }
+    return this.applyPatch(gateVa, patchBytes, label, {
+      patchKind: jumpsToAccept ? 'force_gate_pass' : 'bypass_gate_nop',
+    });
+  }
+
+  getPristineBytes(): Uint8Array | null {
+    if (!this.image) return null;
+    return new Uint8Array(this.image.pristineBytes);
   }
 }

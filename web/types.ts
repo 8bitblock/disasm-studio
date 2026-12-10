@@ -97,6 +97,31 @@ export interface StartupPrerequisiteEvaluation {
   expectedHashHex?: string;
 }
 
+export interface StartupStateWriter {
+  writeVa: number;
+  functionVa: number;
+  functionName: string;
+  instructionText: string;
+  valueWritten: string;
+  isEnablingWrite: boolean;
+  enablerGateVa?: number;
+  enablerGateSize?: number;
+  enablerGateInsn?: string;
+  enablerSummary?: string;
+  enablerPolarity?: 'jumps_to_reject' | 'jumps_to_accept';
+  enablerGateJumpsToAccept?: boolean;
+}
+
+export interface StartupDependencyTrace {
+  checkedVarVa?: number;
+  checkedVarLabel: string;
+  errorCheckVa: number;
+  errorString?: string;
+  whyNaivePatchFails: string;
+  writers: StartupStateWriter[];
+  stepByStepGuide: string[];
+}
+
 export interface StartupPrerequisite {
   id: string;
   label: string;
@@ -107,7 +132,8 @@ export interface StartupPrerequisite {
     | 'config_file'
     | 'environment'
     | 'input_length'
-    | 'hash_checksum';
+    | 'hash_checksum'
+    | 'state_gate';
   categoryLabel: string;
   whatItDoes: string;
   ruleSteps: string[];
@@ -131,6 +157,7 @@ export interface StartupPrerequisite {
   appliedExampleValue?: string;
   status: 'Enforced' | 'BypassedByPatch' | 'PatchedWithExample' | 'ModifiedByPatch';
   patchOptions: PrerequisitePatchOption[];
+  dependencyTrace?: StartupDependencyTrace;
 }
 
 export interface BinaryMetadataSnapshot {
@@ -199,6 +226,35 @@ export interface BreakpointRecord {
   condition?: string;
   hits: number;
   note?: string;
+}
+
+export type BookmarkCategory = 'general' | 'prerequisite' | 'writer' | 'gate' | 'function';
+
+export interface BookmarkRecord {
+  va: number;
+  label: string;
+  note?: string;
+  category?: BookmarkCategory;
+  createdAt: number;
+}
+
+export interface SavedWorkspaceSummary {
+  sha256: string;
+  fileName: string;
+  fileSize: number;
+  format: BinaryFormat;
+  arch: ArchitectureMode;
+  updatedAt: number;
+  patchCount: number;
+  bookmarkCount: number;
+  renameCount: number;
+  functionCount: number;
+  stringCount: number;
+  isUnpackedCreation?: boolean;
+  parentSha256?: string;
+  parentFileName?: string;
+  linkedUnpackedSha256?: string;
+  linkedUnpackedFileName?: string;
 }
 
 export interface BytePatchRecord {
@@ -306,6 +362,11 @@ export interface MinimapModel {
   orderedBreakpoints: number[];
 }
 
+export type PatchAntiTamperStrategy =
+  | 'zero_byte_dr_virtual'
+  | 'hybrid_dr_plus_data'
+  | 'ram_live_untouched_disk';
+
 export interface PatchExportBundle {
   scriptFileName: string;
   manifestFileName: string;
@@ -319,6 +380,9 @@ export interface PatchExportBundle {
   patchedChecksum: number;
   patchCount: number;
   isUnpackedApp: boolean;
+  patchStrategy: PatchAntiTamperStrategy;
+  codePatchCount: number;
+  dataPatchCount: number;
   /** Real normal executable filename targeted by the exported patch.cmd (e.g. `app.exe`, never `app.unpacked.exe`). */
   realNormalTargetFileName: string;
   /** Analysis artifact filename where RVAs/patches were authored (e.g. `app.unpacked.exe`). */

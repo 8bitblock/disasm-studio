@@ -812,6 +812,50 @@ int main() {
         CHECK_EQ(GuessFromEvidence(e).name, "rust_std_sync_once_L149");
     }
 
+    // ---- enhanced heuristic naming (ret_one, algorithmic constants, expanded Win32, wrapper propagation) ----
+    {
+        FuncEvidence e; e.retOne = true; e.callCount = 0; e.instrCount = 2;
+        CHECK_EQ(GuessFromEvidence(e).name, "ret_one");
+        e.bodySampled = true;
+        CHECK(!GuessFromEvidence(e).guessed);
+    }
+    {
+        FuncEvidence e; e.instrCount = 18; e.callCount = 0;
+        e.detectedAlgorithm = "fnv1a_32";
+        auto g = GuessFromEvidence(e);
+        CHECK(g.guessed);
+        CHECK_EQ(g.name, "fnv1a_32_hash_candidate");
+        e.detectedAlgorithm = "crc32";
+        CHECK_EQ(GuessFromEvidence(e).name, "crc32_hash_candidate");
+        e.detectedAlgorithm = "sha256";
+        CHECK_EQ(GuessFromEvidence(e).name, "sha256_transform_candidate");
+        e.detectedAlgorithm = "md5";
+        CHECK_EQ(GuessFromEvidence(e).name, "md5_transform_candidate");
+        e.detectedAlgorithm = "djb2";
+        CHECK_EQ(GuessFromEvidence(e).name, "djb2_hash_candidate");
+        e.detectedAlgorithm = "tea_xtea";
+        CHECK_EQ(GuessFromEvidence(e).name, "tea_cipher_candidate");
+        e.detectedAlgorithm = "xor_loop";
+        CHECK_EQ(GuessFromEvidence(e).name, "xor_transform_candidate");
+        e.detectedAlgorithm = "strlen_loop";
+        CHECK_EQ(GuessFromEvidence(e).name, "string_length_scan_candidate");
+    }
+    CHECK_EQ(GuessFromEvidence(apis({"MessageBoxW"})).name, "show_message");
+    CHECK_EQ(GuessFromEvidence(apis({"GetWindowTextA"})).name, "dialog_ui");
+    CHECK_EQ(GuessFromEvidence(apis({"SetWindowTextW"})).name, "dialog_ui");
+    CHECK_EQ(GuessFromEvidence(apis({"CreateThread"})).name, "spawn_thread");
+    CHECK_EQ(GuessFromEvidence(apis({"GetSystemTimeAsFileTime"})).name, "query_system_time");
+    CHECK_EQ(GuessFromEvidence(apis({"GetEnvironmentVariableW"})).name, "read_env");
+    {
+        FuncEvidence e; e.instrCount = 3; e.callCount = 1;
+        e.singleCalleeName = "hash_fnv1a_32";
+        e.singleCalleeIsTailJump = true;
+        CHECK_EQ(GuessFromEvidence(e).name, "j_hash_fnv1a_32");
+        e.singleCalleeIsTailJump = false;
+        e.instrCount = 8;
+        CHECK_EQ(GuessFromEvidence(e).name, "hash_fnv1a_32_wrapper_candidate");
+    }
+
     if (g_fail == 0) std::printf("function_namer_test: ALL PASS\n");
     else             std::printf("function_namer_test: %d FAIL\n", g_fail);
     return g_fail ? 1 : 0;

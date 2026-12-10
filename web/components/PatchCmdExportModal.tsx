@@ -176,10 +176,20 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
                 ? `Targets Real Normal Executable: ${bundle.realNormalTargetFileName}`
                 : `Direct Executable Target: ${bundle.realNormalTargetFileName}`}
             </div>
-            <div className="truncate font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
+            <div className="font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
               {bundle.isUnpackedApp
                 ? `Authored on ${bundle.analysisSourceFileName} · Polls live moduleBase+RVA at 8ms with 64KB-aligned ASLR pointer rebasing`
                 : `Target: ${bundle.realNormalTargetFileName} · ${bundle.patchCount} exported patch(es)`}
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-semibold text-[var(--ds-good)]">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {bundle.patchStrategy === 'zero_byte_dr_virtual'
+                  ? `Anti-Tamper: Zero-Byte HW DR0-DR3 (${bundle.codePatchCount} code slot${bundle.codePatchCount === 1 ? '' : 's'}, 0 .text bytes modified on disk or RAM)`
+                  : bundle.patchStrategy === 'hybrid_dr_plus_data'
+                    ? `Anti-Tamper: Hybrid DR0-DR3 (${bundle.codePatchCount} code) + Data (${bundle.dataPatchCount})`
+                    : 'Anti-Tamper: Live RAM Patch (Disk Untouched + PE CheckSum/Sig Repaired)'}
+              </span>
             </div>
           </div>
 

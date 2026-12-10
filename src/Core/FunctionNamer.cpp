@@ -998,14 +998,23 @@ std::string semanticName(const FuncEvidence& evidence) {
     // --- synchronization / library / ui / lifecycle ---
     if (win({"createmutex", "createmutexex", "openmutex"})) return "create_mutex";
     if (win({"createevent", "createeventex"})) return "create_event";
+    if (exact({"createthread", "_beginthreadex", "pthread_create"})) return "spawn_thread";
+    if (exact({"waitforsingleobject", "waitformultipleobjects", "waitforsingleobjectex"})) return "wait_object";
     const bool loadLibrary = win({"loadlibrary", "loadlibraryex"}) || exact({"dlopen", "dlmopen"});
     const bool resolveProc = exact({"getprocaddress", "dlsym", "dlvsym"});
     if (loadLibrary && resolveProc) return "resolve_imports";
     if (loadLibrary) return "load_library";
     if (resolveProc) return "resolve_proc";
+    if (exact({"winverifytrust", "winverifytrustex"})) return "verify_signature";
+    if (win({"mapfileandchecksum"}) || exact({"checksummappedfile"})) return "compute_pe_checksum";
     if (win({"messagebox", "messageboxex", "messageboxindirect"})) return "show_message";
+    if (win({"dialogboxparam", "createdialogparam", "getdlgitemtext", "setdlgitemtext", "getwindowtext", "setwindowtext"})) return "dialog_ui";
+    if (win({"writeconsole", "readconsole"})) return "console_io";
+    if (exact({"fgets", "fgetws", "gets_s", "scanf", "scanf_s", "sscanf", "sscanf_s"})) return "read_input";
     if (exact({"exitprocess", "terminateprocess", "exit", "abort", "quick_exit"})) return "exit_process";
     if (win({"outputdebugstring"})) return "debug_print";
+    if (win({"getcommandline"})) return "read_command_line";
+    if (exact({"getsystemtime", "getlocaltime", "getsystemtimeasfiletime"})) return "query_system_time";
     if (win({"getenvironmentvariable"}) || exact({"getenv", "getenv_s", "secure_getenv"})) return "read_env";
     if (win({"setenvironmentvariable"}) || exact({"setenv", "putenv", "unsetenv"})) return "set_env";
 
@@ -1255,6 +1264,97 @@ bool zeroesAccumulator(const Instruction& in) {
     if (comma == std::string::npos) return false;
     const std::string dst = o.substr(0, comma);
     return (dst == "eax" || dst == "rax") && zeroLiteral(o.substr(comma + 1));
+}
+
+bool setsAccumulatorToOne(const Instruction& in) {
+    const std::string m = nameKey(in.mnemonic);
+    if (m != "mov") return false;
+    const std::string o = compactLower(in.operands);
+    size_t comma = o.find(',');
+    if (comma == std::string::npos) return false;
+    const std::string dst = o.substr(0, comma);
+    const std::string src = o.substr(comma + 1);
+    return (dst == "eax" || dst == "rax") && (src == "1" || src == "0x1" || src == "0x01");
+}
+
+// Recognize high-signal cryptographic, checksum, or compact byte-loop signatures
+// directly from decoded immediates and loop back-edges. Always surfaces as a
+// low-confidence *_candidate name so heuristics are never confused with symbols.
+std::string detectAlgorithmSignature(const std::vector<Instruction>& insns,
+                                     bool hasControlBranch, int callCount) {
+    if (insns.empty() || insns.size() > 384) return {};
+    bool sawFnv32Basis = false, sawFnv32Prime = false;
+    bool sawFnv64Basis = false, sawFnv64Prime = false;
+    bool sawCrc32Poly = false;
+    bool sawDjb2Seed = false, sawDjb2Mul = false;
+    bool sawTeaDelta = false;
+    int sha256ConstHits = 0;
+    bool sawMd5InitA = false, sawMd5T1 = false;
+    bool sawBackwardBranch = false;
+    bool sawByteXor = false;
+    bool sawByteZeroCmp = false;
+    bool sawRepneScasb = false;
+    bool sawMulOrImul = false;
+
+    for (const auto& in : insns) {
+        const std::string m = nameKey(in.mnemonic);
+        const std::string o = compactLower(in.operands);
+        if (m == "mul" || m == "imul") sawMulOrImul = true;
+        if (m == "repne scasb" || (m == "scasb" && o.empty())) sawRepneScasb = true;
+        if (in.isBranch && !InstructionIsCall(in)) {
+            uint64_t target = 0;
+            if (TryGetDirectTarget(in, target) && target <= in.address)
+                sawBackwardBranch = true;
+        }
+        if (m == "xor" && o != "eax,eax" && o != "rax,rax" && o != "ecx,ecx" &&
+            o != "edx,edx" && o != "ebx,ebx" && o != "esi,esi" && o != "edi,edi" &&
+            o != "r8d,r8d" && o != "r9d,r9d") {
+            if (o.find("byte") != std::string::npos || o.find("al,") != std::string::npos ||
+                o.find(",al") != std::string::npos || o.find("dl,") != std::string::npos ||
+                o.find(",dl") != std::string::npos || o.find("cl,") != std::string::npos ||
+                o.find(",cl") != std::string::npos || o.find("bl,") != std::string::npos) {
+                sawByteXor = true;
+            }
+        }
+        if ((m == "cmp" && o.find("byte") != std::string::npos &&
+             (o.ends_with(",0") || o.ends_with(",0x0") || o.ends_with(",0x00"))) ||
+            (m == "test" && (o == "al,al" || o == "dl,dl" || o == "cl,cl" || o == "bl,bl"))) {
+            sawByteZeroCmp = true;
+        }
+        for (const auto& op : in.typedOperands) {
+            if (op.kind != OperandKind::Immediate || op.pcRelative) continue;
+            const uint64_t v = op.immediate;
+            const uint32_t v32 = static_cast<uint32_t>(v);
+            if (v32 == 0x811C9DC5u) sawFnv32Basis = true;
+            if (v32 == 0x01000193u) sawFnv32Prime = true;
+            if (v == 0xCBF29CE484222325ull) sawFnv64Basis = true;
+            if (v == 0x00000100000001B3ull) sawFnv64Prime = true;
+            if (v32 == 0xEDB88320u || v32 == 0x82F63B78u) sawCrc32Poly = true;
+            if (v == 5381u) sawDjb2Seed = true;
+            if ((m == "imul" && v == 33u) || (m == "shl" && v == 5u)) sawDjb2Mul = true;
+            if (v32 == 0x9E3779B9u || v32 == 0xC6EF3720u) sawTeaDelta = true;
+            if (v32 == 0x428A2F98u || v32 == 0x71374491u ||
+                v32 == 0x6A09E667u || v32 == 0xBB67AE85u) ++sha256ConstHits;
+            if (v32 == 0x67452301u) sawMd5InitA = true;
+            if (v32 == 0xD76AA478u) sawMd5T1 = true;
+        }
+    }
+
+    if (sawFnv64Basis || (sawFnv64Prime && sawBackwardBranch)) return "fnv1a_64";
+    if ((sawFnv32Basis && sawFnv32Prime) || (sawFnv32Basis && sawBackwardBranch) ||
+        (sawFnv32Prime && sawBackwardBranch)) return "fnv1a_32";
+    if (sawCrc32Poly) return "crc32";
+    if (sha256ConstHits >= 2) return "sha256";
+    if (sawMd5InitA && sawMd5T1) return "md5";
+    if (sawTeaDelta && sawBackwardBranch) return "tea_xtea";
+    if (sawDjb2Seed && sawDjb2Mul && sawBackwardBranch) return "djb2";
+    if (callCount == 0 && hasControlBranch && insns.size() <= 48) {
+        if (sawRepneScasb) return "strlen_loop";
+        if (sawBackwardBranch && sawByteXor && !sawMulOrImul) return "xor_loop";
+        if (sawBackwardBranch && sawByteZeroCmp && !sawByteXor && !sawMulOrImul && insns.size() <= 24)
+            return "strlen_loop";
+    }
+    return {};
 }
 
 // Conservative x86 accumulator-clobber tracking for ret_zero.  False negatives
@@ -2480,6 +2580,7 @@ static GuessedName synthesizeName(const FuncEvidence& e) {
     // 3) Trivial stubs.
     if (!e.bodySampled && e.retOnly && e.callCount == 0) { set("nullsub", "empty stub (returns immediately)", NameConfidence::High); return g; }
     if (!e.bodySampled && e.retZero && e.callCount == 0) { set("ret_zero", "returns 0", NameConfidence::High); return g; }
+    if (!e.bodySampled && e.retOne && e.callCount == 0) { set("ret_one", "returns 1", NameConfidence::High); return g; }
 
     if (!e.bodySampled && !e.behaviors.empty()) {
         std::string name, reason;
@@ -2677,6 +2778,82 @@ static GuessedName synthesizeName(const FuncEvidence& e) {
         }
     }
 
+    // 13b) Exact algorithmic constants / compact byte loops decoded directly in the body.
+    if (!e.detectedAlgorithm.empty()) {
+        if (e.detectedAlgorithm == "fnv1a_32") {
+            set("fnv1a_32_hash_candidate",
+                "decoded FNV-1a 32-bit hash constants (0x811C9DC5 / 0x01000193)",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "fnv1a_64") {
+            set("fnv1a_64_hash_candidate",
+                "decoded FNV-1a 64-bit hash constants (0xCBF29CE484222325 / 0x100000001B3)",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "crc32") {
+            set("crc32_hash_candidate",
+                "decoded IEEE/Castagnoli CRC32 polynomial constant",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "sha256") {
+            set("sha256_transform_candidate",
+                "decoded SHA-256 initial/round constants",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "md5") {
+            set("md5_transform_candidate",
+                "decoded MD5 initial/round constants",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "tea_xtea") {
+            set("tea_cipher_candidate",
+                "decoded TEA/XTEA delta constant (0x9E3779B9) in loop",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "djb2") {
+            set("djb2_hash_candidate",
+                "decoded DJB2 hash seed (5381) and x33 shift/multiply loop",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "xor_loop") {
+            set("xor_transform_candidate",
+                "compact pure leaf loop applying byte-wise XOR transform",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "strlen_loop") {
+            set("string_length_scan_candidate",
+                "compact pure leaf loop scanning for NUL terminator",
+                NameConfidence::Low);
+            return g;
+        }
+    }
+
+    // 13c) Compact wrapper / local tail-jump thunk around a single already-named internal function.
+    if (!e.bodySampled && e.apis.empty() && e.callCount <= 1 &&
+        e.instrCount > 0 && e.instrCount <= 16 && !e.singleCalleeName.empty()) {
+        std::string cleanCallee = ToSnakeIdentifier(e.singleCalleeName);
+        if (!cleanCallee.empty() && cleanCallee.size() <= 48) {
+            if (e.singleCalleeIsTailJump) {
+                set("j_" + cleanCallee,
+                    "compact tail-jump thunk to " + e.singleCalleeName,
+                    NameConfidence::Low);
+            } else {
+                set(cleanCallee + "_wrapper_candidate",
+                    "compact wrapper calling single resolved function " + e.singleCalleeName,
+                    NameConfidence::Low);
+            }
+            return g;
+        }
+    }
+
     // 14) PE TLS directory callback entry when no more specific behavior won.
     if (e.startupLandmark == StartupLandmarkKind::TlsCallback) {
         const char* landmarkReason = nullptr;
@@ -2719,8 +2896,9 @@ GuessedName GuessFromEvidence(const FuncEvidence& e) {
                 add(NameEvidenceKind::AnalysisRoot, landmarkReason);
         }
         if (e.isThunk && !e.thunkApi.empty()) add(NameEvidenceKind::TailCall, e.thunkApi);
-        if (!e.bodySampled && (e.retOnly || e.retZero))
-            add(NameEvidenceKind::ReturnShape, e.retZero ? "returns zero" : "return-only stub");
+        if (!e.bodySampled && (e.retOnly || e.retZero || e.retOne))
+            add(NameEvidenceKind::ReturnShape,
+                e.retZero ? "returns zero" : (e.retOne ? "returns one" : "return-only stub"));
         if (!e.bodySampled && e.scalarFunction.complete)
             add(NameEvidenceKind::ScalarOperation, std::to_string(e.scalarFunction.widthBits) +
                 "-bit " + e.scalarFunction.sourceDescription + "; complete scalar leaf operation");
@@ -3054,6 +3232,16 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
     // Keep synthesis separate from allocation so we know exactly which anonymous
     // originals will remain occupied before assigning any guessed names.
     std::vector<GuessedName> synthesized(funcs.size());
+    std::unordered_map<uint64_t, size_t> funcIndexByVA;
+    funcIndexByVA.reserve(funcs.size());
+    for (size_t i = 0; i < funcs.size(); ++i) funcIndexByVA.emplace(funcs[i].address, i);
+    struct SingleCalleeCandidate {
+        size_t funcIndex = 0;
+        uint64_t calleeVA = 0;
+        bool isTailJump = false;
+        FuncEvidence evidence;
+    };
+    std::vector<SingleCalleeCandidate> singleCalleeCandidates;
     // Richer IR work is optional, locally grounded and bounded across the whole
     // naming pass. Ordinary functions keep the existing cheap streaming path.
     size_t behaviorFunctions = 0;
@@ -3298,6 +3486,10 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         int retCount = 0;
         bool accKnownZero = false, allReturnsZero = true, hasControlBranch = false;
         bool trivialZeroBody = true;
+        bool accKnownOne = false, allReturnsOne = true, trivialOneBody = true;
+        uint64_t singleInternalCalleeVA = 0;
+        bool singleInternalCalleeTail = false;
+        int internalCalleeCount = 0;
         // Track the first local use of any imported API's accumulator result.
         // The old connectivity-only state could prove WifiCheck but could not
         // tell a checked memcmp from a checked CryptHashData status.
@@ -3397,6 +3589,7 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
             if (in.address != previousEnd || leaders.count(in.address)) {
                 clearResultFlow();
                 accKnownZero = false;
+                accKnownOne = false;
             }
             previousEnd = in.address <= (std::numeric_limits<uint64_t>::max)() - in.length
                 ? in.address + in.length : in.address;
@@ -3408,6 +3601,8 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
             const bool instructionReturn = InstructionIsReturn(in);
             if (!instructionReturn && !noise && !zeroesAccumulator(in))
                 trivialZeroBody = false;
+            if (!instructionReturn && !noise && !setsAccumulatorToOne(in))
+                trivialOneBody = false;
             if (instructionReturn) {
                 if (!resultNormalizedAccumulatorApi.empty())
                     recordResultUse(resultNormalizedAccumulatorApi, false, true, true, in.address);
@@ -3416,15 +3611,27 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                 clearResultFlow();
                 ++retCount;
                 allReturnsZero = allReturnsZero && accKnownZero;
+                allReturnsOne = allReturnsOne && accKnownOne;
                 continue;
             }
             if ((in.isBranch && !instructionCall) ||
-                (in.flow.kind != FlowKind::None && InstructionEndsBlock(in)))
+                (in.flow.kind != FlowKind::None && InstructionEndsBlock(in))) {
                 hasControlBranch = true;
+                if (isSimpleTailTransfer(in) && !hasImportedTail) {
+                    uint64_t tailTarget = 0;
+                    if (TryGetDirectTarget(in, tailTarget) && tailTarget != f.address &&
+                        !instructionAt.count(tailTarget) && funcIndexByVA.count(tailTarget)) {
+                        ++internalCalleeCount;
+                        singleInternalCalleeVA = tailTarget;
+                        singleInternalCalleeTail = true;
+                    }
+                }
+            }
 
             if (instructionCall || hasImportedTail) {
                 ++e.callCount;
                 accKnownZero = false;                                // x86 calls return through eax/rax
+                accKnownOne = false;
                 clearResultFlow();
                 std::string nm = hasImportedTail ? importedTail->second : resolveTargetApi(in);
                 uint64_t target = 0;
@@ -3432,6 +3639,11 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                     if (target == f.address) e.selfRecursive = true;
                     else if (auto it = thunks.find(target); it != thunks.end() && !it->second.api.empty())
                         nm = it->second.api;                          // call to a thunk -> its API
+                    else if (funcIndexByVA.count(target)) {
+                        ++internalCalleeCount;
+                        singleInternalCalleeVA = target;
+                        singleInternalCalleeTail = false;
+                    }
                 }
                 std::string bare = bareApi(nm);
                 if (!bare.empty() && !isNoiseApi(bare)) {
@@ -3560,18 +3772,28 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                         }
                     }
                 }
-                if (zeroesAccumulator(in)) accKnownZero = true;
-                else if (writesAccumulator(in)) accKnownZero = false;
+                if (zeroesAccumulator(in)) {
+                    accKnownZero = true;
+                    accKnownOne = false;
+                } else if (setsAccumulatorToOne(in)) {
+                    accKnownOne = true;
+                    accKnownZero = false;
+                } else if (writesAccumulator(in)) {
+                    accKnownZero = false;
+                    accKnownOne = false;
+                }
             }
         }
         e.retOnly = (e.callCount == 0 && retCount == 1 && !hasControlBranch && meaningful <= 1);
         e.retZero = (e.callCount == 0 && retCount == 1 && !hasControlBranch &&
                      allReturnsZero && trivialZeroBody && meaningful <= 4);
-        if (!e.bodySampled && (e.retOnly || e.retZero)) {
+        e.retOne  = (e.callCount == 0 && retCount == 1 && !hasControlBranch &&
+                     allReturnsOne && trivialOneBody && meaningful <= 4);
+        if (!e.bodySampled && (e.retOnly || e.retZero || e.retOne)) {
             const auto lastReturn = std::find_if(insns.begin(), insns.end(), InstructionIsReturn);
             if (lastReturn != insns.end())
                 observeName(e, NameEvidenceKind::ReturnShape,
-                    e.retZero ? "returns zero" : "return-only stub",
+                    e.retZero ? "returns zero" : (e.retOne ? "returns one" : "return-only stub"),
                     lastReturn->address, true);
         }
 
@@ -3584,6 +3806,15 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
                     std::to_string(e.scalarFunction.widthBits) + "-bit " +
                     e.scalarFunction.sourceDescription + "; complete scalar leaf operation",
                     e.scalarFunction.instructionVA, true);
+        }
+
+        if (bin.machine() == MachineArch::X86 || bin.machine() == MachineArch::X64 ||
+            bin.machine() == MachineArch::Unknown) {
+            e.detectedAlgorithm = detectAlgorithmSignature(insns, hasControlBranch, e.callCount);
+            if (!e.detectedAlgorithm.empty())
+                observeName(e, NameEvidenceKind::ScalarOperation,
+                    "algorithm signature: " + e.detectedAlgorithm,
+                    f.address, true, 0, false, NameConfidence::Low);
         }
 
         if (!actionStrings.empty() && e.instrCount <= 192 && e.callCount <= 8 &&
@@ -3661,7 +3892,14 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         }
 
         GuessedName g = GuessFromEvidence(e);
-        if (!g.guessed) { out[i].evidence = std::move(g.evidence); continue; }
+        if (!g.guessed) {
+            out[i].evidence = std::move(g.evidence);
+            if (!e.bodySampled && e.apis.empty() && internalCalleeCount == 1 &&
+                singleInternalCalleeVA != 0 && e.instrCount > 0 && e.instrCount <= 16) {
+                singleCalleeCandidates.push_back({ i, singleInternalCalleeVA, singleInternalCalleeTail, std::move(e) });
+            }
+            continue;
+        }
         const bool needsModuleRank = g.reason.starts_with("references module/type path ") &&
                                      modFreqSeen.size() > 1;
         const bool needsLocationRank = g.reason.starts_with("references source location ") &&
@@ -3711,6 +3949,36 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         if (ev.bodySampled && !(ev.isThunk && !ev.thunkApi.empty()) && !authoritativeRoot)
             g.reason += "; bounded body sample; remaining instructions not inspected";
         synthesized[item.funcIndex] = std::move(g);
+    }
+
+    // Pass 2b: propagate resolved non-anonymous names across compact single-callee
+    // internal wrappers/thunks (bounded to 2 rounds so chains stay shallow & honest).
+    for (int round = 0; round < 2 && !singleCalleeCandidates.empty(); ++round) {
+        bool anyAdded = false;
+        for (auto& cand : singleCalleeCandidates) {
+            if (stopped()) return {};
+            if (synthesized[cand.funcIndex].guessed) continue;
+            const auto calleeIt = funcIndexByVA.find(cand.calleeVA);
+            if (calleeIt == funcIndexByVA.end()) continue;
+            const size_t calleeIdx = calleeIt->second;
+            std::string calleeName;
+            if (!isAnonymousSubName(funcs[calleeIdx].name)) {
+                calleeName = funcs[calleeIdx].name;
+            } else if (synthesized[calleeIdx].guessed &&
+                       synthesized[calleeIdx].evidence.confidence != NameConfidence::Low) {
+                calleeName = synthesized[calleeIdx].name;
+            }
+            if (calleeName.empty() || calleeName == "nullsub" ||
+                calleeName == "ret_zero" || calleeName == "ret_one") continue;
+            cand.evidence.singleCalleeName = calleeName;
+            cand.evidence.singleCalleeIsTailJump = cand.isTailJump;
+            GuessedName g = GuessFromEvidence(cand.evidence);
+            if (g.guessed) {
+                synthesized[cand.funcIndex] = std::move(g);
+                anyAdded = true;
+            }
+        }
+        if (!anyAdded) break;
     }
 
     // Reserve every current name, including anonymous names that will remain

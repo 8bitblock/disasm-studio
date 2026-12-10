@@ -96,19 +96,24 @@ ArtifactWriteResult WriteArtifact(const std::filesystem::path& destination,
     const std::function<bool(ArtifactOutput&, std::string&)>& producer, bool replace) {
     ArtifactWriteResult result;
     result.path = destination;
+    auto finalizeFailure = [&result]() -> ArtifactWriteResult {
+        if (result.message.empty()) result.message = result.error;
+        return result;
+    };
     try {
         ArtifactOutput output;
-        if (!output.open(destination)) { result.error = output.error(); return result; }
+        if (!output.open(destination)) { result.error = output.error(); return finalizeFailure(); }
         if (!producer(output, result.error)) {
             if (result.error.empty()) result.error = output.error().empty()
                 ? "Output generation failed." : output.error();
-            return result;
+            return finalizeFailure();
         }
-        if (!output.commit(replace)) { result.error = output.error(); return result; }
+        if (!output.commit(replace)) { result.error = output.error(); return finalizeFailure(); }
         result.bytes = output.bytes_;
         result.success = true;
-    } catch (const std::exception& error) { result.error = error.what(); }
-    catch (...) { result.error = "Unexpected output generation failure."; }
+        if (result.message.empty() && !result.warning.empty()) result.message = result.warning;
+    } catch (const std::exception& error) { result.error = error.what(); return finalizeFailure(); }
+    catch (...) { result.error = "Unexpected output generation failure."; return finalizeFailure(); }
     return result;
 }
 ArtifactWriteResult WriteArtifactBytes(const std::filesystem::path& destination,
@@ -133,13 +138,19 @@ bool ArtifactWriteService::start(std::function<ArtifactWriteResult()> ownedJob,
 }
 bool ArtifactWriteService::take(ArtifactWriteResult& result) {
     if (!result_.ready()) return false;
-    try { result = result_.get(); }
-    catch (const std::exception& failure) {
+    try {
+        result = result_.get();
+        if (result.message.empty()) {
+            result.message = !result.error.empty() ? result.error : result.warning;
+        }
+    } catch (const std::exception& failure) {
         result.success = false; result.bytes = 0; result.path.clear(); result.warning.clear();
-        try { result.error = failure.what(); } catch (...) { result.error.clear(); }
+        try { result.error = failure.what(); result.message = result.error; }
+        catch (...) { result.error.clear(); result.message.clear(); }
     } catch (...) {
         result.success = false; result.bytes = 0; result.path.clear(); result.warning.clear();
-        try { result.error = "Unexpected file save failure."; } catch (...) { result.error.clear(); }
+        try { result.error = "Unexpected file save failure."; result.message = result.error; }
+        catch (...) { result.error.clear(); result.message.clear(); }
     }
     return true;
 }

@@ -285,6 +285,7 @@
     <ClInclude Include="src\Core\AnalysisPass.h" />
     <ClInclude Include="src\Core\AnalysisRequests.h" />
     <ClInclude Include="src\Core\AnalysisCache.h" />
+    <ClInclude Include="src\Core\PersistentAnalysisCache.h" />
     <ClInclude Include="src\Core\DocumentContext.h" />
     <ClInclude Include="src\Core\DocumentPatch.h" />
     <ClInclude Include="src\Core\DocumentOverride.h" />

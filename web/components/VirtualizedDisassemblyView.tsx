@@ -1,6 +1,7 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Bookmark,
   Compass,
   CornerLeftDown,
   CornerLeftUp,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import type {
   BinaryMetadataSnapshot,
+  BookmarkRecord,
   BreakpointMode,
   BreakpointRecord,
   BytePatchRecord,
@@ -47,6 +49,8 @@ interface VirtualizedDisassemblyViewProps {
   onRevertPatch: (va: number) => void;
   onEmulateAtVa?: (va: number) => void;
   onOpenPatchStudio?: (va: number) => void;
+  bookmarks?: BookmarkRecord[];
+  onToggleBookmark?: (va: number) => void;
   splitCfgOpen?: boolean;
   onToggleSplitCfg?: () => void;
   scrollCommand: { row: number; token: number } | null;
@@ -80,6 +84,8 @@ export const VirtualizedDisassemblyView: React.FC<VirtualizedDisassemblyViewProp
   onRevertPatch,
   onEmulateAtVa,
   onOpenPatchStudio,
+  bookmarks = [],
+  onToggleBookmark,
   splitCfgOpen = false,
   onToggleSplitCfg,
   scrollCommand,
@@ -304,6 +310,23 @@ export const VirtualizedDisassemblyView: React.FC<VirtualizedDisassemblyViewProp
           <span className="hidden font-mono text-[11px] whitespace-nowrap text-[var(--ds-muted)] tabular-nums 2xl:inline">
             {totalRows.toLocaleString()} rows · {topology.cachedPageCount}/{topology.maxCachedPages} pages
           </span>
+
+          {onToggleBookmark && (
+            <button
+              type="button"
+              onClick={() => onToggleBookmark(selectedVa)}
+              aria-pressed={bookmarks.some((bm) => bm.va === selectedVa)}
+              title="Bookmark or unbookmark selected address (Shortcut: B)"
+              className={`inline-flex shrink-0 items-center gap-1 rounded-sm border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${
+                bookmarks.some((bm) => bm.va === selectedVa)
+                  ? 'border-[var(--ds-warn)] bg-[var(--ds-selection)] text-[var(--ds-warn)]'
+                  : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+              }`}
+            >
+              <Bookmark className="h-3.5 w-3.5" />
+              <span>{bookmarks.some((bm) => bm.va === selectedVa) ? 'Marked' : 'Mark (B)'}</span>
+            </button>
+          )}
 
           {onOpenPatchStudio && (
             <button

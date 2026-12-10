@@ -13,6 +13,7 @@ import type {
   SnippetEmulationRequest,
   SnippetEmulationResult,
   StackFrameAnalysis,
+  StartupDependencyTrace,
   StringPatchRequest,
   UnpackedPatchRunResult,
 } from '../types';
@@ -119,23 +120,38 @@ export class BinaryWorkerClient {
 
   async loadBinary(
     bytes: Uint8Array,
-    fileName: string
-  ): Promise<{ meta: BinaryMetadataSnapshot; epoch: number }> {
+    fileName: string,
+    cachedMeta?: BinaryMetadataSnapshot | null
+  ): Promise<{ meta: BinaryMetadataSnapshot; epoch: number; fromDiscoveryCache: boolean }> {
     this.currentEpoch++;
     const epoch = this.currentEpoch;
     if (this.fallbackSession) {
-      const meta = this.fallbackSession.loadBinary(bytes, fileName);
-      return { meta, epoch };
+      const meta = this.fallbackSession.loadBinary(bytes, fileName, cachedMeta ?? null);
+      return {
+        meta,
+        epoch,
+        fromDiscoveryCache: this.fallbackSession.wasLastLoadFromDiscoveryCache(),
+      };
     }
     const ownedBuffer =
       bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
         ? (bytes.buffer as ArrayBuffer)
         : bytes.slice().buffer;
-    const meta = await this.callWorker<BinaryMetadataSnapshot>(
-      (id) => ({ id, epoch, type: 'LOAD_BINARY', fileName, buffer: ownedBuffer }),
+    const res = await this.callWorker<{
+      meta: BinaryMetadataSnapshot;
+      fromDiscoveryCache: boolean;
+    }>(
+      (id) => ({
+        id,
+        epoch,
+        type: 'LOAD_BINARY',
+        fileName,
+        buffer: ownedBuffer,
+        cachedMeta: cachedMeta ?? null,
+      }),
       [ownedBuffer]
     );
-    return { meta, epoch };
+    return { meta: res.meta, epoch, fromDiscoveryCache: Boolean(res.fromDiscoveryCache) };
   }
 
   async decodePages(pageIndices: number[], expectedEpoch?: number): Promise<DecodedCodePage[]> {
@@ -398,5 +414,49 @@ export class BinaryWorkerClient {
       usePackedOnlyFallback,
       options,
     }));
+  }
+
+  async traceStateDependency(query: string | number): Promise<StartupDependencyTrace | null> {
+    if (this.fallbackSession) {
+      return this.fallbackSession.traceStateDependency(query);
+    }
+    return this.callWorker((id, epoch) => ({
+      id,
+      epoch,
+      type: 'TRACE_STATE_DEPENDENCY',
+      query,
+    }));
+  }
+
+  async bypassEnablerGate(
+    gateVa: number,
+    gateSize: number,
+    jumpsToAccept: boolean,
+    label: string
+  ): Promise<{ patches: BytePatchRecord[]; meta: BinaryMetadataSnapshot } | null> {
+    if (this.fallbackSession) {
+      return this.fallbackSession.bypassEnablerGate(gateVa, gateSize, jumpsToAccept, label);
+    }
+    return this.callWorker((id, epoch) => ({
+      id,
+      epoch,
+      type: 'BYPASS_ENABLER_GATE',
+      gateVa,
+      gateSize,
+      jumpsToAccept,
+      label,
+    }));
+  }
+
+  async getPristineBytes(): Promise<Uint8Array | null> {
+    if (this.fallbackSession) {
+      return this.fallbackSession.getPristineBytes();
+    }
+    const buf = await this.callWorker<ArrayBuffer | null>((id, epoch) => ({
+      id,
+      epoch,
+      type: 'GET_PRISTINE_BYTES',
+    }));
+    return buf ? new Uint8Array(buf) : null;
   }
 }

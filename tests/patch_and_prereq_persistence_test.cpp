@@ -1,0 +1,533 @@
+//
+// patch_and_prereq_persistence_test.cpp
+// Off-target unit tests for:
+//   1. Anti-tamper patch.cmd manifest compilation (zero-byte DR0-DR3 virtual rules,
+//      hybrid code+data mode, and PE OptionalHeader.CheckSum + Authenticode repair).
+//   2. Backward State-Gate / Producer Dependency Tracer (`TracePrerequisiteStateDependency`
+//      and automatic `StartupReqKind::StateGate` discovery in `AnalyzeStartupRequirements`).
+//   3. Disk-backed `PersistentAnalysisCache` round-trip, key invalidation, and checksum guard.
+//
+#include "Core/ArtifactWrite.h"
+#include "Core/BinaryFile.h"
+#include "Core/PeRepack.h"
+#include "Core/PersistentAnalysisCache.h"
+#include "Core/StartupRequirements.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace ds;
+
+static int g_fail = 0;
+#define CHECK(cond) do { if (!(cond)) { \
+    std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
+
+static void writeLe16(std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+}
+static void writeLe32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
+    b[off] = static_cast<uint8_t>(v & 0xFF);
+    b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    b[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    b[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+static void writeLe64(std::vector<uint8_t>& b, size_t off, uint64_t v) {
+    writeLe32(b, off, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    writeLe32(b, off + 4, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFu));
+}
+
+// Build a minimal valid PE64 image with two sections:
+//   .text  VA 0x140001000 (raw 0x400, size 0x400)
+//   .rdata VA 0x140002000 (raw 0x800, size 0x400) — includes writable state flag at 0x140002340
+// Contains:
+//   - init_username_hasher_stage @ 0x140001100:
+//       sub rsp, 0x28
+//       test eax, eax
+//       je +0x07 (skips writer)
+//       mov byte ptr [rip+disp -> 0x140002340], 1   (C6 05 disp32 01)
+//       add rsp, 0x28; ret
+//   - submit_hash_stage_check @ 0x140001180:
+//       sub rsp, 0x28
+//       cmp byte ptr [rip+disp -> 0x140002340], 0   (80 3D disp32 00)
+//       je not_started (+0x08)
+//       mov eax, 1; add rsp, 0x28; ret
+//       not_started:
+//       lea rcx, [rip+disp -> "Hashing algorithm hasn't started"]
+//       xor eax, eax; add rsp, 0x28; ret
+static std::vector<uint8_t> buildTwoStageStateGatePe64() {
+    std::vector<uint8_t> buf(0xC00, 0);
+    // DOS header
+    buf[0] = 'M'; buf[1] = 'Z';
+    writeLe32(buf, 0x3C, 0x80);
+    // PE signature
+    buf[0x80] = 'P'; buf[0x81] = 'E';
+    // COFF header (20 bytes @ 0x84)
+    writeLe16(buf, 0x84, 0x8664); // AMD64
+    writeLe16(buf, 0x86, 2);      // NumberOfSections
+    writeLe16(buf, 0x94, 0xF0);   // SizeOfOptionalHeader
+    writeLe16(buf, 0x96, 0x0022); // Executable | LargeAddressAware
+    // Optional header PE32+ (@ 0x98)
+    writeLe16(buf, 0x98, 0x020B);
+    writeLe32(buf, 0x98 + 16, 0x1100); // AddressOfEntryPoint
+    writeLe64(buf, 0x98 + 24, 0x140000000ULL); // ImageBase
+    writeLe32(buf, 0x98 + 32, 0x1000); // SectionAlignment
+    writeLe32(buf, 0x98 + 36, 0x200);  // FileAlignment
+    writeLe32(buf, 0x98 + 56, 0x3000); // SizeOfImage
+    writeLe32(buf, 0x98 + 60, 0x400);  // SizeOfHeaders
+    writeLe16(buf, 0x98 + 70, 0x0080); // DllCharacteristics: FORCE_INTEGRITY (for repair test)
+    writeLe32(buf, 0x98 + 108, 16);    // NumberOfRvaAndSizes
+
+    // Section headers (@ 0x98 + 0xF0 = 0x188)
+    size_t sec0 = 0x188;
+    std::memcpy(&buf[sec0], ".text", 5);
+    writeLe32(buf, sec0 + 8, 0x400);
+    writeLe32(buf, sec0 + 12, 0x1000);
+    writeLe32(buf, sec0 + 16, 0x400);
+    writeLe32(buf, sec0 + 20, 0x400);
+    writeLe32(buf, sec0 + 36, 0x60000020); // CNT_CODE | MEM_EXECUTE | MEM_READ
+
+    size_t sec1 = sec0 + 40;
+    std::memcpy(&buf[sec1], ".rdata", 6);
+    writeLe32(buf, sec1 + 8, 0x400);
+    writeLe32(buf, sec1 + 12, 0x2000);
+    writeLe32(buf, sec1 + 16, 0x400);
+    writeLe32(buf, sec1 + 20, 0x800);
+    writeLe32(buf, sec1 + 36, 0xC0000040); // INITIALIZED_DATA | READ | WRITE
+
+    // String in .rdata @ RVA 0x2100 (file off 0x900)
+    const char* errMsg = "Hashing algorithm hasn't started - complete username stage first";
+    std::memcpy(&buf[0x900], errMsg, std::strlen(errMsg) + 1);
+
+    // Function 1: init_username_hasher_stage @ RVA 0x1100 (file off 0x500)
+    //   0x1100: 48 83 EC 28          sub rsp, 0x28
+    //   0x1104: 85 C0                test eax, eax
+    //   0x1106: 74 07                je 0x110F (skips the write!)
+    //   0x1108: C6 05 <disp32> 01    mov byte ptr [rip+disp -> 0x2340], 1  (next RIP = 0x110F)
+    //   0x110F: 48 83 C4 28          add rsp, 0x28
+    //   0x1113: C3                   ret
+    size_t p1 = 0x500;
+    uint8_t f1_head[] = {0x48, 0x83, 0xEC, 0x28, 0x85, 0xC0, 0x74, 0x07, 0xC6, 0x05};
+    std::memcpy(&buf[p1], f1_head, sizeof(f1_head));
+    int32_t dispWrite = static_cast<int32_t>(0x2340 - 0x110F);
+    writeLe32(buf, p1 + 10, static_cast<uint32_t>(dispWrite));
+    buf[p1 + 14] = 0x01;
+    uint8_t f1_tail[] = {0x48, 0x83, 0xC4, 0x28, 0xC3};
+    std::memcpy(&buf[p1 + 15], f1_tail, sizeof(f1_tail));
+
+    // Function 2: submit_hash_stage_check @ RVA 0x1180 (file off 0x580)
+    //   0x1180: 48 83 EC 28          sub rsp, 0x28
+    //   0x1184: 80 3D <disp32> 00    cmp byte ptr [rip+disp -> 0x2340], 0  (next RIP = 0x118B)
+    //   0x118B: 74 0A                je 0x1197 (not_started)
+    //   0x118D: B8 01 00 00 00       mov eax, 1
+    //   0x1192: 48 83 C4 28          add rsp, 0x28
+    //   0x1196: C3                   ret
+    //   0x1197: 48 8D 0D <disp32>    lea rcx, [rip+disp -> 0x2100]         (next RIP = 0x119E)
+    //   0x119E: 31 C0                xor eax, eax
+    //   0x11A0: 48 83 C4 28          add rsp, 0x28
+    //   0x11A4: C3                   ret
+    size_t p2 = 0x580;
+    uint8_t f2_head[] = {0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D};
+    std::memcpy(&buf[p2], f2_head, sizeof(f2_head));
+    int32_t dispCmp = static_cast<int32_t>(0x2340 - 0x118B);
+    writeLe32(buf, p2 + 6, static_cast<uint32_t>(dispCmp));
+    buf[p2 + 10] = 0x00;
+    uint8_t f2_mid[] = {
+        0x74, 0x0A,
+        0xB8, 0x01, 0x00, 0x00, 0x00,
+        0x48, 0x83, 0xC4, 0x28, 0xC3,
+        0x48, 0x8D, 0x0D
+    };
+    std::memcpy(&buf[p2 + 11], f2_mid, sizeof(f2_mid));
+    int32_t dispStr = static_cast<int32_t>(0x2100 - 0x119E);
+    writeLe32(buf, p2 + 26, static_cast<uint32_t>(dispStr));
+    uint8_t f2_tail[] = {0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3};
+    std::memcpy(&buf[p2 + 30], f2_tail, sizeof(f2_tail));
+
+    // Stamp valid PE CheckSum
+    size_t csumOff = 0;
+    uint32_t csum = ComputePeFileCheckSum(buf, &csumOff);
+    if (csumOff != 0) writeLe32(buf, csumOff, csum);
+    return buf;
+}
+
+static void testAntiTamperManifestAndChecksumRepair() {
+    // 1. JSON manifest with 1 executable code patch compiles to zero-byte DR0 virtual rule
+    const char* jsonDr = R"({
+        "schema": "disasmstudio.patch-launcher/v2",
+        "targetFileName": "crackme.exe",
+        "targetIs64": true,
+        "patchStrategy": "zero_byte_dr_virtual",
+        "patches": [
+            { "rva": "0x1106", "origHex": "7407", "patchedHex": "9090", "isExecutableCode": true }
+        ]
+    })";
+    PatchLauncherManifest m;
+    std::string err;
+    CHECK(ParseJsonPatchLauncherManifest(jsonDr, m, &err));
+    CHECK(m.targetFileName == "crackme.exe");
+    CHECK(m.virtualRules.size() == 1);
+    CHECK(m.memoryWriteSpans.empty());
+    CHECK(!m.useMemoryWriteFallback);
+    if (!m.virtualRules.empty()) {
+        CHECK(m.virtualRules[0].rva == 0x1106u);
+        CHECK(m.virtualRules[0].kind == VirtualPatchKind::RedirectRip);
+        CHECK(m.virtualRules[0].targetRva == 0x1108u);
+    }
+
+    // 2. Hybrid JSON manifest: 1 .text patch -> DR0 virtual rule, 1 .rdata patch -> memoryWriteSpans
+    const char* jsonHybrid = R"({
+        "schema": "disasmstudio.patch-launcher/v2",
+        "targetFileName": "crackme.exe",
+        "targetIs64": true,
+        "patchStrategy": "hybrid_dr_plus_data",
+        "patches": [
+            { "rva": "0x1106", "origHex": "7407", "patchedHex": "EB07", "isExecutableCode": true },
+            { "rva": "0x2100", "origHex": "48617368", "patchedHex": "4F4F4F4F", "isExecutableCode": false }
+        ]
+    })";
+    PatchLauncherManifest mh;
+    CHECK(ParseJsonPatchLauncherManifest(jsonHybrid, mh, &err));
+    CHECK(mh.virtualRules.size() == 1);
+    CHECK(mh.memoryWriteSpans.size() == 1);
+    CHECK(!mh.useMemoryWriteFallback);
+    if (!mh.virtualRules.empty()) {
+        CHECK(mh.virtualRules[0].kind == VirtualPatchKind::RedirectRip);
+        CHECK(mh.virtualRules[0].targetRva == 0x110Fu);
+    }
+
+    // 3. PE CheckSum & FORCE_INTEGRITY repair on patched PE bytes
+    auto pe = buildTwoStageStateGatePe64();
+    uint32_t oldCsum = ComputePeFileCheckSum(pe);
+    CHECK(oldCsum != 0);
+    // Patch byte at 0x506 (74 07 -> 90 90)
+    pe[0x506] = 0x90;
+    pe[0x507] = 0x90;
+    auto rep = RepairPatchedPeIntegrityHeadersInPlace(pe, true, true);
+    CHECK(rep.isPe);
+    CHECK(rep.forceIntegrityCleared);
+    CHECK(rep.checkSumUpdated);
+    CHECK(rep.newCheckSum == ComputePeFileCheckSum(pe));
+}
+
+static void testBackwardStateGateTracer() {
+    auto pe = buildTwoStageStateGatePe64();
+    const auto pePath = std::filesystem::temp_directory_path() / "ds_two_stage_crackme_test.exe";
+    {
+        std::ofstream out(pePath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(pe.data()), static_cast<std::streamsize>(pe.size()));
+    }
+    BinaryFile bin;
+    CHECK(bin.load(pePath.string()));
+    std::error_code rmEc;
+    std::filesystem::remove(pePath, rmEc);
+
+    std::vector<StartupFunctionSpan> funcs = {
+        {0x140001100ULL, 0x20u, "init_username_hasher_stage"},
+        {0x140001180ULL, 0x30u, "submit_hash_stage_check"},
+    };
+    std::vector<StartupStringRef> strs = {
+        {0x140002100ULL, "Hashing algorithm hasn't started - complete username stage first"},
+    };
+
+    // Trace from the error string VA (decoder-free fallback path)
+    auto trace = TracePrerequisiteStateDependency(
+        bin, nullptr, 0x140002100ULL, funcs, strs,
+        "Hashing algorithm hasn't started - complete username stage first");
+    CHECK(trace.valid);
+    CHECK(trace.hasCheckedVarVA);
+    CHECK(trace.checkedVarVA == 0x140002340ULL);
+    CHECK(!trace.whyNaivePatchFails.empty());
+    CHECK(!trace.writers.empty());
+    if (!trace.writers.empty()) {
+        const auto& w = trace.writers[0];
+        CHECK(w.functionName == "init_username_hasher_stage");
+        CHECK(w.writeVA == 0x140001108ULL);
+        CHECK(w.isEnablingWrite);
+        CHECK(w.hasEnablerGate);
+        CHECK(w.enablerGateVA == 0x140001106ULL);
+    }
+
+    // Automatic StateGate detection inside AnalyzeStartupRequirements
+    PackerReport cleanPacker;
+    auto report = AnalyzeStartupRequirements(bin, nullptr, cleanPacker, pe, funcs, strs);
+    bool foundStateGate = false;
+    for (const auto& req : report.requirements) {
+        if (req.kind == StartupReqKind::StateGate && req.dependencyTrace.valid &&
+            req.dependencyTrace.checkedVarVA == 0x140002340ULL) {
+            foundStateGate = true;
+            break;
+        }
+    }
+    CHECK(foundStateGate);
+}
+
+static void testPersistentAnalysisCacheRoundTrip() {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "ds_cache_unit_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    ::setenv("DS_PROJECTS_DIR", tmpDir.string().c_str(), 1);
+
+    AnalysisCacheKey key;
+    key.pass = AnalysisCachePass::Strings;
+    key.pristineHash = 0x123456789ABCDEF0ULL;
+    key.orderedPatchDigest = 0x0FEDCBA987654321ULL;
+    key.schemaVersion = kAnalysisSchemaVersion;
+
+    StringsAnalysisOutput out;
+    out.strings.push_back({0x140002100ULL, "Hashing algorithm hasn't started", false, false});
+    out.strings.push_back({0x140002200ULL, "operator_alice", false, false});
+    CHECK(SavePersistentAnalysisCache(key, out));
+
+    StringsAnalysisOutput loaded;
+    CHECK(LoadPersistentAnalysisCache(key, loaded));
+    CHECK(loaded.strings.size() == 2);
+    CHECK(loaded.strings[0].address == 0x140002100ULL);
+    CHECK(loaded.strings[0].text == "Hashing algorithm hasn't started");
+    CHECK(loaded.strings[1].text == "operator_alice");
+
+    // Mutating orderedPatchDigest must invalidate cleanly
+    AnalysisCacheKey mutatedKey = key;
+    mutatedKey.orderedPatchDigest ^= 0xFFULL;
+    StringsAnalysisOutput shouldFail;
+    CHECK(!LoadPersistentAnalysisCache(mutatedKey, shouldFail));
+
+    // Corrupting payload byte on disk must fail checksum validation
+    const auto path = PersistentAnalysisCachePath(key);
+    {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        CHECK(f.good());
+        f.seekg(0, std::ios::end);
+        const std::streamoff sz = f.tellg();
+        CHECK(sz > 16);
+        f.seekp(sz - 4);
+        char bad = 0x7F;
+        f.write(&bad, 1);
+    }
+    StringsAnalysisOutput corrupted;
+    CHECK(!LoadPersistentAnalysisCache(key, corrupted));
+
+    // FunctionsAnalysisOutput round-trip
+    AnalysisCacheKey fnKey = key;
+    fnKey.pass = AnalysisCachePass::Functions;
+    FunctionsAnalysisOutput fnOut;
+    FuncResult fr;
+    fr.address = 0x140001100ULL;
+    fr.size = 0x20;
+    fr.name = "init_username_hasher_stage";
+    fr.guessed = true;
+    fr.reason = "writes state flag";
+    fr.nameEvidence.confidence = NameConfidence::Medium;
+    fnOut.functions.push_back(fr);
+    fnOut.summary = "1 function";
+    CHECK(SavePersistentAnalysisCache(fnKey, fnOut));
+
+    FunctionsAnalysisOutput fnLoaded;
+    CHECK(LoadPersistentAnalysisCache(fnKey, fnLoaded));
+    CHECK(fnLoaded.functions.size() == 1);
+    CHECK(fnLoaded.functions[0].name == "init_username_hasher_stage");
+    CHECK(fnLoaded.functions[0].guessed);
+    CHECK(fnLoaded.summary == "1 function");
+
+    // XrefAnalysisOutput round-trip
+    AnalysisCacheKey xrKey = key;
+    xrKey.pass = AnalysisCachePass::Xref;
+    XrefAnalysisOutput xrOut;
+    auto xrIdx = std::make_shared<XrefIndex>();
+    xrIdx->toTarget[0x140002340ULL] = {0x140001108ULL, 0x140001184ULL};
+    xrIdx->accessOf[0x140001108ULL] = 2;
+    xrIdx->accessOf[0x140001184ULL] = 1;
+    xrOut.xref = xrIdx;
+    xrOut.xrefImageRevision = 7;
+    CHECK(SavePersistentAnalysisCache(xrKey, xrOut));
+
+    XrefAnalysisOutput xrLoaded;
+    CHECK(LoadPersistentAnalysisCache(xrKey, xrLoaded));
+    CHECK(xrLoaded.xref != nullptr);
+    if (xrLoaded.xref) {
+        CHECK(xrLoaded.xref->edgeCount() == 2);
+        const auto* srcs = xrLoaded.xref->sources(0x140002340ULL);
+        CHECK(srcs != nullptr && srcs->size() == 2);
+    }
+
+    // CallGraphAnalysisOutput round-trip
+    AnalysisCacheKey cgKey = key;
+    cgKey.pass = AnalysisCachePass::CallGraph;
+    CallGraphAnalysisOutput cgOut;
+    cgOut.callEdges.push_back({0x140001100ULL, 0x140001180ULL});
+    CHECK(SavePersistentAnalysisCache(cgKey, cgOut));
+
+    CallGraphAnalysisOutput cgLoaded;
+    CHECK(LoadPersistentAnalysisCache(cgKey, cgLoaded));
+    CHECK(cgLoaded.callEdges.size() == 1);
+    if (!cgLoaded.callEdges.empty()) {
+        CHECK(cgLoaded.callEdges[0].from == 0x140001100ULL);
+        CHECK(cgLoaded.callEdges[0].to == 0x140001180ULL);
+    }
+
+    // IntentAnalysisOutput (crypto/hash/algorithm signatures) round-trip
+    AnalysisCacheKey inKey = key;
+    inKey.pass = AnalysisCachePass::Intent;
+    IntentAnalysisOutput inOut;
+    AlgoMatch am;
+    am.name = "SHA-256";
+    am.category = "hash";
+    am.detail = "Matched SHA-256 K-table constants";
+    am.address = 0x140002400ULL;
+    am.addressValid = true;
+    am.confidence = 0.96f;
+    AlgoXref ax;
+    ax.funcAddress = 0x140001100ULL;
+    ax.funcName = "init_username_hasher_stage";
+    ax.refInsn = 0x140001120ULL;
+    ax.funcAddressValid = true;
+    ax.refInsnValid = true;
+    am.referencedBy.push_back(ax);
+    inOut.algos.push_back(am);
+    CHECK(SavePersistentAnalysisCache(inKey, inOut));
+
+    IntentAnalysisOutput inLoaded;
+    CHECK(LoadPersistentAnalysisCache(inKey, inLoaded));
+    CHECK(inLoaded.algos.size() == 1);
+    if (!inLoaded.algos.empty()) {
+        CHECK(inLoaded.algos[0].name == "SHA-256");
+        CHECK(inLoaded.algos[0].category == "hash");
+        CHECK(inLoaded.algos[0].address == 0x140002400ULL);
+        CHECK(inLoaded.algos[0].addressValid);
+        CHECK(inLoaded.algos[0].referencedBy.size() == 1);
+        CHECK(inLoaded.algos[0].referencedBy[0].funcName == "init_username_hasher_stage");
+    }
+
+    // Static application discovery snapshot round-trip (Java + Runtime + Packer + Firmware)
+    PersistentStaticDiscoveryKey discKey;
+    discKey.pristineHash = key.pristineHash;
+    discKey.orderedPatchDigest = key.orderedPatchDigest;
+    discKey.mappingDigest = 0xAABBCCDDEEFF0011ULL;
+    discKey.schemaVersion = kAnalysisSchemaVersion;
+
+    PersistentStaticDiscoverySnapshot discOut;
+    discOut.java.kind = JavaWrapKind::Jpackage;
+    discOut.java.isJar = true;
+    discOut.java.mainClass = "com.example.PortalMain";
+    discOut.java.detail = "jpackage launcher";
+    discOut.runtime.wrapperLikely = true;
+    discOut.runtime.wrapperRuntime = ".NET 8.0";
+    discOut.runtime.wrapperConfidence = 0.92f;
+    discOut.runtime.wrapperDetail = ".NET 8.0 single-file";
+    discOut.packer.applicable = true;
+    discOut.packer.verdict = PackerVerdict::Packed;
+    PackerIdentification upxFam;
+    upxFam.family = "UPX";
+    upxFam.version = "4.2";
+    upxFam.confidence = 0.98f;
+    discOut.packer.families.push_back(upxFam);
+    discOut.packer.summary = "UPX 4.2";
+    discOut.firmware.kinds = FirmwareKind::UefiFirmware;
+    discOut.firmware.primaryKind = FirmwareKind::UefiFirmware;
+    discOut.firmware.mappingEvidence = "UEFI FV header";
+    CHECK(SavePersistentStaticDiscovery(discKey, discOut));
+
+    PersistentStaticDiscoverySnapshot discLoaded;
+    CHECK(LoadPersistentStaticDiscovery(discKey, discLoaded));
+    CHECK(discLoaded.java.kind == JavaWrapKind::Jpackage && discLoaded.java.mainClass == "com.example.PortalMain");
+    CHECK(discLoaded.runtime.wrapperLikely && discLoaded.runtime.wrapperRuntime == ".NET 8.0");
+    CHECK(discLoaded.packer.verdict == PackerVerdict::Packed &&
+          discLoaded.packer.families.size() == 1 &&
+          discLoaded.packer.families[0].family == "UPX");
+    CHECK(discLoaded.firmware.detected() && discLoaded.firmware.primaryKind == FirmwareKind::UefiFirmware);
+
+    // Mutating mappingDigest must invalidate static discovery cleanly
+    PersistentStaticDiscoveryKey badDiscKey = discKey;
+    badDiscKey.mappingDigest ^= 1ULL;
+    PersistentStaticDiscoverySnapshot discMiss;
+    CHECK(!LoadPersistentStaticDiscovery(badDiscKey, discMiss));
+
+    // Capabilities & embedded payload descriptor cache round-trip
+    std::vector<Capability> capsOut;
+    Capability cap;
+    cap.name = "SHA-256 constant table";
+    cap.category = "crypto";
+    cap.confidence = 0.95f;
+    cap.address = 0x140002400ULL;
+    cap.addressValid = true;
+    cap.detail = "64-round K constants";
+    cap.analyzer = "AlgoScan";
+    cap.addresses = {0x140002400ULL};
+    cap.hitCount = 1;
+    auto emb = std::make_shared<EmbeddedPayload>();
+    emb->encoding = PayloadEncoding::Xor;
+    emb->offset = 0x900;
+    emb->encodedSize = 0x200;
+    emb->decodedSize = 0x200;
+    emb->xorKey = {0x5A, 0xA5};
+    emb->detail = "XOR embedded stage";
+    cap.payload = emb;
+    capsOut.push_back(cap);
+    CHECK(SavePersistentCapabilities(discKey, capsOut));
+
+    std::vector<Capability> capsLoaded;
+    CHECK(LoadPersistentCapabilities(discKey, capsLoaded));
+    CHECK(capsLoaded.size() == 1);
+    if (!capsLoaded.empty()) {
+        CHECK(capsLoaded[0].name == "SHA-256 constant table");
+        CHECK(capsLoaded[0].category == "crypto");
+        CHECK(capsLoaded[0].payload != nullptr);
+        if (capsLoaded[0].payload) {
+            CHECK(capsLoaded[0].payload->encoding == PayloadEncoding::Xor);
+            CHECK(capsLoaded[0].payload->offset == 0x900);
+            CHECK(capsLoaded[0].payload->xorKey.size() == 2 && capsLoaded[0].payload->xorKey[0] == 0x5A);
+        }
+    }
+
+    // Cache inspection and binary-scoped purge
+    const auto beforePurge = InspectPersistentAnalysisCache();
+    CHECK(beforePurge.fileCount >= 6);
+    CHECK(beforePurge.totalBytes > 0);
+    const size_t removed = PurgePersistentAnalysisCacheForBinary(key.pristineHash);
+    CHECK(removed >= 6);
+    const auto afterPurge = InspectPersistentAnalysisCache();
+    CHECK(afterPurge.fileCount == 0);
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+static void testArtifactWriteResultAlignment() {
+    ArtifactWriteResult def;
+    CHECK(!def.success);
+    CHECK(def.error.empty());
+    CHECK(def.message.empty());
+    CHECK(def.diagnosticMessage().empty());
+
+    ArtifactWriteResult errRes(false, std::filesystem::path("out.exe"), 0, "disk full");
+    CHECK(!errRes.success);
+    CHECK(errRes.path == std::filesystem::path("out.exe"));
+    CHECK(errRes.error == "disk full");
+    CHECK(errRes.message == "disk full");
+    CHECK(errRes.diagnosticMessage() == "disk full");
+
+    ArtifactWriteResult warnRes(true, std::filesystem::path("out.exe"), 128, "", "checksum repaired");
+    CHECK(warnRes.success);
+    CHECK(warnRes.bytes == 128);
+    CHECK(warnRes.warning == "checksum repaired");
+    CHECK(warnRes.message == "checksum repaired");
+    CHECK(warnRes.diagnosticMessage() == "checksum repaired");
+
+    ArtifactWriteResult customMsg(false, std::filesystem::path("out.exe"), 0, "err", "warn", "explicit msg");
+    CHECK(customMsg.message == "explicit msg");
+    CHECK(customMsg.diagnosticMessage() == "explicit msg");
+}
+
+int main() {
+    testAntiTamperManifestAndChecksumRepair();
+    testBackwardStateGateTracer();
+    testPersistentAnalysisCacheRoundTrip();
+    testArtifactWriteResultAlignment();
+    if (g_fail == 0) std::printf("patch_and_prereq_persistence_test: ALL PASS\n");
+    else             std::printf("patch_and_prereq_persistence_test: %d FAIL\n", g_fail);
+    return g_fail ? 1 : 0;
+}

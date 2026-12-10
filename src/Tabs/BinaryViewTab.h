@@ -581,6 +581,8 @@ private:
     void navBack();                    // step back in navigation history
     void navForward();                 // step forward in navigation history
     void toggleBreakpoint(AppContext& ctx, uint64_t va);   // SW breakpoint at va (+ live debugger)
+    bool hasBookmarkAt(uint64_t fileVA) const;
+    bool addOrToggleBookmark(AppContext& ctx, uint64_t fileVA, const std::string& label = {}, bool toggleIfPresent = true);
     std::shared_ptr<const FunctionPrototype> guessPrototype(
         AppContext& ctx, uint64_t fnStart, uint32_t fnSize);
 
@@ -655,7 +657,7 @@ private:
     uint64_t viewPinsImage_ = 0;
     bool     focusTypesTab_ = false;
     bool     focusResourcesTab_ = false;
-    uint32_t navigatorOptionalMask_ = 0;
+    uint32_t navigatorOptionalMask_ = 1u << 0; // Bookmarks tab visible by default
     bool     analysisQueueCollapsed_ = false;
     bool     evidenceInspectorCollapsed_ = false;
     float    evidenceInspectorW_ = 252.0f;
@@ -1247,6 +1249,8 @@ private:
     SnippetEmulatorResult prereqSnippetResult_;
     int prereqSnippetMaxSteps_ = 96;
     bool prereqSnippetFollowCalls_ = true;
+    char prereqTraceTarget_[96]{};
+    StartupDependencyTrace prereqCustomTrace_;
 
     std::vector<std::string> decompPythonSplitLines_;
 
@@ -1705,6 +1709,8 @@ private:
     bool                  callGraphViewRootValid_ = false;
 
     std::vector<Bookmark> bookmarks_;
+    char                  bookmarkLabelDraft_[96]{};
+    char                  bookmarkFilter_[64]{};
     std::unordered_set<uint64_t> breakpoints_;   // O(1) membership in the hot render path
     std::unordered_set<uint64_t> disabledBreakpoints_; // retained FILE intent; not physical arming state
     uint64_t breakpointGeneration_ = ~uint64_t{0};

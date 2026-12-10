@@ -1,17 +1,21 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Code2, Quote, Search } from 'lucide-react';
-import type { BinaryFunction, ExtractedString } from '../types';
+import { Bookmark, Code2, Plus, Quote, Search, Trash2 } from 'lucide-react';
+import type { BinaryFunction, BookmarkRecord, ExtractedString } from '../types';
 
-type SidebarSection = 'functions' | 'strings';
+type SidebarSection = 'functions' | 'strings' | 'bookmarks';
 type FunctionFilterTab = 'all' | 'user' | 'sym' | 'guessed' | 'sub';
 
 interface VirtualizedNavigatorSidebarProps {
   functions: BinaryFunction[];
   strings: ExtractedString[];
+  bookmarks: BookmarkRecord[];
   selectedVa: number;
   entryPointVa: number;
   onJumpToVa: (va: number) => void;
   onPatchStringVa?: (va: number) => void;
+  onAddBookmark?: (va: number, label: string) => void;
+  onRemoveBookmark?: (va: number) => void;
+  onUpdateBookmarkLabel?: (va: number, label: string) => void;
 }
 
 const ITEM_HEIGHT_PX = 28;
@@ -20,14 +24,21 @@ const VIEWPORT_FALLBACK_PX = 520;
 export const VirtualizedNavigatorSidebar: React.FC<VirtualizedNavigatorSidebarProps> = ({
   functions,
   strings,
+  bookmarks,
   selectedVa,
   entryPointVa,
   onJumpToVa,
   onPatchStringVa,
+  onAddBookmark,
+  onRemoveBookmark,
+  onUpdateBookmarkLabel,
 }) => {
   const [section, setSection] = useState<SidebarSection>('functions');
   const [fnFilter, setFnFilter] = useState<FunctionFilterTab>('all');
   const [query, setQuery] = useState('');
+  const [bookmarkLabelDraft, setBookmarkLabelDraft] = useState('');
+  const [editingBmVa, setEditingBmVa] = useState<number | null>(null);
+  const [editingBmText, setEditingBmText] = useState('');
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(VIEWPORT_FALLBACK_PX);
 
@@ -61,7 +72,24 @@ export const VirtualizedNavigatorSidebar: React.FC<VirtualizedNavigatorSidebarPr
     );
   }, [strings, query]);
 
-  const totalCount = section === 'functions' ? filteredFunctions.length : filteredStrings.length;
+  const filteredBookmarks = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const sorted = [...bookmarks].sort((a, b) => a.va - b.va);
+    if (!q) return sorted;
+    return sorted.filter(
+      (bm) =>
+        bm.label.toLowerCase().includes(q) ||
+        `0x${bm.va.toString(16)}`.includes(q) ||
+        (bm.note ?? '').toLowerCase().includes(q)
+    );
+  }, [bookmarks, query]);
+
+  const totalCount =
+    section === 'functions'
+      ? filteredFunctions.length
+      : section === 'strings'
+        ? filteredStrings.length
+        : filteredBookmarks.length;
   const totalHeightPx = Math.max(viewportHeight, totalCount * ITEM_HEIGHT_PX);
   const startIndex = Math.max(0, Math.floor(scrollTop / ITEM_HEIGHT_PX) - 4);
   const visibleCount = Math.ceil(viewportHeight / ITEM_HEIGHT_PX) + 10;
@@ -98,24 +126,24 @@ export const VirtualizedNavigatorSidebar: React.FC<VirtualizedNavigatorSidebarPr
       aria-label="Functions and Strings Navigator"
       className="flex h-full w-full flex-col border-r border-[var(--ds-border)] bg-[var(--ds-panel)]"
     >
-      {/* Top Switcher: Functions vs Strings */}
-      <div className="grid grid-cols-2 border-b border-[var(--ds-border)] bg-[var(--ds-header)]">
+      {/* Top Switcher: Functions vs Strings vs Bookmarks */}
+      <div className="grid grid-cols-3 border-b border-[var(--ds-border)] bg-[var(--ds-header)]">
         <button
           type="button"
           onClick={() => {
             setSection('functions');
             resetScroll();
           }}
-          className={`flex items-center justify-center gap-1.5 border-b-2 py-2 text-xs font-semibold ${
+          className={`flex items-center justify-center gap-1 border-b-2 px-1 py-2 text-[11px] font-semibold whitespace-nowrap ${
             section === 'functions'
               ? 'border-[var(--ds-accent)] bg-[var(--ds-panel)] text-[var(--ds-text)]'
               : 'border-transparent text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
           }`}
         >
-          <Code2 className="h-3.5 w-3.5 text-[var(--ds-accent)]" />
-          <span>Functions</span>
+          <Code2 className="h-3 w-3 shrink-0 text-[var(--ds-accent)]" />
+          <span>Funcs</span>
           <span className="font-mono text-[10px] text-[var(--ds-muted)] tabular-nums">
-            ({functions.length.toLocaleString()})
+            ({functions.length})
           </span>
         </button>
 
@@ -125,16 +153,35 @@ export const VirtualizedNavigatorSidebar: React.FC<VirtualizedNavigatorSidebarPr
             setSection('strings');
             resetScroll();
           }}
-          className={`flex items-center justify-center gap-1.5 border-b-2 py-2 text-xs font-semibold ${
+          className={`flex items-center justify-center gap-1 border-b-2 px-1 py-2 text-[11px] font-semibold whitespace-nowrap ${
             section === 'strings'
               ? 'border-[var(--ds-accent)] bg-[var(--ds-panel)] text-[var(--ds-text)]'
               : 'border-transparent text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
           }`}
         >
-          <Quote className="h-3.5 w-3.5 text-[var(--ds-str)]" />
+          <Quote className="h-3 w-3 shrink-0 text-[var(--ds-str)]" />
           <span>Strings</span>
           <span className="font-mono text-[10px] text-[var(--ds-muted)] tabular-nums">
-            ({strings.length.toLocaleString()})
+            ({strings.length})
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSection('bookmarks');
+            resetScroll();
+          }}
+          className={`flex items-center justify-center gap-1 border-b-2 px-1 py-2 text-[11px] font-semibold whitespace-nowrap ${
+            section === 'bookmarks'
+              ? 'border-[var(--ds-accent)] bg-[var(--ds-panel)] text-[var(--ds-text)]'
+              : 'border-transparent text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+          }`}
+        >
+          <Bookmark className="h-3 w-3 shrink-0 text-[var(--ds-warn)]" />
+          <span>Marks</span>
+          <span className="font-mono text-[10px] text-[var(--ds-muted)] tabular-nums">
+            ({bookmarks.length})
           </span>
         </button>
       </div>
@@ -174,6 +221,35 @@ export const VirtualizedNavigatorSidebar: React.FC<VirtualizedNavigatorSidebarPr
         </div>
       )}
 
+      {/* Quick Add Bookmark Strip */}
+      {section === 'bookmarks' && onAddBookmark && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onAddBookmark(selectedVa, bookmarkLabelDraft.trim());
+            setBookmarkLabelDraft('');
+          }}
+          className="flex items-center gap-1 border-b border-[var(--ds-border)] bg-[var(--ds-bg1)] px-2 py-1.5"
+        >
+          <input
+            type="text"
+            value={bookmarkLabelDraft}
+            onChange={(e) => setBookmarkLabelDraft(e.target.value)}
+            aria-label="Bookmark label for current address"
+            placeholder={`Label @ 0x${selectedVa.toString(16)}...`}
+            className="min-w-0 flex-1 rounded-sm border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-1 text-[11px] text-[var(--ds-text)] placeholder:text-[var(--ds-faint)] focus:border-[var(--ds-accent)] focus:outline-none"
+          />
+          <button
+            type="submit"
+            title={`Bookmark current address 0x${selectedVa.toString(16)}`}
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-sm border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-2 py-1 text-[11px] font-semibold text-white hover:opacity-90"
+          >
+            <Plus className="h-3 w-3" />
+            <span>Add</span>
+          </button>
+        </form>
+      )}
+
       {/* Search Filter Input */}
       <div className="border-b border-[var(--ds-border)] bg-[var(--ds-bg1)] px-2 py-1.5">
         <div className="relative flex items-center">
@@ -185,9 +261,19 @@ export const VirtualizedNavigatorSidebar: React.FC<VirtualizedNavigatorSidebarPr
               setQuery(e.target.value);
               resetScroll();
             }}
-            aria-label={section === 'functions' ? 'Filter functions' : 'Filter extracted strings'}
+            aria-label={
+              section === 'functions'
+                ? 'Filter functions'
+                : section === 'strings'
+                  ? 'Filter extracted strings'
+                  : 'Filter address bookmarks'
+            }
             placeholder={
-              section === 'functions' ? 'Filter symbol or 0xVA...' : 'Filter string or section...'
+              section === 'functions'
+                ? 'Filter symbol or 0xVA...'
+                : section === 'strings'
+                  ? 'Filter string or section...'
+                  : 'Filter bookmark label or 0xVA...'
             }
             className="w-full rounded-sm border border-[var(--ds-border)] bg-[var(--ds-code)] py-1 pr-2 pl-7 text-xs text-[var(--ds-text)] placeholder:text-[var(--ds-faint)] focus:border-[var(--ds-accent)] focus:outline-none"
           />
@@ -202,7 +288,79 @@ export const VirtualizedNavigatorSidebar: React.FC<VirtualizedNavigatorSidebarPr
       >
         {totalCount === 0 ? (
           <div className="p-3 text-xs text-[var(--ds-muted)]">
-            No matching {section} in current image filter.
+            {section === 'bookmarks'
+              ? 'No address bookmarks yet. Press B on any instruction or click Add above.'
+              : `No matching ${section} in current image filter.`}
+          </div>
+        ) : section === 'bookmarks' ? (
+          <div className="divide-y divide-[var(--ds-border)]/40">
+            {filteredBookmarks.map((bm) => {
+              const isSelected = bm.va === selectedVa;
+              const isEditing = editingBmVa === bm.va;
+              return (
+                <div
+                  key={bm.va}
+                  className={`group flex items-center justify-between gap-1.5 px-2.5 py-1.5 text-xs hover:bg-[var(--ds-bg2)] ${
+                    isSelected ? 'bg-[var(--ds-selection)]' : ''
+                  }`}
+                >
+                  {isEditing && onUpdateBookmarkLabel ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (editingBmText.trim()) {
+                          onUpdateBookmarkLabel(bm.va, editingBmText.trim());
+                        }
+                        setEditingBmVa(null);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-1"
+                    >
+                      <input
+                        type="text"
+                        value={editingBmText}
+                        onChange={(e) => setEditingBmText(e.target.value)}
+                        aria-label={`Edit bookmark label at 0x${bm.va.toString(16)}`}
+                        autoFocus
+                        onBlur={() => setEditingBmVa(null)}
+                        className="min-w-0 flex-1 rounded-sm border border-[var(--ds-accent)] bg-[var(--ds-code)] px-1.5 py-0.5 text-[11px] text-[var(--ds-text)] focus:outline-none"
+                      />
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onJumpToVa(bm.va)}
+                      onDoubleClick={() => {
+                        if (onUpdateBookmarkLabel) {
+                          setEditingBmVa(bm.va);
+                          setEditingBmText(bm.label);
+                        }
+                      }}
+                      title={`${bm.label} @ 0x${bm.va.toString(16)} (double-click to rename)`}
+                      className="flex min-w-0 flex-1 flex-col text-left"
+                    >
+                      <span className="truncate font-medium text-[11px] text-[var(--ds-text)]">
+                        {bm.label}
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--ds-warn)] tabular-nums">
+                        0x{bm.va.toString(16)}
+                      </span>
+                    </button>
+                  )}
+
+                  {onRemoveBookmark && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveBookmark(bm.va)}
+                      aria-label={`Remove bookmark 0x${bm.va.toString(16)}`}
+                      title="Remove bookmark"
+                      className="shrink-0 rounded p-1 text-[var(--ds-faint)] hover:text-[var(--ds-bad)]"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         ) : (
           <div ref={spacerRef} className="relative w-full">

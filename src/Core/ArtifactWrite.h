@@ -13,6 +13,28 @@ struct ArtifactWriteResult {
     uint64_t bytes = 0;
     std::string error;
     std::string warning;
+    std::string message;
+
+    ArtifactWriteResult() = default;
+    ArtifactWriteResult(bool ok,
+                        std::filesystem::path outPath,
+                        uint64_t bytesWritten = 0,
+                        std::string errText = {},
+                        std::string warnText = {},
+                        std::string msgText = {})
+        : success(ok),
+          path(std::move(outPath)),
+          bytes(bytesWritten),
+          error(std::move(errText)),
+          warning(std::move(warnText)),
+          message(!msgText.empty() ? std::move(msgText)
+                                   : (!error.empty() ? error : warning)) {}
+
+    const std::string& diagnosticMessage() const noexcept {
+        if (!message.empty()) return message;
+        if (!error.empty()) return error;
+        return warning;
+    }
 };
 
 // A producer writes only to an exclusively-created sibling temporary file.

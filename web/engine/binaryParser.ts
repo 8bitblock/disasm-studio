@@ -10,8 +10,10 @@ import type {
   PackerTriage,
   PrerequisiteHashAlgorithm,
   PrerequisitePatchOption,
+  StartupDependencyTrace,
   StartupPrerequisite,
   StartupPrerequisiteEvaluation,
+  StartupStateWriter,
 } from '../types';
 import { computePeFileChecksum, fnv1a64Hex, sha256Hex } from './patchCmdExport';
 
@@ -1117,7 +1119,521 @@ function discoverStartupPrerequisites(
     });
   }
 
+  // 6. Backward State-Gate / Uninitialized Stage Checks (e.g. "Hashing algorithm hasn't started")
+  let stateGateIdx = 0;
+  for (const s of strings) {
+    if (stateGateIdx >= 4) break;
+    const ls = s.value.toLowerCase();
+    if (
+      !/hasn'?t started|has not started|not started|not initialized|uninitialized|algorithm has not|hasher not|stage not|complete username|must run|login first|start first/.test(
+        ls
+      )
+    ) {
+      continue;
+    }
+    const trace = tracePrerequisiteStateDependency(bytes, sections, strings, functions, s.va);
+    if (!trace) continue;
+    const primaryWriter = trace.writers.find((w) => w.isEnablingWrite) ?? trace.writers[0];
+    const gateVa = primaryWriter?.enablerGateVa ?? trace.errorCheckVa ?? entryPointVa;
+    const checkFn = functions.find(
+      (f) =>
+        (trace.errorCheckVa ?? 0) >= f.va &&
+        (trace.errorCheckVa ?? 0) < f.va + Math.max(f.size, 64)
+    );
+    const patchOptions: PrerequisitePatchOption[] = [];
+    if (primaryWriter?.enablerGateVa !== undefined) {
+      const jumpsAccept = Boolean(primaryWriter.enablerGateJumpsToAccept);
+      const gateFileOff = vaToFileOffset(sections, primaryWriter.enablerGateVa);
+      patchOptions.push({
+        mode: jumpsAccept ? 'force_gate_pass' : 'bypass_gate_nop',
+        label: jumpsAccept
+          ? 'Auto-Bypass Enabler Gate (Always JMP)'
+          : 'Auto-Bypass Enabler Gate (NOP)',
+        summary: jumpsAccept
+          ? `Converts upstream branch at 0x${primaryWriter.enablerGateVa.toString(16)} into unconditional JMP so ${primaryWriter.functionName} runs and initializes 0x${(trace.checkedVarVa ?? 0).toString(16)}.`
+          : `NOPs upstream skip-branch at 0x${primaryWriter.enablerGateVa.toString(16)} so ${primaryWriter.functionName} executes \`${primaryWriter.instructionText}\` and starts this stage.`,
+        targetVa: primaryWriter.enablerGateVa,
+        fileOffset: gateFileOff >= 0 ? gateFileOff : 0,
+        byteCapacity: primaryWriter.enablerGateSize ?? 2,
+      });
+    }
+    if (primaryWriter) {
+      const fnTargetVa = checkFn?.va ?? gateVa;
+      const fnFileOff = vaToFileOffset(sections, fnTargetVa);
+      patchOptions.push({
+        mode: 'force_fn_return_1',
+        label: `Force ${checkFn?.name ?? 'check'} Return 1`,
+        summary:
+          'Forces downstream check function to return 1 (note: only skips the guard; prefer bypassing the upstream enabler gate above so the algorithm actually initializes).',
+        targetVa: fnTargetVa,
+        fileOffset: fnFileOff >= 0 ? fnFileOff : 0,
+        byteCapacity: 6,
+      });
+    }
+
+    reqs.push({
+      id: `state_gate_${stateGateIdx++}`,
+      label: 'Prerequisite Stage / State Initialization Gate',
+      kind: 'state_gate',
+      categoryLabel: 'State / Init Gate',
+      whatItDoes: `Checks global state flag 0x${(trace.checkedVarVa ?? 0).toString(16)} (${trace.checkedVarLabel ?? 'g_state'}) before allowing this stage; fails with "${s.value}" if the upstream initializer never ran.`,
+      ruleSteps: trace.stepByStepGuide,
+      onPassSummary: `Upstream initializer (${primaryWriter?.functionName ?? 'producer'}) sets state flag 0x${(trace.checkedVarVa ?? 0).toString(16)} != 0 and stage runs.`,
+      onFailSummary: `Reports "${s.value}" — flipping only this downstream jump hides the error message without starting the algorithm.`,
+      gateVa: checkFn?.va ?? gateVa,
+      gateBranchVa: primaryWriter?.enablerGateVa,
+      gateBranchSize: primaryWriter?.enablerGateSize,
+      gatePolarity: primaryWriter?.enablerGateJumpsToAccept ? 'jumps_to_accept' : 'jumps_to_reject',
+      functionName: checkFn?.name ?? primaryWriter?.functionName ?? 'entry',
+      parameterReg: 'mem',
+      ruleSummary: `Upstream stage must write non-zero to 0x${(trace.checkedVarVa ?? 0).toString(16)} before this check executes`,
+      exampleValid: 'DS-2026-PRO-OK',
+      status: 'Enforced',
+      patchOptions,
+      dependencyTrace: trace,
+    } as StartupPrerequisite);
+  }
+
   return reqs;
+}
+
+const JCC_NAMES = [
+  'jo',
+  'jno',
+  'jb',
+  'jae',
+  'je',
+  'jne',
+  'jbe',
+  'ja',
+  'js',
+  'jns',
+  'jp',
+  'jnp',
+  'jl',
+  'jge',
+  'jle',
+  'jg',
+] as const;
+
+/**
+ * Trace backward from a downstream error string, branch VA, or state flag VA to locate
+ * the checked global state variable, every upstream writer instruction that initializes it,
+ * and the upstream enabler branch controlling whether that producer runs.
+ */
+export function tracePrerequisiteStateDependency(
+  bytes: Uint8Array,
+  sections: BinarySection[],
+  strings: ExtractedString[],
+  functions: BinaryFunction[],
+  targetVaOrQuery: number | string
+): StartupDependencyTrace | null {
+  if (bytes.length === 0 || sections.length === 0) return null;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  const sectionForVa = (va: number): BinarySection | undefined =>
+    sections.find(
+      (s) => va >= s.virtualAddress && va < s.virtualAddress + Math.max(s.virtualSize, s.rawSize)
+    );
+
+  const isDataVa = (va: number): boolean => {
+    const s = sectionForVa(va);
+    return Boolean(s && !s.executable);
+  };
+  const isExecVa = (va: number): boolean => {
+    const s = sectionForVa(va);
+    return Boolean(s && s.executable);
+  };
+
+  // Resolve target query (number VA, hex string, or case-insensitive substring of a binary string)
+  let targetVa = 0;
+  let errorString: string | undefined;
+  if (typeof targetVaOrQuery === 'number') {
+    targetVa = targetVaOrQuery;
+    const hit = strings.find((s) => s.va === targetVa);
+    if (hit) errorString = hit.value;
+  } else {
+    const trimmed = targetVaOrQuery.trim();
+    if (!trimmed) return null;
+    const cleanedHex = trimmed.replace(/^0x/i, '');
+    if (/^[0-9a-f]+$/i.test(cleanedHex) && (trimmed.toLowerCase().startsWith('0x') || cleanedHex.length >= 6)) {
+      targetVa = Number.parseInt(cleanedHex, 16);
+      const hit = strings.find((s) => s.va === targetVa);
+      if (hit) errorString = hit.value;
+    } else {
+      const lq = trimmed.toLowerCase();
+      const hit = strings.find((s) => s.value.toLowerCase().includes(lq));
+      if (!hit) return null;
+      targetVa = hit.va;
+      errorString = hit.value;
+    }
+  }
+  if (!targetVa) return null;
+
+  const findFunc = (va: number): { va: number; name: string } => {
+    const fn = functions.find((f) => va >= f.va && va < f.va + Math.max(f.size, 64));
+    if (fn) return { va: fn.va, name: fn.name };
+    return { va, name: `sub_${va.toString(16)}` };
+  };
+
+  const scanWindowForCheckedVar = (
+    winStartVa: number,
+    winLen: number,
+    ignoreVa: number
+  ): { varVa: number; branchVa: number } => {
+    const off = vaToFileOffset(sections, winStartVa);
+    if (off < 0) return { varVa: 0, branchVa: 0 };
+    const limit = Math.min(winLen, bytes.length - off);
+    let varVa = 0;
+    let branchVa = 0;
+    for (let i = 0; i < limit; i++) {
+      const va = winStartVa + i;
+      const b0 = bytes[off + i];
+      const b1 = i + 1 < limit ? bytes[off + i + 1] : 0;
+      const b2 = i + 2 < limit ? bytes[off + i + 2] : 0;
+      // 80 3d disp32 imm8 / 83 3d disp32 imm8 / f6 05 disp32 imm8 (7 bytes)
+      if (
+        i + 7 <= limit &&
+        ((b0 === 0x80 && b1 === 0x3d) || (b0 === 0x83 && b1 === 0x3d) || (b0 === 0xf6 && b1 === 0x05))
+      ) {
+        const memVa = va + 7 + dv.getInt32(off + i + 2, true);
+        if (memVa !== ignoreVa && isDataVa(memVa)) varVa = memVa;
+      }
+      // 81 3d disp32 imm32 (10 bytes)
+      if (i + 10 <= limit && b0 === 0x81 && b1 === 0x3d) {
+        const memVa = va + 10 + dv.getInt32(off + i + 2, true);
+        if (memVa !== ignoreVa && isDataVa(memVa)) varVa = memVa;
+      }
+      // 0f b6 modrm disp32 (7 bytes)
+      if (i + 7 <= limit && b0 === 0x0f && b1 === 0xb6 && (b2 & 0xc7) === 0x05) {
+        const memVa = va + 7 + dv.getInt32(off + i + 3, true);
+        if (memVa !== ignoreVa && isDataVa(memVa)) varVa = memVa;
+      }
+      // 8a/8b modrm disp32 (6 bytes)
+      if (i + 6 <= limit && (b0 === 0x8a || b0 === 0x8b) && (b1 & 0xc7) === 0x05) {
+        const memVa = va + 6 + dv.getInt32(off + i + 2, true);
+        if (memVa !== ignoreVa && isDataVa(memVa)) varVa = memVa;
+      }
+      // 48/4c 8b modrm disp32 (7 bytes)
+      if (i + 7 <= limit && (b0 === 0x48 || b0 === 0x4c) && b1 === 0x8b && (b2 & 0xc7) === 0x05) {
+        const memVa = va + 7 + dv.getInt32(off + i + 3, true);
+        if (memVa !== ignoreVa && isDataVa(memVa)) varVa = memVa;
+      }
+      if (i + 2 <= limit && b0 >= 0x70 && b0 <= 0x7f) branchVa = va;
+      else if (i + 6 <= limit && b0 === 0x0f && b1 >= 0x80 && b1 <= 0x8f) branchVa = va;
+    }
+    return { varVa, branchVa };
+  };
+
+  let checkedVarVa = 0;
+  let errorCheckVa = 0;
+
+  if (isDataVa(targetVa)) {
+    // Locate code referencing targetVa (e.g. LEA reg, [rip + disp32])
+    let refCodeVa = 0;
+    for (const sec of sections) {
+      if (!sec.executable || sec.rawSize < 7 || sec.rawOffset >= bytes.length) continue;
+      const limit = Math.min(sec.rawSize, bytes.length - sec.rawOffset, 2 * 1024 * 1024);
+      for (let i = 0; i + 7 <= limit; i++) {
+        const b0 = bytes[sec.rawOffset + i];
+        const b1 = bytes[sec.rawOffset + i + 1];
+        const b2 = bytes[sec.rawOffset + i + 2];
+        if ((b0 === 0x48 || b0 === 0x4c) && (b1 === 0x8d || b1 === 0x8b) && (b2 & 0xc7) === 0x05) {
+          const va = sec.virtualAddress + i;
+          const dst = va + 7 + dv.getInt32(sec.rawOffset + i + 3, true);
+          if (dst === targetVa) {
+            refCodeVa = va;
+            break;
+          }
+        }
+      }
+      if (refCodeVa) break;
+    }
+    if (refCodeVa) {
+      const winStart = Math.max(0, refCodeVa - 48);
+      const hit = scanWindowForCheckedVar(winStart, refCodeVa - winStart + 16, targetVa);
+      checkedVarVa = hit.varVa;
+      errorCheckVa = hit.branchVa || refCodeVa;
+    }
+    if (!checkedVarVa && !errorString) {
+      // User passed the state flag VA itself directly
+      checkedVarVa = targetVa;
+    }
+  } else if (isExecVa(targetVa)) {
+    errorCheckVa = targetVa;
+    const winStart = Math.max(0, targetVa - 40);
+    const hit = scanWindowForCheckedVar(winStart, 96, 0);
+    checkedVarVa = hit.varVa;
+    errorCheckVa = hit.branchVa || targetVa;
+    // Try to find a nearby error string for explanation
+    if (!errorString) {
+      const off = vaToFileOffset(sections, targetVa);
+      if (off >= 0) {
+        const limit = Math.min(48, bytes.length - off);
+        for (let i = 0; i + 7 <= limit; i++) {
+          const b0 = bytes[off + i];
+          const b1 = bytes[off + i + 1];
+          const b2 = bytes[off + i + 2];
+          if ((b0 === 0x48 || b0 === 0x4c) && b1 === 0x8d && (b2 & 0xc7) === 0x05) {
+            const dst = targetVa + i + 7 + dv.getInt32(off + i + 3, true);
+            const str = strings.find((s) => s.va === dst);
+            if (str) {
+              errorString = str.value;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!checkedVarVa) return null;
+
+  const findEnablerGateBefore = (
+    siteVa: number,
+    funcStartVa: number
+  ): Pick<
+    StartupStateWriter,
+    'enablerGateVa' | 'enablerGateSize' | 'enablerGateJumpsToAccept' | 'enablerGateInsn' | 'enablerSummary'
+  > => {
+    const scanStart = Math.max(funcStartVa, siteVa - 64);
+    if (scanStart >= siteVa) return {};
+    const off = vaToFileOffset(sections, scanStart);
+    if (off < 0) return {};
+    const span = Math.min(siteVa - scanStart, bytes.length - off);
+    let best: Pick<
+      StartupStateWriter,
+      'enablerGateVa' | 'enablerGateSize' | 'enablerGateJumpsToAccept' | 'enablerGateInsn' | 'enablerSummary'
+    > = {};
+    for (let i = 0; i + 2 <= span; i++) {
+      const va = scanStart + i;
+      const b0 = bytes[off + i];
+      if (b0 >= 0x70 && b0 <= 0x7f) {
+        const rel8 = dv.getInt8(off + i + 1);
+        const dst = va + 2 + rel8;
+        const mnem = JCC_NAMES[b0 - 0x70];
+        if (dst > siteVa && dst <= siteVa + 128) {
+          best = {
+            enablerGateVa: va,
+            enablerGateSize: 2,
+            enablerGateJumpsToAccept: false,
+            enablerGateInsn: `${mnem} 0x${dst.toString(16)}`,
+            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} skips past the state writer — NOP it so this stage starts unconditionally.`,
+          };
+        } else if (dst > va && dst <= siteVa) {
+          best = {
+            enablerGateVa: va,
+            enablerGateSize: 2,
+            enablerGateJumpsToAccept: true,
+            enablerGateInsn: `${mnem} 0x${dst.toString(16)}`,
+            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} jumps into the initializer block — convert to unconditional JMP to always start this stage.`,
+          };
+        }
+      } else if (i + 6 <= span && b0 === 0x0f && bytes[off + i + 1] >= 0x80 && bytes[off + i + 1] <= 0x8f) {
+        const rel32 = dv.getInt32(off + i + 2, true);
+        const dst = va + 6 + rel32;
+        const mnem = JCC_NAMES[bytes[off + i + 1] - 0x80];
+        if (dst > siteVa && dst <= siteVa + 512) {
+          best = {
+            enablerGateVa: va,
+            enablerGateSize: 6,
+            enablerGateJumpsToAccept: false,
+            enablerGateInsn: `${mnem} 0x${dst.toString(16)}`,
+            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} skips past the state writer — NOP it so this stage starts unconditionally.`,
+          };
+        } else if (dst > va && dst <= siteVa) {
+          best = {
+            enablerGateVa: va,
+            enablerGateSize: 6,
+            enablerGateJumpsToAccept: true,
+            enablerGateInsn: `${mnem} 0x${dst.toString(16)}`,
+            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} jumps into the initializer block — convert to unconditional JMP to always start this stage.`,
+          };
+        }
+      }
+    }
+    return best;
+  };
+
+  // Scan all executable sections for instructions writing to checkedVarVa
+  const writers: StartupStateWriter[] = [];
+  const seenWrites = new Set<number>();
+
+  const recordWriter = (writeVa: number, instructionText: string, valueWritten: string, isEnablingWrite: boolean) => {
+    if (writers.length >= 16 || seenWrites.has(writeVa)) return;
+    seenWrites.add(writeVa);
+    const fn = findFunc(writeVa);
+    let gate = findEnablerGateBefore(writeVa, fn.va);
+    // If no conditional gate inside the writer's own function, check direct `E8` callers of `fn.va`
+    if (gate.enablerGateVa === undefined && fn.va !== writeVa) {
+      for (const csec of sections) {
+        if (!csec.executable || csec.rawSize < 5 || csec.rawOffset >= bytes.length) continue;
+        const climit = Math.min(csec.rawSize, bytes.length - csec.rawOffset, 2 * 1024 * 1024);
+        for (let k = 0; k + 5 <= climit; k++) {
+          if (bytes[csec.rawOffset + k] !== 0xe8) continue;
+          const callVa = csec.virtualAddress + k;
+          const dst = callVa + 5 + dv.getInt32(csec.rawOffset + k + 1, true);
+          if (dst === fn.va) {
+            const callerFn = findFunc(callVa);
+            const callerGate = findEnablerGateBefore(callVa, callerFn.va);
+            if (callerGate.enablerGateVa !== undefined) {
+              gate = {
+                ...callerGate,
+                enablerSummary: `Caller ${callerFn.name} guards call to ${fn.name} via ${callerGate.enablerGateInsn} @ 0x${callerGate.enablerGateVa.toString(16)}.`,
+              };
+              break;
+            }
+          }
+        }
+        if (gate.enablerGateVa !== undefined) break;
+      }
+    }
+    writers.push({
+      writeVa,
+      functionVa: fn.va,
+      functionName: fn.name,
+      instructionText,
+      valueWritten,
+      isEnablingWrite,
+      ...gate,
+    });
+  };
+
+  for (const sec of sections) {
+    if (!sec.executable || sec.rawSize < 6 || sec.rawOffset >= bytes.length) continue;
+    const limit = Math.min(sec.rawSize, bytes.length - sec.rawOffset, 2 * 1024 * 1024);
+    for (let i = 0; i + 6 <= limit; i++) {
+      const va = sec.virtualAddress + i;
+      const b0 = bytes[sec.rawOffset + i];
+      const b1 = bytes[sec.rawOffset + i + 1];
+      const b2 = i + 2 < limit ? bytes[sec.rawOffset + i + 2] : 0;
+
+      // c6 05 disp32 imm8 : mov byte ptr [rip+disp32], imm8
+      if (i + 7 <= limit && b0 === 0xc6 && b1 === 0x05) {
+        const dst = va + 7 + dv.getInt32(sec.rawOffset + i + 2, true);
+        if (dst === checkedVarVa) {
+          const imm = bytes[sec.rawOffset + i + 6];
+          recordWriter(va, `mov byte ptr [0x${dst.toString(16)}], ${imm}`, String(imm), imm !== 0);
+          i += 6;
+          continue;
+        }
+      }
+      // c7 05 disp32 imm32 : mov dword ptr [rip+disp32], imm32
+      if (i + 10 <= limit && b0 === 0xc7 && b1 === 0x05) {
+        const dst = va + 10 + dv.getInt32(sec.rawOffset + i + 2, true);
+        if (dst === checkedVarVa) {
+          const imm = dv.getUint32(sec.rawOffset + i + 6, true);
+          recordWriter(va, `mov dword ptr [0x${dst.toString(16)}], 0x${imm.toString(16)}`, `0x${imm.toString(16)}`, imm !== 0);
+          i += 9;
+          continue;
+        }
+      }
+      // 48 c7 05 disp32 imm32
+      if (i + 11 <= limit && b0 === 0x48 && b1 === 0xc7 && b2 === 0x05) {
+        const dst = va + 11 + dv.getInt32(sec.rawOffset + i + 3, true);
+        if (dst === checkedVarVa) {
+          const imm = dv.getUint32(sec.rawOffset + i + 7, true);
+          recordWriter(va, `mov qword ptr [0x${dst.toString(16)}], 0x${imm.toString(16)}`, `0x${imm.toString(16)}`, imm !== 0);
+          i += 10;
+          continue;
+        }
+      }
+      // 88/89 modrm disp32 : mov [rip+disp32], reg
+      if ((b0 === 0x88 || b0 === 0x89) && (b1 & 0xc7) === 0x05) {
+        const dst = va + 6 + dv.getInt32(sec.rawOffset + i + 2, true);
+        if (dst === checkedVarVa) {
+          recordWriter(va, `mov ${b0 === 0x88 ? 'byte' : 'dword'} ptr [0x${dst.toString(16)}], reg`, 'register', true);
+          i += 5;
+          continue;
+        }
+      }
+      // 48/4c 89 modrm disp32
+      if (i + 7 <= limit && (b0 === 0x48 || b0 === 0x4c) && b1 === 0x89 && (b2 & 0xc7) === 0x05) {
+        const dst = va + 7 + dv.getInt32(sec.rawOffset + i + 3, true);
+        if (dst === checkedVarVa) {
+          recordWriter(va, `mov qword ptr [0x${dst.toString(16)}], reg64`, 'register', true);
+          i += 6;
+          continue;
+        }
+      }
+      // fe/ff 05 disp32 : inc [rip+disp32]
+      if ((b0 === 0xfe || b0 === 0xff) && b1 === 0x05) {
+        const dst = va + 6 + dv.getInt32(sec.rawOffset + i + 2, true);
+        if (dst === checkedVarVa) {
+          recordWriter(va, `inc [0x${dst.toString(16)}]`, '+1', true);
+          i += 5;
+          continue;
+        }
+      }
+      // 80 0d disp32 imm8 : or byte ptr [rip+disp32], imm8
+      if (i + 7 <= limit && b0 === 0x80 && b1 === 0x0d) {
+        const dst = va + 7 + dv.getInt32(sec.rawOffset + i + 2, true);
+        if (dst === checkedVarVa) {
+          const imm = bytes[sec.rawOffset + i + 6];
+          recordWriter(va, `or byte ptr [0x${dst.toString(16)}], 0x${imm.toString(16)}`, `0x${imm.toString(16)}`, imm !== 0);
+          i += 6;
+          continue;
+        }
+      }
+      // 0f 95/94 05 disp32 : setne/sete byte ptr [rip+disp32]
+      if (i + 7 <= limit && b0 === 0x0f && (b1 === 0x95 || b1 === 0x94) && b2 === 0x05) {
+        const dst = va + 7 + dv.getInt32(sec.rawOffset + i + 3, true);
+        if (dst === checkedVarVa) {
+          recordWriter(va, `${b1 === 0x95 ? 'setne' : 'sete'} byte ptr [0x${dst.toString(16)}]`, 'bool', true);
+          i += 6;
+          continue;
+        }
+      }
+    }
+  }
+
+  writers.sort((a, b) => {
+    if (a.isEnablingWrite !== b.isEnablingWrite) return a.isEnablingWrite ? -1 : 1;
+    const aHas = a.enablerGateVa !== undefined ? 1 : 0;
+    const bHas = b.enablerGateVa !== undefined ? 1 : 0;
+    if (aHas !== bHas) return bHas - aHas;
+    return a.writeVa - b.writeVa;
+  });
+
+  const checkedVarLabel = `g_state_${checkedVarVa.toString(16)}`;
+  const whyNaivePatchFails =
+    `Flipping the downstream error branch at ${errorCheckVa ? `0x${errorCheckVa.toString(16)}` : 'this check'}` +
+    (errorString ? ` ("${errorString}")` : '') +
+    ` only hides the error message without initializing state flag 0x${checkedVarVa.toString(16)}. ` +
+    `To actually start the missing algorithm, execution must reach an upstream writer that sets 0x${checkedVarVa.toString(16)}.`;
+
+  const stepByStepGuide: string[] = [
+    `Downstream check tests state flag 0x${checkedVarVa.toString(16)} (${checkedVarLabel})${errorCheckVa ? ` at 0x${errorCheckVa.toString(16)}` : ''}.`,
+  ];
+  if (writers.length > 0) {
+    const primary = writers[0];
+    stepByStepGuide.push(
+      `Upstream producer ${primary.functionName} writes \`${primary.instructionText}\` at 0x${primary.writeVa.toString(16)}.`
+    );
+    if (primary.enablerGateVa !== undefined) {
+      stepByStepGuide.push(
+        `That writer only runs if upstream gate \`${primary.enablerGateInsn}\` at 0x${primary.enablerGateVa.toString(16)} passes — jump there or click Auto-Bypass Enabler Gate.`
+      );
+    } else {
+      stepByStepGuide.push(
+        `Jump to 0x${primary.writeVa.toString(16)} and inspect callers of ${primary.functionName} to see why it did not execute.`
+      );
+    }
+  } else {
+    stepByStepGuide.push(
+      `No direct static write to 0x${checkedVarVa.toString(16)} was found in executable sections (it may be written indirectly via pointer or unpacked dynamically).`
+    );
+  }
+
+  return {
+    checkedVarVa,
+    checkedVarLabel,
+    errorCheckVa: errorCheckVa ?? 0,
+    errorString,
+    whyNaivePatchFails,
+    writers,
+    stepByStepGuide,
+  };
 }
 
 /**
@@ -1471,35 +1987,208 @@ export function parseBinaryBuffer(
 
   const strings = extractPrioritizedStrings(bytes, sections);
 
-  // Heuristic semantic function naming from referenced strings/imports (explicitly marked guessed = true)
+  // Heuristic semantic function naming from machine-code shapes, constants, imports, and strings
   const functions = Array.from(fnMap.values()).sort((a, b) => a.va - b.va);
+  const importByIat = new Map<number, BinaryImport>();
+  for (const imp of imports) importByIat.set(imp.iatVa, imp);
+  const stringByVa = new Map<number, ExtractedString>();
+  for (const s of strings) stringByVa.set(s.va, s);
+  const fnByVa = new Map<number, BinaryFunction>();
+  for (const fn of functions) fnByVa.set(fn.va, fn);
+  const usedNames = new Set<string>(functions.filter((f) => !f.name.startsWith('sub_')).map((f) => f.name.toLowerCase()));
+  const assignGuessedName = (fn: BinaryFunction, baseName: string, reason: string) => {
+    let candidate = baseName;
+    let suffix = 1;
+    while (usedNames.has(candidate.toLowerCase())) {
+      candidate = `${baseName}_${suffix++}`;
+    }
+    usedNames.add(candidate.toLowerCase());
+    fn.name = candidate;
+    fn.guessed = true;
+    fn.guessReason = reason;
+  };
+
+  // Pass 1: sizes + local body shape / algorithmic constants / RIP-relative string & import refs
+  const singleCalleeTargets = new Map<number, { targetVa: number; isTail: boolean }>();
   for (let i = 0; i < functions.length; i++) {
     const fn = functions[i];
     if (i + 1 < functions.length) {
       const gap = functions[i + 1].va - fn.va;
       if (gap > 0 && gap <= 4096) fn.size = gap;
     }
-    if (fn.name.startsWith('sub_') && functions.length <= 256) {
-      const fnOff = vaToFileOffset(sections, fn.va);
-      if (fnOff >= 0 && fnOff + 16 <= bytes.length) {
-        const scannedChecks = scanFunctionForLengthAndHashChecks(bytes, sections, fn);
-        const hasGetLocalTimeHint = strings.some((s) => /^\d{4}-\d{2}-\d{2}$/.test(s.value)) && i === 1;
-        const hasAuditHint = strings.some((s) => s.value.includes('Session authorized')) && i === 2;
-        if (scannedChecks?.hashAlgorithm) {
-          fn.name = 'verify_token_hash_and_len';
-          fn.guessed = true;
-          fn.guessReason = `Heuristic: contains ${PrerequisiteHashAlgorithmLabel(scannedChecks.hashAlgorithm)} loop and length guard`;
-        } else if (hasGetLocalTimeHint) {
-          fn.name = 'verify_session_gate';
-          fn.guessed = true;
-          fn.guessReason = 'Heuristic: references ISO-8601 date & GetLocalTime gate';
-        } else if (hasAuditHint) {
-          fn.name = 'audit_session_grant';
-          fn.guessed = true;
-          fn.guessReason = 'Heuristic: leaf function loading authorization grant string';
-        }
+    if (fn.va === entryPointVa || fn.origin === 'entry' || !fn.name.startsWith('sub_') || functions.length > 512) continue;
+    const fnOff = vaToFileOffset(sections, fn.va);
+    if (fnOff < 0 || fnOff >= bytes.length) continue;
+    const scanLen = Math.min(fn.size > 0 ? fn.size : 96, 384, bytes.length - fnOff);
+    if (scanLen < 1) continue;
+
+    // 1) Trivial stubs (nullsub / ret_zero / ret_one)
+    if (bytes[fnOff] === 0xc3) {
+      assignGuessedName(fn, 'nullsub', 'Heuristic: immediate RET stub');
+      continue;
+    }
+    if (
+      scanLen >= 3 &&
+      ((bytes[fnOff] === 0x31 && bytes[fnOff + 1] === 0xc0 && bytes[fnOff + 2] === 0xc3) ||
+        (bytes[fnOff] === 0x33 && bytes[fnOff + 1] === 0xc0 && bytes[fnOff + 2] === 0xc3) ||
+        (scanLen >= 6 &&
+          bytes[fnOff] === 0xb8 &&
+          bytes[fnOff + 1] === 0 &&
+          bytes[fnOff + 2] === 0 &&
+          bytes[fnOff + 3] === 0 &&
+          bytes[fnOff + 4] === 0 &&
+          bytes[fnOff + 5] === 0xc3))
+    ) {
+      assignGuessedName(fn, 'ret_zero', 'Heuristic: sets EAX=0 and returns immediately');
+      continue;
+    }
+    if (
+      scanLen >= 6 &&
+      bytes[fnOff] === 0xb8 &&
+      bytes[fnOff + 1] === 1 &&
+      bytes[fnOff + 2] === 0 &&
+      bytes[fnOff + 3] === 0 &&
+      bytes[fnOff + 4] === 0 &&
+      bytes[fnOff + 5] === 0xc3
+    ) {
+      assignGuessedName(fn, 'ret_one', 'Heuristic: sets EAX=1 and returns immediately');
+      continue;
+    }
+
+    // 2) Import thunk (`ff 25 rel32`)
+    if (scanLen >= 6 && bytes[fnOff] === 0xff && bytes[fnOff + 1] === 0x25) {
+      const disp = dv.getInt32(fnOff + 2, true);
+      const targetSlot = fn.va + 6 + disp;
+      const imp = importByIat.get(targetSlot);
+      if (imp) {
+        assignGuessedName(fn, `j_${imp.name}`, `Heuristic: import tail-jump thunk to ${imp.module}!${imp.name}`);
+        continue;
       }
     }
+
+    // 3) Collect RIP-relative string refs, IAT calls, and direct internal call/jmp targets
+    const refStrings: string[] = [];
+    const calledImports: string[] = [];
+    let internalCallCount = 0;
+    let lastInternalTarget = 0;
+    let lastInternalTail = false;
+    let sawGlobalFlagWrite = false;
+    let sawGlobalFlagRead = false;
+    for (let k = 0; k + 6 <= scanLen; k++) {
+      const b0 = bytes[fnOff + k];
+      const b1 = bytes[fnOff + k + 1];
+      const b2 = bytes[fnOff + k + 2];
+      // LEA reg, [rip+disp32] (`48/4c 8d modrm disp32` where mod=00, rm=101)
+      if ((b0 === 0x48 || b0 === 0x4c) && b1 === 0x8d && (b2 & 0xc7) === 0x05 && k + 7 <= scanLen) {
+        const disp = dv.getInt32(fnOff + k + 3, true);
+        const targetVa = fn.va + k + 7 + disp;
+        const hitStr = stringByVa.get(targetVa);
+        if (hitStr) refStrings.push(hitStr.value);
+      }
+      // CALL [rip+disp32] (`ff 15 disp32`)
+      if (b0 === 0xff && b1 === 0x15) {
+        const disp = dv.getInt32(fnOff + k + 2, true);
+        const imp = importByIat.get(fn.va + k + 6 + disp);
+        if (imp) calledImports.push(imp.name);
+      }
+      // Direct CALL rel32 (`e8`) or tail JMP rel32 (`e9`)
+      if ((b0 === 0xe8 || b0 === 0xe9) && k + 5 <= scanLen) {
+        const rel = dv.getInt32(fnOff + k + 1, true);
+        const targetVa = fn.va + k + 5 + rel;
+        if (targetVa !== fn.va && fnByVa.has(targetVa)) {
+          internalCallCount++;
+          lastInternalTarget = targetVa;
+          lastInternalTail = b0 === 0xe9;
+        }
+      }
+      // MOV byte/dword ptr [rip+disp32], imm (`c6 05` / `c7 05`)
+      if ((b0 === 0xc6 || b0 === 0xc7) && b1 === 0x05) {
+        sawGlobalFlagWrite = true;
+      }
+      // CMP byte/dword ptr [rip+disp32], imm (`80 3d` / `83 3d`)
+      if ((b0 === 0x80 || b0 === 0x83) && b1 === 0x3d) {
+        sawGlobalFlagRead = true;
+      }
+    }
+
+    const scannedChecks = scanFunctionForLengthAndHashChecks(bytes, sections, fn);
+    const hasGetLocalTimeCall = calledImports.some((n) => n.toLowerCase().includes('getlocaltime'));
+    const hasGetLocalTimeHint =
+      hasGetLocalTimeCall || (strings.some((s) => /^\d{4}-\d{2}-\d{2}$/.test(s.value)) && i === 1);
+    const hasAuditHint =
+      refStrings.some((s) => /session authorized/i.test(s)) ||
+      (strings.some((s) => s.value.includes('Session authorized')) && i === 2);
+
+    if (
+      refStrings.some((s) => /hasn'?t started|has not started|not started|not initialized/i.test(s)) &&
+      sawGlobalFlagRead
+    ) {
+      assignGuessedName(
+        fn,
+        'submit_hash_stage_check',
+        'Heuristic: checks global initialization flag before hash submission and emits stage-not-started error'
+      );
+    } else if (
+      sawGlobalFlagWrite &&
+      (refStrings.some((s) => /hash|username|stage|init/i.test(s)) ||
+        scannedChecks?.hashAlgorithm ||
+        internalCallCount > 0)
+    ) {
+      assignGuessedName(
+        fn,
+        'init_username_hasher_stage',
+        'Heuristic: validates stage input and writes global state flag to start hashing algorithm'
+      );
+    } else if (scannedChecks?.hashAlgorithm) {
+      const algo = scannedChecks.hashAlgorithm;
+      assignGuessedName(
+        fn,
+        algo === 'fnv1a32' && scannedChecks.minLength
+          ? 'verify_token_hash_and_len'
+          : `${algo}_hash_candidate`,
+        `Heuristic: contains ${PrerequisiteHashAlgorithmLabel(algo)} constants${scannedChecks.minLength ? ' and length guard' : ''}`
+      );
+    } else if (hasGetLocalTimeHint) {
+      assignGuessedName(
+        fn,
+        'verify_session_gate',
+        'Heuristic: references ISO-8601 date & GetLocalTime gate'
+      );
+    } else if (hasAuditHint) {
+      assignGuessedName(
+        fn,
+        'audit_session_grant',
+        'Heuristic: leaf function loading authorization grant string'
+      );
+    } else if (calledImports.length > 0) {
+      const primary = calledImports[0].toLowerCase();
+      if (primary.includes('createfile') || primary.includes('readfile')) {
+        assignGuessedName(fn, 'read_config_file', `Heuristic: calls ${calledImports.join(', ')}`);
+      } else if (primary.includes('messagebox')) {
+        assignGuessedName(fn, 'show_status_dialog', `Heuristic: calls ${calledImports.join(', ')}`);
+      } else if (primary.includes('isdebuggerpresent')) {
+        assignGuessedName(fn, 'check_debugger', `Heuristic: calls ${calledImports.join(', ')}`);
+      } else if (primary.includes('exitprocess')) {
+        assignGuessedName(fn, 'exit_process_wrapper', `Heuristic: calls ${calledImports.join(', ')}`);
+      } else if (calledImports.length === 1 && scanLen <= 48) {
+        const snake = calledImports[0].replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+        assignGuessedName(fn, `${snake}_wrapper`, `Heuristic: compact wrapper around ${calledImports[0]}`);
+      }
+    } else if (internalCallCount === 1 && lastInternalTarget !== 0 && scanLen <= 48) {
+      singleCalleeTargets.set(fn.va, { targetVa: lastInternalTarget, isTail: lastInternalTail });
+    }
+  }
+
+  // Pass 2: propagate resolved names into compact single-callee wrappers/thunks
+  for (const [fnVa, link] of singleCalleeTargets.entries()) {
+    const fn = fnByVa.get(fnVa);
+    const callee = fnByVa.get(link.targetVa);
+    if (!fn || !callee || !fn.name.startsWith('sub_') || callee.name.startsWith('sub_')) continue;
+    assignGuessedName(
+      fn,
+      link.isTail ? `j_${callee.name}` : `${callee.name}_wrapper_candidate`,
+      `Heuristic: compact ${link.isTail ? 'tail-jump' : 'wrapper'} calling ${callee.name}`
+    );
   }
 
   const packer = detectPacker(bytes, sections, entryPointVa);

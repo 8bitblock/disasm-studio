@@ -1505,6 +1505,97 @@ StartupRequirementsReport AnalyzeStartupRequirements(
             for (const auto& a : dbgApis) r.evidence.push_back("Import: " + a);
             report.requirements.push_back(std::move(r));
         }
+
+        // Backward State-Gate / Uninitialized Stage discovery:
+        // Detect strings indicating a prerequisite stage has not started/initialized
+        // (e.g. "hashing algorithm hasn't started"), trace backward to the checked
+        // global state flag, locate every upstream writer/producer and its controlling
+        // enabler branch gate.
+        size_t stateGatesAdded = 0;
+        for (const auto& s : strings) {
+            if (stateGatesAdded >= 4) break;
+            const std::string ls = toLower(s.text);
+            if (!containsAny(ls, {
+                    "hasn't started", "has not started", "not started",
+                    "not initialized", "uninitialized", "algorithm has not",
+                    "hasher not", "stage not", "complete username",
+                    "must run", "login first", "start first", "not ready" })) {
+                continue;
+            }
+            StartupDependencyTrace trace = TracePrerequisiteStateDependency(
+                binary, decoder, s.address, functions, strings, s.text);
+            if (!trace.valid) continue;
+
+            StartupRequirement r;
+            r.id = "state_gate_" + std::to_string(stateGatesAdded);
+            r.kind = StartupReqKind::StateGate;
+            r.title = "Prerequisite Stage / State Initialization Gate";
+            r.checkCategoryLabel = "State / Init Gate";
+            r.dependencyTrace = trace;
+            r.hasCheckVA = trace.hasErrorCheckVA;
+            r.checkVA = trace.hasErrorCheckVA ? trace.errorCheckVA : s.address;
+            r.whatItChecks = "Checks whether an earlier stage initialized state flag " +
+                (trace.hasCheckedVarVA ? hexVa(trace.checkedVarVA) : std::string("(global state)")) +
+                " before allowing this step; otherwise shows \"" + s.text + "\".";
+            r.plainSummary = trace.whyNaivePatchFails.empty() ? r.whatItChecks : trace.whyNaivePatchFails;
+            r.plainRuleSteps = trace.stepByStepGuide;
+            r.onPassOutcome = "Upstream stage initialized state; downstream algorithm executes normally.";
+            r.onFailOutcome = "Fails with \"" + s.text + "\" (patching only this error jump skips the message without starting the algorithm).";
+            r.expectedFormat = trace.hasCheckedVarVA
+                ? ("State flag " + hexVa(trace.checkedVarVA) + " != 0")
+                : "Upstream stage initialized";
+            r.confidence = trace.writers.empty() ? 0.70f : 0.90f;
+            r.proven = !trace.writers.empty() && trace.hasCheckedVarVA;
+            r.evidence.push_back("Error String: \"" + s.text + "\" @ " + hexVa(s.address));
+            if (trace.hasCheckedVarVA)
+                r.evidence.push_back("Checked State Variable: " + hexVa(trace.checkedVarVA));
+
+            // Wire the first enabling writer's upstream enabler gate as the actionable bypass target!
+            for (const auto& w : trace.writers) {
+                r.evidence.push_back("State Writer @ " + hexVa(w.writeVA) + " (" + w.functionName + "): " + w.instructionText);
+                if (w.isEnablingWrite && w.hasEnablerGate && !r.hasGateVA) {
+                    r.hasGateVA = true;
+                    r.gateVA = w.enablerGateVA;
+                    r.gateJumpsToAccept = w.enablerGateJumpsToAccept;
+                    r.gateMode = StartupGateMode::Enforced;
+                    // Inspect pristine vs current bytes at enablerGateVA to detect active bypass patches.
+                    size_t curAvail = 0, origAvail = 0;
+                    const uint8_t* curPtr = binary.ptrFromVA(r.gateVA, curAvail);
+                    const uint8_t* origPtr = ptrAtVa(binary, pristineBytes, r.gateVA, origAvail);
+                    const uint32_t gLen = w.enablerGateSize ? w.enablerGateSize : 2u;
+                    if (curPtr && origPtr && curAvail >= gLen && origAvail >= gLen) {
+                        if (std::memcmp(curPtr, origPtr, gLen) != 0) {
+                            const bool allNop = std::all_of(curPtr, curPtr + gLen, [](uint8_t b) { return b == 0x90u; });
+                            const bool uncondJmp = (curPtr[0] == 0xEBu || curPtr[0] == 0xE9u);
+                            if ((!r.gateJumpsToAccept && allNop) || (r.gateJumpsToAccept && uncondJmp))
+                                r.gateMode = StartupGateMode::BypassedByPatch;
+                            else
+                                r.gateMode = StartupGateMode::ModifiedByPatch;
+                        }
+                    }
+                    r.bypassSuggestions.push_back({
+                        StartupPatchStrategy::SmartBypassGate,
+                        "Auto-Bypass Upstream Enabler Gate",
+                        "Patches upstream branch at " + hexVa(w.enablerGateVA) + " (" + w.enablerGateInsn +
+                            ") so the initializer at " + hexVa(w.writeVA) + " executes and sets " +
+                            hexVa(trace.checkedVarVA) + ".",
+                        w.enablerGateVA
+                    });
+                    StartupGateSummary gs;
+                    gs.gateVA = r.gateVA;
+                    gs.name = "Upstream Enabler Gate -> " + w.functionName;
+                    gs.mode = r.gateMode;
+                    gs.originalInsn = w.enablerGateInsn;
+                    gs.currentInsn = r.gateMode == StartupGateMode::BypassedByPatch
+                        ? (r.gateJumpsToAccept ? "jmp (bypassed)" : "nop (bypassed)")
+                        : w.enablerGateInsn;
+                    gs.plainImpact = "Controls whether upstream writer at " + hexVa(w.writeVA) + " initializes " + hexVa(trace.checkedVarVA) + ".";
+                    report.gates.push_back(std::move(gs));
+                }
+            }
+            report.requirements.push_back(std::move(r));
+            ++stateGatesAdded;
+        }
     }
 
     size_t bypassed = 0;
@@ -1955,6 +2046,529 @@ PlainFunctionGuide BuildPlainFunctionGuide(
             guide.jobSummary = "Executable routine at " + hexVa(functionVA) + ".";
     }
     return guide;
+}
+
+StartupDependencyTrace TracePrerequisiteStateDependency(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    uint64_t targetVA,
+    std::span<const StartupFunctionSpan> functions,
+    std::span<const StartupStringRef> strings,
+    std::string_view errorHint) {
+
+    StartupDependencyTrace trace;
+    if (!binary.loaded() || targetVA == 0) return trace;
+
+    const auto& bytes = binary.bytes();
+    const bool is64 = binary.is64Bit();
+    const uint64_t imgBase = binary.imageBase();
+
+    auto isVaInExecSection = [&](uint64_t va) -> bool {
+        uint64_t off = 0;
+        if (!binary.vaToOffset(va, off)) return false;
+        for (const auto& sec : binary.sections()) {
+            if (off >= sec.rawOffset && off < sec.rawOffset + sec.rawSize)
+                return sec.executable;
+        }
+        return false;
+    };
+
+    auto isVaInDataSection = [&](uint64_t va) -> bool {
+        if (va < imgBase) return false;
+        const uint64_t rva = va - imgBase;
+        for (const auto& sec : binary.sections()) {
+            const uint64_t vEnd = sec.virtualAddress + std::max<uint64_t>(sec.virtualSize, sec.rawSize);
+            if (rva >= sec.virtualAddress && rva < vEnd)
+                return !sec.executable;
+        }
+        return false;
+    };
+
+    auto findFuncName = [&](uint64_t va, uint64_t& funcStartOut) -> std::string {
+        for (const auto& f : functions) {
+            const uint64_t end = f.address + (f.size ? f.size : 256u);
+            if (va >= f.address && va < end) {
+                funcStartOut = f.address;
+                return f.name.empty() ? ("sub_" + hexVa(f.address).substr(2)) : f.name;
+            }
+        }
+        funcStartOut = va;
+        return "sub_" + hexVa(va).substr(2);
+    };
+
+    auto lookupStringAt = [&](uint64_t va) -> std::string {
+        for (const auto& s : strings) {
+            if (s.address == va) return s.text;
+        }
+        size_t avail = 0;
+        const uint8_t* p = binary.ptrFromVA(va, avail);
+        if (!p || avail < 4) return {};
+        std::string out;
+        for (size_t i = 0; i < avail && i < 120; ++i) {
+            if (p[i] == 0) break;
+            if (p[i] >= 0x20 && p[i] < 0x7F) out.push_back(static_cast<char>(p[i]));
+            else if (p[i] == '\t' || p[i] == '\r' || p[i] == '\n') out.push_back(' ');
+            else return {};
+        }
+        return out.size() >= 4 ? out : std::string{};
+    };
+
+    auto jccNameFromCode = [](uint8_t cc) -> const char* {
+        static constexpr const char* kCc[16] = {
+            "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja",
+            "js", "jns", "jp", "jnp", "jl", "jge", "jle", "jg"
+        };
+        return kCc[cc & 0x0Fu];
+    };
+
+    auto readI32 = [](const uint8_t* p) -> int32_t {
+        int32_t v = 0;
+        std::memcpy(&v, p, 4);
+        return v;
+    };
+    auto readU32 = [](const uint8_t* p) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, p, 4);
+        return v;
+    };
+
+    // Helper: inspect a single code window [winStart, winEnd) for a RIP-relative or abs32 data read/cmp/test.
+    auto findCheckedVarInWindow = [&](uint64_t winStartVA, size_t winLen, uint64_t ignoreDataVA,
+                                      uint64_t& outVarVA, uint64_t& outBranchVA) -> bool {
+        outVarVA = 0;
+        outBranchVA = 0;
+        size_t avail = 0;
+        const uint8_t* p = binary.ptrFromVA(winStartVA, avail);
+        if (!p || avail < 4) return false;
+        const size_t limit = std::min(avail, winLen);
+
+        // First try decoded instructions if decoder is present.
+        if (decoder) {
+            const auto insns = decoder->disassemble(p, limit, winStartVA, 64);
+            for (const auto& ins : insns) {
+                if (isConditionalBranchInsn(ins)) outBranchVA = ins.address;
+                const std::string m = toLower(ins.mnemonic);
+                if (m == "cmp" || m == "test" || m == "mov" || m == "movzx" || m == "movsx") {
+                    for (const auto& op : ins.typedOperands) {
+                        if (op.kind == OperandKind::Memory && !OperandWrites(op.access)) {
+                            uint64_t memVa = 0;
+                            if (toLower(op.baseRegister) == "rip") {
+                                memVa = static_cast<uint64_t>(static_cast<int64_t>(ins.address + ins.length) + op.displacement);
+                            } else if (op.baseRegister.empty() && op.displacement > 0) {
+                                memVa = static_cast<uint64_t>(op.displacement);
+                            }
+                            if (memVa && memVa != ignoreDataVA && isVaInDataSection(memVa)) {
+                                outVarVA = memVa;
+                            }
+                        }
+                    }
+                }
+            }
+            if (outVarVA != 0) return true;
+        }
+
+        // Raw x64 / x86 fallback pattern scan (works even when decoder == nullptr).
+        for (size_t i = 0; i < limit; ++i) {
+            const uint64_t va = winStartVA + i;
+            if (is64) {
+                // 80 3D disp32 imm8 : cmp byte ptr [rip+disp32], imm8 (7 bytes)
+                // 83 3D disp32 imm8 : cmp dword ptr [rip+disp32], imm8 (7 bytes)
+                // F6 05 disp32 imm8 : test byte ptr [rip+disp32], imm8 (7 bytes)
+                if (i + 7 <= limit &&
+                    ((p[i] == 0x80u && p[i + 1] == 0x3Du) ||
+                     (p[i] == 0x83u && p[i + 1] == 0x3Du) ||
+                     (p[i] == 0xF6u && p[i + 1] == 0x05u))) {
+                    const uint64_t memVa = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 2));
+                    if (memVa != ignoreDataVA && isVaInDataSection(memVa)) outVarVA = memVa;
+                }
+                // 81 3D disp32 imm32 : cmp dword ptr [rip+disp32], imm32 (10 bytes)
+                if (i + 10 <= limit && p[i] == 0x81u && p[i + 1] == 0x3Du) {
+                    const uint64_t memVa = static_cast<uint64_t>(static_cast<int64_t>(va + 10) + readI32(p + i + 2));
+                    if (memVa != ignoreDataVA && isVaInDataSection(memVa)) outVarVA = memVa;
+                }
+                // 0F B6 05/0D/15/1D/25/2D/35/3D disp32 : movzx reg, byte ptr [rip+disp32] (7 bytes)
+                if (i + 7 <= limit && p[i] == 0x0Fu && p[i + 1] == 0xB6u && (p[i + 2] & 0xC7u) == 0x05u) {
+                    const uint64_t memVa = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 3));
+                    if (memVa != ignoreDataVA && isVaInDataSection(memVa)) outVarVA = memVa;
+                }
+                // 8A/8B (mod=00, rm=101) disp32 : mov reg, byte/dword ptr [rip+disp32] (6 bytes)
+                if (i + 6 <= limit && (p[i] == 0x8Au || p[i] == 0x8Bu) && (p[i + 1] & 0xC7u) == 0x05u) {
+                    const uint64_t memVa = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + i + 2));
+                    if (memVa != ignoreDataVA && isVaInDataSection(memVa)) outVarVA = memVa;
+                }
+                // 48/4C 8B (mod=00, rm=101) disp32 : mov reg64, qword ptr [rip+disp32] (7 bytes)
+                if (i + 7 <= limit && (p[i] == 0x48u || p[i] == 0x4Cu) && p[i + 1] == 0x8Bu && (p[i + 2] & 0xC7u) == 0x05u) {
+                    const uint64_t memVa = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 3));
+                    if (memVa != ignoreDataVA && isVaInDataSection(memVa)) outVarVA = memVa;
+                }
+            } else {
+                // x86 abs32: 80/83 3D imm32 imm8 or 8A/8B 05 imm32 or A0/A1 imm32
+                if (i + 7 <= limit && ((p[i] == 0x80u || p[i] == 0x83u) && p[i + 1] == 0x3Du)) {
+                    const uint64_t memVa = readU32(p + i + 2);
+                    if (memVa != ignoreDataVA && isVaInDataSection(memVa)) outVarVA = memVa;
+                }
+                if (i + 6 <= limit && (p[i] == 0x8Au || p[i] == 0x8Bu) && (p[i + 1] & 0xC7u) == 0x05u) {
+                    const uint64_t memVa = readU32(p + i + 2);
+                    if (memVa != ignoreDataVA && isVaInDataSection(memVa)) outVarVA = memVa;
+                }
+                if (i + 5 <= limit && (p[i] == 0xA0u || p[i] == 0xA1u)) {
+                    const uint64_t memVa = readU32(p + i + 1);
+                    if (memVa != ignoreDataVA && isVaInDataSection(memVa)) outVarVA = memVa;
+                }
+            }
+            if (i + 2 <= limit && p[i] >= 0x70u && p[i] <= 0x7Fu) {
+                outBranchVA = va;
+            } else if (i + 6 <= limit && p[i] == 0x0Fu && p[i + 1] >= 0x80u && p[i + 1] <= 0x8Fu) {
+                outBranchVA = va;
+            }
+        }
+        return outVarVA != 0;
+    };
+
+    // Step 1: Identify `checkedVarVA` and `errorCheckVA` from `targetVA`.
+    uint64_t checkedVarVA = 0;
+    uint64_t errorCheckVA = 0;
+    std::string errorStr = std::string(errorHint);
+
+    constexpr size_t kMaxScanBytes = 4u * 1024u * 1024u;
+    if (isVaInDataSection(targetVA)) {
+        if (errorStr.empty()) errorStr = lookupStringAt(targetVA);
+        // Find executable code referencing targetVA (e.g. `lea reg, [rip + str]`).
+        uint64_t refCodeVA = 0;
+        size_t scanned = 0;
+        for (const auto& sec : binary.sections()) {
+            if (!sec.executable || sec.rawSize < 5 || sec.rawOffset >= bytes.size()) continue;
+            const size_t avail = std::min<size_t>(static_cast<size_t>(sec.rawSize),
+                                                  bytes.size() - static_cast<size_t>(sec.rawOffset));
+            const size_t limit = std::min(avail, kMaxScanBytes - std::min(scanned, kMaxScanBytes));
+            const uint8_t* p = bytes.data() + static_cast<size_t>(sec.rawOffset);
+            const uint64_t secBaseVa = imgBase + sec.virtualAddress;
+            for (size_t i = 0; i + 5 <= limit; ++i) {
+                if (is64 && i + 7 <= limit &&
+                    (p[i] == 0x48u || p[i] == 0x4Cu) &&
+                    (p[i + 1] == 0x8Du || p[i + 1] == 0x8Bu) &&
+                    (p[i + 2] & 0xC7u) == 0x05u) {
+                    const uint64_t va = secBaseVa + i;
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 3));
+                    if (dst == targetVA) { refCodeVA = va; break; }
+                } else if (!is64 && i + 5 <= limit && (p[i] == 0x68u || (p[i] >= 0xB8u && p[i] <= 0xBFu))) {
+                    const uint64_t dst = readU32(p + i + 1);
+                    if (dst == targetVA) { refCodeVA = secBaseVa + i; break; }
+                }
+            }
+            if (refCodeVA) break;
+            scanned += limit;
+            if (scanned >= kMaxScanBytes) break;
+        }
+
+        if (refCodeVA) {
+            const uint64_t winStart = refCodeVA > 48 ? (refCodeVA - 48) : refCodeVA;
+            findCheckedVarInWindow(winStart, static_cast<size_t>(refCodeVA - winStart + 16), targetVA,
+                                   checkedVarVA, errorCheckVA);
+            if (!errorCheckVA) errorCheckVA = refCodeVA;
+        }
+        // If targetVA itself is not a readable string (user typed the state flag VA directly),
+        // trace writers directly for targetVA!
+        if (checkedVarVA == 0 && errorStr.empty()) {
+            checkedVarVA = targetVA;
+        }
+    } else if (isVaInExecSection(targetVA)) {
+        errorCheckVA = targetVA;
+        const uint64_t winStart = targetVA > 40 ? (targetVA - 40) : targetVA;
+        findCheckedVarInWindow(winStart, 96, 0, checkedVarVA, errorCheckVA);
+        if (!errorCheckVA) errorCheckVA = targetVA;
+        // Try to pick up any nearby referenced string in [targetVA, targetVA + 48] for context.
+        if (errorStr.empty()) {
+            size_t avail = 0;
+            const uint8_t* p = binary.ptrFromVA(targetVA, avail);
+            const size_t limit = std::min<size_t>(avail, 48);
+            for (size_t i = 0; is64 && i + 7 <= limit; ++i) {
+                if ((p[i] == 0x48u || p[i] == 0x4Cu) && p[i + 1] == 0x8Du && (p[i + 2] & 0xC7u) == 0x05u) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(targetVA + i + 7) + readI32(p + i + 3));
+                    const std::string s = lookupStringAt(dst);
+                    if (!s.empty()) { errorStr = s; break; }
+                }
+            }
+        }
+    }
+
+    if (checkedVarVA == 0) return trace;
+
+    trace.valid = true;
+    trace.checkedVarVA = checkedVarVA;
+    trace.hasCheckedVarVA = true;
+    trace.checkedVarLabel = "g_state_" + hexVa(checkedVarVA).substr(2);
+    trace.errorCheckVA = errorCheckVA;
+    trace.hasErrorCheckVA = (errorCheckVA != 0);
+    trace.errorString = errorStr;
+
+    // Step 2: Scan executable sections for every instruction that WRITES to `checkedVarVA`.
+    auto findEnablerGateBefore = [&](uint64_t siteVA, uint64_t funcStartVA, StartupStateWriter& w) {
+        const uint64_t scanStart = std::max(funcStartVA, siteVA > 64 ? (siteVA - 64) : funcStartVA);
+        if (scanStart >= siteVA) return;
+        size_t avail = 0;
+        const uint8_t* p = binary.ptrFromVA(scanStart, avail);
+        const size_t span = std::min<size_t>(avail, static_cast<size_t>(siteVA - scanStart));
+        if (!p || span < 2) return;
+
+        // Pick the closest conditional jump before `siteVA` whose target skips over `siteVA` or enters it.
+        uint64_t bestGateVA = 0;
+        uint32_t bestGateSize = 0;
+        bool bestJumpsToAccept = false;
+        std::string bestInsn;
+
+        for (size_t i = 0; i + 2 <= span; ++i) {
+            const uint64_t va = scanStart + i;
+            if (p[i] >= 0x70u && p[i] <= 0x7Fu) {
+                const int8_t rel8 = static_cast<int8_t>(p[i + 1]);
+                const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 2) + rel8);
+                if (dst > siteVA && dst <= siteVA + 128) {
+                    bestGateVA = va;
+                    bestGateSize = 2;
+                    bestJumpsToAccept = false;
+                    bestInsn = std::string(jccNameFromCode(p[i] - 0x70u)) + " " + hexVa(dst);
+                } else if (dst > va && dst <= siteVA) {
+                    bestGateVA = va;
+                    bestGateSize = 2;
+                    bestJumpsToAccept = true;
+                    bestInsn = std::string(jccNameFromCode(p[i] - 0x70u)) + " " + hexVa(dst);
+                }
+            } else if (i + 6 <= span && p[i] == 0x0Fu && p[i + 1] >= 0x80u && p[i + 1] <= 0x8Fu) {
+                const int32_t rel32 = readI32(p + i + 2);
+                const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + rel32);
+                if (dst > siteVA && dst <= siteVA + 512) {
+                    bestGateVA = va;
+                    bestGateSize = 6;
+                    bestJumpsToAccept = false;
+                    bestInsn = std::string(jccNameFromCode(p[i + 1] - 0x80u)) + " " + hexVa(dst);
+                } else if (dst > va && dst <= siteVA) {
+                    bestGateVA = va;
+                    bestGateSize = 6;
+                    bestJumpsToAccept = true;
+                    bestInsn = std::string(jccNameFromCode(p[i + 1] - 0x80u)) + " " + hexVa(dst);
+                }
+            }
+        }
+        if (bestGateVA) {
+            w.hasEnablerGate = true;
+            w.enablerGateVA = bestGateVA;
+            w.enablerGateSize = bestGateSize;
+            w.enablerGateJumpsToAccept = bestJumpsToAccept;
+            w.enablerGateInsn = bestInsn;
+            w.enablerSummary = bestJumpsToAccept
+                ? ("Upstream branch " + bestInsn + " @ " + hexVa(bestGateVA) + " jumps into the initializer block — convert to unconditional JMP to always start this stage.")
+                : ("Upstream branch " + bestInsn + " @ " + hexVa(bestGateVA) + " skips past the state writer — NOP it so this stage initializes unconditionally.");
+        }
+    };
+
+    std::unordered_set<uint64_t> seenWriteVas;
+    size_t scanned = 0;
+    for (const auto& sec : binary.sections()) {
+        if (!sec.executable || sec.rawSize < 5 || sec.rawOffset >= bytes.size()) continue;
+        const size_t avail = std::min<size_t>(static_cast<size_t>(sec.rawSize),
+                                              bytes.size() - static_cast<size_t>(sec.rawOffset));
+        const size_t limit = std::min(avail, kMaxScanBytes - std::min(scanned, kMaxScanBytes));
+        const uint8_t* p = bytes.data() + static_cast<size_t>(sec.rawOffset);
+        const uint64_t secBaseVa = imgBase + sec.virtualAddress;
+
+        auto recordWriter = [&](uint64_t writeVA, std::string insnText, std::string valText, bool enabling) {
+            if (trace.writers.size() >= 16u || !seenWriteVas.insert(writeVA).second) return;
+            StartupStateWriter w;
+            w.writeVA = writeVA;
+            w.functionName = findFuncName(writeVA, w.functionVA);
+            w.instructionText = std::move(insnText);
+            w.valueWritten = std::move(valText);
+            w.isEnablingWrite = enabling;
+            findEnablerGateBefore(writeVA, w.functionVA, w);
+
+            // If no conditional gate inside the writer's own function, check direct `E8 rel32` callers of `w.functionVA`!
+            if (!w.hasEnablerGate && w.functionVA && w.functionVA != writeVA) {
+                for (const auto& csec : binary.sections()) {
+                    if (!csec.executable || csec.rawSize < 5 || csec.rawOffset >= bytes.size()) continue;
+                    const size_t cavail = std::min<size_t>(static_cast<size_t>(csec.rawSize),
+                                                           bytes.size() - static_cast<size_t>(csec.rawOffset));
+                    const uint8_t* cp = bytes.data() + static_cast<size_t>(csec.rawOffset);
+                    const uint64_t cBase = imgBase + csec.virtualAddress;
+                    for (size_t k = 0; k + 5 <= cavail; ++k) {
+                        if (cp[k] != 0xE8u) continue;
+                        const uint64_t callVa = cBase + k;
+                        const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(callVa + 5) + readI32(cp + k + 1));
+                        if (dst == w.functionVA) {
+                            uint64_t callerFn = callVa;
+                            const std::string callerName = findFuncName(callVa, callerFn);
+                            findEnablerGateBefore(callVa, callerFn, w);
+                            if (w.hasEnablerGate) {
+                                w.enablerSummary = "Caller " + callerName + " guards call to " + w.functionName +
+                                                   " via " + w.enablerGateInsn + " @ " + hexVa(w.enablerGateVA) + ".";
+                                break;
+                            }
+                        }
+                    }
+                    if (w.hasEnablerGate) break;
+                }
+            }
+            trace.writers.push_back(std::move(w));
+        };
+
+        for (size_t i = 0; i + 5 <= limit; ++i) {
+            const uint64_t va = secBaseVa + i;
+            if (is64) {
+                // C6 05 disp32 imm8 : mov byte ptr [rip+disp32], imm8 (7 bytes)
+                if (i + 7 <= limit && p[i] == 0xC6u && p[i + 1] == 0x05u) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 2));
+                    if (dst == checkedVarVA) {
+                        const uint8_t imm = p[i + 6];
+                        recordWriter(va,
+                                     "mov byte ptr [" + hexVa(dst) + "], " + std::to_string(imm),
+                                     std::to_string(imm), imm != 0);
+                        i += 6;
+                        continue;
+                    }
+                }
+                // C7 05 disp32 imm32 : mov dword ptr [rip+disp32], imm32 (10 bytes)
+                if (i + 10 <= limit && p[i] == 0xC7u && p[i + 1] == 0x05u) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 10) + readI32(p + i + 2));
+                    if (dst == checkedVarVA) {
+                        const uint32_t imm = readU32(p + i + 6);
+                        recordWriter(va,
+                                     "mov dword ptr [" + hexVa(dst) + "], " + hexVa(imm),
+                                     hexVa(imm), imm != 0);
+                        i += 9;
+                        continue;
+                    }
+                }
+                // 48 C7 05 disp32 imm32 : mov qword ptr [rip+disp32], imm32 (11 bytes)
+                if (i + 11 <= limit && p[i] == 0x48u && p[i + 1] == 0xC7u && p[i + 2] == 0x05u) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 11) + readI32(p + i + 3));
+                    if (dst == checkedVarVA) {
+                        const uint32_t imm = readU32(p + i + 7);
+                        recordWriter(va,
+                                     "mov qword ptr [" + hexVa(dst) + "], " + hexVa(imm),
+                                     hexVa(imm), imm != 0);
+                        i += 10;
+                        continue;
+                    }
+                }
+                // 88 / 89 (mod=00, rm=101) disp32 : mov [rip+disp32], reg (6 bytes)
+                if (i + 6 <= limit && (p[i] == 0x88u || p[i] == 0x89u) && (p[i + 1] & 0xC7u) == 0x05u) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + i + 2));
+                    if (dst == checkedVarVA) {
+                        recordWriter(va,
+                                     std::string(p[i] == 0x88u ? "mov byte ptr [" : "mov dword ptr [") + hexVa(dst) + "], reg",
+                                     "register", true);
+                        i += 5;
+                        continue;
+                    }
+                }
+                // 48/4C 89 (mod=00, rm=101) disp32 : mov qword ptr [rip+disp32], reg64 (7 bytes)
+                if (i + 7 <= limit && (p[i] == 0x48u || p[i] == 0x4Cu) && p[i + 1] == 0x89u && (p[i + 2] & 0xC7u) == 0x05u) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 3));
+                    if (dst == checkedVarVA) {
+                        recordWriter(va,
+                                     "mov qword ptr [" + hexVa(dst) + "], reg64",
+                                     "register", true);
+                        i += 6;
+                        continue;
+                    }
+                }
+                // FE 05 disp32 / FF 05 disp32 : inc [rip+disp32] (6 bytes)
+                if (i + 6 <= limit && (p[i] == 0xFEu || p[i] == 0xFFu) && p[i + 1] == 0x05u) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + i + 2));
+                    if (dst == checkedVarVA) {
+                        recordWriter(va, "inc [" + hexVa(dst) + "]", "+1", true);
+                        i += 5;
+                        continue;
+                    }
+                }
+                // 80 0D disp32 imm8 : or byte ptr [rip+disp32], imm8 (7 bytes)
+                if (i + 7 <= limit && p[i] == 0x80u && p[i + 1] == 0x0Du) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 2));
+                    if (dst == checkedVarVA) {
+                        const uint8_t imm = p[i + 6];
+                        recordWriter(va, "or byte ptr [" + hexVa(dst) + "], " + hexVa(imm), hexVa(imm), imm != 0);
+                        i += 6;
+                        continue;
+                    }
+                }
+                // 0F 95 05 disp32 : setne byte ptr [rip+disp32] (7 bytes)
+                if (i + 7 <= limit && p[i] == 0x0Fu && (p[i + 1] == 0x95u || p[i + 1] == 0x94u) && p[i + 2] == 0x05u) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 3));
+                    if (dst == checkedVarVA) {
+                        recordWriter(va,
+                                     std::string(p[i + 1] == 0x95u ? "setne" : "sete") + " byte ptr [" + hexVa(dst) + "]",
+                                     "bool", true);
+                        i += 6;
+                        continue;
+                    }
+                }
+            } else {
+                // x86 32-bit absolute writers
+                if (i + 7 <= limit && p[i] == 0xC6u && p[i + 1] == 0x05u && readU32(p + i + 2) == checkedVarVA) {
+                    const uint8_t imm = p[i + 6];
+                    recordWriter(va, "mov byte ptr [" + hexVa(checkedVarVA) + "], " + std::to_string(imm),
+                                 std::to_string(imm), imm != 0);
+                    i += 6;
+                    continue;
+                }
+                if (i + 10 <= limit && p[i] == 0xC7u && p[i + 1] == 0x05u && readU32(p + i + 2) == checkedVarVA) {
+                    const uint32_t imm = readU32(p + i + 6);
+                    recordWriter(va, "mov dword ptr [" + hexVa(checkedVarVA) + "], " + hexVa(imm),
+                                 hexVa(imm), imm != 0);
+                    i += 9;
+                    continue;
+                }
+                if (i + 6 <= limit && (p[i] == 0x88u || p[i] == 0x89u) && (p[i + 1] & 0xC7u) == 0x05u &&
+                    readU32(p + i + 2) == checkedVarVA) {
+                    recordWriter(va, "mov [" + hexVa(checkedVarVA) + "], reg", "register", true);
+                    i += 5;
+                    continue;
+                }
+                if (i + 5 <= limit && (p[i] == 0xA2u || p[i] == 0xA3u) && readU32(p + i + 1) == checkedVarVA) {
+                    recordWriter(va, "mov [" + hexVa(checkedVarVA) + "], eax/al", "eax/al", true);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        scanned += limit;
+        if (scanned >= kMaxScanBytes) break;
+    }
+
+    // Sort enabling writes before resetting (`= 0`) writes so the producer that starts the stage comes first.
+    std::stable_sort(trace.writers.begin(), trace.writers.end(),
+                     [](const StartupStateWriter& a, const StartupStateWriter& b) {
+                         if (a.isEnablingWrite != b.isEnablingWrite) return a.isEnablingWrite > b.isEnablingWrite;
+                         if (a.hasEnablerGate != b.hasEnablerGate) return a.hasEnablerGate > b.hasEnablerGate;
+                         return a.writeVA < b.writeVA;
+                     });
+
+    // Build clear plain-English explanation & step-by-step guide.
+    trace.whyNaivePatchFails =
+        "Flipping the downstream check at " + (trace.hasErrorCheckVA ? hexVa(trace.errorCheckVA) : std::string("the error branch")) +
+        (trace.errorString.empty() ? "" : (" (\"" + trace.errorString + "\")")) +
+        " only hides the error message without initializing state variable " + hexVa(checkedVarVA) +
+        ". To make the algorithm actually start, execution must reach an upstream enabling write to " + hexVa(checkedVarVA) + ".";
+
+    trace.stepByStepGuide.push_back("1. Downstream check inspects state flag " + hexVa(checkedVarVA) +
+                                    (trace.hasErrorCheckVA ? (" around " + hexVa(trace.errorCheckVA)) : "") + ".");
+    if (!trace.writers.empty()) {
+        const auto& primary = trace.writers.front();
+        trace.stepByStepGuide.push_back("2. Upstream initializer in " + primary.functionName + " writes `" +
+                                        primary.instructionText + "` at " + hexVa(primary.writeVA) + ".");
+        if (primary.hasEnablerGate) {
+            trace.stepByStepGuide.push_back("3. Execution reaches that initializer only if upstream branch `" +
+                                            primary.enablerGateInsn + "` at " + hexVa(primary.enablerGateVA) +
+                                            " passes — jump there or use Auto-Bypass Enabler Gate.");
+        } else {
+            trace.stepByStepGuide.push_back("3. Jump to " + hexVa(primary.writeVA) +
+                                            " and inspect callers of " + primary.functionName + " to see why it was not called.");
+        }
+    } else {
+        trace.stepByStepGuide.push_back("2. No direct static write to " + hexVa(checkedVarVA) +
+                                        " found in executable sections (it may be written via pointer/struct or unpacked dynamically).");
+    }
+
+    return trace;
 }
 
 IntegritySanitizeReport ScanPeIntegrityChecks(
@@ -2823,31 +3437,53 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
     // - If `req.gateJumpsToAccept` is true (e.g. `jne ok_gate` jumping OVER early `return 0`),
     //   convert short `7x rel8 -> EB rel8` or near `0F 8x disp32 -> E9 (disp32+1) 90`!
     // - Otherwise, replace the failure jump with instruction-aligned `0x90` NOPs.
-    if (decoder && req.hasGateVA) {
-        const auto insns = decodeSpan(binary, decoder, {}, req.gateVA, 16, 1);
-        if (insns.empty() || insns.front().length == 0) {
-            plan.error = "Unable to decode gate instruction at " + hexVa(req.gateVA) + ".";
-            return plan;
-        }
-        const auto& gateInsn = insns.front();
-        const std::string mnem = toLower(gateInsn.mnemonic);
-        if (!isConditionalBranchInsn(gateInsn) && mnem != "nop" && mnem != "jmp") {
-            plan.error = "Gate instruction at " + hexVa(req.gateVA) + " (" +
-                         InstructionText(gateInsn) + ") is not a conditional branch.";
-            return plan;
-        }
+    if (req.hasGateVA) {
         size_t avail = 0;
         const uint8_t* raw = binary.ptrFromVA(req.gateVA, avail);
-        if (!raw || avail < gateInsn.length) {
+        if (!raw || avail < 2) {
             plan.error = "Gate bytes at " + hexVa(req.gateVA) + " are not file-backed.";
             return plan;
         }
-        plan.origBytes.assign(raw, raw + gateInsn.length);
+        uint32_t gateLen = 0;
+        std::string gateText;
+        if (decoder) {
+            const auto insns = decodeSpan(binary, decoder, {}, req.gateVA, 16, 1);
+            if (insns.empty() || insns.front().length == 0) {
+                plan.error = "Unable to decode gate instruction at " + hexVa(req.gateVA) + ".";
+                return plan;
+            }
+            const auto& gateInsn = insns.front();
+            const std::string mnem = toLower(gateInsn.mnemonic);
+            if (!isConditionalBranchInsn(gateInsn) && mnem != "nop" && mnem != "jmp") {
+                plan.error = "Gate instruction at " + hexVa(req.gateVA) + " (" +
+                             InstructionText(gateInsn) + ") is not a conditional branch.";
+                return plan;
+            }
+            gateLen = gateInsn.length;
+            gateText = InstructionText(gateInsn);
+        } else {
+            // Decoder-free x86/x64 short/near Jcc fallback
+            if (raw[0] >= 0x70u && raw[0] <= 0x7Fu) {
+                gateLen = 2;
+                gateText = "jcc short";
+            } else if (avail >= 6 && raw[0] == 0x0Fu && raw[1] >= 0x80u && raw[1] <= 0x8Fu) {
+                gateLen = 6;
+                gateText = "jcc near";
+            } else {
+                plan.error = "Gate instruction at " + hexVa(req.gateVA) + " is not a recognized x86/x64 conditional jump.";
+                return plan;
+            }
+        }
+        if (avail < gateLen) {
+            plan.error = "Gate bytes at " + hexVa(req.gateVA) + " are not file-backed.";
+            return plan;
+        }
+        plan.origBytes.assign(raw, raw + gateLen);
 
         if (req.gateJumpsToAccept) {
-            if (gateInsn.length == 2 && raw[0] >= 0x70 && raw[0] <= 0x7F) {
+            if (gateLen == 2 && raw[0] >= 0x70 && raw[0] <= 0x7F) {
                 plan.patchedBytes = { 0xEB, raw[1] };
-            } else if (gateInsn.length == 6 && raw[0] == 0x0F && raw[1] >= 0x80 && raw[1] <= 0x8F) {
+            } else if (gateLen == 6 && raw[0] == 0x0F && raw[1] >= 0x80 && raw[1] <= 0x8F) {
                 int32_t disp = 0;
                 std::memcpy(&disp, raw + 2, 4);
                 const int32_t jmpDisp = disp + 1; // 6-byte Jcc nextRIP -> 5-byte E9 JMP nextRIP + 90
@@ -2855,10 +3491,10 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
                 plan.patchedBytes[0] = 0xE9u;
                 std::memcpy(plan.patchedBytes.data() + 1, &jmpDisp, 4);
             } else {
-                plan.patchedBytes.assign(gateInsn.length, 0x90u);
+                plan.patchedBytes.assign(gateLen, 0x90u);
             }
         } else {
-            plan.patchedBytes.assign(gateInsn.length, 0x90u);
+            plan.patchedBytes.assign(gateLen, 0x90u);
         }
 
         if (plan.origBytes == plan.patchedBytes) {
@@ -2869,8 +3505,8 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
         plan.patchedLiteral = false;
         plan.targetVA = req.gateVA;
         plan.summary = req.gateJumpsToAccept
-            ? ("Bypassed startup gate at " + hexVa(req.gateVA) + " (" + InstructionText(gateInsn) + " -> unconditional JMP to pass path).")
-            : ("Bypassed startup gate at " + hexVa(req.gateVA) + " (" + InstructionText(gateInsn) + " -> NOP).");
+            ? ("Bypassed startup gate at " + hexVa(req.gateVA) + " (" + gateText + " -> unconditional JMP to pass path).")
+            : ("Bypassed startup gate at " + hexVa(req.gateVA) + " (" + gateText + " -> NOP).");
         plan.error.clear();
         return plan;
     }

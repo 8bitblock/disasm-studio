@@ -848,6 +848,12 @@ public:
     // (e.g. foo.static-unpacked.exe), locate the original packed sibling foo.exe.
     std::string findOriginalPackedExecutable() const;
 
+    // Companion lookup: if the active image is a packed executable (e.g. foo.exe),
+    // locate any previously created unpacked artifact (foo.static-unpacked.exe,
+    // foo.unpacked.exe, foo.passive-reconstructed.exe, etc.) so the analyst can
+    // reopen their saved creation immediately without unpacking again.
+    std::string findSavedUnpackedCreation() const;
+
     // Shared toolbar / command palette / Binary View Run path. True means queued.
     // The default runs to the PE entry; false retains the initial system stop.
     bool launchAndDebug(std::string& err, bool breakAtEntry = true,

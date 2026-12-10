@@ -9,7 +9,9 @@
 #include "../Ui/Splitter.h"
 #include "imgui.h"
 #include "../Core/ArtifactWrite.h"
+#include "../Core/AnalysisDigest.h"
 #include "../Core/PayloadCarve.h"
+#include "../Core/PersistentAnalysisCache.h"
 #include <algorithm>
 #include <cctype>
 #include <exception>
@@ -142,27 +144,47 @@ void BinaryTechTab::runTechScan(AppContext& ctx) {
                     }
                     const auto cancelled = [&] { return stop.stop_requested(); };
                     if (result.error.empty() && !cancelled()) {
-                        result.capabilities = ScanCapabilities(binary, cancelled);
-                        if (!cancelled()) {
-                            for (auto& algorithm : ScanAlgorithms(binary, nullptr, nullptr, cancelled)) {
-                                Capability capability;
-                                capability.name = algorithm.name;
-                                capability.category = algorithm.category;
-                                capability.confidence = algorithm.confidence;
-                                capability.address = algorithm.address;
-                                capability.addressValid = algorithm.addressValid;
-                                capability.addresses = algorithm.dataVAs;
-                                capability.hitCount = algorithm.dataVAs.size();
-                                capability.detail = algorithm.detail +
-                                    (algorithm.section.empty() ? std::string()
-                                                               : "  [" + algorithm.section + "]");
-                                capability.analyzer = "AlgoScan";
-                                result.capabilities.push_back(std::move(capability));
+                        PassDigest mapDigest;
+                        mapDigest.u8(static_cast<uint8_t>(binary.format()));
+                        mapDigest.u64(binary.imageBase());
+                        mapDigest.u64(binary.entryPoint());
+                        mapDigest.u64(static_cast<uint64_t>(binary.sections().size()));
+                        PersistentStaticDiscoveryKey capKey;
+                        capKey.pristineHash = binary.contentHash();
+                        capKey.orderedPatchDigest = DigestOrderedPatches(patches);
+                        capKey.mappingDigest = mapDigest.finish();
+
+                        std::vector<Capability> cachedCaps;
+                        if (capKey.pristineHash != 0 &&
+                            LoadPersistentCapabilities(capKey, cachedCaps)) {
+                            result.capabilities = std::move(cachedCaps);
+                        } else {
+                            result.capabilities = ScanCapabilities(binary, cancelled);
+                            if (!cancelled()) {
+                                for (auto& algorithm : ScanAlgorithms(binary, nullptr, nullptr, cancelled)) {
+                                    Capability capability;
+                                    capability.name = algorithm.name;
+                                    capability.category = algorithm.category;
+                                    capability.confidence = algorithm.confidence;
+                                    capability.address = algorithm.address;
+                                    capability.addressValid = algorithm.addressValid;
+                                    capability.addresses = algorithm.dataVAs;
+                                    capability.hitCount = algorithm.dataVAs.size();
+                                    capability.detail = algorithm.detail +
+                                        (algorithm.section.empty() ? std::string()
+                                                                   : "  [" + algorithm.section + "]");
+                                    capability.analyzer = "AlgoScan";
+                                    result.capabilities.push_back(std::move(capability));
+                                }
+                                std::sort(result.capabilities.begin(), result.capabilities.end(),
+                                          [](const Capability& left, const Capability& right) {
+                                              return left.confidence > right.confidence;
+                                          });
+                                if (capKey.pristineHash != 0) {
+                                    try { (void)SavePersistentCapabilities(capKey, result.capabilities); }
+                                    catch (...) { /* Best-effort capability cache persistence. */ }
+                                }
                             }
-                            std::sort(result.capabilities.begin(), result.capabilities.end(),
-                                      [](const Capability& left, const Capability& right) {
-                                          return left.confidence > right.confidence;
-                                      });
                         }
                     }
                 }

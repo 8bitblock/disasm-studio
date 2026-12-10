@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
+  Bookmark,
   CheckCircle2,
   Download,
   FileDiff,
@@ -11,10 +13,12 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Undo2,
   Wrench,
 } from 'lucide-react';
 import type {
   BinaryMetadataSnapshot,
+  BookmarkRecord,
   BytePatchRecord,
   DecompiledLine,
   DecompileResult,
@@ -22,7 +26,9 @@ import type {
   PrerequisitePatchOption,
   RepresentationTab,
   SignatureMatch,
+  StartupDependencyTrace,
   StartupPrerequisite,
+  StartupStateWriter,
 } from '../types';
 import {
   PrerequisiteHashAlgorithmLabel,
@@ -35,10 +41,12 @@ interface SecondaryWorkspacesProps {
   meta: BinaryMetadataSnapshot;
   selectedVa: number;
   patches: BytePatchRecord[];
+  bookmarks?: BookmarkRecord[];
   decompileResult: DecompileResult | null;
   hexSlice: HexSliceResponse | null;
   signatureMatches: SignatureMatch[];
   splitCfgOpen?: boolean;
+  savedUnpackedCreation?: { sha256: string; fileName: string } | null;
   onToggleSplitCfg?: () => void;
   onOpenPatchStudio?: (va: number) => void;
   onTogglePatchEnabled?: (va: number, enabled: boolean) => void;
@@ -56,6 +64,10 @@ interface SecondaryWorkspacesProps {
   onRevertPatch: (va: number) => void;
   onOpenExportModal: () => void;
   onEmulateAtVa: (va: number) => void;
+  onToggleBookmark?: (va: number, defaultLabel?: string) => void;
+  onTraceStateDependency?: (query: string) => Promise<StartupDependencyTrace | null>;
+  onBypassEnablerGate?: (writer: StartupStateWriter) => Promise<boolean>;
+  onOpenSavedWorkspace?: (sha256: string) => void;
 }
 
 type DecompilerLayoutMode = 'split_ir_py' | 'python' | 'ir' | 'c';
@@ -67,17 +79,25 @@ const PREREQ_STATUS_LABELS: Record<StartupPrerequisite['status'], string> = {
   ModifiedByPatch: 'Gate Modified',
 };
 
-type PrereqCategoryFilter = 'all' | 'length_format' | 'hash' | 'file_clock' | 'enforced';
+type PrereqCategoryFilter =
+  | 'all'
+  | 'state_gate'
+  | 'length_format'
+  | 'hash'
+  | 'file_clock'
+  | 'enforced';
 
 export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   activeTab,
   meta,
   selectedVa,
   patches,
+  bookmarks = [],
   decompileResult,
   hexSlice,
   signatureMatches,
   splitCfgOpen = false,
+  savedUnpackedCreation = null,
   onToggleSplitCfg,
   onOpenPatchStudio,
   onTogglePatchEnabled,
@@ -91,6 +111,10 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   onRevertPatch,
   onOpenExportModal,
   onEmulateAtVa,
+  onToggleBookmark,
+  onTraceStateDependency,
+  onBypassEnablerGate,
+  onOpenSavedWorkspace,
 }) => {
   const [decompMode, setDecompMode] = useState<DecompilerLayoutMode>('split_ir_py');
   const [hoveredVa, setHoveredVa] = useState<number | null>(null);
@@ -100,6 +124,12 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   const [prereqFeedback, setPrereqFeedback] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [prereqFilter, setPrereqFilter] = useState<PrereqCategoryFilter>('all');
   const [hoveredPatchExplain, setHoveredPatchExplain] = useState<Record<string, string>>({});
+  const [traceQuery, setTraceQuery] = useState<string>('');
+  const [customTrace, setCustomTrace] = useState<StartupDependencyTrace | null>(null);
+  const [traceBusy, setTraceBusy] = useState<boolean>(false);
+  const [traceFeedback, setTraceFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const isBookmarked = (va: number) => bookmarks.some((b) => b.va === va);
 
   useEffect(() => {
     const defaults: Record<string, string> = {};
@@ -108,6 +138,12 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
     }
     setPrereqInputs(defaults);
   }, [meta.documentId, meta.prerequisites]);
+
+  useEffect(() => {
+    setCustomTrace(null);
+    setTraceFeedback(null);
+    setTraceQuery('');
+  }, [meta.documentId]);
 
   // 1. OVERVIEW WORKSPACE
   if (activeTab === 'overview') {
@@ -134,6 +170,25 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
               >
                 <PackageOpen className="h-3.5 w-3.5" />
                 <span>Unpack UPX1 Stream</span>
+              </button>
+            </div>
+          )}
+
+          {savedUnpackedCreation && onOpenSavedWorkspace && (
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded border border-[var(--ds-good)]/50 bg-[var(--ds-panel)] p-4">
+              <div className="flex items-center gap-2 text-xs text-[var(--ds-good)]">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>
+                  Saved Unpacked Creation Available: <strong>{savedUnpackedCreation.fileName}</strong> · Reopen your previously unpacked binary and saved bookmarks/patches without re-unpacking.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenSavedWorkspace(savedUnpackedCreation.sha256)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-good)] bg-[var(--ds-good)]/15 px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-[var(--ds-good)] hover:bg-[var(--ds-good)]/25"
+              >
+                <PackageOpen className="h-3.5 w-3.5" />
+                <span>Open Saved Unpacked Creation</span>
               </button>
             </div>
           )}
@@ -910,12 +965,22 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
     );
   }
 
-  // 6. TRIAGE & STARTUP PREREQUISITES WORKSPACE (Plain-English Explanations, Live Hash/Length Tester & Auto-Patches)
+  // 6. TRIAGE & STARTUP PREREQUISITES WORKSPACE (Plain-English Explanations, Backward State-Gate Tracer & Auto-Patches)
   const enforcedCount = meta.prerequisites.filter((r) => r.status === 'Enforced').length;
   const patchedPrereqCount = meta.prerequisites.length - enforcedCount;
+  const stateGateCount = meta.prerequisites.filter(
+    (r) => r.kind === 'state_gate' || Boolean(r.dependencyTrace)
+  ).length;
+
+  const autoTraces: Array<{ sourceLabel: string; trace: StartupDependencyTrace }> = meta.prerequisites
+    .filter((r) => Boolean(r.dependencyTrace))
+    .map((r) => ({ sourceLabel: r.label, trace: r.dependencyTrace! }));
 
   const filteredPrerequisites = meta.prerequisites.filter((r) => {
     if (prereqFilter === 'enforced') return r.status === 'Enforced';
+    if (prereqFilter === 'state_gate') {
+      return r.kind === 'state_gate' || Boolean(r.dependencyTrace);
+    }
     if (prereqFilter === 'hash') return r.kind === 'hash_checksum' || Boolean(r.hashAlgorithm);
     if (prereqFilter === 'length_format') {
       return r.kind === 'input_length' || r.kind === 'login_name' || r.kind === 'license_key';
@@ -925,6 +990,240 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
     }
     return true;
   });
+
+  const handleRunCustomTrace = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onTraceStateDependency) return;
+    const q = traceQuery.trim();
+    if (!q) {
+      setTraceFeedback({
+        ok: false,
+        text: 'Enter a hex VA (0x14000...) or error string substring (e.g. "hasn\'t started").',
+      });
+      return;
+    }
+    setTraceBusy(true);
+    setTraceFeedback(null);
+    try {
+      const result = await onTraceStateDependency(q);
+      if (result) {
+        setCustomTrace(result);
+        setTraceFeedback({
+          ok: true,
+          text: `Traced ${result.checkedVarLabel} back to ${result.writers.length} producer write site${result.writers.length === 1 ? '' : 's'}.`,
+        });
+      } else {
+        setCustomTrace(null);
+        setTraceFeedback({
+          ok: false,
+          text: `No global state flag or upstream writer found for "${q}". Try a state-gate branch VA, error string, or global flag VA.`,
+        });
+      }
+    } finally {
+      setTraceBusy(false);
+    }
+  };
+
+  const handleBypassWriterGate = async (writer: StartupStateWriter) => {
+    if (!onBypassEnablerGate) return;
+    const ok = await onBypassEnablerGate(writer);
+    setTraceFeedback(
+      ok
+        ? {
+            ok: true,
+            text: `Auto-bypassed upstream enabler gate at 0x${(writer.enablerGateVa ?? writer.writeVa).toString(16)} so ${writer.functionName} runs and sets the state flag.`,
+          }
+        : {
+            ok: false,
+            text: 'Unable to auto-bypass this upstream enabler gate.',
+          }
+    );
+  };
+
+  const renderDependencyTraceCard = (
+    title: string,
+    trace: StartupDependencyTrace,
+    keyPrefix: string
+  ) => (
+    <div
+      key={keyPrefix}
+      className="space-y-3 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold text-[var(--ds-text)]">{title}</span>
+          {trace.checkedVarVa !== undefined && (
+            <button
+              type="button"
+              onClick={() => onJumpToVa(trace.checkedVarVa!)}
+              className="font-mono text-[11px] text-[var(--ds-accent)] hover:underline"
+            >
+              Checked State Flag: {trace.checkedVarLabel} (0x{trace.checkedVarVa.toString(16)})
+            </button>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {trace.errorCheckVa > 0 && (
+            <button
+              type="button"
+              onClick={() => onJumpToVa(trace.errorCheckVa)}
+              className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-0.5 font-mono text-[11px] text-[var(--ds-muted)] hover:border-[var(--ds-accent)] hover:text-[var(--ds-text)]"
+            >
+              Check 0x{trace.errorCheckVa.toString(16)}
+            </button>
+          )}
+          {trace.checkedVarVa !== undefined && onToggleBookmark && (
+            <button
+              type="button"
+              onClick={() =>
+                onToggleBookmark(trace.checkedVarVa!, `State Flag ${trace.checkedVarLabel}`)
+              }
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] ${
+                isBookmarked(trace.checkedVarVa)
+                  ? 'border-[var(--ds-accent)] bg-[var(--ds-selection)] text-[var(--ds-accent)]'
+                  : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+              }`}
+            >
+              <Bookmark className="h-3 w-3" />
+              <span>{isBookmarked(trace.checkedVarVa) ? 'Flag Marked' : 'Bookmark Flag'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {trace.errorString && (
+        <div className="font-mono text-[11px] text-[var(--ds-str)]">
+          Triggered error text: &quot;{trace.errorString}&quot;
+        </div>
+      )}
+
+      {/* Why flipping the downstream error jump alone is insufficient */}
+      <div className="flex items-start gap-2 rounded border border-[var(--ds-warn)]/40 bg-[var(--ds-panel)] p-2.5 text-xs text-[var(--ds-warn)]">
+        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+        <span>{trace.whyNaivePatchFails}</span>
+      </div>
+
+      {/* Step-by-step guide */}
+      {trace.stepByStepGuide.length > 0 && (
+        <ol className="space-y-1 text-xs text-[var(--ds-muted)]">
+          {trace.stepByStepGuide.map((step, idx) => (
+            <li key={idx} className="flex items-baseline gap-2">
+              <span className="shrink-0 font-mono text-[11px] text-[var(--ds-accent)] tabular-nums">
+                0{idx + 1}.
+              </span>
+              <span>{step}</span>
+            </li>
+          ))}
+        </ol>
+      )}
+
+      {/* Upstream producer writers and enabler gates */}
+      {trace.writers.length === 0 ? (
+        <div className="text-xs text-[var(--ds-muted)]">
+          No direct static RIP-relative writer found in decoded code sections; check dynamic pointer writes or emulate from entry.
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="text-[11px] font-semibold text-[var(--ds-text)]">
+            Upstream Producer Writes &amp; Enabler Gates ({trace.writers.length})
+          </div>
+          {trace.writers.map((w, idx) => (
+            <div
+              key={`${w.writeVa}-${idx}`}
+              className="flex flex-col gap-2.5 rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-3"
+            >
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
+                  <span className="font-semibold text-[var(--ds-call)]">{w.functionName}</span>
+                  <span className="text-[var(--ds-accent)]">0x{w.writeVa.toString(16)}</span>
+                  <span className="text-[var(--ds-text)]">{w.instructionText}</span>
+                  <span
+                    className={
+                      w.isEnablingWrite ? 'text-[var(--ds-good)]' : 'text-[var(--ds-muted)]'
+                    }
+                  >
+                    ({w.isEnablingWrite ? `enables: ${w.valueWritten}` : `writes ${w.valueWritten}`})
+                  </span>
+                </div>
+                {w.enablerGateVa !== undefined && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--ds-muted)]">
+                    <span className="font-medium text-[var(--ds-warn)]">
+                      Upstream Enabler Gate @ 0x{w.enablerGateVa.toString(16)}:
+                    </span>
+                    <span className="font-mono text-[var(--ds-text)]">{w.enablerGateInsn}</span>
+                    {w.enablerSummary && <span>· {w.enablerSummary}</span>}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--ds-border)]/60 pt-2">
+                <button
+                  type="button"
+                  onClick={() => onJumpToVa(w.writeVa)}
+                  className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                >
+                  Jump to Writer
+                </button>
+                {onToggleBookmark && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onToggleBookmark(w.writeVa, `State Writer (${w.functionName})`)
+                    }
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] whitespace-nowrap ${
+                      isBookmarked(w.writeVa)
+                        ? 'border-[var(--ds-accent)] bg-[var(--ds-selection)] text-[var(--ds-accent)]'
+                        : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+                    }`}
+                  >
+                    <Bookmark className="h-3 w-3" />
+                    <span>{isBookmarked(w.writeVa) ? 'Marked' : 'Bookmark Writer'}</span>
+                  </button>
+                )}
+                {w.enablerGateVa !== undefined && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onJumpToVa(w.enablerGateVa!)}
+                      className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                    >
+                      Jump to Gate
+                    </button>
+                    {onToggleBookmark && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onToggleBookmark(w.enablerGateVa!, `Enabler Gate (${w.functionName})`)
+                        }
+                        className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] whitespace-nowrap ${
+                          isBookmarked(w.enablerGateVa)
+                            ? 'border-[var(--ds-accent)] bg-[var(--ds-selection)] text-[var(--ds-accent)]'
+                            : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:text-[var(--ds-text)]'
+                        }`}
+                      >
+                        <Bookmark className="h-3 w-3" />
+                        <span>{isBookmarked(w.enablerGateVa) ? 'Marked' : 'Bookmark Gate'}</span>
+                      </button>
+                    )}
+                    {onBypassEnablerGate && (
+                      <button
+                        type="button"
+                        onClick={() => void handleBypassWriterGate(w)}
+                        className="inline-flex items-center gap-1 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap text-white hover:opacity-90"
+                      >
+                        <Wrench className="h-3 w-3" />
+                        <span>Auto-Bypass Enabler Gate</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 
   const handleApplyPrereq = async (
     req: StartupPrerequisite,
@@ -1030,6 +1329,9 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
               {(
                 [
                   { id: 'all', label: `All Checks (${meta.prerequisites.length})` },
+                  ...(stateGateCount > 0
+                    ? [{ id: 'state_gate' as PrereqCategoryFilter, label: `State / Init Gates (${stateGateCount})` }]
+                    : []),
                   { id: 'length_format', label: 'Length & Format' },
                   { id: 'hash', label: 'Hash & Checksum' },
                   { id: 'file_clock', label: 'File & Clock' },
@@ -1062,6 +1364,72 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
               </button>
             )}
           </div>
+        </div>
+
+        {/* Backward State-Gate / Producer Dependency Tracer */}
+        <div className="space-y-3 rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ds-text)]">
+                <Undo2 className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
+                <span>Backward State-Gate Tracer (Find Where a Missing Stage Starts)</span>
+              </div>
+              <p className="max-w-3xl text-xs text-[var(--ds-muted)]">
+                When flipping an error branch only hides the message (&quot;algorithm hasn&apos;t started&quot;) without initializing the stage, trace backward from the error string, branch VA, or state flag to locate the upstream writer and enabler gate.
+              </p>
+            </div>
+          </div>
+
+          <form onSubmit={(e) => void handleRunCustomTrace(e)} className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={traceQuery}
+              onChange={(e) => setTraceQuery(e.target.value)}
+              aria-label="Hex VA or error string to trace backward"
+              placeholder={`Enter hex VA (0x${selectedVa.toString(16)}) or error substring (e.g. "hasn't started")`}
+              className="min-w-64 flex-1 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-3 py-1.5 font-mono text-xs text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => setTraceQuery(`0x${selectedVa.toString(16)}`)}
+              className="shrink-0 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-3 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--ds-muted)] hover:border-[var(--ds-accent)] hover:text-[var(--ds-text)]"
+            >
+              Use Current Cursor
+            </button>
+            <button
+              type="submit"
+              disabled={traceBusy}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white hover:opacity-90 disabled:opacity-50"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span>{traceBusy ? 'Tracing...' : 'Trace Backward'}</span>
+            </button>
+          </form>
+
+          {traceFeedback && (
+            <div
+              className={`text-xs ${
+                traceFeedback.ok ? 'text-[var(--ds-good)]' : 'text-[var(--ds-bad)]'
+              }`}
+            >
+              {traceFeedback.text}
+            </div>
+          )}
+
+          {customTrace &&
+            renderDependencyTraceCard('Custom Backward Trace Result', customTrace, 'custom-trace')}
+
+          {autoTraces.length > 0 && (
+            <div className="space-y-3">
+              {autoTraces.map((entry, idx) =>
+                renderDependencyTraceCard(
+                  `Auto-Detected State Gate · ${entry.sourceLabel}`,
+                  entry.trace,
+                  `auto-trace-${idx}`
+                )
+              )}
+            </div>
+          )}
         </div>
 
         {meta.packer.canStaticUnpack && (
@@ -1390,6 +1758,27 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                         <Play className="h-3 w-3 shrink-0 text-[var(--ds-call)]" />
                         <span>Emulate</span>
                       </button>
+
+                      {onToggleBookmark && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToggleBookmark(req.gateBranchVa ?? req.gateVa, req.label)
+                          }
+                          className={`inline-flex shrink-0 items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                            isBookmarked(req.gateBranchVa ?? req.gateVa)
+                              ? 'border-[var(--ds-accent)] bg-[var(--ds-selection)] text-[var(--ds-accent)]'
+                              : 'border-[var(--ds-border)] bg-[var(--ds-bg2)] text-[var(--ds-muted)] hover:border-[var(--ds-accent)] hover:text-[var(--ds-text)]'
+                          }`}
+                        >
+                          <Bookmark className="h-3 w-3 shrink-0" />
+                          <span>
+                            {isBookmarked(req.gateBranchVa ?? req.gateVa)
+                              ? 'Bookmarked'
+                              : 'Bookmark'}
+                          </span>
+                        </button>
+                      )}
 
                       {linkedPatch && (
                         <button
