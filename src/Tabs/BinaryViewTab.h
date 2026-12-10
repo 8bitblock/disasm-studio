@@ -53,6 +53,7 @@
 #include "../Core/Cond.h"              // CondOperand (compiled Watch expressions)
 #include "../Core/TracePlan.h"         // exact, gap-preserving native trace coverage
 #include "../Core/SnippetEmulator.h"   // deterministic sandboxed x86/x64 snippet emulator
+#include "../Core/StartupRequirements.h" // startup prerequisites, gate inspector & state-dependency tracer
 #include "../Core/CfgLayout.h"         // Sugiyama CFG visual model & multi-mode block cards
 #include "../Core/StringPatchPlanner.h"// safe 0x00-padded string & data literal patching
 #include "../Core/StackFrameAnalyzer.h"// static function stack-frame layout analyzer
