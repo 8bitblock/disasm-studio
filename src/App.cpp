@@ -3311,7 +3311,6 @@ bool App::savePatchLauncher(bool immediateMode) {
     };
     std::string drCompileErr;
     bool allCodeSpansCompiledToDr = false;
-    size_t execSpanCount = 0;
     size_t dataSpanCount = 0;
     if (!manifest.memoryWriteSpans.empty()) {
         std::vector<VirtualPatchRule> compiledCodeRules;
@@ -3321,7 +3320,6 @@ bool App::savePatchLauncher(bool immediateMode) {
                 ++dataSpanCount;
                 continue;
             }
-            ++execSpanCount;
             if (compiledCodeRules.size() >= kDirectSyscallMaxDrSlots) {
                 codeOk = false;
                 drCompileErr = "More than 4 executable code patch spans exceed hardware DR0-DR3 slots.";
@@ -3457,7 +3455,7 @@ bool App::savePatchLauncher(bool immediateMode) {
     const std::filesystem::path targetPathFs = pathFromUtf8(targetExe);
     const bool usedRamFallback = manifest.useMemoryWriteFallback;
     const size_t drRuleCount = manifest.virtualRules.size();
-    const size_t dataSpanCount = usedRamFallback ? 0 : manifest.memoryWriteSpans.size();
+    const size_t hybridDataSpanCount = usedRamFallback ? 0 : dataSpanCount;
     const size_t patchCount = usedRamFallback ? manifest.memoryWriteSpans.size() : drRuleCount;
 
     std::string message;
@@ -3478,7 +3476,7 @@ bool App::savePatchLauncher(bool immediateMode) {
             return WriteArtifactBytes(cmdDest, cmdBytes);
         },
         message,
-        [usedRamFallback, patchCount, dataSpanCount, restoreBaselineToTarget](const ArtifactWriteResult& saved) {
+        [usedRamFallback, patchCount, hybridDataSpanCount, restoreBaselineToTarget](const ArtifactWriteResult& saved) {
             if (!saved.success) return;
             std::string note = restoreBaselineToTarget
                 ? "Restored untouched original .exe and saved Patch Launcher ("
@@ -3486,8 +3484,8 @@ bool App::savePatchLauncher(bool immediateMode) {
             note += std::to_string(patchCount);
             if (usedRamFallback) {
                 note += " debugger-free runtime patch span(s); disk .exe stays untouched, pass --dr for hardware DR mode).";
-            } else if (dataSpanCount > 0) {
-                note += " zero-byte .text DR rule(s) + " + std::to_string(dataSpanCount) +
+            } else if (hybridDataSpanCount > 0) {
+                note += " zero-byte .text DR rule(s) + " + std::to_string(hybridDataSpanCount) +
                         " .rdata/.data span(s); disk & .text stay 100% untouched against self-CRC).";
             } else {
                 note += " zero-byte hardware DR rule(s); 0 bytes modified on disk or in .text RAM).";
