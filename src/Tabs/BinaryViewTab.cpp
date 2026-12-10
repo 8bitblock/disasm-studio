@@ -22312,7 +22312,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             ImGui::Separator();
             if (ImGui::MenuItem("Pin all guessed names to project")) {
                 size_t pinned = 0;
-                for (const auto& fn : funcs_) {
+                for (const auto& fn : functions_) {
                     if (!fn.guessed || fn.name.empty()) continue;
                     if (names_.count(fn.address)) continue;
                     if (applyProjectEdit(ctx, SetDocumentName{ImageVA{fn.address}, fn.name}, "pin guessed name"))
