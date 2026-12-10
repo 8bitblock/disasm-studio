@@ -201,6 +201,24 @@ static void testAntiTamperManifestAndChecksumRepair() {
         CHECK(mh.virtualRules[0].targetRva == 0x110Fu);
     }
 
+    // 2b. Default zero-debugger JSON manifest (ram_live_untouched_disk or omitted strategy):
+    // uses non-debugger live RAM mode by default while preserving compiled virtualRules for --dr opt-in.
+    const char* jsonZeroDebugDefault = R"({
+        "schema": "disasmstudio.patch-launcher/v2",
+        "targetFileName": "crackme.exe",
+        "targetIs64": true,
+        "patchStrategy": "ram_live_untouched_disk",
+        "patches": [
+            { "rva": "0x1106", "origHex": "7407", "patchedHex": "9090", "isExecutableCode": true },
+            { "rva": "0x2100", "origHex": "48617368", "patchedHex": "4F4F4F4F", "isExecutableCode": false }
+        ]
+    })";
+    PatchLauncherManifest mZero;
+    CHECK(ParseJsonPatchLauncherManifest(jsonZeroDebugDefault, mZero, &err));
+    CHECK(mZero.useMemoryWriteFallback);
+    CHECK(mZero.memoryWriteSpans.size() == 2);
+    CHECK(mZero.virtualRules.size() == 1);
+
     // 3. PE CheckSum & FORCE_INTEGRITY repair on patched PE bytes
     auto pe = buildTwoStageStateGatePe64();
     uint32_t oldCsum = ComputePeFileCheckSum(pe);
@@ -253,18 +271,42 @@ static void testBackwardStateGateTracer() {
         CHECK(w.enablerGateVA == 0x140001106ULL);
     }
 
-    // Automatic StateGate detection inside AnalyzeStartupRequirements
+    // Automatic StateGate detection inside AnalyzeStartupRequirements + lock-risk guard
     PackerReport cleanPacker;
     auto report = AnalyzeStartupRequirements(bin, nullptr, cleanPacker, pe, funcs, strs);
     bool foundStateGate = false;
+    const StartupRequirement* stateGateReq = nullptr;
     for (const auto& req : report.requirements) {
         if (req.kind == StartupReqKind::StateGate && req.dependencyTrace.valid &&
             req.dependencyTrace.checkedVarVA == 0x140002340ULL) {
             foundStateGate = true;
+            stateGateReq = &req;
             break;
         }
     }
     CHECK(foundStateGate);
+    if (stateGateReq) {
+        CHECK(stateGateReq->mayLockProcessIfSkipped);
+        CHECK(stateGateReq->stageOrder >= 1);
+        auto refusedPlan = BuildStartupRequirementPatchPlan(
+            bin, nullptr, *stateGateReq, "", StartupPatchStrategy::ForceValidatorReturnTrue);
+        CHECK(!refusedPlan.ok);
+    }
+
+    // AnalyzeFunctionStartLockRisk flags global state writers (init_username_hasher_stage)
+    auto initRisk = AnalyzeFunctionStartLockRisk(bin, funcs[0].address, funcs[0].size);
+    CHECK(initRisk.mayLockProcessIfSkipped);
+    CHECK(!initRisk.criticalSideEffects.empty());
+
+    // Direct Function-Start Trace from init_username_hasher_stage VA
+    auto fnStartTrace = TracePrerequisiteStateDependency(
+        bin, nullptr, 0x140001100ULL, funcs, strs, "");
+    CHECK(fnStartTrace.valid);
+    CHECK(fnStartTrace.isFunctionStartTrace);
+    CHECK(fnStartTrace.targetFunctionVA == 0x140001100ULL);
+    CHECK(fnStartTrace.targetFunctionName == "init_username_hasher_stage");
+    CHECK(!fnStartTrace.lockImpactSummary.empty());
+    CHECK(!fnStartTrace.writers.empty());
 }
 
 static void testPersistentAnalysisCacheRoundTrip() {

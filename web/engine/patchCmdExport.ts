@@ -486,12 +486,18 @@ export function buildPatchExportBundle(
       dataPatchCount++;
     }
   }
+  // Default to Zero-Debugger Pre-Entry Live RAM patching (`ram_live_untouched_disk`:
+  // 0 Win32 debuggers attached, EPROCESS->DebugPort == 0, sanitized DS_* env, explorer.exe parent,
+  // RAII pre-entry suspended / RIP-safe thread freeze). Hardware DR0-DR3 mode is strictly opt-in
+  // via `options.preferDrVirtualMode === true` (for continuous in-memory .text CRC apps).
   const patchStrategy: PatchAntiTamperStrategy =
-    codePatchCount > 0 && codePatchCount <= 4
+    options.preferDrVirtualMode && codePatchCount > 0 && codePatchCount <= 4
       ? dataPatchCount > 0
         ? 'hybrid_dr_plus_data'
         : 'zero_byte_dr_virtual'
       : 'ram_live_untouched_disk';
+  const hostLaunchModeFlag =
+    patchStrategy === 'ram_live_untouched_disk' ? '--force-ram' : '--dr';
 
   const manifestObj = {
     schema: 'disasmstudio.patch-manifest.v2',
@@ -519,11 +525,17 @@ export function buildPatchExportBundle(
     },
     patches: activePatches.map((p, index) => {
       const rva = p.va >= meta.imageBase ? p.va - meta.imageBase : p.rva ?? 0;
+      const sec = meta.sections.find(
+        (s) =>
+          p.va >= s.virtualAddress &&
+          p.va < s.virtualAddress + Math.max(s.virtualSize, s.rawSize, 1)
+      );
       return {
         id: index + 1,
         va: `0x${p.va.toString(16)}`,
         rva: `0x${rva.toString(16)}`,
         fileOffset: p.fileOffset,
+        isExecutableCode: !sec || sec.executable,
         originalHex: p.originalBytes.map((b) => b.toString(16).padStart(2, '0')).join(' '),
         patchedHex: p.patchedBytes.map((b) => b.toString(16).padStart(2, '0')).join(' '),
         description: sanitizeBatchLiteral(p.description),
@@ -583,7 +595,7 @@ export function buildPatchExportBundle(
     'set "DS_MODE=--run"',
     'if not "%~1"=="" set "DS_MODE=%~1"',
     '',
-    'rem Discover DisasmStudio.exe host for zero-byte hardware DR0-DR3 anti-tamper launching',
+    'rem Discover DisasmStudio.exe host for zero-debugger pre-entry RAM patching (default; --dr opt-in)',
     'set "DS_ENGINE="',
     'if exist "%~dp0DisasmStudio.exe" set "DS_ENGINE=%~dp0DisasmStudio.exe"',
     'if not defined DS_ENGINE if exist "%~dp0build\\Release\\DisasmStudio.exe" set "DS_ENGINE=%~dp0build\\Release\\DisasmStudio.exe"',
@@ -637,13 +649,13 @@ export function buildPatchExportBundle(
     'if defined DS_ENGINE (',
     '  copy /Y "%DS_ENGINE%" "%DS_HOST%" >nul 2>nul || set "DS_HOST=%TEMP%\\WinAppPatchHost_%RANDOM%.exe"',
     '  if not exist "%DS_HOST%" copy /Y "%DS_ENGINE%" "%DS_HOST%" >nul 2>nul',
-    '  call :audit INFO LAUNCH "Launching untouched %DS_TARGET% via DisasmStudio zero-byte hardware DR / anti-tamper host (strategy=%DS_STRATEGY%)"',
-    `  "%DS_HOST%" --run-patch-manifest "%DS_MANIFEST%" --target "%DS_TARGET%" --settle-ms ${settleDelayMs} --timeout-ms ${timeoutMs} --log "%DS_LOG%" %*`,
+    `  call :audit INFO LAUNCH "Launching untouched %DS_TARGET% via staged WinAppPatchHost (strategy=%DS_STRATEGY% mode=${hostLaunchModeFlag} zero_debugger=${patchStrategy === 'ram_live_untouched_disk' ? '1' : '0'})"`,
+    `  "%DS_HOST%" --run-patch-manifest "%DS_MANIFEST%" --target "%DS_TARGET%" ${hostLaunchModeFlag} --settle-ms ${settleDelayMs} --timeout-ms ${timeoutMs} --log "%DS_LOG%" %*`,
     '  set "DS_RC=%ERRORLEVEL%"',
     '  call :audit INFO EXIT "Host exited with code %DS_RC%"',
     '  exit /b %DS_RC%',
     ')',
-    'call :audit WARN FALLBACK "DisasmStudio.exe not found next to script or on PATH; falling back to PE-checksum-repaired offline copy (self-CRC apps require DisasmStudio.exe for zero-byte DR0-DR3)."',
+    'call :audit WARN FALLBACK "DisasmStudio.exe not found next to script or on PATH; falling back to PE-checksum-repaired offline copy (place DisasmStudio.exe alongside for zero-debugger runtime RAM patching)."',
     'goto :run_ps_engine',
     '',
     ':run_ps_engine',
@@ -666,8 +678,9 @@ export function buildPatchExportBundle(
     'exit /b %DS_RC%',
     '',
     ':usage',
-    `echo Usage: ${scriptFileName} [--list ^| --verify ^| --status ^| --dry-run ^| --copy ^| --in-place ^| --rollback ^| --run [-- args...]]`,
-    'echo   Targets the real normal executable untouched on disk via zero-byte hardware DR0-DR3 when DisasmStudio.exe is present (avoids file-corrupt self-CRC checks).',
+    `echo Usage: ${scriptFileName} [--list ^| --verify ^| --status ^| --dry-run ^| --copy ^| --in-place ^| --rollback ^| --dr ^| --force-ram ^| --run [-- args...]]`,
+    'echo   Default: Zero-Debugger Pre-Entry Live RAM patching (0 debuggers attached, DebugPort=0, sanitized DS_* env, explorer.exe parent, untouched disk .exe).',
+    'echo   Pass --dr only if the target runs continuous in-memory .text CRC checks.',
     'exit /b 0',
     '',
     ':audit',
@@ -682,20 +695,22 @@ export function buildPatchExportBundle(
     ...(targetInfo.isUnpackedApp
       ? [
           `[${nowIso}] [pid=14820] [INFO] [TARGET_RESOLVE] Selected real normal executable "${realExeName}" (patches authored in unpacked view "${targetInfo.analysisSourceFileName}")`,
-          `[${nowIso}] [pid=14820] [INFO] [RUNTIME_WAIT] Launched untouched "${realExeName}"; polling moduleBase+RVA until unpacked origBytes materialize in RAM`,
+          `[${nowIso}] [pid=14820] [INFO] [RUNTIME_WAIT] Launched untouched "${realExeName}" (0 debuggers attached, clean env, explorer.exe parent); polling moduleBase+RVA at 2ms with RAII RIP-safe thread freeze`,
         ]
       : [
           `[${nowIso}] [pid=14820] [INFO] [VERIFY] target="${realExeName}" size=${pristineBytes.length} fnv1a64=${originalFnv1a64} sha256=${originalSha256.slice(0, 16)}... OK`,
         ]),
     ...(patchStrategy === 'zero_byte_dr_virtual'
       ? [
-          `[${nowIso}] [pid=14820] [INFO] [ANTI_TAMPER] Armed ${codePatchCount} zero-byte hardware DR0-DR3 rule(s) — 0 bytes modified on disk or in .text RAM`,
+          `[${nowIso}] [pid=14820] [INFO] [ANTI_TAMPER] Explicit --dr mode: armed ${codePatchCount} zero-byte hardware DR0-DR3 rule(s) — 0 bytes modified on disk or in .text RAM`,
         ]
       : patchStrategy === 'hybrid_dr_plus_data'
       ? [
-          `[${nowIso}] [pid=14820] [INFO] [ANTI_TAMPER] Armed ${codePatchCount} zero-byte .text DR0-DR3 rule(s) + ${dataPatchCount} .rdata/.data span(s) — disk & .text remain 100% untouched`,
+          `[${nowIso}] [pid=14820] [INFO] [ANTI_TAMPER] Explicit --dr mode: armed ${codePatchCount} zero-byte .text DR0-DR3 rule(s) + ${dataPatchCount} .rdata/.data span(s) — disk & .text remain 100% untouched`,
         ]
-      : []),
+      : [
+          `[${nowIso}] [pid=14820] [INFO] [ZERO_DEBUGGER] Pre-entry CREATE_SUSPENDED patch mode (0 Win32 debuggers attached, DebugPort=0, DS_* env stripped, explorer.exe parent, RAII auto-resume guard)`,
+        ]),
     ...activePatches.map(
       (p, idx) =>
         `[${nowIso}] [pid=14820] [INFO] [PATCH_${idx + 1}] va=0x${p.va.toString(16)} rva=0x${(p.va >= meta.imageBase ? p.va - meta.imageBase : p.rva ?? 0).toString(16)} len=${p.patchedBytes.length} (${sanitizeBatchLiteral(p.description)}) APPLIED`

@@ -53,7 +53,7 @@ namespace DsResourceVerifier {
 "@
 }
 
-$expectedBinaryHashes = [ordered]@{
+$expectedBinaryHashes = @{
     30200 = '4b5d67e6325322e863e5edee33d2f94b83ef1178885824b65c57f7917d4970f3'
     30201 = 'bf6c824357cded65cc6dc0a2467104a835b1f79274e742c0655c263bc906efee'
     30202 = 'e9cc57c55a95146f98b55dd46fdd881b4be48925e3773ef4aa5ac622b76903a6'
@@ -70,10 +70,11 @@ try {
         if ($null -eq $bytes -or $bytes.Length -eq 0 -or $bytes.Length -gt 32 * 1024 * 1024) {
             throw "Embedded managed debugger RCDATA resource $id is missing or out of bounds in '$exePath'."
         }
-        if ($expectedBinaryHashes.Contains($id)) {
+        if ($expectedBinaryHashes.ContainsKey($id)) {
+            $expected = $expectedBinaryHashes[$id]
             $digest = ([BitConverter]::ToString($sha256.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant()
-            if ($digest -cne $expectedBinaryHashes[$id]) {
-                throw "Embedded managed debugger resource $id SHA-256 mismatch: expected $($expectedBinaryHashes[$id]), got $digest"
+            if ($digest -cne $expected) {
+                throw "Embedded managed debugger resource $id SHA-256 mismatch: expected $expected, got $digest"
             }
         }
     }

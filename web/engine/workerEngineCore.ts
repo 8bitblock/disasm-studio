@@ -646,12 +646,20 @@ export class BinaryAnalysisSession {
     }
 
     if (mode === 'force_fn_return_1') {
+      if (req.mayLockProcessIfSkipped || req.kind === 'state_gate' || req.kind === 'process_lock') {
+        throw new Error(
+          `Refused unsafe Force Return 1 on ${req.functionName}: ${
+            req.lockRiskReason ||
+            'skipping this function prevents required initialization and can lock the process. Use branch-level Auto-Bypass Gate instead.'
+          }`
+        );
+      }
       const off = vaToFileOffset(this.image.meta.sections, option.targetVa);
       if (off < 0 || off + 6 > this.image.pristineBytes.length) return null;
       return this.applyPatch(
         option.targetVa,
         [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3],
-        `Prerequisite [${req.label}] forced validator return 1 @ 0x${option.targetVa.toString(16)}`,
+        `Prerequisite [${req.label}] forced pure validator return 1 @ 0x${option.targetVa.toString(16)}`,
         { prerequisiteId: req.id, patchKind: 'force_fn_return_1' }
       );
     }
@@ -1173,7 +1181,8 @@ export class BinaryAnalysisSession {
       this.image.meta.sections,
       this.image.meta.strings,
       this.image.meta.functions,
-      query
+      query,
+      this.image.meta.imports
     );
   }
 

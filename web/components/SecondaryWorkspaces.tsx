@@ -969,7 +969,7 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   const enforcedCount = meta.prerequisites.filter((r) => r.status === 'Enforced').length;
   const patchedPrereqCount = meta.prerequisites.length - enforcedCount;
   const stateGateCount = meta.prerequisites.filter(
-    (r) => r.kind === 'state_gate' || Boolean(r.dependencyTrace)
+    (r) => r.kind === 'state_gate' || r.kind === 'process_lock' || Boolean(r.dependencyTrace)
   ).length;
 
   const autoTraces: Array<{ sourceLabel: string; trace: StartupDependencyTrace }> = meta.prerequisites
@@ -979,7 +979,7 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   const filteredPrerequisites = meta.prerequisites.filter((r) => {
     if (prereqFilter === 'enforced') return r.status === 'Enforced';
     if (prereqFilter === 'state_gate') {
-      return r.kind === 'state_gate' || Boolean(r.dependencyTrace);
+      return r.kind === 'state_gate' || r.kind === 'process_lock' || Boolean(r.dependencyTrace);
     }
     if (prereqFilter === 'hash') return r.kind === 'hash_checksum' || Boolean(r.hashAlgorithm);
     if (prereqFilter === 'length_format') {
@@ -991,14 +991,13 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
     return true;
   });
 
-  const handleRunCustomTrace = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeBackwardTrace = async (rawQuery: string) => {
     if (!onTraceStateDependency) return;
-    const q = traceQuery.trim();
+    const q = rawQuery.trim();
     if (!q) {
       setTraceFeedback({
         ok: false,
-        text: 'Enter a hex VA (0x14000...) or error string substring (e.g. "hasn\'t started").',
+        text: 'Enter a function name, hex VA (0x14000...), or error string substring (e.g. "hasn\'t started").',
       });
       return;
     }
@@ -1010,19 +1009,30 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
         setCustomTrace(result);
         setTraceFeedback({
           ok: true,
-          text: `Traced ${result.checkedVarLabel} back to ${result.writers.length} producer write site${result.writers.length === 1 ? '' : 's'}.`,
+          text: result.isFunctionStartTrace
+            ? `Function-Start Trace (${result.targetFunctionName ?? q}): traced ${result.writers.length} upstream caller/enabler site${result.writers.length === 1 ? '' : 's'}.`
+            : `Traced ${result.checkedVarLabel} back to ${result.writers.length} producer write site${result.writers.length === 1 ? '' : 's'}.`,
         });
       } else {
         setCustomTrace(null);
         setTraceFeedback({
           ok: false,
-          text: `No global state flag or upstream writer found for "${q}". Try a state-gate branch VA, error string, or global flag VA.`,
+          text: `No global state flag, caller gate, or upstream writer found for "${q}". Try a function name, branch VA, error string, or global flag VA.`,
         });
       }
     } finally {
       setTraceBusy(false);
     }
   };
+
+  const handleRunCustomTrace = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeBackwardTrace(traceQuery);
+  };
+
+  const enclosingSelectedFn = meta.functions.find(
+    (fn) => selectedVa >= fn.va && selectedVa < fn.va + Math.max(fn.size, 64)
+  );
 
   const handleBypassWriterGate = async (writer: StartupStateWriter) => {
     if (!onBypassEnablerGate) return;
@@ -1051,7 +1061,20 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold text-[var(--ds-text)]">{title}</span>
+          <span className="font-semibold text-[var(--ds-text)]">
+            {trace.isFunctionStartTrace
+              ? `${title} · Function-Start Trace (${trace.targetFunctionName ?? 'function'})`
+              : title}
+          </span>
+          {trace.isFunctionStartTrace && trace.targetFunctionVa !== undefined && (
+            <button
+              type="button"
+              onClick={() => onJumpToVa(trace.targetFunctionVa!)}
+              className="font-mono text-[11px] text-[var(--ds-call)] hover:underline"
+            >
+              Target Fn 0x{trace.targetFunctionVa.toString(16)}
+            </button>
+          )}
           {trace.checkedVarVa !== undefined && (
             <button
               type="button"
@@ -1097,6 +1120,21 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
         </div>
       )}
 
+      {trace.lockImpactSummary && (
+        <div className="flex items-start gap-2 rounded border border-[var(--ds-bad)]/40 bg-[var(--ds-panel)] p-2.5 text-xs text-[var(--ds-bad)]">
+          <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <div className="space-y-1">
+            <div className="font-semibold">Process Lock Impact</div>
+            <div className="text-[var(--ds-text)]">{trace.lockImpactSummary}</div>
+            {trace.blockingPrimitives && trace.blockingPrimitives.length > 0 && (
+              <div className="font-mono text-[11px] text-[var(--ds-muted)]">
+                Blocking primitives: {trace.blockingPrimitives.join(', ')}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Why flipping the downstream error jump alone is insufficient */}
       <div className="flex items-start gap-2 rounded border border-[var(--ds-warn)]/40 bg-[var(--ds-panel)] p-2.5 text-xs text-[var(--ds-warn)]">
         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -1120,12 +1158,14 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
       {/* Upstream producer writers and enabler gates */}
       {trace.writers.length === 0 ? (
         <div className="text-xs text-[var(--ds-muted)]">
-          No direct static RIP-relative writer found in decoded code sections; check dynamic pointer writes or emulate from entry.
+          No direct static RIP-relative writer or caller gate found in decoded code sections; check dynamic pointer writes or emulate from entry.
         </div>
       ) : (
         <div className="space-y-2">
           <div className="text-[11px] font-semibold text-[var(--ds-text)]">
-            Upstream Producer Writes &amp; Enabler Gates ({trace.writers.length})
+            {trace.isFunctionStartTrace
+              ? `Upstream Caller Chain & Enabler Gates (${trace.writers.length})`
+              : `Upstream Producer Writes & Enabler Gates (${trace.writers.length})`}
           </div>
           {trace.writers.map((w, idx) => (
             <div
@@ -1144,7 +1184,17 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                   >
                     ({w.isEnablingWrite ? `enables: ${w.valueWritten}` : `writes ${w.valueWritten}`})
                   </span>
+                  {w.hopDepth !== undefined && w.hopDepth > 0 && (
+                    <span className="text-[11px] text-[var(--ds-muted)]">
+                      · hop {w.hopDepth}
+                    </span>
+                  )}
                 </div>
+                {w.callerChain && w.callerChain.length > 1 && (
+                  <div className="font-mono text-[11px] text-[var(--ds-muted)]">
+                    Call chain: {w.callerChain.join(' -> ')}
+                  </div>
+                )}
                 {w.enablerGateVa !== undefined && (
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--ds-muted)]">
                     <span className="font-medium text-[var(--ds-warn)]">
@@ -1366,16 +1416,16 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
           </div>
         </div>
 
-        {/* Backward State-Gate / Producer Dependency Tracer */}
+        {/* Backward State-Gate & Function-Start Tracer */}
         <div className="space-y-3 rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ds-text)]">
                 <Undo2 className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
-                <span>Backward State-Gate Tracer (Find Where a Missing Stage Starts)</span>
+                <span>Backward State-Gate &amp; Function-Start Tracer</span>
               </div>
               <p className="max-w-3xl text-xs text-[var(--ds-muted)]">
-                When flipping an error branch only hides the message (&quot;algorithm hasn&apos;t started&quot;) without initializing the stage, trace backward from the error string, branch VA, or state flag to locate the upstream writer and enabler gate.
+                Find why a required stage or function never starts (and locks the process). Trace backward from any function name, hex VA, or error string (&quot;hasn&apos;t started&quot;) across up to 3 caller hops to locate the upstream enabler gate.
               </p>
             </div>
           </div>
@@ -1385,8 +1435,8 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
               type="text"
               value={traceQuery}
               onChange={(e) => setTraceQuery(e.target.value)}
-              aria-label="Hex VA or error string to trace backward"
-              placeholder={`Enter hex VA (0x${selectedVa.toString(16)}) or error substring (e.g. "hasn't started")`}
+              aria-label="Function name, hex VA, or error string to trace backward"
+              placeholder={`Enter function name, hex VA (0x${selectedVa.toString(16)}), or error substring ("hasn't started")`}
               className="min-w-64 flex-1 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-3 py-1.5 font-mono text-xs text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none"
             />
             <button
@@ -1395,6 +1445,20 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
               className="shrink-0 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-3 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--ds-muted)] hover:border-[var(--ds-accent)] hover:text-[var(--ds-text)]"
             >
               Use Current Cursor
+            </button>
+            <button
+              type="button"
+              disabled={traceBusy}
+              onClick={() => {
+                const target = enclosingSelectedFn
+                  ? enclosingSelectedFn.name
+                  : `0x${selectedVa.toString(16)}`;
+                setTraceQuery(target);
+                void executeBackwardTrace(target);
+              }}
+              className="shrink-0 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-3 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)] disabled:opacity-50"
+            >
+              Trace Selected Function
             </button>
             <button
               type="submit"
@@ -1488,6 +1552,14 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ds-muted)] tabular-nums">
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {req.stageOrder !== undefined && (
+                          <>
+                            <span className="font-mono font-semibold text-[var(--ds-accent)]">
+                              Stage {req.stageOrder}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                          </>
+                        )}
                         <span className="font-medium text-[var(--ds-text)]">
                           {req.categoryLabel || 'Startup Check'}
                         </span>
@@ -1504,6 +1576,14 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                             <span aria-hidden="true">·</span>
                             <span className="font-mono">
                               Input {req.parameterReg.toUpperCase()}
+                            </span>
+                          </>
+                        )}
+                        {req.mayLockProcessIfSkipped && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono font-semibold text-[var(--ds-warn)]">
+                              LOCK GUARD
                             </span>
                           </>
                         )}
@@ -1525,6 +1605,40 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                     <p className="text-xs leading-relaxed text-[var(--ds-text)]">
                       {req.whatItDoes || req.ruleSummary}
                     </p>
+
+                    {req.mayLockProcessIfSkipped && (
+                      <div className="flex items-start justify-between gap-2.5 rounded border border-[var(--ds-warn)]/40 bg-[var(--ds-code)] p-2.5 text-xs">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ds-warn)]" />
+                          <div className="space-y-0.5">
+                            <div className="font-semibold text-[var(--ds-warn)]">
+                              Process-Lock Guard: Blind Early-Return Disabled
+                            </div>
+                            <p className="text-[var(--ds-muted)]">
+                              {req.lockRiskReason ||
+                                'Skipping this function directly can prevent critical state initialization or synchronization signals and lock the process. Patch the upstream enabler branch instead.'}
+                            </p>
+                            {req.criticalSideEffects && req.criticalSideEffects.length > 0 && (
+                              <div className="font-mono text-[11px] text-[var(--ds-text)]">
+                                Side effects: {req.criticalSideEffects.join(' · ')}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        {onTraceStateDependency && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTraceQuery(req.functionName);
+                              void executeBackwardTrace(req.functionName);
+                            }}
+                            className="shrink-0 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                          >
+                            Trace Start
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     {/* Step-by-step plain-English conditions */}
                     {req.ruleSteps && req.ruleSteps.length > 0 && (

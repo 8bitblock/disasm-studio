@@ -110,14 +110,30 @@ export interface StartupStateWriter {
   enablerSummary?: string;
   enablerPolarity?: 'jumps_to_reject' | 'jumps_to_accept';
   enablerGateJumpsToAccept?: boolean;
+  hopDepth?: number;
+  callerChain?: string[];
+}
+
+export interface StartupFunctionLockRisk {
+  mayLockProcessIfSkipped: boolean;
+  hasBlockingWaitOrSpinLoop: boolean;
+  spinWaitFlagVa?: number;
+  criticalSideEffects: string[];
+  blockingPrimitives: string[];
+  plainRiskReason: string;
 }
 
 export interface StartupDependencyTrace {
+  isFunctionStartTrace?: boolean;
+  targetFunctionVa?: number;
+  targetFunctionName?: string;
   checkedVarVa?: number;
   checkedVarLabel: string;
   errorCheckVa: number;
   errorString?: string;
   whyNaivePatchFails: string;
+  lockImpactSummary?: string;
+  blockingPrimitives?: string[];
   writers: StartupStateWriter[];
   stepByStepGuide: string[];
 }
@@ -133,7 +149,8 @@ export interface StartupPrerequisite {
     | 'environment'
     | 'input_length'
     | 'hash_checksum'
-    | 'state_gate';
+    | 'state_gate'
+    | 'process_lock';
   categoryLabel: string;
   whatItDoes: string;
   ruleSteps: string[];
@@ -156,6 +173,10 @@ export interface StartupPrerequisite {
   exampleValid: string;
   appliedExampleValue?: string;
   status: 'Enforced' | 'BypassedByPatch' | 'PatchedWithExample' | 'ModifiedByPatch';
+  mayLockProcessIfSkipped?: boolean;
+  lockRiskReason?: string;
+  criticalSideEffects?: string[];
+  stageOrder?: number;
   patchOptions: PrerequisitePatchOption[];
   dependencyTrace?: StartupDependencyTrace;
 }
@@ -591,5 +612,7 @@ export interface PatchBundleExportOptions {
   settleDelayMs?: number;
   timeoutMs?: number;
   simulatedLiveModuleBase?: number;
+  /** Opt-in to Win32 debugger-attached HW DR0-DR3 virtual patching (`--dr`). Defaults to false (Zero-Debugger Pre-Entry Live RAM mode). */
+  preferDrVirtualMode?: boolean;
 }
 

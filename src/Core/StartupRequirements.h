@@ -38,6 +38,7 @@ enum class StartupReqKind : uint8_t {
     InputLength,
     HashChecksum,
     StateGate,
+    ProcessLock,
 };
 
 enum class StartupByteOp : uint8_t {
@@ -100,10 +101,25 @@ struct StartupStateWriter {
     bool enablerGateJumpsToAccept = false;
     std::string enablerGateInsn;
     std::string enablerSummary;
+    int hopDepth = 0;
+    std::vector<std::string> callerChain;
+};
+
+struct StartupFunctionLockRisk {
+    bool mayLockProcessIfSkipped = false;
+    bool hasBlockingWaitOrSpinLoop = false;
+    uint64_t spinWaitFlagVA = 0;
+    bool hasSpinWaitFlagVA = false;
+    std::vector<std::string> criticalSideEffects;
+    std::vector<std::string> blockingPrimitives;
+    std::string plainRiskReason;
 };
 
 struct StartupDependencyTrace {
     bool valid = false;
+    bool isFunctionStartTrace = false;
+    uint64_t targetFunctionVA = 0;
+    std::string targetFunctionName;
     uint64_t checkedVarVA = 0;
     bool hasCheckedVarVA = false;
     std::string checkedVarLabel;
@@ -111,6 +127,8 @@ struct StartupDependencyTrace {
     bool hasErrorCheckVA = false;
     std::string errorString;
     std::string whyNaivePatchFails;
+    std::string lockImpactSummary;
+    std::vector<std::string> blockingPrimitives;
     std::vector<StartupStateWriter> writers;
     std::vector<std::string> stepByStepGuide;
 };
@@ -143,6 +161,10 @@ struct StartupRequirement {
     std::string hashAlgorithmName;
     uint64_t expectedHashValue = 0;
     bool hasExpectedHashValue = false;
+    bool mayLockProcessIfSkipped = false;
+    std::string lockRiskReason;
+    std::vector<std::string> criticalSideEffects;
+    int stageOrder = 0;
     std::vector<StartupByteConstraint> byteConstraints;
     std::vector<std::string> requiredSubstrings;
     std::vector<StartupBypassSuggestion> bypassSuggestions;
@@ -225,6 +247,7 @@ inline const char* StartupReqKindName(StartupReqKind kind) noexcept {
     case StartupReqKind::InputLength:      return "Length Check";
     case StartupReqKind::HashChecksum:     return "Hash / Checksum";
     case StartupReqKind::StateGate:        return "State / Init Gate";
+    case StartupReqKind::ProcessLock:      return "Process Lock / Wait";
     }
     return "Prerequisite";
 }
@@ -286,10 +309,18 @@ PlainFunctionGuide BuildPlainFunctionGuide(
     bool heuristicName,
     const StartupRequirementsReport* reqReport = nullptr);
 
-// Trace backward from a downstream state/error check (string VA, branch VA, or
-// state variable VA) to locate the checked global state variable, every upstream
-// instruction that writes/initializes it, and the upstream enabler branch gate
-// that decides whether that producer stage executes.
+// Inspect a function for critical initialization side effects (global state writes,
+// worker thread creation, sync-object signaling/unlocking, or blocking waits/spin-loops)
+// so prerequisites can warn when skipping or early-returning would lock the process.
+StartupFunctionLockRisk AnalyzeFunctionStartLockRisk(
+    const BinaryFile& binary,
+    uint64_t functionVA,
+    uint32_t functionSize = 0);
+
+// Trace backward from a downstream state/error check (string VA, branch VA,
+// state variable VA, or a function VA that fails to start) to locate the checked
+// global state variable, upstream writers/callers (multi-hop), blocking locks,
+// and every upstream enabler branch gate controlling execution.
 StartupDependencyTrace TracePrerequisiteStateDependency(
     const BinaryFile& binary,
     IDisassembler* decoder,

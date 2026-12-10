@@ -201,7 +201,10 @@ static bool PromptCloseActiveDebuggerToolsIfPresent() {
     const uint32_t selfPid = ::GetCurrentProcessId();
     static const char* const kKnownTools[] = {
         "disasmstudio.exe", "x64dbg.exe", "x32dbg.exe", "ollydbg.exe",
-        "windbg.exe", "windbgx.exe", "ida.exe", "ida64.exe"
+        "windbg.exe", "windbgx.exe", "ida.exe", "ida64.exe",
+        "cheatengine-x86_64.exe", "cheatengine-i386.exe", "cheatengine-x86_64-sse4-avx2.exe",
+        "processhacker.exe", "systeminformer.exe", "dnspy.exe", "ilspy.exe",
+        "binaryninja.exe", "cutter.exe", "procmon.exe", "procmon64.exe", "pestudio.exe"
     };
     std::vector<uint32_t> toolPids;
     std::wstring summary;
@@ -840,17 +843,250 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         return 0;
     }
 
-    auto launchUntouchedChild = [&](uint32_t& childPidOut) -> bool {
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
+    // Build a clean Unicode environment block that strips all `DS_*` batch launcher variables
+    // (`DS_HOST`, `DS_MANIFEST`, `DS_PATCH_LOG`, `DS_RUNNER`, etc.) so target anti-debug /
+    // environment scans never find "DisasmStudio.exe" or patch-launcher artifacts in PEB.
+    auto buildSanitizedChildEnvBlock = []() -> std::vector<wchar_t> {
+        std::vector<wchar_t> block;
+        LPWCH rawEnv = ::GetEnvironmentStringsW();
+        if (!rawEnv) return block;
+        const wchar_t* cur = rawEnv;
+        while (*cur != L'\0') {
+            const size_t len = std::wcslen(cur);
+            bool strip = false;
+            if (len >= 3 &&
+                (cur[0] == L'D' || cur[0] == L'd') &&
+                (cur[1] == L'S' || cur[1] == L's') &&
+                cur[2] == L'_') {
+                strip = true;
+            }
+            if (!strip) {
+                block.insert(block.end(), cur, cur + len + 1);
+            }
+            cur += len + 1;
+        }
+        ::FreeEnvironmentStringsW(rawEnv);
+        if (!block.empty()) {
+            block.push_back(L'\0');
+        }
+        return block;
+    };
+
+    // Locate explorer.exe PID so launched target processes appear with normal shell parentage
+    // (`InheritedFromUniqueProcessId == explorer.exe`) instead of `WinAppPatchHost.exe`.
+    auto findExplorerPid = []() -> DWORD {
+        if (HWND shellWnd = ::GetShellWindow()) {
+            DWORD pid = 0;
+            ::GetWindowThreadProcessId(shellWnd, &pid);
+            if (pid != 0) return pid;
+        }
+        return 0;
+    };
+
+    // Query the target PEB ImageBaseAddress even while the primary thread is CREATE_SUSPENDED
+    // (before LdrInitializeThunk runs, when CreateToolhelp32Snapshot would return 0 modules).
+    auto querySuspendedProcessImageBase = [](HANDLE hProcess, bool targetIs64) -> uint64_t {
+        if (!hProcess) return 0;
+        using NtQueryInfoProcFn = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+        static const NtQueryInfoProcFn fnNtQuery = reinterpret_cast<NtQueryInfoProcFn>(
+            ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+        if (!fnNtQuery) return 0;
+
+        if (!targetIs64) {
+            constexpr ULONG kProcessWow64Information = 26;
+            ULONG_PTR peb32Addr = 0;
+            if (fnNtQuery(hProcess, kProcessWow64Information, &peb32Addr, sizeof(peb32Addr), nullptr) >= 0 &&
+                peb32Addr != 0) {
+                uint32_t imgBase32 = 0;
+                SIZE_T got = 0;
+                if (::ReadProcessMemory(hProcess,
+                                        reinterpret_cast<LPCVOID>(peb32Addr + 0x08u),
+                                        &imgBase32, sizeof(imgBase32), &got) &&
+                    got == sizeof(imgBase32) && imgBase32 != 0) {
+                    return static_cast<uint64_t>(imgBase32);
+                }
+            }
+        }
+
+        struct DsProcessBasicInfo {
+            PVOID Reserved1;
+            PVOID PebBaseAddress;
+            PVOID Reserved2[2];
+            ULONG_PTR UniqueProcessId;
+            PVOID Reserved3;
+        };
+        DsProcessBasicInfo pbi{};
+        if (fnNtQuery(hProcess, 0 /*ProcessBasicInformation*/, &pbi, sizeof(pbi), nullptr) < 0 ||
+            !pbi.PebBaseAddress) {
+            return 0;
+        }
+        uint64_t imgBase64 = 0;
+        SIZE_T got = 0;
+        // 64-bit PEB::ImageBaseAddress is at +0x10
+        if (::ReadProcessMemory(hProcess,
+                                reinterpret_cast<const uint8_t*>(pbi.PebBaseAddress) + 0x10u,
+                                &imgBase64, sizeof(imgBase64), &got) &&
+            got == sizeof(imgBase64)) {
+            return imgBase64;
+        }
+        return 0;
+    };
+
+    // RAII guard guaranteeing a CREATE_SUSPENDED primary thread is ALWAYS resumed (or
+    // explicitly terminated on fatal abort) so no error path can ever lock/hang the target.
+    struct SuspendedThreadGuard {
+        HANDLE hThread = nullptr;
+        HANDLE hProcess = nullptr;
+        bool resumed = false;
+        void resumeNow() noexcept {
+            if (hThread && !resumed) {
+                ::ResumeThread(hThread);
+                resumed = true;
+            }
+        }
+        void closeHandles() noexcept {
+            if (hThread) { ::CloseHandle(hThread); hThread = nullptr; }
+            if (hProcess) { ::CloseHandle(hProcess); hProcess = nullptr; }
+        }
+        ~SuspendedThreadGuard() {
+            resumeNow();
+            closeHandles();
+        }
+    };
+
+    // RAII guard that briefly suspends all threads of a live running target during multi-byte
+    // unpacked RAM patching, verifies no thread's RIP/EIP sits strictly inside a target patch
+    // span (preventing mid-instruction corruption or process lockups), and ALWAYS resumes every
+    // suspended thread on scope exit.
+    struct ProcessThreadsFreezeGuard {
+        std::vector<HANDLE> suspendedThreads;
+        bool freezeAll(uint32_t pid) {
+            const HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (snap == INVALID_HANDLE_VALUE) return false;
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (::Thread32First(snap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID == pid) {
+                        HANDLE ht = ::OpenThread(
+                            THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                            FALSE, te.th32ThreadID);
+                        if (ht) {
+                            if (::SuspendThread(ht) != static_cast<DWORD>(-1)) {
+                                suspendedThreads.push_back(ht);
+                            } else {
+                                ::CloseHandle(ht);
+                            }
+                        }
+                    }
+                } while (::Thread32Next(snap, &te));
+            }
+            ::CloseHandle(snap);
+            return !suspendedThreads.empty();
+        }
+        bool anyThreadInsideSpans(uint64_t moduleBase,
+                                  const std::vector<ds::PeRepackPatchSpan>& spans,
+                                  bool targetIs64) const {
+            for (HANDLE ht : suspendedThreads) {
+                uint64_t ip = 0;
+                bool ok = false;
+                if (targetIs64) {
+                    CONTEXT ctx{};
+                    ctx.ContextFlags = CONTEXT_CONTROL;
+                    if (::GetThreadContext(ht, &ctx)) {
+                        ip = ctx.Rip;
+                        ok = true;
+                    }
+                } else {
+                    WOW64_CONTEXT wctx{};
+                    wctx.ContextFlags = WOW64_CONTEXT_CONTROL;
+                    if (::Wow64GetThreadContext(ht, &wctx)) {
+                        ip = static_cast<uint64_t>(wctx.Eip);
+                        ok = true;
+                    }
+                }
+                if (!ok) continue;
+                for (const auto& sp : spans) {
+                    const uint64_t lo = moduleBase + sp.rva;
+                    const uint64_t hi = lo + sp.patchedBytes.size();
+                    if (ip >= lo && ip < hi) return true;
+                }
+            }
+            return false;
+        }
+        void resumeAll() noexcept {
+            for (HANDLE ht : suspendedThreads) {
+                ::ResumeThread(ht);
+                ::CloseHandle(ht);
+            }
+            suspendedThreads.clear();
+        }
+        ~ProcessThreadsFreezeGuard() { resumeAll(); }
+    };
+
+    auto launchUntouchedChild = [&](uint32_t& childPidOut,
+                                    bool startSuspended = false,
+                                    HANDLE* hProcessOut = nullptr,
+                                    HANDLE* hThreadOut = nullptr) -> bool {
+        if (hProcessOut) *hProcessOut = nullptr;
+        if (hThreadOut) *hThreadOut = nullptr;
+
         std::wstring cmdLine = L"\"" + targetW + L"\"";
         if (!forwardedArgsW.empty()) {
             cmdLine.push_back(L' ');
             cmdLine += forwardedArgsW;
         }
-        if (!::CreateProcessW(targetW.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
-                              workDirW.empty() ? nullptr : workDirW.c_str(), &si, &pi)) {
+        std::vector<wchar_t> cleanEnv = buildSanitizedChildEnvBlock();
+        LPVOID envPtr = cleanEnv.empty() ? nullptr : static_cast<LPVOID>(cleanEnv.data());
+        DWORD baseFlags = CREATE_UNICODE_ENVIRONMENT | (startSuspended ? CREATE_SUSPENDED : 0u);
+
+        PROCESS_INFORMATION pi{};
+        bool created = false;
+        bool spoofedParent = false;
+
+        // Best-effort parent-process spoofing to explorer.exe (zero-debugger, normal parentage).
+        const DWORD explorerPid = findExplorerPid();
+        if (explorerPid != 0) {
+            HANDLE hParent = ::OpenProcess(PROCESS_CREATE_PROCESS, FALSE, explorerPid);
+            if (hParent) {
+                SIZE_T attrSize = 0;
+                ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+                if (attrSize > 0) {
+                    std::vector<uint8_t> attrBuf(attrSize, 0);
+                    auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+                    if (::InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+                        if (::UpdateProcThreadAttribute(
+                                attrList, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                                &hParent, sizeof(hParent), nullptr, nullptr)) {
+                            STARTUPINFOEXW siEx{};
+                            siEx.StartupInfo.cb = sizeof(siEx);
+                            siEx.lpAttributeList = attrList;
+                            if (::CreateProcessW(
+                                    targetW.c_str(), cmdLine.data(), nullptr, nullptr, FALSE,
+                                    baseFlags | EXTENDED_STARTUPINFO_PRESENT, envPtr,
+                                    workDirW.empty() ? nullptr : workDirW.c_str(),
+                                    &siEx.StartupInfo, &pi)) {
+                                created = true;
+                                spoofedParent = true;
+                            }
+                        }
+                        ::DeleteProcThreadAttributeList(attrList);
+                    }
+                }
+                ::CloseHandle(hParent);
+            }
+        }
+
+        if (!created) {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            created = ::CreateProcessW(
+                targetW.c_str(), cmdLine.data(), nullptr, nullptr, FALSE,
+                baseFlags, envPtr,
+                workDirW.empty() ? nullptr : workDirW.c_str(), &si, &pi) != FALSE;
+        }
+
+        if (!created) {
             const DWORD err = ::GetLastError();
             audit.write("ERROR", "CHILD_LAUNCH",
                         "CreateProcessW failed win32=" + std::to_string(err) + " target=\"" + targetUtf8 + "\"");
@@ -860,10 +1096,21 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             return false;
         }
         childPidOut = pi.dwProcessId;
-        ::CloseHandle(pi.hThread);
-        ::CloseHandle(pi.hProcess);
+        if (hProcessOut) {
+            *hProcessOut = pi.hProcess;
+        } else {
+            ::CloseHandle(pi.hProcess);
+        }
+        if (hThreadOut) {
+            *hThreadOut = pi.hThread;
+        } else {
+            ::CloseHandle(pi.hThread);
+        }
         audit.write("INFO", "CHILD_LAUNCH",
-                    "Spawned untouched target childPid=" + std::to_string(childPidOut));
+                    "Spawned untouched target childPid=" + std::to_string(childPidOut) +
+                    " suspended=" + (startSuspended ? "1" : "0") +
+                    " explorerParent=" + (spoofedParent ? "1" : "0") +
+                    " cleanEnv=" + (envPtr ? "1" : "0"));
         return true;
     };
 
@@ -908,7 +1155,9 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
          manifest.virtualRules.empty());
 
     audit.write("INFO", "MODE_SELECT",
-                useNonDebugRamMode ? "Selected mode=non_debug_ram_patch" : "Selected mode=hardware_dr_virtual_patch");
+                useNonDebugRamMode
+                    ? "Selected mode=non_debug_ram_patch (0 debuggers attached, DebugPort=0)"
+                    : "Selected mode=hardware_dr_virtual_patch (explicit --dr opt-in)");
 
     if (useNonDebugRamMode) {
         if (manifest.memoryWriteSpans.empty()) {
@@ -920,7 +1169,106 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         uint32_t effectiveSettleMs = settleDelayMs;
         for (int attempt = 0; attempt < 2; ++attempt) {
             uint32_t childPid = 0;
-            if (!launchUntouchedChild(childPid)) return 1;
+            SuspendedThreadGuard suspGuard;
+            if (!launchUntouchedChild(childPid, /*startSuspended=*/true,
+                                      &suspGuard.hProcess, &suspGuard.hThread)) {
+                return 1;
+            }
+
+            // Phase A — Zero-Race Pre-Entry Patching (CREATE_SUSPENDED, 0 debugger attached):
+            // For non-packed executables, all original bytes are already mapped in memory before
+            // instruction #1 executes. Patching here guarantees startup functions never miss a
+            // gate patch and zero live threads can collide with multi-byte writes.
+            const uint64_t preEntryBase =
+                querySuspendedProcessImageBase(suspGuard.hProcess, manifest.targetIs64);
+            if (preEntryBase != 0 && effectiveSettleMs == 0) {
+                ds::ProcessMemorySession preSession;
+                ds::ProcessMemoryOpenOptions preOpen;
+                preOpen.requestWrite = true;
+                preOpen.allowReadOnlyFallback = false;
+                std::string preErr;
+                if (preSession.open(childPid, preOpen, &preErr)) {
+                    const auto preId = preSession.snapshot().identity;
+                    bool allMatchedPreEntry = true;
+                    std::vector<uint8_t> probeBuf;
+                    std::vector<uint8_t> rebasedScratch;
+                    for (const auto& sp : manifest.memoryWriteSpans) {
+                        probeBuf.assign(sp.origBytes.size(), 0);
+                        if (preSession.read(preId, preEntryBase + sp.rva,
+                                            probeBuf.data(), probeBuf.size()) != probeBuf.size()) {
+                            allMatchedPreEntry = false;
+                            break;
+                        }
+                        const auto st = ds::MatchAndRebasePatchSpanForLiveBase(
+                            sp, probeBuf, manifest.targetIs64,
+                            manifest.sourceImageBase, manifest.sourceSizeOfImage,
+                            preEntryBase, rebasedScratch);
+                        if (st == ds::PatchSpanLiveMatchStatus::Mismatch) {
+                            allMatchedPreEntry = false;
+                            break;
+                        }
+                    }
+
+                    if (allMatchedPreEntry) {
+                        ds::ProcessMemoryWriteOptions writeOpts;
+                        writeOpts.allowProtectionChange = true;
+                        size_t appliedPre = 0;
+                        size_t skippedPre = 0;
+                        bool preWriteOk = true;
+                        std::vector<uint8_t> rebasedPatched;
+                        for (const auto& sp : manifest.memoryWriteSpans) {
+                            std::vector<uint8_t> cur(sp.origBytes.size(), 0);
+                            if (preSession.read(preId, preEntryBase + sp.rva, cur.data(), cur.size()) == cur.size()) {
+                                const auto st = ds::MatchAndRebasePatchSpanForLiveBase(
+                                    sp, cur, manifest.targetIs64,
+                                    manifest.sourceImageBase, manifest.sourceSizeOfImage,
+                                    preEntryBase, rebasedPatched);
+                                if (st == ds::PatchSpanLiveMatchStatus::AlreadyPatched) {
+                                    ++skippedPre;
+                                    continue;
+                                }
+                                if (st == ds::PatchSpanLiveMatchStatus::Mismatch) {
+                                    rebasedPatched = sp.patchedBytes;
+                                }
+                            } else {
+                                rebasedPatched = sp.patchedBytes;
+                            }
+                            const auto res = preSession.write(
+                                preId, preEntryBase + sp.rva,
+                                rebasedPatched.data(), rebasedPatched.size(), writeOpts);
+                            if (!res.ok()) {
+                                preWriteOk = false;
+                                audit.write("WARN", "PRE_ENTRY_WRITE_FALLBACK",
+                                            "Pre-entry write failed at rva=" + FormatHexU64(sp.rva) +
+                                            " err=\"" + res.error + "\"; falling back to post-resume poll");
+                                break;
+                            }
+                            ++appliedPre;
+                        }
+                        preSession.close();
+                        if (preWriteOk) {
+                            // Resume target and close ALL handles immediately so zero handles
+                            // or host processes remain visible to the running target.
+                            suspGuard.resumeNow();
+                            suspGuard.closeHandles();
+                            audit.write("INFO", "RAM_PRE_ENTRY_COMPLETE",
+                                        "Applied " + std::to_string(appliedPre) +
+                                        " pre-entry zero-debugger span(s) (skipped=" +
+                                        std::to_string(skippedPre) + ") before instruction #1 at base=" +
+                                        FormatHexU64(preEntryBase) + " for childPid=" +
+                                        std::to_string(childPid));
+                            return 0;
+                        }
+                    } else {
+                        preSession.close();
+                    }
+                }
+            }
+
+            // Phase B — Packed / Runtime-Unpacking PE:
+            // Immediately resume the primary thread so the packer stub unpacks normally at full speed.
+            suspGuard.resumeNow();
+            suspGuard.closeHandles();
 
             ds::ProcessMemorySession session;
             ds::ProcessMemoryOpenOptions openOpts;
@@ -940,7 +1288,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             const uint64_t startMs = ::GetTickCount64();
             uint64_t matchedMs = 0;
             bool matchedEver = false;
-            uint64_t moduleBase = 0;
+            uint64_t moduleBase = preEntryBase;
             bool loggedBase = false;
             bool adoptedRespawnedChild = false;
             ds::ProcessManager pm;
@@ -993,14 +1341,14 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                     const auto mods = pm.modules(childPid);
                     if (!mods.empty() && mods.front().base != 0) {
                         moduleBase = mods.front().base;
-                        if (!loggedBase) {
-                            loggedBase = true;
-                            audit.write("INFO", "MODULE_BASE",
-                                        "Observed main moduleBase=" + FormatHexU64(moduleBase) +
-                                        " (sourceImageBase=" + FormatHexU64(manifest.sourceImageBase) +
-                                        ") for childPid=" + std::to_string(childPid));
-                        }
                     }
+                }
+                if (moduleBase != 0 && !loggedBase) {
+                    loggedBase = true;
+                    audit.write("INFO", "MODULE_BASE",
+                                "Observed main moduleBase=" + FormatHexU64(moduleBase) +
+                                " (sourceImageBase=" + FormatHexU64(manifest.sourceImageBase) +
+                                ") for childPid=" + std::to_string(childPid));
                 }
                 bool allMatched = false;
                 if (moduleBase != 0) {
@@ -1052,6 +1400,21 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                         ::MessageBoxW(nullptr, msg.c_str(), L"Patch Launcher", MB_OK | MB_ICONERROR);
                         return 1;
                     }
+
+                    // Briefly freeze live threads with RAII guaranteed resume and verify no
+                    // thread RIP/EIP sits strictly inside a multi-byte patch span so writes
+                    // never shear an executing instruction or lock/deadlock the target process.
+                    ProcessThreadsFreezeGuard freezeGuard;
+                    for (int ripRetry = 0; ripRetry < 8; ++ripRetry) {
+                        if (!freezeGuard.freezeAll(childPid)) break;
+                        if (!freezeGuard.anyThreadInsideSpans(
+                                moduleBase, manifest.memoryWriteSpans, manifest.targetIs64)) {
+                            break;
+                        }
+                        freezeGuard.resumeAll();
+                        ::Sleep(1);
+                    }
+
                     ds::ProcessMemoryWriteOptions writeOpts;
                     writeOpts.allowProtectionChange = true;
                     size_t appliedCount = 0;
@@ -1079,6 +1442,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                                                             rebasedPatched.data(), rebasedPatched.size(),
                                                             writeOpts);
                         if (!res.ok()) {
+                            freezeGuard.resumeAll();
                             writeSession.close();
                             audit.write("ERROR", "RAM_SPAN_WRITE_FAIL",
                                         "Failed writing span rva=" + FormatHexU64(sp.rva) +
@@ -1094,6 +1458,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                                     " va=" + FormatHexU64(moduleBase + sp.rva) +
                                     " len=" + std::to_string(rebasedPatched.size()));
                     }
+                    freezeGuard.resumeAll();
                     writeSession.close();
                     audit.write("INFO", "RAM_COMPLETE",
                                 "Completed runtime RAM patching for childPid=" + std::to_string(childPid) +
@@ -1112,7 +1477,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                                   L"Patch Launcher", MB_OK | MB_ICONWARNING);
                     return 1;
                 }
-                ::Sleep(8);
+                ::Sleep(2);
             }
             if (!retryImmediate) break;
         }

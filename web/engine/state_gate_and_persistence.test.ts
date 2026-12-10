@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { SAMPLE_BINARIES } from './sampleBinaries';
 import {
+  analyzeFunctionStartLockRisk,
   parseBinaryBuffer,
   tracePrerequisiteStateDependency,
 } from './binaryParser';
@@ -91,7 +92,7 @@ test('backward state-gate tracer finds checked flag, upstream writer, and enable
   assert.equal(traceByFlag.writers[0].functionName, 'init_username_hasher_stage');
 });
 
-test('worker session bypasses upstream enabler gate and exports anti-tamper DR0-DR3 patch.cmd', () => {
+test('worker session bypasses upstream enabler gate and exports zero-debugger default + opt-in DR0-DR3 patch.cmd', () => {
   const bytes = buildSessionPortal();
   const session = new BinaryAnalysisSession();
   const meta = session.loadBinary(bytes, 'session_portal_x64.exe');
@@ -109,21 +110,29 @@ test('worker session bypasses upstream enabler gate and exports anti-tamper DR0-
   assert.ok(mutated, 'bypassEnablerGate must succeed');
   assert.equal(mutated.patches.length, 1);
 
-  const exported = session.exportPatchBundle();
-  assert.ok(exported, 'exportPatchBundle must succeed');
-  // Single executable code patch uses zero-byte hardware DR0-DR3 virtual patching!
-  assert.equal(exported.bundle.patchStrategy, 'zero_byte_dr_virtual');
-  assert.equal(exported.bundle.codePatchCount, 1);
-  assert.equal(exported.bundle.dataPatchCount, 0);
-  assert.match(exported.bundle.manifestJson, /zero_byte_dr_virtual/);
-  assert.match(exported.bundle.batchScript, /DisasmStudio\.exe/);
-  assert.equal(exported.bundle.realNormalTargetFileName, meta.fileName);
+  // Default export uses zero-debugger pre-entry live RAM mode so anti-debug checks never detect a debugger
+  const exportedDefault = session.exportPatchBundle();
+  assert.ok(exportedDefault, 'default exportPatchBundle must succeed');
+  assert.equal(exportedDefault.bundle.patchStrategy, 'ram_live_untouched_disk');
+  assert.equal(exportedDefault.bundle.codePatchCount, 1);
+  assert.equal(exportedDefault.bundle.dataPatchCount, 0);
+  assert.match(exportedDefault.bundle.manifestJson, /ram_live_untouched_disk/);
+  assert.match(exportedDefault.bundle.batchScript, /--force-ram/);
+  assert.match(exportedDefault.bundle.batchScript, /DisasmStudio\.exe/);
+  assert.equal(exportedDefault.bundle.realNormalTargetFileName, meta.fileName);
+  assert.ok(exportedDefault.bundle.patchedChecksum !== 0);
 
-  // Verify PE CheckSum on offline patched bytes is non-zero and valid
-  assert.ok(exported.bundle.patchedChecksum !== 0);
+  // Explicit --dr opt-in still builds zero-byte hardware DR0-DR3 virtual patching
+  const exportedDr = session.exportPatchBundle({ preferDrVirtualMode: true });
+  assert.ok(exportedDr, 'opt-in DR exportPatchBundle must succeed');
+  assert.equal(exportedDr.bundle.patchStrategy, 'zero_byte_dr_virtual');
+  assert.equal(exportedDr.bundle.codePatchCount, 1);
+  assert.equal(exportedDr.bundle.dataPatchCount, 0);
+  assert.match(exportedDr.bundle.manifestJson, /zero_byte_dr_virtual/);
+  assert.match(exportedDr.bundle.batchScript, /--dr/);
 });
 
-test('hybrid anti-tamper strategy triggers when mixing .text code patches and .rdata string patches', () => {
+test('hybrid DR strategy triggers on explicit opt-in when mixing .text code patches and .rdata string patches', () => {
   const bytes = buildSessionPortal();
   const session = new BinaryAnalysisSession();
   const meta = session.loadBinary(bytes, 'session_portal_x64.exe');
@@ -145,11 +154,62 @@ test('hybrid anti-tamper strategy triggers when mixing .text code patches and .r
   });
   assert.ok(strPatched, 'string patch must succeed');
 
-  const exported = session.exportPatchBundle();
-  assert.ok(exported);
-  assert.equal(exported.bundle.patchStrategy, 'hybrid_dr_plus_data');
-  assert.equal(exported.bundle.codePatchCount, 1);
-  assert.equal(exported.bundle.dataPatchCount, 1);
+  const exportedDefault = session.exportPatchBundle();
+  assert.ok(exportedDefault);
+  assert.equal(exportedDefault.bundle.patchStrategy, 'ram_live_untouched_disk');
+  assert.equal(exportedDefault.bundle.codePatchCount, 1);
+  assert.equal(exportedDefault.bundle.dataPatchCount, 1);
+
+  const exportedDr = session.exportPatchBundle({ preferDrVirtualMode: true });
+  assert.ok(exportedDr);
+  assert.equal(exportedDr.bundle.patchStrategy, 'hybrid_dr_plus_data');
+  assert.equal(exportedDr.bundle.codePatchCount, 1);
+  assert.equal(exportedDr.bundle.dataPatchCount, 1);
+});
+
+test('process-lock risk guard blocks blind force_fn_return_1 on stateful functions and traces non-starting functions by name', () => {
+  const bytes = buildSessionPortal();
+  const session = new BinaryAnalysisSession();
+  const meta = session.loadBinary(bytes, 'session_portal_x64.exe');
+
+  const initFn = meta.functions.find((f) => f.name === 'init_username_hasher_stage');
+  const pureFn = meta.functions.find((f) => f.name === 'verify_token_hash_and_len');
+  assert.ok(initFn, 'expected init_username_hasher_stage');
+  assert.ok(pureFn, 'expected verify_token_hash_and_len');
+
+  const initRisk = analyzeFunctionStartLockRisk(bytes, meta.sections, meta.imports, initFn.va, initFn.size);
+  assert.equal(initRisk.mayLockProcessIfSkipped, true, 'state writer function must be flagged as lock-risky');
+  assert.ok(initRisk.criticalSideEffects.length >= 1, 'expected global state write detection');
+
+  const pureRisk = analyzeFunctionStartLockRisk(bytes, meta.sections, meta.imports, pureFn.va, pureFn.size);
+  assert.equal(pureRisk.mayLockProcessIfSkipped, false, 'pure validator should not be flagged as lock-risky');
+
+  // StateGate prerequisite must carry stageOrder, mayLockProcessIfSkipped, and refuse force_fn_return_1
+  const stateGate = meta.prerequisites.find((p) => p.kind === 'state_gate');
+  assert.ok(stateGate, 'expected state_gate prerequisite');
+  assert.equal(stateGate.mayLockProcessIfSkipped, true);
+  assert.ok(stateGate.stageOrder !== undefined);
+  assert.equal(
+    stateGate.patchOptions.some((o) => o.mode === 'force_fn_return_1'),
+    false,
+    'state_gate must not expose blind force_fn_return_1'
+  );
+  let refusedErr: unknown = null;
+  try {
+    session.applyPrerequisitePatch(stateGate.id, 'force_fn_return_1');
+  } catch (err) {
+    refusedErr = err;
+  }
+  assert.ok(refusedErr, 'worker session must refuse force_fn_return_1 on lock-risky state_gate');
+  assert.match(String(refusedErr), /Refused unsafe Force Return 1/i);
+
+  // Direct Function-Start Trace by function name ("Why won't init_username_hasher_stage start?")
+  const fnTrace = session.traceStateDependency('init_username_hasher_stage');
+  assert.ok(fnTrace, 'expected function-start trace for init_username_hasher_stage');
+  assert.equal(fnTrace.isFunctionStartTrace, true);
+  assert.equal(fnTrace.targetFunctionName, 'init_username_hasher_stage');
+  assert.ok(fnTrace.lockImpactSummary && fnTrace.lockImpactSummary.length > 0);
+  assert.ok(fnTrace.writers.length >= 1, 'expected at least 1 enabler/caller entry');
 });
 
 test('workspace persistence saves bookmarks, patches, and parent-to-unpacked creation links across reloads', () => {

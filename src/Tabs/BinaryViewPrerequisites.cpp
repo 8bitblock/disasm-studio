@@ -404,6 +404,9 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                 }
                 const bool canForceFnReturn =
                     checkInExec &&
+                    !r.mayLockProcessIfSkipped &&
+                    r.kind != StartupReqKind::StateGate &&
+                    r.kind != StartupReqKind::ProcessLock &&
                     r.kind != StartupReqKind::ConfigFile &&
                     r.kind != StartupReqKind::RegistryState &&
                     r.kind != StartupReqKind::NetworkEndpoint &&
@@ -414,8 +417,14 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                         applyRequirementPlan(r, StartupPatchStrategy::ForceValidatorReturnTrue);
                     }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Patches validator function entry at 0x%llX with `mov eax, 1; ret` (B8 01 00 00 00 C3) so every caller skips this prerequisite.",
+                        ImGui::SetTooltip("Patches pure validator entry at 0x%llX with `mov eax, 1; ret` (B8 01 00 00 00 C3).",
                                           static_cast<unsigned long long>(r.checkVA));
+                    }
+                } else if (r.mayLockProcessIfSkipped) {
+                    if (r.hasGateVA && r.gateMode == StartupGateMode::Enforced) ImGui::SameLine();
+                    ui::Badge("LOCK GUARD", theme::col::warn());
+                    if (ImGui::IsItemHovered() && !r.lockRiskReason.empty()) {
+                        ImGui::SetTooltip("%s", r.lockRiskReason.c_str());
                     }
                 }
             }
@@ -593,6 +602,7 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             } else {
                 std::string lq = query;
                 for (char& ch : lq) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                // Match string literals first, then function names ("Why won't this function start?")
                 for (const auto& s : strRefs) {
                     std::string ls = s.text;
                     for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -602,18 +612,29 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                         break;
                     }
                 }
+                if (resolvedVA == 0) {
+                    for (const auto& f : funcSpans) {
+                        std::string lf = f.name;
+                        for (char& ch : lf) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (lf.find(lq) != std::string::npos) {
+                            resolvedVA = f.address;
+                            matchedHint = f.name;
+                            break;
+                        }
+                    }
+                }
             }
             if (resolvedVA != 0) {
                 prereqCustomTrace_ = TracePrerequisiteStateDependency(
                     bin, ctx.staticDisassembler(), resolvedVA, funcSpans, strRefs, matchedHint);
                 if (!prereqCustomTrace_.valid) {
                     prereqPatchStatusOk_ = false;
-                    prereqPatchStatus_ = "No global state flag check found near the supplied address/string.";
+                    prereqPatchStatus_ = "No global state flag check or guarded caller chain found for the supplied target.";
                 }
             } else {
                 prereqCustomTrace_ = {};
                 prereqPatchStatusOk_ = false;
-                prereqPatchStatus_ = "Could not match \"" + query + "\" to a valid hex VA or binary string.";
+                prereqPatchStatus_ = "Could not match \"" + query + "\" to a valid hex VA, function name, or binary string.";
             }
         }
 
@@ -623,10 +644,20 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::panelHeader());
             if (ImGui::BeginChild("##dep_trace_card", ImVec2(0, 0),
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                if (tr.isFunctionStartTrace && !tr.targetFunctionName.empty()) {
+                    ImGui::TextColored(theme::col::accent(), "Function-Start & Caller-Gate Trace: %s @ 0x%llX",
+                                       tr.targetFunctionName.c_str(),
+                                       static_cast<unsigned long long>(tr.targetFunctionVA));
+                }
                 if (!tr.errorString.empty())
                     ImGui::TextColored(theme::col::warn(), "Downstream Error: \"%s\"", tr.errorString.c_str());
-                ImGui::TextColored(theme::col::warn(), "Why flipping the error branch alone fails:");
+                ImGui::TextColored(theme::col::warn(), tr.isFunctionStartTrace
+                    ? "Why this function may not start / lock the process:"
+                    : "Why flipping the error branch alone fails:");
                 ImGui::TextWrapped("%s", tr.whyNaivePatchFails.c_str());
+                if (!tr.lockImpactSummary.empty() && tr.lockImpactSummary != tr.whyNaivePatchFails) {
+                    ImGui::TextColored(theme::col::bad(), "Process Lock Impact: %s", tr.lockImpactSummary.c_str());
+                }
 
                 if (tr.hasCheckedVarVA) {
                     ImGui::Text("Checked State Variable: ");

@@ -3346,13 +3346,14 @@ bool App::savePatchLauncher(bool immediateMode) {
         allCodeSpansCompiledToDr = compileActiveVirtualPatchRules(manifest.virtualRules, drCompileErr);
     }
 
-    if (allCodeSpansCompiledToDr && !manifest.virtualRules.empty()) {
-        // Default to zero-byte hardware DR0-DR3 virtual patching (0 bytes modified on disk
-        // or in `.text` RAM) so self-CRC / integrity checks never report "file corrupt".
-        // Any non-executable `.rdata`/`.data` spans remain in memoryWriteSpans for hybrid apply.
-        manifest.useMemoryWriteFallback = false;
-    } else if (!manifest.memoryWriteSpans.empty()) {
+    if (!manifest.memoryWriteSpans.empty()) {
+        // Default to zero-debugger runtime RAM patching (0 Win32 debuggers attached,
+        // EPROCESS->DebugPort == 0, 0 kernel DebugObjects, pre-entry suspended write for
+        // non-packed PEs + RAII frozen-thread write for packed PEs). Compiled virtualRules
+        // are still stored in the manifest for explicit `--dr` opt-in on continuous .text CRC apps.
         manifest.useMemoryWriteFallback = true;
+    } else if (allCodeSpansCompiledToDr && !manifest.virtualRules.empty()) {
+        manifest.useMemoryWriteFallback = false;
     } else {
         repackPopup_.error = drCompileErr.empty()
             ? "No enabled byte patches exist in mapped sections to export."

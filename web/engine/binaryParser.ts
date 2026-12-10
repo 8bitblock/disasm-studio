@@ -11,6 +11,7 @@ import type {
   PrerequisiteHashAlgorithm,
   PrerequisitePatchOption,
   StartupDependencyTrace,
+  StartupFunctionLockRisk,
   StartupPrerequisite,
   StartupPrerequisiteEvaluation,
   StartupStateWriter,
@@ -884,7 +885,8 @@ function discoverStartupPrerequisites(
   sections: BinarySection[],
   strings: ExtractedString[],
   functions: BinaryFunction[],
-  entryPointVa: number
+  entryPointVa: number,
+  imports: BinaryImport[] = []
 ): StartupPrerequisite[] {
   const reqs: StartupPrerequisite[] = [];
   const lowerStrings = strings.map((s) => s.value.toLowerCase());
@@ -1125,13 +1127,13 @@ function discoverStartupPrerequisites(
     if (stateGateIdx >= 4) break;
     const ls = s.value.toLowerCase();
     if (
-      !/hasn'?t started|has not started|not started|not initialized|uninitialized|algorithm has not|hasher not|stage not|complete username|must run|login first|start first/.test(
+      !/hasn'?t started|has not started|not started|did not start|failed to start|never started|not initialized|uninitialized|algorithm has not|hasher not|stage not|complete username|must run|login first|start first|process locked|deadlock|still waiting|waiting for/.test(
         ls
       )
     ) {
       continue;
     }
-    const trace = tracePrerequisiteStateDependency(bytes, sections, strings, functions, s.va);
+    const trace = tracePrerequisiteStateDependency(bytes, sections, strings, functions, s.va, imports);
     if (!trace) continue;
     const primaryWriter = trace.writers.find((w) => w.isEnablingWrite) ?? trace.writers[0];
     const gateVa = primaryWriter?.enablerGateVa ?? trace.errorCheckVa ?? entryPointVa;
@@ -1151,35 +1153,33 @@ function discoverStartupPrerequisites(
           : 'Auto-Bypass Enabler Gate (NOP)',
         summary: jumpsAccept
           ? `Converts upstream branch at 0x${primaryWriter.enablerGateVa.toString(16)} into unconditional JMP so ${primaryWriter.functionName} runs and initializes 0x${(trace.checkedVarVa ?? 0).toString(16)}.`
-          : `NOPs upstream skip-branch at 0x${primaryWriter.enablerGateVa.toString(16)} so ${primaryWriter.functionName} executes \`${primaryWriter.instructionText}\` and starts this stage.`,
+          : `NOPs upstream skip-branch at 0x${primaryWriter.enablerGateVa.toString(16)} so ${primaryWriter.functionName} executes \`${primaryWriter.instructionText}\` and starts this stage (prevents non-starting function lock).`,
         targetVa: primaryWriter.enablerGateVa,
         fileOffset: gateFileOff >= 0 ? gateFileOff : 0,
         byteCapacity: primaryWriter.enablerGateSize ?? 2,
       });
     }
-    if (primaryWriter) {
-      const fnTargetVa = checkFn?.va ?? gateVa;
-      const fnFileOff = vaToFileOffset(sections, fnTargetVa);
-      patchOptions.push({
-        mode: 'force_fn_return_1',
-        label: `Force ${checkFn?.name ?? 'check'} Return 1`,
-        summary:
-          'Forces downstream check function to return 1 (note: only skips the guard; prefer bypassing the upstream enabler gate above so the algorithm actually initializes).',
-        targetVa: fnTargetVa,
-        fileOffset: fnFileOff >= 0 ? fnFileOff : 0,
-        byteCapacity: 6,
-      });
-    }
+
+    const lsVal = s.value.toLowerCase();
+    const isLockKind =
+      lsVal.includes('locked') ||
+      lsVal.includes('deadlock') ||
+      lsVal.includes('waiting for') ||
+      lsVal.includes('did not start') ||
+      lsVal.includes('failed to start') ||
+      lsVal.includes('never started');
 
     reqs.push({
       id: `state_gate_${stateGateIdx++}`,
-      label: 'Prerequisite Stage / State Initialization Gate',
-      kind: 'state_gate',
-      categoryLabel: 'State / Init Gate',
+      label: isLockKind
+        ? 'Non-Starting Function / Process Lock Gate'
+        : 'Prerequisite Stage / State Initialization Gate',
+      kind: isLockKind ? 'process_lock' : 'state_gate',
+      categoryLabel: isLockKind ? 'Process Lock / Init Gate' : 'State / Init Gate',
       whatItDoes: `Checks global state flag 0x${(trace.checkedVarVa ?? 0).toString(16)} (${trace.checkedVarLabel ?? 'g_state'}) before allowing this stage; fails with "${s.value}" if the upstream initializer never ran.`,
       ruleSteps: trace.stepByStepGuide,
-      onPassSummary: `Upstream initializer (${primaryWriter?.functionName ?? 'producer'}) sets state flag 0x${(trace.checkedVarVa ?? 0).toString(16)} != 0 and stage runs.`,
-      onFailSummary: `Reports "${s.value}" — flipping only this downstream jump hides the error message without starting the algorithm.`,
+      onPassSummary: `Upstream initializer (${primaryWriter?.functionName ?? 'producer'}) sets state flag 0x${(trace.checkedVarVa ?? 0).toString(16)} != 0 and stage starts cleanly.`,
+      onFailSummary: `Reports "${s.value}" — flipping only this downstream jump or forcing early return hides the message without starting the algorithm, which can lock downstream stages.`,
       gateVa: checkFn?.va ?? gateVa,
       gateBranchVa: primaryWriter?.enablerGateVa,
       gateBranchSize: primaryWriter?.enablerGateSize,
@@ -1189,12 +1189,242 @@ function discoverStartupPrerequisites(
       ruleSummary: `Upstream stage must write non-zero to 0x${(trace.checkedVarVa ?? 0).toString(16)} before this check executes`,
       exampleValid: 'DS-2026-PRO-OK',
       status: 'Enforced',
+      stageOrder: 1,
+      mayLockProcessIfSkipped: true,
+      lockRiskReason: `Skipping ${primaryWriter?.functionName ?? 'the initializer'} or forcing early return 1 leaves state flag 0x${(trace.checkedVarVa ?? 0).toString(16)} unset, preventing dependent functions from starting and risking a process lock. Bypass the upstream enabler branch instead.`,
+      criticalSideEffects: primaryWriter
+        ? [`Upstream writer ${primaryWriter.functionName} initializes 0x${(trace.checkedVarVa ?? 0).toString(16)} (${primaryWriter.instructionText})`]
+        : [],
       patchOptions,
       dependencyTrace: trace,
     } as StartupPrerequisite);
   }
 
+  // Detect blocking synchronization / lock imports that can lock the process if an initializer is skipped
+  const lockImports = imports.filter((im) => {
+    const ln = im.name.toLowerCase();
+    return (
+      ln.includes('waitforsingleobject') ||
+      ln.includes('waitformultipleobjects') ||
+      ln.includes('entercriticalsection') ||
+      ln.includes('acquiresrwlock') ||
+      ln.includes('sleepconditionvariable') ||
+      ln.includes('waitonaddress') ||
+      ln.includes('suspendthread') ||
+      ln.includes('setevent') ||
+      ln.includes('releasemutex')
+    );
+  });
+  if (lockImports.length > 0 && !reqs.some((r) => r.id === 'process_sync_lock')) {
+    reqs.push({
+      id: 'process_sync_lock',
+      label: 'Blocking Synchronization / Process Lock Primitives',
+      kind: 'process_lock',
+      categoryLabel: 'Process Lock / Wait',
+      whatItDoes: `Imports blocking OS synchronization APIs (${lockImports.map((i) => i.name).slice(0, 3).join(', ')}) that wait for an upstream startup stage or worker to signal readiness.`,
+      ruleSteps: [
+        `Uses ${lockImports.map((i) => i.name).slice(0, 3).join(', ')} to coordinate startup/worker execution.`,
+        'Bypass prerequisite conditions at the controlling branch rather than applying Force Return 1 on functions that signal events/mutexes.',
+      ],
+      onPassSummary: 'Upstream initializer runs and signals wait/lock primitive so process remains responsive.',
+      onFailSummary: 'Skipped initializer never signals lock/event, leaving target process hung or locked.',
+      gateVa: lockImports[0].iatVa || entryPointVa,
+      functionName: 'sync_wait',
+      ruleSummary: 'Upstream initializer must execute and signal synchronization primitives',
+      exampleValid: 'Upstream stage active',
+      status: 'Enforced',
+      stageOrder: 3,
+      mayLockProcessIfSkipped: true,
+      lockRiskReason: `Target imports ${lockImports[0].name}. Blindly applying Force Return 1 on initializer functions skips lock/event signaling and can lock the process.`,
+      criticalSideEffects: lockImports.slice(0, 4).map((im) => `Import: ${im.module}!${im.name}`),
+      patchOptions: [],
+    });
+  }
+
+  // Side-effect & Process-Lock Risk Pass + Stage Ordering across every discovered prerequisite
+  for (const req of reqs) {
+    if (req.stageOrder === undefined) {
+      if (req.kind === 'state_gate' || req.kind === 'process_lock') req.stageOrder = 1;
+      else if (req.kind === 'login_name' || req.kind === 'login_date' || req.kind === 'input_length')
+        req.stageOrder = 1;
+      else if (req.kind === 'hash_checksum' || req.kind === 'license_key') req.stageOrder = 2;
+      else req.stageOrder = 3;
+    }
+    const fn = functions.find(
+      (f) => f.name === req.functionName || (req.gateVa >= f.va && req.gateVa < f.va + Math.max(f.size, 64))
+    );
+    if (fn) {
+      const risk = analyzeFunctionStartLockRisk(bytes, sections, imports, fn.va, fn.size);
+      if (risk.mayLockProcessIfSkipped) {
+        req.mayLockProcessIfSkipped = true;
+        if (!req.lockRiskReason) req.lockRiskReason = risk.plainRiskReason;
+        req.criticalSideEffects = [
+          ...(req.criticalSideEffects ?? []),
+          ...risk.criticalSideEffects.filter((s) => !(req.criticalSideEffects ?? []).includes(s)),
+        ].slice(0, 6);
+        // Demote / remove unsafe `force_fn_return_1` when skipping the function can lock the process
+        req.patchOptions = req.patchOptions.filter((o) => o.mode !== 'force_fn_return_1');
+      }
+    }
+  }
+
   return reqs;
+}
+
+/**
+ * Inspect an executable function for critical side effects (global state writes,
+ * blocking wait/sync API calls, or spin-wait loops) that would cause a non-starting
+ * function or lock the process if blindly bypassed with `Force Return 1`.
+ */
+export function analyzeFunctionStartLockRisk(
+  bytes: Uint8Array,
+  sections: BinarySection[],
+  imports: BinaryImport[],
+  funcVa: number,
+  funcSize = 0
+): StartupFunctionLockRisk {
+  const empty: StartupFunctionLockRisk = {
+    mayLockProcessIfSkipped: false,
+    hasBlockingWaitOrSpinLoop: false,
+    criticalSideEffects: [],
+    blockingPrimitives: [],
+    plainRiskReason: '',
+  };
+  if (bytes.length === 0 || sections.length === 0 || !funcVa) return empty;
+  const off = vaToFileOffset(sections, funcVa);
+  if (off < 0 || off >= bytes.length) return empty;
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const scanLen = Math.min(bytes.length - off, funcSize > 0 ? Math.min(funcSize, 2048) : 512);
+  const isDataVa = (va: number): boolean => {
+    const s = sections.find(
+      (sec) => va >= sec.virtualAddress && va < sec.virtualAddress + Math.max(sec.virtualSize, sec.rawSize)
+    );
+    return Boolean(s && !s.executable);
+  };
+
+  const syncIatMap = new Map<number, string>();
+  for (const im of imports) {
+    if (!im.iatVa) continue;
+    const ln = im.name.toLowerCase();
+    if (
+      ln.includes('waitforsingleobject') ||
+      ln.includes('waitformultipleobjects') ||
+      ln.includes('entercriticalsection') ||
+      ln.includes('leavecriticalsection') ||
+      ln.includes('acquiresrwlock') ||
+      ln.includes('releasesrwlock') ||
+      ln.includes('sleepconditionvariable') ||
+      ln.includes('wakeconditionvariable') ||
+      ln.includes('wakeallconditionvariable') ||
+      ln.includes('waitonaddress') ||
+      ln.includes('suspendthread') ||
+      ln.includes('resumethread') ||
+      ln.includes('createthread') ||
+      ln.includes('_beginthread') ||
+      ln.includes('setevent') ||
+      ln.includes('releasemutex') ||
+      ln.includes('releasesemaphore') ||
+      ln.includes('enablewindow')
+    ) {
+      syncIatMap.set(im.iatVa, im.name);
+    }
+  }
+
+  let globalWriteCount = 0;
+  let lastReadDataVa = 0;
+  let hasBlockingWaitOrSpinLoop = false;
+  let spinWaitFlagVa: number | undefined;
+  const criticalSideEffects: string[] = [];
+  const blockingPrimitives: string[] = [];
+
+  for (let i = 0; i < scanLen; i++) {
+    const va = funcVa + i;
+    const b0 = bytes[off + i];
+    const b1 = i + 1 < scanLen ? bytes[off + i + 1] : 0;
+
+    if (i + 7 <= scanLen && b0 === 0xc6 && b1 === 0x05) {
+      const dst = va + 7 + dv.getInt32(off + i + 2, true);
+      if (isDataVa(dst)) {
+        globalWriteCount++;
+        if (criticalSideEffects.length < 4)
+          criticalSideEffects.push(`Initializes global state byte @ 0x${dst.toString(16)}`);
+      }
+    } else if (i + 10 <= scanLen && b0 === 0xc7 && b1 === 0x05) {
+      const dst = va + 10 + dv.getInt32(off + i + 2, true);
+      if (isDataVa(dst)) {
+        globalWriteCount++;
+        if (criticalSideEffects.length < 4)
+          criticalSideEffects.push(`Initializes global state dword @ 0x${dst.toString(16)}`);
+      }
+    } else if (i + 6 <= scanLen && (b0 === 0x88 || b0 === 0x89) && (b1 & 0xc7) === 0x05) {
+      const dst = va + 6 + dv.getInt32(off + i + 2, true);
+      if (isDataVa(dst)) {
+        globalWriteCount++;
+        if (criticalSideEffects.length < 4)
+          criticalSideEffects.push(`Writes global state @ 0x${dst.toString(16)}`);
+      }
+    }
+
+    if (
+      i + 7 <= scanLen &&
+      ((b0 === 0x80 && b1 === 0x3d) || (b0 === 0x83 && b1 === 0x3d) || (b0 === 0xf6 && b1 === 0x05))
+    ) {
+      const memVa = va + 7 + dv.getInt32(off + i + 2, true);
+      if (isDataVa(memVa)) lastReadDataVa = memVa;
+    }
+
+    if (i + 6 <= scanLen && b0 === 0xff && b1 === 0x15) {
+      const iatVa = va + 6 + dv.getInt32(off + i + 2, true);
+      const api = syncIatMap.get(iatVa);
+      if (api) {
+        blockingPrimitives.push(api);
+        criticalSideEffects.push(`Calls sync/thread API ${api} @ 0x${va.toString(16)}`);
+        const ln = api.toLowerCase();
+        if (
+          ln.includes('wait') ||
+          ln.includes('entercritical') ||
+          ln.includes('acquiresrw') ||
+          ln.includes('sleepcondition') ||
+          ln.includes('suspend')
+        ) {
+          hasBlockingWaitOrSpinLoop = true;
+        }
+      }
+    }
+
+    if (lastReadDataVa !== 0 && i + 2 <= scanLen && (b0 === 0x74 || b0 === 0x75)) {
+      const rel8 = dv.getInt8(off + i + 1);
+      if (rel8 < 0 && rel8 >= -24) {
+        hasBlockingWaitOrSpinLoop = true;
+        spinWaitFlagVa = lastReadDataVa;
+        blockingPrimitives.push(`Spin-wait loop on 0x${lastReadDataVa.toString(16)} @ 0x${va.toString(16)}`);
+        criticalSideEffects.push(`Spins waiting for global flag 0x${lastReadDataVa.toString(16)}`);
+      }
+    }
+  }
+
+  const mayLockProcessIfSkipped =
+    globalWriteCount > 0 || blockingPrimitives.length > 0 || hasBlockingWaitOrSpinLoop;
+  let plainRiskReason = '';
+  if (mayLockProcessIfSkipped) {
+    if (hasBlockingWaitOrSpinLoop && spinWaitFlagVa !== undefined) {
+      plainRiskReason = `Function spins waiting on global flag 0x${spinWaitFlagVa.toString(16)} — if the upstream initializer fails to start or is skipped, the process locks.`;
+    } else if (blockingPrimitives.length > 0) {
+      plainRiskReason = `Function touches synchronization/thread primitive ${blockingPrimitives[0]}. Forcing early return 1 skips setup/unlocking and can lock the process.`;
+    } else {
+      plainRiskReason = `Function initializes ${globalWriteCount} global state variable(s). Forcing early return 1 prevents initialization from running and can stop downstream functions from starting or lock the process.`;
+    }
+  }
+
+  return {
+    mayLockProcessIfSkipped,
+    hasBlockingWaitOrSpinLoop,
+    spinWaitFlagVa,
+    criticalSideEffects,
+    blockingPrimitives,
+    plainRiskReason,
+  };
 }
 
 const JCC_NAMES = [
@@ -1226,7 +1456,8 @@ export function tracePrerequisiteStateDependency(
   sections: BinarySection[],
   strings: ExtractedString[],
   functions: BinaryFunction[],
-  targetVaOrQuery: number | string
+  targetVaOrQuery: number | string,
+  imports: BinaryImport[] = []
 ): StartupDependencyTrace | null {
   if (bytes.length === 0 || sections.length === 0) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -1245,9 +1476,10 @@ export function tracePrerequisiteStateDependency(
     return Boolean(s && s.executable);
   };
 
-  // Resolve target query (number VA, hex string, or case-insensitive substring of a binary string)
+  // Resolve target query (number VA, hex string, binary string substring, OR function name!)
   let targetVa = 0;
   let errorString: string | undefined;
+  let matchedFuncExplicit: BinaryFunction | undefined;
   if (typeof targetVaOrQuery === 'number') {
     targetVa = targetVaOrQuery;
     const hit = strings.find((s) => s.va === targetVa);
@@ -1262,10 +1494,16 @@ export function tracePrerequisiteStateDependency(
       if (hit) errorString = hit.value;
     } else {
       const lq = trimmed.toLowerCase();
-      const hit = strings.find((s) => s.value.toLowerCase().includes(lq));
-      if (!hit) return null;
-      targetVa = hit.va;
-      errorString = hit.value;
+      const strHit = strings.find((s) => s.value.toLowerCase().includes(lq));
+      if (strHit) {
+        targetVa = strHit.va;
+        errorString = strHit.value;
+      } else {
+        const fnHit = functions.find((f) => f.name.toLowerCase().includes(lq));
+        if (!fnHit) return null;
+        targetVa = fnHit.va;
+        matchedFuncExplicit = fnHit;
+      }
     }
   }
   if (!targetVa) return null;
@@ -1387,23 +1625,31 @@ export function tracePrerequisiteStateDependency(
     }
   }
 
-  if (!checkedVarVa) return null;
-
   const findEnablerGateBefore = (
     siteVa: number,
     funcStartVa: number
   ): Pick<
     StartupStateWriter,
-    'enablerGateVa' | 'enablerGateSize' | 'enablerGateJumpsToAccept' | 'enablerGateInsn' | 'enablerSummary'
+    | 'enablerGateVa'
+    | 'enablerGateSize'
+    | 'enablerGateJumpsToAccept'
+    | 'enablerPolarity'
+    | 'enablerGateInsn'
+    | 'enablerSummary'
   > => {
-    const scanStart = Math.max(funcStartVa, siteVa - 64);
+    const scanStart = Math.max(funcStartVa, siteVa - 96);
     if (scanStart >= siteVa) return {};
     const off = vaToFileOffset(sections, scanStart);
     if (off < 0) return {};
     const span = Math.min(siteVa - scanStart, bytes.length - off);
     let best: Pick<
       StartupStateWriter,
-      'enablerGateVa' | 'enablerGateSize' | 'enablerGateJumpsToAccept' | 'enablerGateInsn' | 'enablerSummary'
+      | 'enablerGateVa'
+      | 'enablerGateSize'
+      | 'enablerGateJumpsToAccept'
+      | 'enablerPolarity'
+      | 'enablerGateInsn'
+      | 'enablerSummary'
     > = {};
     for (let i = 0; i + 2 <= span; i++) {
       const va = scanStart + i;
@@ -1412,21 +1658,23 @@ export function tracePrerequisiteStateDependency(
         const rel8 = dv.getInt8(off + i + 1);
         const dst = va + 2 + rel8;
         const mnem = JCC_NAMES[b0 - 0x70];
-        if (dst > siteVa && dst <= siteVa + 128) {
+        if (dst > siteVa && dst <= siteVa + 160) {
           best = {
             enablerGateVa: va,
             enablerGateSize: 2,
             enablerGateJumpsToAccept: false,
+            enablerPolarity: 'jumps_to_reject',
             enablerGateInsn: `${mnem} 0x${dst.toString(16)}`,
-            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} skips past the state writer — NOP it so this stage starts unconditionally.`,
+            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} skips past the target site — NOP it so this stage starts unconditionally.`,
           };
         } else if (dst > va && dst <= siteVa) {
           best = {
             enablerGateVa: va,
             enablerGateSize: 2,
             enablerGateJumpsToAccept: true,
+            enablerPolarity: 'jumps_to_accept',
             enablerGateInsn: `${mnem} 0x${dst.toString(16)}`,
-            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} jumps into the initializer block — convert to unconditional JMP to always start this stage.`,
+            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} jumps into the target block — convert to unconditional JMP to always start this stage.`,
           };
         }
       } else if (i + 6 <= span && b0 === 0x0f && bytes[off + i + 1] >= 0x80 && bytes[off + i + 1] <= 0x8f) {
@@ -1438,22 +1686,170 @@ export function tracePrerequisiteStateDependency(
             enablerGateVa: va,
             enablerGateSize: 6,
             enablerGateJumpsToAccept: false,
+            enablerPolarity: 'jumps_to_reject',
             enablerGateInsn: `${mnem} 0x${dst.toString(16)}`,
-            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} skips past the state writer — NOP it so this stage starts unconditionally.`,
+            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} skips past the target site — NOP it so this stage starts unconditionally.`,
           };
         } else if (dst > va && dst <= siteVa) {
           best = {
             enablerGateVa: va,
             enablerGateSize: 6,
             enablerGateJumpsToAccept: true,
+            enablerPolarity: 'jumps_to_accept',
             enablerGateInsn: `${mnem} 0x${dst.toString(16)}`,
-            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} jumps into the initializer block — convert to unconditional JMP to always start this stage.`,
+            enablerSummary: `Upstream branch ${mnem} 0x${dst.toString(16)} jumps into the target block — convert to unconditional JMP to always start this stage.`,
           };
         }
       }
     }
     return best;
   };
+
+  // If the user explicitly queried a function name or an executable function VA with no
+  // local checked state flag, trace multi-hop callers (up to 3 hops) + side-effect lock risk
+  // to show WHY this function may not start and how to bypass its controlling caller gate safely!
+  if ((!checkedVarVa || matchedFuncExplicit) && isExecVa(targetVa)) {
+    const fnInfo = matchedFuncExplicit
+      ? { va: matchedFuncExplicit.va, name: matchedFuncExplicit.name, size: matchedFuncExplicit.size }
+      : (() => {
+          const found = functions.find((f) => targetVa >= f.va && targetVa < f.va + Math.max(f.size, 64));
+          return found ? { va: found.va, name: found.name, size: found.size } : { va: targetVa, name: `sub_${targetVa.toString(16)}`, size: 256 };
+        })();
+    const lockRisk = analyzeFunctionStartLockRisk(bytes, sections, imports, fnInfo.va, fnInfo.size);
+
+    if (lockRisk.spinWaitFlagVa !== undefined && !checkedVarVa) {
+      checkedVarVa = lockRisk.spinWaitFlagVa;
+    } else if (!checkedVarVa || matchedFuncExplicit) {
+      const callerWriters: StartupStateWriter[] = [];
+      let frontier: Array<{ calleeVa: number; chain: string[] }> = [{ calleeVa: fnInfo.va, chain: [fnInfo.name] }];
+      const visitedFuncs = new Set<number>([fnInfo.va]);
+      const seenCalls = new Set<number>();
+
+      for (let hop = 1; hop <= 3 && frontier.length > 0 && callerWriters.length < 12; hop++) {
+        const nextFrontier: Array<{ calleeVa: number; chain: string[] }> = [];
+        for (const node of frontier) {
+          for (const csec of sections) {
+            if (!csec.executable || csec.rawSize < 5 || csec.rawOffset >= bytes.length) continue;
+            const climit = Math.min(csec.rawSize, bytes.length - csec.rawOffset, 2 * 1024 * 1024);
+            for (let k = 0; k + 5 <= climit && callerWriters.length < 12; k++) {
+              if (bytes[csec.rawOffset + k] !== 0xe8) continue;
+              const callVa = csec.virtualAddress + k;
+              const dst = callVa + 5 + dv.getInt32(csec.rawOffset + k + 1, true);
+              if (dst !== node.calleeVa || seenCalls.has(callVa)) continue;
+              seenCalls.add(callVa);
+              const callerFn = findFunc(callVa);
+              const chain = [callerFn.name, ...node.chain];
+              const gate = findEnablerGateBefore(callVa, callerFn.va);
+              callerWriters.push({
+                writeVa: callVa,
+                functionVa: callerFn.va,
+                functionName: callerFn.name,
+                instructionText: `call ${node.chain[0]} (0x${node.calleeVa.toString(16)})`,
+                valueWritten: `starts ${fnInfo.name}`,
+                isEnablingWrite: true,
+                hopDepth: hop,
+                callerChain: chain,
+                ...gate,
+              });
+              if (callerFn.va !== callVa && !visitedFuncs.has(callerFn.va)) {
+                visitedFuncs.add(callerFn.va);
+                nextFrontier.push({ calleeVa: callerFn.va, chain });
+              }
+            }
+          }
+        }
+        frontier = nextFrontier;
+      }
+
+      // Also scan inside the target function itself for internal guard branches that skip
+      // its own global state initialization writes (e.g., `test eax, eax; je skip; mov [flag], 1`).
+      const fnOff = vaToFileOffset(sections, fnInfo.va);
+      if (fnOff >= 0 && callerWriters.length < 12) {
+        const fnScanLen = Math.min(bytes.length - fnOff, fnInfo.size > 0 ? Math.min(fnInfo.size, 2048) : 512);
+        for (let k = 0; k < fnScanLen && callerWriters.length < 12; k++) {
+          const wVa = fnInfo.va + k;
+          const b0 = bytes[fnOff + k];
+          const b1 = k + 1 < fnScanLen ? bytes[fnOff + k + 1] : 0;
+          let dst = 0;
+          let insnText = '';
+          let valText = '';
+          if (k + 7 <= fnScanLen && b0 === 0xc6 && b1 === 0x05) {
+            dst = wVa + 7 + dv.getInt32(fnOff + k + 2, true);
+            const imm = bytes[fnOff + k + 6];
+            if (imm !== 0 && isDataVa(dst)) {
+              insnText = `mov byte ptr [0x${dst.toString(16)}], ${imm}`;
+              valText = `0x${imm.toString(16)} -> 0x${dst.toString(16)}`;
+            } else {
+              dst = 0;
+            }
+          } else if (k + 10 <= fnScanLen && b0 === 0xc7 && b1 === 0x05) {
+            dst = wVa + 10 + dv.getInt32(fnOff + k + 2, true);
+            const imm = dv.getUint32(fnOff + k + 6, true);
+            if (imm !== 0 && isDataVa(dst)) {
+              insnText = `mov dword ptr [0x${dst.toString(16)}], 0x${imm.toString(16)}`;
+              valText = `0x${imm.toString(16)} -> 0x${dst.toString(16)}`;
+            } else {
+              dst = 0;
+            }
+          }
+          if (!dst) continue;
+          const localGate = findEnablerGateBefore(wVa, fnInfo.va);
+          if (localGate.enablerGateVa !== undefined) {
+            callerWriters.push({
+              writeVa: wVa,
+              functionVa: fnInfo.va,
+              functionName: fnInfo.name,
+              instructionText: insnText,
+              valueWritten: valText,
+              isEnablingWrite: true,
+              hopDepth: 0,
+              callerChain: [fnInfo.name],
+              ...localGate,
+            });
+          }
+        }
+      }
+
+      if (callerWriters.length > 0 || lockRisk.mayLockProcessIfSkipped) {
+        callerWriters.sort((a, b) => {
+          const aHas = a.enablerGateVa !== undefined ? 1 : 0;
+          const bHas = b.enablerGateVa !== undefined ? 1 : 0;
+          if (aHas !== bHas) return bHas - aHas;
+          return (a.hopDepth ?? 9) - (b.hopDepth ?? 9);
+        });
+        const guide: string[] = [
+          `Target function ${fnInfo.name} @ 0x${fnInfo.va.toString(16)} has ${callerWriters.length} traced caller site(s) across up to 3 call-graph hops.`,
+        ];
+        if (callerWriters[0]?.enablerGateVa !== undefined) {
+          guide.push(
+            `Upstream caller gate \`${callerWriters[0].enablerGateInsn}\` @ 0x${callerWriters[0].enablerGateVa.toString(16)} in ${callerWriters[0].functionName} controls whether ${fnInfo.name} starts — use Auto-Bypass Enabler Gate there.`
+          );
+        }
+        if (lockRisk.criticalSideEffects.length > 0) {
+          guide.push(
+            `Process-lock guard: ${lockRisk.criticalSideEffects[0]} — avoid blind Force Return 1 so initialization completes.`
+          );
+        }
+        return {
+          isFunctionStartTrace: true,
+          targetFunctionVa: fnInfo.va,
+          targetFunctionName: fnInfo.name,
+          checkedVarLabel: `start_of_${fnInfo.name}`,
+          errorCheckVa: fnInfo.va,
+          errorString,
+          whyNaivePatchFails:
+            `Function ${fnInfo.name} (0x${fnInfo.va.toString(16)}) will not run its startup work if an upstream caller branch or internal guard branch skips past it. ` +
+            'Use Auto-Bypass Enabler Gate on the controlling branch below instead of blindly applying Force Return 1.',
+          lockImpactSummary: lockRisk.plainRiskReason || undefined,
+          blockingPrimitives: lockRisk.blockingPrimitives,
+          writers: callerWriters,
+          stepByStepGuide: guide,
+        };
+      }
+    }
+  }
+
+  if (!checkedVarVa) return null;
 
   // Scan all executable sections for instructions writing to checkedVarVa
   const writers: StartupStateWriter[] = [];
@@ -1464,28 +1860,45 @@ export function tracePrerequisiteStateDependency(
     seenWrites.add(writeVa);
     const fn = findFunc(writeVa);
     let gate = findEnablerGateBefore(writeVa, fn.va);
-    // If no conditional gate inside the writer's own function, check direct `E8` callers of `fn.va`
+    let hopDepth = 0;
+    let callerChain: string[] | undefined;
+    // If no conditional gate inside the writer's own function, walk up to 2 caller hops (`E8 rel32`)
     if (gate.enablerGateVa === undefined && fn.va !== writeVa) {
-      for (const csec of sections) {
-        if (!csec.executable || csec.rawSize < 5 || csec.rawOffset >= bytes.length) continue;
-        const climit = Math.min(csec.rawSize, bytes.length - csec.rawOffset, 2 * 1024 * 1024);
-        for (let k = 0; k + 5 <= climit; k++) {
-          if (bytes[csec.rawOffset + k] !== 0xe8) continue;
-          const callVa = csec.virtualAddress + k;
-          const dst = callVa + 5 + dv.getInt32(csec.rawOffset + k + 1, true);
-          if (dst === fn.va) {
-            const callerFn = findFunc(callVa);
-            const callerGate = findEnablerGateBefore(callVa, callerFn.va);
-            if (callerGate.enablerGateVa !== undefined) {
-              gate = {
-                ...callerGate,
-                enablerSummary: `Caller ${callerFn.name} guards call to ${fn.name} via ${callerGate.enablerGateInsn} @ 0x${callerGate.enablerGateVa.toString(16)}.`,
-              };
-              break;
+      let frontier: Array<{ calleeVa: number; chain: string[] }> = [{ calleeVa: fn.va, chain: [fn.name] }];
+      const visited = new Set<number>([fn.va]);
+      for (let hop = 1; hop <= 2 && frontier.length > 0 && gate.enablerGateVa === undefined; hop++) {
+        const nextFrontier: Array<{ calleeVa: number; chain: string[] }> = [];
+        for (const node of frontier) {
+          for (const csec of sections) {
+            if (!csec.executable || csec.rawSize < 5 || csec.rawOffset >= bytes.length) continue;
+            const climit = Math.min(csec.rawSize, bytes.length - csec.rawOffset, 2 * 1024 * 1024);
+            for (let k = 0; k + 5 <= climit; k++) {
+              if (bytes[csec.rawOffset + k] !== 0xe8) continue;
+              const callVa = csec.virtualAddress + k;
+              const dst = callVa + 5 + dv.getInt32(csec.rawOffset + k + 1, true);
+              if (dst !== node.calleeVa) continue;
+              const callerFn = findFunc(callVa);
+              const chain = [callerFn.name, ...node.chain];
+              const callerGate = findEnablerGateBefore(callVa, callerFn.va);
+              if (callerGate.enablerGateVa !== undefined) {
+                hopDepth = hop;
+                callerChain = chain;
+                gate = {
+                  ...callerGate,
+                  enablerSummary: `Caller ${callerFn.name} (hop ${hop}) guards call to ${fn.name} via ${callerGate.enablerGateInsn} @ 0x${callerGate.enablerGateVa.toString(16)}.`,
+                };
+                break;
+              }
+              if (callerFn.va !== callVa && !visited.has(callerFn.va)) {
+                visited.add(callerFn.va);
+                nextFrontier.push({ calleeVa: callerFn.va, chain });
+              }
             }
+            if (gate.enablerGateVa !== undefined) break;
           }
+          if (gate.enablerGateVa !== undefined) break;
         }
-        if (gate.enablerGateVa !== undefined) break;
+        frontier = nextFrontier;
       }
     }
     writers.push({
@@ -1495,6 +1908,8 @@ export function tracePrerequisiteStateDependency(
       instructionText,
       valueWritten,
       isEnablingWrite,
+      hopDepth,
+      callerChain,
       ...gate,
     });
   };
@@ -2195,7 +2610,14 @@ export function parseBinaryBuffer(
   const { checksum } = computePeFileChecksum(bytes);
   const sha256 = bytes.length <= 16 * 1024 * 1024 ? sha256Hex(bytes) : `sampled-${fnv1a64Hex(bytes)}`;
   const fnv1a64 = fnv1a64Hex(bytes);
-  const prerequisites = discoverStartupPrerequisites(bytes, sections, strings, functions, entryPointVa);
+  const prerequisites = discoverStartupPrerequisites(
+    bytes,
+    sections,
+    strings,
+    functions,
+    entryPointVa,
+    imports
+  );
 
   return {
     bytes,

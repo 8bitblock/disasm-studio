@@ -2578,10 +2578,17 @@ bool ParseJsonPatchLauncherManifest(std::string_view jsonText,
     if (allSpans.empty()) {
         return fail("JSON patch manifest contains zero active patch spans.");
     }
-    // Attempt to compile executable code spans into zero-byte DR0-DR3 virtual rules so even
-    // web-exported `.patch.json` manifests avoid mutating `.text` bytes in RAM
-    // (which triggers self-CRC / "file corrupt" tamper checks). Non-executable data spans
-    // remain in `memoryWriteSpans` for hybrid DR + data application.
+    std::string requestedStrategy;
+    (void)extractStringField(jsonText, "patchStrategy", requestedStrategy);
+    const bool explicitDrRequested =
+        (requestedStrategy == "zero_byte_dr_virtual" ||
+         requestedStrategy == "hybrid_dr_plus_data");
+
+    // Compile executable code spans into DR0-DR3 virtual rules so explicit `--dr` opt-in
+    // (or manifests explicitly requesting `zero_byte_dr_virtual` / `hybrid_dr_plus_data`)
+    // can run zero-byte `.text` patching. By default (`ram_live_untouched_disk` or omitted),
+    // stay in zero-debugger runtime RAM mode (`useMemoryWriteFallback = true`, 0 debuggers
+    // attached, EPROCESS->DebugPort == 0) and retain all spans in `memoryWriteSpans`.
     std::vector<VirtualPatchRule> compiledRules;
     std::vector<PeRepackPatchSpan> dataSpans;
     bool allExecCompiled = true;
@@ -2603,12 +2610,16 @@ bool ParseJsonPatchLauncherManifest(std::string_view jsonText,
             allExecCompiled = false;
         }
     }
-    if (!compiledRules.empty() && allExecCompiled) {
+    if (explicitDrRequested && !compiledRules.empty() && allExecCompiled) {
         manifestOut.virtualRules = std::move(compiledRules);
         manifestOut.memoryWriteSpans = std::move(dataSpans);
         manifestOut.useMemoryWriteFallback = false;
     } else {
-        manifestOut.virtualRules.clear();
+        if (!compiledRules.empty() && allExecCompiled) {
+            manifestOut.virtualRules = std::move(compiledRules);
+        } else {
+            manifestOut.virtualRules.clear();
+        }
         manifestOut.memoryWriteSpans = std::move(allSpans);
         manifestOut.useMemoryWriteFallback = true;
     }

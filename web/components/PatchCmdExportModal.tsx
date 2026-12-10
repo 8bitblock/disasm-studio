@@ -66,6 +66,9 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
   const [settleDelayMs, setSettleDelayMs] = useState<number>(0);
   const [timeoutMs, setTimeoutMs] = useState<number>(20000);
   const [simulateAslr, setSimulateAslr] = useState<boolean>(true);
+  const [preferDrVirtualMode, setPreferDrVirtualMode] = useState<boolean>(
+    () => bundle.patchStrategy !== 'ram_live_untouched_disk'
+  );
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -79,21 +82,25 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
     selectedPatchVas: selectedVas,
     settleDelayMs,
     timeoutMs,
+    preferDrVirtualMode,
     simulatedLiveModuleBase: simulateAslr ? 0x7ff720000000 : undefined,
   });
 
   const handleOptionChange = async (
     nextVas: number[],
     nextSettle: number,
-    nextTimeout: number
+    nextTimeout: number,
+    nextPreferDr: boolean = preferDrVirtualMode
   ) => {
     setSelectedVas(nextVas);
     setSettleDelayMs(nextSettle);
     setTimeoutMs(nextTimeout);
+    setPreferDrVirtualMode(nextPreferDr);
     await onRebuildBundle({
       selectedPatchVas: nextVas,
       settleDelayMs: nextSettle,
       timeoutMs: nextTimeout,
+      preferDrVirtualMode: nextPreferDr,
     });
   };
 
@@ -181,14 +188,20 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
                 ? `Authored on ${bundle.analysisSourceFileName} · Polls live moduleBase+RVA at 8ms with 64KB-aligned ASLR pointer rebasing`
                 : `Target: ${bundle.realNormalTargetFileName} · ${bundle.patchCount} exported patch(es)`}
             </div>
-            <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-semibold text-[var(--ds-good)]">
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>
+            <div
+              className={`mt-1 flex items-start gap-1.5 font-mono text-[11px] font-semibold ${
+                bundle.patchStrategy === 'ram_live_untouched_disk'
+                  ? 'text-[var(--ds-good)]'
+                  : 'text-[var(--ds-warn)]'
+              }`}
+            >
+              <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="leading-snug">
                 {bundle.patchStrategy === 'zero_byte_dr_virtual'
-                  ? `Anti-Tamper: Zero-Byte HW DR0-DR3 (${bundle.codePatchCount} code slot${bundle.codePatchCount === 1 ? '' : 's'}, 0 .text bytes modified on disk or RAM)`
+                  ? `Opt-In HW DR0-DR3 (--dr): ${bundle.codePatchCount} code slot${bundle.codePatchCount === 1 ? '' : 's'} · Warning: attaches debug loop (can trigger anti-debug checks)`
                   : bundle.patchStrategy === 'hybrid_dr_plus_data'
-                    ? `Anti-Tamper: Hybrid DR0-DR3 (${bundle.codePatchCount} code) + Data (${bundle.dataPatchCount})`
-                    : 'Anti-Tamper: Live RAM Patch (Disk Untouched + PE CheckSum/Sig Repaired)'}
+                    ? `Opt-In Hybrid DR0-DR3 (--dr): ${bundle.codePatchCount} code + ${bundle.dataPatchCount} data · Warning: attaches debug loop`
+                    : 'Zero-Debugger Pre-Entry Live RAM (Default): 0 debuggers attached · DebugPort=0 · clean env · explorer.exe parent · untouched disk'}
               </span>
             </div>
           </div>
@@ -231,6 +244,28 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
         {/* Runtime Timing & Selective Patch Inclusion Controls */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--ds-border)] bg-[var(--ds-panel)] px-4 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-3">
+            <label
+              className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--ds-muted)]"
+              title="Default uses zero-debugger pre-entry memory patching so anti-debug checks never detect an attached debugger. Enable only if target checks .text RAM hashes instead of DebugPort."
+            >
+              <input
+                type="checkbox"
+                checked={preferDrVirtualMode}
+                onChange={(e) =>
+                  void handleOptionChange(
+                    selectedVas,
+                    settleDelayMs,
+                    timeoutMs,
+                    e.target.checked
+                  )
+                }
+                className="rounded border-[var(--ds-border)]"
+              />
+              <span className="font-mono text-[11px] text-[var(--ds-text)]">
+                Opt-in HW DR0-DR3 (--dr)
+              </span>
+            </label>
+
             <label className="inline-flex items-center gap-1.5 text-[var(--ds-muted)]">
               <span>Settle Delay (ms)</span>
               <input
@@ -243,7 +278,8 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
                   void handleOptionChange(
                     selectedVas,
                     Math.max(0, Number(e.target.value) || 0),
-                    timeoutMs
+                    timeoutMs,
+                    preferDrVirtualMode
                   )
                 }
                 className="w-20 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-0.5 font-mono text-xs text-[var(--ds-text)] tabular-nums"
@@ -262,7 +298,8 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
                   void handleOptionChange(
                     selectedVas,
                     settleDelayMs,
-                    Math.max(1000, Number(e.target.value) || 20000)
+                    Math.max(1000, Number(e.target.value) || 20000),
+                    preferDrVirtualMode
                   )
                 }
                 className="w-24 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-0.5 font-mono text-xs text-[var(--ds-text)] tabular-nums"
@@ -442,6 +479,8 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ds-border)] bg-[var(--ds-header)] px-4 py-3">
           <div className="font-mono text-xs text-[var(--ds-muted)]">
             CLI flags: <code className="text-[var(--ds-text)]">--run</code> ·{' '}
+            <code className="text-[var(--ds-text)]">--force-ram</code> ·{' '}
+            <code className="text-[var(--ds-text)]">--dr</code> ·{' '}
             <code className="text-[var(--ds-text)]">--list</code> ·{' '}
             <code className="text-[var(--ds-text)]">--copy</code> ·{' '}
             <code className="text-[var(--ds-text)]">--in-place</code> ·{' '}
