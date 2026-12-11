@@ -1255,10 +1255,33 @@ private:
     StagePrerequisiteDiagnosis prereqStageDiag_;
     std::vector<StringGateRoute> prereqStringGates_;
 
+    // Dedicated Crackme Login & Username-Hash Gate Helper & Patch Generator state
+    CrackmeLoginHashHelperReport crackmeHelperReport_;
+    DocumentResultIdentity crackmeHelperOwner_;
+    uint64_t crackmeHelperImageRev_ = ~0ull;
+    bool crackmeHelperDirty_ = true;
+    char crackmeLoginHint_[96]{};
+    char crackmeHashHint_[96]{};
+    char crackmeCompareHint_[96]{};
+    char crackmePassStrHint_[64]{};
+    char crackmeFailStrHint_[64]{};
+    std::vector<uint8_t> crackmeStepSelected_;
+
+    // Strings panel quick-navigation to controlling conditional jump / caller gate
+    uint64_t selectedStringVA_ = 0;
+    std::string selectedStringText_;
+    uint64_t stringGateNavVA_ = 0;
+    uint64_t stringGateNavImageRev_ = ~0ull;
+    std::vector<StringGateRoute> stringGateNavRoutes_;
+    size_t stringGateNavIndex_ = 0;
+
     std::vector<std::string> decompPythonSplitLines_;
 
     const StartupRequirementsReport& ensureStartupRequirements(AppContext& ctx);
     void traceStringOrFunctionInPrerequisites(AppContext& ctx, uint64_t targetVA, const std::string& label);
+    void jumpToStringControllingGate(AppContext& ctx, uint64_t stringVA, const std::string& stringText, bool cycleNext = false);
+    void openCrackmeLoginHashHelperWithHint(AppContext& ctx, uint64_t targetVA, const std::string& label);
+    void refreshCrackmeLoginHashHelper(AppContext& ctx);
     void renderPrerequisites(AppContext& ctx);
     void renderBpGutterPopup(AppContext& ctx);
     void renderFunctionAbiGuideSection(AppContext& ctx);

@@ -4217,6 +4217,35 @@ StagePrerequisiteDiagnosis DiagnoseUnstartedFunctionPrerequisites(
                 bool earlyRet = false;
                 bool branchBypass = false;
                 if (findPatchDiffInRange(binary, pristineBytes, checkStart, checkEnd, diffVA, earlyRet, branchBypass)) {
+                    // Do NOT flag an intentional enabling branch patch (e.g., NOPing a Jcc that
+                    // originally skipped over `w.writeVA`, or converting a Jcc into `w.writeVA` to
+                    // an unconditional JMP) as an active conflict!
+                    bool isEnablingPatch = false;
+                    if (!earlyRet && branchBypass) {
+                        uint64_t diffOff = 0;
+                        const auto& curBytes = binary.bytes();
+                        const size_t maxBytes = std::min(curBytes.size(), pristineBytes.size());
+                        if (binary.vaToOffset(diffVA, diffOff) && diffOff + 2 <= maxBytes) {
+                            const uint8_t pb0 = pristineBytes[diffOff];
+                            const uint8_t cb0 = curBytes[diffOff];
+                            uint64_t origTarget = 0;
+                            if (pb0 >= 0x70u && pb0 <= 0x7Fu) {
+                                origTarget = static_cast<uint64_t>(static_cast<int64_t>(diffVA + 2) +
+                                                                   static_cast<int8_t>(pristineBytes[diffOff + 1]));
+                                if (origTarget > w.writeVA && cb0 == 0x90u) isEnablingPatch = true;
+                                if (origTarget > diffVA && origTarget <= w.writeVA && cb0 == 0xEBu &&
+                                    curBytes[diffOff + 1] == pristineBytes[diffOff + 1]) isEnablingPatch = true;
+                            } else if (diffOff + 6 <= maxBytes && pb0 == 0x0Fu &&
+                                       pristineBytes[diffOff + 1] >= 0x80u && pristineBytes[diffOff + 1] <= 0x8Fu) {
+                                origTarget = static_cast<uint64_t>(static_cast<int64_t>(diffVA + 6) +
+                                                                   readI32(pristineBytes.data() + diffOff + 2));
+                                if (origTarget > w.writeVA && cb0 == 0x90u) isEnablingPatch = true;
+                                if (origTarget > diffVA && origTarget <= w.writeVA && cb0 == 0xE9u) isEnablingPatch = true;
+                            }
+                        }
+                    }
+                    if (isEnablingPatch) continue;
+
                     dep.bypassedByActivePatch = true;
                     dep.conflictingPatchVA = diffVA;
                     if (earlyRet) {
@@ -4396,6 +4425,1048 @@ StagePrerequisiteDiagnosis DiagnoseUnstartedFunctionPrerequisites(
     return diag;
 }
 
+namespace {
+
+bool buildBranchGatePatchBytes(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    uint64_t gateVA,
+    bool forceTaken,
+    std::vector<uint8_t>& origBytesOut,
+    std::vector<uint8_t>& patchedBytesOut,
+    std::string& origInsnOut,
+    std::string& patchedInsnOut,
+    bool& alreadySatisfiedOut) {
+    origBytesOut.clear();
+    patchedBytesOut.clear();
+    origInsnOut.clear();
+    patchedInsnOut.clear();
+    alreadySatisfiedOut = false;
+
+    size_t avail = 0;
+    const uint8_t* raw = binary.ptrFromVA(gateVA, avail);
+    if (!raw || avail < 2) return false;
+
+    auto readI32 = [](const uint8_t* q) -> int32_t {
+        int32_t v = 0;
+        std::memcpy(&v, q, 4);
+        return v;
+    };
+
+    uint32_t gateLen = 0;
+    uint64_t targetVA = 0;
+    bool isShortJcc = false;
+    bool isNearJcc = false;
+    bool isAlreadyJmp = false;
+    bool isAlreadyNop = false;
+
+    if (raw[0] >= 0x70u && raw[0] <= 0x7Fu) {
+        gateLen = 2;
+        isShortJcc = true;
+        targetVA = static_cast<uint64_t>(static_cast<int64_t>(gateVA + 2) + static_cast<int8_t>(raw[1]));
+        origInsnOut = std::string(jccMnemonicFromOpcode(raw[0] - 0x70u)) + " " + hexVa(targetVA);
+    } else if (avail >= 6 && raw[0] == 0x0Fu && raw[1] >= 0x80u && raw[1] <= 0x8Fu) {
+        gateLen = 6;
+        isNearJcc = true;
+        targetVA = static_cast<uint64_t>(static_cast<int64_t>(gateVA + 6) + readI32(raw + 2));
+        origInsnOut = std::string(jccMnemonicFromOpcode(raw[1] - 0x80u)) + " " + hexVa(targetVA);
+    } else if (raw[0] == 0xEBu) {
+        gateLen = 2;
+        isAlreadyJmp = true;
+        targetVA = static_cast<uint64_t>(static_cast<int64_t>(gateVA + 2) + static_cast<int8_t>(raw[1]));
+        origInsnOut = "jmp " + hexVa(targetVA);
+    } else if (avail >= 5 && raw[0] == 0xE9u) {
+        gateLen = (avail >= 6 && raw[5] == 0x90u) ? 6u : 5u;
+        isAlreadyJmp = true;
+        targetVA = static_cast<uint64_t>(static_cast<int64_t>(gateVA + 5) + readI32(raw + 1));
+        origInsnOut = "jmp " + hexVa(targetVA);
+    } else if (raw[0] == 0x90u) {
+        gateLen = (avail >= 6 && raw[1] == 0x90u && raw[2] == 0x90u && raw[3] == 0x90u && raw[4] == 0x90u && raw[5] == 0x90u) ? 6u : 2u;
+        isAlreadyNop = true;
+        origInsnOut = "nop (x" + std::to_string(gateLen) + ")";
+    } else if (decoder) {
+        Instruction ins;
+        if (decoder->decodeOne(raw, std::min<size_t>(avail, 16u), gateVA, ins) && ins.length >= 2 && ins.isBranch && !ins.isCall && !ins.isRet) {
+            gateLen = ins.length;
+            targetVA = ins.branchTarget;
+            origInsnOut = ins.mnemonic + (ins.operands.empty() ? "" : (" " + ins.operands));
+            const std::string lm = toLower(ins.mnemonic);
+            if (lm == "jmp") isAlreadyJmp = true;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if (avail < gateLen) return false;
+    origBytesOut.assign(raw, raw + gateLen);
+
+    if (forceTaken) {
+        if (isAlreadyJmp) {
+            patchedBytesOut = origBytesOut;
+            patchedInsnOut = origInsnOut;
+            alreadySatisfiedOut = true;
+            return true;
+        }
+        if (isShortJcc) {
+            patchedBytesOut = { 0xEBu, raw[1] };
+            patchedInsnOut = "jmp " + hexVa(targetVA);
+            return true;
+        }
+        if (isNearJcc) {
+            const int32_t disp = readI32(raw + 2);
+            const int32_t jmpDisp = disp + 1;
+            patchedBytesOut.assign(6, 0x90u);
+            patchedBytesOut[0] = 0xE9u;
+            std::memcpy(patchedBytesOut.data() + 1, &jmpDisp, 4);
+            patchedInsnOut = "jmp " + hexVa(targetVA) + "; nop";
+            return true;
+        }
+        return false;
+    }
+
+    // !forceTaken -> fall through via NOPs
+    if (isAlreadyNop) {
+        patchedBytesOut = origBytesOut;
+        patchedInsnOut = origInsnOut;
+        alreadySatisfiedOut = true;
+        return true;
+    }
+    patchedBytesOut.assign(gateLen, 0x90u);
+    patchedInsnOut = "nop (x" + std::to_string(gateLen) + ")";
+    return true;
+}
+
+bool stringLooksLikePass(std::string_view text, std::string_view customPassHint) {
+    const std::string low = toLower(text);
+    if (!customPassHint.empty()) {
+        const std::string ch = toLower(customPassHint);
+        if (!ch.empty() && low.find(ch) != std::string::npos) return true;
+    }
+    return containsAny(low, {
+        "access granted", "granted", "pass", "passed", "welcome", "success",
+        "correct", "valid", "unlocked", "cracked", "congrat", "flag{", "authenticated",
+        "logged in", "stage 2", "hashing page", "verified"
+    });
+}
+
+bool stringLooksLikeFail(std::string_view text, std::string_view customFailHint) {
+    const std::string low = toLower(text);
+    if (!customFailHint.empty()) {
+        const std::string ch = toLower(customFailHint);
+        if (!ch.empty() && low.find(ch) != std::string::npos) return true;
+    }
+    return containsAny(low, {
+        "invalid", "wrong", "denied", "fail", "failed", "error", "bad ",
+        "incorrect", "try again", "hasn't started", "hasnt started", "not started",
+        "not initialized", "uninitialized", "rejected", "locked", "mismatch"
+    });
+}
+
+bool stringLooksLikeNotStarted(std::string_view text) {
+    const std::string low = toLower(text);
+    return containsAny(low, {
+        "hasn't started", "hasnt started", "not started", "not initialized",
+        "uninitialized", "not ready", "not running", "init failed", "missing state"
+    });
+}
+
+} // namespace
+
+CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes,
+    std::span<const StartupFunctionSpan> functions,
+    std::span<const StartupStringRef> strings,
+    const CrackmeLoginHashHelperRequest& request) {
+    CrackmeLoginHashHelperReport report;
+    if (!binary.loaded()) {
+        report.summary = "Load a binary to run the Crackme Login & Username-Hash Gate Helper.";
+        return report;
+    }
+
+    const bool is64 = binary.is64Bit();
+    const uint64_t imgBase = binary.imageBase();
+    auto readI32 = [](const uint8_t* q) -> int32_t { int32_t v = 0; std::memcpy(&v, q, 4); return v; };
+    auto readU32 = [](const uint8_t* q) -> uint32_t { uint32_t v = 0; std::memcpy(&v, q, 4); return v; };
+
+    auto isVaInData = [&](uint64_t va, bool* writableOut = nullptr) -> bool {
+        for (const auto& s : binary.sections()) {
+            const uint64_t lo = imgBase + s.virtualAddress;
+            const uint64_t sz = std::max(s.virtualSize, s.rawSize);
+            if (va >= lo && va < lo + sz) {
+                if (writableOut) {
+                    *writableOut = ((s.characteristics & 0x80000000u) != 0u) ||
+                                   s.name == ".data" || s.name == ".bss";
+                }
+                return !s.executable;
+            }
+        }
+        return false;
+    };
+
+    std::unordered_map<uint64_t, std::string> stringMap;
+    stringMap.reserve(strings.size());
+    for (const auto& s : strings) stringMap[s.address] = s.text;
+
+    auto resolveStringAt = [&](uint64_t va) -> std::string {
+        if (auto it = stringMap.find(va); it != stringMap.end()) return it->second;
+        return readShortPrintableStringAtVA(binary, va);
+    };
+
+    std::vector<StartupFunctionSpan> sortedFuncs(functions.begin(), functions.end());
+    std::sort(sortedFuncs.begin(), sortedFuncs.end(),
+              [](const StartupFunctionSpan& a, const StartupFunctionSpan& b) { return a.address < b.address; });
+
+    auto findSpanForVA = [&](uint64_t va) -> StartupFunctionSpan {
+        for (const auto& f : sortedFuncs) {
+            const uint64_t fEnd = f.address + (f.size ? f.size : 512u);
+            if (va >= f.address && va < fEnd) return f;
+        }
+        StartupFunctionSpan synth;
+        synth.address = va;
+        synth.size = 512;
+        synth.name = "sub_" + hexVa(va).substr(2);
+        return synth;
+    };
+
+    struct LocalBranch {
+        uint64_t gateVA = 0;
+        uint32_t gateSize = 0;
+        uint64_t targetVA = 0;
+        uint64_t fallthroughVA = 0;
+        std::string gateInsn;
+        uint64_t compareVA = 0;
+        std::string compareInsn;
+        bool comparesGlobalState = false;
+        uint64_t comparedGlobalVA = 0;
+        bool targetHasPassStr = false;
+        bool targetHasFailStr = false;
+        bool targetHasNotStartedStr = false;
+        bool fallHasPassStr = false;
+        bool fallHasFailStr = false;
+        bool fallHasNotStartedStr = false;
+        bool targetIsEarlyZeroRet = false;
+        bool fallIsEarlyZeroRet = false;
+        std::string evidenceStr;
+    };
+
+    struct FnProfile {
+        StartupFunctionSpan span;
+        std::vector<uint64_t> stateVarsWritten;
+        std::vector<uint64_t> stateVarsRead;
+        std::vector<std::pair<uint64_t, std::string>> strRefs; // (codeVA, text)
+        std::vector<LocalBranch> branches;
+        bool hasHashConstant = false;
+        bool hasHashApi = false;
+        bool hasCompareApi = false;
+    };
+
+    std::unordered_map<uint64_t, std::string> hashIatVAs;
+    std::unordered_map<uint64_t, std::string> cmpIatVAs;
+    for (const auto& im : binary.imports()) {
+        if (!im.addressKnown || im.iatVA == 0) continue;
+        const std::string ln = toLower(im.name);
+        if (containsAny(ln, { "bcrypthash", "crypthash", "sha", "md5", "crc32", "bcryptderivekey" }))
+            hashIatVAs[im.iatVA] = im.name;
+        if (containsAny(ln, { "strcmp", "stricmp", "strncmp", "wcscmp", "wcsicmp", "memcmp", "lstrcmp", "rtlcomparememory" }))
+            cmpIatVAs[im.iatVA] = im.name;
+    }
+
+    auto looksLikeEarlyZeroReturn = [&](uint64_t va) -> bool {
+        size_t avail = 0;
+        const uint8_t* p = binary.ptrFromVA(va, avail);
+        if (!p || avail < 3) return false;
+        // xor eax, eax; ret  (31 C0 C3 / 33 C0 C3)
+        if ((p[0] == 0x31u || p[0] == 0x33u) && p[1] == 0xC0u) {
+            for (size_t k = 2; k < std::min<size_t>(avail, 16u); ++k) {
+                if (p[k] == 0xC3u || p[k] == 0xC2u) return true;
+            }
+        }
+        // mov eax, 0; ret (B8 00 00 00 00 ... C3)
+        if (avail >= 6 && p[0] == 0xB8u && p[1] == 0 && p[2] == 0 && p[3] == 0 && p[4] == 0) {
+            for (size_t k = 5; k < std::min<size_t>(avail, 16u); ++k) {
+                if (p[k] == 0xC3u || p[k] == 0xC2u) return true;
+            }
+        }
+        return false;
+    };
+
+    auto profileFunction = [&](const StartupFunctionSpan& span) -> FnProfile {
+        FnProfile prof;
+        prof.span = span;
+        if (prof.span.name.empty()) prof.span.name = "sub_" + hexVa(span.address).substr(2);
+
+        // Prefer pristine bytes when available so gates that the analyst already patched
+        // (e.g., Jcc -> NOP/JMP) remain discoverable and accurately report SATISFIED.
+        size_t avail = 0;
+        const uint8_t* p = nullptr;
+        uint64_t fnFileOff = 0;
+        if (!pristineBytes.empty() && binary.vaToOffset(span.address, fnFileOff) &&
+            fnFileOff < pristineBytes.size()) {
+            p = pristineBytes.data() + static_cast<size_t>(fnFileOff);
+            avail = pristineBytes.size() - static_cast<size_t>(fnFileOff);
+        } else {
+            p = binary.ptrFromVA(span.address, avail);
+        }
+        if (!p || avail < 2) return prof;
+        const size_t limit = std::min<size_t>(avail, span.size ? std::min<size_t>(span.size, 4096u) : 512u);
+
+        std::unordered_set<uint64_t> seenW, seenR;
+        auto addWrite = [&](uint64_t va) {
+            bool writable = false;
+            if (isVaInData(va, &writable) && writable && seenW.insert(va).second)
+                prof.stateVarsWritten.push_back(va);
+        };
+        auto addRead = [&](uint64_t va) {
+            bool writable = false;
+            if (isVaInData(va, &writable) && writable && seenR.insert(va).second)
+                prof.stateVarsRead.push_back(va);
+        };
+
+        // Hash magic constants scan
+        static constexpr uint32_t kHashMagics[] = {
+            0x811C9DC5u, 0x01000193u, 0xEDB88320u, 0x00001505u,
+            0x67452301u, 0xEFCDAB89u, 0xCC9E2D51u, 0x1B873593u,
+            0x9E3779B9u, 0x6A09E667u
+        };
+        for (size_t i = 0; i + 4 <= limit && !prof.hasHashConstant; ++i) {
+            const uint32_t v = readU32(p + i);
+            for (uint32_t magic : kHashMagics) {
+                if (v == magic) { prof.hasHashConstant = true; break; }
+            }
+        }
+
+        uint64_t lastCmpVA = 0;
+        std::string lastCmpInsn;
+        bool lastCmpWasGlobal = false;
+        uint64_t lastCmpGlobalVA = 0;
+
+        for (size_t i = 0; i < limit; ++i) {
+            const uint64_t va = span.address + i;
+            if (is64) {
+                // Indirect IAT call FF 15 disp32
+                if (i + 6 <= limit && p[i] == 0xFFu && p[i + 1] == 0x15u) {
+                    const uint64_t iatVA = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + i + 2));
+                    if (hashIatVAs.count(iatVA)) prof.hasHashApi = true;
+                    if (auto it = cmpIatVAs.find(iatVA); it != cmpIatVAs.end()) {
+                        prof.hasCompareApi = true;
+                        lastCmpVA = va;
+                        lastCmpInsn = "call " + it->second;
+                        lastCmpWasGlobal = false;
+                        lastCmpGlobalVA = 0;
+                    }
+                    i += 5;
+                    continue;
+                }
+                // Writes to [rip+disp32]
+                if (i + 7 <= limit && p[i] == 0xC6u && p[i + 1] == 0x05u) {
+                    addWrite(static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 2)));
+                    i += 6; continue;
+                }
+                if (i + 10 <= limit && p[i] == 0xC7u && p[i + 1] == 0x05u) {
+                    addWrite(static_cast<uint64_t>(static_cast<int64_t>(va + 10) + readI32(p + i + 2)));
+                    i += 9; continue;
+                }
+                if (i + 11 <= limit && p[i] == 0x48u && p[i + 1] == 0xC7u && p[i + 2] == 0x05u) {
+                    addWrite(static_cast<uint64_t>(static_cast<int64_t>(va + 11) + readI32(p + i + 3)));
+                    i += 10; continue;
+                }
+                if (i + 6 <= limit && (p[i] == 0x88u || p[i] == 0x89u) && (p[i + 1] & 0xC7u) == 0x05u) {
+                    addWrite(static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + i + 2)));
+                    i += 5; continue;
+                }
+                if (i + 7 <= limit && (p[i] == 0x48u || p[i] == 0x4Cu) && p[i + 1] == 0x89u && (p[i + 2] & 0xC7u) == 0x05u) {
+                    addWrite(static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 3)));
+                    i += 6; continue;
+                }
+                // cmp [rip+disp32], imm8
+                if (i + 7 <= limit && (p[i] == 0x80u || p[i] == 0x83u) && p[i + 1] == 0x3Du) {
+                    const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 2));
+                    addRead(memVA);
+                    lastCmpVA = va;
+                    lastCmpInsn = "cmp [" + hexVa(memVA) + "], " + std::to_string(p[i + 6]);
+                    lastCmpWasGlobal = true;
+                    lastCmpGlobalVA = memVA;
+                    i += 6; continue;
+                }
+                // cmp [rip+disp32], imm32 (81 3D disp32 imm32)
+                if (i + 10 <= limit && p[i] == 0x81u && p[i + 1] == 0x3Du) {
+                    const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(va + 10) + readI32(p + i + 2));
+                    addRead(memVA);
+                    lastCmpVA = va;
+                    lastCmpInsn = "cmp dword ptr [" + hexVa(memVA) + "], " + hexVa(readU32(p + i + 6));
+                    lastCmpWasGlobal = true;
+                    lastCmpGlobalVA = memVA;
+                    i += 9; continue;
+                }
+                // lea/mov/cmp/test reg, [rip+disp32]
+                size_t k = i;
+                if (p[k] >= 0x40u && p[k] <= 0x4Fu) ++k;
+                if (k + 6 <= limit && (p[k] == 0x8Du || p[k] == 0x8Au || p[k] == 0x8Bu ||
+                                       p[k] == 0x3Au || p[k] == 0x3Bu || p[k] == 0x84u || p[k] == 0x85u) &&
+                    (p[k + 1] & 0xC7u) == 0x05u) {
+                    const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(span.address + k + 6) + readI32(p + k + 2));
+                    const std::string s = resolveStringAt(tgt);
+                    if (!s.empty()) {
+                        prof.strRefs.push_back({ va, s });
+                    } else {
+                        addRead(tgt);
+                    }
+                    if (p[k] == 0x3Au || p[k] == 0x3Bu || p[k] == 0x84u || p[k] == 0x85u) {
+                        lastCmpVA = va;
+                        lastCmpInsn = std::string((p[k] == 0x3Au || p[k] == 0x3Bu) ? "cmp" : "test") + " reg, [" + hexVa(tgt) + "]";
+                        lastCmpWasGlobal = isVaInData(tgt);
+                        lastCmpGlobalVA = lastCmpWasGlobal ? tgt : 0;
+                    }
+                    i = k + 5; continue;
+                }
+            } else {
+                // x86 32-bit absolute writes/reads/string pushes
+                if (i + 7 <= limit && p[i] == 0xC6u && p[i + 1] == 0x05u) {
+                    addWrite(readU32(p + i + 2)); i += 6; continue;
+                }
+                if (i + 10 <= limit && p[i] == 0xC7u && p[i + 1] == 0x05u) {
+                    addWrite(readU32(p + i + 2)); i += 9; continue;
+                }
+                if (i + 5 <= limit && (p[i] == 0xA2u || p[i] == 0xA3u)) {
+                    addWrite(readU32(p + i + 1)); i += 4; continue;
+                }
+                if (i + 7 <= limit && (p[i] == 0x80u || p[i] == 0x83u) && p[i + 1] == 0x3Du) {
+                    const uint64_t memVA = readU32(p + i + 2);
+                    addRead(memVA);
+                    lastCmpVA = va;
+                    lastCmpInsn = "cmp [" + hexVa(memVA) + "], " + std::to_string(p[i + 6]);
+                    lastCmpWasGlobal = true;
+                    lastCmpGlobalVA = memVA;
+                    i += 6; continue;
+                }
+                if (i + 5 <= limit && (p[i] == 0x68u || (p[i] >= 0xB8u && p[i] <= 0xBFu))) {
+                    const uint64_t imm = readU32(p + i + 1);
+                    const std::string s = resolveStringAt(imm);
+                    if (!s.empty()) prof.strRefs.push_back({ va, s });
+                    i += 4; continue;
+                }
+            }
+
+            // Register-level compares/tests (x86/x64)
+            if (i + 2 <= limit && (p[i] == 0x85u || p[i] == 0x39u || p[i] == 0x3Bu) && (p[i + 1] & 0xC0u) == 0xC0u) {
+                lastCmpVA = va;
+                lastCmpInsn = (p[i] == 0x85u) ? "test reg, reg" : "cmp reg, reg";
+                lastCmpWasGlobal = false;
+                lastCmpGlobalVA = 0;
+                i += 1; continue;
+            }
+            if (i + 5 <= limit && p[i] == 0x3Du) {
+                lastCmpVA = va;
+                lastCmpInsn = "cmp eax, " + hexVa(readU32(p + i + 1));
+                lastCmpWasGlobal = false;
+                lastCmpGlobalVA = 0;
+                i += 4; continue;
+            }
+            if (i + 3 <= limit && p[i] == 0x83u && (p[i + 1] & 0xF8u) == 0xF8u) {
+                lastCmpVA = va;
+                lastCmpInsn = "cmp reg, " + std::to_string(static_cast<int>(static_cast<int8_t>(p[i + 2])));
+                lastCmpWasGlobal = false;
+                lastCmpGlobalVA = 0;
+                i += 2; continue;
+            }
+
+            // Conditional jump recording
+            if (i + 2 <= limit && p[i] >= 0x70u && p[i] <= 0x7Fu) {
+                const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(va + 2) + static_cast<int8_t>(p[i + 1]));
+                LocalBranch b;
+                b.gateVA = va;
+                b.gateSize = 2;
+                b.targetVA = tgt;
+                b.fallthroughVA = va + 2;
+                b.gateInsn = std::string(jccMnemonicFromOpcode(p[i] - 0x70u)) + " " + hexVa(tgt);
+                if (lastCmpVA && va >= lastCmpVA && (va - lastCmpVA) <= 24) {
+                    b.compareVA = lastCmpVA;
+                    b.compareInsn = lastCmpInsn;
+                    b.comparesGlobalState = lastCmpWasGlobal;
+                    b.comparedGlobalVA = lastCmpGlobalVA;
+                }
+                b.targetIsEarlyZeroRet = looksLikeEarlyZeroReturn(tgt);
+                b.fallIsEarlyZeroRet = looksLikeEarlyZeroReturn(b.fallthroughVA);
+                prof.branches.push_back(std::move(b));
+                i += 1; continue;
+            }
+            if (i + 6 <= limit && p[i] == 0x0Fu && p[i + 1] >= 0x80u && p[i + 1] <= 0x8Fu) {
+                const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + i + 2));
+                LocalBranch b;
+                b.gateVA = va;
+                b.gateSize = 6;
+                b.targetVA = tgt;
+                b.fallthroughVA = va + 6;
+                b.gateInsn = std::string(jccMnemonicFromOpcode(p[i + 1] - 0x80u)) + " " + hexVa(tgt);
+                if (lastCmpVA && va >= lastCmpVA && (va - lastCmpVA) <= 24) {
+                    b.compareVA = lastCmpVA;
+                    b.compareInsn = lastCmpInsn;
+                    b.comparesGlobalState = lastCmpWasGlobal;
+                    b.comparedGlobalVA = lastCmpGlobalVA;
+                }
+                b.targetIsEarlyZeroRet = looksLikeEarlyZeroReturn(tgt);
+                b.fallIsEarlyZeroRet = looksLikeEarlyZeroReturn(b.fallthroughVA);
+                prof.branches.push_back(std::move(b));
+                i += 5; continue;
+            }
+        }
+
+        // Annotate each branch's taken-block vs fall-through-block string outcomes,
+        // stopping at the end of each basic block (ret / jmp) so adjacent blocks never bleed together.
+        auto blockEndVA = [&](uint64_t startVA, uint64_t hardCapVA) -> uint64_t {
+            if (startVA < span.address) return startVA;
+            const size_t startOff = static_cast<size_t>(startVA - span.address);
+            if (startOff >= limit) return startVA;
+            const size_t maxOff = std::min<size_t>(
+                limit,
+                std::min<size_t>(startOff + 64u,
+                                 hardCapVA > span.address ? static_cast<size_t>(hardCapVA - span.address) : limit));
+            for (size_t k = startOff; k < maxOff; ++k) {
+                if (p[k] == 0xC3u || p[k] == 0xC2u) {
+                    return span.address + k + 1;
+                }
+                if (k > startOff && (p[k] == 0xEBu || p[k] == 0xE9u)) {
+                    return span.address + k;
+                }
+            }
+            return span.address + maxOff;
+        };
+
+        for (auto& b : prof.branches) {
+            const uint64_t takenEnd = blockEndVA(b.targetVA, span.address + limit);
+            const uint64_t fallCap  = (b.targetVA > b.fallthroughVA) ? b.targetVA : (span.address + limit);
+            const uint64_t fallEnd  = blockEndVA(b.fallthroughVA, fallCap);
+            for (const auto& [refVA, txt] : prof.strRefs) {
+                const bool inTaken = (refVA >= b.targetVA && refVA < takenEnd);
+                const bool inFall  = (refVA >= b.fallthroughVA && refVA < fallEnd);
+                if (inTaken) {
+                    if (stringLooksLikeNotStarted(txt)) { b.targetHasNotStartedStr = true; b.targetHasFailStr = true; b.evidenceStr = txt; }
+                    else if (stringLooksLikePass(txt, request.passStringHint)) { b.targetHasPassStr = true; b.evidenceStr = txt; }
+                    else if (stringLooksLikeFail(txt, request.failStringHint)) { b.targetHasFailStr = true; b.evidenceStr = txt; }
+                }
+                if (inFall) {
+                    if (stringLooksLikeNotStarted(txt)) { b.fallHasNotStartedStr = true; b.fallHasFailStr = true; if (b.evidenceStr.empty()) b.evidenceStr = txt; }
+                    else if (stringLooksLikePass(txt, request.passStringHint)) { b.fallHasPassStr = true; if (b.evidenceStr.empty()) b.evidenceStr = txt; }
+                    else if (stringLooksLikeFail(txt, request.failStringHint)) { b.fallHasFailStr = true; if (b.evidenceStr.empty()) b.evidenceStr = txt; }
+                }
+            }
+        }
+        return prof;
+    };
+
+    auto populateDiscoveryFromBranch = [&](CrackmeGateDiscovery& dst, const FnProfile& prof, const LocalBranch& b, const std::string& evidence) {
+        dst.found = true;
+        dst.functionVA = prof.span.address;
+        dst.functionName = prof.span.name;
+        dst.compareVA = b.compareVA;
+        dst.compareInsn = b.compareInsn;
+        dst.gateVA = b.gateVA;
+        dst.gateSize = b.gateSize;
+        dst.gateInsn = b.gateInsn;
+        dst.hasStatefulSideEffects = !prof.stateVarsWritten.empty();
+        dst.stateVarsWritten = prof.stateVarsWritten;
+        dst.stateVarsRead = prof.stateVarsRead;
+        dst.matchedEvidence = evidence;
+
+        bool jumpsToPass = false;
+        if (b.targetHasPassStr && !b.fallHasPassStr) jumpsToPass = true;
+        else if (b.fallHasPassStr && !b.targetHasPassStr) jumpsToPass = false;
+        else if (b.fallHasFailStr && !b.targetHasFailStr) jumpsToPass = true;
+        else if (b.targetHasFailStr && !b.fallHasFailStr) jumpsToPass = false;
+        else if (b.fallIsEarlyZeroRet && !b.targetIsEarlyZeroRet) jumpsToPass = true;
+        else if (b.targetIsEarlyZeroRet && !b.fallIsEarlyZeroRet) jumpsToPass = false;
+        else jumpsToPass = false; // Default conservative: most C checks jump over the pass block on failure.
+
+        dst.gateJumpsToPass = jumpsToPass;
+        dst.passTargetVA = jumpsToPass ? b.targetVA : b.fallthroughVA;
+        dst.failTargetVA = jumpsToPass ? b.fallthroughVA : b.targetVA;
+    };
+
+    // Profile bounded top functions (plus any explicitly hinted functions).
+    std::vector<FnProfile> profiles;
+    std::unordered_set<uint64_t> profiledVAs;
+    auto addHintFunc = [&](uint64_t hintVA) {
+        if (hintVA == 0) return;
+        uint64_t codeVA = hintVA;
+        if (isVaInData(hintVA)) {
+            const auto refs = findCodeRefsToDataVA(binary, hintVA, 4);
+            if (!refs.empty()) codeVA = refs.front();
+            else return;
+        }
+        const auto sp = findSpanForVA(codeVA);
+        if (profiledVAs.insert(sp.address).second)
+            profiles.push_back(profileFunction(sp));
+    };
+    addHintFunc(request.loginHintVA);
+    addHintFunc(request.hashStageHintVA);
+    addHintFunc(request.compareGateHintVA);
+
+    for (size_t i = 0; i < sortedFuncs.size() && profiles.size() < 192u; ++i) {
+        if (profiledVAs.insert(sortedFuncs[i].address).second)
+            profiles.push_back(profileFunction(sortedFuncs[i]));
+    }
+
+    auto findProfileByVA = [&](uint64_t fnVA) -> const FnProfile* {
+        for (const auto& pr : profiles) {
+            const uint64_t end = pr.span.address + (pr.span.size ? pr.span.size : 512u);
+            if (fnVA >= pr.span.address && fnVA < end) return &pr;
+        }
+        return nullptr;
+    };
+
+    // 1. Discover Login Gate
+    if (request.loginHintVA != 0) {
+        if (isVaInData(request.loginHintVA)) {
+            const auto routes = FindGatesRoutingToString(binary, decoder, request.loginHintVA, functions);
+            if (!routes.empty()) {
+                const auto& rt = routes.front();
+                report.loginGate.found = true;
+                report.loginGate.functionVA = rt.gateFunctionVA;
+                report.loginGate.functionName = rt.gateFunctionName;
+                report.loginGate.gateVA = rt.gateVA;
+                report.loginGate.gateSize = rt.gateSize;
+                report.loginGate.gateInsn = rt.gateInsn;
+                report.loginGate.compareInsn = rt.compareInsn;
+                report.loginGate.gateJumpsToPass = stringLooksLikeFail(rt.stringText, request.failStringHint)
+                    ? !rt.gateJumpsToString : rt.gateJumpsToString;
+                report.loginGate.matchedEvidence = "User login string hint \"" + rt.stringText + "\"";
+                if (const FnProfile* pr = findProfileByVA(rt.gateFunctionVA)) {
+                    report.loginGate.hasStatefulSideEffects = !pr->stateVarsWritten.empty();
+                    report.loginGate.stateVarsWritten = pr->stateVarsWritten;
+                    report.loginGate.stateVarsRead = pr->stateVarsRead;
+                }
+            }
+        } else if (const FnProfile* pr = findProfileByVA(request.loginHintVA)) {
+            const LocalBranch* chosen = nullptr;
+            for (const auto& b : pr->branches) {
+                if (b.gateVA == request.loginHintVA) { chosen = &b; break; }
+            }
+            if (!chosen && !pr->branches.empty()) chosen = &pr->branches.front();
+            if (chosen) {
+                populateDiscoveryFromBranch(report.loginGate, *pr, *chosen, "User-specified login hint " + hexVa(request.loginHintVA));
+            } else {
+                report.loginGate.found = true;
+                report.loginGate.functionVA = pr->span.address;
+                report.loginGate.functionName = pr->span.name;
+                report.loginGate.hasStatefulSideEffects = !pr->stateVarsWritten.empty();
+                report.loginGate.stateVarsWritten = pr->stateVarsWritten;
+                report.loginGate.matchedEvidence = "User-specified login function " + pr->span.name;
+            }
+        }
+    } else {
+        int bestScore = 0;
+        const FnProfile* bestProf = nullptr;
+        const LocalBranch* bestBranch = nullptr;
+        std::string bestEv;
+        for (const auto& pr : profiles) {
+            int score = 0;
+            std::string ev;
+            const std::string ln = toLower(pr.span.name);
+            if (containsAny(ln, { "login", "signin", "sign_in", "auth", "session", "stage1", "enter_user" })) {
+                score += 120;
+                ev = "Function name `" + pr.span.name + "`";
+            }
+            if (containsAny(ln, { "hash", "digest", "crc", "sha", "md5" }) && !containsAny(ln, { "login", "init" })) {
+                score -= 50;
+            }
+            for (const auto& [cva, txt] : pr.strRefs) {
+                const std::string lt = toLower(txt);
+                if (containsAny(lt, { "login", "sign in", "password", "welcome", "logged in", "invalid user" })) {
+                    score += 70;
+                    if (ev.empty()) ev = "References string \"" + txt + "\"";
+                }
+            }
+            if (!pr.stateVarsWritten.empty()) score += 45;
+            if (!pr.branches.empty()) score += 30;
+            if (score > bestScore) {
+                bestScore = score;
+                bestProf = &pr;
+                bestBranch = pr.branches.empty() ? nullptr : &pr.branches.front();
+                for (const auto& b : pr.branches) {
+                    if (b.targetHasPassStr || b.targetHasFailStr || b.fallHasPassStr || b.fallHasFailStr || b.targetIsEarlyZeroRet) {
+                        bestBranch = &b;
+                        break;
+                    }
+                }
+                bestEv = ev;
+            }
+        }
+        if (bestProf && bestScore >= 70) {
+            if (bestBranch) {
+                populateDiscoveryFromBranch(report.loginGate, *bestProf, *bestBranch, bestEv);
+            } else {
+                report.loginGate.found = true;
+                report.loginGate.functionVA = bestProf->span.address;
+                report.loginGate.functionName = bestProf->span.name;
+                report.loginGate.hasStatefulSideEffects = !bestProf->stateVarsWritten.empty();
+                report.loginGate.stateVarsWritten = bestProf->stateVarsWritten;
+                report.loginGate.matchedEvidence = bestEv;
+            }
+        }
+    }
+
+    // 2. Discover Username Hashing Stage
+    std::unordered_set<uint64_t> loginWrittenVars(
+        report.loginGate.stateVarsWritten.begin(), report.loginGate.stateVarsWritten.end());
+
+    if (request.hashStageHintVA != 0) {
+        uint64_t codeVA = request.hashStageHintVA;
+        if (isVaInData(request.hashStageHintVA)) {
+            const auto refs = findCodeRefsToDataVA(binary, request.hashStageHintVA, 4);
+            if (!refs.empty()) codeVA = refs.front();
+        }
+        const FnProfile* pr = findProfileByVA(codeVA);
+        const StartupFunctionSpan sp = pr ? pr->span : findSpanForVA(codeVA);
+        report.hashStage.found = true;
+        report.hashStage.functionVA = sp.address;
+        report.hashStage.functionName = sp.name.empty() ? ("sub_" + hexVa(sp.address).substr(2)) : sp.name;
+        if (pr) {
+            report.hashStage.stateVarsRead = pr->stateVarsRead;
+            report.hashStage.stateVarsWritten = pr->stateVarsWritten;
+            report.hashStage.hasStatefulSideEffects = !pr->stateVarsWritten.empty();
+        }
+        report.hashStage.matchedEvidence = "User-specified username hashing target " + hexVa(request.hashStageHintVA);
+    } else {
+        int bestScore = 0;
+        const FnProfile* bestProf = nullptr;
+        std::string bestEv;
+        for (const auto& pr : profiles) {
+            int score = 0;
+            std::string ev;
+            const std::string ln = toLower(pr.span.name);
+            if (containsAny(ln, { "hash", "username", "digest", "checksum", "fnv", "djb2", "crc", "sha", "md5", "murmur", "keygen", "stage2" })) {
+                score += 130;
+                ev = "Function name `" + pr.span.name + "`";
+            }
+            if (pr.hasHashConstant) {
+                score += 110;
+                if (ev.empty()) ev = "Contains recognized hash constant";
+            }
+            if (pr.hasHashApi) {
+                score += 110;
+                if (ev.empty()) ev = "Calls OS crypto/hash API";
+            }
+            for (const auto& [cva, txt] : pr.strRefs) {
+                const std::string lt = toLower(txt);
+                if (stringLooksLikeNotStarted(txt)) {
+                    score += 95;
+                    if (ev.empty()) ev = "References unstarted-stage string \"" + txt + "\"";
+                } else if (containsAny(lt, { "hash", "username", "digest", "serial", "token" })) {
+                    score += 65;
+                    if (ev.empty()) ev = "References string \"" + txt + "\"";
+                }
+            }
+            for (uint64_t rv : pr.stateVarsRead) {
+                if (loginWrittenVars.count(rv)) {
+                    score += 100;
+                    if (ev.empty()) ev = "Reads login-initialized state " + hexVa(rv);
+                    break;
+                }
+            }
+            if (report.loginGate.found && pr.span.address == report.loginGate.functionVA) score -= 40;
+            if (score > bestScore) {
+                bestScore = score;
+                bestProf = &pr;
+                bestEv = ev;
+            }
+        }
+        if (bestProf && bestScore >= 65) {
+            report.hashStage.found = true;
+            report.hashStage.functionVA = bestProf->span.address;
+            report.hashStage.functionName = bestProf->span.name;
+            report.hashStage.stateVarsRead = bestProf->stateVarsRead;
+            report.hashStage.stateVarsWritten = bestProf->stateVarsWritten;
+            report.hashStage.hasStatefulSideEffects = !bestProf->stateVarsWritten.empty();
+            report.hashStage.matchedEvidence = bestEv;
+        }
+    }
+
+    // Diagnose upstream prerequisites and active-patch conflicts for the username hashing stage.
+    if (report.hashStage.found) {
+        report.hashStageDiagnosis = DiagnoseUnstartedFunctionPrerequisites(
+            binary, decoder, report.hashStage.functionVA, pristineBytes, functions, strings);
+
+        // If loginGate wasn't discovered by name/string yet, promote the primary upstream
+        // state-writer function (e.g., stripped sub_140001100 that writes g_hash_ready!).
+        if (!report.loginGate.found) {
+            for (const auto& dep : report.hashStageDiagnosis.stateDependencies) {
+                for (const auto& w : dep.writers) {
+                    if (w.isEnablingWrite && w.functionVA && w.functionVA != report.hashStage.functionVA) {
+                        report.loginGate.found = true;
+                        report.loginGate.functionVA = w.functionVA;
+                        report.loginGate.functionName = w.functionName;
+                        report.loginGate.hasStatefulSideEffects = true;
+                        report.loginGate.stateVarsWritten.push_back(dep.stateVarVA);
+                        if (w.hasEnablerGate) {
+                            report.loginGate.gateVA = w.enablerGateVA;
+                            report.loginGate.gateSize = w.enablerGateSize;
+                            report.loginGate.gateInsn = w.enablerGateInsn;
+                            report.loginGate.gateJumpsToPass = w.enablerGateJumpsToAccept;
+                        }
+                        report.loginGate.matchedEvidence =
+                            "Upstream initializer writing state " + hexVa(dep.stateVarVA) + " required by " + report.hashStage.functionName;
+                        break;
+                    }
+                }
+                if (report.loginGate.found) break;
+            }
+        }
+    }
+
+    // 3. Discover Final Username-Hash / Login Comparison Gate
+    if (request.compareGateHintVA != 0) {
+        if (isVaInData(request.compareGateHintVA)) {
+            const auto routes = FindGatesRoutingToString(binary, decoder, request.compareGateHintVA, functions);
+            if (!routes.empty()) {
+                const auto& rt = routes.front();
+                report.compareGate.found = true;
+                report.compareGate.functionVA = rt.gateFunctionVA;
+                report.compareGate.functionName = rt.gateFunctionName;
+                report.compareGate.gateVA = rt.gateVA;
+                report.compareGate.gateSize = rt.gateSize;
+                report.compareGate.gateInsn = rt.gateInsn;
+                report.compareGate.compareInsn = rt.compareInsn;
+                const bool isFailStr = stringLooksLikeFail(rt.stringText, request.failStringHint) &&
+                                       !stringLooksLikePass(rt.stringText, request.passStringHint);
+                report.compareGate.gateJumpsToPass = isFailStr ? !rt.gateJumpsToString : rt.gateJumpsToString;
+                report.compareGate.matchedEvidence = "User comparison string hint \"" + rt.stringText + "\"";
+            }
+        } else if (const FnProfile* pr = findProfileByVA(request.compareGateHintVA)) {
+            const LocalBranch* chosen = nullptr;
+            for (const auto& b : pr->branches) {
+                if (b.gateVA == request.compareGateHintVA) { chosen = &b; break; }
+            }
+            if (!chosen) {
+                for (auto it = pr->branches.rbegin(); it != pr->branches.rend(); ++it) {
+                    if (!it->targetHasNotStartedStr && !it->fallHasNotStartedStr) { chosen = &(*it); break; }
+                }
+            }
+            if (!chosen && !pr->branches.empty()) chosen = &pr->branches.back();
+            if (chosen) {
+                populateDiscoveryFromBranch(report.compareGate, *pr, *chosen, "User-specified comparison hint " + hexVa(request.compareGateHintVA));
+            }
+        }
+    } else {
+        int bestScore = 0;
+        const FnProfile* bestProf = nullptr;
+        const LocalBranch* bestBranch = nullptr;
+        std::string bestEv;
+
+        for (const auto& pr : profiles) {
+            const bool isHashFn = report.hashStage.found && pr.span.address == report.hashStage.functionVA;
+            const bool isLoginFn = report.loginGate.found && pr.span.address == report.loginGate.functionVA;
+            for (const auto& b : pr.branches) {
+                if (b.targetHasNotStartedStr || b.fallHasNotStartedStr) continue; // Readiness guard, not final pass compare!
+                if (report.loginGate.found && b.gateVA == report.loginGate.gateVA && pr.branches.size() > 1) continue;
+
+                int score = 0;
+                std::string ev;
+                if (isHashFn) score += 90;
+                if (pr.hasCompareApi || pr.hasHashConstant || pr.hasHashApi) score += 50;
+                if (b.targetHasPassStr || b.fallHasPassStr) {
+                    score += 120;
+                    ev = "Routes to pass string \"" + b.evidenceStr + "\"";
+                }
+                if (b.targetHasFailStr || b.fallHasFailStr) {
+                    score += 85;
+                    if (ev.empty()) ev = "Branches around fail string \"" + b.evidenceStr + "\"";
+                }
+                if (!b.compareInsn.empty() && !b.comparesGlobalState) {
+                    score += 55;
+                    if (ev.empty()) ev = "Follows `" + b.compareInsn + "` in " + pr.span.name;
+                } else if (!b.compareInsn.empty()) {
+                    score += 25;
+                    if (ev.empty()) ev = "Follows `" + b.compareInsn + "` in " + pr.span.name;
+                }
+                if (isLoginFn && !isHashFn) score -= 35;
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestProf = &pr;
+                    bestBranch = &b;
+                    bestEv = ev;
+                }
+            }
+        }
+        if (bestProf && bestBranch && bestScore >= 70) {
+            populateDiscoveryFromBranch(report.compareGate, *bestProf, *bestBranch, bestEv);
+        }
+    }
+
+    // 4. Generate Ordered, Byte-Verified Safe Patch Plan
+    std::unordered_set<uint64_t> emittedTargetVAs;
+    int nextOrder = 1;
+
+    // 4a. Revert active conflicting patches that skip upstream login/hash initialization
+    if (report.hashStageDiagnosis.hasActivePatchConflict && !pristineBytes.empty()) {
+        const auto& curBytes = binary.bytes();
+        const size_t maxBytes = std::min(curBytes.size(), pristineBytes.size());
+        for (const auto& dep : report.hashStageDiagnosis.stateDependencies) {
+            if (!dep.bypassedByActivePatch || dep.conflictingPatchVA == 0) continue;
+            if (!emittedTargetVAs.insert(dep.conflictingPatchVA).second) continue;
+
+            uint64_t off = 0;
+            if (!binary.vaToOffset(dep.conflictingPatchVA, off) || off >= maxBytes) continue;
+            size_t len = 0;
+            while (off + len < maxBytes && len < 32u && curBytes[off + len] != pristineBytes[off + len]) {
+                ++len;
+            }
+            if (len == 0) continue;
+
+            CrackmePatchStep step;
+            step.order = nextOrder++;
+            step.role = CrackmePatchStepRole::RevertConflictingPatch;
+            step.safeDefault = true;
+            step.alreadySatisfied = false;
+            step.targetVA = dep.conflictingPatchVA;
+            step.functionVA = dep.writers.empty() ? dep.conflictingPatchVA : dep.writers.front().functionVA;
+            step.functionName = dep.writers.empty() ? ("sub_" + hexVa(dep.conflictingPatchVA).substr(2)) : dep.writers.front().functionName;
+            step.title = "Revert premature patch blocking " + hexVa(dep.stateVarVA) + " initialization";
+            step.rationale = dep.conflictDetail + " Restoring pristine bytes lets login/init populate the state required by " + report.hashStage.functionName + ".";
+            step.origBytes.assign(curBytes.begin() + static_cast<std::ptrdiff_t>(off),
+                                  curBytes.begin() + static_cast<std::ptrdiff_t>(off + len));
+            step.patchedBytes.assign(pristineBytes.begin() + static_cast<std::ptrdiff_t>(off),
+                                     pristineBytes.begin() + static_cast<std::ptrdiff_t>(off + len));
+            step.originalInsn = "active conflicting edit (" + std::to_string(len) + " B)";
+            step.patchedInsn = "restore pristine bytes (" + std::to_string(len) + " B)";
+            report.patchSteps.push_back(std::move(step));
+            report.warnings.push_back(dep.conflictDetail);
+        }
+    }
+
+    auto tryEmitBranchStep = [&](CrackmePatchStepRole role,
+                                 uint64_t gateVA,
+                                 uint64_t fnVA,
+                                 const std::string& fnName,
+                                 bool forceTaken,
+                                 const std::string& title,
+                                 const std::string& rationale,
+                                 const std::vector<std::string>& preservedEffects) {
+        if (gateVA == 0 || !emittedTargetVAs.insert(gateVA).second) return;
+        CrackmePatchStep step;
+        step.order = nextOrder++;
+        step.role = role;
+        step.targetVA = gateVA;
+        step.functionVA = fnVA;
+        step.functionName = fnName;
+        step.title = title;
+        step.rationale = rationale;
+        step.preservedSideEffects = preservedEffects;
+        if (!buildBranchGatePatchBytes(binary, decoder, gateVA, forceTaken,
+                                       step.origBytes, step.patchedBytes,
+                                       step.originalInsn, step.patchedInsn,
+                                       step.alreadySatisfied)) {
+            return;
+        }
+        step.safeDefault = !step.alreadySatisfied;
+        report.patchSteps.push_back(std::move(step));
+    };
+
+    // 4b. Preserve Login setup writes and bypass only the final login decision gate
+    if (report.loginGate.found && report.loginGate.gateVA != 0 &&
+        report.loginGate.gateVA != report.compareGate.gateVA) {
+        std::vector<std::string> preserved;
+        for (uint64_t sv : report.loginGate.stateVarsWritten) {
+            preserved.push_back("Preserves state write to " + hexVa(sv) + " inside " + report.loginGate.functionName);
+        }
+        std::string rat = "Branch-only bypass at " + hexVa(report.loginGate.gateVA) +
+                          " (" + report.loginGate.gateInsn + ") so login proceeds without skipping upstream initialization.";
+        if (!preserved.empty()) {
+            rat += " Unlike `mov eax, 1; ret`, this preserves " + std::to_string(preserved.size()) +
+                   " global state write(s) needed by the username hashing stage.";
+        }
+        tryEmitBranchStep(
+            CrackmePatchStepRole::PreserveLoginAndBypassGate,
+            report.loginGate.gateVA,
+            report.loginGate.functionVA,
+            report.loginGate.functionName,
+            report.loginGate.gateJumpsToPass,
+            "Bypass login gate in " + report.loginGate.functionName + " (preserving setup)",
+            rat,
+            preserved);
+    }
+
+    // 4c. Enable upstream state writers and caller/callback starters for the username hashing stage
+    if (report.hashStageDiagnosis.valid) {
+        for (const auto& dep : report.hashStageDiagnosis.stateDependencies) {
+            for (const auto& w : dep.writers) {
+                if (!w.isEnablingWrite || !w.hasEnablerGate || w.enablerGateVA == 0) continue;
+                tryEmitBranchStep(
+                    CrackmePatchStepRole::EnableHashStageStart,
+                    w.enablerGateVA,
+                    w.functionVA,
+                    w.functionName,
+                    w.enablerGateJumpsToAccept,
+                    "Enable state initializer for " + hexVa(dep.stateVarVA) + " (" + w.functionName + ")",
+                    "Ensures `" + w.instructionText + "` @ " + hexVa(w.writeVA) +
+                        " executes before " + report.hashStage.functionName + " checks " + hexVa(dep.stateVarVA) + ".",
+                    { "Initializes " + hexVa(dep.stateVarVA) + " via " + w.instructionText });
+                break;
+            }
+        }
+        for (const auto& cg : report.hashStageDiagnosis.callerStartGates) {
+            if (!cg.hasEnablerGate || cg.enablerGateVA == 0) continue;
+            tryEmitBranchStep(
+                CrackmePatchStepRole::EnableHashStageStart,
+                cg.enablerGateVA,
+                cg.functionVA,
+                cg.functionName,
+                cg.enablerGateJumpsToAccept,
+                "Enable starter gate for " + report.hashStage.functionName + " (" + cg.functionName + ")",
+                "Forces control flow through `" + cg.instructionText + "` @ " + hexVa(cg.writeVA) +
+                    " so the username hashing stage actually starts.",
+                { "Reaches starter " + cg.instructionText });
+        }
+    }
+
+    // 4d. Bypass the final username-hash / login comparison gate to take the pass path
+    if (report.compareGate.found && report.compareGate.gateVA != 0) {
+        std::string rat = "Redirects final comparison branch `" + report.compareGate.gateInsn + "` @ " +
+                          hexVa(report.compareGate.gateVA) + " to pass target " + hexVa(report.compareGate.passTargetVA) + ".";
+        if (!report.compareGate.compareInsn.empty()) {
+            rat += " Comparison site: `" + report.compareGate.compareInsn + "`.";
+        }
+        if (!report.compareGate.matchedEvidence.empty()) {
+            rat += " Evidence: " + report.compareGate.matchedEvidence + ".";
+        }
+        tryEmitBranchStep(
+            CrackmePatchStepRole::ForceHashComparePass,
+            report.compareGate.gateVA,
+            report.compareGate.functionVA,
+            report.compareGate.functionName,
+            report.compareGate.gateJumpsToPass,
+            "Pass username-hash comparison gate in " + report.compareGate.functionName,
+            rat,
+            {});
+    }
+
+    report.valid = report.loginGate.found || report.hashStage.found || report.compareGate.found || !report.patchSteps.empty();
+
+    if (!report.valid) {
+        report.summary = "No automatic login/username-hash comparison gates matched — set a Login, Hash Stage, or Compare Gate VA/string hint above and click Re-Analyze.";
+        return report;
+    }
+
+    {
+        std::ostringstream os;
+        os << "Crackme Login & Username-Hash Plan: ";
+        os << (report.loginGate.found ? ("Login=" + report.loginGate.functionName) : "Login=not set") << " -> ";
+        os << (report.hashStage.found ? ("HashStage=" + report.hashStage.functionName) : "HashStage=not set") << " -> ";
+        os << (report.compareGate.found ? ("CompareGate=" + hexVa(report.compareGate.gateVA)) : "CompareGate=not set");
+        os << " | " << report.patchSteps.size() << " ordered patch step(s) generated.";
+        report.summary = os.str();
+    }
+
+    report.verificationSteps.push_back("1. Apply the selected ordered patch bundle (reverts any setup-breaking early-return first, enables the hash stage, then flips the comparison gate).");
+    report.verificationSteps.push_back("2. Launch via Export Patch Launcher (.cmd) if the binary has self-integrity / 'file corrupt' checks.");
+    report.verificationSteps.push_back("3. Enter the login page, verify the username hashing stage initializes and runs, and confirm the comparison gate takes the pass branch.");
+
+    return report;
+}
 
 IntegritySanitizeReport ScanPeIntegrityChecks(
     const BinaryFile& binary,

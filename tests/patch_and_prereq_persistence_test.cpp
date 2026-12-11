@@ -699,9 +699,189 @@ static void testArtifactWriteResultAlignment() {
     CHECK(customMsg.diagnosticMessage() == "explicit msg");
 }
 
+static std::vector<uint8_t> buildCrackmeLoginAndUsernameHashPe64() {
+    auto buf = buildTwoStageStateGatePe64();
+    // Overwrite strings in .rdata (file off 0x800 == RVA 0x2000)
+    const char* sNotStarted = "Hashing algorithm hasn't started - complete login first";
+    const char* sPass       = "Access Granted - username hash matched!";
+    const char* sWrong      = "Wrong username hash";
+    std::memcpy(&buf[0x900], sNotStarted, std::strlen(sNotStarted) + 1); // RVA 0x2100
+    std::memcpy(&buf[0x960], sPass,       std::strlen(sPass) + 1);       // RVA 0x2160
+    std::memcpy(&buf[0x9A0], sWrong,      std::strlen(sWrong) + 1);      // RVA 0x21A0
+
+    // Function 2: username_hash_compare_page @ RVA 0x1180 (file off 0x580)
+    //   0x1180: 48 83 EC 28          sub rsp, 0x28
+    //   0x1184: 80 3D <disp> 00      cmp byte ptr [0x2340], 0          (next RIP 0x118B)
+    //   0x118B: 74 26                je 0x11B3 (not_started)
+    //   0x118D: 3D C5 9D 1C 81       cmp eax, 0x811C9DC5               (FNV-1a hash compare)
+    //   0x1192: 75 11                jne 0x11A5 (wrong hash)
+    //   0x1194: 48 8D 0D <disp>      lea rcx, [0x2160] ("Access Granted") (next RIP 0x119B)
+    //   0x119B: B8 01 00 00 00       mov eax, 1
+    //   0x11A0: 48 83 C4 28 C3       add rsp, 0x28; ret
+    //   0x11A5: 48 8D 0D <disp>      lea rcx, [0x21A0] ("Wrong username hash") (next RIP 0x11AC)
+    //   0x11AC: 31 C0 48 83 C4 28 C3 xor eax, eax; add rsp, 0x28; ret
+    //   0x11B3: 48 8D 0D <disp>      lea rcx, [0x2100] ("Hashing algorithm hasn't started") (next RIP 0x11BA)
+    //   0x11BA: 31 C0 48 83 C4 28 C3 xor eax, eax; add rsp, 0x28; ret
+    size_t p2 = 0x580;
+    std::memset(&buf[p2], 0x90, 0x60);
+    // 0x1180..0x118A
+    uint8_t h0[] = {0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D};
+    std::memcpy(&buf[p2], h0, sizeof(h0));
+    writeLe32(buf, p2 + 6, static_cast<uint32_t>(static_cast<int32_t>(0x2340 - 0x118B)));
+    buf[p2 + 10] = 0x00;
+    // 0x118B: je 0x11B3 (rel8 = 0x26)
+    buf[p2 + 11] = 0x74; buf[p2 + 12] = 0x26;
+    // 0x118D: cmp eax, 0x811C9DC5
+    uint8_t cmpHash[] = {0x3D, 0xC5, 0x9D, 0x1C, 0x81};
+    std::memcpy(&buf[p2 + 13], cmpHash, sizeof(cmpHash));
+    // 0x1192: jne 0x11A5 (rel8 = 0x11)
+    buf[p2 + 18] = 0x75; buf[p2 + 19] = 0x11;
+    // 0x1194: lea rcx, [0x2160]
+    buf[p2 + 20] = 0x48; buf[p2 + 21] = 0x8D; buf[p2 + 22] = 0x0D;
+    writeLe32(buf, p2 + 23, static_cast<uint32_t>(static_cast<int32_t>(0x2160 - 0x119B)));
+    // 0x119B: mov eax, 1; add rsp, 0x28; ret
+    uint8_t passRet[] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3};
+    std::memcpy(&buf[p2 + 27], passRet, sizeof(passRet));
+    // 0x11A5: lea rcx, [0x21A0]
+    buf[p2 + 37] = 0x48; buf[p2 + 38] = 0x8D; buf[p2 + 39] = 0x0D;
+    writeLe32(buf, p2 + 40, static_cast<uint32_t>(static_cast<int32_t>(0x21A0 - 0x11AC)));
+    // 0x11AC: xor eax, eax; add rsp, 0x28; ret
+    uint8_t failRet[] = {0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3};
+    std::memcpy(&buf[p2 + 44], failRet, sizeof(failRet));
+    // 0x11B3: lea rcx, [0x2100]
+    buf[p2 + 51] = 0x48; buf[p2 + 52] = 0x8D; buf[p2 + 53] = 0x0D;
+    writeLe32(buf, p2 + 54, static_cast<uint32_t>(static_cast<int32_t>(0x2100 - 0x11BA)));
+    // 0x11BA: xor eax, eax; add rsp, 0x28; ret
+    std::memcpy(&buf[p2 + 58], failRet, sizeof(failRet));
+    return buf;
+}
+
+static void testCrackmeLoginHashHelperAndPatchGenerator() {
+    const auto pristinePe = buildCrackmeLoginAndUsernameHashPe64();
+    const auto pePath = std::filesystem::temp_directory_path() / "ds_crackme_login_hash_helper_test.exe";
+    auto loadBytesAsBin = [&](const std::vector<uint8_t>& data, BinaryFile& outBin) -> bool {
+        {
+            std::ofstream out(pePath, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        }
+        const bool ok = outBin.load(pePath.string());
+        std::error_code ec;
+        std::filesystem::remove(pePath, ec);
+        return ok;
+    };
+
+    std::vector<StartupFunctionSpan> funcs = {
+        {0x140001100ULL, 0x20u, "login_page_check"},
+        {0x140001180ULL, 0x50u, "username_hash_compare_page"},
+    };
+    std::vector<StartupStringRef> strs = {
+        {0x140002100ULL, "Hashing algorithm hasn't started - complete login first"},
+        {0x140002160ULL, "Access Granted - username hash matched!"},
+        {0x1400021A0ULL, "Wrong username hash"},
+    };
+
+    // 1. Pristine binary: auto-detects Login Gate, Hash Stage, Compare Gate + generates ordered patch bundle
+    BinaryFile pristineBin;
+    CHECK(loadBytesAsBin(pristinePe, pristineBin));
+
+    // Quick-navigation from "Access Granted" string straight to comparison gate 0x140001192
+    const auto passRoutes = FindGatesRoutingToString(
+        pristineBin, nullptr, 0x140002160ULL, funcs, {}, "Access Granted - username hash matched!");
+    CHECK(!passRoutes.empty());
+    if (!passRoutes.empty()) {
+        CHECK(passRoutes[0].gateVA == 0x140001192ULL);
+        CHECK(!passRoutes[0].gateJumpsToString);
+        CHECK(passRoutes[0].refFunctionName == "username_hash_compare_page");
+    }
+
+    const auto plan = AnalyzeAndBuildCrackmeLoginHashPlan(
+        pristineBin, nullptr, pristinePe, funcs, strs);
+    CHECK(plan.valid);
+    CHECK(plan.loginGate.found);
+    CHECK(plan.loginGate.functionName == "login_page_check");
+    CHECK(plan.loginGate.gateVA == 0x140001106ULL);
+    CHECK(plan.loginGate.hasStatefulSideEffects);
+    CHECK(plan.hashStage.found);
+    CHECK(plan.hashStage.functionName == "username_hash_compare_page");
+    CHECK(plan.compareGate.found);
+    CHECK(plan.compareGate.gateVA == 0x140001192ULL);
+    CHECK(!plan.compareGate.gateJumpsToPass);
+    CHECK(!plan.hashStageDiagnosis.hasActivePatchConflict);
+    CHECK(plan.patchSteps.size() >= 2u);
+
+    bool hasLoginStep = false;
+    bool hasCompareStep = false;
+    for (const auto& st : plan.patchSteps) {
+        if (st.role == CrackmePatchStepRole::PreserveLoginAndBypassGate && st.targetVA == 0x140001106ULL) {
+            hasLoginStep = true;
+            CHECK(!st.alreadySatisfied);
+            CHECK(st.patchedBytes == std::vector<uint8_t>({0x90, 0x90}));
+            CHECK(!st.preservedSideEffects.empty());
+        }
+        if (st.role == CrackmePatchStepRole::ForceHashComparePass && st.targetVA == 0x140001192ULL) {
+            hasCompareStep = true;
+            CHECK(!st.alreadySatisfied);
+            CHECK(st.patchedBytes == std::vector<uint8_t>({0x90, 0x90}));
+        }
+    }
+    CHECK(hasLoginStep);
+    CHECK(hasCompareStep);
+
+    // 2. Broken binary: active `mov eax, 1; ret` at login_page_check (0x140001100) skips g_hash_ready!
+    auto brokenPe = pristinePe;
+    const uint8_t badEarlyRet[6] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    std::memcpy(&brokenPe[0x500], badEarlyRet, sizeof(badEarlyRet));
+    BinaryFile brokenBin;
+    CHECK(loadBytesAsBin(brokenPe, brokenBin));
+
+    const auto recoveryPlan = AnalyzeAndBuildCrackmeLoginHashPlan(
+        brokenBin, nullptr, pristinePe, funcs, strs);
+    CHECK(recoveryPlan.valid);
+    CHECK(recoveryPlan.hashStageDiagnosis.hasActivePatchConflict);
+    CHECK(!recoveryPlan.patchSteps.empty());
+    CHECK(recoveryPlan.patchSteps.front().role == CrackmePatchStepRole::RevertConflictingPatch);
+    CHECK(recoveryPlan.patchSteps.front().targetVA == 0x140001100ULL);
+    CHECK(recoveryPlan.patchSteps.front().patchedBytes.size() == 6u);
+
+    // Apply all generated recovery steps in order and verify conflict disappears + gates turn SATISFIED
+    auto fixedPe = brokenPe;
+    for (const auto& st : recoveryPlan.patchSteps) {
+        uint64_t off = 0;
+        CHECK(brokenBin.vaToOffset(st.targetVA, off));
+        if (off + st.patchedBytes.size() <= fixedPe.size()) {
+            std::memcpy(&fixedPe[static_cast<size_t>(off)], st.patchedBytes.data(), st.patchedBytes.size());
+        }
+    }
+    BinaryFile fixedBin;
+    CHECK(loadBytesAsBin(fixedPe, fixedBin));
+    const auto afterFixPlan = AnalyzeAndBuildCrackmeLoginHashPlan(
+        fixedBin, nullptr, pristinePe, funcs, strs);
+    CHECK(afterFixPlan.valid);
+    CHECK(!afterFixPlan.hashStageDiagnosis.hasActivePatchConflict);
+    // Apply any remaining newly-unmasked gate steps (e.g., login gate 0x1106 that was previously masked by badEarlyRet)
+    for (const auto& st : afterFixPlan.patchSteps) {
+        if (st.alreadySatisfied) continue;
+        uint64_t off = 0;
+        CHECK(fixedBin.vaToOffset(st.targetVA, off));
+        if (off + st.patchedBytes.size() <= fixedPe.size()) {
+            std::memcpy(&fixedPe[static_cast<size_t>(off)], st.patchedBytes.data(), st.patchedBytes.size());
+        }
+    }
+    BinaryFile finalBin;
+    CHECK(loadBytesAsBin(fixedPe, finalBin));
+    const auto finalPlan = AnalyzeAndBuildCrackmeLoginHashPlan(
+        finalBin, nullptr, pristinePe, funcs, strs);
+    CHECK(finalPlan.valid);
+    CHECK(!finalPlan.hashStageDiagnosis.hasActivePatchConflict);
+    for (const auto& st : finalPlan.patchSteps) {
+        CHECK(st.alreadySatisfied);
+    }
+}
+
 int main() {
     testAntiTamperManifestAndChecksumRepair();
     testBackwardStateGateTracer();
+    testCrackmeLoginHashHelperAndPatchGenerator();
     testPersistentAnalysisCacheRoundTrip();
     testArtifactWriteResultAlignment();
     if (g_fail == 0) std::printf("patch_and_prereq_persistence_test: ALL PASS\n");

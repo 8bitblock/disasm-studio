@@ -449,6 +449,93 @@ std::vector<StringGateRoute> FindGatesRoutingToString(
     std::span<const uint64_t> knownRefCodeVAs = {},
     std::string_view stringHint = {});
 
+enum class CrackmePatchStepRole : uint8_t {
+    RevertConflictingPatch = 0,
+    PreserveLoginAndBypassGate,
+    EnableHashStageStart,
+    ForceHashComparePass,
+};
+
+inline const char* CrackmePatchStepRoleName(CrackmePatchStepRole role) noexcept {
+    switch (role) {
+    case CrackmePatchStepRole::RevertConflictingPatch:     return "REVERT CONFLICT";
+    case CrackmePatchStepRole::PreserveLoginAndBypassGate: return "LOGIN GATE";
+    case CrackmePatchStepRole::EnableHashStageStart:       return "START HASH STAGE";
+    case CrackmePatchStepRole::ForceHashComparePass:       return "COMPARE PASS";
+    }
+    return "PATCH";
+}
+
+struct CrackmeGateDiscovery {
+    bool found = false;
+    uint64_t functionVA = 0;
+    std::string functionName;
+    uint64_t compareVA = 0;
+    std::string compareInsn;
+    uint64_t gateVA = 0;
+    uint32_t gateSize = 0;
+    std::string gateInsn;
+    uint64_t passTargetVA = 0;
+    uint64_t failTargetVA = 0;
+    bool gateJumpsToPass = false;
+    bool hasStatefulSideEffects = false;
+    std::vector<uint64_t> stateVarsWritten;
+    std::vector<uint64_t> stateVarsRead;
+    std::string matchedEvidence;
+};
+
+struct CrackmePatchStep {
+    int order = 0;
+    CrackmePatchStepRole role = CrackmePatchStepRole::ForceHashComparePass;
+    bool safeDefault = true;
+    bool alreadySatisfied = false;
+    uint64_t targetVA = 0;
+    uint64_t functionVA = 0;
+    std::string functionName;
+    std::string title;
+    std::string rationale;
+    std::string originalInsn;
+    std::string patchedInsn;
+    std::vector<uint8_t> origBytes;
+    std::vector<uint8_t> patchedBytes;
+    std::vector<std::string> preservedSideEffects;
+};
+
+struct CrackmeLoginHashHelperRequest {
+    uint64_t loginHintVA = 0;
+    uint64_t hashStageHintVA = 0;
+    uint64_t compareGateHintVA = 0;
+    std::string passStringHint;
+    std::string failStringHint;
+};
+
+struct CrackmeLoginHashHelperReport {
+    bool valid = false;
+    std::string summary;
+    CrackmeGateDiscovery loginGate;
+    CrackmeGateDiscovery hashStage;
+    CrackmeGateDiscovery compareGate;
+    StagePrerequisiteDiagnosis hashStageDiagnosis;
+    std::vector<std::string> warnings;
+    std::vector<CrackmePatchStep> patchSteps;
+    std::vector<std::string> verificationSteps;
+};
+
+// Dedicated Crackme Login & Username-Hashing Gate Prerequisite Helper and
+// ordered multi-step Patch Generator.
+// Discovers (or accepts analyst overrides for) the Login Gate, Username Hashing
+// Stage (including upstream state/thread/timer prerequisites and active-patch
+// conflicts), and final Username Hash / Login Comparison Gate, then emits an
+// ordered, byte-verified patch bundle that preserves stateful login/init writes
+// while ensuring the username hashing stage starts and the comparison passes.
+CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes = {},
+    std::span<const StartupFunctionSpan> functions = {},
+    std::span<const StartupStringRef> strings = {},
+    const CrackmeLoginHashHelperRequest& request = {});
+
 enum class IntegritySanitizeKind : uint8_t {
     ForceIntegrityFlag = 0,
     InvalidatedAuthenticode,

@@ -22467,6 +22467,9 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                                 if (ImGui::MenuItem("Diagnose why function may not start...")) {
                                     traceStringOrFunctionInPrerequisites(ctx, item.address, nm);
                                 }
+                                if (ImGui::MenuItem("Open in Login & Hash Gate Helper...")) {
+                                    openCrackmeLoginHashHelperWithHint(ctx, item.address, nm);
+                                }
                                 if (ImGui::MenuItem("Rename...")) {
                                     annPopupVA_ = item.address;
                                     std::snprintf(renameBuf_, sizeof(renameBuf_), "%s", nm.c_str());
@@ -22759,6 +22762,54 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 ImGui::TextColored(theme::col::warn(), "Partial results: scan limit reached.");
             ImGui::PopTextWrapPos();
 
+            // Quick-navigation bar for the currently selected static string:
+            // jump straight to the controlling conditional jump (Jcc) or caller gate
+            // that routes execution to this string, or open the Login & Hash Gate Helper.
+            if (!stringsLive_ && !strVisible_.empty()) {
+                const uint64_t curRev = ctx.staticBinary().loaded() ? ctx.staticBinary().imageRevision() : ~0ull;
+                if (stringGateNavImageRev_ != curRev) {
+                    stringGateNavVA_ = 0;
+                    stringGateNavRoutes_.clear();
+                    stringGateNavIndex_ = 0;
+                    stringGateNavImageRev_ = curRev;
+                }
+                // Keep selectedStringVA_ synced if the user navigated to a string address directly.
+                if (selectedStringVA_ == 0 && cursorValid_ && !cursorLive_) {
+                    for (int idx : strVisible_) {
+                        if (strings_[idx].address == cursorVA_) {
+                            selectedStringVA_ = strings_[idx].address;
+                            selectedStringText_ = strings_[idx].text;
+                            break;
+                        }
+                    }
+                }
+                if (selectedStringVA_ != 0) {
+                    const bool hasCachedRoutes = (stringGateNavVA_ == selectedStringVA_ && !stringGateNavRoutes_.empty());
+                    char gateBtn[48];
+                    if (hasCachedRoutes && stringGateNavRoutes_.size() > 1) {
+                        std::snprintf(gateBtn, sizeof(gateBtn), "Next Gate (%zu/%zu)",
+                                      (stringGateNavIndex_ % stringGateNavRoutes_.size()) + 1u,
+                                      stringGateNavRoutes_.size());
+                    } else {
+                        std::snprintf(gateBtn, sizeof(gateBtn), "Go to Gate");
+                    }
+                    if (ImGui::SmallButton(gateBtn)) {
+                        jumpToStringControllingGate(ctx, selectedStringVA_, selectedStringText_, hasCachedRoutes);
+                    }
+                    ui::ItemTooltip("Jump directly to the conditional jump (Jcc) or caller gate controlling this string. Click again to cycle if multiple gates exist.");
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Trace Gate")) {
+                        traceStringOrFunctionInPrerequisites(ctx, selectedStringVA_, selectedStringText_);
+                    }
+                    ui::ItemTooltip("Inspect all controlling gates and upstream state prerequisites for this string in Triage Prerequisites.");
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Crackme Helper")) {
+                        openCrackmeLoginHashHelperWithHint(ctx, selectedStringVA_, selectedStringText_);
+                    }
+                    ui::ItemTooltip("Open the dedicated Login & Username-Hash Gate Helper & Patch Generator seeded with this string.");
+                }
+            }
+
             // Fixed-width columns so addresses, type, and text line up (the old
             // single-label render was ragged because hex addresses vary in width).
             if (!strVisible_.empty()) {
@@ -22794,10 +22845,21 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     char al[24]; std::snprintf(al, sizeof(al), "0x%llX", (unsigned long long)s.address);
                     const ImVec2 stringPos = ImGui::GetCursorScreenPos();
                     const float stringRight = stringPos.x + ImGui::GetContentRegionAvail().x;
-                    const bool selectedString = cursorValid_ && cursorLive_ == stringsLive_ && cursorVA_ == s.address;
-                    if (ImGui::Selectable("##string_row", selectedString, ImGuiSelectableFlags_SpanAllColumns)) {
-                        if (stringsLive_) liveNavigate(RuntimeVA{s.address}, stringsLiveOwner_);
-                        else gotoStatic(ctx, ds::ImageVA{s.address});
+                    const bool selectedString = (!stringsLive_ && selectedStringVA_ == s.address) ||
+                                                (cursorValid_ && cursorLive_ == stringsLive_ && cursorVA_ == s.address);
+                    if (ImGui::Selectable("##string_row", selectedString,
+                                          ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+                        if (stringsLive_) {
+                            liveNavigate(RuntimeVA{s.address}, stringsLiveOwner_);
+                        } else {
+                            selectedStringVA_ = s.address;
+                            selectedStringText_ = s.text;
+                            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                                jumpToStringControllingGate(ctx, s.address, s.text, false);
+                            } else {
+                                gotoStatic(ctx, ds::ImageVA{s.address});
+                            }
+                        }
                     }
                     if (ImGui::IsItemHovered()) {
                         ImGui::BeginTooltip();
@@ -22806,12 +22868,18 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                             al, s.wide ? "UTF-16LE" : "ASCII/UTF-8");
                         if (!stringsLive_) {
                             if (const std::vector<uint64_t>* refs = xrefIndex_.sources(s.address); refs && !refs->empty())
-                                ImGui::TextDisabled("%zu referencing site(s)", refs->size());
+                                ImGui::TextDisabled("%zu referencing site(s) — double-click to jump to controlling gate", refs->size());
+                            else
+                                ImGui::TextDisabled("Double-click to locate & jump to controlling branch/caller gate");
                         }
                         if (s.textTruncated) ImGui::TextDisabled("Stored 512-byte prefix; the original run is longer.");
                         ImGui::EndTooltip();
                     }
                     if (ImGui::BeginPopupContextItem("sm")) {
+                        if (!stringsLive_) {
+                            selectedStringVA_ = s.address;
+                            selectedStringText_ = s.text;
+                        }
                         if (ImGui::MenuItem("Go to")) {
                             if (stringsLive_) liveNavigate(RuntimeVA{s.address}, stringsLiveOwner_);
                             else gotoStatic(ctx, ds::ImageVA{s.address});
@@ -22822,37 +22890,13 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                         if (ImGui::MenuItem("Find references (where used)"))
                             startXrefSearch(ctx, s.address, stringsLive_);
                         if (!stringsLive_ && ImGui::MenuItem("Go to controlling gate")) {
-                            std::vector<StartupFunctionSpan> funcSpans;
-                            funcSpans.reserve(functions_.size());
-                            for (const auto& f : functions_) {
-                                const std::string custom = annName(ctx, f.address);
-                                funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
-                            }
-                            std::span<const uint64_t> knownRefs;
-                            if (const std::vector<uint64_t>* refs = xrefIndex_.sources(s.address); refs && !refs->empty()) {
-                                knownRefs = *refs;
-                            }
-                            const auto routes = FindGatesRoutingToString(
-                                ctx.staticBinary(), ctx.staticDisassembler(),
-                                s.address, funcSpans, knownRefs, s.text);
-                            if (!routes.empty()) {
-                                const auto& primary = routes.front();
-                                gotoStatic(ctx, ds::ImageVA{primary.gateVA});
-                                char msg[256];
-                                std::snprintf(msg, sizeof(msg),
-                                              "Jumped to controlling gate 0x%llX (%s, %d hop%s; %zu route%s found).",
-                                              static_cast<unsigned long long>(primary.gateVA),
-                                              primary.gateInsn.c_str(),
-                                              primary.callerHops, primary.callerHops == 1 ? "" : "s",
-                                              routes.size(), routes.size() == 1 ? "" : "s");
-                                ui::Toast(ui::ToastKind::Ok, msg);
-                            } else {
-                                ui::Toast(ui::ToastKind::Warn,
-                                          "No static controlling branch gate found for this string (try Trace gate & prerequisites...).");
-                            }
+                            jumpToStringControllingGate(ctx, s.address, s.text, false);
                         }
                         if (!stringsLive_ && ImGui::MenuItem("Trace gate & prerequisites...")) {
                             traceStringOrFunctionInPrerequisites(ctx, s.address, s.text);
+                        }
+                        if (!stringsLive_ && ImGui::MenuItem("Open in Login & Hash Gate Helper...")) {
+                            openCrackmeLoginHashHelperWithHint(ctx, s.address, s.text);
                         }
                         if (ImGui::MenuItem("Trace behavior from this string"))
                             requestStringActionTrace(ctx, s.address, s.text, stringsLive_);
