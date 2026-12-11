@@ -22772,7 +22772,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             if (stringsLive_ && ssnap.attached()) {
                 uint64_t pairedBase = 0, pairedSize = 0;
                 if (ctx.debuggerPairedUnpackedImage(ssnap, pairedBase, pairedSize)) {
-                    ImGui::TextColored(theme::col::ok(),
+                    ImGui::TextColored(theme::col::good(),
                                        "Paired with unpacked PE — select any live string to trace back to unpacked gates & state graph.");
                 }
             }
@@ -22854,7 +22854,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                                           ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
                         // Selected string preview header + clear selection button
                         if (selectedStringLive_) {
-                            ImGui::TextColored(canTraceback ? theme::col::ok() : theme::col::warn(), "LIVE");
+                            ImGui::TextColored(canTraceback ? theme::col::good() : theme::col::warn(), "LIVE");
                             ImGui::SameLine(0.0f, 5.0f * sideScale);
                         }
                         ui::PushMono();

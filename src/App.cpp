@@ -6087,19 +6087,19 @@ bool buildActiveAndPristinePeBytes(const BinaryFile& bin,
 
 } // namespace
 
-void App::openImportPatchCheckpointDialog() {
+bool App::openImportPatchCheckpointDialog() {
     const BinaryFile& bin = ctx_.staticBinary();
     if (!bin.loaded() || bin.isMappedImage() ||
         (bin.format() != BinFormat::PE32 && bin.format() != BinFormat::PE32Plus)) {
         ui::Toast(ui::ToastKind::Warn,
                   "Load an on-disk PE32 or PE32+ executable before importing a .dspatch checkpoint.");
-        return;
+        return false;
     }
     const ProjectState& proj = ctx_.staticProject();
     if (proj.patchRecoveryPending) {
         ui::Toast(ui::ToastKind::Error,
                   "Import blocked: resolve saved-patch recovery in the Patches panel first.");
-        return;
+        return false;
     }
 
     std::vector<wchar_t> file(kDialogPathChars, L'\0');
@@ -6111,30 +6111,30 @@ void App::openImportPatchCheckpointDialog() {
     ofn.lpstrFile = file.data();
     ofn.nMaxFile = static_cast<DWORD>(file.size());
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!::GetOpenFileNameW(&ofn)) return;
+    if (!::GetOpenFileNameW(&ofn)) return false;
 
     std::string chosenPath;
     if (!utf8FromWide(file.data(), chosenPath) || chosenPath.empty()) {
         ui::Toast(ui::ToastKind::Error, "Import failed: selected path is not valid Unicode.");
-        return;
+        return false;
     }
 
     std::ifstream in(pathFromUtf8(chosenPath), std::ios::binary | std::ios::ate);
     if (!in) {
         ui::Toast(ui::ToastKind::Error, "Import failed: could not open checkpoint file.");
-        return;
+        return false;
     }
     const std::streamoff rawLen = in.tellg();
     if (rawLen <= 0 || rawLen > 32 * 1024 * 1024) {
         ui::Toast(ui::ToastKind::Error,
                   "Import failed: checkpoint file is empty or exceeds the 32 MiB safety limit.");
-        return;
+        return false;
     }
     std::vector<uint8_t> bytes(static_cast<size_t>(rawLen));
     in.seekg(0);
     if (!in.read(reinterpret_cast<char*>(bytes.data()), rawLen)) {
         ui::Toast(ui::ToastKind::Error, "Import failed: could not read checkpoint bytes.");
-        return;
+        return false;
     }
 
     PatchLauncherManifest manifest;
@@ -6153,14 +6153,14 @@ void App::openImportPatchCheckpointDialog() {
     if (!parsed) {
         ui::Toast(ui::ToastKind::Error,
                   "Could not parse patch checkpoint: " + (parseErr.empty() ? "unrecognized format." : parseErr));
-        return;
+        return false;
     }
 
     std::vector<uint8_t> activeBytes, pristineBytes;
     std::string buildErr;
     if (!buildActiveAndPristinePeBytes(bin, proj, activeBytes, pristineBytes, buildErr)) {
         ui::Toast(ui::ToastKind::Error, buildErr);
-        return;
+        return false;
     }
 
     importCheckpoint_ = {};
@@ -6182,6 +6182,7 @@ void App::openImportPatchCheckpointDialog() {
     importCheckpoint_.plan = BuildPatchCheckpointImportPlan(
         activeBytes, pristineBytes, importCheckpoint_.manifest, false);
     importCheckpoint_.open = true;
+    return true;
 }
 
 bool App::commitImportedPatchCheckpoint(bool createDedicatedSet, bool includeMismatches) {
@@ -6332,7 +6333,7 @@ void App::renderImportPatchCheckpointPopup() {
     } else {
         ImGui::Text("Spans: %zu total  |  ", plan.entries.size());
         ImGui::SameLine(0.0f, 0.0f);
-        ImGui::TextColored(theme::col::ok(), "%zu ready", plan.readyCount);
+        ImGui::TextColored(theme::col::good(), "%zu ready", plan.readyCount);
         ImGui::SameLine();
         ImGui::TextDisabled("|  %zu already applied", plan.alreadyAppliedCount);
         if (plan.overlapCount > 0) {
@@ -6380,12 +6381,12 @@ void App::renderImportPatchCheckpointPopup() {
 
             ImGui::TableNextColumn();
             const char* stLabel = "Ready";
-            ImVec4 stCol = theme::col::ok();
+            ImVec4 stCol = theme::col::good();
             switch (e.status) {
                 case PatchCheckpointSpanStatus::Ready:
-                    stLabel = "Ready"; stCol = theme::col::ok(); break;
+                    stLabel = "Ready"; stCol = theme::col::good(); break;
                 case PatchCheckpointSpanStatus::AlreadyApplied:
-                    stLabel = "Applied"; stCol = theme::col::dimText(); break;
+                    stLabel = "Applied"; stCol = theme::col::muted(); break;
                 case PatchCheckpointSpanStatus::OverlapsExistingPatch:
                     stLabel = "Overlap"; stCol = theme::col::warn(); break;
                 case PatchCheckpointSpanStatus::OrigMismatch:
@@ -6435,7 +6436,7 @@ void App::renderImportPatchCheckpointPopup() {
     char importBtn[64];
     std::snprintf(importBtn, sizeof(importBtn), "Import Checkpoint (%zu span%s)",
                   eligibleCount, eligibleCount == 1 ? "" : "s");
-    if (ui::AccentButton(importBtn, theme::col::ok(),
+    if (ui::AccentButton(importBtn, theme::col::good(),
                          "Stage all eligible checkpoint spans into this document's Patches with full Undo/Redo support.")) {
         if (commitImportedPatchCheckpoint(importCheckpoint_.createDedicatedSet,
                                           importCheckpoint_.includeMismatches)) {
