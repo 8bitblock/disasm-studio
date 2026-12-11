@@ -260,6 +260,38 @@ static void testAntiTamperManifestAndChecksumRepair() {
     const std::string drBatch = BuildPatchLauncherBatchScript("protected.exe", "protected.dspatch", mSelfDef);
     CHECK(drBatch.find("DS_DEFAULT_MODE=--dr") != std::string::npos);
 
+    // 2e. Windows cmd.exe parser safety: host paths with parentheses (e.g. Program Files (x86))
+    // and log messages with mode info must never sit inside parenthesized compound blocks or
+    // `(>>"..." echo ...) 2>nul` redirections that trigger `) was unexpected at this time.`.
+    const std::string parenHostBatch = BuildPatchLauncherBatchScript(
+        "C:\\Program Files (x86)\\DisasmStudio\\DisasmStudio.exe",
+        "crackme (v2).dspatch",
+        mSelf);
+    CHECK(parenHostBatch.find("(>>") == std::string::npos);
+    CHECK(parenHostBatch.find(") else (") == std::string::npos);
+    CHECK(parenHostBatch.find("for %%A in (%*)") == std::string::npos);
+    CHECK(parenHostBatch.find("call :ds_scan_args %*") != std::string::npos);
+    CHECK(parenHostBatch.find("setlocal EnableDelayedExpansion") != std::string::npos);
+    CHECK(parenHostBatch.find("DS_LOG_MSG=%~3") != std::string::npos);
+    CHECK(parenHostBatch.find("C:\\Program Files (x86)\\DisasmStudio\\DisasmStudio.exe") != std::string::npos);
+    CHECK(parenHostBatch.find("mode=post_init_ram") != std::string::npos);
+    // Verify no line contains an unquoted closing parenthesis after an `if ... (` compound opener
+    {
+        size_t pos = 0;
+        while (pos < parenHostBatch.size()) {
+            size_t eol = parenHostBatch.find('\n', pos);
+            if (eol == std::string::npos) eol = parenHostBatch.size();
+            std::string line = parenHostBatch.substr(pos, eol - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            // No compound `if ... (` or `) else` blocks anywhere in the launcher
+            if (line.rfind("if ", 0) == 0) {
+                CHECK(line.find(" (") == std::string::npos);
+            }
+            CHECK(line.find("2>nul echo") != std::string::npos || line.find(">>\"%DS_LOG%\"") == std::string::npos);
+            pos = (eol < parenHostBatch.size()) ? eol + 1 : eol;
+        }
+    }
+
     // 3. PE CheckSum & FORCE_INTEGRITY repair on patched PE bytes
     auto pe = buildTwoStageStateGatePe64();
     uint32_t oldCsum = ComputePeFileCheckSum(pe);

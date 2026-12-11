@@ -22793,20 +22793,66 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     } else {
                         std::snprintf(gateBtn, sizeof(gateBtn), "Go to Gate");
                     }
-                    if (ImGui::SmallButton(gateBtn)) {
-                        jumpToStringControllingGate(ctx, selectedStringVA_, selectedStringText_, hasCachedRoutes);
+
+                    std::string preview = selectedStringText_;
+                    for (char& ch : preview) {
+                        if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
                     }
-                    ui::ItemTooltip("Jump directly to the conditional jump (Jcc) or caller gate controlling this string. Click again to cycle if multiple gates exist.");
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Trace Gate")) {
-                        traceStringOrFunctionInPrerequisites(ctx, selectedStringVA_, selectedStringText_);
+                    if (preview.size() > 38) {
+                        preview.resize(35);
+                        preview += "...";
                     }
-                    ui::ItemTooltip("Inspect all controlling gates and upstream state prerequisites for this string in Triage Prerequisites.");
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Crackme Helper")) {
-                        openCrackmeLoginHashHelperWithHint(ctx, selectedStringVA_, selectedStringText_);
+
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
+                    ImGui::PushStyleColor(ImGuiCol_Border, theme::col::paneLine());
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(7.0f * sideScale, 5.0f * sideScale));
+                    if (ImGui::BeginChild("##str_gate_quicknav", ImVec2(0, 0),
+                                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                        // Selected string preview header + clear selection button
+                        ui::PushMono();
+                        ImGui::TextColored(theme::col::accent(), "0x%llX",
+                                           static_cast<unsigned long long>(selectedStringVA_));
+                        ui::PopMono();
+                        ImGui::SameLine(0.0f, 6.0f * sideScale);
+                        ImGui::TextColored(theme::col::stringText(), "\"%s\"", preview.c_str());
+                        const float clearW = 20.0f * sideScale;
+                        const float rightX = ImGui::GetWindowContentRegionMax().x - clearW;
+                        if (rightX > ImGui::GetCursorPosX()) {
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(rightX);
+                        } else {
+                            ImGui::SameLine();
+                        }
+                        if (ImGui::SmallButton("x##clr_str_sel")) {
+                            selectedStringVA_ = 0;
+                            selectedStringText_.clear();
+                            stringGateNavVA_ = 0;
+                            stringGateNavRoutes_.clear();
+                            stringGateNavIndex_ = 0;
+                        }
+                        ui::ItemTooltip("Clear string quick-navigation selection.");
+
+                        if (selectedStringVA_ != 0) {
+                            if (ui::AccentButton(gateBtn, theme::col::accent(),
+                                                 "Jump directly to the conditional jump (Jcc) or caller gate controlling this string. Click again to cycle if multiple gates exist.",
+                                                 true)) {
+                                jumpToStringControllingGate(ctx, selectedStringVA_, selectedStringText_, hasCachedRoutes);
+                            }
+                            ui::SameLineIfFits(ImGui::CalcTextSize("Trace Gate").x + 18.0f * sideScale);
+                            if (ImGui::SmallButton("Trace Gate")) {
+                                traceStringOrFunctionInPrerequisites(ctx, selectedStringVA_, selectedStringText_);
+                            }
+                            ui::ItemTooltip("Inspect all controlling gates and upstream state prerequisites for this string in Triage Prerequisites.");
+                            ui::SameLineIfFits(ImGui::CalcTextSize("Crackme Helper").x + 18.0f * sideScale);
+                            if (ImGui::SmallButton("Crackme Helper")) {
+                                openCrackmeLoginHashHelperWithHint(ctx, selectedStringVA_, selectedStringText_);
+                            }
+                            ui::ItemTooltip("Open the dedicated Login & Username-Hash Gate Helper & Patch Generator seeded with this string.");
+                        }
                     }
-                    ui::ItemTooltip("Open the dedicated Login & Username-Hash Gate Helper & Patch Generator seeded with this string.");
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor(2);
                 }
             }
 

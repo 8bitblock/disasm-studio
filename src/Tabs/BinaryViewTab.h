@@ -1256,6 +1256,8 @@ private:
     std::vector<StringGateRoute> prereqStringGates_;
 
     // Dedicated Crackme Login & Username-Hash Gate Helper & Patch Generator state
+    int prereqSubTab_ = 0;
+    bool crackmeHintsExpanded_ = false;
     CrackmeLoginHashHelperReport crackmeHelperReport_;
     DocumentResultIdentity crackmeHelperOwner_;
     uint64_t crackmeHelperImageRev_ = ~0ull;
