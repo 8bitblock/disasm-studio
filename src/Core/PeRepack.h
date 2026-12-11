@@ -191,6 +191,47 @@ bool ApplyPatchManifestOfflineToPeBytes(const PatchLauncherManifest& manifest,
                                         size_t* appliedSpanCountOut = nullptr,
                                         std::string* errorOut = nullptr);
 
+enum class PatchCheckpointSpanStatus : uint8_t {
+    Ready = 0,              // Pristine & active bytes match manifest original bytes -> clean apply
+    AlreadyApplied,         // Active bytes already equal manifest patched bytes
+    OverlapsExistingPatch,  // Pristine matches original, active already modified -> supersedes cleanly
+    OrigMismatch,           // Pristine bytes differ from manifest original bytes -> skipped unless forced
+    OutOfBounds,            // RVA is not backed by raw PE section bytes in the loaded binary
+};
+
+struct PatchCheckpointEntry {
+    uint32_t rva = 0;
+    uint64_t va = 0;
+    std::vector<uint8_t> origBytes;
+    std::vector<uint8_t> patchedBytes;
+    PatchCheckpointSpanStatus status = PatchCheckpointSpanStatus::Ready;
+    std::string note;
+};
+
+struct PatchCheckpointImportPlan {
+    bool ok = false;
+    std::string error;
+    std::string targetFileName;
+    bool manifestIs64 = true;
+    bool isUnpackedTarget = false;
+    std::vector<std::string> warnings;
+    std::vector<PatchCheckpointEntry> entries;
+    size_t readyCount = 0;
+    size_t alreadyAppliedCount = 0;
+    size_t overlapCount = 0;
+    size_t mismatchCount = 0;
+    size_t outOfBoundsCount = 0;
+};
+
+// Inspect a parsed `.dspatch` / `.patch.json` manifest against the currently loaded
+// PE32/PE32+ image (`activePeBytes` + `pristinePeBytes`) and produce a verified
+// checkpoint import plan so an analyst can restore a working patch set and continue.
+PatchCheckpointImportPlan BuildPatchCheckpointImportPlan(
+    std::span<const uint8_t> activePeBytes,
+    std::span<const uint8_t> pristinePeBytes,
+    const PatchLauncherManifest& manifest,
+    bool includeMismatches = false);
+
 // Build a companion `.cmd` launcher script that invokes `DisasmStudio.exe --run-patch-manifest`
 // targeting the real normal executable by default (or an unpacked copy only if explicitly opted in).
 std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExePath,

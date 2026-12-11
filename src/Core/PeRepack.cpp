@@ -2817,6 +2817,185 @@ bool ApplyPatchManifestOfflineToPeBytes(const PatchLauncherManifest& manifest,
     return true;
 }
 
+PatchCheckpointImportPlan BuildPatchCheckpointImportPlan(
+    std::span<const uint8_t> activePeBytes,
+    std::span<const uint8_t> pristinePeBytes,
+    const PatchLauncherManifest& manifest,
+    bool includeMismatches) {
+    PatchCheckpointImportPlan plan;
+    plan.targetFileName = manifest.targetFileName;
+    plan.manifestIs64 = manifest.targetIs64;
+    plan.isUnpackedTarget = manifest.isUnpackedTarget;
+
+    if (activePeBytes.empty()) {
+        plan.error = "Load a PE32 or PE32+ executable before importing a .dspatch checkpoint.";
+        return plan;
+    }
+    ParsedPeInfo pe;
+    std::string parseErr;
+    if (!parseDiskPeBasic(activePeBytes, pe, &parseErr)) {
+        plan.error = "Loaded binary is not a valid PE32/PE32+ image: " + parseErr;
+        return plan;
+    }
+    if (pe.is64 != manifest.targetIs64) {
+        plan.error = std::string("Architecture mismatch: .dspatch targets ") +
+                     (manifest.targetIs64 ? "x64 (PE32+)" : "x86 (PE32)") +
+                     " but loaded binary is " + (pe.is64 ? "x64 (PE32+)." : "x86 (PE32).");
+        return plan;
+    }
+
+    const std::span<const uint8_t> baselineBytes =
+        (!pristinePeBytes.empty() && pristinePeBytes.size() == activePeBytes.size())
+            ? pristinePeBytes
+            : activePeBytes;
+
+    // Collect spans from memoryWriteSpans (standard for all v1/v2 .dspatch files).
+    // If an older DR-only manifest has no memoryWriteSpans, synthesize byte spans from virtualRules.
+    std::vector<PeRepackPatchSpan> sourceSpans = manifest.memoryWriteSpans;
+    if (sourceSpans.empty() && !manifest.virtualRules.empty()) {
+        plan.warnings.push_back("Manifest contained only DR virtual rules; synthesized equivalent byte patches.");
+        for (const auto& rule : manifest.virtualRules) {
+            size_t fileOff = 0;
+            if (!peRvaToFileOffset(pe, baselineBytes.size(), rule.rva, fileOff)) continue;
+            PeRepackPatchSpan sp;
+            sp.rva = rule.rva;
+            if (rule.kind == VirtualPatchKind::RedirectRip) {
+                const uint8_t* p = baselineBytes.data() + fileOff;
+                const size_t avail = baselineBytes.size() - fileOff;
+                if (avail >= 2 && p[0] >= 0x70u && p[0] <= 0x7Fu) {
+                    sp.origBytes.assign(p, p + 2);
+                    if (rule.targetRva == rule.rva + 2u) {
+                        sp.patchedBytes = { 0x90u, 0x90u };
+                    } else {
+                        const int64_t rel = static_cast<int64_t>(rule.targetRva) - static_cast<int64_t>(rule.rva + 2u);
+                        if (rel >= -128 && rel <= 127)
+                            sp.patchedBytes = { 0xEBu, static_cast<uint8_t>(static_cast<int8_t>(rel)) };
+                    }
+                } else if (avail >= 6 && p[0] == 0x0Fu && p[1] >= 0x80u && p[1] <= 0x8Fu) {
+                    sp.origBytes.assign(p, p + 6);
+                    if (rule.targetRva == rule.rva + 6u) {
+                        sp.patchedBytes.assign(6, 0x90u);
+                    } else {
+                        const int64_t rel = static_cast<int64_t>(rule.targetRva) - static_cast<int64_t>(rule.rva + 5u);
+                        if (rel >= INT32_MIN && rel <= INT32_MAX) {
+                            const int32_t d = static_cast<int32_t>(rel);
+                            sp.patchedBytes.assign(6, 0x90u);
+                            sp.patchedBytes[0] = 0xE9u;
+                            std::memcpy(sp.patchedBytes.data() + 1, &d, 4);
+                        }
+                    }
+                }
+            } else if (rule.kind == VirtualPatchKind::ReturnImm) {
+                const size_t avail = baselineBytes.size() - fileOff;
+                const uint8_t* p = baselineBytes.data() + fileOff;
+                if (!rule.writeRax && avail >= 1) {
+                    sp.origBytes.assign(p, p + 1);
+                    sp.patchedBytes = { 0xC3u };
+                } else if (avail >= 6) {
+                    sp.origBytes.assign(p, p + 6);
+                    const uint32_t rv = static_cast<uint32_t>(rule.immValue & 0xFFFFFFFFu);
+                    sp.patchedBytes.resize(6);
+                    sp.patchedBytes[0] = 0xB8u;
+                    std::memcpy(sp.patchedBytes.data() + 1, &rv, 4);
+                    sp.patchedBytes[5] = 0xC3u;
+                }
+            }
+            if (!sp.patchedBytes.empty()) sourceSpans.push_back(std::move(sp));
+        }
+    }
+
+    if (sourceSpans.empty()) {
+        plan.error = "The .dspatch manifest contains no importable byte patch spans.";
+        return plan;
+    }
+
+    auto fmtHex = [](uint64_t v) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(v));
+        return std::string(buf);
+    };
+
+    for (const auto& sp : sourceSpans) {
+        if (sp.patchedBytes.empty()) continue;
+        PatchCheckpointEntry entry;
+        entry.rva = sp.rva;
+        entry.va = pe.imageBase + static_cast<uint64_t>(sp.rva);
+        entry.origBytes = sp.origBytes;
+        entry.patchedBytes = sp.patchedBytes;
+
+        size_t fileOff = 0;
+        if (!peRvaToFileOffset(pe, activePeBytes.size(), sp.rva, fileOff) ||
+            fileOff + sp.patchedBytes.size() > activePeBytes.size()) {
+            entry.status = PatchCheckpointSpanStatus::OutOfBounds;
+            entry.note = "RVA " + fmtHex(sp.rva) + " is not backed by raw section bytes in this PE.";
+            ++plan.outOfBoundsCount;
+            plan.entries.push_back(std::move(entry));
+            continue;
+        }
+
+        const auto activeSlice = activePeBytes.subspan(fileOff, sp.patchedBytes.size());
+        const auto baseSlice = baselineBytes.subspan(fileOff, sp.patchedBytes.size());
+
+        // Handle ASLR/ImageBase rebasing if the checkpoint came from a differently-based image
+        std::vector<uint8_t> rebasedPatched = sp.patchedBytes;
+        const PatchSpanLiveMatchStatus baseMatch = MatchAndRebasePatchSpanForLiveBase(
+            sp, baseSlice, pe.is64,
+            manifest.sourceImageBase ? manifest.sourceImageBase : pe.imageBase,
+            manifest.sourceSizeOfImage ? manifest.sourceSizeOfImage : pe.sizeOfImage,
+            pe.imageBase, rebasedPatched);
+        if (baseMatch != PatchSpanLiveMatchStatus::Mismatch && !rebasedPatched.empty()) {
+            entry.patchedBytes = rebasedPatched;
+        }
+
+        const bool activeMatchesPatched =
+            entry.patchedBytes.size() == activeSlice.size() &&
+            std::equal(entry.patchedBytes.begin(), entry.patchedBytes.end(), activeSlice.begin());
+        const bool hasOrig = !sp.origBytes.empty() && sp.origBytes.size() == sp.patchedBytes.size();
+        const bool activeMatchesOrig = !hasOrig ||
+            std::equal(sp.origBytes.begin(), sp.origBytes.end(), activeSlice.begin());
+        const bool baseMatchesOrig = !hasOrig ||
+            baseMatch == PatchSpanLiveMatchStatus::MatchedOriginal ||
+            std::equal(sp.origBytes.begin(), sp.origBytes.end(), baseSlice.begin());
+
+        if (activeMatchesPatched) {
+            entry.status = PatchCheckpointSpanStatus::AlreadyApplied;
+            entry.note = "Already matches checkpoint bytes at " + fmtHex(entry.va) + ".";
+            ++plan.alreadyAppliedCount;
+        } else if (activeMatchesOrig && baseMatchesOrig) {
+            entry.status = PatchCheckpointSpanStatus::Ready;
+            entry.note = "Verified original bytes match at " + fmtHex(entry.va) + ".";
+            ++plan.readyCount;
+        } else if (baseMatchesOrig) {
+            entry.status = PatchCheckpointSpanStatus::OverlapsExistingPatch;
+            entry.note = "Pristine bytes match; will update existing active patch at " + fmtHex(entry.va) + ".";
+            ++plan.overlapCount;
+        } else {
+            entry.status = PatchCheckpointSpanStatus::OrigMismatch;
+            entry.note = includeMismatches
+                ? ("Original bytes differ at " + fmtHex(entry.va) + " (force-import requested).")
+                : ("Original bytes differ at " + fmtHex(entry.va) + " — skipped to avoid corrupting a different binary.");
+            ++plan.mismatchCount;
+        }
+        plan.entries.push_back(std::move(entry));
+    }
+
+    if (plan.mismatchCount > 0) {
+        plan.warnings.push_back(std::to_string(plan.mismatchCount) +
+            " span(s) did not match the loaded binary's pristine original bytes.");
+    }
+    if (plan.outOfBoundsCount > 0) {
+        plan.warnings.push_back(std::to_string(plan.outOfBoundsCount) +
+            " span(s) fell outside file-backed PE sections.");
+    }
+
+    plan.ok = (plan.readyCount + plan.overlapCount + plan.alreadyAppliedCount > 0) ||
+              (includeMismatches && plan.mismatchCount > 0);
+    if (!plan.ok) {
+        plan.error = "No spans in this .dspatch checkpoint matched the loaded PE image.";
+    }
+    return plan;
+}
+
 static std::string SanitizeBatchLiteral(const std::string& raw, bool stripPathSeparators) {
     std::string clean;
     clean.reserve(raw.size());

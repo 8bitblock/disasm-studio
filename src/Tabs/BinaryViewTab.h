@@ -1255,7 +1255,20 @@ private:
     StagePrerequisiteDiagnosis prereqStageDiag_;
     std::vector<StringGateRoute> prereqStringGates_;
 
-    // Dedicated Crackme Login & Username-Hash Gate Helper & Patch Generator state
+    // Automated Startup State Dependency Graph (uninitialized strings -> state vars -> initializers -> caller gates)
+    StartupStateDependencyGraph stateGraph_;
+    DocumentResultIdentity stateGraphOwner_;
+    uint64_t stateGraphImageRev_ = ~0ull;
+    uint64_t stateGraphSeedVA_ = 0;
+    std::string stateGraphSeedLabel_;
+    int stateGraphSelectedNode_ = -1;
+    ImVec2 stateGraphPan_{0.0f, 0.0f};
+    float stateGraphZoom_ = 1.0f;
+    bool stateGraphNeedFit_ = true;
+    bool stateGraphAutoBuilt_ = false;
+    bool stateGraphExpanded_ = true;
+
+    // Dedicated Multi-Stage Gate & Prerequisite Patch Planner state
     int prereqSubTab_ = 0;
     bool crackmeHintsExpanded_ = false;
     CrackmeLoginHashHelperReport crackmeHelperReport_;
@@ -1269,8 +1282,9 @@ private:
     char crackmeFailStrHint_[64]{};
     std::vector<uint8_t> crackmeStepSelected_;
 
-    // Strings panel quick-navigation to controlling conditional jump / caller gate
+    // Strings panel quick-navigation to controlling conditional jump / caller gate (FILE & LIVE)
     uint64_t selectedStringVA_ = 0;
+    bool selectedStringLive_ = false;
     std::string selectedStringText_;
     uint64_t stringGateNavVA_ = 0;
     uint64_t stringGateNavImageRev_ = ~0ull;
@@ -1280,6 +1294,10 @@ private:
     std::vector<std::string> decompPythonSplitLines_;
 
     const StartupRequirementsReport& ensureStartupRequirements(AppContext& ctx);
+    void rebuildStartupStateGraph(AppContext& ctx, uint64_t seedVA = 0, const std::string& seedLabel = {});
+    void renderStartupStateGraphCanvas(AppContext& ctx);
+    bool resolveLiveStringToStaticVA(AppContext& ctx, uint64_t liveVA, const std::string& text,
+                                     uint64_t& staticVAOut, std::string& matchDetailOut) const;
     void traceStringOrFunctionInPrerequisites(AppContext& ctx, uint64_t targetVA, const std::string& label);
     void jumpToStringControllingGate(AppContext& ctx, uint64_t stringVA, const std::string& stringText, bool cycleNext = false);
     void openCrackmeLoginHashHelperWithHint(AppContext& ctx, uint64_t targetVA, const std::string& label);

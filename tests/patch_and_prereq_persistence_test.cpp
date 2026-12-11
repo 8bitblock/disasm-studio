@@ -8,6 +8,7 @@
 //   3. Disk-backed `PersistentAnalysisCache` round-trip, key invalidation, and checksum guard.
 //
 #include "Core/ArtifactWrite.h"
+#include "Core/AttachImagePolicy.h"
 #include "Core/BinaryFile.h"
 #include "Core/PeRepack.h"
 #include "Core/PersistentAnalysisCache.h"
@@ -940,10 +941,270 @@ static void testCrackmeLoginHashHelperAndPatchGenerator() {
     CHECK(std::string(CrackmePatchStepRoleName(CrackmePatchStepRole::ForceHashComparePass)) == "FINAL GATE");
 }
 
+static void testStartupStateDependencyGraph() {
+    auto basePe = buildCrackmeLoginAndUsernameHashPe64();
+    // Overwrite .text (raw 0x400, VA 0x140001000) and .rdata (raw 0x800, VA 0x140002000)
+    // with a 3-function startup initialization chain:
+    //   bootstrap_app (0x140001040):
+    //     0x140001040: test ecx, ecx           (85 C9)
+    //     0x140001042: je +0x05                (74 05)  -> skips call init_platform_manager!
+    //     0x140001044: call 0x140001100        (E8 B7 00 00 00)
+    //     0x140001049: ret                     (C3)
+    //   init_platform_manager (0x140001100):   [unconditional writer!]
+    //     0x140001100: mov byte [rip+0x1239],1 (C6 05 39 12 00 00 01) -> 0x140002340
+    //     0x140001107: ret                     (C3)
+    //   use_platform_feature (0x140001180):
+    //     0x140001180: cmp byte [rip+0x11B9],0 (80 3D B9 11 00 00 00) -> 0x140002340
+    //     0x140001187: je +0x06                (74 06) -> 0x14000118F
+    //     0x140001189: mov eax, 1              (B8 01 00 00 00)
+    //     0x14000118E: ret                     (C3)
+    //     0x14000118F: lea rax, [rip+0x0F6A]   (48 8D 05 6A 0F 00 00) -> 0x140002100
+    //     0x140001196: xor eax, eax            (31 C0)
+    //     0x140001198: ret                     (C3)
+    std::memset(&basePe[0x400], 0xCC, 0x400);
+    std::memset(&basePe[0x800], 0x00, 0x400);
+
+    const uint8_t fnBootstrap[] = {
+        0x85, 0xC9,                         // test ecx, ecx
+        0x74, 0x05,                         // je +5 (skips call)
+        0xE8, 0xB7, 0x00, 0x00, 0x00,       // call 0x140001100
+        0xC3                                // ret
+    };
+    std::memcpy(&basePe[0x440], fnBootstrap, sizeof(fnBootstrap));
+
+    const uint8_t fnInitMgr[] = {
+        0xC6, 0x05, 0x39, 0x12, 0x00, 0x00, 0x01, // mov byte ptr [0x140002340], 1
+        0xC3                                      // ret
+    };
+    std::memcpy(&basePe[0x500], fnInitMgr, sizeof(fnInitMgr));
+
+    const uint8_t fnUseMgr[] = {
+        0x80, 0x3D, 0xB9, 0x11, 0x00, 0x00, 0x00, // cmp byte ptr [0x140002340], 0
+        0x74, 0x06,                               // je 0x14000118F
+        0xB8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
+        0xC3,                                     // ret
+        0x48, 0x8D, 0x05, 0x6A, 0x0F, 0x00, 0x00, // lea rax, [0x140002100]
+        0x31, 0xC0,                               // xor eax, eax
+        0xC3                                      // ret
+    };
+    std::memcpy(&basePe[0x580], fnUseMgr, sizeof(fnUseMgr));
+
+    const char* errMsg = "platform manager not initialized";
+    std::memcpy(&basePe[0x900], errMsg, std::strlen(errMsg) + 1);
+
+    auto loadTempPe = [](const std::vector<uint8_t>& bytes, BinaryFile& bin) -> bool {
+        const auto p = std::filesystem::temp_directory_path() / "ds_state_graph_test.exe";
+        {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        const bool ok = bin.load(p.string());
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+        return ok;
+    };
+
+    BinaryFile bin;
+    CHECK(loadTempPe(basePe, bin));
+
+    std::vector<StartupFunctionSpan> funcs = {
+        {0x140001040ULL, 0x10u, "bootstrap_app"},
+        {0x140001100ULL, 0x10u, "init_platform_manager"},
+        {0x140001180ULL, 0x20u, "use_platform_feature"},
+    };
+    std::vector<StartupStringRef> strs = {
+        {0x140002100ULL, "platform manager not initialized"},
+    };
+
+    // Auto-discovery mode (seedTargetVA == 0): must automatically locate the uninitialized
+    // string and trace all the way up through init_platform_manager -> bootstrap_app -> gate 0x140001042!
+    const auto graph = BuildStartupStateDependencyGraph(bin, nullptr, basePe, funcs, strs, 0);
+    CHECK(graph.valid);
+    CHECK(!graph.nodes.empty());
+    CHECK(!graph.edges.empty());
+    CHECK(graph.boundsWidth > 0.0f);
+    CHECK(graph.boundsHeight > 0.0f);
+    CHECK(graph.uninitStringCount == 1u);
+    CHECK(graph.initializerCount >= 1u);
+    CHECK(graph.gateCount >= 1u);
+
+    bool foundStr = false;
+    bool foundCheck = false;
+    bool foundVar = false;
+    bool foundInit = false;
+    bool foundCaller = false;
+    bool foundUpstreamGate = false;
+    for (const auto& n : graph.nodes) {
+        if (n.kind == StartupStateGraphNodeKind::UninitializedString && n.address == 0x140002100ULL)
+            foundStr = true;
+        if (n.kind == StartupStateGraphNodeKind::StringCheckSite && n.functionVA == 0x140001180ULL)
+            foundCheck = true;
+        if (n.kind == StartupStateGraphNodeKind::StateVariable && n.address == 0x140002340ULL)
+            foundVar = true;
+        if (n.kind == StartupStateGraphNodeKind::InitFunction && n.address == 0x140001100ULL)
+            foundInit = true;
+        if (n.kind == StartupStateGraphNodeKind::CallerFunction && n.address == 0x140001040ULL)
+            foundCaller = true;
+        if (n.kind == StartupStateGraphNodeKind::PrerequisiteGate && n.address == 0x140001042ULL) {
+            foundUpstreamGate = true;
+            CHECK(n.hasBypassGate);
+            CHECK(n.gateVA == 0x140001042ULL);
+        }
+    }
+    CHECK(foundStr);
+    CHECK(foundCheck);
+    CHECK(foundVar);
+    CHECK(foundInit);
+    CHECK(foundCaller);
+    CHECK(foundUpstreamGate);
+
+    for (const auto& e : graph.edges) {
+        CHECK(e.fromId < graph.nodes.size());
+        CHECK(e.toId < graph.nodes.size());
+    }
+
+    // Active-patch conflict check: if an analyst accidentally patched init_platform_manager
+    // with an early `ret`, the state graph must emit a PatchConflict node!
+    auto brokenPe = basePe;
+    brokenPe[0x500] = 0xC3; // clobber mov byte [0x140002340], 1 with ret
+    BinaryFile brokenBin;
+    CHECK(loadTempPe(brokenPe, brokenBin));
+    const auto conflictGraph = BuildStartupStateDependencyGraph(
+        brokenBin, nullptr, basePe, funcs, strs, 0x140002100ULL, "platform manager not initialized");
+    CHECK(conflictGraph.valid);
+    CHECK(conflictGraph.conflictCount >= 1u);
+    bool foundConflict = false;
+    for (const auto& n : conflictGraph.nodes) {
+        if (n.kind == StartupStateGraphNodeKind::PatchConflict) {
+            foundConflict = true;
+            break;
+        }
+    }
+    CHECK(foundConflict);
+}
+
+static void testDspatchCheckpointImportPlan() {
+    auto pristinePe = buildCrackmeLoginAndUsernameHashPe64();
+    auto activePe = pristinePe;
+
+    // 1. Span @ RVA 0x1106 (raw 0x506, 2 bytes): Ready (pristine == active == orig)
+    PeRepackPatchSpan spReady;
+    spReady.rva = 0x1106u;
+    spReady.origBytes = { pristinePe[0x506], pristinePe[0x507] };
+    spReady.patchedBytes = { 0x90, 0x90 };
+
+    // 2. Span @ RVA 0x1110 (raw 0x510, 2 bytes): AlreadyApplied in activePe
+    PeRepackPatchSpan spApplied;
+    spApplied.rva = 0x1110u;
+    spApplied.origBytes = { pristinePe[0x510], pristinePe[0x511] };
+    spApplied.patchedBytes = { 0x90, 0x90 };
+    activePe[0x510] = 0x90;
+    activePe[0x511] = 0x90;
+
+    // 3. Span @ RVA 0x1120 (raw 0x520, 2 bytes): OverlapsExistingPatch (pristine == orig, active != orig && active != patched)
+    PeRepackPatchSpan spOverlap;
+    spOverlap.rva = 0x1120u;
+    spOverlap.origBytes = { pristinePe[0x520], pristinePe[0x521] };
+    spOverlap.patchedBytes = { 0xEB, 0x02 };
+    activePe[0x520] = 0x90;
+    activePe[0x521] = 0x90;
+
+    // 4. Span @ RVA 0x1130 (raw 0x530, 2 bytes): OrigMismatch (manifest origBytes don't match pristinePe)
+    PeRepackPatchSpan spMismatch;
+    spMismatch.rva = 0x1130u;
+    spMismatch.origBytes = { static_cast<uint8_t>(pristinePe[0x530] ^ 0xFFu), static_cast<uint8_t>(pristinePe[0x531] ^ 0xFFu) };
+    spMismatch.patchedBytes = { 0x90, 0x90 };
+
+    // 5. Span @ RVA 0x999000: OutOfBounds
+    PeRepackPatchSpan spOob;
+    spOob.rva = 0x999000u;
+    spOob.origBytes = { 0x74, 0x05 };
+    spOob.patchedBytes = { 0x90, 0x90 };
+
+    PatchLauncherManifest manifest;
+    manifest.targetFileName = "CrackMe.exe";
+    manifest.targetIs64 = true;
+    manifest.useMemoryWriteFallback = true;
+    manifest.sourceImageBase = 0x140000000ULL;
+    manifest.memoryWriteSpans = { spReady, spApplied, spOverlap, spMismatch, spOob };
+
+    std::vector<uint8_t> dspatchBytes;
+    std::string err;
+    CHECK(SerializePatchLauncherManifest(manifest, dspatchBytes, &err));
+
+    PatchLauncherManifest parsed;
+    CHECK(ParsePatchLauncherManifest(dspatchBytes, parsed, &err));
+
+    const auto plan = BuildPatchCheckpointImportPlan(activePe, pristinePe, parsed, false);
+    CHECK(plan.ok);
+    CHECK(plan.targetFileName == "CrackMe.exe");
+    CHECK(plan.entries.size() == 5u);
+    CHECK(plan.readyCount == 1u);
+    CHECK(plan.alreadyAppliedCount == 1u);
+    CHECK(plan.overlapCount == 1u);
+    CHECK(plan.mismatchCount == 1u);
+    CHECK(plan.outOfBoundsCount == 1u);
+    if (plan.entries.size() == 5u) {
+        CHECK(plan.entries[0].status == PatchCheckpointSpanStatus::Ready);
+        CHECK(plan.entries[0].va == 0x140001106ULL);
+        CHECK(plan.entries[1].status == PatchCheckpointSpanStatus::AlreadyApplied);
+        CHECK(plan.entries[2].status == PatchCheckpointSpanStatus::OverlapsExistingPatch);
+        CHECK(plan.entries[3].status == PatchCheckpointSpanStatus::OrigMismatch);
+        CHECK(plan.entries[4].status == PatchCheckpointSpanStatus::OutOfBounds);
+    }
+
+    // Architecture mismatch must be rejected cleanly
+    parsed.targetIs64 = false;
+    const auto badArchPlan = BuildPatchCheckpointImportPlan(activePe, pristinePe, parsed, false);
+    CHECK(!badArchPlan.ok);
+
+    // Legacy DR-only manifest with virtualRules only must still synthesize importable byte spans
+    PatchLauncherManifest drOnly;
+    drOnly.targetFileName = "CrackMe.exe";
+    drOnly.targetIs64 = true;
+    drOnly.useMemoryWriteFallback = false;
+    VirtualPatchRule vr;
+    vr.rva = 0x1106u;
+    vr.kind = VirtualPatchKind::RedirectRip;
+    vr.targetRva = 0x1108u; // skip 2-byte jcc -> NOP NOP
+    drOnly.virtualRules.push_back(vr);
+    const auto drPlan = BuildPatchCheckpointImportPlan(pristinePe, pristinePe, drOnly, false);
+    CHECK(drPlan.ok);
+    CHECK(drPlan.entries.size() == 1u);
+    CHECK(drPlan.readyCount == 1u);
+    if (!drPlan.entries.empty()) {
+        CHECK(drPlan.entries[0].rva == 0x1106u);
+        CHECK(drPlan.entries[0].patchedBytes == std::vector<uint8_t>({0x90, 0x90}));
+    }
+}
+
+static void testUnpackedRealProcessAttachPairing() {
+    CHECK(UnpackedDocumentMatchesRealMainModule(
+        "C:\\Work\\CrackMe.static-unpacked.exe", "", "C:\\Work\\CrackMe.exe"));
+    CHECK(UnpackedDocumentMatchesRealMainModule(
+        "C:\\Dumps\\CrackMe.unpacked.exe", "", "D:\\Run\\CRACKME.EXE"));
+    CHECK(UnpackedDocumentMatchesRealMainModule(
+        "C:\\Dumps\\CrackMe_unpacked.exe", "", "C:\\Run\\CrackMe.exe"));
+    CHECK(UnpackedDocumentMatchesRealMainModule(
+        "C:\\Dumps\\CrackMe.passive-reconstructed.exe", "", "C:\\Run\\CrackMe.exe"));
+    CHECK(UnpackedDocumentMatchesRealMainModule(
+        "C:\\Temp\\arbitrary_dump.exe", "C:\\Games\\Target.exe", "C:\\Games\\target.exe"));
+    // Negative cases: unrelated executable or normal non-unpacked binary with no provenance
+    CHECK(!UnpackedDocumentMatchesRealMainModule(
+        "C:\\Work\\OtherApp.static-unpacked.exe", "", "C:\\Work\\CrackMe.exe"));
+    CHECK(!UnpackedDocumentMatchesRealMainModule(
+        "C:\\Work\\CrackMe.exe", "", "C:\\Work\\CrackMe.exe"));
+    CHECK(!UnpackedDocumentMatchesRealMainModule(
+        "C:\\Work\\CrackMe.static-unpacked.exe", "", ""));
+}
+
 int main() {
     testAntiTamperManifestAndChecksumRepair();
     testBackwardStateGateTracer();
     testCrackmeLoginHashHelperAndPatchGenerator();
+    testStartupStateDependencyGraph();
+    testDspatchCheckpointImportPlan();
+    testUnpackedRealProcessAttachPairing();
     testPersistentAnalysisCacheRoundTrip();
     testArtifactWriteResultAlignment();
     if (g_fail == 0) std::printf("patch_and_prereq_persistence_test: ALL PASS\n");

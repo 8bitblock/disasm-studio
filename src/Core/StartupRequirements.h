@@ -449,6 +449,92 @@ std::vector<StringGateRoute> FindGatesRoutingToString(
     std::span<const uint64_t> knownRefCodeVAs = {},
     std::string_view stringHint = {});
 
+enum class StartupStateGraphNodeKind : uint8_t {
+    PrerequisiteGate = 0,   // Upstream conditional branch controlling whether an initializer/caller runs
+    CallerFunction,         // Upstream caller/dispatcher function that invokes or registers an initializer
+    InitFunction,           // Initialization function that sets a state variable or starts a stage
+    StateVariable,          // Global state flag/pointer checked before the uninitialized error path
+    StringCheckSite,        // Function + conditional check guarding an uninitialized error string
+    UninitializedString,    // Error string literal (e.g. "platform manager not initialized")
+    PatchConflict,          // Active analyst patch that prematurely skips an initializer
+};
+
+inline const char* StartupStateGraphNodeKindName(StartupStateGraphNodeKind kind) noexcept {
+    switch (kind) {
+    case StartupStateGraphNodeKind::PrerequisiteGate:    return "PREREQ GATE";
+    case StartupStateGraphNodeKind::CallerFunction:      return "CALLER";
+    case StartupStateGraphNodeKind::InitFunction:        return "INITIALIZER";
+    case StartupStateGraphNodeKind::StateVariable:       return "STATE VAR";
+    case StartupStateGraphNodeKind::StringCheckSite:     return "CHECK SITE";
+    case StartupStateGraphNodeKind::UninitializedString: return "UNINIT STRING";
+    case StartupStateGraphNodeKind::PatchConflict:       return "PATCH CONFLICT";
+    }
+    return "NODE";
+}
+
+enum class StartupStateGraphEdgeKind : uint8_t {
+    ControlsCaller = 0, // PrerequisiteGate -> CallerFunction or InitFunction
+    CallsInit,          // CallerFunction -> InitFunction or StringCheckSite
+    WritesState,        // InitFunction -> StateVariable
+    ReadsState,         // StateVariable -> StringCheckSite
+    TriggersString,     // StringCheckSite -> UninitializedString
+    BlocksByPatch,      // PatchConflict -> InitFunction / StateVariable
+};
+
+struct StartupStateGraphNode {
+    uint32_t id = 0;
+    StartupStateGraphNodeKind kind = StartupStateGraphNodeKind::InitFunction;
+    uint64_t address = 0;      // Primary VA (gate VA, function VA, state var VA, or string VA)
+    uint64_t functionVA = 0;   // Enclosing function VA when applicable
+    std::string label;         // Concise header title shown inside the node
+    std::string subtitle;      // Secondary line (e.g. instruction, VA, or function name)
+    std::string detail;        // Plain-English explanation shown in the inspector & tooltip
+    int layer = 0;             // Compacted left-to-right column index (0 = earliest prerequisite)
+    bool hasBypassGate = false;
+    uint64_t gateVA = 0;
+    bool gateJumpsToAccept = false;
+    bool hasPatchConflict = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    float width = 220.0f;
+    float height = 74.0f;
+};
+
+struct StartupStateGraphEdge {
+    uint32_t fromId = 0;
+    uint32_t toId = 0;
+    StartupStateGraphEdgeKind kind = StartupStateGraphEdgeKind::CallsInit;
+    std::string label;
+};
+
+struct StartupStateDependencyGraph {
+    bool valid = false;
+    std::string summary;
+    std::vector<StartupStringRef> discoveredStrings;
+    std::vector<StartupStateGraphNode> nodes;
+    std::vector<StartupStateGraphEdge> edges;
+    size_t uninitStringCount = 0;
+    size_t initializerCount = 0;
+    size_t gateCount = 0;
+    size_t conflictCount = 0;
+    float boundsWidth = 0.0f;
+    float boundsHeight = 0.0f;
+};
+
+// Automatically inspect references to uninitialized/not-started error strings
+// (e.g. "platform manager not initialized", "hasn't started", or a specific seeded
+// string/function VA) and build a layered dependency graph of caller prerequisites,
+// initialization functions, checked state variables, check sites, and patch conflicts.
+StartupStateDependencyGraph BuildStartupStateDependencyGraph(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes = {},
+    std::span<const StartupFunctionSpan> functions = {},
+    std::span<const StartupStringRef> strings = {},
+    uint64_t seedTargetVA = 0,
+    std::string_view seedLabelHint = {},
+    size_t maxAutoStrings = 12);
+
 enum class CrackmePatchStepRole : uint8_t {
     RevertConflictingPatch = 0,
     PreserveLoginAndBypassGate,

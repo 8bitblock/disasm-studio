@@ -187,6 +187,58 @@ inline bool AttachedImagePathsMatch(std::string_view activePath,
     return !active.empty() && active == NormalizeAttachedImagePath(mainPath);
 }
 
+// Check whether an open unpacked analysis PE (e.g. `MyApp.static-unpacked.exe` or
+// `MyApp.unpacked.exe`, or one carrying `unpackProvenance.sourcePath`) corresponds
+// to the real running process's main executable (`MyApp.exe`). Used to preserve the
+// analyst's unpacked document and establish read-only LIVE->unpacked correlation
+// (dynamic string traceback, gate routing, live RIP mapping) without losing analysis.
+inline bool UnpackedDocumentMatchesRealMainModule(std::string_view activePath,
+                                                  std::string_view unpackSourcePath,
+                                                  std::string_view liveMainPath) {
+    using namespace attach_image_detail;
+    if (liveMainPath.empty()) return false;
+    if (!unpackSourcePath.empty() && AttachedImagePathsMatch(unpackSourcePath, liveMainPath))
+        return true;
+    if (activePath.empty()) return false;
+
+    auto leafLower = [](std::string_view p) -> std::string {
+        const size_t slash = p.find_last_of("/\\");
+        std::string leaf(slash == std::string_view::npos ? p : p.substr(slash + 1));
+        for (char& c : leaf) c = LowerAscii(c);
+        return leaf;
+    };
+
+    const std::string activeLeaf = leafLower(activePath);
+    const std::string mainLeaf = leafLower(liveMainPath);
+    if (activeLeaf.empty() || mainLeaf.empty()) return false;
+
+    static constexpr std::pair<std::string_view, std::string_view> kSuffixes[] = {
+        { ".static-unpacked.exe", ".exe" },
+        { ".static-recovered-analysis.exe", ".exe" },
+        { ".passive-recovered-analysis.exe", ".exe" },
+        { ".passive-reconstructed.exe", ".exe" },
+        { ".unpacked.exe", ".exe" },
+        { "_unpacked.exe", ".exe" },
+        { ".repacked.exe", ".exe" },
+        { ".static-unpacked.dll", ".dll" },
+        { ".static-recovered-analysis.dll", ".dll" },
+        { ".passive-recovered-analysis.dll", ".dll" },
+        { ".passive-reconstructed.dll", ".dll" },
+        { ".unpacked.dll", ".dll" },
+        { "_unpacked.dll", ".dll" },
+        { ".repacked.dll", ".dll" },
+    };
+    for (const auto& [suffix, ext] : kSuffixes) {
+        if (activeLeaf.size() > suffix.size() &&
+            activeLeaf.compare(activeLeaf.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const std::string normalized =
+                activeLeaf.substr(0, activeLeaf.size() - suffix.size()) + std::string(ext);
+            if (normalized == mainLeaf) return true;
+        }
+    }
+    return false;
+}
+
 // Exact module provenance used by frame-boundary live-document publication and
 // later FILE->LIVE address translation.  The debugger session generation and
 // PID are checked by the caller; this comparison prevents an unload/base reuse

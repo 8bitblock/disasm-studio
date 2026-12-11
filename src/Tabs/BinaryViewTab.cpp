@@ -22750,11 +22750,31 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
             } else if (stringsScanned_ && strings_.empty()) {
                 ImGui::TextDisabled(stringsLive_ ? "No strings found in process memory." : "No strings found in this file.");
             } else if (!stringsScanned_) {
-                if (stringsLive_ && !ssnap.attached()) ImGui::TextDisabled("Attach to a process, then Scan.");
-                else if (!stringsLive_ && !ctx.staticBinary().loaded()) ImGui::TextDisabled("Load a binary to scan FILE strings.");
-                else ImGui::TextDisabled("Press Scan to extract strings.");
+                if (stringsLive_ && !ssnap.attached()) {
+                    ImGui::TextDisabled("Attach to a process, then Scan.");
+                    if (ctx.staticBinary().loaded() && !ctx.staticBinary().isMappedImage() &&
+                        (ctx.staticBinary().format() == BinFormat::PE32 ||
+                         ctx.staticBinary().format() == BinFormat::PE32Plus)) {
+                        if (ui::AccentButton("Attach Real Process (Keep Unpacked)", theme::col::accent(),
+                                             "Attach to the real running executable while preserving your unpacked analysis so you can scan dynamic strings and trace them back to unpacked gates.",
+                                             true)) {
+                            ctx.requestedAttachRealProcessForUnpacked = true;
+                        }
+                    }
+                } else if (!stringsLive_ && !ctx.staticBinary().loaded()) {
+                    ImGui::TextDisabled("Load a binary to scan FILE strings.");
+                } else {
+                    ImGui::TextDisabled("Press Scan to extract strings.");
+                }
             } else if (strVisible_.empty()) {
                 ImGui::TextDisabled("No matches. Clear or change the filter.");
+            }
+            if (stringsLive_ && ssnap.attached()) {
+                uint64_t pairedBase = 0, pairedSize = 0;
+                if (ctx.debuggerPairedUnpackedImage(ssnap, pairedBase, pairedSize)) {
+                    ImGui::TextColored(theme::col::ok(),
+                                       "Paired with unpacked PE — select any live string to trace back to unpacked gates & state graph.");
+                }
             }
             if (stringsLive_ && stringsCoverageIncomplete_)
                 ImGui::TextColored(theme::col::warn(), "Partial results: some memory was not scanned.");
@@ -22762,10 +22782,22 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                 ImGui::TextColored(theme::col::warn(), "Partial results: scan limit reached.");
             ImGui::PopTextWrapPos();
 
-            // Quick-navigation bar for the currently selected static string:
-            // jump straight to the controlling conditional jump (Jcc) or caller gate
-            // that routes execution to this string, or open the Login & Hash Gate Helper.
-            if (!stringsLive_ && !strVisible_.empty()) {
+            // Helper to resolve a FILE or LIVE string to an unpacked static VA for gate & state-graph traceback.
+            auto resolveSelectedForTraceback = [&](uint64_t addr, const std::string& text, bool isLive,
+                                                   uint64_t& staticVAOut, std::string& detailOut) -> bool {
+                staticVAOut = 0;
+                detailOut.clear();
+                if (!isLive) {
+                    staticVAOut = addr;
+                    return staticVAOut != 0;
+                }
+                return resolveLiveStringToStaticVA(ctx, addr, text, staticVAOut, detailOut);
+            };
+
+            // Quick-navigation bar for the currently selected FILE or LIVE string:
+            // jump straight to the controlling conditional jump (Jcc) or caller gate,
+            // trace upstream prerequisites / Startup State Dependency Graph, or open the Stage Helper.
+            if (!strVisible_.empty()) {
                 const uint64_t curRev = ctx.staticBinary().loaded() ? ctx.staticBinary().imageRevision() : ~0ull;
                 if (stringGateNavImageRev_ != curRev) {
                     stringGateNavVA_ = 0;
@@ -22773,18 +22805,30 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     stringGateNavIndex_ = 0;
                     stringGateNavImageRev_ = curRev;
                 }
+                if (selectedStringVA_ != 0 && selectedStringLive_ != stringsLive_) {
+                    selectedStringVA_ = 0;
+                    selectedStringText_.clear();
+                    selectedStringLive_ = stringsLive_;
+                }
                 // Keep selectedStringVA_ synced if the user navigated to a string address directly.
-                if (selectedStringVA_ == 0 && cursorValid_ && !cursorLive_) {
+                if (selectedStringVA_ == 0 && cursorValid_ && cursorLive_ == stringsLive_) {
                     for (int idx : strVisible_) {
                         if (strings_[idx].address == cursorVA_) {
                             selectedStringVA_ = strings_[idx].address;
                             selectedStringText_ = strings_[idx].text;
+                            selectedStringLive_ = stringsLive_;
                             break;
                         }
                     }
                 }
                 if (selectedStringVA_ != 0) {
-                    const bool hasCachedRoutes = (stringGateNavVA_ == selectedStringVA_ && !stringGateNavRoutes_.empty());
+                    uint64_t resolvedStaticVA = 0;
+                    std::string resolvedDetail;
+                    const bool canTraceback = resolveSelectedForTraceback(
+                        selectedStringVA_, selectedStringText_, selectedStringLive_,
+                        resolvedStaticVA, resolvedDetail);
+                    const bool hasCachedRoutes =
+                        canTraceback && (stringGateNavVA_ == resolvedStaticVA && !stringGateNavRoutes_.empty());
                     char gateBtn[48];
                     if (hasCachedRoutes && stringGateNavRoutes_.size() > 1) {
                         std::snprintf(gateBtn, sizeof(gateBtn), "Next Gate (%zu/%zu)",
@@ -22809,6 +22853,10 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     if (ImGui::BeginChild("##str_gate_quicknav", ImVec2(0, 0),
                                           ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
                         // Selected string preview header + clear selection button
+                        if (selectedStringLive_) {
+                            ImGui::TextColored(canTraceback ? theme::col::ok() : theme::col::warn(), "LIVE");
+                            ImGui::SameLine(0.0f, 5.0f * sideScale);
+                        }
                         ui::PushMono();
                         ImGui::TextColored(theme::col::accent(), "0x%llX",
                                            static_cast<unsigned long long>(selectedStringVA_));
@@ -22832,20 +22880,50 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                         }
                         ui::ItemTooltip("Clear string quick-navigation selection.");
 
+                        if (selectedStringVA_ != 0 && selectedStringLive_ && !resolvedDetail.empty()) {
+                            ImGui::TextDisabled("%s", resolvedDetail.c_str());
+                        }
+
                         if (selectedStringVA_ != 0) {
                             if (ui::AccentButton(gateBtn, theme::col::accent(),
-                                                 "Jump directly to the conditional jump (Jcc) or caller gate controlling this string. Click again to cycle if multiple gates exist.",
+                                                 "Jump directly to the conditional jump (Jcc) or caller gate controlling this string. Works for paired LIVE dynamic strings too.",
                                                  true)) {
-                                jumpToStringControllingGate(ctx, selectedStringVA_, selectedStringText_, hasCachedRoutes);
+                                if (canTraceback) {
+                                    jumpToStringControllingGate(ctx, resolvedStaticVA, selectedStringText_, hasCachedRoutes);
+                                } else {
+                                    startXrefSearch(ctx, selectedStringVA_, true);
+                                    ui::Toast(ui::ToastKind::Info,
+                                              "Dynamic heap string has no direct unpacked VA yet — searching live memory references.");
+                                }
                             }
                             ui::SameLineIfFits(ImGui::CalcTextSize("Trace Gate").x + 18.0f * sideScale);
                             if (ImGui::SmallButton("Trace Gate")) {
-                                traceStringOrFunctionInPrerequisites(ctx, selectedStringVA_, selectedStringText_);
+                                if (canTraceback) {
+                                    traceStringOrFunctionInPrerequisites(ctx, resolvedStaticVA, selectedStringText_);
+                                } else {
+                                    startXrefSearch(ctx, selectedStringVA_, true);
+                                    ui::Toast(ui::ToastKind::Warn,
+                                              "Could not map this dynamic string into the unpacked PE — searching live references instead.");
+                                }
                             }
-                            ui::ItemTooltip("Inspect all controlling gates and upstream state prerequisites for this string in Triage Prerequisites.");
+                            ui::ItemTooltip("Inspect all controlling gates, upstream state prerequisites, and the Startup State Dependency Graph.");
+                            ui::SameLineIfFits(ImGui::CalcTextSize("State Graph").x + 18.0f * sideScale);
+                            if (ImGui::SmallButton("State Graph")) {
+                                if (canTraceback) {
+                                    traceStringOrFunctionInPrerequisites(ctx, resolvedStaticVA, selectedStringText_);
+                                } else {
+                                    // Open Startup State Graph seeded by text hint even for heap-constructed error text
+                                    traceStringOrFunctionInPrerequisites(ctx, 0, selectedStringText_);
+                                }
+                            }
+                            ui::ItemTooltip("Build an interactive Startup State Dependency Graph from this string to find why its initializer did not run.");
                             ui::SameLineIfFits(ImGui::CalcTextSize("Stage Helper").x + 18.0f * sideScale);
                             if (ImGui::SmallButton("Stage Helper")) {
-                                openCrackmeLoginHashHelperWithHint(ctx, selectedStringVA_, selectedStringText_);
+                                if (canTraceback) {
+                                    openCrackmeLoginHashHelperWithHint(ctx, resolvedStaticVA, selectedStringText_);
+                                } else {
+                                    openCrackmeLoginHashHelperWithHint(ctx, 0, selectedStringText_);
+                                }
                             }
                             ui::ItemTooltip("Open the Multi-Stage Gate & Prerequisite Patch Planner seeded with this string.");
                         }
@@ -22891,15 +22969,28 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                     char al[24]; std::snprintf(al, sizeof(al), "0x%llX", (unsigned long long)s.address);
                     const ImVec2 stringPos = ImGui::GetCursorScreenPos();
                     const float stringRight = stringPos.x + ImGui::GetContentRegionAvail().x;
-                    const bool selectedString = (!stringsLive_ && selectedStringVA_ == s.address) ||
+                    const bool selectedString = (selectedStringLive_ == stringsLive_ && selectedStringVA_ == s.address) ||
                                                 (cursorValid_ && cursorLive_ == stringsLive_ && cursorVA_ == s.address);
                     if (ImGui::Selectable("##string_row", selectedString,
                                           ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+                        selectedStringVA_ = s.address;
+                        selectedStringText_ = s.text;
+                        selectedStringLive_ = stringsLive_;
                         if (stringsLive_) {
-                            liveNavigate(RuntimeVA{s.address}, stringsLiveOwner_);
+                            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                                uint64_t mappedVA = 0;
+                                std::string detail;
+                                if (resolveLiveStringToStaticVA(ctx, s.address, s.text, mappedVA, detail)) {
+                                    jumpToStringControllingGate(ctx, mappedVA, s.text, false);
+                                } else {
+                                    startXrefSearch(ctx, s.address, true);
+                                    ui::Toast(ui::ToastKind::Info,
+                                              "Dynamic string not matched in unpacked PE — searching live references.");
+                                }
+                            } else {
+                                liveNavigate(RuntimeVA{s.address}, stringsLiveOwner_);
+                            }
                         } else {
-                            selectedStringVA_ = s.address;
-                            selectedStringText_ = s.text;
                             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                                 jumpToStringControllingGate(ctx, s.address, s.text, false);
                             } else {
@@ -22917,43 +23008,60 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                                 ImGui::TextDisabled("%zu referencing site(s) — double-click to jump to controlling gate", refs->size());
                             else
                                 ImGui::TextDisabled("Double-click to locate & jump to controlling branch/caller gate");
+                        } else {
+                            ImGui::TextDisabled("Double-click to trace this live string back to its unpacked controlling gate");
                         }
                         if (s.textTruncated) ImGui::TextDisabled("Stored 512-byte prefix; the original run is longer.");
                         ImGui::EndTooltip();
                     }
                     if (ImGui::BeginPopupContextItem("sm")) {
-                        if (!stringsLive_) {
-                            selectedStringVA_ = s.address;
-                            selectedStringText_ = s.text;
-                        }
+                        selectedStringVA_ = s.address;
+                        selectedStringText_ = s.text;
+                        selectedStringLive_ = stringsLive_;
+                        uint64_t mappedStaticVA = 0;
+                        std::string mappedDetail;
+                        const bool hasStaticMapping = resolveSelectedForTraceback(
+                            s.address, s.text, stringsLive_, mappedStaticVA, mappedDetail);
                         if (ImGui::MenuItem("Go to")) {
                             if (stringsLive_) liveNavigate(RuntimeVA{s.address}, stringsLiveOwner_);
                             else gotoStatic(ctx, ds::ImageVA{s.address});
+                        }
+                        if (stringsLive_ && hasStaticMapping &&
+                            ImGui::MenuItem("Go to unpacked static VA")) {
+                            gotoStatic(ctx, ds::ImageVA{mappedStaticVA});
                         }
                         if (!stringsLive_ && ImGui::MenuItem("Patch string literal...")) {
                             beginStaticDataOrStringPatch(ctx, s.address);
                         }
                         if (ImGui::MenuItem("Find references (where used)"))
                             startXrefSearch(ctx, s.address, stringsLive_);
-                        if (!stringsLive_ && ImGui::MenuItem("Go to controlling gate")) {
-                            jumpToStringControllingGate(ctx, s.address, s.text, false);
+                        if (ImGui::MenuItem(stringsLive_ ? "Trace back to controlling gate" : "Go to controlling gate")) {
+                            if (hasStaticMapping) {
+                                jumpToStringControllingGate(ctx, mappedStaticVA, s.text, false);
+                            } else {
+                                startXrefSearch(ctx, s.address, true);
+                                ui::Toast(ui::ToastKind::Info,
+                                          "Dynamic string not matched in unpacked PE — searching live references.");
+                            }
                         }
-                        if (!stringsLive_ && ImGui::MenuItem("Trace gate & prerequisites...")) {
-                            traceStringOrFunctionInPrerequisites(ctx, s.address, s.text);
+                        if (ImGui::MenuItem("Trace gate & Startup State Graph...")) {
+                            traceStringOrFunctionInPrerequisites(
+                                ctx, hasStaticMapping ? mappedStaticVA : 0, s.text);
                         }
-                        if (!stringsLive_ && ImGui::MenuItem("Open in Multi-Stage Gate Helper...")) {
-                            openCrackmeLoginHashHelperWithHint(ctx, s.address, s.text);
+                        if (ImGui::MenuItem("Open in Multi-Stage Gate Helper...")) {
+                            openCrackmeLoginHashHelperWithHint(
+                                ctx, hasStaticMapping ? mappedStaticVA : 0, s.text);
                         }
                         if (ImGui::MenuItem("Trace behavior from this string"))
                             requestStringActionTrace(ctx, s.address, s.text, stringsLive_);
                         if (ImGui::MenuItem("Trace related value changes"))
                             requestStringActionTrace(ctx, s.address, s.text, stringsLive_);
                         if (ImGui::MenuItem("Discover behavior")) {
-                            if (!stringsLive_) ctx.discoverBehavior(0, false, s.text);
-                            else {
-                                uint64_t mapped = 0;
-                                if (exactLiveToStaticVA(ctx, s.address, mapped)) ctx.discoverBehavior(0, false, s.text);
-                                else ui::Toast(ui::ToastKind::Warn, "Open the matching analyzed module before investigating this live string.");
+                            if (!stringsLive_ || hasStaticMapping) {
+                                ctx.discoverBehavior(0, false, s.text);
+                            } else {
+                                ui::Toast(ui::ToastKind::Warn,
+                                          "Open or pair the matching unpacked module before investigating this live string.");
                             }
                         }
                         if (!stringsLive_ && crackmeTriageValid_) {
@@ -24901,6 +25009,16 @@ void BinaryViewTab::renderPatchSetsPanel(AppContext& ctx) {
                 }
             }
         }
+    }
+    if (ctx.staticBinary().loaded() && !ctx.staticBinary().isMappedImage() &&
+        (ctx.staticBinary().format() == BinFormat::PE32 ||
+         ctx.staticBinary().format() == BinFormat::PE32Plus)) {
+        sameLineIfFits(buttonWidth("Import .dspatch..."));
+        if (ImGui::Button("Import .dspatch...")) {
+            ctx.requestedImportPatchCheckpoint = true;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Import a previously exported .dspatch or .patch.json checkpoint into a patch set so you can resume from a working state.");
     }
 
     uint64_t toggleSetId = 0;

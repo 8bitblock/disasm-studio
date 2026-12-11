@@ -4208,6 +4208,60 @@ StagePrerequisiteDiagnosis DiagnoseUnstartedFunctionPrerequisites(
         const auto tr = TracePrerequisiteStateDependency(binary, decoder, sr.varVA, functions, strings);
         dep.writers = tr.writers;
 
+        if (!pristineBytes.empty() && dep.writers.empty()) {
+            // An active patch (e.g. `ret` or `mov eax, 1; ret` at byte 0 of a tiny initializer)
+            // may have directly overwritten the write instruction itself. Inspect pristine bytes
+            // for any clobbered write to `sr.varVA` so the conflict is still surfaced clearly.
+            const auto& curBytes = binary.bytes();
+            const size_t maxBytes = std::min(curBytes.size(), pristineBytes.size());
+            const bool is64 = binary.is64Bit();
+            for (const auto& sec : binary.sections()) {
+                if (!sec.executable || sec.rawSize == 0) continue;
+                const size_t secStart = static_cast<size_t>(sec.rawOffset);
+                if (secStart >= maxBytes) continue;
+                const size_t secLen = std::min<size_t>(static_cast<size_t>(sec.rawSize), maxBytes - secStart);
+                const uint64_t secVA = binary.imageBase() + sec.virtualAddress;
+                const uint8_t* pb = pristineBytes.data() + secStart;
+                const uint8_t* cb = curBytes.data() + secStart;
+                for (size_t i = 0; i + 7 <= secLen; ++i) {
+                    uint64_t targetMem = 0;
+                    size_t insnLen = 0;
+                    if (is64 && pb[i] == 0xC6u && pb[i + 1] == 0x05u) {
+                        targetMem = static_cast<uint64_t>(static_cast<int64_t>(secVA + i + 7) + readI32(pb + i + 2));
+                        insnLen = 7;
+                    } else if (is64 && i + 10 <= secLen && pb[i] == 0xC7u && pb[i + 1] == 0x05u) {
+                        targetMem = static_cast<uint64_t>(static_cast<int64_t>(secVA + i + 10) + readI32(pb + i + 2));
+                        insnLen = 10;
+                    } else if (is64 && (pb[i] == 0x88u || pb[i] == 0x89u) && (pb[i + 1] & 0xC7u) == 0x05u) {
+                        targetMem = static_cast<uint64_t>(static_cast<int64_t>(secVA + i + 6) + readI32(pb + i + 2));
+                        insnLen = 6;
+                    }
+                    if (insnLen == 0 || targetMem != sr.varVA) continue;
+                    bool modified = false;
+                    for (size_t b = 0; b < insnLen; ++b) {
+                        if (pb[i + b] != cb[i + b]) { modified = true; break; }
+                    }
+                    if (!modified) continue;
+                    const uint64_t writeVA = secVA + i;
+                    const auto wSpan = findSpanForVA(writeVA);
+                    StartupStateWriter clobbered;
+                    clobbered.writeVA = writeVA;
+                    clobbered.functionVA = wSpan.address ? wSpan.address : writeVA;
+                    clobbered.functionName = !wSpan.name.empty() ? wSpan.name : ("sub_" + hexVa(clobbered.functionVA).substr(2));
+                    clobbered.instructionText = "clobbered initializer write to [" + hexVa(sr.varVA) + "]";
+                    clobbered.isEnablingWrite = true;
+                    dep.writers.push_back(clobbered);
+                    dep.bypassedByActivePatch = true;
+                    dep.conflictingPatchVA = writeVA;
+                    dep.conflictDetail = "Active patch at " + hexVa(writeVA) + " inside " + clobbered.functionName +
+                                         " directly overwrote the initializer write to " + hexVa(sr.varVA) + ".";
+                    recordConflict(writeVA, dep.conflictDetail);
+                    break;
+                }
+                if (!dep.writers.empty()) break;
+            }
+        }
+
         if (!pristineBytes.empty()) {
             for (const auto& w : dep.writers) {
                 if (!w.isEnablingWrite) continue;
@@ -6533,6 +6587,525 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
         candidateExample,
         preferLiteralPatch ? StartupPatchStrategy::PatchValidExample
                            : StartupPatchStrategy::SmartBypassGate);
+}
+
+namespace {
+
+bool looksLikeUninitializedErrorString(std::string_view text) {
+    if (text.size() < 8 || text.size() > 260) return false;
+    const std::string low = toLower(text);
+    static const char* const kPhrases[] = {
+        "not initialized",
+        "not initalized",
+        "not initialised",
+        "uninitialized",
+        "uninitialised",
+        "not started",
+        "hasn't started",
+        "has not started",
+        "didn't start",
+        "did not start",
+        "not ready",
+        "not running",
+        "must be initialized",
+        "must be started",
+        "initialize first",
+        "init first",
+        "before init",
+        "failed to init",
+        "failed to start",
+        "failed to create",
+        "manager not",
+        "service not",
+        "engine not",
+        "subsystem not",
+        "context not",
+        "session not",
+        "module not loaded",
+        "not configured",
+    };
+    for (const char* p : kPhrases) {
+        if (low.find(p) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::string clipGraphLabel(std::string_view s, size_t maxLen) {
+    std::string out;
+    out.reserve(std::min(s.size(), maxLen));
+    for (char c : s) {
+        if (c == '\r' || c == '\n' || c == '\t') out.push_back(' ');
+        else out.push_back(c);
+        if (out.size() >= maxLen) break;
+    }
+    if (s.size() > maxLen && out.size() >= 3) {
+        out.resize(maxLen - 3);
+        out += "...";
+    }
+    return out;
+}
+
+} // namespace
+
+StartupStateDependencyGraph BuildStartupStateDependencyGraph(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes,
+    std::span<const StartupFunctionSpan> functions,
+    std::span<const StartupStringRef> strings,
+    uint64_t seedTargetVA,
+    std::string_view seedLabelHint,
+    size_t maxAutoStrings) {
+    StartupStateDependencyGraph graph;
+    if (!binary.loaded()) {
+        graph.summary = "Load a binary to build the startup state dependency graph.";
+        return graph;
+    }
+
+    // 1. Collect candidate uninitialized strings automatically (for dropdown & auto-scan mode)
+    const size_t capStrings = std::clamp<size_t>(maxAutoStrings, 1, 24);
+    std::vector<StartupStringRef> autoCandidates;
+    autoCandidates.reserve(capStrings);
+    std::unordered_set<uint64_t> seenStrVAs;
+    for (const auto& s : strings) {
+        if (s.address == 0 || s.text.empty()) continue;
+        if (looksLikeUninitializedErrorString(s.text) && seenStrVAs.insert(s.address).second) {
+            autoCandidates.push_back(s);
+            if (autoCandidates.size() >= capStrings) break;
+        }
+    }
+    graph.discoveredStrings = autoCandidates;
+
+    // Decide which targets to trace into the graph
+    struct SeedSpec {
+        uint64_t va = 0;
+        std::string text;
+        bool isString = false;
+    };
+    std::vector<SeedSpec> seeds;
+    if (seedTargetVA != 0) {
+        std::string txt(seedLabelHint);
+        bool isStr = false;
+        for (const auto& s : strings) {
+            if (s.address == seedTargetVA) {
+                if (txt.empty()) txt = s.text;
+                isStr = true;
+                break;
+            }
+        }
+        if (!isStr && !txt.empty()) {
+            // Treat as string seed when VA is in a non-executable data section
+            bool inExec = false;
+            for (const auto& sec : binary.sections()) {
+                uint64_t sv = 0;
+                if (CheckedAddressAdd(binary.imageBase(), sec.virtualAddress, sv)) {
+                    const uint64_t span = (std::max)(sec.virtualSize, sec.rawSize);
+                    if (seedTargetVA >= sv && seedTargetVA < sv + span) {
+                        inExec = sec.executable;
+                        break;
+                    }
+                }
+            }
+            isStr = !inExec;
+        }
+        seeds.push_back({ seedTargetVA, txt, isStr });
+    } else if (!seedLabelHint.empty()) {
+        const std::string lq = toLower(seedLabelHint);
+        for (const auto& s : strings) {
+            if (toLower(s.text).find(lq) != std::string::npos) {
+                seeds.push_back({ s.address, s.text, true });
+                if (seeds.size() >= capStrings) break;
+            }
+        }
+        if (seeds.empty()) {
+            for (const auto& f : functions) {
+                if (toLower(f.name).find(lq) != std::string::npos) {
+                    seeds.push_back({ f.address, f.name, false });
+                    if (seeds.size() >= 4) break;
+                }
+            }
+        }
+    } else {
+        for (const auto& s : autoCandidates) {
+            seeds.push_back({ s.address, s.text, true });
+        }
+    }
+
+    if (seeds.empty()) {
+        graph.summary = "No uninitialized/not-started error strings found automatically. Supply a string or function VA to trace.";
+        return graph;
+    }
+
+    // Deduplicating node & edge builders
+    std::unordered_map<uint64_t, uint32_t> nodeLookup;
+    std::unordered_set<uint64_t> edgeLookup;
+
+    auto makeNodeKey = [](StartupStateGraphNodeKind kind, uint64_t addr) -> uint64_t {
+        return (static_cast<uint64_t>(kind) << 56) ^ (addr * 11400714819323198485ULL);
+    };
+
+    auto upsertNode = [&](StartupStateGraphNodeKind kind,
+                          uint64_t addr,
+                          uint64_t fnVA,
+                          std::string label,
+                          std::string subtitle,
+                          std::string detail,
+                          int rawLayer) -> uint32_t {
+        const uint64_t key = makeNodeKey(kind, addr ? addr : fnVA);
+        if (auto it = nodeLookup.find(key); it != nodeLookup.end()) {
+            auto& existing = graph.nodes[it->second];
+            if (existing.detail.size() < detail.size()) existing.detail = std::move(detail);
+            return it->second;
+        }
+        const uint32_t id = static_cast<uint32_t>(graph.nodes.size());
+        StartupStateGraphNode n;
+        n.id = id;
+        n.kind = kind;
+        n.address = addr;
+        n.functionVA = fnVA;
+        n.label = std::move(label);
+        n.subtitle = std::move(subtitle);
+        n.detail = std::move(detail);
+        n.layer = rawLayer;
+        graph.nodes.push_back(std::move(n));
+        nodeLookup.emplace(key, id);
+        return id;
+    };
+
+    auto addEdge = [&](uint32_t fromId, uint32_t toId, StartupStateGraphEdgeKind kind, std::string label) {
+        if (fromId == toId) return;
+        const uint64_t ek = (static_cast<uint64_t>(fromId) << 32) |
+                            (static_cast<uint64_t>(toId) << 4) |
+                            static_cast<uint64_t>(kind);
+        if (!edgeLookup.insert(ek).second) return;
+        graph.edges.push_back({ fromId, toId, kind, std::move(label) });
+    };
+
+    // Track already-expanded initializer functions so 2nd-hop caller resolution stays bounded & cycle-free
+    std::unordered_set<uint64_t> expandedUpstreams;
+
+    for (const auto& seed : seeds) {
+        if (graph.nodes.size() >= 96) break;
+
+        uint32_t stringNodeId = UINT32_MAX;
+        if (seed.isString) {
+            stringNodeId = upsertNode(
+                StartupStateGraphNodeKind::UninitializedString,
+                seed.va,
+                0,
+                "\"" + clipGraphLabel(seed.text.empty() ? hexVa(seed.va) : seed.text, 34) + "\"",
+                hexVa(seed.va),
+                "Uninitialized/not-started message at " + hexVa(seed.va) + ": \"" + seed.text +
+                    "\". Fix upstream prerequisite gates so the required initializer runs instead of patching this string's jump.",
+                5);
+        }
+
+        // 2. Find controlling gates & referencing functions for this string
+        std::vector<StringGateRoute> routes;
+        if (seed.isString) {
+            routes = FindGatesRoutingToString(binary, decoder, seed.va, functions, {}, seed.text);
+        }
+
+        // 3. Run full prerequisite diagnosis on the seed (handles both string VA and function VA)
+        const StagePrerequisiteDiagnosis diag = DiagnoseUnstartedFunctionPrerequisites(
+            binary, decoder, seed.va, pristineBytes, functions, strings);
+
+        // Create check-site node(s)
+        uint32_t primaryCheckNodeId = UINT32_MAX;
+        if (!routes.empty()) {
+            for (size_t ri = 0; ri < routes.size() && ri < 3; ++ri) {
+                const auto& r = routes[ri];
+                const uint64_t siteAddr = r.gateVA ? r.gateVA : r.refCodeVA;
+                const uint64_t siteFn = r.refFunctionVA ? r.refFunctionVA : r.gateFunctionVA;
+                const std::string fnLabel = !r.refFunctionName.empty() ? r.refFunctionName : hexVa(siteFn);
+                const uint32_t checkId = upsertNode(
+                    StartupStateGraphNodeKind::StringCheckSite,
+                    siteAddr,
+                    siteFn,
+                    clipGraphLabel(fnLabel, 28),
+                    r.gateVA ? (hexVa(r.gateVA) + ": " + clipGraphLabel(r.gateInsn, 22))
+                             : ("ref @ " + hexVa(r.refCodeVA)),
+                    r.summary.empty()
+                        ? ("Checks initialization state inside " + fnLabel + " before displaying the uninitialized string.")
+                        : r.summary,
+                    4);
+                if (primaryCheckNodeId == UINT32_MAX) primaryCheckNodeId = checkId;
+                if (stringNodeId != UINT32_MAX) {
+                    addEdge(checkId, stringNodeId, StartupStateGraphEdgeKind::TriggersString,
+                            r.gateVA ? "if uninit" : "references");
+                }
+            }
+        } else if (diag.valid && diag.targetFunctionVA != 0) {
+            primaryCheckNodeId = upsertNode(
+                StartupStateGraphNodeKind::StringCheckSite,
+                diag.targetFunctionVA,
+                diag.targetFunctionVA,
+                clipGraphLabel(diag.targetFunctionName.empty() ? hexVa(diag.targetFunctionVA) : diag.targetFunctionName, 28),
+                hexVa(diag.targetFunctionVA),
+                diag.summary,
+                4);
+            if (stringNodeId != UINT32_MAX) {
+                addEdge(primaryCheckNodeId, stringNodeId, StartupStateGraphEdgeKind::TriggersString, "guards");
+            }
+        }
+
+        // 4. Add State Variables, Initializer Functions, Prerequisite Gates, and 2nd-hop Callers
+        for (const auto& dep : diag.stateDependencies) {
+            if (graph.nodes.size() >= 96) break;
+            const std::string varLbl = dep.stateVarLabel.empty() ? ("state_" + hexVa(dep.stateVarVA)) : dep.stateVarLabel;
+            const uint32_t stateId = upsertNode(
+                StartupStateGraphNodeKind::StateVariable,
+                dep.stateVarVA,
+                0,
+                clipGraphLabel(varLbl, 28),
+                hexVa(dep.stateVarVA),
+                "Global state variable at " + hexVa(dep.stateVarVA) + " checked by " +
+                    dep.checkFunctionName + " (" + dep.checkInsn + "). Must be set by an upstream initializer before this check runs.",
+                3);
+
+            // Connect state var -> check site
+            uint32_t targetCheckId = primaryCheckNodeId;
+            if (targetCheckId == UINT32_MAX && dep.checkSiteVA != 0) {
+                targetCheckId = upsertNode(
+                    StartupStateGraphNodeKind::StringCheckSite,
+                    dep.checkSiteVA,
+                    dep.checkFunctionVA,
+                    clipGraphLabel(dep.checkFunctionName.empty() ? hexVa(dep.checkFunctionVA) : dep.checkFunctionName, 28),
+                    hexVa(dep.checkSiteVA) + ": " + clipGraphLabel(dep.checkInsn, 20),
+                    "Reads state variable " + hexVa(dep.stateVarVA) + " via " + dep.checkInsn + ".",
+                    4);
+                if (stringNodeId != UINT32_MAX) {
+                    addEdge(targetCheckId, stringNodeId, StartupStateGraphEdgeKind::TriggersString, "if zero");
+                }
+            }
+            if (targetCheckId != UINT32_MAX) {
+                addEdge(stateId, targetCheckId, StartupStateGraphEdgeKind::ReadsState, "checked by");
+            }
+
+            // Active patch conflict blocking this state variable
+            if (dep.bypassedByActivePatch && dep.conflictingPatchVA != 0) {
+                const uint32_t conflictId = upsertNode(
+                    StartupStateGraphNodeKind::PatchConflict,
+                    dep.conflictingPatchVA,
+                    0,
+                    "Patch Conflict",
+                    hexVa(dep.conflictingPatchVA),
+                    dep.conflictDetail.empty()
+                        ? ("Active patch at " + hexVa(dep.conflictingPatchVA) + " returns early before initializing " + hexVa(dep.stateVarVA) + ".")
+                        : dep.conflictDetail,
+                    0);
+                graph.nodes[conflictId].hasPatchConflict = true;
+                addEdge(conflictId, stateId, StartupStateGraphEdgeKind::BlocksByPatch, "skips init");
+            }
+
+            // Upstream writers / initializers
+            for (size_t wi = 0; wi < dep.writers.size() && wi < 4; ++wi) {
+                const auto& w = dep.writers[wi];
+                if (!w.isEnablingWrite && dep.writers.size() > 1) continue;
+                const uint64_t initFnVA = w.functionVA ? w.functionVA : w.writeVA;
+                const std::string initName = w.functionName.empty() ? hexVa(initFnVA) : w.functionName;
+                const uint32_t initId = upsertNode(
+                    StartupStateGraphNodeKind::InitFunction,
+                    initFnVA,
+                    initFnVA,
+                    clipGraphLabel(initName, 28),
+                    "write @ " + hexVa(w.writeVA),
+                    "Initializer function " + initName + " writes " + hexVa(dep.stateVarVA) +
+                        " at " + hexVa(w.writeVA) + " (" + w.instructionText + ").",
+                    2);
+                addEdge(initId, stateId, StartupStateGraphEdgeKind::WritesState,
+                        w.isEnablingWrite ? "initializes" : "writes");
+
+                if (w.hasEnablerGate && w.enablerGateVA != 0) {
+                    const uint32_t gateId = upsertNode(
+                        StartupStateGraphNodeKind::PrerequisiteGate,
+                        w.enablerGateVA,
+                        initFnVA,
+                        "Gate in " + clipGraphLabel(initName, 20),
+                        hexVa(w.enablerGateVA) + ": " + clipGraphLabel(w.enablerGateInsn, 20),
+                        w.enablerSummary.empty()
+                            ? ("Conditional branch at " + hexVa(w.enablerGateVA) + " (" + w.enablerGateInsn +
+                               ") controls whether " + initName + " executes its initialization write. Bypass THIS gate instead of the error string's jump.")
+                            : w.enablerSummary,
+                        0);
+                    graph.nodes[gateId].hasBypassGate = true;
+                    graph.nodes[gateId].gateVA = w.enablerGateVA;
+                    graph.nodes[gateId].gateJumpsToAccept = w.enablerGateJumpsToAccept;
+                    addEdge(gateId, initId, StartupStateGraphEdgeKind::ControlsCaller, "enables write");
+                }
+
+                // Walk 1 hop higher into callers of this initializer function so unconditional
+                // initializers (e.g. init_platform_manager) expose the caller & prerequisite gate
+                // that actually controls whether they ever execute!
+                if (initFnVA != 0 && initFnVA != diag.targetFunctionVA &&
+                    expandedUpstreams.insert(initFnVA).second && graph.nodes.size() < 88) {
+                    const StagePrerequisiteDiagnosis upDiag = DiagnoseUnstartedFunctionPrerequisites(
+                        binary, decoder, initFnVA, pristineBytes, functions, strings);
+                    for (size_t ci = 0; ci < upDiag.callerStartGates.size() && ci < 4; ++ci) {
+                        const auto& cg = upDiag.callerStartGates[ci];
+                        const uint64_t callerFnVA = cg.functionVA ? cg.functionVA : cg.writeVA;
+                        const std::string callerName = cg.functionName.empty() ? hexVa(callerFnVA) : cg.functionName;
+                        const uint32_t callerId = upsertNode(
+                            StartupStateGraphNodeKind::CallerFunction,
+                            callerFnVA,
+                            callerFnVA,
+                            clipGraphLabel(callerName, 28),
+                            "call @ " + hexVa(cg.writeVA),
+                            "Upstream caller " + callerName + " invokes/starts " + initName +
+                                " at " + hexVa(cg.writeVA) + " (" + cg.instructionText + ").",
+                            1);
+                        addEdge(callerId, initId, StartupStateGraphEdgeKind::CallsInit, "calls init");
+
+                        if (cg.hasEnablerGate && cg.enablerGateVA != 0) {
+                            const uint32_t cGateId = upsertNode(
+                                StartupStateGraphNodeKind::PrerequisiteGate,
+                                cg.enablerGateVA,
+                                callerFnVA,
+                                "Caller Gate (" + clipGraphLabel(callerName, 16) + ")",
+                                hexVa(cg.enablerGateVA) + ": " + clipGraphLabel(cg.enablerGateInsn, 20),
+                                "Branch at " + hexVa(cg.enablerGateVA) + " (" + cg.enablerGateInsn +
+                                    ") in " + callerName + " controls whether " + initName +
+                                    " is called. Bypassing this gate lets " + initName + " run naturally.",
+                                0);
+                            graph.nodes[cGateId].hasBypassGate = true;
+                            graph.nodes[cGateId].gateVA = cg.enablerGateVA;
+                            graph.nodes[cGateId].gateJumpsToAccept = cg.enablerGateJumpsToAccept;
+                            addEdge(cGateId, callerId, StartupStateGraphEdgeKind::ControlsCaller, "allows call");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Direct callers / callback starters of the target check/stage function itself
+        for (size_t ci = 0; ci < diag.callerStartGates.size() && ci < 4; ++ci) {
+            if (graph.nodes.size() >= 96) break;
+            const auto& cg = diag.callerStartGates[ci];
+            const uint64_t callerFnVA = cg.functionVA ? cg.functionVA : cg.writeVA;
+            const std::string callerName = cg.functionName.empty() ? hexVa(callerFnVA) : cg.functionName;
+            const uint32_t callerId = upsertNode(
+                StartupStateGraphNodeKind::CallerFunction,
+                callerFnVA,
+                callerFnVA,
+                clipGraphLabel(callerName, 28),
+                "start @ " + hexVa(cg.writeVA),
+                "Caller/starter " + callerName + " reaches target stage at " + hexVa(cg.writeVA) +
+                    " (" + cg.instructionText + ").",
+                1);
+            if (primaryCheckNodeId != UINT32_MAX) {
+                addEdge(callerId, primaryCheckNodeId, StartupStateGraphEdgeKind::CallsInit, "invokes");
+            }
+            if (cg.hasEnablerGate && cg.enablerGateVA != 0) {
+                const uint32_t cGateId = upsertNode(
+                    StartupStateGraphNodeKind::PrerequisiteGate,
+                    cg.enablerGateVA,
+                    callerFnVA,
+                    "Start Gate (" + clipGraphLabel(callerName, 16) + ")",
+                    hexVa(cg.enablerGateVA) + ": " + clipGraphLabel(cg.enablerGateInsn, 20),
+                    "Branch at " + hexVa(cg.enablerGateVA) + " (" + cg.enablerGateInsn +
+                        ") controls whether " + callerName + " starts the downstream stage.",
+                    0);
+                graph.nodes[cGateId].hasBypassGate = true;
+                graph.nodes[cGateId].gateVA = cg.enablerGateVA;
+                graph.nodes[cGateId].gateJumpsToAccept = cg.enablerGateJumpsToAccept;
+                addEdge(cGateId, callerId, StartupStateGraphEdgeKind::ControlsCaller, "enables start");
+            }
+        }
+    }
+
+    if (graph.nodes.empty()) {
+        graph.summary = "No static references or startup prerequisites could be traced for the selected target.";
+        return graph;
+    }
+
+    // 6. Compact layer columns & compute clean deterministic left-to-right layered layout
+    std::vector<int> usedLayers;
+    for (const auto& n : graph.nodes) {
+        if (std::find(usedLayers.begin(), usedLayers.end(), n.layer) == usedLayers.end())
+            usedLayers.push_back(n.layer);
+    }
+    std::sort(usedLayers.begin(), usedLayers.end());
+    std::unordered_map<int, int> layerRemap;
+    for (size_t i = 0; i < usedLayers.size(); ++i)
+        layerRemap[usedLayers[i]] = static_cast<int>(i);
+
+    std::vector<std::vector<uint32_t>> columns(usedLayers.size());
+    for (auto& n : graph.nodes) {
+        n.layer = layerRemap[n.layer];
+        columns[static_cast<size_t>(n.layer)].push_back(n.id);
+        switch (n.kind) {
+        case StartupStateGraphNodeKind::UninitializedString: ++graph.uninitStringCount; break;
+        case StartupStateGraphNodeKind::InitFunction:        ++graph.initializerCount; break;
+        case StartupStateGraphNodeKind::PrerequisiteGate:    ++graph.gateCount; break;
+        case StartupStateGraphNodeKind::PatchConflict:       ++graph.conflictCount; break;
+        default: break;
+        }
+    }
+
+    // One-pass barycenter ordering from right-to-left so upstream callers/gates line up
+    // directly opposite the initializers and state variables they control.
+    std::vector<float> orderRank(graph.nodes.size(), 0.0f);
+    for (int col = static_cast<int>(columns.size()) - 1; col >= 0; --col) {
+        auto& ids = columns[static_cast<size_t>(col)];
+        if (col < static_cast<int>(columns.size()) - 1) {
+            std::stable_sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
+                auto bary = [&](uint32_t nid) -> float {
+                    float sum = 0.0f;
+                    int cnt = 0;
+                    for (const auto& e : graph.edges) {
+                        if (e.fromId == nid) { sum += orderRank[e.toId]; ++cnt; }
+                    }
+                    return cnt ? (sum / static_cast<float>(cnt)) : static_cast<float>(nid);
+                };
+                return bary(a) < bary(b);
+            });
+        }
+        for (size_t r = 0; r < ids.size(); ++r)
+            orderRank[ids[r]] = static_cast<float>(r);
+    }
+
+    constexpr float kNodeW = 224.0f;
+    constexpr float kNodeH = 74.0f;
+    constexpr float kColGap = 86.0f;
+    constexpr float kRowGap = 28.0f;
+    constexpr float kPadX = 28.0f;
+    constexpr float kPadY = 28.0f;
+
+    float maxColHeight = 0.0f;
+    for (const auto& colIds : columns) {
+        const float h = colIds.empty() ? 0.0f
+            : static_cast<float>(colIds.size()) * kNodeH + static_cast<float>(colIds.size() - 1) * kRowGap;
+        if (h > maxColHeight) maxColHeight = h;
+    }
+
+    for (size_t c = 0; c < columns.size(); ++c) {
+        const auto& colIds = columns[c];
+        const float colH = colIds.empty() ? 0.0f
+            : static_cast<float>(colIds.size()) * kNodeH + static_cast<float>(colIds.size() - 1) * kRowGap;
+        const float startY = kPadY + std::max(0.0f, (maxColHeight - colH) * 0.5f);
+        const float x = kPadX + static_cast<float>(c) * (kNodeW + kColGap);
+        for (size_t r = 0; r < colIds.size(); ++r) {
+            auto& n = graph.nodes[colIds[r]];
+            n.x = x;
+            n.y = startY + static_cast<float>(r) * (kNodeH + kRowGap);
+            n.width = kNodeW;
+            n.height = kNodeH;
+        }
+    }
+
+    graph.boundsWidth = kPadX * 2.0f + (columns.empty() ? 0.0f
+        : static_cast<float>(columns.size()) * kNodeW + static_cast<float>(columns.size() - 1) * kColGap);
+    graph.boundsHeight = kPadY * 2.0f + maxColHeight;
+    graph.valid = true;
+
+    char sumBuf[256];
+    std::snprintf(sumBuf, sizeof(sumBuf),
+                  "Startup State Graph: %zu node(s), %zu link(s) — %zu uninit string(s), %zu initializer(s), %zu prerequisite gate(s)%s.",
+                  graph.nodes.size(), graph.edges.size(),
+                  graph.uninitStringCount, graph.initializerCount, graph.gateCount,
+                  graph.conflictCount ? (", " + std::to_string(graph.conflictCount) + " patch conflict(s)").c_str() : "");
+    graph.summary = sumBuf;
+    return graph;
 }
 
 } // namespace ds

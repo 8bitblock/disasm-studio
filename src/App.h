@@ -263,6 +263,8 @@ struct AppContext {
     bool                           requestedAdaptiveUnpack = false;
     bool                           requestedRepackPopup   = false;
     bool                           requestedSavePatchLauncher = false;
+    bool                           requestedImportPatchCheckpoint = false;
+    bool                           requestedAttachRealProcessForUnpacked = false;
     bool                           requestedStartupPrerequisites = false;
     // The Binary View builds trace breakpoint sites in small bounded slices from
     // its already-indexed listing. These mirrors let the global status bar expose
@@ -781,6 +783,27 @@ public:
     bool debuggerStaticRuntimeVA(const DbgSnapshot& snap, uint64_t fileVA,
                                  uint64_t& runtimeVA) const;
 
+    // Session-scoped read-only pairing between an open unpacked analysis PE
+    // (e.g. `MyApp.static-unpacked.exe`) and the attached real process's main
+    // module (`MyApp.exe`). Preserves the analyst's unpacked document, enables
+    // live dynamic-string traceback to unpacked VAs/gates, and never widens
+    // FILE->LIVE write authority.
+    struct UnpackedLivePairing {
+        bool        active = false;
+        uint32_t    pid = 0;
+        uint64_t    sessionGeneration = 0;
+        uint64_t    moduleBase = 0;
+        uint64_t    moduleSize = 0;
+        uint64_t    moduleLoadGeneration = 0;
+        std::string moduleName;
+        std::string modulePath;
+        DocumentId  unpackedDocumentId{};
+        uint64_t    unpackedImageGeneration = 0;
+    };
+    UnpackedLivePairing            unpackedLivePairing;
+    bool debuggerPairedUnpackedImage(const DbgSnapshot& snap, uint64_t& baseOut,
+                                     uint64_t& sizeOut) const;
+
     // True when Launch & Debug can hand the loaded binary to CreateProcess: a PE
     // image opened from disk. Live memory mappings have no launchable file behind
     // them, and Windows can't start ELF/Mach-O/.class/raw images directly.
@@ -1209,6 +1232,10 @@ private:
     void browseDllCustomHost();
     void saveBinaryAs();        // splice accumulated patches into a copy on disk (result -> toast)
     bool savePatchLauncher(bool immediateMode = false); // export .cmd + .dspatch keeping target .exe untouched
+    bool openImportPatchCheckpointDialog();             // pick a .dspatch / .patch.json checkpoint to inspect & import
+    void renderImportPatchCheckpointPopup();            // modal preview & commit for .dspatch checkpoint import
+    bool commitImportedPatchCheckpoint(bool createDedicatedSet, bool includeMismatches);
+    void attachRealProcessForUnpacked();                // attach protector-safe to the real process while keeping unpacked PE open
     void extractEmbeddedJar();  // carve ctx_.javaInfo's jar/zip span to a file (result -> toast)
     void openArchiveBrowser();  // snapshot ctx_.javaInfo's archive into archiveBrowser_ + open the popup
     void renderArchiveBrowser(); // "Archive Entries" modal: list / open-as-binary / extract one entry
@@ -1557,6 +1584,19 @@ private:
         int         selected = -1;
     };
     ArchiveBrowserState                 archiveBrowser_;
+
+    struct ImportPatchCheckpointState {
+        bool open = false;
+        bool createDedicatedSet = true;
+        bool includeMismatches = false;
+        std::string sourcePath;
+        std::string sourceName;
+        char setNameBuf[128] = {};
+        PatchLauncherManifest manifest;
+        PatchCheckpointImportPlan plan;
+        std::string error;
+    };
+    ImportPatchCheckpointState          importCheckpoint_;
 
 };
 

@@ -1,4 +1,5 @@
 #include "BinaryViewTab.h"
+#include "../Core/AddressSpan.h"
 #include "../Core/StartupRequirements.h"
 #include "../Ui/Theme.h"
 #include "../Ui/Fonts.h"
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -131,6 +133,540 @@ const StartupRequirementsReport& BinaryViewTab::ensureStartupRequirements(AppCon
     return prereqReport_;
 }
 
+void BinaryViewTab::rebuildStartupStateGraph(
+    AppContext& ctx,
+    uint64_t seedVA,
+    const std::string& seedLabel) {
+    const BinaryFile& bin = ctx.staticBinary();
+    if (!bin.loaded()) {
+        stateGraph_ = {};
+        stateGraphOwner_ = {};
+        stateGraphSelectedNode_ = -1;
+        return;
+    }
+
+    std::vector<StartupFunctionSpan> funcSpans;
+    funcSpans.reserve(functions_.size());
+    for (const auto& f : functions_) {
+        const std::string custom = annName(ctx, f.address);
+        funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+    }
+    std::vector<StartupStringRef> strRefs;
+    const size_t strCap = (std::min)(strings_.size(), size_t{4096});
+    strRefs.reserve(strCap);
+    for (size_t i = 0; i < strCap; ++i) {
+        if (!stringsLive_)
+            strRefs.push_back({ strings_[i].address, strings_[i].text });
+    }
+    // If Strings sidebar is currently showing LIVE strings, also harvest static strings
+    // from the loaded binary's data sections via bounded ASCII scan so auto-discovery still works.
+    if (strRefs.empty()) {
+        for (const auto& sec : bin.sections()) {
+            if (sec.executable) continue;
+            uint64_t secVA = 0;
+            if (!CheckedAddressAdd(bin.imageBase(), sec.virtualAddress, secVA)) continue;
+            size_t avail = 0;
+            const uint8_t* ptr = bin.ptrFromVA(secVA, avail);
+            if (!ptr || avail < 8) continue;
+            const size_t scanLen = (std::min)(avail, size_t{2u * 1024u * 1024u});
+            size_t i = 0;
+            while (i < scanLen && strRefs.size() < 2048) {
+                if (ptr[i] >= 0x20u && ptr[i] <= 0x7Eu) {
+                    const size_t start = i;
+                    while (i < scanLen && ptr[i] >= 0x20u && ptr[i] <= 0x7Eu && (i - start) < 200)
+                        ++i;
+                    if (i - start >= 8 && (i >= scanLen || ptr[i] == 0)) {
+                        strRefs.push_back({ secVA + start, std::string(reinterpret_cast<const char*>(ptr + start), i - start) });
+                    }
+                } else {
+                    ++i;
+                }
+            }
+        }
+    }
+
+    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
+    stateGraph_ = BuildStartupStateDependencyGraph(
+        bin, ctx.staticDisassembler(), pristine, funcSpans, strRefs, seedVA, seedLabel, 12);
+    stateGraphOwner_ = ctx.staticResultIdentity();
+    stateGraphImageRev_ = bin.imageRevision();
+    stateGraphSeedVA_ = seedVA;
+    stateGraphSeedLabel_ = seedLabel;
+    stateGraphSelectedNode_ = stateGraph_.nodes.empty() ? -1 : 0;
+    stateGraphNeedFit_ = true;
+    stateGraphAutoBuilt_ = true;
+}
+
+bool BinaryViewTab::resolveLiveStringToStaticVA(
+    AppContext& ctx,
+    uint64_t liveVA,
+    const std::string& text,
+    uint64_t& staticVAOut,
+    std::string& matchDetailOut) const {
+    staticVAOut = 0;
+    matchDetailOut.clear();
+    const BinaryFile& bin = ctx.staticBinary();
+    if (!bin.loaded()) return false;
+
+    // 1. Exact FILE<->LIVE mapping (matching on-disk or captured live module)
+    if (exactLiveToStaticVA(ctx, liveVA, staticVAOut)) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "Exact live-to-static RVA mapping -> 0x%llX",
+                      static_cast<unsigned long long>(staticVAOut));
+        matchDetailOut = buf;
+        return true;
+    }
+
+    // 2. Paired unpacked-document <-> real running process RVA mapping
+    if (frameSnap_) {
+        uint64_t rtBase = 0, rtSize = 0;
+        if (ctx.debuggerPairedUnpackedImage(*frameSnap_, rtBase, rtSize) &&
+            liveVA >= rtBase && (liveVA - rtBase) < rtSize) {
+            const uint64_t rva = liveVA - rtBase;
+            uint64_t candVA = 0;
+            if (CheckedAddressAdd(bin.imageBase(), rva, candVA)) {
+                size_t avail = 0;
+                if (bin.ptrFromVA(candVA, avail) && avail > 0) {
+                    staticVAOut = candVA;
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf),
+                                  "Paired unpacked image RVA +0x%llX -> 0x%llX",
+                                  static_cast<unsigned long long>(rva),
+                                  static_cast<unsigned long long>(staticVAOut));
+                    matchDetailOut = buf;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3. Dynamic / heap string text correlation against the loaded unpacked image
+    if (text.size() >= 4) {
+        const std::string needle = text.size() > 96 ? text.substr(0, 96) : text;
+        // Build UTF-16LE variant for wide string literals
+        std::vector<uint8_t> utf16Needle;
+        utf16Needle.reserve(needle.size() * 2);
+        for (unsigned char c : needle) {
+            utf16Needle.push_back(c);
+            utf16Needle.push_back(0);
+        }
+
+        for (const auto& sec : bin.sections()) {
+            if (sec.executable) continue;
+            uint64_t secVA = 0;
+            if (!CheckedAddressAdd(bin.imageBase(), sec.virtualAddress, secVA)) continue;
+            size_t avail = 0;
+            const uint8_t* ptr = bin.ptrFromVA(secVA, avail);
+            if (!ptr || avail < needle.size()) continue;
+            const size_t scanLen = (std::min)(avail, size_t{16u * 1024u * 1024u});
+
+            // Exact ASCII/UTF-8 search
+            const auto itAscii = std::search(
+                ptr, ptr + scanLen,
+                reinterpret_cast<const uint8_t*>(needle.data()),
+                reinterpret_cast<const uint8_t*>(needle.data()) + needle.size());
+            if (itAscii != ptr + scanLen) {
+                staticVAOut = secVA + static_cast<uint64_t>(itAscii - ptr);
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "Matched dynamic/heap string in unpacked %s @ 0x%llX",
+                              sec.name.empty() ? "data" : sec.name.c_str(),
+                              static_cast<unsigned long long>(staticVAOut));
+                matchDetailOut = buf;
+                return true;
+            }
+            // Exact UTF-16LE search
+            if (scanLen >= utf16Needle.size()) {
+                const auto itWide = std::search(
+                    ptr, ptr + scanLen, utf16Needle.begin(), utf16Needle.end());
+                if (itWide != ptr + scanLen) {
+                    staticVAOut = secVA + static_cast<uint64_t>(itWide - ptr);
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf),
+                                  "Matched dynamic/heap UTF-16 string in unpacked %s @ 0x%llX",
+                                  sec.name.empty() ? "data" : sec.name.c_str(),
+                                  static_cast<unsigned long long>(staticVAOut));
+                    matchDetailOut = buf;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
+    const BinaryFile& bin = ctx.staticBinary();
+    const float scale = theme::UiScale();
+
+    // Auto-build once per image revision when entering Stage & String Tracer
+    const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
+    if (!stateGraphAutoBuilt_ ||
+        !SameDocumentResultImage(stateGraphOwner_, curOwner) ||
+        stateGraphImageRev_ != bin.imageRevision()) {
+        rebuildStartupStateGraph(ctx, stateGraphSeedVA_, stateGraphSeedLabel_);
+    }
+
+    ImGui::Spacing();
+    const ImVec4 graphCountCol = stateGraph_.conflictCount > 0 ? theme::col::bad()
+                               : stateGraph_.gateCount > 0 ? theme::col::accent()
+                               : theme::col::muted();
+    ui::PaneHeading("Automated Startup State Dependency Graph",
+                    "Inspects uninitialized strings -> checked state vars -> initializers -> caller prerequisite gates",
+                    static_cast<int>(stateGraph_.nodes.size()), &graphCountCol);
+
+    // Graph controls toolbar
+    if (ui::AccentButton("Auto-Scan Uninitialized Strings", theme::col::accent(),
+                         "Automatically scan all 'not initialized' / 'hasn't started' / 'not ready' strings and trace every upstream initializer and caller gate.",
+                         true)) {
+        rebuildStartupStateGraph(ctx, 0, {});
+    }
+
+    if (!stateGraph_.discoveredStrings.empty()) {
+        ui::SameLineIfFits(240.0f * scale);
+        ImGui::SetNextItemWidth(230.0f * scale);
+        std::string previewLbl = stateGraphSeedVA_ == 0
+            ? ("All Uninitialized (" + std::to_string(stateGraph_.discoveredStrings.size()) + ")")
+            : (stateGraphSeedLabel_.empty() ? "Focused Target" : stateGraphSeedLabel_);
+        if (previewLbl.size() > 30) { previewLbl.resize(27); previewLbl += "..."; }
+        if (ImGui::BeginCombo("##sg_focus_str", previewLbl.c_str())) {
+            if (ImGui::Selectable("All Discovered Uninitialized Strings", stateGraphSeedVA_ == 0)) {
+                rebuildStartupStateGraph(ctx, 0, {});
+            }
+            for (const auto& dsStr : stateGraph_.discoveredStrings) {
+                std::string lbl = dsStr.text;
+                if (lbl.size() > 54) { lbl.resize(51); lbl += "..."; }
+                const bool sel = (stateGraphSeedVA_ == dsStr.address);
+                if (ImGui::Selectable(lbl.c_str(), sel)) {
+                    rebuildStartupStateGraph(ctx, dsStr.address, dsStr.text);
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
+
+    ui::SameLineIfFits(150.0f * scale);
+    if (ImGui::SmallButton("-##sg_zm")) stateGraphZoom_ = std::clamp(stateGraphZoom_ - 0.15f, 0.40f, 1.85f);
+    ImGui::SameLine(0, 3.0f * scale);
+    char zmBuf[24];
+    std::snprintf(zmBuf, sizeof(zmBuf), "%.0f%%", stateGraphZoom_ * 100.0f);
+    if (ImGui::SmallButton(zmBuf)) { stateGraphZoom_ = 1.0f; stateGraphNeedFit_ = true; }
+    ImGui::SameLine(0, 3.0f * scale);
+    if (ImGui::SmallButton("+##sg_zp")) stateGraphZoom_ = std::clamp(stateGraphZoom_ + 0.15f, 0.40f, 1.85f);
+    ImGui::SameLine(0, 4.0f * scale);
+    if (ImGui::SmallButton("Fit##sg_fit")) stateGraphNeedFit_ = true;
+    ui::SameLineIfFits(90.0f * scale);
+    if (ImGui::SmallButton(stateGraphExpanded_ ? "Hide Graph" : "Show Graph")) {
+        stateGraphExpanded_ = !stateGraphExpanded_;
+    }
+
+    ImGui::TextColored(stateGraph_.valid ? theme::col::accent() : theme::col::muted(),
+                       "%s", stateGraph_.summary.c_str());
+
+    if (!stateGraphExpanded_ || !stateGraph_.valid || stateGraph_.nodes.empty()) {
+        return;
+    }
+
+    auto nodeAccentColor = [](StartupStateGraphNodeKind kind) -> ImVec4 {
+        switch (kind) {
+        case StartupStateGraphNodeKind::PrerequisiteGate:    return theme::col::accent();
+        case StartupStateGraphNodeKind::CallerFunction:      return theme::col::jump();
+        case StartupStateGraphNodeKind::InitFunction:        return theme::col::good();
+        case StartupStateGraphNodeKind::StateVariable:       return theme::col::warn();
+        case StartupStateGraphNodeKind::StringCheckSite:     return theme::col::muted();
+        case StartupStateGraphNodeKind::UninitializedString: return theme::col::bad();
+        case StartupStateGraphNodeKind::PatchConflict:       return theme::col::bad();
+        }
+        return theme::col::accent();
+    };
+
+    const float canvasH = 330.0f * scale;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::panel());
+    ImGui::PushStyleColor(ImGuiCol_Border, theme::col::paneLine());
+    if (ImGui::BeginChild("##startup_state_graph_canvas", ImVec2(0, canvasH),
+                          ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const ImVec2 avail = ImGui::GetContentRegionAvail();
+        const float cw = (std::max)(avail.x, 120.0f);
+        const float ch = (std::max)(avail.y, 120.0f);
+
+        if (stateGraphNeedFit_ && stateGraph_.boundsWidth > 1.0f && stateGraph_.boundsHeight > 1.0f) {
+            const float zx = (cw - 24.0f) / stateGraph_.boundsWidth;
+            const float zy = (ch - 24.0f) / stateGraph_.boundsHeight;
+            stateGraphZoom_ = std::clamp((std::min)(zx, zy), 0.45f, 1.15f);
+            stateGraphPan_.x = (cw - stateGraph_.boundsWidth * stateGraphZoom_) * 0.5f;
+            stateGraphPan_.y = (ch - stateGraph_.boundsHeight * stateGraphZoom_) * 0.5f;
+            stateGraphNeedFit_ = false;
+        }
+
+        ImGui::InvisibleButton("##sg_canvas_hit", ImVec2(cw, ch),
+                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight |
+                               ImGuiButtonFlags_MouseButtonMiddle);
+        const bool canvasHovered = ImGui::IsItemHovered();
+        const bool canvasActive = ImGui::IsItemActive();
+        const ImGuiIO& io = ImGui::GetIO();
+
+        // Zoom toward mouse cursor
+        if (canvasHovered && std::fabs(io.MouseWheel) > 0.001f) {
+            const float oldZ = stateGraphZoom_;
+            const float newZ = std::clamp(oldZ * (io.MouseWheel > 0 ? 1.12f : 0.89f), 0.40f, 1.85f);
+            const float mx = io.MousePos.x - origin.x;
+            const float my = io.MousePos.y - origin.y;
+            stateGraphPan_.x = mx - (mx - stateGraphPan_.x) * (newZ / oldZ);
+            stateGraphPan_.y = my - (my - stateGraphPan_.y) * (newZ / oldZ);
+            stateGraphZoom_ = newZ;
+        }
+
+        auto toScreen = [&](float gx, float gy) -> ImVec2 {
+            return ImVec2(origin.x + stateGraphPan_.x + gx * stateGraphZoom_,
+                          origin.y + stateGraphPan_.y + gy * stateGraphZoom_);
+        };
+
+        // Hit-test nodes
+        int hoveredNode = -1;
+        if (canvasHovered) {
+            for (int i = static_cast<int>(stateGraph_.nodes.size()) - 1; i >= 0; --i) {
+                const auto& n = stateGraph_.nodes[static_cast<size_t>(i)];
+                const ImVec2 p0 = toScreen(n.x, n.y);
+                const ImVec2 p1 = toScreen(n.x + n.width, n.y + n.height);
+                if (io.MousePos.x >= p0.x && io.MousePos.x <= p1.x &&
+                    io.MousePos.y >= p0.y && io.MousePos.y <= p1.y) {
+                    hoveredNode = i;
+                    break;
+                }
+            }
+        }
+
+        // Pan on drag (middle/right anywhere, or left-drag when not clicking a node)
+        if (canvasActive &&
+            (ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 1.0f) ||
+             ImGui::IsMouseDragging(ImGuiMouseButton_Right, 1.0f) ||
+             (ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f)))) {
+            stateGraphPan_.x += io.MouseDelta.x;
+            stateGraphPan_.y += io.MouseDelta.y;
+        }
+
+        // Click / double-click node selection & navigation
+        if (hoveredNode >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            stateGraphSelectedNode_ = hoveredNode;
+        }
+        if (hoveredNode >= 0 && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            const auto& n = stateGraph_.nodes[static_cast<size_t>(hoveredNode)];
+            if (n.address != 0) {
+                prerequisitesOpen_ = false;
+                mainView_ = 0;
+                navigateTo(ImageVA{n.address});
+            }
+        }
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->PushClipRect(origin, ImVec2(origin.x + cw, origin.y + ch), true);
+
+        // Subtle grid backdrop
+        const float gridStep = 32.0f * stateGraphZoom_;
+        if (gridStep >= 10.0f) {
+            ImVec4 gridCol = theme::col::lineSoft();
+            gridCol.w = 0.22f;
+            const ImU32 gridU32 = ImGui::GetColorU32(gridCol);
+            const float ox = std::fmod(stateGraphPan_.x, gridStep);
+            const float oy = std::fmod(stateGraphPan_.y, gridStep);
+            for (float gx = ox; gx < cw; gx += gridStep)
+                dl->AddLine(ImVec2(origin.x + gx, origin.y), ImVec2(origin.x + gx, origin.y + ch), gridU32, 1.0f);
+            for (float gy = oy; gy < ch; gy += gridStep)
+                dl->AddLine(ImVec2(origin.x, origin.y + gy), ImVec2(origin.x + cw, origin.y + gy), gridU32, 1.0f);
+        }
+
+        // Draw curved directed edges
+        for (const auto& e : stateGraph_.edges) {
+            if (e.fromId >= stateGraph_.nodes.size() || e.toId >= stateGraph_.nodes.size()) continue;
+            const auto& src = stateGraph_.nodes[e.fromId];
+            const auto& dst = stateGraph_.nodes[e.toId];
+            const ImVec2 p0 = toScreen(src.x + src.width, src.y + src.height * 0.5f);
+            const ImVec2 p3 = toScreen(dst.x, dst.y + dst.height * 0.5f);
+            const float dx = (std::max)(36.0f * stateGraphZoom_, std::fabs(p3.x - p0.x) * 0.45f);
+            const ImVec2 p1(p0.x + dx, p0.y);
+            const ImVec2 p2(p3.x - dx, p3.y);
+
+            const bool hi = (static_cast<int>(e.fromId) == stateGraphSelectedNode_ ||
+                             static_cast<int>(e.toId) == stateGraphSelectedNode_ ||
+                             static_cast<int>(e.fromId) == hoveredNode ||
+                             static_cast<int>(e.toId) == hoveredNode);
+            ImVec4 col = e.kind == StartupStateGraphEdgeKind::BlocksByPatch ? theme::col::bad()
+                       : e.kind == StartupStateGraphEdgeKind::ControlsCaller ? theme::col::accent()
+                       : e.kind == StartupStateGraphEdgeKind::WritesState ? theme::col::good()
+                       : e.kind == StartupStateGraphEdgeKind::TriggersString ? theme::col::warn()
+                       : theme::col::muted();
+            col.w = hi ? 0.95f : 0.58f;
+            const ImU32 ucol = ImGui::GetColorU32(col);
+            dl->AddBezierCubic(p0, p1, p2, p3, ucol, hi ? 2.4f : 1.5f);
+
+            // Arrowhead at p3
+            const float ah = 6.0f * stateGraphZoom_;
+            dl->AddTriangleFilled(
+                p3,
+                ImVec2(p3.x - ah * 1.4f, p3.y - ah * 0.65f),
+                ImVec2(p3.x - ah * 1.4f, p3.y + ah * 0.65f),
+                ucol);
+
+            if (!e.label.empty() && stateGraphZoom_ >= 0.65f) {
+                const ImVec2 mid((p0.x + p3.x) * 0.5f, (p0.y + p3.y) * 0.5f - 8.0f * stateGraphZoom_);
+                const ImVec2 tsz = ImGui::CalcTextSize(e.label.c_str());
+                dl->AddText(ImVec2(mid.x - tsz.x * 0.5f, mid.y - tsz.y * 0.5f), ucol, e.label.c_str());
+            }
+        }
+
+        // Draw nodes
+        for (int i = 0; i < static_cast<int>(stateGraph_.nodes.size()); ++i) {
+            const auto& n = stateGraph_.nodes[static_cast<size_t>(i)];
+            const ImVec2 p0 = toScreen(n.x, n.y);
+            const ImVec2 p1 = toScreen(n.x + n.width, n.y + n.height);
+            const ImVec4 acc = nodeAccentColor(n.kind);
+            const bool selected = (i == stateGraphSelectedNode_);
+            const bool hovered = (i == hoveredNode);
+
+            ImVec4 bg = theme::col::chrome();
+            if (selected) {
+                bg.x = (std::min)(1.0f, bg.x + 0.06f);
+                bg.y = (std::min)(1.0f, bg.y + 0.06f);
+                bg.z = (std::min)(1.0f, bg.z + 0.08f);
+            }
+            const float rad = 5.0f * stateGraphZoom_;
+            dl->AddRectFilled(p0, p1, ImGui::GetColorU32(bg), rad);
+            // Top accent header bar
+            const float hdrH = 20.0f * stateGraphZoom_;
+            ImVec4 hdrCol = acc;
+            hdrCol.w = selected ? 0.34f : 0.22f;
+            dl->AddRectFilled(p0, ImVec2(p1.x, p0.y + hdrH), ImGui::GetColorU32(hdrCol), rad, ImDrawFlags_RoundCornersTop);
+            dl->AddRect(p0, p1, ImGui::GetColorU32(selected || hovered ? acc : theme::col::paneLine()),
+                        rad, 0, selected ? 2.2f : (hovered ? 1.7f : 1.1f));
+
+            const float pad = 7.0f * stateGraphZoom_;
+            if (stateGraphZoom_ >= 0.52f) {
+                const char* badge = StartupStateGraphNodeKindName(n.kind);
+                dl->PushClipRect(ImVec2(p0.x + 2.0f, p0.y + 1.0f), ImVec2(p1.x - 2.0f, p1.y - 2.0f), true);
+                dl->AddText(ImVec2(p0.x + pad, p0.y + 3.0f * stateGraphZoom_), ImGui::GetColorU32(acc), badge);
+                if (n.hasBypassGate) {
+                    const char* tag = "BYPASS";
+                    const float tw = ImGui::CalcTextSize(tag).x;
+                    dl->AddText(ImVec2(p1.x - tw - pad, p0.y + 3.0f * stateGraphZoom_),
+                                ImGui::GetColorU32(theme::col::good()), tag);
+                }
+                dl->AddText(ImVec2(p0.x + pad, p0.y + hdrH + 5.0f * stateGraphZoom_),
+                            ImGui::GetColorU32(ImGuiCol_Text), n.label.c_str());
+                dl->AddText(ImVec2(p0.x + pad, p0.y + hdrH + 25.0f * stateGraphZoom_),
+                            ImGui::GetColorU32(theme::col::muted()), n.subtitle.c_str());
+                dl->PopClipRect();
+            }
+        }
+
+        // Subtle legend in bottom-left corner of canvas
+        dl->AddText(ImVec2(origin.x + 8.0f, origin.y + ch - 18.0f),
+                    ImGui::GetColorU32(theme::col::muted()),
+                    "Flow: Left -> Right (Prerequisites -> Initializers -> State Vars -> Uninitialized Strings) | Drag: Pan | Wheel: Zoom | Double-click: Jump");
+
+        dl->PopClipRect();
+
+        if (hoveredNode >= 0) {
+            const auto& n = stateGraph_.nodes[static_cast<size_t>(hoveredNode)];
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(380.0f * scale);
+            ImGui::TextColored(nodeAccentColor(n.kind), "[%s] %s",
+                               StartupStateGraphNodeKindName(n.kind), n.label.c_str());
+            if (!n.subtitle.empty()) ImGui::TextDisabled("%s", n.subtitle.c_str());
+            if (!n.detail.empty()) ImGui::TextWrapped("%s", n.detail.c_str());
+            ImGui::TextDisabled("Click to inspect | Double-click to jump to 0x%llX",
+                                static_cast<unsigned long long>(n.address));
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor(2);
+
+    // Selected Node Inspector Card directly below the canvas
+    if (stateGraphSelectedNode_ >= 0 &&
+        stateGraphSelectedNode_ < static_cast<int>(stateGraph_.nodes.size())) {
+        const auto& n = stateGraph_.nodes[static_cast<size_t>(stateGraphSelectedNode_)];
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
+        ImGui::PushStyleColor(ImGuiCol_Border, nodeAccentColor(n.kind));
+        if (ImGui::BeginChild("##sg_node_inspector", ImVec2(0, 0),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            ui::Badge(StartupStateGraphNodeKindName(n.kind), nodeAccentColor(n.kind));
+            ImGui::SameLine();
+            ui::PushMono();
+            ImGui::Text("%s  (0x%llX)", n.label.c_str(), static_cast<unsigned long long>(n.address));
+            ui::PopMono();
+            if (!n.subtitle.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("| %s", n.subtitle.c_str());
+            }
+            if (!n.detail.empty()) {
+                ImGui::TextWrapped("%s", n.detail.c_str());
+            }
+
+            if (n.address != 0) {
+                if (ImGui::SmallButton("Jump Assembly##sg_j")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{n.address});
+                }
+                if (ArchSupportsDecompiler(ctx.staticArch()) &&
+                    n.kind != StartupStateGraphNodeKind::UninitializedString &&
+                    n.kind != StartupStateGraphNodeKind::StateVariable) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Jump Pseudocode##sg_p")) {
+                        prerequisitesOpen_ = false;
+                        navigateToStaticView(ImageVA{n.address}, DocumentView::Pseudocode);
+                    }
+                }
+                const uint64_t upTarget = n.functionVA ? n.functionVA : n.address;
+                if (upTarget != 0 && n.kind != StartupStateGraphNodeKind::UninitializedString) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Trace Higher Upstream##sg_up")) {
+                        rebuildStartupStateGraph(ctx, upTarget, n.label);
+                    }
+                    ui::ItemTooltip("Re-root the dependency graph at this function to trace one level higher up the call chain.");
+                }
+                if (!bin.isMappedImage() && n.hasBypassGate && n.gateVA != 0) {
+                    ImGui::SameLine();
+                    if (ui::AccentButton("Auto-Bypass Prerequisite Gate##sg_bp", theme::col::good(),
+                                         "Bypass this upstream prerequisite gate so the real initializer runs naturally (without touching the error string's jump).",
+                                         true)) {
+                        StartupRequirement synth;
+                        synth.id = "state_graph_prereq_gate";
+                        synth.kind = StartupReqKind::StateGate;
+                        synth.hasGateVA = true;
+                        synth.gateVA = n.gateVA;
+                        synth.gateJumpsToAccept = n.gateJumpsToAccept;
+                        const StartupRequirementPatchPlan plan = BuildStartupRequirementPatchPlan(
+                            bin, ctx.staticDisassembler(), synth, "", StartupPatchStrategy::SmartBypassGate);
+                        if (!plan.ok) {
+                            prereqPatchStatusOk_ = false;
+                            prereqPatchStatus_ = plan.error;
+                        } else if (applyPatchBytes(ctx, PatchTarget{ImageVA{plan.targetVA}},
+                                                   plan.patchedBytes,
+                                                   static_cast<uint32_t>(plan.origBytes.size()),
+                                                   false)) {
+                            prereqPatchStatusOk_ = true;
+                            prereqPatchStatus_ = plan.summary;
+                            prereqOwner_ = {};
+                            prereqValidationDirty_ = true;
+                            crackmeHelperDirty_ = true;
+                            stateGraphAutoBuilt_ = false;
+                        } else {
+                            prereqPatchStatusOk_ = false;
+                            prereqPatchStatus_ = "Failed to commit prerequisite gate patch.";
+                        }
+                    }
+                }
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+    }
+}
+
 void BinaryViewTab::traceStringOrFunctionInPrerequisites(
     AppContext& ctx,
     uint64_t targetVA,
@@ -152,9 +688,10 @@ void BinaryViewTab::traceStringOrFunctionInPrerequisites(
         funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
     }
     std::vector<StartupStringRef> strRefs;
-    strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
+    strRefs.reserve((std::min)(strings_.size(), size_t{2048}));
     for (size_t i = 0; i < strings_.size() && i < 2048; ++i) {
-        strRefs.push_back({ strings_[i].address, strings_[i].text });
+        if (!stringsLive_)
+            strRefs.push_back({ strings_[i].address, strings_[i].text });
     }
 
     const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
@@ -169,6 +706,8 @@ void BinaryViewTab::traceStringOrFunctionInPrerequisites(
     }
     prereqStringGates_ = FindGatesRoutingToString(
         bin, ctx.staticDisassembler(), targetVA, funcSpans, knownRefs, label);
+
+    rebuildStartupStateGraph(ctx, targetVA, label);
 
     prereqSubTab_ = 2;
     prerequisitesOpen_ = true;
@@ -453,9 +992,18 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
         prereqValidationDirty_ = true;
         prereqSmoke_ = {};
         crackmeHelperDirty_ = true;
+        stateGraphAutoBuilt_ = false;
     }
     ui::ItemTooltip("Re-scan startup prerequisites, gates, lock risks, and multi-stage dependency pipelines.");
     if (validPe) {
+        ui::SameLineIfFits(165.0f * scale);
+        if (ImGui::SmallButton("Import .dspatch...")) ctx.requestedImportPatchCheckpoint = true;
+        ui::ItemTooltip("Import a previously exported .dspatch / .patch.json manifest as a checkpoint patch set to continue from a working state.");
+        if (!frameSnap_ || !frameSnap_->attached()) {
+            ui::SameLineIfFits(165.0f * scale);
+            if (ImGui::SmallButton("Attach Real Process...")) ctx.requestedAttachRealProcessForUnpacked = true;
+            ui::ItemTooltip("Attach protector-safe to the real running process while keeping this unpacked analysis document loaded for live dynamic string traceback.");
+        }
         ui::SameLineIfFits(165.0f * scale);
         if (ImGui::SmallButton("Repack & Continue Testing...")) ctx.requestedRepackPopup = true;
         if (!ctx.staticProject().patches.empty()) {
@@ -1595,9 +2143,9 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
                 }
                 std::vector<StartupStringRef> strRefs;
-                strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
+                strRefs.reserve((std::min)(strings_.size(), size_t{2048}));
                 for (size_t i = 0; i < strings_.size() && i < 2048; ++i)
-                    strRefs.push_back({ strings_[i].address, strings_[i].text });
+                    if (!stringsLive_) strRefs.push_back({ strings_[i].address, strings_[i].text });
 
                 uint64_t resolvedVA = 0;
                 std::string matchedHint;
@@ -1642,7 +2190,8 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     }
                     prereqStringGates_ = FindGatesRoutingToString(
                         bin, ctx.staticDisassembler(), resolvedVA, funcSpans, knownRefs, matchedHint);
-                    if (!prereqCustomTrace_.valid && !prereqStageDiag_.valid && prereqStringGates_.empty()) {
+                    rebuildStartupStateGraph(ctx, resolvedVA, matchedHint);
+                    if (!prereqCustomTrace_.valid && !prereqStageDiag_.valid && prereqStringGates_.empty() && !stateGraph_.valid) {
                         prereqPatchStatusOk_ = false;
                         prereqPatchStatus_ = "No global state flag check, stage starter, or controlling gate found for the supplied target.";
                     }
@@ -1654,6 +2203,9 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     prereqPatchStatus_ = "Could not match \"" + query + "\" to a valid hex VA, function name, or binary string.";
                 }
             }
+
+            // Interactive Startup State Dependency Graph (auto-discovers uninitialized strings)
+            renderStartupStateGraphCanvas(ctx);
 
             auto renderTraceCard = [&](const StartupDependencyTrace& tr, const char* cardId) {
                 if (!tr.valid) return;

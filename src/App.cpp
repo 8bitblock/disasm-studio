@@ -1698,6 +1698,38 @@ bool AppContext::debuggerStaticRuntimeVA(const DbgSnapshot& snap, uint64_t fileV
     return rva < runtimeSize && CheckedAddressAdd(runtimeBase, rva, runtimeVA);
 }
 
+bool AppContext::debuggerPairedUnpackedImage(const DbgSnapshot& snap, uint64_t& baseOut,
+                                             uint64_t& sizeOut) const {
+    baseOut = sizeOut = 0;
+    const BinaryFile& binary = staticBinary();
+    const Arch arch = staticArch();
+    const bool liveDebuggee = snap.state == DbgState::Running ||
+                              snap.state == DbgState::Paused;
+    if (!liveDebuggee || !unpackedLivePairing.active || !binary.loaded() ||
+        binary.isMappedImage() || !debuggerActionsMatchImage())
+        return false;
+    const bool wants32 = arch == Arch::X86;
+    if ((!wants32 && arch != Arch::X64) || snap.is32 != wants32) return false;
+    if (unpackedLivePairing.pid != snap.pid ||
+        unpackedLivePairing.sessionGeneration != snap.sessionGeneration ||
+        unpackedLivePairing.unpackedDocumentId != staticDocumentId() ||
+        unpackedLivePairing.unpackedImageGeneration != staticImageGeneration() ||
+        !unpackedLivePairing.moduleLoadGeneration)
+        return false;
+    const AttachedModuleIdentity expected{
+        unpackedLivePairing.moduleBase,
+        unpackedLivePairing.moduleSize,
+        unpackedLivePairing.moduleName,
+        unpackedLivePairing.modulePath,
+        unpackedLivePairing.moduleLoadGeneration
+    };
+    const DbgModule* module = matchingAttachedModule(snap, expected);
+    if (!module || !module->size) return false;
+    baseOut = module->base;
+    sizeOut = module->size;
+    return true;
+}
+
 ProjectState AppContext::projectForBinary(const BinaryFile& binary, Engine& engine,
                                           Arch& arch, bool applySavedArchEngine,
                                           bool loadSavedState,
@@ -4268,6 +4300,15 @@ void App::renderMenuBar() {
                 (void)savePatchLauncher(false);
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                 ImGui::SetTooltip("Save a runnable .cmd + .dspatch launcher that keeps the original .exe 100%% unmodified on disk so self-integrity checks ('file is corrupted / manipulated') pass.");
+            if (ImGui::MenuItem("Import Patch Checkpoint (.dspatch)...", nullptr, false, canRepackPe))
+                openImportPatchCheckpointDialog();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Import a previously exported .dspatch or .patch.json manifest back into this document's patch sets so you can resume from a working checkpoint.");
+            if (ImGui::MenuItem("Attach Real Process (Keep Unpacked)...", nullptr, false,
+                                canRepackPe && (!ctx_.frameDebugSnapshot || !ctx_.frameDebugSnapshot->attached())))
+                attachRealProcessForUnpacked();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Attach the debugger to the real running executable while keeping your unpacked PE analysis open so you can inspect live dynamic strings and trace them back to unpacked gates.");
             if (ImGui::MenuItem("Repack & Continue Testing...", "Ctrl+Shift+R", false, canRepackPe))
                 repackPopup_.open = true;
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -5993,6 +6034,525 @@ void App::applySelectedSanitizePatches() {
     ui::Toast(ui::ToastKind::Success,
         "Staged sanitization patches (" + std::to_string(bytesChanged) +
         " byte(s) updated in project patches). Run Zero-Byte DR Virtual Patching or In-Place PE Repair to test.");
+}
+
+namespace {
+
+std::string formatBytesHexPreview(const std::vector<uint8_t>& bytes, size_t maxBytes = 8) {
+    if (bytes.empty()) return "(empty)";
+    std::string out;
+    const size_t n = (std::min)(bytes.size(), maxBytes);
+    for (size_t i = 0; i < n; ++i) {
+        if (i) out.push_back(' ');
+        char buf[4];
+        std::snprintf(buf, sizeof(buf), "%02X", static_cast<unsigned>(bytes[i]));
+        out += buf;
+    }
+    if (bytes.size() > maxBytes) out += " ...";
+    return out;
+}
+
+std::string trimPatchSetName(std::string s) {
+    while (!s.empty() && static_cast<unsigned char>(s.front()) <= 0x20u) s.erase(s.begin());
+    while (!s.empty() && static_cast<unsigned char>(s.back()) <= 0x20u) s.pop_back();
+    if (s.size() > 128) s.resize(128);
+    while (!s.empty() && static_cast<unsigned char>(s.back()) <= 0x20u) s.pop_back();
+    return s;
+}
+
+bool buildActiveAndPristinePeBytes(const BinaryFile& bin,
+                                   const ProjectState& proj,
+                                   std::vector<uint8_t>& activeOut,
+                                   std::vector<uint8_t>& pristineOut,
+                                   std::string& errorOut) {
+    const auto activeBuilt = BuildPatchSetImageForSelection(
+        bin, proj.patches, proj.patchSets, {}, PatchSetImageSource::CurrentEnabledSets);
+    if (!activeBuilt.success) {
+        errorOut = std::string("Patch composition failed: ") + PatchSetImageErrorText(activeBuilt.error);
+        return false;
+    }
+    activeOut = activeBuilt.image;
+    pristineOut = activeBuilt.image;
+    for (size_t i = proj.patches.size(); i-- > 0;) {
+        const auto& p = proj.patches[i];
+        if (p.orig.empty()) continue;
+        uint64_t off = 0;
+        if (bin.vaToOffset(p.address, off) && off <= pristineOut.size() &&
+            p.orig.size() <= pristineOut.size() - static_cast<size_t>(off)) {
+            std::memcpy(pristineOut.data() + static_cast<size_t>(off), p.orig.data(), p.orig.size());
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+void App::openImportPatchCheckpointDialog() {
+    const BinaryFile& bin = ctx_.staticBinary();
+    if (!bin.loaded() || bin.isMappedImage() ||
+        (bin.format() != BinFormat::PE32 && bin.format() != BinFormat::PE32Plus)) {
+        ui::Toast(ui::ToastKind::Warn,
+                  "Load an on-disk PE32 or PE32+ executable before importing a .dspatch checkpoint.");
+        return;
+    }
+    const ProjectState& proj = ctx_.staticProject();
+    if (proj.patchRecoveryPending) {
+        ui::Toast(ui::ToastKind::Error,
+                  "Import blocked: resolve saved-patch recovery in the Patches panel first.");
+        return;
+    }
+
+    std::vector<wchar_t> file(kDialogPathChars, L'\0');
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = ::GetActiveWindow();
+    ofn.lpstrTitle = L"Import Patch Checkpoint (.dspatch / .patch.json)";
+    ofn.lpstrFilter = L"DisasmStudio Patch Checkpoints (*.dspatch;*.patch.json)\0*.dspatch;*.patch.json\0All Files\0*.*\0";
+    ofn.lpstrFile = file.data();
+    ofn.nMaxFile = static_cast<DWORD>(file.size());
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!::GetOpenFileNameW(&ofn)) return;
+
+    std::string chosenPath;
+    if (!utf8FromWide(file.data(), chosenPath) || chosenPath.empty()) {
+        ui::Toast(ui::ToastKind::Error, "Import failed: selected path is not valid Unicode.");
+        return;
+    }
+
+    std::ifstream in(pathFromUtf8(chosenPath), std::ios::binary | std::ios::ate);
+    if (!in) {
+        ui::Toast(ui::ToastKind::Error, "Import failed: could not open checkpoint file.");
+        return;
+    }
+    const std::streamoff rawLen = in.tellg();
+    if (rawLen <= 0 || rawLen > 32 * 1024 * 1024) {
+        ui::Toast(ui::ToastKind::Error,
+                  "Import failed: checkpoint file is empty or exceeds the 32 MiB safety limit.");
+        return;
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(rawLen));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), rawLen)) {
+        ui::Toast(ui::ToastKind::Error, "Import failed: could not read checkpoint bytes.");
+        return;
+    }
+
+    PatchLauncherManifest manifest;
+    std::string parseErr;
+    bool parsed = ParsePatchLauncherManifest(bytes, manifest, &parseErr);
+    if (!parsed) {
+        std::string jsonErr;
+        const std::string_view asText(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        if (ParseJsonPatchLauncherManifest(asText, manifest, &jsonErr)) {
+            parsed = true;
+            parseErr.clear();
+        } else if (!jsonErr.empty() && !asText.empty() && asText.front() == '{') {
+            parseErr = jsonErr;
+        }
+    }
+    if (!parsed) {
+        ui::Toast(ui::ToastKind::Error,
+                  "Could not parse patch checkpoint: " + (parseErr.empty() ? "unrecognized format." : parseErr));
+        return;
+    }
+
+    std::vector<uint8_t> activeBytes, pristineBytes;
+    std::string buildErr;
+    if (!buildActiveAndPristinePeBytes(bin, proj, activeBytes, pristineBytes, buildErr)) {
+        ui::Toast(ui::ToastKind::Error, buildErr);
+        return;
+    }
+
+    importCheckpoint_ = {};
+    importCheckpoint_.sourcePath = chosenPath;
+    const size_t slash = chosenPath.find_last_of("/\\");
+    importCheckpoint_.sourceName =
+        slash == std::string::npos ? chosenPath : chosenPath.substr(slash + 1);
+    std::string stem = importCheckpoint_.sourceName;
+    if (stem.size() > 11 && stem.compare(stem.size() - 11, 11, ".patch.json") == 0)
+        stem.resize(stem.size() - 11);
+    else if (stem.size() > 8 && stem.compare(stem.size() - 8, 8, ".dspatch") == 0)
+        stem.resize(stem.size() - 8);
+    const std::string defaultSetName = trimPatchSetName("Checkpoint: " + stem);
+    std::snprintf(importCheckpoint_.setNameBuf, sizeof(importCheckpoint_.setNameBuf),
+                  "%s", defaultSetName.empty() ? "Imported Checkpoint" : defaultSetName.c_str());
+    importCheckpoint_.createDedicatedSet = true;
+    importCheckpoint_.includeMismatches = false;
+    importCheckpoint_.manifest = std::move(manifest);
+    importCheckpoint_.plan = BuildPatchCheckpointImportPlan(
+        activeBytes, pristineBytes, importCheckpoint_.manifest, false);
+    importCheckpoint_.open = true;
+}
+
+bool App::commitImportedPatchCheckpoint(bool createDedicatedSet, bool includeMismatches) {
+    importCheckpoint_.error.clear();
+    const BinaryFile& bin = ctx_.staticBinary();
+    if (!bin.loaded() || bin.isMappedImage() ||
+        (bin.format() != BinFormat::PE32 && bin.format() != BinFormat::PE32Plus)) {
+        importCheckpoint_.error = "Load an on-disk PE32 or PE32+ executable first.";
+        return false;
+    }
+    const ProjectState& proj = ctx_.staticProject();
+    if (proj.patchRecoveryPending) {
+        importCheckpoint_.error = "Resolve saved-patch recovery in the Patches panel first.";
+        return false;
+    }
+
+    std::vector<uint8_t> activeBytes, pristineBytes;
+    std::string buildErr;
+    if (!buildActiveAndPristinePeBytes(bin, proj, activeBytes, pristineBytes, buildErr)) {
+        importCheckpoint_.error = buildErr;
+        return false;
+    }
+
+    const PatchCheckpointImportPlan freshPlan = BuildPatchCheckpointImportPlan(
+        activeBytes, pristineBytes, importCheckpoint_.manifest, includeMismatches);
+    importCheckpoint_.plan = freshPlan;
+    if (!freshPlan.ok) {
+        importCheckpoint_.error = freshPlan.error.empty()
+            ? "Checkpoint is not compatible with the currently loaded binary."
+            : freshPlan.error;
+        return false;
+    }
+
+    std::vector<const PatchCheckpointEntry*> toApply;
+    for (const auto& entry : freshPlan.entries) {
+        const bool eligible =
+            entry.status == PatchCheckpointSpanStatus::Ready ||
+            entry.status == PatchCheckpointSpanStatus::OverlapsExistingPatch ||
+            (includeMismatches && entry.status == PatchCheckpointSpanStatus::OrigMismatch);
+        if (eligible && entry.va != 0 && !entry.patchedBytes.empty())
+            toApply.push_back(&entry);
+    }
+    if (toApply.empty()) {
+        if (freshPlan.alreadyAppliedCount > 0) {
+            ui::Toast(ui::ToastKind::Info,
+                      "All " + std::to_string(freshPlan.alreadyAppliedCount) +
+                      " checkpoint span(s) are already applied in the active image.");
+            return true;
+        }
+        importCheckpoint_.error =
+            "No importable patch spans matched this binary (enable force-import to override original-byte mismatches).";
+        return false;
+    }
+
+    uint64_t targetSetId = kUngroupedPatchSetId;
+    if (createDedicatedSet) {
+        std::string setName = trimPatchSetName(importCheckpoint_.setNameBuf);
+        if (!IsValidPatchSetName(setName)) setName = "Imported Checkpoint";
+        uint64_t nextId = 0;
+        if (!NextPatchSetId(ctx_.staticProject().patchSets, nextId)) {
+            importCheckpoint_.error = "No stable patch-set ID remains available.";
+            return false;
+        }
+        auto preparedSet = ctx_.prepareStaticPatchEdit(
+            CreateDocumentPatchSet{setName, true}, "Create checkpoint patch set");
+        if (!preparedSet.ready()) {
+            importCheckpoint_.error = "Could not create checkpoint patch set: " + preparedSet.preview().error;
+            return false;
+        }
+        const auto setRes = ctx_.commitStaticPatchEdit(std::move(preparedSet));
+        if (!setRes.accepted()) {
+            importCheckpoint_.error = "Checkpoint patch set creation refused: " + setRes.error;
+            return false;
+        }
+        targetSetId = nextId;
+        const auto& setsNow = ctx_.staticProject().patchSets;
+        bool foundId = false;
+        for (const auto& s : setsNow) {
+            if (s.id == targetSetId) { foundId = true; break; }
+        }
+        if (!foundId && !setsNow.empty()) targetSetId = setsNow.back().id;
+    }
+
+    BatchDocumentPatches batch;
+    batch.writes.reserve(toApply.size());
+    for (const PatchCheckpointEntry* entry : toApply) {
+        UpsertDocumentPatch up;
+        up.address = ImageVA{entry->va};
+        up.setId = targetSetId;
+        up.bytes = entry->patchedBytes;
+        batch.writes.push_back(std::move(up));
+    }
+
+    auto prepared = ctx_.prepareStaticPatchEdit(std::move(batch), "Import .dspatch checkpoint");
+    if (!prepared.ready()) {
+        importCheckpoint_.error = "Could not stage checkpoint patches: " + prepared.preview().error;
+        return false;
+    }
+    const auto res = ctx_.commitStaticPatchEdit(std::move(prepared));
+    if (!res.accepted()) {
+        importCheckpoint_.error = "Checkpoint patch import refused: " + res.error;
+        return false;
+    }
+    if (res.applied()) {
+        ctx_.notifyDocumentProjectEdited();
+        ctx_.projectAnnotationsExternallyChanged = true;
+    }
+    const uint64_t changedBytes = res.patchTransition ? res.patchTransition->changedByteCount : 0;
+    std::string msg = "Imported checkpoint '" + importCheckpoint_.sourceName + "': " +
+                      std::to_string(toApply.size()) + " span(s) (" +
+                      std::to_string(changedBytes) + " byte(s) updated)";
+    if (freshPlan.alreadyAppliedCount > 0)
+        msg += ", " + std::to_string(freshPlan.alreadyAppliedCount) + " already applied";
+    const size_t skipped = freshPlan.outOfBoundsCount +
+                           (includeMismatches ? 0u : freshPlan.mismatchCount);
+    if (skipped > 0)
+        msg += ", " + std::to_string(skipped) + " skipped";
+    msg += ". You can now keep editing or re-export a new .cmd/.dspatch.";
+    ui::Toast(ui::ToastKind::Success, msg);
+    return true;
+}
+
+void App::renderImportPatchCheckpointPopup() {
+    if (importCheckpoint_.open) {
+        importCheckpoint_.open = false;
+        importCheckpoint_.error.clear();
+        ImGui::OpenPopup("Import Patch Checkpoint (.dspatch)");
+    }
+    const float scale = theme::UiScale();
+    prepareWorkbenchDialog(780.0f, 560.0f, ImGuiCond_FirstUseEver);
+    if (!ImGui::BeginPopupModal("Import Patch Checkpoint (.dspatch)", nullptr,
+                                ImGuiWindowFlags_NoSavedSettings))
+        return;
+
+    const PatchCheckpointImportPlan& plan = importCheckpoint_.plan;
+    ImGui::TextColored(theme::col::accent(), "%s", importCheckpoint_.sourceName.c_str());
+    ImGui::SameLine();
+    ImGui::TextDisabled("Target: %s (%s)",
+                        plan.targetFileName.empty() ? "(unspecified)" : plan.targetFileName.c_str(),
+                        plan.manifestIs64 ? "PE32+ x64" : "PE32 x86");
+    if (!importCheckpoint_.sourcePath.empty())
+        ImGui::TextDisabled("%s", importCheckpoint_.sourcePath.c_str());
+
+    ImGui::Separator();
+    if (!plan.ok) {
+        ImGui::TextColored(theme::col::bad(), "Incompatible checkpoint: %s",
+                           plan.error.empty() ? "Unknown error." : plan.error.c_str());
+    } else {
+        ImGui::Text("Spans: %zu total  |  ", plan.entries.size());
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::TextColored(theme::col::ok(), "%zu ready", plan.readyCount);
+        ImGui::SameLine();
+        ImGui::TextDisabled("|  %zu already applied", plan.alreadyAppliedCount);
+        if (plan.overlapCount > 0) {
+            ImGui::SameLine();
+            ImGui::TextColored(theme::col::warn(), "|  %zu overlap", plan.overlapCount);
+        }
+        if (plan.mismatchCount > 0) {
+            ImGui::SameLine();
+            ImGui::TextColored(theme::col::bad(), "|  %zu orig mismatch", plan.mismatchCount);
+        }
+        if (plan.outOfBoundsCount > 0) {
+            ImGui::SameLine();
+            ImGui::TextColored(theme::col::bad(), "|  %zu out-of-bounds", plan.outOfBoundsCount);
+        }
+    }
+
+    for (const auto& w : plan.warnings) {
+        ImGui::TextColored(theme::col::warn(), "Warning: %s", w.c_str());
+    }
+
+    const float tableH = (std::max)(160.0f * scale, ImGui::GetContentRegionAvail().y - 130.0f * scale);
+    if (ui::BeginDataTable("##checkpoint_spans_tbl", 5,
+                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                           ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+                           ImVec2(0, tableH))) {
+        ImGui::TableSetupColumn("RVA", ImGuiTableColumnFlags_WidthFixed, 92.0f * scale);
+        ImGui::TableSetupColumn("VA", ImGuiTableColumnFlags_WidthFixed, 132.0f * scale);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 118.0f * scale);
+        ImGui::TableSetupColumn("Bytes (orig -> patched)", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+        ImGui::TableSetupColumn("Details", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableHeadersRow();
+
+        for (size_t i = 0; i < plan.entries.size(); ++i) {
+            const auto& e = plan.entries[i];
+            ImGui::TableNextRow();
+            ImGui::PushID(static_cast<int>(i));
+
+            ImGui::TableNextColumn();
+            ui::PushMono();
+            ImGui::Text("+0x%X", e.rva);
+            ImGui::TableNextColumn();
+            if (e.va != 0) ImGui::Text("0x%llX", static_cast<unsigned long long>(e.va));
+            else ImGui::TextDisabled("-");
+            ui::PopMono();
+
+            ImGui::TableNextColumn();
+            const char* stLabel = "Ready";
+            ImVec4 stCol = theme::col::ok();
+            switch (e.status) {
+                case PatchCheckpointSpanStatus::Ready:
+                    stLabel = "Ready"; stCol = theme::col::ok(); break;
+                case PatchCheckpointSpanStatus::AlreadyApplied:
+                    stLabel = "Applied"; stCol = theme::col::dimText(); break;
+                case PatchCheckpointSpanStatus::OverlapsExistingPatch:
+                    stLabel = "Overlap"; stCol = theme::col::warn(); break;
+                case PatchCheckpointSpanStatus::OrigMismatch:
+                    stLabel = importCheckpoint_.includeMismatches ? "Mismatch (force)" : "Mismatch (skip)";
+                    stCol = importCheckpoint_.includeMismatches ? theme::col::warn() : theme::col::bad();
+                    break;
+                case PatchCheckpointSpanStatus::OutOfBounds:
+                    stLabel = "Out of Bounds"; stCol = theme::col::bad(); break;
+            }
+            ImGui::TextColored(stCol, "%s", stLabel);
+
+            ImGui::TableNextColumn();
+            ui::PushMono();
+            const std::string diffStr =
+                formatBytesHexPreview(e.origBytes, 6) + " -> " + formatBytesHexPreview(e.patchedBytes, 6);
+            ImGui::TextUnformatted(diffStr.c_str());
+            ui::PopMono();
+
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", e.note.c_str());
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+
+    ImGui::Separator();
+    ImGui::Checkbox("Import into dedicated patch set", &importCheckpoint_.createDedicatedSet);
+    if (importCheckpoint_.createDedicatedSet) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(260.0f * scale);
+        ImGui::InputText("##checkpoint_set_name", importCheckpoint_.setNameBuf,
+                         sizeof(importCheckpoint_.setNameBuf));
+    }
+    if (plan.mismatchCount > 0) {
+        ImGui::Checkbox("Force-import spans whose pristine bytes differ from the checkpoint",
+                        &importCheckpoint_.includeMismatches);
+    }
+
+    if (!importCheckpoint_.error.empty())
+        ImGui::TextColored(theme::col::bad(), "%s", importCheckpoint_.error.c_str());
+
+    const size_t eligibleCount =
+        plan.readyCount + plan.overlapCount +
+        (importCheckpoint_.includeMismatches ? plan.mismatchCount : 0u);
+    const bool canCommit = plan.ok && (eligibleCount > 0 || plan.alreadyAppliedCount > 0);
+    ImGui::BeginDisabled(!canCommit);
+    char importBtn[64];
+    std::snprintf(importBtn, sizeof(importBtn), "Import Checkpoint (%zu span%s)",
+                  eligibleCount, eligibleCount == 1 ? "" : "s");
+    if (ui::AccentButton(importBtn, theme::col::ok(),
+                         "Stage all eligible checkpoint spans into this document's Patches with full Undo/Redo support.")) {
+        if (commitImportedPatchCheckpoint(importCheckpoint_.createDedicatedSet,
+                                          importCheckpoint_.includeMismatches)) {
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+void App::attachRealProcessForUnpacked() {
+    const BinaryFile& bin = ctx_.staticBinary();
+    if (!bin.loaded() || bin.isMappedImage() ||
+        (bin.format() != BinFormat::PE32 && bin.format() != BinFormat::PE32Plus)) {
+        ui::Toast(ui::ToastKind::Warn,
+                  "Open your unpacked PE32 or PE32+ analysis file first, then attach to the real running process.");
+        return;
+    }
+    const DbgSnapshot snap = ctx_.debug.snapshot();
+    const auto lifecycle = ctx_.debug.lifecycleSnapshot();
+    if (snap.attached()) {
+        uint64_t b = 0, sz = 0;
+        if (ctx_.debuggerPairedUnpackedImage(snap, b, sz)) {
+            ui::Toast(ui::ToastKind::Info,
+                      "Already attached and paired with the real process — switch Strings to LIVE to inspect & trace dynamic strings.");
+        } else {
+            ui::Toast(ui::ToastKind::Warn,
+                      "A debugger session is already active. Detach first to attach to the real process.");
+        }
+        return;
+    }
+    if (lifecycle.busy || ctx_.managedDebugActive()) {
+        ui::Toast(ui::ToastKind::Warn, "Wait for the current debugger operation to finish first.");
+        return;
+    }
+
+    std::string targetName;
+    const std::string& provSource = ctx_.staticRuntimeMetadata().unpackProvenance.sourcePath;
+    if (!provSource.empty()) {
+        const size_t slash = provSource.find_last_of("/\\");
+        targetName = slash == std::string::npos ? provSource : provSource.substr(slash + 1);
+    }
+    if (targetName.empty()) {
+        targetName = ResolveRealNormalExecutableName(bin.path());
+    }
+    if (targetName.empty()) {
+        ui::Toast(ui::ToastKind::Error, "Could not determine the real executable filename to attach to.");
+        return;
+    }
+
+    auto toLowerAscii = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        }
+        return s;
+    };
+    const std::string targetLower = toLowerAscii(targetName);
+    const DWORD selfPid = ::GetCurrentProcessId();
+
+    uint32_t bestPid = 0;
+    uint64_t bestCreationTime = 0;
+    const HANDLE hSnap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (::Process32FirstW(hSnap, &pe)) {
+            do {
+                if (pe.th32ProcessID != 0 && pe.th32ProcessID != selfPid) {
+                    std::string exeUtf8;
+                    if (utf8FromWide(pe.szExeFile, exeUtf8) &&
+                        toLowerAscii(exeUtf8) == targetLower) {
+                        uint64_t createTime = 0;
+                        const HANDLE hp = ::OpenProcess(
+                            PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                        if (hp) {
+                            FILETIME cFt{}, eFt{}, kFt{}, uFt{};
+                            if (::GetProcessTimes(hp, &cFt, &eFt, &kFt, &uFt)) {
+                                createTime = (static_cast<uint64_t>(cFt.dwHighDateTime) << 32) |
+                                             static_cast<uint64_t>(cFt.dwLowDateTime);
+                            }
+                            ::CloseHandle(hp);
+                        }
+                        if (bestPid == 0 || createTime >= bestCreationTime) {
+                            bestPid = pe.th32ProcessID;
+                            bestCreationTime = createTime;
+                        }
+                    }
+                }
+                pe.dwSize = sizeof(pe);
+            } while (::Process32NextW(hSnap, &pe));
+        }
+        ::CloseHandle(hSnap);
+    }
+
+    if (bestPid == 0) {
+        std::snprintf(openAppPopup_.filter, sizeof(openAppPopup_.filter), "%s", targetName.c_str());
+        openAppPopup_.open = true;
+        ui::Toast(ui::ToastKind::Info,
+                  "'" + targetName + "' is not currently running. Start the real executable normally, then click Attach Debugger (your unpacked analysis will stay open and pair automatically).");
+        return;
+    }
+
+    const auto curPol = ctx_.debug.antiDebugPolicy();
+    if (!curPol.enabled() || curPol.requiresNtdllHooks()) {
+        (void)ctx_.debug.setAntiDebugPolicy(RecommendedAntiDebugPolicy());
+    }
+    if (ctx_.debug.requestAttach(bestPid, bestCreationTime, /*runFreely=*/true)) {
+        ui::Toast(ui::ToastKind::Success,
+                  "Attaching to real process '" + targetName + "' (PID " + std::to_string(bestPid) +
+                  ") while keeping unpacked analysis open — live dynamic strings & gate traceback will pair automatically.");
+    } else {
+        ui::Toast(ui::ToastKind::Error,
+                  "Could not attach to '" + targetName + "' (PID " + std::to_string(bestPid) +
+                  "). If the process is elevated, restart DisasmStudio as Administrator.");
+    }
 }
 
 bool App::launchUntouchedWithLivePatches() {
@@ -10775,6 +11335,16 @@ void App::openCommandPalette(const DbgSnapshot& dbg) {
                     (void)savePatchLauncher(false);
                 },
                 "save patch launcher cmd dspatch untouched corrupted manipulated integrity crc");
+            add(DS_ICON_FOLDER, "Import Patch Checkpoint (.dspatch)...",
+                "restore exported patches & continue editing", [this] {
+                    openImportPatchCheckpointDialog();
+                },
+                "import dspatch patch json checkpoint restore resume continue patches");
+            add(DS_ICON_LIGHTNING, "Attach Real Process (Keep Unpacked Analysis)",
+                "pair live dynamic strings & traceback with unpacked PE", [this] {
+                    attachRealProcessForUnpacked();
+                },
+                "attach real process unpacked live dynamic strings traceback pair");
             add(DS_ICON_SAVE, "Repack & Continue Testing...",
                 "Ctrl+Shift+R  runnable UPX0/UPX1 container", [this] {
                     repackPopup_.open = true;
@@ -11383,6 +11953,7 @@ void App::render() {
         attachMainDocumentModuleGeneration_ = 0;
         attachMainDocumentPending_.clear();
         attachMainDocumentFailure_.clear();
+        ctx_.unpackedLivePairing = {};
     } else if (launchHandoffAllowed && dllTarget) {
         const bool retargetHandled = dllRetargetPid_ == dbg.pid &&
             dllRetargetGeneration_ == dbg.sessionGeneration &&
@@ -11468,9 +12039,37 @@ void App::render() {
                 state.activeBackingFileMatchesMain = false;
 
                 const AttachMainImageAction action = DecideAttachMainImage(state);
+                const bool keepPairedUnpacked =
+                    action == AttachMainImageAction::OpenEphemeralMainImage &&
+                    state.activeLoaded && !state.activeMapped && state.activePe &&
+                    state.activeArchitectureMatchesSession &&
+                    UnpackedDocumentMatchesRealMainModule(
+                        active.path(),
+                        ctx_.staticRuntimeMetadata().unpackProvenance.sourcePath,
+                        main.path);
                 const bool handled =
                     action == AttachMainImageAction::KeepMatchingFileDocument;
-                if (action == AttachMainImageAction::OpenEphemeralMainImage) {
+                if (keepPairedUnpacked) {
+                    ctx_.unpackedLivePairing.active = true;
+                    ctx_.unpackedLivePairing.pid = dbg.pid;
+                    ctx_.unpackedLivePairing.sessionGeneration = dbg.sessionGeneration;
+                    ctx_.unpackedLivePairing.moduleBase = main.base;
+                    ctx_.unpackedLivePairing.moduleSize = main.size;
+                    ctx_.unpackedLivePairing.moduleLoadGeneration = main.loadGeneration;
+                    ctx_.unpackedLivePairing.moduleName = main.name;
+                    ctx_.unpackedLivePairing.modulePath = main.path;
+                    ctx_.unpackedLivePairing.unpackedDocumentId = ctx_.staticDocumentId();
+                    ctx_.unpackedLivePairing.unpackedImageGeneration = ctx_.staticImageGeneration();
+                    attachMainDocumentSessionValid_ = true;
+                    attachMainDocumentPid_ = dbg.pid;
+                    attachMainDocumentGeneration_ = dbg.sessionGeneration;
+                    attachMainDocumentBase_ = main.base;
+                    attachMainDocumentModuleGeneration_ = main.loadGeneration;
+                    ui::Toast(ui::ToastKind::Success,
+                              "Attached to real process '" + main.name +
+                              "' while keeping your unpacked analysis open — live dynamic strings & gate traceback are paired.");
+                } else if (action == AttachMainImageAction::OpenEphemeralMainImage) {
+                    ctx_.unpackedLivePairing = {};
                     if (ctx_.loadLiveModule(
                             {dbg.pid, dbg.sessionGeneration}, main,
                             LiveDocumentOpenOrigin::AttachMain)) {
@@ -11488,6 +12087,7 @@ void App::render() {
                     }
                 }
                 if (handled) {
+                    ctx_.unpackedLivePairing = {};
                     ctx_.setStaticDebugImageIdentity(
                         debugImageIdentity(dbg, main));
                     attachMainDocumentSessionValid_ = true;
@@ -11498,6 +12098,11 @@ void App::render() {
                 }
             }
         }
+    }
+    if (ctx_.unpackedLivePairing.active &&
+        (ctx_.unpackedLivePairing.unpackedDocumentId != ctx_.staticDocumentId() ||
+         ctx_.unpackedLivePairing.unpackedImageGeneration != ctx_.staticImageGeneration())) {
+        ctx_.unpackedLivePairing = {};
     }
     // Module results are app-global and must be adopted regardless of which
     // workbench tab is currently visible. This also retires incomplete spinners
@@ -11615,11 +12220,20 @@ void App::render() {
         ctx_.requestedSavePatchLauncher = false;
         (void)savePatchLauncher(false);
     }
+    if (ctx_.requestedImportPatchCheckpoint) {
+        ctx_.requestedImportPatchCheckpoint = false;
+        openImportPatchCheckpointDialog();
+    }
+    if (ctx_.requestedAttachRealProcessForUnpacked) {
+        ctx_.requestedAttachRealProcessForUnpacked = false;
+        attachRealProcessForUnpacked();
+    }
     renderRawLoadPopup();
     renderDllDebugPopup();
     renderUnpackPopup();
     renderStaticUnpackPopup();
     renderRepackPopup();
+    renderImportPatchCheckpointPopup();
     renderAntiDebugPopup();
     renderOpenAppPopup();
     renderElevationPromptPopup();
