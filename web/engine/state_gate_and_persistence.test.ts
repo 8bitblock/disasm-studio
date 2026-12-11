@@ -4,9 +4,12 @@ import assert from 'node:assert/strict';
 import { SAMPLE_BINARIES } from './sampleBinaries';
 import {
   analyzeFunctionStartLockRisk,
+  analyzeFunctionStartReadiness,
+  discoverStartupPrerequisites,
   parseBinaryBuffer,
   tracePrerequisiteStateDependency,
 } from './binaryParser';
+import { detectSelfIntegrityIndicators } from './patchCmdExport';
 import { BinaryAnalysisSession } from './workerEngineCore';
 import {
   STATIC_DISCOVERY_CACHE_SCHEMA_VERSION,
@@ -333,4 +336,95 @@ test('persistent static discovery cache saves guessed function names and discove
   assert.equal(session3.wasLastLoadFromDiscoveryCache(), false);
   assert.notEqual(meta3.fnv1a64, meta1.fnv1a64);
 });
+
+test('self-integrity and packed targets default to post-init settle timing and refuse silent destructive offline fallback', () => {
+  const packedBytes = buildUpxPacked();
+  const session = new BinaryAnalysisSession();
+  session.loadBinary(packedBytes, 'upx_packed_client.exe');
+  const unpackedMeta = session.staticUnpack();
+  assert.ok(unpackedMeta, 'static unpack must succeed');
+
+  const indicator = detectSelfIntegrityIndicators(unpackedMeta, session.getPristineBytes(), true);
+  assert.equal(indicator.hasSelfIntegrityCheck, true);
+  assert.ok(indicator.reasons.length >= 1, 'expected self-integrity reason for unpacked target');
+
+  const fn = unpackedMeta.functions[0];
+  assert.ok(fn, 'expected at least one function in unpacked target');
+  session.applyPatch(fn.va, [0x90], 'Test code patch');
+
+  const exported = session.exportPatchBundle();
+  assert.ok(exported, 'exportPatchBundle must succeed');
+  assert.equal(exported.bundle.hasSelfIntegrityCheck, true);
+  assert.equal(exported.bundle.patchTimingMode, 'post_init_settle');
+  assert.equal(exported.bundle.defaultSettleDelayMs, 600);
+  assert.equal(exported.bundle.settleDelayMs, 600);
+  assert.match(exported.bundle.manifestJson, /"hasSelfIntegrityCheck":\s*true/);
+  assert.match(exported.bundle.batchScript, /--post-init/);
+  assert.match(exported.bundle.batchScript, /set "DS_HAS_SELF_INTEGRITY=1"/);
+  assert.match(exported.bundle.batchScript, /REFUSED: Self-integrity protected target cannot safely fall back/i);
+});
+
+test('broadened prerequisites and inter-procedural functionReadiness audit work on generic ELF and stringless global state gates', () => {
+  // 1. Non-crackme ELF sample must still surface informative prerequisites & decoded branch evidence
+  const elfSample = SAMPLE_BINARIES.find((s) => s.name === 'telemetry_daemon_elf64');
+  assert.ok(elfSample, 'expected telemetry_daemon_elf64 sample');
+  const elfBytes = elfSample.build();
+  const elfParsed = parseBinaryBuffer(elfBytes, 'telemetry_daemon_elf64');
+  assert.ok(
+    elfParsed.meta.prerequisites.length >= 1,
+    `expected broadened prerequisites on telemetry_daemon_elf64, got ${elfParsed.meta.prerequisites.length}`
+  );
+  assert.ok(
+    elfParsed.meta.prerequisites.some(
+      (p) => Boolean(p.decodedConditionInsn) || (p.evidenceItems && p.evidenceItems.length > 0)
+    ),
+    'expected decoded branch instruction or structured technical evidence on broadened prerequisites'
+  );
+
+  // 2. Inter-procedural Function Start Readiness & Process-Lock Audit on session_portal_x64.exe
+  const portalBytes = buildSessionPortal();
+  const portalParsed = parseBinaryBuffer(portalBytes, 'session_portal_x64.exe');
+  assert.ok(Array.isArray(portalParsed.meta.functionReadiness));
+  assert.ok(portalParsed.meta.functionReadiness.length >= 1);
+
+  const initReadiness = portalParsed.meta.functionReadiness.find(
+    (fr) => fr.functionName === 'init_username_hasher_stage'
+  );
+  assert.ok(initReadiness, 'expected init_username_hasher_stage in functionReadiness audit');
+  assert.equal(initReadiness.mayLockProcess, true);
+  assert.ok(initReadiness.stateVarsWritten.includes(0x140002340));
+  assert.ok(
+    initReadiness.downstreamDependents.some((d) => d.functionName === 'submit_hash_stage_check'),
+    'expected submit_hash_stage_check listed as downstream dependent of init_username_hasher_stage'
+  );
+
+  // 3. Generic global state-flag gate discovery without any "hasn't started" string
+  const strippedStrings = portalParsed.meta.strings.filter(
+    (s) => !s.value.toLowerCase().includes('started') && !s.value.toLowerCase().includes('hashing')
+  );
+  const genericPrereqs = discoverStartupPrerequisites(
+    portalBytes,
+    portalParsed.meta.sections,
+    strippedStrings,
+    portalParsed.meta.functions,
+    portalParsed.meta.imports,
+    portalParsed.meta.packer,
+    []
+  );
+  assert.ok(
+    genericPrereqs.some((p) => p.kind === 'state_gate' && p.stateVarVa === 0x140002340),
+    'expected generic state_gate discovery for 0x140002340 even when "hasn\'t started" strings are stripped'
+  );
+
+  // Direct readiness helper sanity check
+  const directReadiness = analyzeFunctionStartReadiness(
+    portalBytes,
+    portalParsed.meta.sections,
+    strippedStrings,
+    portalParsed.meta.functions,
+    portalParsed.meta.imports
+  );
+  assert.ok(directReadiness.some((fr) => fr.mayLockProcess));
+});
+
 

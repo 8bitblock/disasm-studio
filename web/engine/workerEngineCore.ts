@@ -100,7 +100,8 @@ export class BinaryAnalysisSession {
       cachedMeta.fnv1a64 &&
       cachedMeta.fnv1a64 === fnv1a64Hex(bytes) &&
       Array.isArray(cachedMeta.sections) &&
-      Array.isArray(cachedMeta.functions)
+      Array.isArray(cachedMeta.functions) &&
+      Array.isArray(cachedMeta.functionReadiness)
     ) {
       const workingBytes = new Uint8Array(bytes);
       const pristineBytes = new Uint8Array(bytes);

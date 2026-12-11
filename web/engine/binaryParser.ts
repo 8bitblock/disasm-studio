@@ -12,6 +12,7 @@ import type {
   PrerequisitePatchOption,
   StartupDependencyTrace,
   StartupFunctionLockRisk,
+  StartupFunctionReadiness,
   StartupPrerequisite,
   StartupPrerequisiteEvaluation,
   StartupStateWriter,
@@ -1241,18 +1242,583 @@ function discoverStartupPrerequisites(
     });
   }
 
-  // Side-effect & Process-Lock Risk Pass + Stage Ordering across every discovered prerequisite
+  // 7. Broad OS / Runtime / API / Integrity / Environment / Network / Mutex / DLL Prerequisites
+  //    (Locates actual call-site VA and caller function rather than emitting vague import-only text)
+  const findImportCallSite = (
+    pred: (imp: BinaryImport) => boolean
+  ): { imp: BinaryImport; callVa: number; caller?: BinaryFunction; gateBranch?: { va: number; size: number; jumpsToAccept: boolean } } | null => {
+    const matched = imports.filter(pred);
+    if (matched.length === 0) return null;
+    const iatLookup = new Map<number, BinaryImport>();
+    for (const im of matched) {
+      if (im.iatVa) iatLookup.set(im.iatVa, im);
+    }
+    const dvLocal = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (const fn of functions.slice(0, 128)) {
+      const fOff = vaToFileOffset(sections, fn.va);
+      if (fOff < 0) continue;
+      const scanLen = Math.min(bytes.length - fOff, Math.max(fn.size, 64), 1024);
+      for (let i = 0; i + 6 <= scanLen; i++) {
+        if (bytes[fOff + i] === 0xff && bytes[fOff + i + 1] === 0x15) {
+          const callVa = fn.va + i;
+          const targetIat = callVa + 6 + dvLocal.getInt32(fOff + i + 2, true);
+          const hit = iatLookup.get(targetIat);
+          if (hit) {
+            // Look forward up to 20 bytes after the API call for a guarding Jcc branch
+            let gateBranch: { va: number; size: number; jumpsToAccept: boolean } | undefined;
+            for (let k = i + 6; k < Math.min(scanLen - 2, i + 28); k++) {
+              const b0 = bytes[fOff + k];
+              const b1 = bytes[fOff + k + 1];
+              if (b0 >= 0x70 && b0 <= 0x7f) {
+                gateBranch = { va: fn.va + k, size: 2, jumpsToAccept: b0 === 0x74 };
+                break;
+              }
+              if (k + 6 <= scanLen && b0 === 0x0f && b1 >= 0x80 && b1 <= 0x8f) {
+                gateBranch = { va: fn.va + k, size: 6, jumpsToAccept: b1 === 0x84 };
+                break;
+              }
+            }
+            return { imp: hit, callVa, caller: fn, gateBranch };
+          }
+        }
+      }
+    }
+    return { imp: matched[0], callVa: matched[0].iatVa || entryPointVa };
+  };
+
+  // 7a. Broad config / data file check (if not already covered by .json/.conf above)
+  if (!reqs.some((r) => r.id === 'config_file')) {
+    const broadFileStr = strings.find(
+      (s) =>
+        /\.(ini|cfg|xml|yaml|yml|toml|lic|key|dat|db|sqlite|pem|crt)$/i.test(s.value) ||
+        /^(\/etc\/|\/var\/|c:\\|%appdata%|%programdata%)/i.test(s.value)
+    );
+    const fileCall = findImportCallSite((im) =>
+      /^(createfile|openfile|fopen|getfileattributes|getprivateprofile)/i.test(im.name)
+    );
+    if (broadFileStr || fileCall) {
+      const fn = fileCall?.caller ?? firstFn;
+      const fnVa = fn?.va ?? entryPointVa;
+      const built = buildPrereqPatchOptions(
+        bytes,
+        sections,
+        fnVa,
+        fn?.size ?? 96,
+        entryPointVa,
+        broadFileStr,
+        fileCall?.gateBranch
+      );
+      reqs.push({
+        id: 'config_file',
+        label: 'Required File / Resource Access Check',
+        kind: 'config_file',
+        categoryLabel: 'File / Resource Prerequisite',
+        whatItDoes: broadFileStr
+          ? `Accesses local file/resource "${broadFileStr.value}"${fileCall ? ` via ${fileCall.imp.module}!${fileCall.imp.name}` : ''} inside ${fn?.name ?? 'startup'}.`
+          : `Calls ${fileCall!.imp.module}!${fileCall!.imp.name} @ 0x${fileCall!.callVa.toString(16)} to open a required local file or configuration resource.`,
+        ruleSteps: [
+          broadFileStr
+            ? `Expected path/resource string @ 0x${broadFileStr.va.toString(16)}: "${broadFileStr.value}".`
+            : `API call site @ 0x${fileCall!.callVa.toString(16)} invokes ${fileCall!.imp.name}.`,
+          'Ensure the target file exists and is readable, or bypass the post-call error branch.',
+        ],
+        onPassSummary: 'File handle/descriptor opens cleanly and initialization continues.',
+        onFailSummary: 'Returns INVALID_HANDLE_VALUE / NULL and aborts or disables dependent features.',
+        gateVa: fnVa,
+        ...built,
+        functionName: fn?.name ?? 'entry',
+        ruleSummary: broadFileStr
+          ? `Local file "${broadFileStr.value}" must be accessible`
+          : `Filesystem check via ${fileCall!.imp.name}`,
+        exampleValid: broadFileStr ? broadFileStr.value : 'config.ini',
+        status: 'Enforced',
+        referencedApis: fileCall ? [`${fileCall.imp.module}!${fileCall.imp.name}`] : undefined,
+        referencedStrings: broadFileStr ? [broadFileStr.value] : undefined,
+      });
+    }
+  }
+
+  // 7b. Anti-Debug / Debugger Presence Check
+  const dbgCall = findImportCallSite((im) =>
+    /isdebuggerpresent|checkremotedebuggerpresent|ntqueryinformationprocess|ntsetinformationthread/i.test(
+      im.name
+    )
+  );
+  if (dbgCall) {
+    const fn = dbgCall.caller ?? firstFn;
+    const fnVa = fn?.va ?? dbgCall.callVa;
+    const built = buildPrereqPatchOptions(
+      bytes,
+      sections,
+      fnVa,
+      fn?.size ?? 96,
+      entryPointVa,
+      undefined,
+      dbgCall.gateBranch
+    );
+    reqs.push({
+      id: 'anti_debug_env',
+      label: `Debugger Presence Check (${dbgCall.imp.name})`,
+      kind: 'environment',
+      categoryLabel: 'Anti-Debug / Environment',
+      whatItDoes: `Calls ${dbgCall.imp.module}!${dbgCall.imp.name} @ 0x${dbgCall.callVa.toString(16)} inside ${fn?.name ?? 'startup'} to detect an attached debugger.`,
+      ruleSteps: [
+        `Invokes ${dbgCall.imp.name} at 0x${dbgCall.callVa.toString(16)} and checks for non-zero debugger presence.`,
+        'Use DisasmStudio zero-debugger patch launcher (--force-ram, default) so DebugPort remains 0, or bypass the post-call branch.',
+      ],
+      onPassSummary: 'No debugger detected (return == 0); normal execution continues.',
+      onFailSummary: 'Detects attached debugger and terminates, locks, or diverts into a decoy branch.',
+      gateVa: fnVa,
+      ...built,
+      functionName: fn?.name ?? 'entry',
+      ruleSummary: `${dbgCall.imp.name} must observe no attached debugger (PEB.BeingDebugged == 0 / DebugPort == 0)`,
+      exampleValid: 'Zero-debugger RAM launch (--force-ram)',
+      status: 'Enforced',
+      referencedApis: [`${dbgCall.imp.module}!${dbgCall.imp.name}`],
+    });
+  }
+
+  // 7c. Self-Integrity / Anti-Tamper Check
+  const integrityCall = findImportCallSite((im) =>
+    /winverifytrust|checksummappedfile|mapfileandchecksum|rtlcomputecrc32|cryptverifysignature/i.test(
+      im.name
+    )
+  );
+  const tamperStr = strings.find((s) =>
+    /(file\s+is\s+corrupt|file\s+corrupt|been\s+manipulated|tamper|integrity\s+check\s+fail|self[-\s]?crc)/i.test(
+      s.value
+    )
+  );
+  if (integrityCall || tamperStr) {
+    const fn = integrityCall?.caller ?? firstFn;
+    const fnVa = fn?.va ?? tamperStr?.va ?? entryPointVa;
+    const built = buildPrereqPatchOptions(
+      bytes,
+      sections,
+      fnVa,
+      fn?.size ?? 96,
+      entryPointVa,
+      tamperStr,
+      integrityCall?.gateBranch
+    );
+    reqs.push({
+      id: 'self_integrity_check',
+      label: 'Self-Integrity / Anti-Tamper Verification',
+      kind: 'integrity_check',
+      categoryLabel: 'Integrity / Anti-Tamper',
+      whatItDoes: integrityCall
+        ? `Calls ${integrityCall.imp.module}!${integrityCall.imp.name} @ 0x${integrityCall.callVa.toString(16)} to validate executable integrity before proceeding.`
+        : `Contains tamper/corruption error handler string "${tamperStr!.value}" @ 0x${tamperStr!.va.toString(16)}.`,
+      ruleSteps: [
+        integrityCall
+          ? `Integrity API call: ${integrityCall.imp.module}!${integrityCall.imp.name} @ 0x${integrityCall.callVa.toString(16)}.`
+          : `Integrity error string @ 0x${tamperStr!.va.toString(16)}: "${tamperStr!.value}".`,
+        'Modifying bytes on disk or before startup CRC finishes triggers "File corrupted". Export .cmd with --post-init settle (default) so startup verification runs on pristine bytes first.',
+      ],
+      onPassSummary: 'Startup checksum/signature matches pristine image and application opens normally.',
+      onFailSummary: 'Aborts startup with "File corrupted" / tamper dialog if disk or pre-entry .text bytes were modified.',
+      gateVa: fnVa,
+      ...built,
+      functionName: fn?.name ?? 'entry',
+      ruleSummary: 'Disk binary and startup .text pages must match expected checksum/signature during init',
+      exampleValid: 'Untouched disk + --post-init RAM patch',
+      status: 'Enforced',
+      referencedApis: integrityCall ? [`${integrityCall.imp.module}!${integrityCall.imp.name}`] : undefined,
+      referencedStrings: tamperStr ? [tamperStr.value] : undefined,
+    });
+  }
+
+  // 7d. Single-Instance Mutex / Named Event Lock
+  const mutexCall = findImportCallSite((im) =>
+    /^(createmutex|openmutex|createevent|openevent|createsemaphore)/i.test(im.name)
+  );
+  if (mutexCall) {
+    const fn = mutexCall.caller ?? firstFn;
+    const fnVa = fn?.va ?? mutexCall.callVa;
+    const built = buildPrereqPatchOptions(
+      bytes,
+      sections,
+      fnVa,
+      fn?.size ?? 96,
+      entryPointVa,
+      undefined,
+      mutexCall.gateBranch
+    );
+    reqs.push({
+      id: 'mutex_single_instance',
+      label: `Named Mutex / Event Sync Gate (${mutexCall.imp.name})`,
+      kind: 'mutex_lock',
+      categoryLabel: 'Mutex / Sync Lock',
+      whatItDoes: `Calls ${mutexCall.imp.module}!${mutexCall.imp.name} @ 0x${mutexCall.callVa.toString(16)} inside ${fn?.name ?? 'startup'} to enforce single-instance locking or signal cross-thread readiness.`,
+      ruleSteps: [
+        `Creates or opens OS sync object via ${mutexCall.imp.name} @ 0x${mutexCall.callVa.toString(16)}.`,
+        'If another instance holds the mutex (ERROR_ALREADY_EXISTS) or if this setup is skipped, startup exits or worker threads stall.',
+      ],
+      onPassSummary: 'Acquires/creates synchronization object cleanly and proceeds.',
+      onFailSummary: 'Exits due to existing instance or leaves downstream waiters blocked indefinitely.',
+      gateVa: fnVa,
+      ...built,
+      functionName: fn?.name ?? 'entry',
+      ruleSummary: `Synchronization object created/opened via ${mutexCall.imp.name}`,
+      exampleValid: 'No conflicting instance running',
+      status: 'Enforced',
+      mayLockProcessIfSkipped: true,
+      lockRiskReason: `Skipping ${fn?.name ?? 'this function'} via Force Return 1 omits ${mutexCall.imp.name} initialization and can deadlock waiters.`,
+      referencedApis: [`${mutexCall.imp.module}!${mutexCall.imp.name}`],
+    });
+  }
+
+  // 7e. Dynamic DLL / Plugin Dependency
+  const dllCall = findImportCallSite((im) => /^(loadlibrary|getprocaddress|dlopen|dlsym)/i.test(im.name));
+  const dllStr = strings.find((s) => /\.(dll|so(\.\d+)?)$/i.test(s.value) && s.value.length <= 64);
+  if (dllCall) {
+    const fn = dllCall.caller ?? firstFn;
+    const fnVa = fn?.va ?? dllCall.callVa;
+    const built = buildPrereqPatchOptions(
+      bytes,
+      sections,
+      fnVa,
+      fn?.size ?? 96,
+      entryPointVa,
+      dllStr,
+      dllCall.gateBranch
+    );
+    reqs.push({
+      id: 'dll_dependency',
+      label: `Dynamic Library / Symbol Loader (${dllCall.imp.name})`,
+      kind: 'dll_dependency',
+      categoryLabel: 'Dynamic DLL Dependency',
+      whatItDoes: `Dynamically resolves runtime module/API via ${dllCall.imp.module}!${dllCall.imp.name} @ 0x${dllCall.callVa.toString(16)}${dllStr ? ` (references "${dllStr.value}")` : ''}.`,
+      ruleSteps: [
+        `Calls ${dllCall.imp.name} inside ${fn?.name ?? 'startup'} @ 0x${dllCall.callVa.toString(16)}.`,
+        'If the target DLL or exported procedure is missing from the search path, returns NULL and dependent routines fail to start.',
+      ],
+      onPassSummary: 'Loads module handle / function pointer and enables dependent features.',
+      onFailSummary: 'Returns NULL handle; caller aborts or skips feature initialization.',
+      gateVa: fnVa,
+      ...built,
+      functionName: fn?.name ?? 'entry',
+      ruleSummary: dllStr
+        ? `Dynamic module "${dllStr.value}" must load via ${dllCall.imp.name}`
+        : `Dynamic module/API resolution via ${dllCall.imp.name}`,
+      exampleValid: dllStr ? dllStr.value : 'Required DLL on PATH',
+      status: 'Enforced',
+      referencedApis: [`${dllCall.imp.module}!${dllCall.imp.name}`],
+      referencedStrings: dllStr ? [dllStr.value] : undefined,
+    });
+  }
+
+  // 7f. Environment Variable / Privilege / Network Prerequisites
+  const envCall = findImportCallSite((im) => /^(getenvironmentvariable|getenv|expandenvironmentstrings)/i.test(im.name));
+  if (envCall) {
+    const fn = envCall.caller ?? firstFn;
+    const fnVa = fn?.va ?? envCall.callVa;
+    const built = buildPrereqPatchOptions(bytes, sections, fnVa, fn?.size ?? 96, entryPointVa, undefined, envCall.gateBranch);
+    reqs.push({
+      id: 'env_var_gate',
+      label: `Environment Variable Check (${envCall.imp.name})`,
+      kind: 'environment',
+      categoryLabel: 'Environment Variable',
+      whatItDoes: `Queries process environment via ${envCall.imp.module}!${envCall.imp.name} @ 0x${envCall.callVa.toString(16)} inside ${fn?.name ?? 'startup'}.`,
+      ruleSteps: [
+        `Reads environment variable using ${envCall.imp.name} @ 0x${envCall.callVa.toString(16)}.`,
+        'Missing or unexpected environment value can alter execution paths or disable startup modes.',
+      ],
+      onPassSummary: 'Reads expected environment variable value and continues.',
+      onFailSummary: 'Returns 0 / NULL when variable is unset, triggering fallback or exit.',
+      gateVa: fnVa,
+      ...built,
+      functionName: fn?.name ?? 'entry',
+      ruleSummary: `Process environment variable queried by ${envCall.imp.name}`,
+      exampleValid: 'Set required env var',
+      status: 'Enforced',
+      referencedApis: [`${envCall.imp.module}!${envCall.imp.name}`],
+    });
+  }
+
+  const privCall = findImportCallSite((im) =>
+    /isuseranadmin|checktokenmembership|openprocesstoken|adjusttokenprivileges|geteuid/i.test(im.name)
+  );
+  if (privCall) {
+    const fn = privCall.caller ?? firstFn;
+    const fnVa = fn?.va ?? privCall.callVa;
+    const built = buildPrereqPatchOptions(bytes, sections, fnVa, fn?.size ?? 96, entryPointVa, undefined, privCall.gateBranch);
+    reqs.push({
+      id: 'privilege_check',
+      label: `Elevation / Token Privilege Gate (${privCall.imp.name})`,
+      kind: 'privilege_check',
+      categoryLabel: 'Privilege / Elevation',
+      whatItDoes: `Inspects process token/privileges via ${privCall.imp.module}!${privCall.imp.name} @ 0x${privCall.callVa.toString(16)} inside ${fn?.name ?? 'startup'}.`,
+      ruleSteps: [
+        `Invokes ${privCall.imp.name} @ 0x${privCall.callVa.toString(16)} to verify admin/elevated privileges.`,
+        'Running unprivileged fails this check unless elevated or bypassed at the post-call branch.',
+      ],
+      onPassSummary: 'Required privilege/token confirmed; privileged initialization starts.',
+      onFailSummary: 'Access denied or feature skipped when launched without elevation.',
+      gateVa: fnVa,
+      ...built,
+      functionName: fn?.name ?? 'entry',
+      ruleSummary: `Process token/privilege verified via ${privCall.imp.name}`,
+      exampleValid: 'Run elevated / Administrator',
+      status: 'Enforced',
+      referencedApis: [`${privCall.imp.module}!${privCall.imp.name}`],
+    });
+  }
+
+  const netCall = findImportCallSite((im) =>
+    /winhttp|internetopen|wsastartup|getaddrinfo|^connect$|^socket$/i.test(im.name)
+  );
+  const netStr = strings.find((s) => /^(https?:\/\/|wss?:\/\/)/i.test(s.value) || /telemetry|endpoint|api\./i.test(s.value));
+  if (netCall || netStr) {
+    const fn = netCall?.caller ?? firstFn;
+    const fnVa = fn?.va ?? netStr?.va ?? entryPointVa;
+    const built = buildPrereqPatchOptions(bytes, sections, fnVa, fn?.size ?? 96, entryPointVa, netStr, netCall?.gateBranch);
+    reqs.push({
+      id: 'network_endpoint',
+      label: 'Network Endpoint / Socket Readiness Check',
+      kind: 'api_gate',
+      categoryLabel: 'Network / Remote API',
+      whatItDoes: netStr
+        ? `References remote endpoint/service "${netStr.value}"${netCall ? ` via ${netCall.imp.module}!${netCall.imp.name}` : ''} during startup.`
+        : `Initializes networking via ${netCall!.imp.module}!${netCall!.imp.name} @ 0x${netCall!.callVa.toString(16)}.`,
+      ruleSteps: [
+        netStr
+          ? `Endpoint string @ 0x${netStr.va.toString(16)}: "${netStr.value}".`
+          : `Network API call @ 0x${netCall!.callVa.toString(16)}: ${netCall!.imp.name}.`,
+        'Offline execution or server refusal can block online activation, telemetry handshake, or remote startup gates.',
+      ],
+      onPassSummary: 'Receives expected remote reply and continues.',
+      onFailSummary: 'Connection refused/timeout aborts or disables online-gated routines.',
+      gateVa: fnVa,
+      ...built,
+      functionName: fn?.name ?? 'entry',
+      ruleSummary: netStr ? `Remote endpoint "${netStr.value}"` : `Network init via ${netCall!.imp.name}`,
+      exampleValid: netStr ? netStr.value : 'Reachable remote host',
+      status: 'Enforced',
+      referencedApis: netCall ? [`${netCall.imp.module}!${netCall.imp.name}`] : undefined,
+      referencedStrings: netStr ? [netStr.value] : undefined,
+    });
+  }
+
+  // 8. Build Inter-Procedural Function-Start Readiness & Process-Lock Map
+  const readinessAudit = analyzeFunctionStartReadiness(bytes, sections, strings, functions, imports);
+  const readinessByFnVa = new Map<number, StartupFunctionReadiness>();
+  const readinessByFnName = new Map<string, StartupFunctionReadiness>();
+  for (const r of readinessAudit) {
+    readinessByFnVa.set(r.functionVa, r);
+    readinessByFnName.set(r.functionName, r);
+  }
+
+  // 8a. Generic Global-State Flag Gate Discovery (works EVEN WITHOUT "hasn't started" strings!)
+  const coveredStateVars = new Set<number>();
+  for (const r of reqs) {
+    if (r.dependencyTrace?.checkedVarVa) coveredStateVars.add(r.dependencyTrace.checkedVarVa);
+    if (r.stateVarVa) coveredStateVars.add(r.stateVarVa);
+  }
+  let genericStateCount = 0;
+  for (const fr of readinessAudit) {
+    if (genericStateCount >= 3) break;
+    if (fr.stateVarsRead.length === 0) continue;
+    for (const varVa of fr.stateVarsRead) {
+      if (coveredStateVars.has(varVa) || genericStateCount >= 3) continue;
+      // Only emit when another function actually writes this global state variable
+      const producer = readinessAudit.find(
+        (other) => other.functionVa !== fr.functionVa && other.stateVarsWritten.includes(varVa)
+      );
+      if (!producer) continue;
+      coveredStateVars.add(varVa);
+      const trace = tracePrerequisiteStateDependency(bytes, sections, strings, functions, varVa, imports);
+      const primaryWriter = trace?.writers.find((w) => w.isEnablingWrite) ?? trace?.writers[0];
+      const gateVa = primaryWriter?.enablerGateVa ?? producer.primaryGateVa ?? fr.functionVa;
+      const gateSize = primaryWriter?.enablerGateSize ?? producer.primaryGateSize ?? 2;
+      const gatePol = primaryWriter?.enablerGateJumpsToAccept
+        ? 'jumps_to_accept'
+        : producer.primaryGatePolarity ?? 'jumps_to_reject';
+      const patchOptions: PrerequisitePatchOption[] = [];
+      if (gateVa !== fr.functionVa) {
+        const gOff = vaToFileOffset(sections, gateVa);
+        patchOptions.push({
+          mode: gatePol === 'jumps_to_accept' ? 'force_gate_pass' : 'bypass_gate_nop',
+          label:
+            gatePol === 'jumps_to_accept'
+              ? 'Auto-Bypass Enabler Gate (Always JMP)'
+              : 'Auto-Bypass Enabler Gate (NOP)',
+          summary: `Bypasses controlling branch at 0x${gateVa.toString(16)} so producer ${producer.functionName} runs and initializes global state 0x${varVa.toString(16)}.`,
+          targetVa: gateVa,
+          fileOffset: gOff >= 0 ? gOff : 0,
+          byteCapacity: gateSize,
+        });
+      }
+      reqs.push({
+        id: `generic_state_gate_${varVa.toString(16)}`,
+        label: `Global State Gate (${fr.functionName} depends on ${producer.functionName})`,
+        kind: 'state_gate',
+        categoryLabel: 'State / Init Gate',
+        whatItDoes: `${fr.functionName} @ 0x${fr.functionVa.toString(16)} reads/tests global state 0x${varVa.toString(16)}, which is initialized upstream by ${producer.functionName} @ 0x${producer.functionVa.toString(16)}.`,
+        ruleSteps: [
+          `Consumer ${fr.functionName} checks global variable 0x${varVa.toString(16)} before proceeding.`,
+          `Producer ${producer.functionName} writes 0x${varVa.toString(16)}${primaryWriter ? ` (${primaryWriter.instructionText} @ 0x${primaryWriter.writeVa.toString(16)})` : ''}.`,
+          producer.startConditionSummary,
+        ],
+        onPassSummary: `${producer.functionName} starts and initializes 0x${varVa.toString(16)}, allowing ${fr.functionName} to execute.`,
+        onFailSummary: `If ${producer.functionName} does not start, 0x${varVa.toString(16)} stays unset and ${fr.functionName} fails or stalls.`,
+        gateVa: fr.functionVa,
+        gateBranchVa: gateVa !== fr.functionVa ? gateVa : fr.primaryGateVa,
+        gateBranchSize: gateVa !== fr.functionVa ? gateSize : fr.primaryGateSize,
+        gatePolarity: gatePol,
+        functionName: fr.functionName,
+        parameterReg: 'mem',
+        ruleSummary: `${producer.functionName} must initialize 0x${varVa.toString(16)} before ${fr.functionName} runs`,
+        exampleValid: `${producer.functionName} executed`,
+        status: 'Enforced',
+        stageOrder: 1,
+        stateVarVa: varVa,
+        mayLockProcessIfSkipped: true,
+        lockRiskReason: `Skipping ${producer.functionName} leaves global state 0x${varVa.toString(16)} uninitialized, preventing ${fr.functionName} from running cleanly.`,
+        downstreamDependents: [fr.functionName],
+        downstreamImpact: `Directly gates ${fr.functionName} @ 0x${fr.functionVa.toString(16)} via global 0x${varVa.toString(16)}.`,
+        patchOptions,
+        dependencyTrace: trace ?? undefined,
+      });
+      genericStateCount++;
+    }
+  }
+
+  // 8b. Generic Conditional Execution Gates (ensures arbitrary PE/ELF binaries yield concrete, actionable gates!)
+  const coveredFnVas = new Set<number>(reqs.map((r) => r.gateVa));
+  let genericBranchCount = 0;
+  for (const fn of functions.slice(0, 64)) {
+    if (genericBranchCount >= 4) break;
+    if (coveredFnVas.has(fn.va) || fn.isLibrary || fn.size < 16) continue;
+    const fOff = vaToFileOffset(sections, fn.va);
+    if (fOff < 0 || fOff >= bytes.length) continue;
+    const scanLen = Math.min(bytes.length - fOff, Math.min(fn.size, 512));
+    const dvLocal = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let firstCmpText = '';
+    let gateBranch: { va: number; size: number; jumpsToAccept: boolean; insn: string } | null = null;
+    const localStrings: string[] = [];
+    for (let i = 0; i + 2 <= scanLen; i++) {
+      const b0 = bytes[fOff + i];
+      const b1 = bytes[fOff + i + 1];
+      const b2 = i + 2 < scanLen ? bytes[fOff + i + 2] : 0;
+      if ((b0 === 0x48 || b0 === 0x4c) && b1 === 0x8d && (b2 & 0xc7) === 0x05 && i + 7 <= scanLen) {
+        const sVa = fn.va + i + 7 + dvLocal.getInt32(fOff + i + 3, true);
+        const sHit = strings.find((s) => s.va === sVa);
+        if (sHit && localStrings.length < 3) localStrings.push(sHit.value);
+      }
+      if (b0 === 0x85 || b0 === 0x39 || b0 === 0x3b || b0 === 0x83 || b0 === 0x80 || b0 === 0x3d) {
+        firstCmpText = b0 === 0x85 ? 'test reg, reg' : 'cmp operand, value';
+      }
+      if (!gateBranch && b0 >= 0x70 && b0 <= 0x7f) {
+        const decoded = decodeConditionalBranchAtVa(bytes, sections, fn.va + i);
+        if (decoded && decoded.targetVa > fn.va + i) {
+          gateBranch = {
+            va: fn.va + i,
+            size: 2,
+            jumpsToAccept: b0 === 0x74 || b0 === 0x7d || b0 === 0x7f,
+            insn: decoded.formatted,
+          };
+        }
+      } else if (!gateBranch && i + 6 <= scanLen && b0 === 0x0f && b1 >= 0x80 && b1 <= 0x8f) {
+        const decoded = decodeConditionalBranchAtVa(bytes, sections, fn.va + i);
+        if (decoded && decoded.targetVa > fn.va + i) {
+          gateBranch = {
+            va: fn.va + i,
+            size: 6,
+            jumpsToAccept: b1 === 0x84 || b1 === 0x8d || b1 === 0x8f,
+            insn: decoded.formatted,
+          };
+        }
+      }
+    }
+    if (!gateBranch) continue;
+    const fr = readinessByFnVa.get(fn.va);
+    const built = buildPrereqPatchOptions(
+      bytes,
+      sections,
+      fn.va,
+      fn.size,
+      entryPointVa,
+      undefined,
+      { va: gateBranch.va, size: gateBranch.size, jumpsToAccept: gateBranch.jumpsToAccept }
+    );
+    reqs.push({
+      id: `generic_gate_${fn.va.toString(16)}`,
+      label: `Conditional Execution Gate in ${fn.name}`,
+      kind: 'generic_gate',
+      categoryLabel: 'Conditional Control Gate',
+      whatItDoes: `Evaluates a conditional branch (${gateBranch.insn}) inside ${fn.name} @ 0x${fn.va.toString(16)}${localStrings.length > 0 ? ` near "${localStrings[0]}"` : ''} that controls whether execution proceeds or aborts.`,
+      ruleSteps: [
+        `Guard instruction @ 0x${gateBranch.va.toString(16)}: ${gateBranch.insn}${firstCmpText ? ` (preceded by ${firstCmpText})` : ''}.`,
+        fr?.startConditionSummary ?? `Function ${fn.name} @ 0x${fn.va.toString(16)} (${fn.size} bytes).`,
+        ...(localStrings.length > 0 ? [`Referenced string: "${localStrings[0]}".`] : []),
+      ],
+      onPassSummary: 'Continues down the main execution path inside ' + fn.name + '.',
+      onFailSummary: 'Takes alternate/error branch or returns early from ' + fn.name + '.',
+      gateVa: fn.va,
+      ...built,
+      functionName: fn.name,
+      ruleSummary: `Branch ${gateBranch.insn} @ 0x${gateBranch.va.toString(16)} gates execution in ${fn.name}`,
+      exampleValid: `Inspect branch @ 0x${gateBranch.va.toString(16)}`,
+      status: 'Enforced',
+      stageOrder: 2,
+      referencedStrings: localStrings.length > 0 ? localStrings : undefined,
+    });
+    coveredFnVas.add(fn.va);
+    genericBranchCount++;
+  }
+
+  // 9. Side-effect, Process-Lock Risk, Stage Ordering & Technical Evidence Enrichment Pass
   for (const req of reqs) {
     if (req.stageOrder === undefined) {
-      if (req.kind === 'state_gate' || req.kind === 'process_lock') req.stageOrder = 1;
-      else if (req.kind === 'login_name' || req.kind === 'login_date' || req.kind === 'input_length')
+      if (req.kind === 'state_gate' || req.kind === 'process_lock' || req.kind === 'mutex_lock')
         req.stageOrder = 1;
-      else if (req.kind === 'hash_checksum' || req.kind === 'license_key') req.stageOrder = 2;
+      else if (
+        req.kind === 'login_name' ||
+        req.kind === 'login_date' ||
+        req.kind === 'input_length' ||
+        req.kind === 'integrity_check'
+      )
+        req.stageOrder = 1;
+      else if (req.kind === 'hash_checksum' || req.kind === 'license_key' || req.kind === 'generic_gate')
+        req.stageOrder = 2;
       else req.stageOrder = 3;
     }
+
     const fn = functions.find(
       (f) => f.name === req.functionName || (req.gateVa >= f.va && req.gateVa < f.va + Math.max(f.size, 64))
     );
+    const fr = fn ? readinessByFnVa.get(fn.va) : readinessByFnName.get(req.functionName);
+
+    // Decode exact branch instruction, pass/fail target VAs, and raw bytes for transparent evidence
+    if (req.gateBranchVa !== undefined) {
+      const dec = decodeConditionalBranchAtVa(bytes, sections, req.gateBranchVa);
+      if (dec) {
+        req.decodedConditionInsn = `0x${req.gateBranchVa.toString(16)}: ${dec.formatted}  [${dec.bytesHex}]`;
+        if (req.gatePolarity === 'jumps_to_accept') {
+          req.branchPassVa = dec.targetVa;
+          req.branchFailVa = dec.fallthroughVa;
+        } else {
+          req.branchPassVa = dec.fallthroughVa;
+          req.branchFailVa = dec.targetVa;
+        }
+      }
+    }
+
+    if (fr) {
+      if (!req.callers || req.callers.length === 0) {
+        req.callers = fr.callers.map((c) => `${c.name} @ 0x${c.va.toString(16)}`);
+      }
+      if (fr.downstreamDependents.length > 0 && (!req.downstreamDependents || req.downstreamDependents.length === 0)) {
+        req.downstreamDependents = fr.downstreamDependents.map(
+          (d) => `${d.functionName} @ 0x${d.functionVa.toString(16)} (flag 0x${d.stateVarVa.toString(16)})`
+        );
+      }
+      if (!req.downstreamImpact && fr.ifNotStartedImpact) {
+        req.downstreamImpact = fr.ifNotStartedImpact;
+      }
+    }
+
     if (fn) {
       const risk = analyzeFunctionStartLockRisk(bytes, sections, imports, fn.va, fn.size);
       if (risk.mayLockProcessIfSkipped) {
@@ -1266,9 +1832,396 @@ function discoverStartupPrerequisites(
         req.patchOptions = req.patchOptions.filter((o) => o.mode !== 'force_fn_return_1');
       }
     }
+
+    // Populate concise, high-signal evidenceItems & honest provenance label
+    const ev: string[] = [];
+    if (req.decodedConditionInsn) ev.push(`Gate instruction: ${req.decodedConditionInsn}`);
+    if (req.branchPassVa !== undefined && req.branchFailVa !== undefined) {
+      ev.push(
+        `Control flow: PASS -> 0x${req.branchPassVa.toString(16)} | FAIL -> 0x${req.branchFailVa.toString(16)}`
+      );
+    }
+    if (req.callers && req.callers.length > 0) {
+      ev.push(`Called by: ${req.callers.slice(0, 3).join(', ')}`);
+    }
+    if (req.referencedApis && req.referencedApis.length > 0) {
+      ev.push(`OS APIs: ${req.referencedApis.slice(0, 3).join(', ')}`);
+    }
+    if (req.referencedStrings && req.referencedStrings.length > 0) {
+      ev.push(`Strings: ${req.referencedStrings.slice(0, 2).map((s) => `"${s}"`).join(', ')}`);
+    }
+    if (req.downstreamDependents && req.downstreamDependents.length > 0) {
+      ev.push(`Downstream dependents: ${req.downstreamDependents.slice(0, 3).join(', ')}`);
+    }
+    req.evidenceItems = ev;
+    req.proven = Boolean(req.decodedConditionInsn || req.hashAlgorithm || req.dependencyTrace?.checkedVarVa);
+    req.confidence = req.proven ? 0.92 : 0.72;
   }
 
   return reqs;
+}
+
+function decodeConditionalBranchAtVa(
+  bytes: Uint8Array,
+  sections: BinarySection[],
+  branchVa: number
+): {
+  mnemonic: string;
+  targetVa: number;
+  fallthroughVa: number;
+  size: number;
+  bytesHex: string;
+  formatted: string;
+} | null {
+  const off = vaToFileOffset(sections, branchVa);
+  if (off < 0 || off + 2 > bytes.length) return null;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const b0 = bytes[off];
+  const b1 = bytes[off + 1];
+  const hexOf = (len: number): string =>
+    Array.from(bytes.subarray(off, Math.min(bytes.length, off + len)))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join(' ');
+
+  if (b0 >= 0x70 && b0 <= 0x7f) {
+    const mn = JCC_NAMES[b0 - 0x70];
+    const rel8 = dv.getInt8(off + 1);
+    const fallthroughVa = branchVa + 2;
+    const targetVa = fallthroughVa + rel8;
+    return {
+      mnemonic: mn,
+      targetVa,
+      fallthroughVa,
+      size: 2,
+      bytesHex: hexOf(2),
+      formatted: `${mn} 0x${targetVa.toString(16)}`,
+    };
+  }
+  if (b0 === 0x0f && b1 >= 0x80 && b1 <= 0x8f && off + 6 <= bytes.length) {
+    const mn = JCC_NAMES[b1 - 0x80];
+    const rel32 = dv.getInt32(off + 2, true);
+    const fallthroughVa = branchVa + 6;
+    const targetVa = fallthroughVa + rel32;
+    return {
+      mnemonic: mn,
+      targetVa,
+      fallthroughVa,
+      size: 6,
+      bytesHex: hexOf(6),
+      formatted: `${mn} 0x${targetVa.toString(16)}`,
+    };
+  }
+  if (b0 === 0xeb) {
+    const rel8 = dv.getInt8(off + 1);
+    const fallthroughVa = branchVa + 2;
+    const targetVa = fallthroughVa + rel8;
+    return {
+      mnemonic: 'jmp',
+      targetVa,
+      fallthroughVa,
+      size: 2,
+      bytesHex: hexOf(2),
+      formatted: `jmp 0x${targetVa.toString(16)}`,
+    };
+  }
+  if (b0 === 0xe9 && off + 5 <= bytes.length) {
+    const rel32 = dv.getInt32(off + 1, true);
+    const fallthroughVa = branchVa + 5;
+    const targetVa = fallthroughVa + rel32;
+    return {
+      mnemonic: 'jmp',
+      targetVa,
+      fallthroughVa,
+      size: 5,
+      bytesHex: hexOf(5),
+      formatted: `jmp 0x${targetVa.toString(16)}`,
+    };
+  }
+  if (b0 === 0x90) {
+    return {
+      mnemonic: 'nop',
+      targetVa: branchVa + 2,
+      fallthroughVa: branchVa + 2,
+      size: 2,
+      bytesHex: hexOf(2),
+      formatted: 'nop (bypassed)',
+    };
+  }
+  return null;
+}
+
+/**
+ * Inter-procedural Function Start Readiness & Process-Lock Audit.
+ * Maps callers, caller gating branches, global state writes/reads, cross-referenced
+ * downstream dependents, and blocking sync/spin primitives across discovered functions
+ * so analysts immediately see WHY a function may fail to start and WHAT locks if it doesn't.
+ */
+export function analyzeFunctionStartReadiness(
+  bytes: Uint8Array,
+  sections: BinarySection[],
+  strings: ExtractedString[],
+  functions: BinaryFunction[],
+  imports: BinaryImport[] = []
+): StartupFunctionReadiness[] {
+  if (bytes.length === 0 || sections.length === 0 || functions.length === 0) return [];
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const capped = functions.slice(0, 128);
+  const fnByVa = new Map<number, BinaryFunction>();
+  for (const fn of capped) fnByVa.set(fn.va, fn);
+
+  const isDataVa = (va: number): boolean => {
+    const s = sections.find(
+      (sec) => va >= sec.virtualAddress && va < sec.virtualAddress + Math.max(sec.virtualSize, sec.rawSize)
+    );
+    return Boolean(s && !s.executable);
+  };
+
+  interface CallerEdge {
+    callerVa: number;
+    callerName: string;
+    callSiteVa: number;
+    gateVa?: number;
+    gateSize?: number;
+    gateInsn?: string;
+    gatePolarity?: 'jumps_to_reject' | 'jumps_to_accept';
+  }
+
+  const callersMap = new Map<number, CallerEdge[]>();
+  const writesByFn = new Map<number, Set<number>>();
+  const readsByFn = new Map<number, Set<number>>();
+  const internalGateByFn = new Map<
+    number,
+    { va: number; size: number; insn: string; polarity: 'jumps_to_reject' | 'jumps_to_accept' }
+  >();
+
+  for (const fn of capped) {
+    const off = vaToFileOffset(sections, fn.va);
+    if (off < 0 || off >= bytes.length) continue;
+    const scanLen = Math.min(bytes.length - off, Math.max(fn.size, 64), 2048);
+    const wSet = new Set<number>();
+    const rSet = new Set<number>();
+    let lastJcc:
+      | { va: number; size: number; targetVa: number; insn: string }
+      | null = null;
+
+    for (let i = 0; i < scanLen; i++) {
+      const va = fn.va + i;
+      const b0 = bytes[off + i];
+      const b1 = i + 1 < scanLen ? bytes[off + i + 1] : 0;
+      const b2 = i + 2 < scanLen ? bytes[off + i + 2] : 0;
+
+      // Track nearest preceding Jcc
+      if (i + 2 <= scanLen && b0 >= 0x70 && b0 <= 0x7f) {
+        const dec = decodeConditionalBranchAtVa(bytes, sections, va);
+        if (dec) lastJcc = { va, size: 2, targetVa: dec.targetVa, insn: dec.formatted };
+      } else if (i + 6 <= scanLen && b0 === 0x0f && b1 >= 0x80 && b1 <= 0x8f) {
+        const dec = decodeConditionalBranchAtVa(bytes, sections, va);
+        if (dec) lastJcc = { va, size: 6, targetVa: dec.targetVa, insn: dec.formatted };
+      }
+
+      // Direct CALL rel32 (E8) or tail JMP rel32 (E9)
+      if ((b0 === 0xe8 || b0 === 0xe9) && i + 5 <= scanLen) {
+        const target = va + 5 + dv.getInt32(off + i + 1, true);
+        if (target !== fn.va && fnByVa.has(target)) {
+          const edge: CallerEdge = {
+            callerVa: fn.va,
+            callerName: fn.name,
+            callSiteVa: va,
+          };
+          if (lastJcc && va - lastJcc.va <= 32) {
+            edge.gateVa = lastJcc.va;
+            edge.gateSize = lastJcc.size;
+            edge.gateInsn = lastJcc.insn;
+            // If branch jumps past the call site, it skips the call (jumps_to_reject)
+            edge.gatePolarity = lastJcc.targetVa > va ? 'jumps_to_reject' : 'jumps_to_accept';
+          }
+          const list = callersMap.get(target) ?? [];
+          if (!list.some((e) => e.callerVa === fn.va && e.callSiteVa === va)) {
+            list.push(edge);
+            callersMap.set(target, list);
+          }
+        }
+      }
+
+      // Global RIP-relative writes
+      let writeDst = 0;
+      if (i + 7 <= scanLen && b0 === 0xc6 && b1 === 0x05) {
+        writeDst = va + 7 + dv.getInt32(off + i + 2, true);
+      } else if (i + 10 <= scanLen && b0 === 0xc7 && b1 === 0x05) {
+        writeDst = va + 10 + dv.getInt32(off + i + 2, true);
+      } else if (i + 6 <= scanLen && (b0 === 0x88 || b0 === 0x89) && (b1 & 0xc7) === 0x05) {
+        writeDst = va + 6 + dv.getInt32(off + i + 2, true);
+      } else if (i + 7 <= scanLen && (b0 === 0x48 || b0 === 0x4c) && b1 === 0x89 && (b2 & 0xc7) === 0x05) {
+        writeDst = va + 7 + dv.getInt32(off + i + 3, true);
+      }
+      if (writeDst && isDataVa(writeDst)) {
+        wSet.add(writeDst);
+        if (!internalGateByFn.has(fn.va) && lastJcc && va - lastJcc.va <= 64) {
+          internalGateByFn.set(fn.va, {
+            va: lastJcc.va,
+            size: lastJcc.size,
+            insn: lastJcc.insn,
+            polarity: lastJcc.targetVa > va ? 'jumps_to_reject' : 'jumps_to_accept',
+          });
+        }
+      }
+
+      // Global RIP-relative reads / compares
+      let readDst = 0;
+      if (
+        i + 7 <= scanLen &&
+        ((b0 === 0x80 && b1 === 0x3d) || (b0 === 0x83 && b1 === 0x3d) || (b0 === 0xf6 && b1 === 0x05))
+      ) {
+        readDst = va + 7 + dv.getInt32(off + i + 2, true);
+      } else if (i + 10 <= scanLen && b0 === 0x81 && b1 === 0x3d) {
+        readDst = va + 10 + dv.getInt32(off + i + 2, true);
+      } else if (i + 6 <= scanLen && (b0 === 0x8a || b0 === 0x8b) && (b1 & 0xc7) === 0x05) {
+        readDst = va + 6 + dv.getInt32(off + i + 2, true);
+      } else if (i + 7 <= scanLen && (b0 === 0x48 || b0 === 0x4c) && b1 === 0x8b && (b2 & 0xc7) === 0x05) {
+        readDst = va + 7 + dv.getInt32(off + i + 3, true);
+      } else if (i + 7 <= scanLen && b0 === 0x0f && b1 === 0xb6 && (b2 & 0xc7) === 0x05) {
+        readDst = va + 7 + dv.getInt32(off + i + 3, true);
+      }
+      if (readDst && isDataVa(readDst) && !strings.some((s) => s.va === readDst)) {
+        rSet.add(readDst);
+      }
+    }
+
+    writesByFn.set(fn.va, wSet);
+    readsByFn.set(fn.va, rSet);
+  }
+
+  const results: Array<{ score: number; item: StartupFunctionReadiness }> = [];
+
+  for (const fn of capped) {
+    if (fn.isLibrary) continue;
+    const callers = callersMap.get(fn.va) ?? [];
+    const wSet = writesByFn.get(fn.va) ?? new Set<number>();
+    const rSet = readsByFn.get(fn.va) ?? new Set<number>();
+    const risk = analyzeFunctionStartLockRisk(bytes, sections, imports, fn.va, fn.size);
+    const internalGate = internalGateByFn.get(fn.va);
+
+    // Cross-reference every global state variable written by this function against downstream readers
+    const downstreamDependents: Array<{ functionVa: number; functionName: string; stateVarVa: number }> = [];
+    for (const varVa of wSet) {
+      for (const other of capped) {
+        if (other.va === fn.va) continue;
+        const otherReads = readsByFn.get(other.va);
+        if (otherReads && otherReads.has(varVa)) {
+          downstreamDependents.push({
+            functionVa: other.va,
+            functionName: other.name,
+            stateVarVa: varVa,
+          });
+        }
+      }
+    }
+
+    const gatedCaller = callers.find((c) => c.gateVa !== undefined);
+    const primaryGate = gatedCaller
+      ? {
+          va: gatedCaller.gateVa!,
+          size: gatedCaller.gateSize ?? 2,
+          insn: gatedCaller.gateInsn ?? 'jcc',
+          polarity: gatedCaller.gatePolarity ?? ('jumps_to_reject' as const),
+          where: `caller ${gatedCaller.callerName}`,
+        }
+      : internalGate
+        ? {
+            va: internalGate.va,
+            size: internalGate.size,
+            insn: internalGate.insn,
+            polarity: internalGate.polarity,
+            where: `internal body of ${fn.name}`,
+          }
+        : undefined;
+
+    const mayLockProcess =
+      risk.mayLockProcessIfSkipped ||
+      downstreamDependents.length > 0 ||
+      risk.hasBlockingWaitOrSpinLoop;
+
+    const startConditionSummary = gatedCaller
+      ? `Gated in caller ${gatedCaller.callerName} by \`${gatedCaller.gateInsn}\` @ 0x${gatedCaller.gateVa!.toString(16)} before call @ 0x${gatedCaller.callSiteVa.toString(16)}.`
+      : internalGate
+        ? `Starts when called, but internal branch \`${internalGate.insn}\` @ 0x${internalGate.va.toString(16)} guards its state initialization.`
+        : callers.length > 0
+          ? `Called directly by ${callers.map((c) => c.callerName).slice(0, 2).join(', ')} (no immediate skip branch within 32 bytes).`
+          : fn.origin === 'entry'
+            ? 'Image entry point — executes first after OS loader / unpacker.'
+            : 'No direct static callers found (invoked via callback, vtable, thread start, or indirect pointer).';
+
+    let ifNotStartedImpact = '';
+    if (downstreamDependents.length > 0) {
+      const depList = downstreamDependents
+        .slice(0, 3)
+        .map((d) => `${d.functionName} @ 0x${d.functionVa.toString(16)} (flag 0x${d.stateVarVa.toString(16)})`)
+        .join(', ');
+      ifNotStartedImpact = `Downstream ${depList} reads uninitialized state (0) and fails/stalls if ${fn.name} never starts.`;
+    } else if (risk.hasBlockingWaitOrSpinLoop && risk.spinWaitFlagVa !== undefined) {
+      ifNotStartedImpact = `Spins waiting on 0x${risk.spinWaitFlagVa.toString(16)} — locks process if upstream producer fails to start.`;
+    } else if (risk.blockingPrimitives.length > 0) {
+      ifNotStartedImpact = `Touches sync/thread primitive ${risk.blockingPrimitives.slice(0, 2).join(', ')}; skipping or forcing early return can deadlock waiting threads.`;
+    } else if (wSet.size > 0) {
+      const vars = Array.from(wSet)
+        .slice(0, 2)
+        .map((v) => `0x${v.toString(16)}`)
+        .join(', ');
+      ifNotStartedImpact = `Initializes global state ${vars}; skipping leaves global state unset for later stages.`;
+    } else if (rSet.size > 0) {
+      const vars = Array.from(rSet)
+        .slice(0, 2)
+        .map((v) => `0x${v.toString(16)}`)
+        .join(', ');
+      ifNotStartedImpact = `Reads global state ${vars}; will fail/abort if upstream initializer has not run yet.`;
+    } else {
+      ifNotStartedImpact = 'Local check/helper with no detected global state writes or blocking lock primitives.';
+    }
+
+    const recommendedAction = primaryGate
+      ? `Bypass ${primaryGate.where} branch at 0x${primaryGate.va.toString(16)} (${primaryGate.insn}) so ${fn.name} runs cleanly${mayLockProcess ? ' (do NOT apply Force Return 1)' : ''}.`
+      : mayLockProcess
+        ? `Keep ${fn.name} executing (avoid Force Return 1); use Trace Start to inspect indirect callers.`
+        : `Safe to inspect or patch locally at 0x${fn.va.toString(16)}.`;
+
+    // Score functions so the highest-value lock-risk / gated / state-coupled functions come first
+    let score = 0;
+    if (downstreamDependents.length > 0) score += 50 + downstreamDependents.length * 15;
+    if (risk.hasBlockingWaitOrSpinLoop) score += 45;
+    if (risk.blockingPrimitives.length > 0) score += 35;
+    if (gatedCaller) score += 30;
+    if (internalGate) score += 25;
+    if (wSet.size > 0) score += 15;
+    if (rSet.size > 0) score += 12;
+    if (fn.origin === 'entry') score += 10;
+
+    if (score > 0 || results.length < 8) {
+      results.push({
+        score,
+        item: {
+          functionVa: fn.va,
+          functionName: fn.name,
+          callers: callers.slice(0, 4).map((c) => ({ va: c.callerVa, name: c.callerName })),
+          callerGateCount: callers.filter((c) => c.gateVa !== undefined).length + (internalGate ? 1 : 0),
+          primaryGateVa: primaryGate?.va,
+          primaryGateSize: primaryGate?.size,
+          primaryGateInsn: primaryGate?.insn,
+          primaryGatePolarity: primaryGate?.polarity,
+          stateVarsRead: Array.from(rSet).slice(0, 6),
+          stateVarsWritten: Array.from(wSet).slice(0, 6),
+          downstreamDependents: downstreamDependents.slice(0, 6),
+          blockingPrimitives: risk.blockingPrimitives.slice(0, 4),
+          mayLockProcess,
+          startConditionSummary,
+          ifNotStartedImpact,
+          recommendedAction,
+        },
+      });
+    }
+  }
+
+  results.sort((a, b) => b.score - a.score || a.item.functionVa - b.item.functionVa);
+  return results.slice(0, 24).map((r) => r.item);
 }
 
 /**
@@ -2618,6 +3571,13 @@ export function parseBinaryBuffer(
     entryPointVa,
     imports
   );
+  const functionReadiness = analyzeFunctionStartReadiness(
+    bytes,
+    sections,
+    strings,
+    functions,
+    imports
+  );
 
   return {
     bytes,
@@ -2640,6 +3600,7 @@ export function parseBinaryBuffer(
       strings,
       packer,
       prerequisites,
+      functionReadiness,
     },
   };
 }

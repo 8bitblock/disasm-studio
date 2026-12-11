@@ -219,6 +219,44 @@ static void testAntiTamperManifestAndChecksumRepair() {
     CHECK(mZero.memoryWriteSpans.size() == 2);
     CHECK(mZero.virtualRules.size() == 1);
 
+    // 2b. Default zero-debugger JSON manifest (ram_live_untouched_disk or omitted strategy):
+    // uses non-debugger live RAM mode by default while preserving compiled virtualRules for --dr opt-in.
+    const char* jsonZeroDebugDefault = R"({
+        "schema": "disasmstudio.patch-launcher/v2",
+        "targetFileName": "crackme.exe",
+        "targetIs64": true,
+        "patchStrategy": "ram_live_untouched_disk",
+        "patches": [
+            { "rva": "0x1106", "origHex": "7407", "patchedHex": "9090", "isExecutableCode": true },
+            { "rva": "0x2100", "origHex": "48617368", "patchedHex": "4F4F4F4F", "isExecutableCode": false }
+        ]
+    })";
+    PatchLauncherManifest mZero;
+    CHECK(ParseJsonPatchLauncherManifest(jsonZeroDebugDefault, mZero, &err));
+    CHECK(mZero.useMemoryWriteFallback);
+    CHECK(mZero.memoryWriteSpans.size() == 2);
+    CHECK(mZero.virtualRules.size() == 1);
+
+    // 2c. Self-integrity flag parsing & --post-init / --pre-entry CLI flags in batch launcher
+    const char* jsonSelfIntegrity = R"({
+        "schema": "disasmstudio.patch-launcher/v2",
+        "targetFileName": "signed_app.exe",
+        "targetIs64": true,
+        "patchStrategy": "ram_live_untouched_disk",
+        "hasSelfIntegrityCheck": true,
+        "settleDelayMs": 600,
+        "patches": [
+            { "rva": "0x1106", "origHex": "7407", "patchedHex": "9090", "isExecutableCode": true }
+        ]
+    })";
+    PatchLauncherManifest mSelf;
+    CHECK(ParseJsonPatchLauncherManifest(jsonSelfIntegrity, mSelf, &err));
+    CHECK(mSelf.hasSelfIntegrityCheck);
+    CHECK(mSelf.settleDelayMs == 600u);
+    const std::string batch = BuildPatchLauncherBatchScript("signed_app.exe", "signed_app.dspatch", mSelf);
+    CHECK(batch.find("--post-init") != std::string::npos);
+    CHECK(batch.find("--pre-entry") != std::string::npos);
+
     // 3. PE CheckSum & FORCE_INTEGRITY repair on patched PE bytes
     auto pe = buildTwoStageStateGatePe64();
     uint32_t oldCsum = ComputePeFileCheckSum(pe);
@@ -307,6 +345,37 @@ static void testBackwardStateGateTracer() {
     CHECK(fnStartTrace.targetFunctionName == "init_username_hasher_stage");
     CHECK(!fnStartTrace.lockImpactSummary.empty());
     CHECK(!fnStartTrace.writers.empty());
+
+    // Inter-procedural Function Start Readiness & Process-Lock Audit
+    CHECK(!report.functionReadiness.empty());
+    bool foundInitReadiness = false;
+    for (const auto& fr : report.functionReadiness) {
+        if (fr.functionName == "init_username_hasher_stage") {
+            foundInitReadiness = true;
+            CHECK(fr.mayLockProcess);
+            CHECK(!fr.stateVarsWritten.empty());
+            CHECK(!fr.downstreamDependents.empty());
+            if (!fr.downstreamDependents.empty()) {
+                CHECK(fr.downstreamDependents[0].functionName == "submit_hash_stage_check");
+            }
+            break;
+        }
+    }
+    CHECK(foundInitReadiness);
+
+    // Broadened generic global state-flag gate discovery WITHOUT any "hasn't started" strings
+    std::vector<StartupStringRef> emptyStrs;
+    auto genericReport = AnalyzeStartupRequirements(bin, nullptr, cleanPacker, pe, funcs, emptyStrs);
+    bool foundGenericStateGate = false;
+    for (const auto& req : genericReport.requirements) {
+        if (req.kind == StartupReqKind::StateGate) {
+            foundGenericStateGate = true;
+            CHECK(!req.decodedConditionInsn.empty());
+            CHECK(req.hasBranchTargets);
+            break;
+        }
+    }
+    CHECK(foundGenericStateGate);
 }
 
 static void testPersistentAnalysisCacheRoundTrip() {

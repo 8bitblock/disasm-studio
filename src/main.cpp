@@ -376,6 +376,8 @@ static std::string DescribeChildExitCode(uint32_t childPid) {
 struct PatchLauncherCliOptions {
     bool forceDrMode = false;
     bool forceRamMode = false;
+    bool forcePreEntry = false;
+    bool forcePostInit = false;
     bool skipProcCheck = false;
     bool verifyOnly = false;
     bool dryRunOnly = false;
@@ -1167,6 +1169,22 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             return 1;
         }
         uint32_t effectiveSettleMs = settleDelayMs;
+        bool allowPreEntryPatch =
+            cliOpts.forcePreEntry ||
+            (!cliOpts.forcePostInit &&
+             !manifest.hasSelfIntegrityCheck &&
+             !manifest.isUnpackedTarget &&
+             effectiveSettleMs == 0);
+        if (!allowPreEntryPatch && effectiveSettleMs == 0 &&
+            (manifest.hasSelfIntegrityCheck || manifest.isUnpackedTarget || cliOpts.forcePostInit)) {
+            effectiveSettleMs = 600;
+        }
+        audit.write("INFO", "RAM_TIMING_POLICY",
+                    "allowPreEntry=" + std::string(allowPreEntryPatch ? "1" : "0") +
+                    " hasSelfIntegrityCheck=" + (manifest.hasSelfIntegrityCheck ? "1" : "0") +
+                    " isUnpackedTarget=" + (manifest.isUnpackedTarget ? "1" : "0") +
+                    " effectiveSettleMs=" + std::to_string(effectiveSettleMs));
+
         for (int attempt = 0; attempt < 2; ++attempt) {
             uint32_t childPid = 0;
             SuspendedThreadGuard suspGuard;
@@ -1176,12 +1194,11 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             }
 
             // Phase A — Zero-Race Pre-Entry Patching (CREATE_SUSPENDED, 0 debugger attached):
-            // For non-packed executables, all original bytes are already mapped in memory before
-            // instruction #1 executes. Patching here guarantees startup functions never miss a
-            // gate patch and zero live threads can collide with multi-byte writes.
+            // Only used when no self-integrity check or packer unpack verification is expected
+            // to hash `.text` during startup (or when explicitly forced via `--pre-entry`).
             const uint64_t preEntryBase =
                 querySuspendedProcessImageBase(suspGuard.hProcess, manifest.targetIs64);
-            if (preEntryBase != 0 && effectiveSettleMs == 0) {
+            if (allowPreEntryPatch && preEntryBase != 0 && effectiveSettleMs == 0) {
                 ds::ProcessMemorySession preSession;
                 ds::ProcessMemoryOpenOptions preOpen;
                 preOpen.requestWrite = true;
@@ -1218,20 +1235,27 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                         std::vector<uint8_t> rebasedPatched;
                         for (const auto& sp : manifest.memoryWriteSpans) {
                             std::vector<uint8_t> cur(sp.origBytes.size(), 0);
-                            if (preSession.read(preId, preEntryBase + sp.rva, cur.data(), cur.size()) == cur.size()) {
-                                const auto st = ds::MatchAndRebasePatchSpanForLiveBase(
-                                    sp, cur, manifest.targetIs64,
-                                    manifest.sourceImageBase, manifest.sourceSizeOfImage,
-                                    preEntryBase, rebasedPatched);
-                                if (st == ds::PatchSpanLiveMatchStatus::AlreadyPatched) {
-                                    ++skippedPre;
-                                    continue;
-                                }
-                                if (st == ds::PatchSpanLiveMatchStatus::Mismatch) {
-                                    rebasedPatched = sp.patchedBytes;
-                                }
-                            } else {
-                                rebasedPatched = sp.patchedBytes;
+                            if (preSession.read(preId, preEntryBase + sp.rva, cur.data(), cur.size()) != cur.size()) {
+                                preWriteOk = false;
+                                audit.write("WARN", "PRE_ENTRY_VERIFY_READ_FAIL",
+                                            "Pre-entry verify read failed at rva=" + FormatHexU64(sp.rva) +
+                                            "; refusing blind write and falling back to post-init poll");
+                                break;
+                            }
+                            const auto st = ds::MatchAndRebasePatchSpanForLiveBase(
+                                sp, cur, manifest.targetIs64,
+                                manifest.sourceImageBase, manifest.sourceSizeOfImage,
+                                preEntryBase, rebasedPatched);
+                            if (st == ds::PatchSpanLiveMatchStatus::AlreadyPatched) {
+                                ++skippedPre;
+                                continue;
+                            }
+                            if (st == ds::PatchSpanLiveMatchStatus::Mismatch) {
+                                preWriteOk = false;
+                                audit.write("WARN", "PRE_ENTRY_VERIFY_MISMATCH",
+                                            "Pre-entry bytes changed/mismatched at rva=" + FormatHexU64(sp.rva) +
+                                            "; refusing blind overwrite and falling back to post-init poll");
+                                break;
                             }
                             const auto res = preSession.write(
                                 preId, preEntryBase + sp.rva,
@@ -1247,10 +1271,30 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                         }
                         preSession.close();
                         if (preWriteOk) {
-                            // Resume target and close ALL handles immediately so zero handles
-                            // or host processes remain visible to the running target.
+                            // Resume target and observe briefly without attaching any debugger:
+                            // if an undetected startup self-CRC check aborts immediately with a
+                            // non-zero exit code, retry cleanly in post-init settle mode.
                             suspGuard.resumeNow();
+                            bool earlyNonZeroCrash = false;
+                            DWORD earlyExitCode = 0;
+                            if (attempt == 0 && !cliOpts.forcePreEntry && suspGuard.hProcess) {
+                                if (::WaitForSingleObject(suspGuard.hProcess, 450) == WAIT_OBJECT_0 &&
+                                    ::GetExitCodeProcess(suspGuard.hProcess, &earlyExitCode) &&
+                                    earlyExitCode != 0 && earlyExitCode != STILL_ACTIVE) {
+                                    earlyNonZeroCrash = true;
+                                }
+                            }
                             suspGuard.closeHandles();
+                            if (earlyNonZeroCrash) {
+                                audit.write("WARN", "PRE_ENTRY_EARLY_EXIT_RETRY_POST_INIT",
+                                            "Child pid=" + std::to_string(childPid) +
+                                            " exited within 450ms after pre-entry patch (exitCode=" +
+                                            std::to_string(earlyExitCode) +
+                                            ", likely startup self-integrity check); retrying with post-init settle=600ms");
+                                allowPreEntryPatch = false;
+                                effectiveSettleMs = 600;
+                                continue;
+                            }
                             audit.write("INFO", "RAM_PRE_ENTRY_COMPLETE",
                                         "Applied " + std::to_string(appliedPre) +
                                         " pre-entry zero-debugger span(s) (skipped=" +
@@ -1265,10 +1309,25 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                 }
             }
 
-            // Phase B — Packed / Runtime-Unpacking PE:
-            // Immediately resume the primary thread so the packer stub unpacks normally at full speed.
+            // Phase B — Post-Init / Packed Runtime-Unpacking PE:
+            // Immediately resume the primary thread so startup self-CRC / packer verification
+            // runs on 100% pristine bytes before we apply any live RAM patches.
+            HANDLE hChildWait = nullptr;
+            if ((manifest.hasSelfIntegrityCheck || cliOpts.forcePostInit) && suspGuard.hProcess) {
+                (void)::DuplicateHandle(::GetCurrentProcess(), suspGuard.hProcess,
+                                        ::GetCurrentProcess(), &hChildWait,
+                                        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0);
+            }
             suspGuard.resumeNow();
             suspGuard.closeHandles();
+            if (hChildWait) {
+                // For GUI apps with self-integrity checks, wait briefly for startup init/idle
+                // (WaitForInputIdle returns immediately with WAIT_FAILED on console apps).
+                const DWORD idleWait = (std::min)(effectiveSettleMs, DWORD{1500});
+                if (idleWait > 0) (void)::WaitForInputIdle(hChildWait, idleWait);
+                ::CloseHandle(hChildWait);
+                hChildWait = nullptr;
+            }
 
             ds::ProcessMemorySession session;
             ds::ProcessMemoryOpenOptions openOpts;
@@ -1423,20 +1482,34 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                     for (const auto& sp : manifest.memoryWriteSpans) {
                         std::vector<uint8_t> cur(sp.origBytes.size(), 0);
                         const size_t got = writeSession.read(id, moduleBase + sp.rva, cur.data(), cur.size());
-                        if (got == cur.size()) {
-                            const auto liveStatus = ds::MatchAndRebasePatchSpanForLiveBase(
-                                sp, cur, manifest.targetIs64,
-                                manifest.sourceImageBase, manifest.sourceSizeOfImage,
-                                moduleBase, rebasedPatched);
-                            if (liveStatus == ds::PatchSpanLiveMatchStatus::AlreadyPatched) {
-                                ++alreadyPatchedCount;
-                                continue;
-                            }
-                            if (liveStatus == ds::PatchSpanLiveMatchStatus::Mismatch) {
-                                rebasedPatched = sp.patchedBytes;
-                            }
-                        } else {
-                            rebasedPatched = sp.patchedBytes;
+                        if (got != cur.size()) {
+                            freezeGuard.resumeAll();
+                            writeSession.close();
+                            audit.write("ERROR", "RAM_SPAN_VERIFY_READ_FAIL",
+                                        "Refusing unverified write: read failed at rva=" + FormatHexU64(sp.rva));
+                            ::MessageBoxW(nullptr,
+                                          L"Aborted runtime RAM patch because live bytes could not be verified before writing.",
+                                          L"Patch Launcher", MB_OK | MB_ICONERROR);
+                            return 1;
+                        }
+                        const auto liveStatus = ds::MatchAndRebasePatchSpanForLiveBase(
+                            sp, cur, manifest.targetIs64,
+                            manifest.sourceImageBase, manifest.sourceSizeOfImage,
+                            moduleBase, rebasedPatched);
+                        if (liveStatus == ds::PatchSpanLiveMatchStatus::AlreadyPatched) {
+                            ++alreadyPatchedCount;
+                            continue;
+                        }
+                        if (liveStatus == ds::PatchSpanLiveMatchStatus::Mismatch) {
+                            freezeGuard.resumeAll();
+                            writeSession.close();
+                            audit.write("ERROR", "RAM_SPAN_VERIFY_MISMATCH",
+                                        "Refusing blind overwrite: live bytes mismatched expected origBytes at rva=" +
+                                        FormatHexU64(sp.rva) + " (prevents code corruption)");
+                            ::MessageBoxW(nullptr,
+                                          L"Aborted runtime RAM patch because target bytes at the patch RVA did not match expected original instructions.",
+                                          L"Patch Launcher", MB_OK | MB_ICONERROR);
+                            return 1;
                         }
                         const auto res = writeSession.write(id, moduleBase + sp.rva,
                                                             rebasedPatched.data(), rebasedPatched.size(),
@@ -1851,6 +1924,14 @@ static int RunApplication(HINSTANCE hInstance) {
                         }
                         if (std::wcscmp(argv[j], L"--list") == 0) {
                             manifestCliOpts.listOnly = true;
+                            continue;
+                        }
+                        if (std::wcscmp(argv[j], L"--pre-entry") == 0) {
+                            manifestCliOpts.forcePreEntry = true;
+                            continue;
+                        }
+                        if (std::wcscmp(argv[j], L"--post-init") == 0) {
+                            manifestCliOpts.forcePostInit = true;
                             continue;
                         }
                         if (std::wcscmp(argv[j], L"--in-place") == 0) {

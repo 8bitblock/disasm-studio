@@ -82,6 +82,7 @@ const PREREQ_STATUS_LABELS: Record<StartupPrerequisite['status'], string> = {
 type PrereqCategoryFilter =
   | 'all'
   | 'state_gate'
+  | 'os_api'
   | 'length_format'
   | 'hash'
   | 'file_clock'
@@ -159,6 +160,181 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                     Packed Container Detected: {meta.packer.family} ({Math.round(meta.packer.confidence * 100)}% confidence)
                   </span>
                 </div>
+
+        {/* Inter-Procedural Function Start Readiness & Process-Lock Audit */}
+        {functionReadinessList.length > 0 && (
+          <div className="space-y-3 rounded border border-[var(--ds-border)] bg-[var(--ds-panel)] p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-[var(--ds-text)]">
+                  <GitBranch className="h-4 w-4 shrink-0 text-[var(--ds-accent)]" />
+                  <span>Function Start Readiness &amp; Process-Lock Audit</span>
+                  <span className="font-mono text-xs font-normal text-[var(--ds-muted)] tabular-nums">
+                    · {functionReadinessList.length} functions audited
+                    {lockRiskFnCount > 0 ? ` · ${lockRiskFnCount} lock-critical` : ''}
+                  </span>
+                </div>
+                <p className="max-w-3xl text-xs text-[var(--ds-muted)]">
+                  Shows which upstream gate controls whether each function starts, which global state flags it initializes or reads, and which downstream stages or wait loops lock the process if it never runs.
+                </p>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded border border-[var(--ds-border)] bg-[var(--ds-code)]">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--ds-border)] bg-[var(--ds-header)] text-[11px] font-medium text-[var(--ds-muted)]">
+                    <th className="px-3 py-2">Function &amp; Callers</th>
+                    <th className="px-3 py-2">Start Condition &amp; Controlling Gate</th>
+                    <th className="px-3 py-2">State Flags &amp; Lock Impact If Not Started</th>
+                    <th className="px-3 py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--ds-border)]/50">
+                  {functionReadinessList.slice(0, 12).map((fr) => (
+                    <tr key={fr.functionVa} className="align-top hover:bg-[var(--ds-panel)]/70">
+                      <td className="px-3 py-2.5">
+                        <div className="flex flex-wrap items-center gap-1.5 font-mono tabular-nums">
+                          <button
+                            type="button"
+                            onClick={() => onJumpToVa(fr.functionVa)}
+                            className="font-semibold text-[var(--ds-call)] hover:underline"
+                          >
+                            {fr.functionName}
+                          </button>
+                          <span className="text-[11px] text-[var(--ds-muted)]">
+                            0x{fr.functionVa.toString(16)}
+                          </span>
+                          {fr.mayLockProcess && (
+                            <span className="font-mono text-[10px] font-semibold text-[var(--ds-bad)]">
+                              LOCK RISK
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 font-mono text-[11px] text-[var(--ds-muted)]">
+                          {fr.callers.length > 0
+                            ? `Callers: ${fr.callers.slice(0, 3).map((c) => c.name).join(', ')}${fr.callers.length > 3 ? ` (+${fr.callers.length - 3})` : ''}`
+                            : 'No direct static callers (entry / indirect / callback)'}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-2.5">
+                        <div className="text-[var(--ds-text)]">{fr.startConditionSummary}</div>
+                        {fr.primaryGateVa !== undefined && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                            <button
+                              type="button"
+                              onClick={() => onJumpToVa(fr.primaryGateVa!)}
+                              className="text-[var(--ds-accent)] hover:underline"
+                            >
+                              Gate 0x{fr.primaryGateVa.toString(16)}
+                            </button>
+                            {fr.primaryGateInsn && (
+                              <span className="text-[var(--ds-muted)]">{fr.primaryGateInsn}</span>
+                            )}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="px-3 py-2.5">
+                        <div
+                          className={
+                            fr.mayLockProcess ? 'text-[var(--ds-warn)]' : 'text-[var(--ds-muted)]'
+                          }
+                        >
+                          {fr.ifNotStartedImpact}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
+                          {fr.stateVarsWritten.length > 0 && (
+                            <span>
+                              Writes:{' '}
+                              {fr.stateVarsWritten
+                                .slice(0, 3)
+                                .map((va) => `0x${va.toString(16)}`)
+                                .join(', ')}
+                            </span>
+                          )}
+                          {fr.stateVarsRead.length > 0 && (
+                            <span>
+                              Reads:{' '}
+                              {fr.stateVarsRead
+                                .slice(0, 3)
+                                .map((va) => `0x${va.toString(16)}`)
+                                .join(', ')}
+                            </span>
+                          )}
+                          {fr.downstreamDependents.length > 0 && (
+                            <span className="text-[var(--ds-text)]">
+                              Dependents:{' '}
+                              {fr.downstreamDependents
+                                .slice(0, 3)
+                                .map((d) => d.functionName)
+                                .join(', ')}
+                            </span>
+                          )}
+                          {fr.blockingPrimitives.length > 0 && (
+                            <span className="text-[var(--ds-bad)]">
+                              Sync/Wait: {fr.blockingPrimitives.slice(0, 3).join(', ')}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-2.5 text-right">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onJumpToVa(fr.functionVa)}
+                            className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                          >
+                            Jump
+                          </button>
+                          {onTraceStateDependency && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTraceQuery(fr.functionName);
+                                void executeBackwardTrace(fr.functionName);
+                              }}
+                              className="rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2 py-1 text-[11px] font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                            >
+                              Trace Start
+                            </button>
+                          )}
+                          {fr.primaryGateVa !== undefined && onBypassEnablerGate && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleBypassWriterGate({
+                                  writeVa: fr.functionVa,
+                                  functionVa: fr.functionVa,
+                                  functionName: fr.functionName,
+                                  instructionText: fr.primaryGateInsn ?? 'conditional gate',
+                                  valueWritten: 'enable function start',
+                                  isEnablingWrite: true,
+                                  enablerGateVa: fr.primaryGateVa,
+                                  enablerGateSize: fr.primaryGateSize,
+                                  enablerGateInsn: fr.primaryGateInsn,
+                                  enablerPolarity: fr.primaryGatePolarity,
+                                  enablerGateJumpsToAccept:
+                                    fr.primaryGatePolarity === 'jumps_to_accept',
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-[var(--ds-accent)] bg-[var(--ds-accent)] px-2 py-1 text-[11px] font-semibold whitespace-nowrap text-white hover:opacity-90"
+                            >
+                              <Wrench className="h-3 w-3" />
+                              <span>Bypass Gate</span>
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
                 <p className="text-xs text-[var(--ds-muted)]">
                   {meta.packer.notes.join(' · ')}
                 </p>
@@ -969,8 +1145,23 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   const enforcedCount = meta.prerequisites.filter((r) => r.status === 'Enforced').length;
   const patchedPrereqCount = meta.prerequisites.length - enforcedCount;
   const stateGateCount = meta.prerequisites.filter(
-    (r) => r.kind === 'state_gate' || r.kind === 'process_lock' || Boolean(r.dependencyTrace)
+    (r) =>
+      r.kind === 'state_gate' ||
+      r.kind === 'process_lock' ||
+      r.kind === 'mutex_lock' ||
+      r.kind === 'generic_gate' ||
+      Boolean(r.dependencyTrace)
   ).length;
+  const osApiCount = meta.prerequisites.filter(
+    (r) =>
+      r.kind === 'api_gate' ||
+      r.kind === 'dll_dependency' ||
+      r.kind === 'integrity_check' ||
+      r.kind === 'privilege_check' ||
+      r.kind === 'environment'
+  ).length;
+  const functionReadinessList = meta.functionReadiness ?? [];
+  const lockRiskFnCount = functionReadinessList.filter((fr) => fr.mayLockProcess).length;
 
   const autoTraces: Array<{ sourceLabel: string; trace: StartupDependencyTrace }> = meta.prerequisites
     .filter((r) => Boolean(r.dependencyTrace))
@@ -979,14 +1170,29 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
   const filteredPrerequisites = meta.prerequisites.filter((r) => {
     if (prereqFilter === 'enforced') return r.status === 'Enforced';
     if (prereqFilter === 'state_gate') {
-      return r.kind === 'state_gate' || r.kind === 'process_lock' || Boolean(r.dependencyTrace);
+      return (
+        r.kind === 'state_gate' ||
+        r.kind === 'process_lock' ||
+        r.kind === 'mutex_lock' ||
+        r.kind === 'generic_gate' ||
+        Boolean(r.dependencyTrace)
+      );
+    }
+    if (prereqFilter === 'os_api') {
+      return (
+        r.kind === 'api_gate' ||
+        r.kind === 'dll_dependency' ||
+        r.kind === 'integrity_check' ||
+        r.kind === 'privilege_check' ||
+        r.kind === 'environment'
+      );
     }
     if (prereqFilter === 'hash') return r.kind === 'hash_checksum' || Boolean(r.hashAlgorithm);
     if (prereqFilter === 'length_format') {
       return r.kind === 'input_length' || r.kind === 'login_name' || r.kind === 'license_key';
     }
     if (prereqFilter === 'file_clock') {
-      return r.kind === 'config_file' || r.kind === 'login_date' || r.kind === 'environment';
+      return r.kind === 'config_file' || r.kind === 'login_date';
     }
     return true;
   });
@@ -1343,7 +1549,7 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                 </span>
               </div>
               <p className="max-w-3xl text-xs text-[var(--ds-muted)]">
-                Inspect what each startup check actually verifies (input character length, rolling hash digest, date/prefix format, or local config file), test candidate values live, or apply an auto-patch so the binary runs without needing the prerequisite.
+                Inspect every discovered startup check across arbitrary binaries — global state flags, OS/API gates, self-integrity checks, mutexes, DLL dependencies, input length/hash validators, and why functions may fail to start and lock the process.
               </p>
             </div>
 
@@ -1380,11 +1586,24 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                 [
                   { id: 'all', label: `All Checks (${meta.prerequisites.length})` },
                   ...(stateGateCount > 0
-                    ? [{ id: 'state_gate' as PrereqCategoryFilter, label: `State / Init Gates (${stateGateCount})` }]
+                    ? [
+                        {
+                          id: 'state_gate' as PrereqCategoryFilter,
+                          label: `State & Lock Gates (${stateGateCount})`,
+                        },
+                      ]
+                    : []),
+                  ...(osApiCount > 0
+                    ? [
+                        {
+                          id: 'os_api' as PrereqCategoryFilter,
+                          label: `OS / API / Integrity (${osApiCount})`,
+                        },
+                      ]
                     : []),
                   { id: 'length_format', label: 'Length & Format' },
                   { id: 'hash', label: 'Hash & Checksum' },
-                  { id: 'file_clock', label: 'File & Clock' },
+                  { id: 'file_clock', label: 'Files & Clock' },
                   { id: 'enforced', label: `Enforced (${enforcedCount})` },
                 ] as Array<{ id: PrereqCategoryFilter; label: string }>
               ).map((tab) => (
@@ -1589,15 +1808,26 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                         )}
                       </div>
 
-                      <span
-                        className={`font-mono text-xs font-medium whitespace-nowrap ${
-                          req.status === 'Enforced'
-                            ? 'text-[var(--ds-accent)]'
-                            : 'text-[var(--ds-good)]'
-                        }`}
-                      >
-                        {PREREQ_STATUS_LABELS[req.status]}
-                      </span>
+                      <div className="flex items-center gap-2 font-mono text-[11px] whitespace-nowrap">
+                        {req.confidence !== undefined && (
+                          <span
+                            className={
+                              req.proven ? 'text-[var(--ds-good)]' : 'text-[var(--ds-muted)]'
+                            }
+                          >
+                            {req.proven ? 'Proven' : 'Candidate'} {Math.round(req.confidence * 100)}%
+                          </span>
+                        )}
+                        <span
+                          className={`text-xs font-medium ${
+                            req.status === 'Enforced'
+                              ? 'text-[var(--ds-accent)]'
+                              : 'text-[var(--ds-good)]'
+                          }`}
+                        >
+                          {PREREQ_STATUS_LABELS[req.status]}
+                        </span>
+                      </div>
                     </div>
 
                     <h3 className="text-sm font-semibold text-[var(--ds-text)]">{req.label}</h3>
@@ -1636,6 +1866,90 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                           >
                             Trace Start
                           </button>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Technical Evidence & Control Flow Summary */}
+                    {(req.decodedConditionInsn ||
+                      req.branchPassVa !== undefined ||
+                      req.branchFailVa !== undefined ||
+                      (req.callers && req.callers.length > 0) ||
+                      (req.referencedApis && req.referencedApis.length > 0) ||
+                      req.stateVarVa !== undefined ||
+                      req.downstreamImpact ||
+                      (req.evidenceItems && req.evidenceItems.length > 0)) && (
+                      <div className="space-y-1.5 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] p-2.5 font-mono text-[11px] tabular-nums">
+                        {req.decodedConditionInsn && (
+                          <div className="flex flex-wrap items-baseline gap-1.5">
+                            <span className="text-[var(--ds-muted)]">Branch:</span>
+                            <span className="text-[var(--ds-text)]">{req.decodedConditionInsn}</span>
+                          </div>
+                        )}
+                        {(req.branchPassVa !== undefined || req.branchFailVa !== undefined) && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[var(--ds-muted)]">Targets:</span>
+                            {req.branchPassVa !== undefined && (
+                              <button
+                                type="button"
+                                onClick={() => onJumpToVa(req.branchPassVa!)}
+                                className="text-[var(--ds-good)] hover:underline"
+                              >
+                                PASS → 0x{req.branchPassVa.toString(16)}
+                              </button>
+                            )}
+                            {req.branchFailVa !== undefined && (
+                              <button
+                                type="button"
+                                onClick={() => onJumpToVa(req.branchFailVa!)}
+                                className="text-[var(--ds-warn)] hover:underline"
+                              >
+                                FAIL → 0x{req.branchFailVa.toString(16)}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {req.callers && req.callers.length > 0 && (
+                          <div className="flex flex-wrap items-baseline gap-1.5">
+                            <span className="text-[var(--ds-muted)]">Called by:</span>
+                            <span className="text-[var(--ds-call)]">
+                              {req.callers.slice(0, 4).join(', ')}
+                            </span>
+                          </div>
+                        )}
+                        {req.referencedApis && req.referencedApis.length > 0 && (
+                          <div className="flex flex-wrap items-baseline gap-1.5">
+                            <span className="text-[var(--ds-muted)]">OS APIs:</span>
+                            <span className="text-[var(--ds-text)]">
+                              {req.referencedApis.slice(0, 5).join(', ')}
+                            </span>
+                          </div>
+                        )}
+                        {req.stateVarVa !== undefined && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[var(--ds-muted)]">State Flag:</span>
+                            <button
+                              type="button"
+                              onClick={() => onJumpToVa(req.stateVarVa!)}
+                              className="text-[var(--ds-accent)] hover:underline"
+                            >
+                              0x{req.stateVarVa.toString(16)}
+                            </button>
+                          </div>
+                        )}
+                        {req.downstreamImpact && (
+                          <div className="font-sans text-[11px] text-[var(--ds-warn)]">
+                            Downstream impact: {req.downstreamImpact}
+                          </div>
+                        )}
+                        {req.evidenceItems && req.evidenceItems.length > 0 && (
+                          <div className="space-y-0.5 border-t border-[var(--ds-border)]/60 pt-1 text-[11px] text-[var(--ds-muted)]">
+                            {req.evidenceItems.slice(0, 4).map((ev, idx) => (
+                              <div key={idx} className="truncate" title={ev}>
+                                • {ev}
+                              </div>
+                            ))}
+                          </div>
                         )}
                       </div>
                     )}
@@ -1723,103 +2037,113 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                     </div>
                   </div>
 
-                  {/* Section 2: Interactive Input Tester (Live Length & Hash Diagnostics) */}
-                  <div className="space-y-2.5 border-t border-[var(--ds-border)] pt-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label
-                        htmlFor={`prereq-input-${req.id}`}
-                        className="text-xs font-medium text-[var(--ds-text)]"
-                      >
-                        Test Candidate Input or Valid Example
-                      </label>
-
-                      <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
-                        <span className="text-[var(--ds-muted)]">
-                          {evalRes.charCount} chars
-                          {req.exactLength !== undefined
-                            ? ` / exact ${req.exactLength}`
-                            : req.minLength !== undefined
-                              ? ` / min ${req.minLength}`
-                              : ''}
-                        </span>
-                        <span aria-hidden="true" className="text-[var(--ds-muted)]">
-                          ·
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 font-medium ${
-                            evalRes.passed ? 'text-[var(--ds-good)]' : 'text-[var(--ds-bad)]'
-                          }`}
+                  {/* Section 2: Interactive Input Tester (Shown for input/format/hash/file prerequisites) */}
+                  {(req.kind === 'login_name' ||
+                    req.kind === 'login_date' ||
+                    req.kind === 'license_key' ||
+                    req.kind === 'input_length' ||
+                    req.kind === 'hash_checksum' ||
+                    req.kind === 'config_file' ||
+                    Boolean(req.hashAlgorithm) ||
+                    req.exactLength !== undefined ||
+                    req.minLength !== undefined) && (
+                    <div className="space-y-2.5 border-t border-[var(--ds-border)] pt-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label
+                          htmlFor={`prereq-input-${req.id}`}
+                          className="text-xs font-medium text-[var(--ds-text)]"
                         >
-                          {evalRes.passed ? (
+                          Test Candidate Input or Valid Example
+                        </label>
+
+                        <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                          <span className="text-[var(--ds-muted)]">
+                            {evalRes.charCount} chars
+                            {req.exactLength !== undefined
+                              ? ` / exact ${req.exactLength}`
+                              : req.minLength !== undefined
+                                ? ` / min ${req.minLength}`
+                                : ''}
+                          </span>
+                          <span aria-hidden="true" className="text-[var(--ds-muted)]">
+                            ·
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 font-medium ${
+                              evalRes.passed ? 'text-[var(--ds-good)]' : 'text-[var(--ds-bad)]'
+                            }`}
+                          >
+                            {evalRes.passed ? (
+                              <>
+                                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                                <span>{evalRes.headline}</span>
+                              </>
+                            ) : (
+                              <>
+                                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                                <span>{evalRes.headline}</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <input
+                          id={`prereq-input-${req.id}`}
+                          type="text"
+                          value={prereqInputs[req.id] ?? ''}
+                          placeholder={`Valid example: ${req.exampleValid}`}
+                          onChange={(e) =>
+                            setPrereqInputs((prev) => ({ ...prev, [req.id]: e.target.value }))
+                          }
+                          className="min-w-0 flex-1 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2.5 py-1.5 font-mono text-xs text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPrereqInputs((prev) => ({ ...prev, [req.id]: req.exampleValid }))
+                          }
+                          className="shrink-0 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-text)]"
+                        >
+                          Use Valid Example
+                        </button>
+                      </div>
+
+                      {/* Live Hash Digest Comparison & Specific Diagnostic */}
+                      {req.hashAlgorithm && evalRes.computedHashHex && (
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
+                          <span>{PrerequisiteHashAlgorithmLabel(req.hashAlgorithm)}:</span>
+                          <span
+                            className={
+                              evalRes.computedHashHex.toLowerCase() ===
+                              (evalRes.expectedHashHex ?? '').toLowerCase()
+                                ? 'text-[var(--ds-good)]'
+                                : 'text-[var(--ds-warn)]'
+                            }
+                          >
+                            Input = {evalRes.computedHashHex}
+                          </span>
+                          {evalRes.expectedHashHex && (
                             <>
-                              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                              <span>{evalRes.headline}</span>
-                            </>
-                          ) : (
-                            <>
-                              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                              <span>{evalRes.headline}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-[var(--ds-text)]">
+                                Expected = {evalRes.expectedHashHex}
+                              </span>
                             </>
                           )}
-                        </span>
-                      </div>
-                    </div>
+                        </div>
+                      )}
 
-                    <div className="flex items-center gap-2">
-                      <input
-                        id={`prereq-input-${req.id}`}
-                        type="text"
-                        value={prereqInputs[req.id] ?? ''}
-                        placeholder={`Valid example: ${req.exampleValid}`}
-                        onChange={(e) =>
-                          setPrereqInputs((prev) => ({ ...prev, [req.id]: e.target.value }))
-                        }
-                        className="min-w-0 flex-1 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2.5 py-1.5 font-mono text-xs text-[var(--ds-text)] focus:border-[var(--ds-accent)] focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPrereqInputs((prev) => ({ ...prev, [req.id]: req.exampleValid }))
-                        }
-                        className="shrink-0 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs whitespace-nowrap text-[var(--ds-muted)] hover:text-[var(--ds-text)]"
+                      <p
+                        className={`text-xs ${
+                          evalRes.passed ? 'text-[var(--ds-muted)]' : 'text-[var(--ds-bad)]'
+                        }`}
                       >
-                        Use Valid Example
-                      </button>
+                        {evalRes.detail}
+                      </p>
                     </div>
-
-                    {/* Live Hash Digest Comparison & Specific Diagnostic */}
-                    {req.hashAlgorithm && evalRes.computedHashHex && (
-                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--ds-muted)] tabular-nums">
-                        <span>{PrerequisiteHashAlgorithmLabel(req.hashAlgorithm)}:</span>
-                        <span
-                          className={
-                            evalRes.computedHashHex.toLowerCase() ===
-                            (evalRes.expectedHashHex ?? '').toLowerCase()
-                              ? 'text-[var(--ds-good)]'
-                              : 'text-[var(--ds-warn)]'
-                          }
-                        >
-                          Input = {evalRes.computedHashHex}
-                        </span>
-                        {evalRes.expectedHashHex && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-[var(--ds-text)]">
-                              Expected = {evalRes.expectedHashHex}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    )}
-
-                    <p
-                      className={`text-xs ${
-                        evalRes.passed ? 'text-[var(--ds-muted)]' : 'text-[var(--ds-bad)]'
-                      }`}
-                    >
-                      {evalRes.detail}
-                    </p>
-                  </div>
+                  )}
 
                   {/* Section 3: Auto-Patches & Ways to Not Need This Prerequisite */}
                   <div className="space-y-2 border-t border-[var(--ds-border)] pt-3">
@@ -1827,9 +2151,11 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                       <span className="text-xs font-medium text-[var(--ds-text)]">
                         Auto-Patches (Skip or Pre-Satisfy Prerequisite)
                       </span>
-                      <span className="font-mono text-[11px] text-[var(--ds-muted)]">
-                        Valid example: {req.exampleValid}
-                      </span>
+                      {req.exampleValid && (
+                        <span className="font-mono text-[11px] text-[var(--ds-muted)]">
+                          Expected: {req.exampleValid}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -1872,6 +2198,29 @@ export const SecondaryWorkspaces: React.FC<SecondaryWorkspacesProps> = ({
                         <Play className="h-3 w-3 shrink-0 text-[var(--ds-call)]" />
                         <span>Emulate</span>
                       </button>
+
+                      {onTraceStateDependency &&
+                        (req.stateVarVa !== undefined ||
+                          req.kind === 'state_gate' ||
+                          req.kind === 'process_lock' ||
+                          req.kind === 'generic_gate' ||
+                          req.kind === 'mutex_lock') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const target =
+                                req.stateVarVa !== undefined
+                                  ? `0x${req.stateVarVa.toString(16)}`
+                                  : req.functionName;
+                              setTraceQuery(target);
+                              void executeBackwardTrace(target);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ds-border)] bg-[var(--ds-bg2)] px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--ds-text)] hover:border-[var(--ds-accent)]"
+                          >
+                            <Undo2 className="h-3 w-3 shrink-0 text-[var(--ds-accent)]" />
+                            <span>Trace Gate</span>
+                          </button>
+                        )}
 
                       {onToggleBookmark && (
                         <button

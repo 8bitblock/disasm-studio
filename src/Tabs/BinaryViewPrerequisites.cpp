@@ -294,6 +294,37 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                 ImGui::TextDisabled("Inspected Input: %s", r.parameterLocation.c_str());
             const std::string& plainText = !r.whatItChecks.empty() ? r.whatItChecks : r.plainSummary;
             ImGui::TextWrapped("%s", plainText.c_str());
+            if (!r.decodedConditionInsn.empty()) {
+                ui::PushMono();
+                ImGui::TextColored(theme::col::accent(), "Branch: %s", r.decodedConditionInsn.c_str());
+                ui::PopMono();
+            }
+            if (r.hasBranchTargets) {
+                ui::PushMono();
+                ImGui::TextDisabled("Pass -> 0x%llX  |  Fail -> 0x%llX",
+                                    static_cast<unsigned long long>(r.branchPassVA),
+                                    static_cast<unsigned long long>(r.branchFailVA));
+                ui::PopMono();
+            }
+            if (!r.callers.empty()) {
+                std::string callerLine = "Called by: ";
+                for (size_t ci = 0; ci < r.callers.size() && ci < 4; ++ci) {
+                    if (ci) callerLine += ", ";
+                    callerLine += r.callers[ci];
+                }
+                ImGui::TextDisabled("%s", callerLine.c_str());
+            }
+            if (!r.referencedApis.empty()) {
+                std::string apiLine = "OS APIs: ";
+                for (size_t ai = 0; ai < r.referencedApis.size() && ai < 5; ++ai) {
+                    if (ai) apiLine += ", ";
+                    apiLine += r.referencedApis[ai];
+                }
+                ImGui::TextDisabled("%s", apiLine.c_str());
+            }
+            if (!r.downstreamImpact.empty()) {
+                ImGui::TextColored(theme::col::warn(), "Downstream impact: %s", r.downstreamImpact.c_str());
+            }
             if (ImGui::IsItemHovered() && !r.evidence.empty()) {
                 ImGui::BeginTooltip();
                 ImGui::TextDisabled("Instruction & Symbol Evidence:");
@@ -407,6 +438,8 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     !r.mayLockProcessIfSkipped &&
                     r.kind != StartupReqKind::StateGate &&
                     r.kind != StartupReqKind::ProcessLock &&
+                    r.kind != StartupReqKind::MutexLock &&
+                    r.kind != StartupReqKind::IntegrityCheck &&
                     r.kind != StartupReqKind::ConfigFile &&
                     r.kind != StartupReqKind::RegistryState &&
                     r.kind != StartupReqKind::NetworkEndpoint &&
@@ -431,6 +464,127 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             ImGui::PopID();
         }
         ui::EndDataTable();
+    }
+
+    // 1b. Inter-Procedural Function Start Readiness & Process-Lock Audit
+    if (!report.functionReadiness.empty()) {
+        ImGui::SeparatorText("Function Start Readiness & Process-Lock Audit");
+        ImGui::TextWrapped(
+            "Shows which upstream gate controls whether each function starts, which global state flags it writes/reads, "
+            "and which downstream stages or synchronization waits may lock the process if it never runs.");
+        if (ui::BeginDataTable("##func_readiness", 4,
+                               ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                               ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Function & Callers", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+            ImGui::TableSetupColumn("Start Condition & Gate", ImGuiTableColumnFlags_WidthStretch, 1.45f);
+            ImGui::TableSetupColumn("State & Lock Impact If Not Started", ImGuiTableColumnFlags_WidthStretch, 1.65f);
+            ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 235.0f * scale);
+            ImGui::TableHeadersRow();
+
+            const size_t maxRows = std::min<size_t>(report.functionReadiness.size(), 16u);
+            for (size_t fi = 0; fi < maxRows; ++fi) {
+                const auto& fr = report.functionReadiness[fi];
+                ImGui::TableNextRow();
+                ImGui::PushID(static_cast<int>(fi));
+
+                ImGui::TableSetColumnIndex(0);
+                ui::PushMono();
+                ImGui::Text("%s", fr.functionName.c_str());
+                ImGui::TextDisabled("0x%llX", static_cast<unsigned long long>(fr.functionVA));
+                ui::PopMono();
+                if (fr.mayLockProcess) {
+                    ImGui::SameLine();
+                    ui::Badge("LOCK RISK", theme::col::bad());
+                }
+                if (!fr.callers.empty()) {
+                    std::string cLine = "Callers: ";
+                    for (size_t ci = 0; ci < fr.callers.size() && ci < 3; ++ci) {
+                        if (ci) cLine += ", ";
+                        cLine += fr.callers[ci];
+                    }
+                    ImGui::TextDisabled("%s", cLine.c_str());
+                } else {
+                    ImGui::TextDisabled("No direct static callers");
+                }
+
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextWrapped("%s", fr.startConditionSummary.c_str());
+                if (fr.hasPrimaryGate) {
+                    ui::PushMono();
+                    ImGui::TextColored(theme::col::accent(), "0x%llX: %s",
+                                       static_cast<unsigned long long>(fr.primaryGateVA),
+                                       fr.primaryGateInsn.c_str());
+                    ui::PopMono();
+                }
+
+                ImGui::TableSetColumnIndex(2);
+                if (fr.mayLockProcess) {
+                    ImGui::TextColored(theme::col::warn(), "%s", fr.ifNotStartedImpact.c_str());
+                } else {
+                    ImGui::TextWrapped("%s", fr.ifNotStartedImpact.c_str());
+                }
+                if (!fr.downstreamDependents.empty()) {
+                    std::string depLine = "Dependents: ";
+                    for (size_t di = 0; di < fr.downstreamDependents.size() && di < 3; ++di) {
+                        if (di) depLine += ", ";
+                        depLine += fr.downstreamDependents[di].functionName;
+                    }
+                    ImGui::TextDisabled("%s", depLine.c_str());
+                }
+                if (!fr.blockingPrimitives.empty()) {
+                    std::string blkLine = "Blocking APIs: ";
+                    for (size_t bi = 0; bi < fr.blockingPrimitives.size() && bi < 3; ++bi) {
+                        if (bi) blkLine += ", ";
+                        blkLine += fr.blockingPrimitives[bi];
+                    }
+                    ImGui::TextColored(theme::col::bad(), "%s", blkLine.c_str());
+                }
+
+                ImGui::TableSetColumnIndex(3);
+                if (ImGui::SmallButton("Jump")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{fr.functionVA});
+                }
+                if (fr.hasPrimaryGate) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Gate")) {
+                        prerequisitesOpen_ = false;
+                        mainView_ = 0;
+                        navigateTo(ImageVA{fr.primaryGateVA});
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Trace Start")) {
+                    std::snprintf(prereqTraceTarget_, sizeof(prereqTraceTarget_), "%s", fr.functionName.c_str());
+                    std::vector<StartupFunctionSpan> funcSpans;
+                    funcSpans.reserve(functions_.size());
+                    for (const auto& f : functions_) {
+                        const std::string custom = annName(ctx, f.address);
+                        funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+                    }
+                    std::vector<StartupStringRef> strRefs;
+                    strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
+                    for (size_t si = 0; si < strings_.size() && si < 2048; ++si)
+                        strRefs.push_back({ strings_[si].address, strings_[si].text });
+                    prereqCustomTrace_ = TracePrerequisiteStateDependency(
+                        bin, ctx.staticDisassembler(), fr.functionVA, funcSpans, strRefs, fr.functionName);
+                }
+                if (!bin.isMappedImage() && fr.hasPrimaryGate) {
+                    if (ImGui::SmallButton("Auto-Bypass Gate")) {
+                        StartupRequirement synth;
+                        synth.id = "func_readiness_gate_patch";
+                        synth.kind = StartupReqKind::StateGate;
+                        synth.hasGateVA = true;
+                        synth.gateVA = fr.primaryGateVA;
+                        synth.gateJumpsToAccept = fr.primaryGateJumpsToAccept;
+                        applyRequirementPlan(synth, StartupPatchStrategy::SmartBypassGate);
+                    }
+                }
+                ImGui::PopID();
+            }
+            ui::EndDataTable();
+        }
     }
 
     // 2. Executable Gate State Inspector (pristine vs active patched bytes)

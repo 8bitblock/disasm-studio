@@ -63,11 +63,14 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
   const [selectedVas, setSelectedVas] = useState<number[]>(() =>
     enabledPatches.map((p) => p.va)
   );
-  const [settleDelayMs, setSettleDelayMs] = useState<number>(0);
+  const [settleDelayMs, setSettleDelayMs] = useState<number>(() => bundle.defaultSettleDelayMs);
   const [timeoutMs, setTimeoutMs] = useState<number>(20000);
   const [simulateAslr, setSimulateAslr] = useState<boolean>(true);
   const [preferDrVirtualMode, setPreferDrVirtualMode] = useState<boolean>(
     () => bundle.patchStrategy !== 'ram_live_untouched_disk'
+  );
+  const [postInitSettleMode, setPostInitSettleMode] = useState<boolean>(
+    () => bundle.patchTimingMode === 'post_init_settle'
   );
 
   useEffect(() => {
@@ -83,6 +86,8 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
     settleDelayMs,
     timeoutMs,
     preferDrVirtualMode,
+    forcePostInit: postInitSettleMode,
+    forcePreEntry: !postInitSettleMode && !preferDrVirtualMode,
     simulatedLiveModuleBase: simulateAslr ? 0x7ff720000000 : undefined,
   });
 
@@ -90,17 +95,21 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
     nextVas: number[],
     nextSettle: number,
     nextTimeout: number,
-    nextPreferDr: boolean = preferDrVirtualMode
+    nextPreferDr: boolean = preferDrVirtualMode,
+    nextPostInit: boolean = postInitSettleMode
   ) => {
     setSelectedVas(nextVas);
     setSettleDelayMs(nextSettle);
     setTimeoutMs(nextTimeout);
     setPreferDrVirtualMode(nextPreferDr);
+    setPostInitSettleMode(nextPostInit);
     await onRebuildBundle({
       selectedPatchVas: nextVas,
       settleDelayMs: nextSettle,
       timeoutMs: nextTimeout,
       preferDrVirtualMode: nextPreferDr,
+      forcePostInit: nextPostInit,
+      forcePreEntry: !nextPostInit && !nextPreferDr,
     });
   };
 
@@ -201,9 +210,16 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
                   ? `Opt-In HW DR0-DR3 (--dr): ${bundle.codePatchCount} code slot${bundle.codePatchCount === 1 ? '' : 's'} · Warning: attaches debug loop (can trigger anti-debug checks)`
                   : bundle.patchStrategy === 'hybrid_dr_plus_data'
                     ? `Opt-In Hybrid DR0-DR3 (--dr): ${bundle.codePatchCount} code + ${bundle.dataPatchCount} data · Warning: attaches debug loop`
-                    : 'Zero-Debugger Pre-Entry Live RAM (Default): 0 debuggers attached · DebugPort=0 · clean env · explorer.exe parent · untouched disk'}
+                    : bundle.patchTimingMode === 'post_init_settle'
+                      ? `Zero-Debugger Post-Init RAM (--post-init · ${settleDelayMs}ms settle): startup self-CRC runs on pristine bytes first · prevents "File corrupted" · untouched disk`
+                      : 'Zero-Debugger Pre-Entry Live RAM: 0 debuggers attached · DebugPort=0 · auto-retries --post-init if startup self-CRC exits early · untouched disk'}
               </span>
             </div>
+            {bundle.hasSelfIntegrityCheck && bundle.integrityReasons.length > 0 && (
+              <div className="mt-0.5 font-mono text-[11px] text-[var(--ds-warn)]">
+                Self-Integrity Guard: {bundle.integrityReasons[0]} (blocks destructive offline fallback in --run)
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -246,7 +262,33 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
           <div className="flex flex-wrap items-center gap-3">
             <label
               className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--ds-muted)]"
-              title="Default uses zero-debugger pre-entry memory patching so anti-debug checks never detect an attached debugger. Enable only if target checks .text RAM hashes instead of DebugPort."
+              title="Wait for startup self-CRC / unpack verification to finish on pristine bytes before writing RAM patches (prevents 'File corrupted' dialogs)."
+            >
+              <input
+                type="checkbox"
+                checked={postInitSettleMode}
+                disabled={preferDrVirtualMode}
+                onChange={(e) => {
+                  const nextPost = e.target.checked;
+                  const nextSettle = nextPost ? Math.max(600, settleDelayMs) : 0;
+                  void handleOptionChange(
+                    selectedVas,
+                    nextSettle,
+                    timeoutMs,
+                    preferDrVirtualMode,
+                    nextPost
+                  );
+                }}
+                className="rounded border-[var(--ds-border)]"
+              />
+              <span className="font-mono text-[11px] text-[var(--ds-text)]">
+                Post-Init Anti-Corrupt (--post-init)
+              </span>
+            </label>
+
+            <label
+              className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--ds-muted)]"
+              title="Default uses zero-debugger live RAM patching so anti-debug checks never detect an attached debugger. Enable only if target checks .text RAM hashes continuously after startup."
             >
               <input
                 type="checkbox"
@@ -256,7 +298,8 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
                     selectedVas,
                     settleDelayMs,
                     timeoutMs,
-                    e.target.checked
+                    e.target.checked,
+                    postInitSettleMode
                   )
                 }
                 className="rounded border-[var(--ds-border)]"
@@ -274,14 +317,16 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
                 max={30000}
                 step={50}
                 value={settleDelayMs}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextSettle = Math.max(0, Number(e.target.value) || 0);
                   void handleOptionChange(
                     selectedVas,
-                    Math.max(0, Number(e.target.value) || 0),
+                    nextSettle,
                     timeoutMs,
-                    preferDrVirtualMode
-                  )
-                }
+                    preferDrVirtualMode,
+                    nextSettle > 0 ? true : postInitSettleMode
+                  );
+                }}
                 className="w-20 rounded border border-[var(--ds-border)] bg-[var(--ds-code)] px-2 py-0.5 font-mono text-xs text-[var(--ds-text)] tabular-nums"
               />
             </label>
@@ -480,13 +525,14 @@ export const PatchCmdExportModal: React.FC<PatchCmdExportModalProps> = ({
           <div className="font-mono text-xs text-[var(--ds-muted)]">
             CLI flags: <code className="text-[var(--ds-text)]">--run</code> ·{' '}
             <code className="text-[var(--ds-text)]">--force-ram</code> ·{' '}
+            <code className="text-[var(--ds-text)]">--post-init</code> ·{' '}
+            <code className="text-[var(--ds-text)]">--pre-entry</code> ·{' '}
             <code className="text-[var(--ds-text)]">--dr</code> ·{' '}
             <code className="text-[var(--ds-text)]">--list</code> ·{' '}
             <code className="text-[var(--ds-text)]">--copy</code> ·{' '}
             <code className="text-[var(--ds-text)]">--in-place</code> ·{' '}
             <code className="text-[var(--ds-text)]">--rollback</code> ·{' '}
-            <code className="text-[var(--ds-text)]">--verify</code> ·{' '}
-            <code className="text-[var(--ds-text)]">--unpacked</code>
+            <code className="text-[var(--ds-text)]">--verify</code>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

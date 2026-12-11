@@ -39,6 +39,11 @@ enum class StartupReqKind : uint8_t {
     HashChecksum,
     StateGate,
     ProcessLock,
+    MutexLock,
+    DllDependency,
+    IntegrityCheck,
+    PrivilegeCheck,
+    GenericGate,
 };
 
 enum class StartupByteOp : uint8_t {
@@ -169,7 +174,40 @@ struct StartupRequirement {
     std::vector<std::string> requiredSubstrings;
     std::vector<StartupBypassSuggestion> bypassSuggestions;
     std::vector<std::string> evidence;
+    std::string decodedConditionInsn;
+    uint64_t branchPassVA = 0;
+    uint64_t branchFailVA = 0;
+    bool hasBranchTargets = false;
+    std::vector<std::string> callers;
+    std::vector<std::string> referencedApis;
+    std::string downstreamImpact;
     StartupDependencyTrace dependencyTrace;
+};
+
+struct StartupFunctionDependent {
+    uint64_t functionVA = 0;
+    std::string functionName;
+    uint64_t stateVarVA = 0;
+};
+
+struct StartupFunctionReadiness {
+    uint64_t functionVA = 0;
+    std::string functionName;
+    std::vector<std::string> callers;
+    uint32_t callerGateCount = 0;
+    uint64_t primaryGateVA = 0;
+    bool hasPrimaryGate = false;
+    uint32_t primaryGateSize = 0;
+    std::string primaryGateInsn;
+    bool primaryGateJumpsToAccept = false;
+    std::vector<uint64_t> stateVarsRead;
+    std::vector<uint64_t> stateVarsWritten;
+    std::vector<StartupFunctionDependent> downstreamDependents;
+    std::vector<std::string> blockingPrimitives;
+    bool mayLockProcess = false;
+    std::string startConditionSummary;
+    std::string ifNotStartedImpact;
+    std::string recommendedAction;
 };
 
 struct StartupGateSummary {
@@ -187,6 +225,7 @@ struct StartupRequirementsReport {
     std::string summary;
     std::vector<StartupRequirement> requirements;
     std::vector<StartupGateSummary> gates;
+    std::vector<StartupFunctionReadiness> functionReadiness;
 };
 
 struct StartupCandidateInput {
@@ -248,6 +287,11 @@ inline const char* StartupReqKindName(StartupReqKind kind) noexcept {
     case StartupReqKind::HashChecksum:     return "Hash / Checksum";
     case StartupReqKind::StateGate:        return "State / Init Gate";
     case StartupReqKind::ProcessLock:      return "Process Lock / Wait";
+    case StartupReqKind::MutexLock:        return "Mutex / Sync Lock";
+    case StartupReqKind::DllDependency:    return "Dynamic DLL Dep";
+    case StartupReqKind::IntegrityCheck:   return "Integrity / Tamper";
+    case StartupReqKind::PrivilegeCheck:   return "Privilege / Admin";
+    case StartupReqKind::GenericGate:      return "Conditional Gate";
     }
     return "Prerequisite";
 }
@@ -316,6 +360,14 @@ StartupFunctionLockRisk AnalyzeFunctionStartLockRisk(
     const BinaryFile& binary,
     uint64_t functionVA,
     uint32_t functionSize = 0);
+
+// Inter-procedural Function Start Readiness & Process-Lock Audit across discovered
+// functions: maps callers, controlling gates, global state writes/reads, cross-referenced
+// downstream dependents, and blocking primitives.
+std::vector<StartupFunctionReadiness> BuildFunctionStartReadinessAudit(
+    const BinaryFile& binary,
+    std::span<const StartupFunctionSpan> functions = {},
+    std::span<const StartupStringRef> strings = {});
 
 // Trace backward from a downstream state/error check (string VA, branch VA,
 // state variable VA, or a function VA that fails to start) to locate the checked

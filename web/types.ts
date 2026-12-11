@@ -138,6 +138,25 @@ export interface StartupDependencyTrace {
   stepByStepGuide: string[];
 }
 
+export interface StartupFunctionReadiness {
+  functionVa: number;
+  functionName: string;
+  callers: Array<{ va: number; name: string }>;
+  callerGateCount: number;
+  primaryGateVa?: number;
+  primaryGateSize?: number;
+  primaryGateInsn?: string;
+  primaryGatePolarity?: 'jumps_to_reject' | 'jumps_to_accept';
+  stateVarsRead: number[];
+  stateVarsWritten: number[];
+  downstreamDependents: Array<{ functionVa: number; functionName: string; stateVarVa: number }>;
+  blockingPrimitives: string[];
+  mayLockProcess: boolean;
+  startConditionSummary: string;
+  ifNotStartedImpact: string;
+  recommendedAction: string;
+}
+
 export interface StartupPrerequisite {
   id: string;
   label: string;
@@ -150,7 +169,13 @@ export interface StartupPrerequisite {
     | 'input_length'
     | 'hash_checksum'
     | 'state_gate'
-    | 'process_lock';
+    | 'process_lock'
+    | 'api_gate'
+    | 'mutex_lock'
+    | 'dll_dependency'
+    | 'integrity_check'
+    | 'privilege_check'
+    | 'generic_gate';
   categoryLabel: string;
   whatItDoes: string;
   ruleSteps: string[];
@@ -177,6 +202,18 @@ export interface StartupPrerequisite {
   lockRiskReason?: string;
   criticalSideEffects?: string[];
   stageOrder?: number;
+  decodedConditionInsn?: string;
+  branchPassVa?: number;
+  branchFailVa?: number;
+  callers?: string[];
+  referencedApis?: string[];
+  referencedStrings?: string[];
+  stateVarVa?: number;
+  downstreamDependents?: string[];
+  downstreamImpact?: string;
+  confidence?: number;
+  proven?: boolean;
+  evidenceItems?: string[];
   patchOptions: PrerequisitePatchOption[];
   dependencyTrace?: StartupDependencyTrace;
 }
@@ -199,6 +236,7 @@ export interface BinaryMetadataSnapshot {
   strings: ExtractedString[];
   packer: PackerTriage;
   prerequisites: StartupPrerequisite[];
+  functionReadiness?: StartupFunctionReadiness[];
   unpackProvenance?: {
     parentFileName: string;
     stubEntryVa: number;
@@ -388,6 +426,11 @@ export type PatchAntiTamperStrategy =
   | 'hybrid_dr_plus_data'
   | 'ram_live_untouched_disk';
 
+export type PatchTimingMode =
+  | 'pre_entry_suspended'
+  | 'post_init_settle'
+  | 'hw_dr_virtual';
+
 export interface PatchExportBundle {
   scriptFileName: string;
   manifestFileName: string;
@@ -401,6 +444,10 @@ export interface PatchExportBundle {
   patchedChecksum: number;
   patchCount: number;
   isUnpackedApp: boolean;
+  hasSelfIntegrityCheck: boolean;
+  integrityReasons: string[];
+  defaultSettleDelayMs: number;
+  patchTimingMode: PatchTimingMode;
   patchStrategy: PatchAntiTamperStrategy;
   codePatchCount: number;
   dataPatchCount: number;
@@ -612,7 +659,11 @@ export interface PatchBundleExportOptions {
   settleDelayMs?: number;
   timeoutMs?: number;
   simulatedLiveModuleBase?: number;
-  /** Opt-in to Win32 debugger-attached HW DR0-DR3 virtual patching (`--dr`). Defaults to false (Zero-Debugger Pre-Entry Live RAM mode). */
+  /** Opt-in to Win32 debugger-attached HW DR0-DR3 virtual patching (`--dr`). Defaults to false (Zero-Debugger Live RAM mode). */
   preferDrVirtualMode?: boolean;
+  /** Force pre-entry CREATE_SUSPENDED patching (`--pre-entry`) even if self-integrity indicators exist. */
+  forcePreEntry?: boolean;
+  /** Force post-startup settle patching (`--post-init`) so startup self-CRC completes on pristine bytes first. */
+  forcePostInit?: boolean;
 }
 

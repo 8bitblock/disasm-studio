@@ -1339,11 +1339,12 @@ StartupRequirementsReport AnalyzeStartupRequirements(
 
     // 3. Import & string grounded environmental prerequisites (never promoted to proof).
     std::vector<std::string> cmdApis, fileApis, regApis, netApis, dbgApis, cryptoApis, lockApis;
+    std::vector<std::string> mutexApis, dllApis, envApis, privApis, integrityApis;
     for (const auto& im : binary.imports()) {
         const std::string ln = toLower(im.name);
         if (containsAny(ln, { "getcommandline", "commandlinetoargv", "__p___argv", "__getmainargs" }))
             cmdApis.push_back(im.name);
-        if (containsAny(ln, { "createfile", "fopen", "getprivateprofilestring" }))
+        if (containsAny(ln, { "createfile", "fopen", "getprivateprofilestring", "getfileattributes" }))
             fileApis.push_back(im.name);
         if (containsAny(ln, { "regopenkey", "regqueryvalue", "reggetvalue" }))
             regApis.push_back(im.name);
@@ -1357,6 +1358,16 @@ StartupRequirementsReport AnalyzeStartupRequirements(
                               "acquiresrwlock", "sleepconditionvariable", "waitonaddress",
                               "msgwaitformultipleobjects", "suspendthread", "setevent", "releasemutex" }))
             lockApis.push_back(im.name);
+        if (containsAny(ln, { "createmutex", "openmutex", "createevent", "openevent", "createsemaphore" }))
+            mutexApis.push_back(im.name);
+        if (containsAny(ln, { "loadlibrary", "getprocaddress", "dlopen", "dlsym" }))
+            dllApis.push_back(im.name);
+        if (containsAny(ln, { "getenvironmentvariable", "getenv", "expandenvironmentstrings" }))
+            envApis.push_back(im.name);
+        if (containsAny(ln, { "isuseranadmin", "checktokenmembership", "openprocesstoken", "adjusttokenprivileges", "geteuid" }))
+            privApis.push_back(im.name);
+        if (containsAny(ln, { "winverifytrust", "checksummappedfile", "mapfileandchecksum", "rtlcomputecrc32", "cryptverifysignature" }))
+            integrityApis.push_back(im.name);
     }
 
     std::vector<StartupStringRef> cfgStrings, netStrings, regStrings;
@@ -1639,22 +1650,230 @@ StartupRequirementsReport AnalyzeStartupRequirements(
             for (const auto& a : lockApis) r.evidence.push_back("Import: " + a);
             report.requirements.push_back(std::move(r));
         }
+        if (!mutexApis.empty()) {
+            StartupRequirement r;
+            r.id = "mutex_single_instance";
+            r.kind = StartupReqKind::MutexLock;
+            r.title = "Named Mutex / Single-Instance Sync Gate";
+            r.checkCategoryLabel = "Mutex / Sync Lock";
+            r.stageOrder = 1;
+            r.mayLockProcessIfSkipped = true;
+            r.whatItChecks = "Creates or opens OS synchronization object via " + mutexApis.front() +
+                " to enforce single-instance locking or signal cross-thread readiness.";
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back("Calls " + mutexApis.front() + " during initialization.");
+            r.plainRuleSteps.push_back("Do not apply Force Return 1 to functions initializing synchronization objects; bypass the controlling condition branch instead.");
+            r.onPassOutcome = "Acquires/signals sync object cleanly and proceeds.";
+            r.onFailOutcome = "Exits on existing instance or leaves waiting threads locked.";
+            r.expectedFormat = "Synchronization object initialized";
+            r.lockRiskReason = "Skipping " + mutexApis.front() + " initialization leaves waiters blocked.";
+            r.confidence = 0.80f;
+            r.referencedApis = mutexApis;
+            for (const auto& a : mutexApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
+        if (!dllApis.empty()) {
+            StartupRequirement r;
+            r.id = "dll_dependency";
+            r.kind = StartupReqKind::DllDependency;
+            r.title = "Dynamic Library / Plugin Loader";
+            r.checkCategoryLabel = "Dynamic DLL Dep";
+            r.stageOrder = 3;
+            r.whatItChecks = "Dynamically loads external library or resolves exported symbols via " + dllApis.front() + ".";
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back("Invokes " + dllApis.front() + " at runtime; missing DLLs/symbols return NULL and prevent dependent stages from starting.");
+            r.onPassOutcome = "Loads runtime module/symbol cleanly.";
+            r.onFailOutcome = "Returns NULL handle; caller aborts or disables dependent feature.";
+            r.expectedFormat = "Required dynamic library on search path";
+            r.confidence = 0.78f;
+            r.referencedApis = dllApis;
+            for (const auto& a : dllApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
+        if (!envApis.empty()) {
+            StartupRequirement r;
+            r.id = "env_var_gate";
+            r.kind = StartupReqKind::EnvironmentCheck;
+            r.title = "Environment Variable Gate";
+            r.checkCategoryLabel = "Environment Check";
+            r.stageOrder = 3;
+            r.whatItChecks = "Reads process environment variables via " + envApis.front() + " to configure or gate startup behavior.";
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back("Calls " + envApis.front() + "; missing or mismatched environment variables can divert or abort startup.");
+            r.onPassOutcome = "Reads expected environment setting and proceeds.";
+            r.onFailOutcome = "Takes fallback or aborts when environment variable is missing.";
+            r.expectedFormat = "Expected environment variable";
+            r.confidence = 0.76f;
+            r.referencedApis = envApis;
+            for (const auto& a : envApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
+        if (!privApis.empty()) {
+            StartupRequirement r;
+            r.id = "privilege_check";
+            r.kind = StartupReqKind::PrivilegeCheck;
+            r.title = "Elevation / Token Privilege Gate";
+            r.checkCategoryLabel = "Privilege / Admin";
+            r.stageOrder = 1;
+            r.whatItChecks = "Checks process token or elevation privileges via " + privApis.front() + ".";
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back("Invokes " + privApis.front() + " to verify admin/elevated token state.");
+            r.onPassOutcome = "Elevated/required privilege confirmed.";
+            r.onFailOutcome = "Access denied or privileged subsystem skipped.";
+            r.expectedFormat = "Elevated process token";
+            r.confidence = 0.80f;
+            r.referencedApis = privApis;
+            for (const auto& a : privApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
+        if (!integrityApis.empty()) {
+            StartupRequirement r;
+            r.id = "self_integrity_check";
+            r.kind = StartupReqKind::IntegrityCheck;
+            r.title = "Self-Integrity / Anti-Tamper Check";
+            r.checkCategoryLabel = "Integrity / Tamper";
+            r.stageOrder = 1;
+            r.whatItChecks = "Calls " + integrityApis.front() + " to verify executable signature or checksum during startup.";
+            r.plainSummary = r.whatItChecks;
+            r.plainRuleSteps.push_back("Use untouched-disk Patch Launcher with --post-init settle so startup CRC finishes before live RAM patches apply (prevents 'File corrupted').");
+            r.onPassOutcome = "Startup integrity check succeeds on pristine image.";
+            r.onFailOutcome = "Aborts with 'File corrupted' / tamper error if disk or pre-entry bytes were modified.";
+            r.expectedFormat = "Untouched disk + --post-init RAM patch";
+            r.confidence = 0.86f;
+            r.referencedApis = integrityApis;
+            for (const auto& a : integrityApis) r.evidence.push_back("Import: " + a);
+            report.requirements.push_back(std::move(r));
+        }
     }
 
-    // 4. Side-effect & Process-Lock Risk Pass + Stage Ordering across all discovered requirements.
-    //    Annotate any prerequisite whose function writes global state, spawns threads, or touches
-    //    sync/wait locks so blind `Force Return 1` is guarded and branch-level bypass is preferred.
+    // 3b. Inter-procedural Function Start Readiness & Process-Lock Audit
+    if (!report.packedHidden) {
+        report.functionReadiness = BuildFunctionStartReadinessAudit(binary, functions, strings);
+
+        // Generic Global-State Flag Gate Discovery (works EVEN WITHOUT "hasn't started" strings!)
+        std::vector<uint64_t> coveredVars;
+        for (const auto& existing : report.requirements) {
+            if (existing.dependencyTrace.hasCheckedVarVA)
+                coveredVars.push_back(existing.dependencyTrace.checkedVarVA);
+        }
+        size_t genericStateAdded = 0;
+        for (const auto& fr : report.functionReadiness) {
+            if (genericStateAdded >= 3u) break;
+            for (uint64_t varVa : fr.stateVarsRead) {
+                if (genericStateAdded >= 3u) break;
+                if (std::find(coveredVars.begin(), coveredVars.end(), varVa) != coveredVars.end()) continue;
+                const StartupFunctionReadiness* producer = nullptr;
+                for (const auto& other : report.functionReadiness) {
+                    if (other.functionVA == fr.functionVA) continue;
+                    if (std::find(other.stateVarsWritten.begin(), other.stateVarsWritten.end(), varVa) !=
+                        other.stateVarsWritten.end()) {
+                        producer = &other;
+                        break;
+                    }
+                }
+                if (!producer) continue;
+                coveredVars.push_back(varVa);
+
+                StartupDependencyTrace trace = TracePrerequisiteStateDependency(
+                    binary, decoder, varVa, functions, strings, {});
+                StartupRequirement r;
+                r.id = "generic_state_gate_" + hexVa(varVa);
+                r.kind = StartupReqKind::StateGate;
+                r.title = "Global State Gate (" + fr.functionName + " depends on " + producer->functionName + ")";
+                r.checkCategoryLabel = "State / Init Gate";
+                r.stageOrder = 1;
+                r.mayLockProcessIfSkipped = true;
+                r.hasCheckVA = true;
+                r.checkVA = fr.functionVA;
+                r.whatItChecks = fr.functionName + " @ " + hexVa(fr.functionVA) + " reads global state " +
+                    hexVa(varVa) + ", which is written upstream by " + producer->functionName +
+                    " @ " + hexVa(producer->functionVA) + ".";
+                r.plainSummary = r.whatItChecks;
+                r.plainRuleSteps.push_back("Consumer " + fr.functionName + " tests global flag " + hexVa(varVa) + ".");
+                r.plainRuleSteps.push_back("Producer " + producer->functionName + " initializes " + hexVa(varVa) + ".");
+                r.plainRuleSteps.push_back(producer->startConditionSummary);
+                r.onPassOutcome = producer->functionName + " initializes " + hexVa(varVa) + " so " + fr.functionName + " executes cleanly.";
+                r.onFailOutcome = "If " + producer->functionName + " does not start, " + hexVa(varVa) + " stays 0 and " + fr.functionName + " fails/stalls.";
+                r.expectedFormat = "State flag " + hexVa(varVa) + " initialized by " + producer->functionName;
+                r.lockRiskReason = "Skipping " + producer->functionName + " leaves " + hexVa(varVa) + " unset, blocking " + fr.functionName + ".";
+                r.downstreamImpact = "Directly gates " + fr.functionName + " @ " + hexVa(fr.functionVA) + " via global " + hexVa(varVa) + ".";
+                r.confidence = 0.88f;
+                r.proven = true;
+                r.dependencyTrace = trace;
+                if (producer->hasPrimaryGate) {
+                    r.hasGateVA = true;
+                    r.gateVA = producer->primaryGateVA;
+                    r.gateJumpsToAccept = producer->primaryGateJumpsToAccept;
+                    r.gateMode = StartupGateMode::Enforced;
+                    r.decodedConditionInsn = hexVa(producer->primaryGateVA) + ": " + producer->primaryGateInsn;
+                    r.bypassSuggestions.push_back({
+                        StartupPatchStrategy::SmartBypassGate,
+                        "Auto-Bypass Enabler Gate",
+                        "Bypasses controlling branch at " + hexVa(producer->primaryGateVA) + " so " +
+                            producer->functionName + " runs and initializes " + hexVa(varVa) + ".",
+                        producer->primaryGateVA
+                    });
+                }
+                r.evidence.push_back("Global State Variable: " + hexVa(varVa));
+                r.evidence.push_back("Producer: " + producer->functionName + " @ " + hexVa(producer->functionVA));
+                r.evidence.push_back("Consumer: " + fr.functionName + " @ " + hexVa(fr.functionVA));
+                report.requirements.push_back(std::move(r));
+                ++genericStateAdded;
+            }
+        }
+    }
+
+    // 4. Side-effect, Process-Lock Risk, Stage Ordering & Technical Evidence Enrichment Pass
+    auto decodeBranchEvidence = [&](uint64_t gateVa, bool jumpsToAccept,
+                                    std::string& insnOut, uint64_t& passVaOut, uint64_t& failVaOut, bool& hasTargetsOut) {
+        size_t avail = 0;
+        const uint8_t* p = binary.ptrFromVA(gateVa, avail);
+        if (!p || avail < 2) return;
+        static constexpr const char* kJccNames[16] = {
+            "jo","jno","jb","jae","je","jne","jbe","ja","js","jns","jp","jnp","jl","jge","jle","jg"
+        };
+        uint64_t targetVa = 0, fallthroughVa = 0;
+        std::string mn;
+        if (p[0] >= 0x70u && p[0] <= 0x7Fu) {
+            mn = kJccNames[p[0] - 0x70u];
+            fallthroughVa = gateVa + 2;
+            targetVa = static_cast<uint64_t>(static_cast<int64_t>(fallthroughVa) + static_cast<int8_t>(p[1]));
+        } else if (p[0] == 0x0Fu && p[1] >= 0x80u && p[1] <= 0x8Fu && avail >= 6) {
+            mn = kJccNames[p[1] - 0x80u];
+            int32_t rel = 0;
+            std::memcpy(&rel, p + 2, 4);
+            fallthroughVa = gateVa + 6;
+            targetVa = static_cast<uint64_t>(static_cast<int64_t>(fallthroughVa) + rel);
+        } else {
+            return;
+        }
+        insnOut = hexVa(gateVa) + ": " + mn + " " + hexVa(targetVa);
+        passVaOut = jumpsToAccept ? targetVa : fallthroughVa;
+        failVaOut = jumpsToAccept ? fallthroughVa : targetVa;
+        hasTargetsOut = true;
+    };
+
     for (auto& req : report.requirements) {
         if (req.stageOrder == 0) {
-            if (req.kind == StartupReqKind::StateGate || req.kind == StartupReqKind::ProcessLock)
+            if (req.kind == StartupReqKind::StateGate || req.kind == StartupReqKind::ProcessLock ||
+                req.kind == StartupReqKind::MutexLock)
                 req.stageOrder = 1;
             else if (req.kind == StartupReqKind::LoginName || req.kind == StartupReqKind::LoginDate ||
-                     req.kind == StartupReqKind::InputLength || req.kind == StartupReqKind::CommandLineArg)
+                     req.kind == StartupReqKind::InputLength || req.kind == StartupReqKind::CommandLineArg ||
+                     req.kind == StartupReqKind::IntegrityCheck)
                 req.stageOrder = 1;
-            else if (req.kind == StartupReqKind::HashChecksum || req.kind == StartupReqKind::LicenseKey)
+            else if (req.kind == StartupReqKind::HashChecksum || req.kind == StartupReqKind::LicenseKey ||
+                     req.kind == StartupReqKind::GenericGate)
                 req.stageOrder = 2;
             else
                 req.stageOrder = 3;
+        }
+        if (req.hasGateVA && req.decodedConditionInsn.empty()) {
+            decodeBranchEvidence(req.gateVA, req.gateJumpsToAccept,
+                                 req.decodedConditionInsn, req.branchPassVA, req.branchFailVA, req.hasBranchTargets);
+            if (!req.decodedConditionInsn.empty()) {
+                req.evidence.push_back("Gate: " + req.decodedConditionInsn);
+            }
         }
         if (req.hasCheckVA) {
             uint32_t fnSize = 0;
@@ -1664,6 +1883,14 @@ StartupRequirementsReport AnalyzeStartupRequirements(
                 if (req.checkVA >= f.address && req.checkVA < f.address + sz) {
                     fnVa = f.address;
                     fnSize = sz;
+                    break;
+                }
+            }
+            for (const auto& fr : report.functionReadiness) {
+                if (fr.functionVA == fnVa) {
+                    if (req.callers.empty()) req.callers = fr.callers;
+                    if (req.downstreamImpact.empty() && !fr.ifNotStartedImpact.empty())
+                        req.downstreamImpact = fr.ifNotStartedImpact;
                     break;
                 }
             }
@@ -1691,17 +1918,295 @@ StartupRequirementsReport AnalyzeStartupRequirements(
 
     if (report.packedHidden) {
         report.summary = "Binary appears packed; unpack statically or adaptively to expose inner startup checks.";
-    } else if (report.requirements.empty()) {
-        report.summary = "No explicit startup length, hash, credential, date, license, or environment checks detected.";
+    } else if (report.requirements.empty() && report.functionReadiness.empty()) {
+        report.summary = "No explicit startup gates, state dependencies, or OS prerequisites detected.";
     } else {
         std::ostringstream ss;
-        ss << "Detected " << report.requirements.size() << " startup prerequisite(s) and "
-           << report.gates.size() << " controlling gate(s)";
+        ss << "Detected " << report.requirements.size() << " startup prerequisite(s), "
+           << report.gates.size() << " controlling gate(s), and "
+           << report.functionReadiness.size() << " audited function start(s)";
         if (bypassed) ss << " (" << bypassed << " bypassed by active patch)";
         ss << ".";
         report.summary = ss.str();
     }
     return report;
+}
+
+std::vector<StartupFunctionReadiness> BuildFunctionStartReadinessAudit(
+    const BinaryFile& binary,
+    std::span<const StartupFunctionSpan> functions,
+    std::span<const StartupStringRef> strings) {
+
+    std::vector<StartupFunctionReadiness> out;
+    if (!binary.loaded()) return out;
+
+    std::vector<StartupFunctionSpan> localFns(functions.begin(), functions.end());
+    if (localFns.empty() && binary.hasEntryPoint()) {
+        localFns.push_back({ binary.entryPointVA(), 256u, "entry" });
+    }
+    if (localFns.size() > 96u) localFns.resize(96u);
+
+    auto isDataVa = [&](uint64_t va) -> bool {
+        uint64_t off = 0;
+        if (!binary.vaToOffset(va, off)) return false;
+        for (const auto& sec : binary.sections()) {
+            const uint64_t span = (std::max)(sec.virtualSize, sec.rawSize);
+            const uint64_t secVa = binary.imageBase() + sec.virtualAddress;
+            if (va >= secVa && va < secVa + span) return !sec.executable;
+        }
+        return false;
+    };
+    auto isStringVa = [&](uint64_t va) -> bool {
+        for (const auto& s : strings) if (s.address == va) return true;
+        return false;
+    };
+
+    static constexpr const char* kJccNames[16] = {
+        "jo","jno","jb","jae","je","jne","jbe","ja","js","jns","jp","jnp","jl","jge","jle","jg"
+    };
+
+    struct CallerEdge {
+        uint64_t callerVa = 0;
+        std::string callerName;
+        uint64_t callSiteVa = 0;
+        bool hasGate = false;
+        uint64_t gateVa = 0;
+        uint32_t gateSize = 0;
+        std::string gateInsn;
+        bool gateJumpsToAccept = false;
+    };
+    struct InternalGate {
+        bool valid = false;
+        uint64_t gateVa = 0;
+        uint32_t gateSize = 0;
+        std::string gateInsn;
+        bool gateJumpsToAccept = false;
+    };
+
+    const size_t n = localFns.size();
+    std::vector<std::vector<CallerEdge>> callersByIdx(n);
+    std::vector<std::vector<uint64_t>> writesByIdx(n);
+    std::vector<std::vector<uint64_t>> readsByIdx(n);
+    std::vector<InternalGate> internalGateByIdx(n);
+
+    auto findFnIdx = [&](uint64_t va) -> int {
+        for (size_t i = 0; i < n; ++i) {
+            if (localFns[i].address == va) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    auto pushUniqueU64 = [](std::vector<uint64_t>& vec, uint64_t v) {
+        if (std::find(vec.begin(), vec.end(), v) == vec.end()) vec.push_back(v);
+    };
+
+    for (size_t fi = 0; fi < n; ++fi) {
+        const auto& fn = localFns[fi];
+        size_t avail = 0;
+        const uint8_t* ptr = binary.ptrFromVA(fn.address, avail);
+        if (!ptr || avail < 4) continue;
+        const size_t scanLen = (std::min)(avail, static_cast<size_t>(fn.size ? (std::min)(fn.size, 2048u) : 512u));
+
+        bool hasLastJcc = false;
+        uint64_t lastJccVa = 0, lastJccTarget = 0;
+        uint32_t lastJccSize = 0;
+        std::string lastJccInsn;
+
+        for (size_t i = 0; i < scanLen; ++i) {
+            const uint64_t va = fn.address + i;
+            const uint8_t b0 = ptr[i];
+            const uint8_t b1 = (i + 1 < scanLen) ? ptr[i + 1] : 0u;
+            const uint8_t b2 = (i + 2 < scanLen) ? ptr[i + 2] : 0u;
+
+            if (i + 2 <= scanLen && b0 >= 0x70u && b0 <= 0x7Fu) {
+                hasLastJcc = true;
+                lastJccVa = va;
+                lastJccSize = 2;
+                lastJccTarget = static_cast<uint64_t>(static_cast<int64_t>(va + 2) + static_cast<int8_t>(b1));
+                lastJccInsn = std::string(kJccNames[b0 - 0x70u]) + " " + hexVa(lastJccTarget);
+            } else if (i + 6 <= scanLen && b0 == 0x0Fu && b1 >= 0x80u && b1 <= 0x8Fu) {
+                int32_t rel = 0;
+                std::memcpy(&rel, ptr + i + 2, 4);
+                hasLastJcc = true;
+                lastJccVa = va;
+                lastJccSize = 6;
+                lastJccTarget = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + rel);
+                lastJccInsn = std::string(kJccNames[b1 - 0x80u]) + " " + hexVa(lastJccTarget);
+            }
+
+            if ((b0 == 0xE8u || b0 == 0xE9u) && i + 5 <= scanLen) {
+                int32_t rel = 0;
+                std::memcpy(&rel, ptr + i + 1, 4);
+                const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(va + 5) + rel);
+                const int calleeIdx = findFnIdx(target);
+                if (calleeIdx >= 0 && static_cast<size_t>(calleeIdx) != fi) {
+                    CallerEdge edge;
+                    edge.callerVa = fn.address;
+                    edge.callerName = fn.name.empty() ? ("sub_" + hexVa(fn.address)) : fn.name;
+                    edge.callSiteVa = va;
+                    if (hasLastJcc && va >= lastJccVa && va - lastJccVa <= 32u) {
+                        edge.hasGate = true;
+                        edge.gateVa = lastJccVa;
+                        edge.gateSize = lastJccSize;
+                        edge.gateInsn = lastJccInsn;
+                        edge.gateJumpsToAccept = (lastJccTarget <= va);
+                    }
+                    callersByIdx[static_cast<size_t>(calleeIdx)].push_back(std::move(edge));
+                }
+            }
+
+            uint64_t writeDst = 0;
+            if (i + 7 <= scanLen && b0 == 0xC6u && b1 == 0x05u) {
+                int32_t disp = 0; std::memcpy(&disp, ptr + i + 2, 4);
+                writeDst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + disp);
+            } else if (i + 10 <= scanLen && b0 == 0xC7u && b1 == 0x05u) {
+                int32_t disp = 0; std::memcpy(&disp, ptr + i + 2, 4);
+                writeDst = static_cast<uint64_t>(static_cast<int64_t>(va + 10) + disp);
+            } else if (i + 6 <= scanLen && (b0 == 0x88u || b0 == 0x89u) && (b1 & 0xC7u) == 0x05u) {
+                int32_t disp = 0; std::memcpy(&disp, ptr + i + 2, 4);
+                writeDst = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + disp);
+            } else if (i + 7 <= scanLen && (b0 == 0x48u || b0 == 0x4Cu) && b1 == 0x89u && (b2 & 0xC7u) == 0x05u) {
+                int32_t disp = 0; std::memcpy(&disp, ptr + i + 3, 4);
+                writeDst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + disp);
+            }
+            if (writeDst && isDataVa(writeDst)) {
+                pushUniqueU64(writesByIdx[fi], writeDst);
+                if (!internalGateByIdx[fi].valid && hasLastJcc && va >= lastJccVa && va - lastJccVa <= 64u) {
+                    internalGateByIdx[fi] = { true, lastJccVa, lastJccSize, lastJccInsn, lastJccTarget <= va };
+                }
+            }
+
+            uint64_t readDst = 0;
+            if (i + 7 <= scanLen && ((b0 == 0x80u && b1 == 0x3Du) || (b0 == 0x83u && b1 == 0x3Du) || (b0 == 0xF6u && b1 == 0x05u))) {
+                int32_t disp = 0; std::memcpy(&disp, ptr + i + 2, 4);
+                readDst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + disp);
+            } else if (i + 10 <= scanLen && b0 == 0x81u && b1 == 0x3Du) {
+                int32_t disp = 0; std::memcpy(&disp, ptr + i + 2, 4);
+                readDst = static_cast<uint64_t>(static_cast<int64_t>(va + 10) + disp);
+            } else if (i + 6 <= scanLen && (b0 == 0x8Au || b0 == 0x8Bu) && (b1 & 0xC7u) == 0x05u) {
+                int32_t disp = 0; std::memcpy(&disp, ptr + i + 2, 4);
+                readDst = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + disp);
+            } else if (i + 7 <= scanLen && (b0 == 0x48u || b0 == 0x4Cu) && b1 == 0x8Bu && (b2 & 0xC7u) == 0x05u) {
+                int32_t disp = 0; std::memcpy(&disp, ptr + i + 3, 4);
+                readDst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + disp);
+            }
+            if (readDst && isDataVa(readDst) && !isStringVa(readDst)) {
+                pushUniqueU64(readsByIdx[fi], readDst);
+            }
+        }
+    }
+
+    struct Scored {
+        int score = 0;
+        StartupFunctionReadiness item;
+    };
+    std::vector<Scored> scored;
+    const uint64_t entryVa = binary.hasEntryPoint() ? binary.entryPointVA() : 0;
+
+    for (size_t fi = 0; fi < n; ++fi) {
+        const auto& fn = localFns[fi];
+        StartupFunctionReadiness item;
+        item.functionVA = fn.address;
+        item.functionName = fn.name.empty() ? ("sub_" + hexVa(fn.address)) : fn.name;
+        item.stateVarsRead = readsByIdx[fi];
+        item.stateVarsWritten = writesByIdx[fi];
+
+        const auto risk = AnalyzeFunctionStartLockRisk(binary, fn.address, fn.size);
+        item.blockingPrimitives = risk.blockingPrimitives;
+
+        const CallerEdge* gatedCaller = nullptr;
+        for (const auto& ce : callersByIdx[fi]) {
+            if (item.callers.size() < 4u)
+                item.callers.push_back(ce.callerName + " @ " + hexVa(ce.callerVa));
+            if (ce.hasGate) {
+                ++item.callerGateCount;
+                if (!gatedCaller) gatedCaller = &ce;
+            }
+        }
+        if (internalGateByIdx[fi].valid) ++item.callerGateCount;
+
+        for (uint64_t varVa : writesByIdx[fi]) {
+            for (size_t oi = 0; oi < n; ++oi) {
+                if (oi == fi) continue;
+                if (std::find(readsByIdx[oi].begin(), readsByIdx[oi].end(), varVa) != readsByIdx[oi].end()) {
+                    const std::string depName = localFns[oi].name.empty()
+                        ? ("sub_" + hexVa(localFns[oi].address))
+                        : localFns[oi].name;
+                    item.downstreamDependents.push_back({ localFns[oi].address, depName, varVa });
+                }
+            }
+        }
+
+        if (gatedCaller) {
+            item.hasPrimaryGate = true;
+            item.primaryGateVA = gatedCaller->gateVa;
+            item.primaryGateSize = gatedCaller->gateSize;
+            item.primaryGateInsn = gatedCaller->gateInsn;
+            item.primaryGateJumpsToAccept = gatedCaller->gateJumpsToAccept;
+            item.startConditionSummary = "Gated in caller " + gatedCaller->callerName + " by `" +
+                gatedCaller->gateInsn + "` @ " + hexVa(gatedCaller->gateVa) + ".";
+        } else if (internalGateByIdx[fi].valid) {
+            item.hasPrimaryGate = true;
+            item.primaryGateVA = internalGateByIdx[fi].gateVa;
+            item.primaryGateSize = internalGateByIdx[fi].gateSize;
+            item.primaryGateInsn = internalGateByIdx[fi].gateInsn;
+            item.primaryGateJumpsToAccept = internalGateByIdx[fi].gateJumpsToAccept;
+            item.startConditionSummary = "Internal branch `" + internalGateByIdx[fi].gateInsn + "` @ " +
+                hexVa(internalGateByIdx[fi].gateVa) + " guards state initialization.";
+        } else if (!callersByIdx[fi].empty()) {
+            item.startConditionSummary = "Called directly by " + callersByIdx[fi].front().callerName + ".";
+        } else if (entryVa && fn.address == entryVa) {
+            item.startConditionSummary = "Image entry point — executes first after OS loader / unpacker.";
+        } else {
+            item.startConditionSummary = "No direct static callers found (callback, vtable, or thread start).";
+        }
+
+        item.mayLockProcess = risk.mayLockProcessIfSkipped || !item.downstreamDependents.empty() || risk.hasBlockingWaitOrSpinLoop;
+
+        if (!item.downstreamDependents.empty()) {
+            const auto& d0 = item.downstreamDependents.front();
+            item.ifNotStartedImpact = "Downstream " + d0.functionName + " @ " + hexVa(d0.functionVA) +
+                " reads flag " + hexVa(d0.stateVarVA) + " == 0 and fails/stalls if " + item.functionName + " does not start.";
+        } else if (risk.hasBlockingWaitOrSpinLoop && risk.hasSpinWaitFlagVA) {
+            item.ifNotStartedImpact = "Spins waiting on " + hexVa(risk.spinWaitFlagVA) + " — locks process if upstream initializer never starts.";
+        } else if (!risk.blockingPrimitives.empty()) {
+            item.ifNotStartedImpact = "Touches sync/thread primitive " + risk.blockingPrimitives.front() + "; skipping can deadlock waiters.";
+        } else if (!writesByIdx[fi].empty()) {
+            item.ifNotStartedImpact = "Initializes global state " + hexVa(writesByIdx[fi].front()) + "; skipping leaves state unset.";
+        } else if (!readsByIdx[fi].empty()) {
+            item.ifNotStartedImpact = "Reads global state " + hexVa(readsByIdx[fi].front()) + "; fails if producer has not run.";
+        } else {
+            item.ifNotStartedImpact = "Local check/helper with no detected global state writes or blocking locks.";
+        }
+
+        item.recommendedAction = item.hasPrimaryGate
+            ? ("Bypass controlling branch at " + hexVa(item.primaryGateVA) + " (" + item.primaryGateInsn + ") instead of forcing early return.")
+            : (item.mayLockProcess
+                ? "Keep executing (do not apply Force Return 1); trace callers if not starting."
+                : "Safe to inspect or patch locally.");
+
+        int score = 0;
+        if (!item.downstreamDependents.empty()) score += 50 + static_cast<int>(item.downstreamDependents.size()) * 15;
+        if (risk.hasBlockingWaitOrSpinLoop) score += 45;
+        if (!risk.blockingPrimitives.empty()) score += 35;
+        if (gatedCaller) score += 30;
+        if (internalGateByIdx[fi].valid) score += 25;
+        if (!writesByIdx[fi].empty()) score += 15;
+        if (!readsByIdx[fi].empty()) score += 12;
+        if (entryVa && fn.address == entryVa) score += 10;
+
+        if (score > 0 || scored.size() < 8u) {
+            scored.push_back({ score, std::move(item) });
+        }
+    }
+
+    std::sort(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.item.functionVA < b.item.functionVA;
+    });
+    const size_t keep = (std::min)(scored.size(), size_t{24});
+    out.reserve(keep);
+    for (size_t i = 0; i < keep; ++i) out.push_back(std::move(scored[i].item));
+    return out;
 }
 
 StartupValidationResult ValidateStartupCandidate(
@@ -2591,6 +3096,218 @@ StartupDependencyTrace TracePrerequisiteStateDependency(
         }
     }
 
+    // Step 1b: If targetVA is inside an executable function and no local state-flag check was found,
+    // pivot into "Why won't this function start?" mode: trace multi-hop callers (up to 3 hops) and
+    // every conditional branch guarding calls to this function, plus any blocking waits / global
+    // state writes inside the function itself that would lock the process if skipped.
+    if (checkedVarVA == 0 && isVaInExecSection(targetVA)) {
+        uint64_t targetFnVA = targetVA;
+        uint32_t targetFnSize = 0;
+        std::string targetFnName = findFuncName(targetVA, targetFnVA);
+        for (const auto& f : functions) {
+            const uint32_t sz = f.size ? f.size : 256u;
+            if (targetVA >= f.address && targetVA < f.address + sz) {
+                targetFnVA = f.address;
+                targetFnSize = sz;
+                break;
+            }
+        }
+        const auto lockRisk = AnalyzeFunctionStartLockRisk(binary, targetFnVA, targetFnSize);
+
+        // Local helper to find a conditional gate before `siteVA` inside `funcStartVA`.
+        auto findGateBeforeCall = [&](uint64_t siteVA, uint64_t funcStartVA, StartupStateWriter& w) {
+            const uint64_t scanStart = std::max(funcStartVA, siteVA > 96 ? (siteVA - 96) : funcStartVA);
+            if (scanStart >= siteVA) return;
+            size_t avail = 0;
+            const uint8_t* p = binary.ptrFromVA(scanStart, avail);
+            const size_t span = std::min<size_t>(avail, static_cast<size_t>(siteVA - scanStart));
+            if (!p || span < 2) return;
+            uint64_t bestGateVA = 0;
+            uint32_t bestGateSize = 0;
+            bool bestJumpsToAccept = false;
+            std::string bestInsn;
+            for (size_t i = 0; i + 2 <= span; ++i) {
+                const uint64_t va = scanStart + i;
+                if (p[i] >= 0x70u && p[i] <= 0x7Fu) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 2) + static_cast<int8_t>(p[i + 1]));
+                    if (dst > siteVA && dst <= siteVA + 160) {
+                        bestGateVA = va; bestGateSize = 2; bestJumpsToAccept = false;
+                        bestInsn = std::string(jccNameFromCode(p[i] - 0x70u)) + " " + hexVa(dst);
+                    } else if (dst > va && dst <= siteVA) {
+                        bestGateVA = va; bestGateSize = 2; bestJumpsToAccept = true;
+                        bestInsn = std::string(jccNameFromCode(p[i] - 0x70u)) + " " + hexVa(dst);
+                    }
+                } else if (i + 6 <= span && p[i] == 0x0Fu && p[i + 1] >= 0x80u && p[i + 1] <= 0x8Fu) {
+                    const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + i + 2));
+                    if (dst > siteVA && dst <= siteVA + 512) {
+                        bestGateVA = va; bestGateSize = 6; bestJumpsToAccept = false;
+                        bestInsn = std::string(jccNameFromCode(p[i + 1] - 0x80u)) + " " + hexVa(dst);
+                    } else if (dst > va && dst <= siteVA) {
+                        bestGateVA = va; bestGateSize = 6; bestJumpsToAccept = true;
+                        bestInsn = std::string(jccNameFromCode(p[i + 1] - 0x80u)) + " " + hexVa(dst);
+                    }
+                }
+            }
+            if (bestGateVA) {
+                w.hasEnablerGate = true;
+                w.enablerGateVA = bestGateVA;
+                w.enablerGateSize = bestGateSize;
+                w.enablerGateJumpsToAccept = bestJumpsToAccept;
+                w.enablerGateInsn = bestInsn;
+                w.enablerSummary = bestJumpsToAccept
+                    ? ("Branch " + bestInsn + " @ " + hexVa(bestGateVA) + " jumps into the call path — convert to unconditional JMP so " + targetFnName + " always starts.")
+                    : ("Branch " + bestInsn + " @ " + hexVa(bestGateVA) + " skips past the call site — NOP it so " + targetFnName + " always starts.");
+            }
+        };
+
+        // Multi-hop BFS up the call graph (up to 3 hops) finding callers of targetFnVA.
+        struct HopNode {
+            uint64_t calleeVA = 0;
+            int depth = 0;
+            std::vector<std::string> chain;
+        };
+        std::vector<HopNode> frontier = { { targetFnVA, 0, { targetFnName } } };
+        std::unordered_set<uint64_t> visitedFuncs = { targetFnVA };
+        std::unordered_set<uint64_t> seenCalls;
+
+        for (int hop = 1; hop <= 3 && !frontier.empty() && trace.writers.size() < 12u; ++hop) {
+            std::vector<HopNode> nextFrontier;
+            for (const auto& node : frontier) {
+                for (const auto& csec : binary.sections()) {
+                    if (!csec.executable || csec.rawSize < 5 || csec.rawOffset >= bytes.size()) continue;
+                    const size_t cavail = std::min<size_t>(static_cast<size_t>(csec.rawSize),
+                                                           bytes.size() - static_cast<size_t>(csec.rawOffset));
+                    const size_t climit = std::min(cavail, kMaxScanBytes);
+                    const uint8_t* cp = bytes.data() + static_cast<size_t>(csec.rawOffset);
+                    const uint64_t cBase = imgBase + csec.virtualAddress;
+                    for (size_t k = 0; k + 5 <= climit && trace.writers.size() < 12u; ++k) {
+                        if (cp[k] != 0xE8u) continue;
+                        const uint64_t callVa = cBase + k;
+                        const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(callVa + 5) + readI32(cp + k + 1));
+                        if (dst != node.calleeVA) continue;
+                        if (!seenCalls.insert(callVa).second) continue;
+
+                        uint64_t callerFnVA = callVa;
+                        const std::string callerName = findFuncName(callVa, callerFnVA);
+                        std::vector<std::string> chain = { callerName };
+                        chain.insert(chain.end(), node.chain.begin(), node.chain.end());
+
+                        StartupStateWriter w;
+                        w.writeVA = callVa;
+                        w.functionVA = callerFnVA;
+                        w.functionName = callerName;
+                        w.instructionText = "call " + node.chain.front() + " (" + hexVa(node.calleeVA) + ")";
+                        w.valueWritten = "starts " + targetFnName;
+                        w.isEnablingWrite = true;
+                        w.hopDepth = hop;
+                        w.callerChain = chain;
+                        findGateBeforeCall(callVa, callerFnVA, w);
+                        trace.writers.push_back(std::move(w));
+
+                        if (callerFnVA != callVa && visitedFuncs.insert(callerFnVA).second) {
+                            nextFrontier.push_back({ callerFnVA, hop, std::move(chain) });
+                        }
+                    }
+                }
+            }
+            frontier = std::move(nextFrontier);
+        }
+
+        // Also scan inside the target function itself for internal guard branches skipping
+        // its own global state writes (e.g., `test eax, eax; je skip; mov byte ptr [flag], 1`).
+        uint64_t fnOff = 0;
+        if (binary.vaToOffset(targetFnVA, fnOff) && fnOff < bytes.size() && trace.writers.size() < 12u) {
+            const size_t fnScanLen = std::min<size_t>(
+                bytes.size() - static_cast<size_t>(fnOff),
+                targetFnSize > 0 ? std::min<size_t>(targetFnSize, 2048u) : 512u);
+            const uint8_t* fp = bytes.data() + static_cast<size_t>(fnOff);
+            for (size_t k = 0; k < fnScanLen && trace.writers.size() < 12u; ++k) {
+                const uint64_t wVa = targetFnVA + k;
+                const uint8_t b0 = fp[k];
+                const uint8_t b1 = (k + 1 < fnScanLen) ? fp[k + 1] : 0;
+                uint64_t dst = 0;
+                std::string insnText;
+                std::string valText;
+                if (k + 7 <= fnScanLen && b0 == 0xC6u && b1 == 0x05u) {
+                    dst = static_cast<uint64_t>(static_cast<int64_t>(wVa + 7) + readI32(fp + k + 2));
+                    const uint8_t imm = fp[k + 6];
+                    if (imm != 0 && isVaInDataSection(dst)) {
+                        insnText = "mov byte ptr [" + hexVa(dst) + "], " + std::to_string(imm);
+                        valText = std::to_string(imm) + " -> " + hexVa(dst);
+                    } else {
+                        dst = 0;
+                    }
+                } else if (k + 10 <= fnScanLen && b0 == 0xC7u && b1 == 0x05u) {
+                    dst = static_cast<uint64_t>(static_cast<int64_t>(wVa + 10) + readI32(fp + k + 2));
+                    const uint32_t imm = static_cast<uint32_t>(readI32(fp + k + 6));
+                    if (imm != 0 && isVaInDataSection(dst)) {
+                        insnText = "mov dword ptr [" + hexVa(dst) + "], " + hexVa(imm);
+                        valText = hexVa(imm) + " -> " + hexVa(dst);
+                    } else {
+                        dst = 0;
+                    }
+                }
+                if (!dst) continue;
+                StartupStateWriter w;
+                w.writeVA = wVa;
+                w.functionVA = targetFnVA;
+                w.functionName = targetFnName;
+                w.instructionText = insnText;
+                w.valueWritten = valText;
+                w.isEnablingWrite = true;
+                w.hopDepth = 0;
+                w.callerChain = { targetFnName };
+                findGateBeforeCall(wVa, targetFnVA, w);
+                if (w.hasEnablerGate) {
+                    trace.writers.push_back(std::move(w));
+                }
+            }
+        }
+
+        // Also check if this function spins on a global flag (`spinWaitFlagVA`) — if so, trace it!
+        if (lockRisk.hasSpinWaitFlagVA) {
+            checkedVarVA = lockRisk.spinWaitFlagVA;
+            trace.blockingPrimitives = lockRisk.blockingPrimitives;
+            trace.lockImpactSummary = lockRisk.plainRiskReason;
+        } else if (!trace.writers.empty() || lockRisk.mayLockProcessIfSkipped) {
+            trace.valid = true;
+            trace.isFunctionStartTrace = true;
+            trace.targetFunctionVA = targetFnVA;
+            trace.targetFunctionName = targetFnName;
+            trace.errorCheckVA = targetFnVA;
+            trace.hasErrorCheckVA = true;
+            trace.checkedVarLabel = "start_of_" + targetFnName;
+            trace.blockingPrimitives = lockRisk.blockingPrimitives;
+            trace.lockImpactSummary = lockRisk.plainRiskReason;
+            trace.whyNaivePatchFails =
+                "Function " + targetFnName + " (" + hexVa(targetFnVA) + ") may never start if an upstream caller branch skips its call site. " +
+                (lockRisk.mayLockProcessIfSkipped
+                    ? lockRisk.plainRiskReason
+                    : "Bypass the controlling upstream caller gate below so this function executes cleanly instead of skipping callers with Force Return 1.");
+
+            std::stable_sort(trace.writers.begin(), trace.writers.end(),
+                             [](const StartupStateWriter& a, const StartupStateWriter& b) {
+                                 if (a.hasEnablerGate != b.hasEnablerGate) return a.hasEnablerGate > b.hasEnablerGate;
+                                 if (a.hopDepth != b.hopDepth) return a.hopDepth < b.hopDepth;
+                                 return a.writeVA < b.writeVA;
+                             });
+
+            trace.stepByStepGuide.push_back("1. Target function " + targetFnName + " @ " + hexVa(targetFnVA) +
+                                            " has " + std::to_string(trace.writers.size()) + " traced caller site(s) across up to 3 call-graph hops.");
+            if (!trace.writers.empty() && trace.writers.front().hasEnablerGate) {
+                const auto& g = trace.writers.front();
+                trace.stepByStepGuide.push_back("2. Controlling upstream gate `" + g.enablerGateInsn + "` @ " +
+                                                hexVa(g.enablerGateVA) + " in " + g.functionName +
+                                                " decides whether " + targetFnName + " starts — use Auto-Bypass Gate there.");
+            }
+            if (!lockRisk.criticalSideEffects.empty()) {
+                trace.stepByStepGuide.push_back("3. Side-effect guard: " + lockRisk.criticalSideEffects.front() +
+                                                " — do NOT blindly apply `Force Return 1` or the process may lock.");
+            }
+            return trace;
+        }
+    }
+
     if (checkedVarVA == 0) return trace;
 
     trace.valid = true;
@@ -2886,6 +3603,154 @@ StartupDependencyTrace TracePrerequisiteStateDependency(
     }
 
     return trace;
+}
+
+StartupFunctionLockRisk AnalyzeFunctionStartLockRisk(
+    const BinaryFile& binary,
+    uint64_t functionVA,
+    uint32_t functionSize) {
+    StartupFunctionLockRisk risk;
+    if (!binary.loaded() || functionVA == 0) return risk;
+
+    size_t avail = 0;
+    const uint8_t* p = binary.ptrFromVA(functionVA, avail);
+    if (!p || avail < 4) return risk;
+
+    const size_t scanLen = std::min<size_t>(avail, functionSize ? std::min<uint32_t>(functionSize, 2048u) : 512u);
+    const bool is64 = binary.is64Bit();
+    const uint64_t imgBase = binary.imageBase();
+
+    auto isVaInData = [&](uint64_t va) -> bool {
+        for (const auto& s : binary.sections()) {
+            const uint64_t lo = imgBase + s.virtualAddress;
+            const uint64_t sz = std::max(s.virtualSize, s.rawSize);
+            if (va >= lo && va < lo + sz) return !s.executable;
+        }
+        return false;
+    };
+    auto readI32 = [](const uint8_t* q) -> int32_t {
+        int32_t v = 0; std::memcpy(&v, q, 4); return v;
+    };
+    auto readU32 = [](const uint8_t* q) -> uint32_t {
+        uint32_t v = 0; std::memcpy(&v, q, 4); return v;
+    };
+
+    // Map known IAT addresses to blocking/sync/thread API names.
+    std::unordered_map<uint64_t, std::string> syncIatMap;
+    for (const auto& im : binary.imports()) {
+        if (!im.addressKnown || im.iatVA == 0) continue;
+        const std::string ln = toLower(im.name);
+        if (containsAny(ln, {
+                "waitforsingleobject", "waitformultipleobjects", "entercriticalsection",
+                "leavecriticalsection", "acquiresrwlock", "releasesrwlock",
+                "sleepconditionvariable", "wakeconditionvariable", "wakeallconditionvariable",
+                "waitonaddress", "msgwaitformultipleobjects", "suspendthread", "resumethread",
+                "createthread", "_beginthread", "setevent", "resetevent", "releasemutex",
+                "releasesemaphore", "enablewindow" })) {
+            syncIatMap[im.iatVA] = im.name;
+        }
+    }
+
+    size_t globalWriteCount = 0;
+    uint64_t lastReadDataVA = 0;
+    for (size_t i = 0; i < scanLen; ++i) {
+        const uint64_t va = functionVA + i;
+        // Detect global state writes (x64 RIP-relative)
+        if (is64) {
+            if (i + 7 <= scanLen && p[i] == 0xC6u && p[i + 1] == 0x05u) {
+                const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 2));
+                if (isVaInData(dst)) {
+                    ++globalWriteCount;
+                    if (risk.criticalSideEffects.size() < 4u)
+                        risk.criticalSideEffects.push_back("Initializes global state byte @ " + hexVa(dst));
+                }
+            } else if (i + 10 <= scanLen && p[i] == 0xC7u && p[i + 1] == 0x05u) {
+                const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 10) + readI32(p + i + 2));
+                if (isVaInData(dst)) {
+                    ++globalWriteCount;
+                    if (risk.criticalSideEffects.size() < 4u)
+                        risk.criticalSideEffects.push_back("Initializes global state dword @ " + hexVa(dst));
+                }
+            } else if (i + 6 <= scanLen && (p[i] == 0x88u || p[i] == 0x89u) && (p[i + 1] & 0xC7u) == 0x05u) {
+                const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + i + 2));
+                if (isVaInData(dst)) {
+                    ++globalWriteCount;
+                    if (risk.criticalSideEffects.size() < 4u)
+                        risk.criticalSideEffects.push_back("Writes global state @ " + hexVa(dst));
+                }
+            }
+            // Track RIP-relative reads to detect spin-wait loops (`cmp [rip+flag], 0; je <back>`)
+            if (i + 7 <= scanLen &&
+                ((p[i] == 0x80u && p[i + 1] == 0x3Du) ||
+                 (p[i] == 0x83u && p[i + 1] == 0x3Du) ||
+                 (p[i] == 0xF6u && p[i + 1] == 0x05u))) {
+                const uint64_t memVa = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 2));
+                if (isVaInData(memVa)) lastReadDataVA = memVa;
+            }
+            // Indirect IAT call `FF 15 disp32`
+            if (i + 6 <= scanLen && p[i] == 0xFFu && p[i + 1] == 0x15u) {
+                const uint64_t iatVa = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + i + 2));
+                auto it = syncIatMap.find(iatVa);
+                if (it != syncIatMap.end()) {
+                    risk.blockingPrimitives.push_back(it->second);
+                    risk.criticalSideEffects.push_back("Calls sync/thread API " + it->second + " @ " + hexVa(va));
+                    const std::string ln = toLower(it->second);
+                    if (containsAny(ln, { "wait", "entercritical", "acquiresrw", "sleepcondition", "suspend" }))
+                        risk.hasBlockingWaitOrSpinLoop = true;
+                }
+            }
+        } else {
+            if (i + 7 <= scanLen && p[i] == 0xC6u && p[i + 1] == 0x05u) {
+                const uint64_t dst = readU32(p + i + 2);
+                if (isVaInData(dst)) {
+                    ++globalWriteCount;
+                    if (risk.criticalSideEffects.size() < 4u)
+                        risk.criticalSideEffects.push_back("Initializes global state byte @ " + hexVa(dst));
+                }
+            }
+            if (i + 6 <= scanLen && p[i] == 0xFFu && p[i + 1] == 0x15u) {
+                const uint64_t iatVa = readU32(p + i + 2);
+                auto it = syncIatMap.find(iatVa);
+                if (it != syncIatMap.end()) {
+                    risk.blockingPrimitives.push_back(it->second);
+                    risk.criticalSideEffects.push_back("Calls sync/thread API " + it->second + " @ " + hexVa(va));
+                    const std::string ln = toLower(it->second);
+                    if (containsAny(ln, { "wait", "entercritical", "acquiresrw", "sleepcondition", "suspend" }))
+                        risk.hasBlockingWaitOrSpinLoop = true;
+                }
+            }
+        }
+
+        // Spin-wait loop detector: short backward Jcc (`74..75` with negative rel8) right after reading a global flag
+        if (lastReadDataVA != 0 && i + 2 <= scanLen && (p[i] == 0x74u || p[i] == 0x75u)) {
+            const int8_t rel8 = static_cast<int8_t>(p[i + 1]);
+            if (rel8 < 0 && rel8 >= -24) {
+                risk.hasBlockingWaitOrSpinLoop = true;
+                risk.hasSpinWaitFlagVA = true;
+                risk.spinWaitFlagVA = lastReadDataVA;
+                risk.blockingPrimitives.push_back("Spin-wait loop on " + hexVa(lastReadDataVA) + " @ " + hexVa(va));
+                risk.criticalSideEffects.push_back("Spins waiting for global flag " + hexVa(lastReadDataVA) + " to become ready");
+            }
+        }
+    }
+
+    if (globalWriteCount > 0 || !risk.blockingPrimitives.empty() || risk.hasBlockingWaitOrSpinLoop) {
+        risk.mayLockProcessIfSkipped = true;
+        if (risk.hasBlockingWaitOrSpinLoop && risk.hasSpinWaitFlagVA) {
+            risk.plainRiskReason =
+                "Function waits in a spin-loop on global state " + hexVa(risk.spinWaitFlagVA) +
+                " — if the upstream initializer fails to start or is skipped, the process locks/hangs.";
+        } else if (!risk.blockingPrimitives.empty()) {
+            risk.plainRiskReason =
+                "Function touches synchronization/thread primitive `" + risk.blockingPrimitives.front() +
+                "`. Forcing early `return 1` skips setup/unlocking and can deadlock or lock the process.";
+        } else {
+            risk.plainRiskReason =
+                "Function initializes " + std::to_string(globalWriteCount) +
+                " global state variable(s). Forcing early `return 1` prevents initialization from running and can prevent downstream functions from starting or lock the process.";
+        }
+    }
+    return risk;
 }
 
 StartupFunctionLockRisk AnalyzeFunctionStartLockRisk(

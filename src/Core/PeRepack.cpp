@@ -2486,6 +2486,7 @@ bool ParseJsonPatchLauncherManifest(std::string_view jsonText,
         (void)extractBoolField(jsonText, "isUnpackedApp", manifestOut.isUnpackedTarget);
     }
     (void)extractBoolField(jsonText, "preferUnpackedTarget", manifestOut.preferUnpackedTarget);
+    (void)extractBoolField(jsonText, "hasSelfIntegrityCheck", manifestOut.hasSelfIntegrityCheck);
     (void)extractBoolField(jsonText, "targetIs64", manifestOut.targetIs64);
     uint64_t imgBase = 0, imgSize = 0, settle = 0, timeout = 0;
     if (extractU64Field(jsonText, "imageBase", imgBase) ||
@@ -3032,6 +3033,8 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "echo   --wait               Run patch host synchronously and propagate exit code\r\n";
     out += "echo   --dr                 Force hardware DR0-DR3 virtual-patch session mode\r\n";
     out += "echo   --force-ram          Force non-debug runtime RAM patching mode\r\n";
+    out += "echo   --post-init          Wait for startup self-CRC / unpack verification before RAM patch\r\n";
+    out += "echo   --pre-entry          Force pre-entry CREATE_SUSPENDED RAM patch before instruction #1\r\n";
     out += "echo   --no-proc-check      Skip interactive preflight process check\r\n";
     out += "echo   Audit log: \"%DS_LOG%\"\r\n";
     out += "exit /b 0\r\n";

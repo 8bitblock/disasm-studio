@@ -3248,6 +3248,13 @@ bool App::savePatchLauncher(bool immediateMode) {
             detectedSelfCheck = scan.hasVirtualizedSelfCrc || !scan.findings.empty();
         }
         manifest.hasSelfIntegrityCheck = detectedSelfCheck;
+        if ((manifest.hasSelfIntegrityCheck || manifest.isUnpackedTarget) &&
+            manifest.settleDelayMs == 0) {
+            // Allow startup self-CRC / packer verification to run on pristine .text
+            // bytes before applying live RAM patches so the target does not abort
+            // with "File corrupted / manipulated".
+            manifest.settleDelayMs = 600;
+        }
     }
 
     // When exporting a Patch Launcher from an unpacked analysis binary (e.g.
