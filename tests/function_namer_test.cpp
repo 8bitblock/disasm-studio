@@ -852,8 +852,53 @@ int main() {
         e.singleCalleeIsTailJump = true;
         CHECK_EQ(GuessFromEvidence(e).name, "j_hash_fnv1a_32");
         e.singleCalleeIsTailJump = false;
-        e.instrCount = 8;
+        e.instrCount = 24;
         CHECK_EQ(GuessFromEvidence(e).name, "hash_fnv1a_32_wrapper_candidate");
+    }
+
+    // ---- broadened general API names, Username subject, and new algorithm candidates ----
+    CHECK_EQ(GuessFromEvidence(apis({"CreateWindowExW"})).name, "create_window");
+    CHECK_EQ(GuessFromEvidence(apis({"SetTimer"})).name, "manage_timer");
+    CHECK_EQ(GuessFromEvidence(apis({"EnterCriticalSection"})).name, "sync_lock");
+    CHECK_EQ(GuessFromEvidence(apis({"SetEvent"})).name, "signal_event");
+    CHECK_EQ(GuessFromEvidence(apis({"BCryptGenRandom"})).name, "generate_random");
+    CHECK_EQ(GuessFromEvidence(apis({"RtlDecompressBuffer"})).name, "decompress_data");
+    CHECK_EQ(GuessFromEvidence(apis({"MultiByteToWideChar"})).name, "convert_text_encoding");
+    CHECK_EQ(GuessFromEvidence(apis({"strtol"})).name, "parse_number");
+    CHECK_EQ(GuessFromEvidence(apis({"GetModuleFileNameW"})).name, "query_module_info");
+    CHECK_EQ(GuessFromEvidence(apis({"GetFileAttributesW"})).name, "query_file_info");
+    {
+        FuncEvidence e; e.instrCount = 32; e.callCount = 4;
+        e.apis = {"CryptAcquireContextW", "CryptCreateHash", "CryptHashData", "CryptGetHashParam"};
+        e.apiCallSequence = e.apis;
+        e.strings = {"Enter username"};
+        CHECK_EQ(GuessFromEvidence(e).name, "usernameHashing");
+
+        // Username string alone without an operation workflow must NOT fabricate a name.
+        FuncEvidence lonely; lonely.instrCount = 24; lonely.callCount = 0;
+        lonely.strings = {"Enter username"};
+        CHECK(!GuessFromEvidence(lonely).guessed);
+    }
+    {
+        FuncEvidence e; e.instrCount = 20; e.callCount = 0;
+        e.detectedAlgorithm = "sha1";
+        CHECK_EQ(GuessFromEvidence(e).name, "sha1_transform_candidate");
+        e.detectedAlgorithm = "murmur3";
+        CHECK_EQ(GuessFromEvidence(e).name, "murmur3_hash_candidate");
+        e.detectedAlgorithm = "sdbm";
+        CHECK_EQ(GuessFromEvidence(e).name, "sdbm_hash_candidate");
+        e.detectedAlgorithm = "adler32";
+        CHECK_EQ(GuessFromEvidence(e).name, "adler32_checksum_candidate");
+        e.detectedAlgorithm = "hex_codec";
+        CHECK_EQ(GuessFromEvidence(e).name, "hex_encode_decode_candidate");
+        e.detectedAlgorithm = "base64";
+        CHECK_EQ(GuessFromEvidence(e).name, "base64_codec_candidate");
+        e.detectedAlgorithm = "memcpy_loop";
+        CHECK_EQ(GuessFromEvidence(e).name, "copy_memory_loop_candidate");
+        e.detectedAlgorithm = "memset_loop";
+        CHECK_EQ(GuessFromEvidence(e).name, "fill_memory_loop_candidate");
+        e.detectedAlgorithm = "memcmp_loop";
+        CHECK_EQ(GuessFromEvidence(e).name, "compare_memory_loop_candidate");
     }
 
     if (g_fail == 0) std::printf("function_namer_test: ALL PASS\n");

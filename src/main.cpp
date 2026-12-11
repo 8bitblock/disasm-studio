@@ -1150,6 +1150,74 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
         return true;
     };
 
+    // Inspect visible top-level windows/dialogs owned by `pid` for self-integrity /
+    // "File corrupted" tamper alerts so Phase A/B do not mistake a blocking MessageBox
+    // for a successful launch.
+    auto detectChildTamperDialog = [](uint32_t pid, std::string& matchedOut) -> bool {
+        matchedOut.clear();
+        if (pid == 0) return false;
+        struct TamperScanCtx {
+            uint32_t pid = 0;
+            bool found = false;
+            std::string matched;
+        };
+        auto matchesTamperText = [](const std::wstring& w) -> bool {
+            if (w.empty()) return false;
+            std::string low;
+            low.reserve(w.size());
+            for (wchar_t ch : w) {
+                if (ch >= L'A' && ch <= L'Z') low.push_back(static_cast<char>(ch - L'A' + L'a'));
+                else if (ch >= 0x20 && ch < 0x7F) low.push_back(static_cast<char>(ch));
+            }
+            static constexpr const char* kNeedles[] = {
+                "file corrupt", "is corrupt", "corrupted", "manipulated",
+                "tampered", "integrity check", "checksum", "binary has been modified",
+                "file has been modified", "executable has been modified",
+            };
+            for (const char* n : kNeedles) {
+                if (low.find(n) != std::string::npos) return true;
+            }
+            return false;
+        };
+        TamperScanCtx ctx{ pid, false, {} };
+        auto checkHwndText = [&](HWND hwnd) {
+            if (ctx.found) return;
+            wchar_t buf[512]{};
+            const int len = ::GetWindowTextW(hwnd, buf, static_cast<int>(std::size(buf)) - 1);
+            if (len > 0) {
+                std::wstring w(buf, static_cast<size_t>(len));
+                if (matchesTamperText(w)) {
+                    ctx.found = true;
+                    ctx.matched = Utf8FromWide(w.c_str());
+                }
+            }
+        };
+        struct EnumBundle {
+            TamperScanCtx* ctx;
+            decltype(checkHwndText)* check;
+        } bundle{ &ctx, &checkHwndText };
+
+        ::EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* b = reinterpret_cast<EnumBundle*>(lp);
+            if (!::IsWindowVisible(hwnd)) return TRUE;
+            DWORD wpid = 0;
+            ::GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid != b->ctx->pid) return TRUE;
+            (*b->check)(hwnd);
+            if (!b->ctx->found) {
+                ::EnumChildWindows(hwnd, [](HWND child, LPARAM clp) -> BOOL {
+                    auto* cb = reinterpret_cast<EnumBundle*>(clp);
+                    (*cb->check)(child);
+                    return cb->ctx->found ? FALSE : TRUE;
+                }, lp);
+            }
+            return b->ctx->found ? FALSE : TRUE;
+        }, reinterpret_cast<LPARAM>(&bundle));
+
+        if (ctx.found) matchedOut = std::move(ctx.matched);
+        return ctx.found;
+    };
+
     const bool useNonDebugRamMode =
         !cliOpts.forceDrMode &&
         (cliOpts.forceRamMode ||
@@ -1159,8 +1227,9 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
     audit.write("INFO", "MODE_SELECT",
                 useNonDebugRamMode
                     ? "Selected mode=non_debug_ram_patch (0 debuggers attached, DebugPort=0)"
-                    : "Selected mode=hardware_dr_virtual_patch (explicit --dr opt-in)");
+                    : "Selected mode=hardware_dr_virtual_patch (zero-byte .text DR0-DR3)");
 
+    bool escalateToDrMode = false;
     if (useNonDebugRamMode) {
         if (manifest.memoryWriteSpans.empty()) {
             audit.write("ERROR", "RAM_NO_SPANS", "Non-debug RAM mode selected with 0 memoryWriteSpans");
@@ -1177,7 +1246,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
              effectiveSettleMs == 0);
         if (!allowPreEntryPatch && effectiveSettleMs == 0 &&
             (manifest.hasSelfIntegrityCheck || manifest.isUnpackedTarget || cliOpts.forcePostInit)) {
-            effectiveSettleMs = 600;
+            effectiveSettleMs = manifest.hasSelfIntegrityCheck ? 1200 : 600;
         }
         audit.write("INFO", "RAM_TIMING_POLICY",
                     "allowPreEntry=" + std::string(allowPreEntryPatch ? "1" : "0") +
@@ -1272,27 +1341,41 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                         preSession.close();
                         if (preWriteOk) {
                             // Resume target and observe briefly without attaching any debugger:
-                            // if an undetected startup self-CRC check aborts immediately with a
-                            // non-zero exit code, retry cleanly in post-init settle mode.
+                            // if an undetected startup self-CRC check aborts immediately OR pops a
+                            // "File corrupted / manipulated" MessageBox dialog, terminate the failed
+                            // pre-entry attempt and retry cleanly in post-init settle mode.
                             suspGuard.resumeNow();
-                            bool earlyNonZeroCrash = false;
+                            bool earlyTamperOrCrash = false;
                             DWORD earlyExitCode = 0;
+                            std::string tamperDialogText;
                             if (attempt == 0 && !cliOpts.forcePreEntry && suspGuard.hProcess) {
-                                if (::WaitForSingleObject(suspGuard.hProcess, 450) == WAIT_OBJECT_0 &&
-                                    ::GetExitCodeProcess(suspGuard.hProcess, &earlyExitCode) &&
-                                    earlyExitCode != 0 && earlyExitCode != STILL_ACTIVE) {
-                                    earlyNonZeroCrash = true;
+                                const uint64_t watchStart = ::GetTickCount64();
+                                while (::GetTickCount64() - watchStart < 850) {
+                                    const DWORD wr = ::WaitForSingleObject(suspGuard.hProcess, 50);
+                                    if (wr == WAIT_OBJECT_0) {
+                                        if (::GetExitCodeProcess(suspGuard.hProcess, &earlyExitCode) &&
+                                            earlyExitCode != 0 && earlyExitCode != STILL_ACTIVE) {
+                                            earlyTamperOrCrash = true;
+                                        }
+                                        break;
+                                    }
+                                    if (detectChildTamperDialog(childPid, tamperDialogText)) {
+                                        earlyTamperOrCrash = true;
+                                        (void)::TerminateProcess(suspGuard.hProcess, 1);
+                                        break;
+                                    }
                                 }
                             }
                             suspGuard.closeHandles();
-                            if (earlyNonZeroCrash) {
+                            if (earlyTamperOrCrash) {
                                 audit.write("WARN", "PRE_ENTRY_EARLY_EXIT_RETRY_POST_INIT",
                                             "Child pid=" + std::to_string(childPid) +
-                                            " exited within 450ms after pre-entry patch (exitCode=" +
-                                            std::to_string(earlyExitCode) +
-                                            ", likely startup self-integrity check); retrying with post-init settle=600ms");
+                                            (!tamperDialogText.empty()
+                                                ? (" displayed tamper dialog \"" + tamperDialogText + "\"")
+                                                : (" exited within 850ms (exitCode=" + std::to_string(earlyExitCode) + ")")) +
+                                            " after pre-entry patch; retrying with post-init settle=1200ms");
                                 allowPreEntryPatch = false;
-                                effectiveSettleMs = 600;
+                                effectiveSettleMs = 1200;
                                 continue;
                             }
                             audit.write("INFO", "RAM_PRE_ENTRY_COMPLETE",
@@ -1313,7 +1396,8 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             // Immediately resume the primary thread so startup self-CRC / packer verification
             // runs on 100% pristine bytes before we apply any live RAM patches.
             HANDLE hChildWait = nullptr;
-            if ((manifest.hasSelfIntegrityCheck || cliOpts.forcePostInit) && suspGuard.hProcess) {
+            if ((manifest.hasSelfIntegrityCheck || cliOpts.forcePostInit || effectiveSettleMs >= 600) &&
+                suspGuard.hProcess) {
                 (void)::DuplicateHandle(::GetCurrentProcess(), suspGuard.hProcess,
                                         ::GetCurrentProcess(), &hChildWait,
                                         SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0);
@@ -1323,7 +1407,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             if (hChildWait) {
                 // For GUI apps with self-integrity checks, wait briefly for startup init/idle
                 // (WaitForInputIdle returns immediately with WAIT_FAILED on console apps).
-                const DWORD idleWait = (std::min)(effectiveSettleMs, DWORD{1500});
+                const DWORD idleWait = (std::min)(effectiveSettleMs, DWORD{2500});
                 if (idleWait > 0) (void)::WaitForInputIdle(hChildWait, idleWait);
                 ::CloseHandle(hChildWait);
                 hChildWait = nullptr;
@@ -1533,6 +1617,45 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                     }
                     freezeGuard.resumeAll();
                     writeSession.close();
+                    // If continuous in-memory .text CRC triggers a tamper dialog or immediate
+                    // non-zero exit right after RAM patching, escalate cleanly to zero-byte DR0-DR3.
+                    if (!cliOpts.forceRamMode && !manifest.virtualRules.empty() && appliedCount > 0) {
+                        HANDLE hWatch = ::OpenProcess(
+                            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                            FALSE, childPid);
+                        if (hWatch) {
+                            bool continuousTamper = false;
+                            std::string tamperMsg;
+                            DWORD exitCode = 0;
+                            const uint64_t postStart = ::GetTickCount64();
+                            while (::GetTickCount64() - postStart < 750) {
+                                const DWORD wr = ::WaitForSingleObject(hWatch, 50);
+                                if (wr == WAIT_OBJECT_0) {
+                                    if (::GetExitCodeProcess(hWatch, &exitCode) &&
+                                        exitCode != 0 && exitCode != STILL_ACTIVE) {
+                                        continuousTamper = true;
+                                    }
+                                    break;
+                                }
+                                if (detectChildTamperDialog(childPid, tamperMsg)) {
+                                    continuousTamper = true;
+                                    (void)::TerminateProcess(hWatch, 1);
+                                    break;
+                                }
+                            }
+                            ::CloseHandle(hWatch);
+                            if (continuousTamper) {
+                                audit.write("WARN", "RAM_CONTINUOUS_CRC_ESCALATE_DR",
+                                            "Child pid=" + std::to_string(childPid) +
+                                            (!tamperMsg.empty()
+                                                ? (" displayed tamper dialog \"" + tamperMsg + "\"")
+                                                : (" exited with code=" + std::to_string(exitCode))) +
+                                            " after post-init RAM patch; escalating to zero-byte DR0-DR3 virtual patching");
+                                escalateToDrMode = true;
+                                break;
+                            }
+                        }
+                    }
                     audit.write("INFO", "RAM_COMPLETE",
                                 "Completed runtime RAM patching for childPid=" + std::to_string(childPid) +
                                 " applied=" + std::to_string(appliedCount) +
@@ -1552,9 +1675,10 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                 }
                 ::Sleep(2);
             }
+            if (escalateToDrMode) break;
             if (!retryImmediate) break;
         }
-        return 1;
+        if (!escalateToDrMode) return 1;
     }
 
     if (manifest.virtualRules.empty()) {

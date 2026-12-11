@@ -3240,20 +3240,27 @@ bool App::savePatchLauncher(bool immediateMode) {
         !normalSibling.empty() ||
         isUnpackedPathName;
     manifest.isUnpackedTarget = isUnpackedBinary;
+    bool hasContinuousSelfCrc = false;
     {
-        bool detectedSelfCheck = !repackPopup_.sanitizeSelected.empty();
-        if (!detectedSelfCheck) {
-            const IntegritySanitizeReport scan =
-                ScanPeIntegrityChecks(bin, ctx_.staticDisassembler(), ctx_.staticRuntimeMetadata().packer);
-            detectedSelfCheck = scan.hasVirtualizedSelfCrc || !scan.findings.empty();
-        }
+        const IntegritySanitizeReport scan =
+            ScanPeIntegrityChecks(bin, ctx_.staticDisassembler(), ctx_.staticRuntimeMetadata().packer);
+        const bool hasProtectorCrcApi = std::any_of(
+            scan.findings.begin(), scan.findings.end(),
+            [](const IntegritySanitizeFinding& f) {
+                return f.kind == IntegritySanitizeKind::ProtectorCrcApiCall;
+            });
+        hasContinuousSelfCrc = scan.hasVirtualizedSelfCrc || hasProtectorCrcApi;
+        const bool detectedSelfCheck =
+            !repackPopup_.sanitizeSelected.empty() ||
+            hasContinuousSelfCrc ||
+            !scan.findings.empty();
         manifest.hasSelfIntegrityCheck = detectedSelfCheck;
         if ((manifest.hasSelfIntegrityCheck || manifest.isUnpackedTarget) &&
             manifest.settleDelayMs == 0) {
-            // Allow startup self-CRC / packer verification to run on pristine .text
+            // Allow startup self-CRC / unpack verification to run on 100% pristine .text
             // bytes before applying live RAM patches so the target does not abort
             // with "File corrupted / manipulated".
-            manifest.settleDelayMs = 600;
+            manifest.settleDelayMs = manifest.hasSelfIntegrityCheck ? 1200 : 600;
         }
     }
 
@@ -3353,11 +3360,18 @@ bool App::savePatchLauncher(bool immediateMode) {
         allCodeSpansCompiledToDr = compileActiveVirtualPatchRules(manifest.virtualRules, drCompileErr);
     }
 
-    if (!manifest.memoryWriteSpans.empty()) {
+    if (hasContinuousSelfCrc && allCodeSpansCompiledToDr && !manifest.virtualRules.empty()) {
+        // Targets with virtualized/continuous in-memory `.text` self-CRC (VMProtect,
+        // Themida, Enigma, Protector CRC APIs) trigger "File corrupted / manipulated" if
+        // any `.text` byte is modified in RAM. Default to zero-byte hardware DR0-DR3
+        // execution rules (keeping `.text` 100% pristine in RAM and on disk), while
+        // retaining `memoryWriteSpans` for hybrid `.rdata`/`.data` spans and `--force-ram`.
+        manifest.useMemoryWriteFallback = false;
+    } else if (!manifest.memoryWriteSpans.empty()) {
         // Default to zero-debugger runtime RAM patching (0 Win32 debuggers attached,
-        // EPROCESS->DebugPort == 0, 0 kernel DebugObjects, pre-entry suspended write for
-        // non-packed PEs + RAII frozen-thread write for packed PEs). Compiled virtualRules
-        // are still stored in the manifest for explicit `--dr` opt-in on continuous .text CRC apps.
+        // EPROCESS->DebugPort == 0, 0 kernel DebugObjects, post-init settle for
+        // self-integrity/packed PEs, pre-entry suspended write for clean non-packed PEs).
+        // Compiled virtualRules stay stored in the manifest for `--dr` or automatic fallback.
         manifest.useMemoryWriteFallback = true;
     } else if (allCodeSpansCompiledToDr && !manifest.virtualRules.empty()) {
         manifest.useMemoryWriteFallback = false;
@@ -3457,7 +3471,7 @@ bool App::savePatchLauncher(bool immediateMode) {
         return false;
     }
     const std::string cmdScript = BuildPatchLauncherBatchScript(
-        hostUtf8, manifestLeafUtf8, manifest.preferUnpackedTarget);
+        hostUtf8, manifestLeafUtf8, manifest);
     std::vector<uint8_t> cmdBytes(cmdScript.begin(), cmdScript.end());
 
     const std::filesystem::path targetPathFs = pathFromUtf8(targetExe);

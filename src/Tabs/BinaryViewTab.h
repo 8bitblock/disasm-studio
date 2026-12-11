@@ -1252,10 +1252,13 @@ private:
     bool prereqSnippetFollowCalls_ = true;
     char prereqTraceTarget_[96]{};
     StartupDependencyTrace prereqCustomTrace_;
+    StagePrerequisiteDiagnosis prereqStageDiag_;
+    std::vector<StringGateRoute> prereqStringGates_;
 
     std::vector<std::string> decompPythonSplitLines_;
 
     const StartupRequirementsReport& ensureStartupRequirements(AppContext& ctx);
+    void traceStringOrFunctionInPrerequisites(AppContext& ctx, uint64_t targetVA, const std::string& label);
     void renderPrerequisites(AppContext& ctx);
     void renderBpGutterPopup(AppContext& ctx);
     void renderFunctionAbiGuideSection(AppContext& ctx);

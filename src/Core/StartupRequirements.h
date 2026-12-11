@@ -381,6 +381,74 @@ StartupDependencyTrace TracePrerequisiteStateDependency(
     std::span<const StartupStringRef> strings = {},
     std::string_view errorHint = {});
 
+struct UnstartedStageDependency {
+    uint64_t stateVarVA = 0;
+    std::string stateVarLabel;
+    uint64_t checkSiteVA = 0;
+    uint64_t checkFunctionVA = 0;
+    std::string checkFunctionName;
+    std::string checkInsn;
+    bool guardedEarlyExit = false;
+    std::vector<StartupStateWriter> writers;
+    bool bypassedByActivePatch = false;
+    uint64_t conflictingPatchVA = 0;
+    std::string conflictDetail;
+};
+
+struct StagePrerequisiteDiagnosis {
+    bool valid = false;
+    uint64_t targetFunctionVA = 0;
+    std::string targetFunctionName;
+    std::string summary;
+    bool hasActivePatchConflict = false;
+    std::vector<std::string> activePatchConflicts;
+    std::vector<StartupStateWriter> callerStartGates;
+    std::vector<UnstartedStageDependency> stateDependencies;
+    std::vector<std::string> orderedFixPlan;
+};
+
+// Diagnose why a stage or feature function (e.g., a username-hashing routine on a
+// second UI page) has not started or fails because its upstream prerequisites were
+// never initialized. Collects ALL required global state variables/flags/pointers
+// (including 1-hop helper callees), traces every upstream writer and starter/callback
+// registration (direct call, CreateThread/_beginthreadex, SetTimer, function-pointer
+// store), and flags active patches that skip or early-return past an initializer.
+StagePrerequisiteDiagnosis DiagnoseUnstartedFunctionPrerequisites(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    uint64_t targetFunctionOrStringVA,
+    std::span<const uint8_t> pristineBytes = {},
+    std::span<const StartupFunctionSpan> functions = {},
+    std::span<const StartupStringRef> strings = {});
+
+struct StringGateRoute {
+    uint64_t stringVA = 0;
+    std::string stringText;
+    uint64_t refCodeVA = 0;
+    uint64_t refFunctionVA = 0;
+    std::string refFunctionName;
+    uint64_t gateVA = 0;
+    uint32_t gateSize = 0;
+    std::string gateInsn;
+    std::string compareInsn;
+    uint64_t gateFunctionVA = 0;
+    std::string gateFunctionName;
+    bool gateJumpsToString = false;
+    int callerHops = 0;
+    std::string summary;
+};
+
+// Locate the controlling conditional branch(es) that route execution to a given
+// string VA (either within the referencing function itself, or up to 2 caller hops
+// when the string is referenced unconditionally inside a helper/UI-page function).
+std::vector<StringGateRoute> FindGatesRoutingToString(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    uint64_t stringVA,
+    std::span<const StartupFunctionSpan> functions = {},
+    std::span<const uint64_t> knownRefCodeVAs = {},
+    std::string_view stringHint = {});
+
 enum class IntegritySanitizeKind : uint8_t {
     ForceIntegrityFlag = 0,
     InvalidatedAuthenticode,

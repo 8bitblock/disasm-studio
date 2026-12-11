@@ -219,25 +219,7 @@ static void testAntiTamperManifestAndChecksumRepair() {
     CHECK(mZero.memoryWriteSpans.size() == 2);
     CHECK(mZero.virtualRules.size() == 1);
 
-    // 2b. Default zero-debugger JSON manifest (ram_live_untouched_disk or omitted strategy):
-    // uses non-debugger live RAM mode by default while preserving compiled virtualRules for --dr opt-in.
-    const char* jsonZeroDebugDefault = R"({
-        "schema": "disasmstudio.patch-launcher/v2",
-        "targetFileName": "crackme.exe",
-        "targetIs64": true,
-        "patchStrategy": "ram_live_untouched_disk",
-        "patches": [
-            { "rva": "0x1106", "origHex": "7407", "patchedHex": "9090", "isExecutableCode": true },
-            { "rva": "0x2100", "origHex": "48617368", "patchedHex": "4F4F4F4F", "isExecutableCode": false }
-        ]
-    })";
-    PatchLauncherManifest mZero;
-    CHECK(ParseJsonPatchLauncherManifest(jsonZeroDebugDefault, mZero, &err));
-    CHECK(mZero.useMemoryWriteFallback);
-    CHECK(mZero.memoryWriteSpans.size() == 2);
-    CHECK(mZero.virtualRules.size() == 1);
-
-    // 2c. Self-integrity flag parsing & --post-init / --pre-entry CLI flags in batch launcher
+    // 2c. Self-integrity flag parsing & --post-init / --pre-entry / --dr CLI flags in batch launcher
     const char* jsonSelfIntegrity = R"({
         "schema": "disasmstudio.patch-launcher/v2",
         "targetFileName": "signed_app.exe",
@@ -256,6 +238,27 @@ static void testAntiTamperManifestAndChecksumRepair() {
     const std::string batch = BuildPatchLauncherBatchScript("signed_app.exe", "signed_app.dspatch", mSelf);
     CHECK(batch.find("--post-init") != std::string::npos);
     CHECK(batch.find("--pre-entry") != std::string::npos);
+    CHECK(batch.find("DS_DEFAULT_MODE=--post-init") != std::string::npos);
+
+    // 2d. Omitted settleDelayMs with hasSelfIntegrityCheck defaults to 1200ms;
+    // zero-byte DR manifest emits DS_DEFAULT_MODE=--dr by default.
+    const char* jsonSelfDefaultSettle = R"({
+        "schema": "disasmstudio.patch-launcher/v2",
+        "targetFileName": "protected.exe",
+        "targetIs64": true,
+        "patchStrategy": "zero_byte_dr_virtual",
+        "hasSelfIntegrityCheck": true,
+        "patches": [
+            { "rva": "0x1106", "origHex": "7407", "patchedHex": "9090", "isExecutableCode": true }
+        ]
+    })";
+    PatchLauncherManifest mSelfDef;
+    CHECK(ParseJsonPatchLauncherManifest(jsonSelfDefaultSettle, mSelfDef, &err));
+    CHECK(mSelfDef.hasSelfIntegrityCheck);
+    CHECK(mSelfDef.settleDelayMs == 1200u);
+    CHECK(!mSelfDef.useMemoryWriteFallback);
+    const std::string drBatch = BuildPatchLauncherBatchScript("protected.exe", "protected.dspatch", mSelfDef);
+    CHECK(drBatch.find("DS_DEFAULT_MODE=--dr") != std::string::npos);
 
     // 3. PE CheckSum & FORCE_INTEGRITY repair on patched PE bytes
     auto pe = buildTwoStageStateGatePe64();
@@ -376,6 +379,69 @@ static void testBackwardStateGateTracer() {
         }
     }
     CHECK(foundGenericStateGate);
+
+    // Direct String -> Controlling Gate route (bonus: jump straight from string to gate)
+    const auto strRoutes = FindGatesRoutingToString(
+        bin, nullptr, 0x140002100ULL, funcs, {},
+        "Hashing algorithm hasn't started - complete username stage first");
+    CHECK(!strRoutes.empty());
+    if (!strRoutes.empty()) {
+        CHECK(strRoutes[0].stringVA == 0x140002100ULL);
+        CHECK(strRoutes[0].callerHops == 0);
+        CHECK(strRoutes[0].gateVA == 0x14000118BULL);
+        CHECK(strRoutes[0].gateJumpsToString);
+        CHECK(strRoutes[0].refFunctionName == "submit_hash_stage_check");
+    }
+
+    // Multi-stage Unstarted Function Prerequisite Diagnosis (pristine: no patch conflict)
+    const auto diagPristine = DiagnoseUnstartedFunctionPrerequisites(
+        bin, nullptr, 0x140001180ULL, pe, funcs, strs);
+    CHECK(diagPristine.valid);
+    CHECK(diagPristine.targetFunctionVA == 0x140001180ULL);
+    CHECK(!diagPristine.hasActivePatchConflict);
+    CHECK(!diagPristine.stateDependencies.empty());
+    if (!diagPristine.stateDependencies.empty()) {
+        const auto& dep = diagPristine.stateDependencies[0];
+        CHECK(dep.stateVarVA == 0x140002340ULL);
+        CHECK(dep.guardedEarlyExit);
+        CHECK(!dep.writers.empty());
+        if (!dep.writers.empty()) {
+            CHECK(dep.writers[0].functionName == "init_username_hasher_stage");
+            CHECK(dep.writers[0].hasEnablerGate);
+            CHECK(dep.writers[0].enablerGateVA == 0x140001106ULL);
+        }
+    }
+
+    // Multi-stage Active-Patch Conflict Diagnosis:
+    // Apply an early-return patch (`mov eax, 1; ret`) at init_username_hasher_stage (0x140001100)
+    // so the login/init function returns early BEFORE writing g_hash_ready @ 0x140001108.
+    std::vector<uint8_t> patchedPe = pe;
+    const uint8_t forceRet1[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+    std::memcpy(patchedPe.data() + 0x500, forceRet1, sizeof(forceRet1));
+    const auto patchedPath = std::filesystem::temp_directory_path() / "ds_two_stage_patched_conflict.exe";
+    {
+        std::ofstream out(patchedPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(patchedPe.data()), static_cast<std::streamsize>(patchedPe.size()));
+    }
+    BinaryFile patchedBin;
+    CHECK(patchedBin.load(patchedPath.string()));
+    std::filesystem::remove(patchedPath, rmEc);
+
+    const auto diagConflict = DiagnoseUnstartedFunctionPrerequisites(
+        patchedBin, nullptr, 0x140002100ULL, pe, funcs, strs);
+    CHECK(diagConflict.valid);
+    CHECK(diagConflict.targetFunctionVA == 0x140001180ULL);
+    CHECK(diagConflict.hasActivePatchConflict);
+    CHECK(!diagConflict.activePatchConflicts.empty());
+    CHECK(!diagConflict.stateDependencies.empty());
+    if (!diagConflict.stateDependencies.empty()) {
+        CHECK(diagConflict.stateDependencies[0].bypassedByActivePatch);
+        CHECK(diagConflict.stateDependencies[0].conflictingPatchVA == 0x140001100ULL);
+    }
+    CHECK(!diagConflict.orderedFixPlan.empty());
+    if (!diagConflict.orderedFixPlan.empty()) {
+        CHECK(diagConflict.orderedFixPlan[0].find("PATCH CONFLICT") != std::string::npos);
+    }
 }
 
 static void testPersistentAnalysisCacheRoundTrip() {

@@ -310,6 +310,7 @@ enum class SemanticSubject {
     License,
     Serial,
     Password,
+    Username,
     Credential,
     Config,
     Payload,
@@ -433,6 +434,10 @@ SubjectEvidence contextualSubject(const std::vector<std::string>& strings) {
         add(SemanticSubject::Password, firstPhrase(words, {
             "password", "passwd", "passcode", "password hash", "password digest",
         }));
+        add(SemanticSubject::Username, firstPhrase(words, {
+            "username", "user name", "enter username", "invalid username",
+            "valid username", "username hash", "username digest",
+        }));
         add(SemanticSubject::Credential, firstPhrase(words, {
             "user credential", "login credential", "stored credential",
             "credential hash", "credential digest",
@@ -468,6 +473,7 @@ const char* subjectStem(SemanticSubject subject) {
     case SemanticSubject::License:    return "license";
     case SemanticSubject::Serial:     return "serial";
     case SemanticSubject::Password:   return "password";
+    case SemanticSubject::Username:   return "username";
     case SemanticSubject::Credential: return "credential";
     case SemanticSubject::Config:     return "config";
     case SemanticSubject::Payload:    return "payload";
@@ -674,6 +680,7 @@ bool supportsValidation(SemanticSubject subject) {
     return subject == SemanticSubject::License ||
            subject == SemanticSubject::Serial ||
            subject == SemanticSubject::Password ||
+           subject == SemanticSubject::Username ||
            subject == SemanticSubject::Credential ||
            subject == SemanticSubject::Token;
 }
@@ -711,6 +718,7 @@ GuessedName contextualSemanticGuess(const FuncEvidence& e) {
         (subject.subject == SemanticSubject::License ||
          subject.subject == SemanticSubject::Serial ||
          subject.subject == SemanticSubject::Password ||
+         subject.subject == SemanticSubject::Username ||
          subject.subject == SemanticSubject::Credential);
     const int transformKinds = (hash.complete ? 1 : 0) + (decrypt.complete ? 1 : 0) +
                                (encrypt.complete ? 1 : 0) + (!decompress.empty() ? 1 : 0) +
@@ -841,12 +849,21 @@ std::string semanticName(const FuncEvidence& evidence) {
     if (win({"lookupprivilegevalue", "lookupprivilegename", "lookupprivilegedisplayname"})) return "lookup_privilege";
     if (exact({"openprocesstoken", "openthreadtoken"})) return "open_access_token";
 
-    // --- cryptography ---
+    // --- cryptography & compression ---
     if (exact({"cryptencrypt", "bcryptencrypt", "evp_encryptupdate", "evp_encryptfinal_ex"})) return "encrypt_data";
     if (exact({"cryptdecrypt", "bcryptdecrypt", "evp_decryptupdate", "evp_decryptfinal_ex"})) return "decrypt_data";
     if (exact({"crypthashdata", "cryptcreatehash", "bcryptcreatehash", "bcrypthashdata", "bcryptfinishhash", "bcrypthash",
                "evp_digest", "evp_digestupdate", "evp_digestfinal_ex", "sha1", "sha256", "sha512", "md5"})) return "hash_data";
+    if (exact({"cryptgenrandom", "bcryptgenrandom", "rand_bytes", "getrandom"})) return "generate_random";
+    if (win({"cryptverifysignature"}) || exact({"bcryptverifysignature"})) return "verify_signature";
+    if (exact({"cryptprotectdata"})) return "protect_data";
+    if (exact({"cryptunprotectdata"})) return "unprotect_data";
+    if (exact({"cryptderivekey", "bcryptderivekeypbkdf2", "pkcs5_pbkdf2_hmac"})) return "derive_key";
+    if (exact({"rtlcomputecrc32", "crc32", "adler32"})) return "compute_checksum";
     if (win({"cryptacquirecontext"}) || exact({"cryptgenkey", "cryptimportkey", "bcryptopenalgorithmprovider"})) return "crypto_init";
+    if (exact({"rtldecompressbuffer", "rtldecompressbufferex", "uncompress", "uncompress2", "inflate",
+               "lz4_decompress_safe", "zstd_decompress"})) return "decompress_data";
+    if (exact({"rtlcompressbuffer", "compress", "compress2", "deflate", "zstd_compress"})) return "compress_data";
 
     // --- network ---
     if (win({"urldownloadtofile"})) return "download_file";
@@ -935,6 +952,9 @@ std::string semanticName(const FuncEvidence& evidence) {
         if (exact({"connect", "wsaconnect", "connectex"})) return "net_connect";
         if (win({"wsasocket"}) || exact({"socket", "wsastartup", "bind", "listen", "accept", "acceptex", "wsaaccept"}))
             return "socket_setup";
+        if (exact({"getaddrinfo", "gethostbyname", "inet_pton", "inet_ntop"})) return "resolve_network_address";
+        if (exact({"closesocket", "shutdown"})) return "close_socket";
+        if (exact({"setsockopt", "getsockopt", "wsaioctl"})) return "configure_socket";
     }
 
     // JSON processing remains useful when no transport operation is present.
@@ -994,33 +1014,63 @@ std::string semanticName(const FuncEvidence& evidence) {
     if (win({"findfirstfile", "findfirstfileex", "findfirstfiletransacted", "findnextfile"}) || exact({"readdir", "readdir64", "scandir", "scandir64"})) return "enumerate_files";
     if (win({"createfilemapping", "createfilemappingnuma", "openfilemapping"}) || exact({"mapviewoffile", "mapviewoffileex", "mmap", "mmap64"})) return "map_memory";
     if (win({"createfile", "createfiletransacted"}) || exact({"createfile2", "ntcreatefile", "ntopenfile", "zwcreatefile", "zwopenfile", "fopen", "fopen_s", "wfopen", "wfopen_s", "freopen", "open", "open64", "openat", "openat64", "creat"})) return "open_file";
+    if (win({"getfileattributes", "getfileattributesex"}) || exact({"getfilesize", "getfilesizeex", "setfilepointer", "setfilepointerex", "getfileinformationbyhandle", "stat", "fstat", "lstat"})) return "query_file_info";
+    if (win({"createdirectory", "createdirectoryex", "removedirectory"}) || exact({"mkdir", "rmdir"})) return "manage_directory";
+    if (win({"gettemppath", "gettemppath2", "getcurrentdirectory", "shgetfolderpath", "getfullpathname"}) || exact({"shgetknownfolderpath", "getcwd"})) return "query_directory_path";
 
     // --- synchronization / library / ui / lifecycle ---
     if (win({"createmutex", "createmutexex", "openmutex"})) return "create_mutex";
     if (win({"createevent", "createeventex"})) return "create_event";
+    if (exact({"setevent", "resetevent", "pulseevent"})) return "signal_event";
+    if (exact({"entercriticalsection", "leavecriticalsection", "initializecriticalsection",
+               "initializecriticalsectionandspincount", "acquiresrwlockexclusive", "releasesrwlockexclusive",
+               "acquiresrwlockshared", "releasesrwlockshared", "releasemutex", "releasesemaphore",
+               "pthread_mutex_lock", "pthread_mutex_unlock"})) return "sync_lock";
     if (exact({"createthread", "_beginthreadex", "pthread_create"})) return "spawn_thread";
+    if (exact({"suspendthread", "resumethread", "terminatethread", "getthreadcontext", "setthreadcontext"})) return "control_thread";
     if (exact({"waitforsingleobject", "waitformultipleobjects", "waitforsingleobjectex"})) return "wait_object";
     const bool loadLibrary = win({"loadlibrary", "loadlibraryex"}) || exact({"dlopen", "dlmopen"});
     const bool resolveProc = exact({"getprocaddress", "dlsym", "dlvsym"});
     if (loadLibrary && resolveProc) return "resolve_imports";
     if (loadLibrary) return "load_library";
     if (resolveProc) return "resolve_proc";
+    if (win({"getmodulehandle", "getmodulehandleex", "getmodulefilename", "getmodulefilenameex"})) return "query_module_info";
     if (exact({"winverifytrust", "winverifytrustex"})) return "verify_signature";
     if (win({"mapfileandchecksum"}) || exact({"checksummappedfile"})) return "compute_pe_checksum";
     if (win({"messagebox", "messageboxex", "messageboxindirect"})) return "show_message";
-    if (win({"dialogboxparam", "createdialogparam", "getdlgitemtext", "setdlgitemtext", "getwindowtext", "setwindowtext"})) return "dialog_ui";
+    if (win({"dialogboxparam", "createdialogparam", "getdlgitemtext", "setdlgitemtext",
+             "getwindowtext", "setwindowtext", "senddlgitemmessage"}) ||
+        exact({"getdlgitem", "isdlgbuttonchecked", "checkdlgbutton", "enddialog", "setdlgitemint", "getdlgitemint"}))
+        return "dialog_ui";
+    if (win({"createwindow", "createwindowex"})) return "create_window";
+    if (win({"registerclass", "registerclassex"})) return "register_window_class";
+    if (exact({"settimer", "killtimer"})) return "manage_timer";
+    if (exact({"showwindow", "enablewindow", "setfocus", "destroywindow", "updatewindow",
+               "invalidaterect", "movewindow", "setwindowpos"})) return "update_window_state";
+    if (win({"getmessage", "peekmessage", "dispatchmessage", "defwindowproc", "postmessage"}) ||
+        exact({"translatemessage", "postquitmessage"})) return "process_window_messages";
+    if (exact({"openclipboard", "getclipboarddata", "setclipboarddata", "emptyclipboard"})) return "access_clipboard";
+    if (exact({"getasynckeystate", "getkeystate", "getkeyboardstate"})) return "poll_keyboard_state";
+    if (win({"setwindowshookex"})) return "install_window_hook";
     if (win({"writeconsole", "readconsole"})) return "console_io";
     if (exact({"fgets", "fgetws", "gets_s", "scanf", "scanf_s", "sscanf", "sscanf_s"})) return "read_input";
     if (exact({"exitprocess", "terminateprocess", "exit", "abort", "quick_exit"})) return "exit_process";
     if (win({"outputdebugstring"})) return "debug_print";
     if (win({"getcommandline"})) return "read_command_line";
     if (exact({"getsystemtime", "getlocaltime", "getsystemtimeasfiletime"})) return "query_system_time";
+    if (exact({"sleep", "sleepex", "nanosleep", "usleep"})) return "sleep_wait";
+    if (win({"formatmessage"})) return "format_system_error";
     if (win({"getenvironmentvariable"}) || exact({"getenv", "getenv_s", "secure_getenv"})) return "read_env";
     if (win({"setenvironmentvariable"}) || exact({"setenv", "putenv", "unsetenv"})) return "set_env";
 
     // --- weaker, generic helpers (only reached if nothing above matched) ---
+    if (exact({"multibytetowidechar", "widechartomultibyte"})) return "convert_text_encoding";
     if (win({"wsprintf", "wvsprintf"}) || exact({"sprintf", "sprintf_s", "snprintf", "snprintf_s", "swprintf", "swprintf_s", "vsprintf", "vsprintf_s", "vsnprintf", "vsnprintf_s", "vswprintf", "vswprintf_s"})) return "format_string";
     if (exact({"printf", "printf_s", "fprintf", "fprintf_s", "vprintf", "vfprintf", "wprintf", "fwprintf", "puts", "fputs"})) return "print_output";
+    if (exact({"strtol", "strtoul", "strtoll", "strtoull", "atoi", "atol", "atoll", "wcstol", "wcstoul", "wcstoll"})) return "parse_number";
+    if (exact({"strstr", "strchr", "strrchr", "wcsstr", "wcschr", "wcsrchr", "memchr"})) return "search_buffer";
+    if (win({"charlower", "charupper"}) || exact({"tolower", "toupper", "towlower", "towupper"})) return "transform_case";
+    if (exact({"qsort", "bsearch"})) return "sort_or_search_array";
     if (win({"lstrcpy", "lstrcpyn"}) || exact({"strcpy", "strcpy_s", "strncpy", "strncpy_s", "wcscpy", "wcscpy_s", "wcsncpy", "wcsncpy_s", "strlcpy"})) return "copy_string";
     if (win({"lstrcat"}) || exact({"strcat", "strcat_s", "strncat", "strncat_s", "wcscat", "wcscat_s", "wcsncat", "wcsncat_s", "strlcat"})) return "concat_string";
     if (win({"lstrlen"}) || exact({"strlen", "strnlen", "strnlen_s", "wcslen", "wcsnlen", "wcsnlen_s"})) return "string_length";
@@ -1287,13 +1337,20 @@ std::string detectAlgorithmSignature(const std::vector<Instruction>& insns,
     bool sawFnv64Basis = false, sawFnv64Prime = false;
     bool sawCrc32Poly = false;
     bool sawDjb2Seed = false, sawDjb2Mul = false;
+    bool sawSdbmConst = false, sawShl6 = false, sawShl16 = false;
+    bool sawAdlerMod = false;
     bool sawTeaDelta = false;
     int sha256ConstHits = 0;
+    int sha1ConstHits = 0;
+    int murmur3ConstHits = 0;
     bool sawMd5InitA = false, sawMd5T1 = false;
+    bool sawNibbleMask = false, sawShift4 = false, sawHexAscii = false;
+    bool sawB64Mask = false, sawShift6 = false;
     bool sawBackwardBranch = false;
     bool sawByteXor = false;
     bool sawByteZeroCmp = false;
     bool sawRepneScasb = false;
+    bool sawRepMovs = false, sawRepStos = false, sawRepeCmps = false;
     bool sawMulOrImul = false;
 
     for (const auto& in : insns) {
@@ -1301,6 +1358,9 @@ std::string detectAlgorithmSignature(const std::vector<Instruction>& insns,
         const std::string o = compactLower(in.operands);
         if (m == "mul" || m == "imul") sawMulOrImul = true;
         if (m == "repne scasb" || (m == "scasb" && o.empty())) sawRepneScasb = true;
+        if (m == "rep movsb" || m == "rep movsd" || m == "rep movsq") sawRepMovs = true;
+        if (m == "rep stosb" || m == "rep stosd" || m == "rep stosq") sawRepStos = true;
+        if (m == "repe cmpsb" || m == "repz cmpsb") sawRepeCmps = true;
         if (in.isBranch && !InstructionIsCall(in)) {
             uint64_t target = 0;
             if (TryGetDirectTarget(in, target) && target <= in.address)
@@ -1332,11 +1392,25 @@ std::string detectAlgorithmSignature(const std::vector<Instruction>& insns,
             if (v32 == 0xEDB88320u || v32 == 0x82F63B78u) sawCrc32Poly = true;
             if (v == 5381u) sawDjb2Seed = true;
             if ((m == "imul" && v == 33u) || (m == "shl" && v == 5u)) sawDjb2Mul = true;
+            if (v32 == 65599u) sawSdbmConst = true;
+            if (m == "shl" && v == 6u) sawShl6 = true;
+            if (m == "shl" && v == 16u) sawShl16 = true;
+            if (v32 == 65521u) sawAdlerMod = true;
             if (v32 == 0x9E3779B9u || v32 == 0xC6EF3720u) sawTeaDelta = true;
             if (v32 == 0x428A2F98u || v32 == 0x71374491u ||
                 v32 == 0x6A09E667u || v32 == 0xBB67AE85u) ++sha256ConstHits;
+            if (v32 == 0x5A827999u || v32 == 0x6ED9EBA1u ||
+                v32 == 0x8F1BBCDCu || v32 == 0xCA62C1D6u) ++sha1ConstHits;
+            if (v32 == 0xCC9E2D51u || v32 == 0x1B873593u ||
+                v32 == 0x85EBCA6Bu || v32 == 0xC2B2AE35u) ++murmur3ConstHits;
             if (v32 == 0x67452301u) sawMd5InitA = true;
             if (v32 == 0xD76AA478u) sawMd5T1 = true;
+            if (m == "and" && v == 0x0Fu) sawNibbleMask = true;
+            if ((m == "shr" || m == "shl") && v == 4u) sawShift4 = true;
+            if ((m == "add" || m == "sub" || m == "cmp") &&
+                (v == 0x30u || v == 0x37u || v == 0x57u || v == 0x61u)) sawHexAscii = true;
+            if (m == "and" && v == 0x3Fu) sawB64Mask = true;
+            if ((m == "shr" || m == "shl") && v == 6u) sawShift6 = true;
         }
     }
 
@@ -1345,14 +1419,25 @@ std::string detectAlgorithmSignature(const std::vector<Instruction>& insns,
         (sawFnv32Prime && sawBackwardBranch)) return "fnv1a_32";
     if (sawCrc32Poly) return "crc32";
     if (sha256ConstHits >= 2) return "sha256";
+    if (sha1ConstHits >= 2) return "sha1";
+    if (murmur3ConstHits >= 2) return "murmur3";
     if (sawMd5InitA && sawMd5T1) return "md5";
     if (sawTeaDelta && sawBackwardBranch) return "tea_xtea";
     if (sawDjb2Seed && sawDjb2Mul && sawBackwardBranch) return "djb2";
-    if (callCount == 0 && hasControlBranch && insns.size() <= 48) {
-        if (sawRepneScasb) return "strlen_loop";
-        if (sawBackwardBranch && sawByteXor && !sawMulOrImul) return "xor_loop";
-        if (sawBackwardBranch && sawByteZeroCmp && !sawByteXor && !sawMulOrImul && insns.size() <= 24)
-            return "strlen_loop";
+    if ((sawSdbmConst || (sawShl6 && sawShl16)) && sawBackwardBranch) return "sdbm";
+    if (sawAdlerMod && sawBackwardBranch) return "adler32";
+    if (sawNibbleMask && sawShift4 && sawHexAscii && sawBackwardBranch && callCount <= 1) return "hex_codec";
+    if (sawB64Mask && sawShift6 && sawBackwardBranch && callCount <= 1) return "base64";
+    if (callCount == 0 && insns.size() <= 48) {
+        if (sawRepMovs) return "memcpy_loop";
+        if (sawRepStos) return "memset_loop";
+        if (sawRepeCmps) return "memcmp_loop";
+        if (hasControlBranch) {
+            if (sawRepneScasb) return "strlen_loop";
+            if (sawBackwardBranch && sawByteXor && !sawMulOrImul) return "xor_loop";
+            if (sawBackwardBranch && sawByteZeroCmp && !sawByteXor && !sawMulOrImul && insns.size() <= 24)
+                return "strlen_loop";
+        }
     }
     return {};
 }
@@ -2804,6 +2889,18 @@ static GuessedName synthesizeName(const FuncEvidence& e) {
                 NameConfidence::Low);
             return g;
         }
+        if (e.detectedAlgorithm == "sha1") {
+            set("sha1_transform_candidate",
+                "decoded SHA-1 round constants (0x5A827999 / 0x6ED9EBA1)",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "murmur3") {
+            set("murmur3_hash_candidate",
+                "decoded MurmurHash3 mixing constants",
+                NameConfidence::Low);
+            return g;
+        }
         if (e.detectedAlgorithm == "md5") {
             set("md5_transform_candidate",
                 "decoded MD5 initial/round constants",
@@ -2819,6 +2916,48 @@ static GuessedName synthesizeName(const FuncEvidence& e) {
         if (e.detectedAlgorithm == "djb2") {
             set("djb2_hash_candidate",
                 "decoded DJB2 hash seed (5381) and x33 shift/multiply loop",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "sdbm") {
+            set("sdbm_hash_candidate",
+                "decoded SDBM hash loop (x65599 / shift 6+16)",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "adler32") {
+            set("adler32_checksum_candidate",
+                "decoded Adler-32 prime modulus (65521) in loop",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "hex_codec") {
+            set("hex_encode_decode_candidate",
+                "decoded nibble-mask (0x0F) and shift-4 hex ASCII loop",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "base64") {
+            set("base64_codec_candidate",
+                "decoded 6-bit mask (0x3F) and shift-6 Base64 loop",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "memcpy_loop") {
+            set("copy_memory_loop_candidate",
+                "compact pure leaf using rep movs memory copy loop",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "memset_loop") {
+            set("fill_memory_loop_candidate",
+                "compact pure leaf using rep stos memory fill loop",
+                NameConfidence::Low);
+            return g;
+        }
+        if (e.detectedAlgorithm == "memcmp_loop") {
+            set("compare_memory_loop_candidate",
+                "compact pure leaf using repe cmpsb memory comparison loop",
                 NameConfidence::Low);
             return g;
         }
@@ -2838,7 +2977,7 @@ static GuessedName synthesizeName(const FuncEvidence& e) {
 
     // 13c) Compact wrapper / local tail-jump thunk around a single already-named internal function.
     if (!e.bodySampled && e.apis.empty() && e.callCount <= 1 &&
-        e.instrCount > 0 && e.instrCount <= 16 && !e.singleCalleeName.empty()) {
+        e.instrCount > 0 && e.instrCount <= 28 && !e.singleCalleeName.empty()) {
         std::string cleanCallee = ToSnakeIdentifier(e.singleCalleeName);
         if (!cleanCallee.empty() && cleanCallee.size() <= 48) {
             if (e.singleCalleeIsTailJump) {
@@ -3895,7 +4034,7 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
         if (!g.guessed) {
             out[i].evidence = std::move(g.evidence);
             if (!e.bodySampled && e.apis.empty() && internalCalleeCount == 1 &&
-                singleInternalCalleeVA != 0 && e.instrCount > 0 && e.instrCount <= 16) {
+                singleInternalCalleeVA != 0 && e.instrCount > 0 && e.instrCount <= 28) {
                 singleCalleeCandidates.push_back({ i, singleInternalCalleeVA, singleInternalCalleeTail, std::move(e) });
             }
             continue;
@@ -3965,8 +4104,12 @@ FunctionNamer::name(const BinaryFile& bin, IDisassembler& dis,
             if (!isAnonymousSubName(funcs[calleeIdx].name)) {
                 calleeName = funcs[calleeIdx].name;
             } else if (synthesized[calleeIdx].guessed &&
-                       synthesized[calleeIdx].evidence.confidence != NameConfidence::Low) {
+                       (synthesized[calleeIdx].evidence.confidence != NameConfidence::Low ||
+                        (synthesized[calleeIdx].name.ends_with("_candidate") &&
+                         !synthesized[calleeIdx].name.ends_with("_wrapper_candidate")))) {
                 calleeName = synthesized[calleeIdx].name;
+                if (calleeName.ends_with("_candidate"))
+                    calleeName.resize(calleeName.size() - 10);
             }
             if (calleeName.empty() || calleeName == "nullsub" ||
                 calleeName == "ret_zero" || calleeName == "ret_one") continue;

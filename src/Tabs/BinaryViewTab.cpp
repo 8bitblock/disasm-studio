@@ -22464,6 +22464,9 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                                 if (ImGui::MenuItem("Go to")) gotoStatic(ctx, ds::ImageVA{item.address});
                                 renderFunctionDestinations(ctx, item.address,
                                                            item.analyzed != nullptr);
+                                if (ImGui::MenuItem("Diagnose why function may not start...")) {
+                                    traceStringOrFunctionInPrerequisites(ctx, item.address, nm);
+                                }
                                 if (ImGui::MenuItem("Rename...")) {
                                     annPopupVA_ = item.address;
                                     std::snprintf(renameBuf_, sizeof(renameBuf_), "%s", nm.c_str());
@@ -22818,6 +22821,39 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                         }
                         if (ImGui::MenuItem("Find references (where used)"))
                             startXrefSearch(ctx, s.address, stringsLive_);
+                        if (!stringsLive_ && ImGui::MenuItem("Go to controlling gate")) {
+                            std::vector<StartupFunctionSpan> funcSpans;
+                            funcSpans.reserve(functions_.size());
+                            for (const auto& f : functions_) {
+                                const std::string custom = annName(ctx, f.address);
+                                funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+                            }
+                            std::span<const uint64_t> knownRefs;
+                            if (const std::vector<uint64_t>* refs = xrefIndex_.sources(s.address); refs && !refs->empty()) {
+                                knownRefs = *refs;
+                            }
+                            const auto routes = FindGatesRoutingToString(
+                                ctx.staticBinary(), ctx.staticDisassembler(),
+                                s.address, funcSpans, knownRefs, s.text);
+                            if (!routes.empty()) {
+                                const auto& primary = routes.front();
+                                gotoStatic(ctx, ds::ImageVA{primary.gateVA});
+                                char msg[256];
+                                std::snprintf(msg, sizeof(msg),
+                                              "Jumped to controlling gate 0x%llX (%s, %d hop%s; %zu route%s found).",
+                                              static_cast<unsigned long long>(primary.gateVA),
+                                              primary.gateInsn.c_str(),
+                                              primary.callerHops, primary.callerHops == 1 ? "" : "s",
+                                              routes.size(), routes.size() == 1 ? "" : "s");
+                                ui::Toast(ui::ToastKind::Ok, msg);
+                            } else {
+                                ui::Toast(ui::ToastKind::Warn,
+                                          "No static controlling branch gate found for this string (try Trace gate & prerequisites...).");
+                            }
+                        }
+                        if (!stringsLive_ && ImGui::MenuItem("Trace gate & prerequisites...")) {
+                            traceStringOrFunctionInPrerequisites(ctx, s.address, s.text);
+                        }
                         if (ImGui::MenuItem("Trace behavior from this string"))
                             requestStringActionTrace(ctx, s.address, s.text, stringsLive_);
                         if (ImGui::MenuItem("Trace related value changes"))

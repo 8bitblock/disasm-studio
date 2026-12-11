@@ -54,26 +54,64 @@ const StartupRequirementsReport& BinaryViewTab::ensureStartupRequirements(AppCon
         return prereqReport_;
     }
 
-    // Bound UI-side function-span marshalling to 128 prioritized candidates
-    // (AnalyzeStartupRequirements inspects at most 96 functions).
-    constexpr size_t kMaxPrerequisiteFunctions = 128;
-    std::vector<StartupFunctionSpan> funcSpans;
-    funcSpans.reserve(std::min<size_t>(functions_.size(), kMaxPrerequisiteFunctions));
+    // Prioritize up to 256 high-signal functions (entry point, login/hash/auth/init/UI-stage
+    // candidates, named functions, and non-CRT bodies) rather than truncating by raw address.
+    constexpr size_t kMaxPrerequisiteFunctions = 256;
     const uint64_t entryVa = bin.hasEntryPoint() ? bin.entryPointVA() : 0;
-    if (entryVa) {
-        for (const auto& f : functions_) {
-            if (f.address == entryVa) {
-                const std::string custom = annName(ctx, f.address);
-                funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+
+    auto scoreFunctionForPrereq = [&](const Func& f, const std::string& resolvedName) -> int {
+        int score = 0;
+        if (entryVa && f.address == entryVa) score += 1000;
+        std::string ln = resolvedName;
+        for (char& ch : ln) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const bool isCrt =
+            ln.rfind("__scrt", 0) == 0 || ln.rfind("__security", 0) == 0 ||
+            ln.rfind("_crt", 0) == 0 || ln.rfind("crt_", 0) == 0 ||
+            ln.rfind("___", 0) == 0 || ln.find("unwind") != std::string::npos;
+        if (!isCrt) score += 40;
+        if (ln.rfind("sub_", 0) != 0 && !ln.empty()) score += 80;
+        static const char* const kHighValueKeywords[] = {
+            "login", "auth", "hash", "user", "pass", "key", "licen", "serial",
+            "check", "verify", "valid", "init", "start", "stage", "page", "dialog",
+            "wndproc", "worker", "thread", "timer", "crypto", "crc", "unlock", "gate"
+        };
+        for (const char* kw : kHighValueKeywords) {
+            if (ln.find(kw) != std::string::npos) {
+                score += 220;
                 break;
             }
         }
-    }
-    for (const auto& f : functions_) {
-        if (funcSpans.size() >= kMaxPrerequisiteFunctions) break;
-        if (entryVa && f.address == entryVa) continue;
+        if (f.size >= 24 && f.size <= 8192) score += 20;
+        return score;
+    };
+
+    struct ScoredFunc {
+        size_t idx = 0;
+        int score = 0;
+        std::string name;
+    };
+    std::vector<ScoredFunc> scored;
+    scored.reserve(functions_.size());
+    for (size_t i = 0; i < functions_.size(); ++i) {
+        const auto& f = functions_[i];
         const std::string custom = annName(ctx, f.address);
-        funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+        const std::string resolved = custom.empty() ? f.name : custom;
+        scored.push_back({ i, scoreFunctionForPrereq(f, resolved), resolved });
+    }
+    if (scored.size() > kMaxPrerequisiteFunctions) {
+        std::partial_sort(scored.begin(), scored.begin() + kMaxPrerequisiteFunctions, scored.end(),
+                          [&](const ScoredFunc& a, const ScoredFunc& b) {
+                              if (a.score != b.score) return a.score > b.score;
+                              return functions_[a.idx].address < functions_[b.idx].address;
+                          });
+        scored.resize(kMaxPrerequisiteFunctions);
+    }
+
+    std::vector<StartupFunctionSpan> funcSpans;
+    funcSpans.reserve(scored.size());
+    for (const auto& sf : scored) {
+        const auto& f = functions_[sf.idx];
+        funcSpans.push_back({ f.address, f.size, sf.name });
     }
     std::vector<StartupStringRef> strRefs;
     strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
@@ -91,6 +129,50 @@ const StartupRequirementsReport& BinaryViewTab::ensureStartupRequirements(AppCon
     prereqValidationDirty_ = true;
     prereqSmoke_ = {};
     return prereqReport_;
+}
+
+void BinaryViewTab::traceStringOrFunctionInPrerequisites(
+    AppContext& ctx,
+    uint64_t targetVA,
+    const std::string& label) {
+    const BinaryFile& bin = ctx.staticBinary();
+    if (!bin.loaded() || targetVA == 0) return;
+
+    if (!label.empty()) {
+        std::snprintf(prereqTraceTarget_, sizeof(prereqTraceTarget_), "%s", label.c_str());
+    } else {
+        std::snprintf(prereqTraceTarget_, sizeof(prereqTraceTarget_), "0x%llX",
+                      static_cast<unsigned long long>(targetVA));
+    }
+
+    std::vector<StartupFunctionSpan> funcSpans;
+    funcSpans.reserve(functions_.size());
+    for (const auto& f : functions_) {
+        const std::string custom = annName(ctx, f.address);
+        funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+    }
+    std::vector<StartupStringRef> strRefs;
+    strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
+    for (size_t i = 0; i < strings_.size() && i < 2048; ++i) {
+        strRefs.push_back({ strings_[i].address, strings_[i].text });
+    }
+
+    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
+    prereqCustomTrace_ = TracePrerequisiteStateDependency(
+        bin, ctx.staticDisassembler(), targetVA, funcSpans, strRefs, label);
+    prereqStageDiag_ = DiagnoseUnstartedFunctionPrerequisites(
+        bin, ctx.staticDisassembler(), targetVA, pristine, funcSpans, strRefs);
+
+    std::span<const uint64_t> knownRefs;
+    if (const std::vector<uint64_t>* refs = xrefIndex_.sources(targetVA); refs && !refs->empty()) {
+        knownRefs = *refs;
+    }
+    prereqStringGates_ = FindGatesRoutingToString(
+        bin, ctx.staticDisassembler(), targetVA, funcSpans, knownRefs, label);
+
+    prerequisitesOpen_ = true;
+    behaviorGuideOpen_ = false;
+    mainView_ = 0;
 }
 
 void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
@@ -556,19 +638,7 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                 }
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Trace Start")) {
-                    std::snprintf(prereqTraceTarget_, sizeof(prereqTraceTarget_), "%s", fr.functionName.c_str());
-                    std::vector<StartupFunctionSpan> funcSpans;
-                    funcSpans.reserve(functions_.size());
-                    for (const auto& f : functions_) {
-                        const std::string custom = annName(ctx, f.address);
-                        funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
-                    }
-                    std::vector<StartupStringRef> strRefs;
-                    strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
-                    for (size_t si = 0; si < strings_.size() && si < 2048; ++si)
-                        strRefs.push_back({ strings_[si].address, strings_[si].text });
-                    prereqCustomTrace_ = TracePrerequisiteStateDependency(
-                        bin, ctx.staticDisassembler(), fr.functionVA, funcSpans, strRefs, fr.functionName);
+                    traceStringOrFunctionInPrerequisites(ctx, fr.functionVA, fr.functionName);
                 }
                 if (!bin.isMappedImage() && fr.hasPrimaryGate) {
                     if (ImGui::SmallButton("Auto-Bypass Gate")) {
@@ -722,15 +792,24 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
         ImGui::SetNextItemWidth(260.0f * scale);
         const bool enterTrace = ImGui::InputTextWithHint(
             "##prereq_trace_input",
-            "Hex VA (0x14000...) or error substring (e.g. hasn't started)",
+            "Hex VA, function name, or string (e.g. hasn't started / hash)",
             prereqTraceTarget_, sizeof(prereqTraceTarget_),
             ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
-        const bool runTrace = ImGui::SmallButton("Trace Backward") || enterTrace;
+        const bool runTrace = ImGui::SmallButton("Trace & Diagnose") || enterTrace;
         ImGui::SameLine();
         if (ImGui::SmallButton("Use Cursor VA") && staticCursorValid_ && !cursorLive_) {
             std::snprintf(prereqTraceTarget_, sizeof(prereqTraceTarget_), "0x%llX",
                           static_cast<unsigned long long>(staticCursorVA_));
+        }
+        if (staticCursorValid_ && !cursorLive_) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Diagnose Cursor Function")) {
+                const Func* fn = funcContaining(staticCursorVA_);
+                const uint64_t targetVa = fn ? fn->address : staticCursorVA_;
+                const std::string lbl = fn ? (annName(ctx, fn->address).empty() ? fn->name : annName(ctx, fn->address)) : "";
+                traceStringOrFunctionInPrerequisites(ctx, targetVa, lbl);
+            }
         }
 
         if (runTrace && prereqTraceTarget_[0] != '\0') {
@@ -748,7 +827,6 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             uint64_t resolvedVA = 0;
             std::string matchedHint;
             const std::string query(prereqTraceTarget_);
-            // Parse hex VA or match substring in strings_
             char* endPtr = nullptr;
             const uint64_t parsed = std::strtoull(query.c_str(), &endPtr, 16);
             if (endPtr && endPtr != query.c_str() && *endPtr == '\0' && parsed != 0) {
@@ -756,7 +834,6 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             } else {
                 std::string lq = query;
                 for (char& ch : lq) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                // Match string literals first, then function names ("Why won't this function start?")
                 for (const auto& s : strRefs) {
                     std::string ls = s.text;
                     for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -779,14 +856,25 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                 }
             }
             if (resolvedVA != 0) {
+                const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
                 prereqCustomTrace_ = TracePrerequisiteStateDependency(
                     bin, ctx.staticDisassembler(), resolvedVA, funcSpans, strRefs, matchedHint);
-                if (!prereqCustomTrace_.valid) {
+                prereqStageDiag_ = DiagnoseUnstartedFunctionPrerequisites(
+                    bin, ctx.staticDisassembler(), resolvedVA, pristine, funcSpans, strRefs);
+                std::span<const uint64_t> knownRefs;
+                if (const std::vector<uint64_t>* refs = xrefIndex_.sources(resolvedVA); refs && !refs->empty()) {
+                    knownRefs = *refs;
+                }
+                prereqStringGates_ = FindGatesRoutingToString(
+                    bin, ctx.staticDisassembler(), resolvedVA, funcSpans, knownRefs, matchedHint);
+                if (!prereqCustomTrace_.valid && !prereqStageDiag_.valid && prereqStringGates_.empty()) {
                     prereqPatchStatusOk_ = false;
-                    prereqPatchStatus_ = "No global state flag check or guarded caller chain found for the supplied target.";
+                    prereqPatchStatus_ = "No global state flag check, stage starter, or controlling gate found for the supplied target.";
                 }
             } else {
                 prereqCustomTrace_ = {};
+                prereqStageDiag_ = {};
+                prereqStringGates_.clear();
                 prereqPatchStatusOk_ = false;
                 prereqPatchStatus_ = "Could not match \"" + query + "\" to a valid hex VA, function name, or binary string.";
             }
@@ -920,10 +1008,268 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                 ++autoCount;
             }
         }
+        if (prereqStageDiag_.valid) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::panelHeader());
+            if (ImGui::BeginChild("##stage_diag_card", ImVec2(0, 0),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                ImGui::TextColored(theme::col::accent(), "Unstarted-Stage Prerequisite Diagnosis: %s @ 0x%llX",
+                                   prereqStageDiag_.targetFunctionName.c_str(),
+                                   static_cast<unsigned long long>(prereqStageDiag_.targetFunctionVA));
+                ImGui::TextWrapped("%s", prereqStageDiag_.summary.c_str());
+
+                if (prereqStageDiag_.hasActivePatchConflict) {
+                    ImGui::Spacing();
+                    ui::Badge("ACTIVE PATCH CONFLICT", theme::col::bad());
+                    for (const auto& conflict : prereqStageDiag_.activePatchConflicts) {
+                        ImGui::TextColored(theme::col::bad(), "  %s", conflict.c_str());
+                    }
+                }
+
+                if (!prereqStageDiag_.orderedFixPlan.empty()) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(theme::col::good(), "Ordered Recovery Checklist:");
+                    for (const auto& step : prereqStageDiag_.orderedFixPlan) {
+                        ImGui::Bullet();
+                        ImGui::TextWrapped("%s", step.c_str());
+                    }
+                }
+
+                if (!prereqStageDiag_.stateDependencies.empty() && ui::BeginDataTable("##stage_deps", 4,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("Required State Var", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+                    ImGui::TableSetupColumn("Checked By", ImGuiTableColumnFlags_WidthStretch, 1.25f);
+                    ImGui::TableSetupColumn("Primary Upstream Initializer & Gate", ImGuiTableColumnFlags_WidthStretch, 1.65f);
+                    ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 275.0f * scale);
+                    ImGui::TableHeadersRow();
+
+                    for (size_t di = 0; di < prereqStageDiag_.stateDependencies.size(); ++di) {
+                        const auto& dep = prereqStageDiag_.stateDependencies[di];
+                        ImGui::TableNextRow();
+                        ImGui::PushID(static_cast<int>(di));
+
+                        ImGui::TableSetColumnIndex(0);
+                        ui::PushMono();
+                        ImGui::TextColored(theme::col::accent(), "0x%llX", static_cast<unsigned long long>(dep.stateVarVA));
+                        ui::PopMono();
+                        if (dep.bypassedByActivePatch) {
+                            ImGui::SameLine();
+                            ui::Badge("SKIPPED BY PATCH", theme::col::bad());
+                        } else if (dep.guardedEarlyExit) {
+                            ImGui::SameLine();
+                            ui::Badge("GUARDED", theme::col::warn());
+                        }
+
+                        ImGui::TableSetColumnIndex(1);
+                        ui::PushMono();
+                        ImGui::Text("%s @ 0x%llX", dep.checkFunctionName.c_str(),
+                                    static_cast<unsigned long long>(dep.checkSiteVA));
+                        ImGui::TextDisabled("%s", dep.checkInsn.c_str());
+                        ui::PopMono();
+
+                        ImGui::TableSetColumnIndex(2);
+                        if (!dep.writers.empty()) {
+                            const auto& w = dep.writers.front();
+                            ui::PushMono();
+                            ImGui::Text("%s @ 0x%llX: %s", w.functionName.c_str(),
+                                        static_cast<unsigned long long>(w.writeVA),
+                                        w.instructionText.c_str());
+                            if (w.hasEnablerGate) {
+                                ImGui::TextColored(theme::col::accent(), "Gate 0x%llX: %s",
+                                                   static_cast<unsigned long long>(w.enablerGateVA),
+                                                   w.enablerGateInsn.c_str());
+                            }
+                            ui::PopMono();
+                        } else {
+                            ImGui::TextDisabled("No direct static writer found (check pointer/heap setup)");
+                        }
+                        if (dep.bypassedByActivePatch && !dep.conflictDetail.empty()) {
+                            ImGui::TextColored(theme::col::bad(), "%s", dep.conflictDetail.c_str());
+                        }
+
+                        ImGui::TableSetColumnIndex(3);
+                        if (ImGui::SmallButton("Jump Check")) {
+                            prerequisitesOpen_ = false;
+                            mainView_ = 0;
+                            navigateTo(ImageVA{dep.checkSiteVA});
+                        }
+                        if (dep.bypassedByActivePatch && dep.conflictingPatchVA != 0) {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Jump Patch")) {
+                                prerequisitesOpen_ = false;
+                                mainView_ = 0;
+                                navigateTo(ImageVA{dep.conflictingPatchVA});
+                            }
+                        }
+                        if (!dep.writers.empty()) {
+                            const auto& w = dep.writers.front();
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Jump Writer")) {
+                                prerequisitesOpen_ = false;
+                                mainView_ = 0;
+                                navigateTo(ImageVA{w.writeVA});
+                            }
+                            if (w.hasEnablerGate) {
+                                if (ImGui::SmallButton("Jump Gate")) {
+                                    prerequisitesOpen_ = false;
+                                    mainView_ = 0;
+                                    navigateTo(ImageVA{w.enablerGateVA});
+                                }
+                                if (!bin.isMappedImage() && w.isEnablingWrite) {
+                                    ImGui::SameLine();
+                                    if (ImGui::SmallButton("Auto-Bypass Gate")) {
+                                        StartupRequirement synth;
+                                        synth.id = "stage_dep_gate_patch";
+                                        synth.kind = StartupReqKind::StateGate;
+                                        synth.hasGateVA = true;
+                                        synth.gateVA = w.enablerGateVA;
+                                        synth.gateJumpsToAccept = w.enablerGateJumpsToAccept;
+                                        applyRequirementPlan(synth, StartupPatchStrategy::SmartBypassGate);
+                                    }
+                                }
+                            }
+                        }
+                        ImGui::PopID();
+                    }
+                    ui::EndDataTable();
+                }
+
+                if (!prereqStageDiag_.callerStartGates.empty() && ui::BeginDataTable("##stage_starters", 3,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("Caller / Callback Registration", ImGuiTableColumnFlags_WidthStretch, 1.45f);
+                    ImGui::TableSetupColumn("Controlling Start Gate", ImGuiTableColumnFlags_WidthStretch, 1.45f);
+                    ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 250.0f * scale);
+                    ImGui::TableHeadersRow();
+
+                    for (size_t si = 0; si < prereqStageDiag_.callerStartGates.size(); ++si) {
+                        const auto& cg = prereqStageDiag_.callerStartGates[si];
+                        ImGui::TableNextRow();
+                        ImGui::PushID(static_cast<int>(si));
+
+                        ImGui::TableSetColumnIndex(0);
+                        ui::PushMono();
+                        ImGui::Text("%s @ 0x%llX", cg.functionName.c_str(), static_cast<unsigned long long>(cg.writeVA));
+                        ui::PopMono();
+                        ImGui::TextDisabled("%s", cg.instructionText.c_str());
+
+                        ImGui::TableSetColumnIndex(1);
+                        if (cg.hasEnablerGate) {
+                            ui::PushMono();
+                            ImGui::TextColored(theme::col::accent(), "0x%llX: %s",
+                                               static_cast<unsigned long long>(cg.enablerGateVA),
+                                               cg.enablerGateInsn.c_str());
+                            ui::PopMono();
+                        } else {
+                            ImGui::TextDisabled("Unconditional inside %s", cg.functionName.c_str());
+                        }
+
+                        ImGui::TableSetColumnIndex(2);
+                        if (ImGui::SmallButton("Jump Starter")) {
+                            prerequisitesOpen_ = false;
+                            mainView_ = 0;
+                            navigateTo(ImageVA{cg.writeVA});
+                        }
+                        if (cg.hasEnablerGate) {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Jump Gate")) {
+                                prerequisitesOpen_ = false;
+                                mainView_ = 0;
+                                navigateTo(ImageVA{cg.enablerGateVA});
+                            }
+                            if (!bin.isMappedImage()) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Auto-Bypass")) {
+                                    StartupRequirement synth;
+                                    synth.id = "stage_starter_gate_patch";
+                                    synth.kind = StartupReqKind::StateGate;
+                                    synth.hasGateVA = true;
+                                    synth.gateVA = cg.enablerGateVA;
+                                    synth.gateJumpsToAccept = cg.enablerGateJumpsToAccept;
+                                    applyRequirementPlan(synth, StartupPatchStrategy::SmartBypassGate);
+                                }
+                            }
+                        }
+                        ImGui::PopID();
+                    }
+                    ui::EndDataTable();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+
+        if (!prereqStringGates_.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::panelHeader());
+            if (ImGui::BeginChild("##string_gate_routes", ImVec2(0, 0),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                ImGui::TextColored(theme::col::accent(), "String -> Controlling Gate Routes (%zu)",
+                                   prereqStringGates_.size());
+                if (ui::BeginDataTable("##str_gates_tbl", 4,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("Controlling Gate", ImGuiTableColumnFlags_WidthStretch, 1.35f);
+                    ImGui::TableSetupColumn("Compare / Path", ImGuiTableColumnFlags_WidthStretch, 1.25f);
+                    ImGui::TableSetupColumn("String Reference", ImGuiTableColumnFlags_WidthStretch, 1.35f);
+                    ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 230.0f * scale);
+                    ImGui::TableHeadersRow();
+
+                    for (size_t gi = 0; gi < prereqStringGates_.size(); ++gi) {
+                        const auto& rt = prereqStringGates_[gi];
+                        ImGui::TableNextRow();
+                        ImGui::PushID(static_cast<int>(gi));
+
+                        ImGui::TableSetColumnIndex(0);
+                        ui::PushMono();
+                        ImGui::TextColored(theme::col::accent(), "0x%llX: %s",
+                                           static_cast<unsigned long long>(rt.gateVA),
+                                           rt.gateInsn.c_str());
+                        ui::PopMono();
+                        ImGui::TextDisabled("%s (%d hop%s)", rt.gateFunctionName.c_str(),
+                                            rt.callerHops, rt.callerHops == 1 ? "" : "s");
+
+                        ImGui::TableSetColumnIndex(1);
+                        if (!rt.compareInsn.empty()) {
+                            ui::PushMono();
+                            ImGui::TextUnformatted(rt.compareInsn.c_str());
+                            ui::PopMono();
+                        }
+                        ImGui::TextDisabled("%s", rt.gateJumpsToString ? "Branch taken -> string" : "Fall-through -> string");
+
+                        ImGui::TableSetColumnIndex(2);
+                        ui::PushMono();
+                        ImGui::Text("Ref 0x%llX (%s)", static_cast<unsigned long long>(rt.refCodeVA),
+                                    rt.refFunctionName.c_str());
+                        ui::PopMono();
+                        if (!rt.stringText.empty())
+                            ImGui::TextDisabled("\"%s\"", rt.stringText.c_str());
+
+                        ImGui::TableSetColumnIndex(3);
+                        if (ImGui::SmallButton("Jump Gate")) {
+                            prerequisitesOpen_ = false;
+                            mainView_ = 0;
+                            navigateTo(ImageVA{rt.gateVA});
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Jump Ref")) {
+                            prerequisitesOpen_ = false;
+                            mainView_ = 0;
+                            navigateTo(ImageVA{rt.refCodeVA});
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("BM")) {
+                            addOrToggleBookmark(ctx, rt.gateVA, "Gate -> " + rt.stringText, true);
+                        }
+                        ImGui::PopID();
+                    }
+                    ui::EndDataTable();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+
         if (prereqCustomTrace_.valid) {
             renderTraceCard(prereqCustomTrace_, "custom_trace");
-        } else if (autoCount == 0) {
-            ImGui::TextDisabled("No uninitialized-stage error strings auto-detected yet — enter an error string or check VA above to trace backward.");
+        } else if (autoCount == 0 && !prereqStageDiag_.valid && prereqStringGates_.empty()) {
+            ImGui::TextDisabled("No uninitialized-stage error strings auto-detected yet — enter a string, function name, or VA above to trace backward.");
         }
     }
 

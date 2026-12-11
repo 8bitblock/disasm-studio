@@ -197,6 +197,10 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
                                           const std::string& manifestFileName,
                                           bool preferUnpackedTarget = false);
 
+std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExePath,
+                                          const std::string& manifestFileName,
+                                          const PatchLauncherManifest& manifest);
+
 // Build a runnable UPX0/UPX1 PE32 or PE32+ container from `sourcePe` (or
 // `pristinePe` when options.mode == PristineBaseline) and immediately verify
 // exact byte-for-byte round-trip recovery.

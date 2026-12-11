@@ -2498,8 +2498,13 @@ bool ParseJsonPatchLauncherManifest(std::string_view jsonText,
         extractU64Field(jsonText, "sourceSizeOfImage", imgSize)) {
         manifestOut.sourceSizeOfImage = static_cast<uint32_t>(imgSize);
     }
+    bool explicitSettle = false;
     if (extractU64Field(jsonText, "settleDelayMs", settle)) {
         manifestOut.settleDelayMs = static_cast<uint32_t>(settle);
+        explicitSettle = true;
+    }
+    if (manifestOut.hasSelfIntegrityCheck && !explicitSettle && manifestOut.settleDelayMs == 0) {
+        manifestOut.settleDelayMs = 1200;
     }
     if (extractU64Field(jsonText, "timeoutMs", timeout) && timeout >= 250) {
         manifestOut.timeoutMs = static_cast<uint32_t>(timeout);
@@ -2779,19 +2784,24 @@ bool ApplyPatchManifestOfflineToPeBytes(const PatchLauncherManifest& manifest,
 
     std::vector<uint8_t> working = peBytesInOut;
     size_t applied = 0;
+    auto fmtHexRva = [](uint32_t rva) {
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "0x%X", rva);
+        return std::string(buf);
+    };
     for (const auto& sp : manifest.memoryWriteSpans) {
         if (sp.patchedBytes.empty()) continue;
         size_t fileOff = 0;
         if (!peRvaToFileOffset(pe, working.size(), sp.rva, fileOff) ||
             fileOff + sp.patchedBytes.size() > working.size()) {
-            return fail("Patch span at RVA 0x" + std::to_string(sp.rva) + " is not backed by raw PE section bytes on disk.");
+            return fail("Patch span at RVA " + fmtHexRva(sp.rva) + " is not backed by raw PE section bytes on disk.");
         }
         const auto curSlice = std::span<const uint8_t>(working.data() + fileOff, sp.patchedBytes.size());
         if (!sp.origBytes.empty() && sp.origBytes.size() == sp.patchedBytes.size()) {
             const bool matchesOrig = std::equal(sp.origBytes.begin(), sp.origBytes.end(), curSlice.begin());
             const bool matchesPatched = std::equal(sp.patchedBytes.begin(), sp.patchedBytes.end(), curSlice.begin());
             if (!matchesOrig && !matchesPatched) {
-                return fail("On-disk bytes at RVA 0x" + std::to_string(sp.rva) + " do not match expected original or patched bytes.");
+                return fail("On-disk bytes at RVA " + fmtHexRva(sp.rva) + " do not match expected original or patched bytes.");
             }
             if (matchesPatched) continue;
         }
@@ -2913,19 +2923,35 @@ std::vector<std::string> BuildOrderedUnpackedCandidateNames(std::string_view pri
 
 std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExePath,
                                           const std::string& manifestFileName,
-                                          bool preferUnpackedTarget) {
+                                          const PatchLauncherManifest& manifest) {
     const std::string safeHost = SanitizeBatchLiteral(hostDisasmStudioExePath, /*stripPathSeparators=*/false);
     std::string safeManifest = SanitizeBatchLiteral(manifestFileName, /*stripPathSeparators=*/true);
     if (safeManifest.empty()) safeManifest = "patch.dspatch";
-    const std::string unpackedArg = preferUnpackedTarget ? " --unpacked" : "";
+    const std::string unpackedArg = manifest.preferUnpackedTarget ? " --unpacked" : "";
+
+    const bool defaultDrMode = !manifest.useMemoryWriteFallback && !manifest.virtualRules.empty();
+    const bool defaultPostInitMode = !defaultDrMode &&
+        (manifest.hasSelfIntegrityCheck || manifest.isUnpackedTarget || manifest.settleDelayMs > 0);
+    const std::string defaultModeArg = defaultDrMode
+        ? "--dr"
+        : (defaultPostInitMode ? "--post-init" : "");
+    const std::string modeLabel = defaultDrMode
+        ? "zero_byte_dr"
+        : (defaultPostInitMode ? "post_init_ram" : "live_ram");
 
     std::string out;
-    out.reserve(4600);
+    out.reserve(5400);
     out += "@echo off\r\n";
     out += "setlocal EnableExtensions DisableDelayedExpansion\r\n";
+    out += "rem DisasmStudio Patch Launcher (mode=" + modeLabel +
+           ", selfIntegrity=" + std::string(manifest.hasSelfIntegrityCheck ? "1" : "0") +
+           ", settleMs=" + std::to_string(manifest.settleDelayMs) + ")\r\n";
     out += "set \"DS_HOST=" + safeHost + "\"\r\n";
     out += "set \"DS_MANIFEST=%~dp0" + safeManifest + "\"\r\n";
-    out += "set \"DS_PREFER_UNPACKED=" + std::string(preferUnpackedTarget ? "1" : "0") + "\"\r\n";
+    out += "set \"DS_PREFER_UNPACKED=" + std::string(manifest.preferUnpackedTarget ? "1" : "0") + "\"\r\n";
+    out += "set \"DS_DEFAULT_MODE=" + defaultModeArg + "\"\r\n";
+    out += "set \"DS_MODE_ARGS=\"\r\n";
+    out += "set \"DS_USER_MODE=\"\r\n";
     out += "set \"DS_RUNNER=%TEMP%\\WinAppPatchHost.exe\"\r\n";
     out += "set \"DS_SYNC=\"\r\n";
     out += "if defined DS_PATCH_LOG (\r\n";
@@ -2951,8 +2977,13 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "    if /I \"%%~A\"==\"--in-place\" set \"DS_SYNC=1\"\r\n";
     out += "    if /I \"%%~A\"==\"--rollback\" set \"DS_SYNC=1\"\r\n";
     out += "    if /I \"%%~A\"==\"--restore\" set \"DS_SYNC=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--dr\" set \"DS_USER_MODE=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--force-ram\" set \"DS_USER_MODE=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--post-init\" set \"DS_USER_MODE=1\"\r\n";
+    out += "    if /I \"%%~A\"==\"--pre-entry\" set \"DS_USER_MODE=1\"\r\n";
     out += ")\r\n";
-    out += "call :ds_log \"INFO\" \"INIT\" \"Patch launcher invoked for manifest %DS_MANIFEST%\"\r\n";
+    out += "if not defined DS_USER_MODE if defined DS_DEFAULT_MODE set \"DS_MODE_ARGS= %DS_DEFAULT_MODE%\"\r\n";
+    out += "call :ds_log \"INFO\" \"INIT\" \"Patch launcher invoked for manifest %DS_MANIFEST% (mode=" + modeLabel + ")\"\r\n";
     out += "if not exist \"%DS_MANIFEST%\" (\r\n";
     out += "    call :ds_log \"ERROR\" \"PREFLIGHT\" \"Patch manifest not found at %DS_MANIFEST%\"\r\n";
     out += "    echo [ERROR] Patch manifest was not found at \"%DS_MANIFEST%\".\r\n";
@@ -2966,10 +2997,10 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "    if not errorlevel 1 if exist \"%DS_RUNNER%\" (\r\n";
     out += "        call :ds_log \"INFO\" \"STAGE\" \"Staged runner %DS_RUNNER% from configured host\"\r\n";
     out += "        if defined DS_SYNC (\r\n";
-    out += "            \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "            \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "            exit /b %ERRORLEVEL%\r\n";
     out += "        )\r\n";
-    out += "        start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "        exit /b 0\r\n";
     out += "    )\r\n";
     out += "    set \"DS_RUNNER_ALT=%TEMP%\\WinAppPatchHost_%RANDOM%.exe\"\r\n";
@@ -2977,18 +3008,18 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "    if not errorlevel 1 if exist \"%DS_RUNNER_ALT%\" (\r\n";
     out += "        call :ds_log \"WARN\" \"STAGE\" \"Primary runner locked; staged fallback runner %DS_RUNNER_ALT%\"\r\n";
     out += "        if defined DS_SYNC (\r\n";
-    out += "            \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "            \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "            exit /b %ERRORLEVEL%\r\n";
     out += "        )\r\n";
-    out += "        start \"\" \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        start \"\" \"%DS_RUNNER_ALT%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "        exit /b 0\r\n";
     out += "    )\r\n";
     out += "    call :ds_log \"WARN\" \"STAGE\" \"Runner staging copy failed; dispatching direct host %DS_HOST%\"\r\n";
     out += "    if defined DS_SYNC (\r\n";
-    out += "        \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "        exit /b %ERRORLEVEL%\r\n";
     out += "    )\r\n";
-    out += "    start \"\" \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "    start \"\" \"%DS_HOST%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "    exit /b 0\r\n";
     out += ")\r\n";
     out += "where DisasmStudio.exe >nul 2>nul\r\n";
@@ -2998,19 +3029,19 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "        if not errorlevel 1 if exist \"%DS_RUNNER%\" (\r\n";
     out += "            call :ds_log \"INFO\" \"STAGE\" \"Staged runner %DS_RUNNER% from PATH host %%~fI\"\r\n";
     out += "            if defined DS_SYNC (\r\n";
-    out += "                \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "                \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "                exit /b %ERRORLEVEL%\r\n";
     out += "            )\r\n";
-    out += "            start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "            start \"\" \"%DS_RUNNER%\" --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "            exit /b 0\r\n";
     out += "        )\r\n";
     out += "    )\r\n";
     out += "    call :ds_log \"WARN\" \"STAGE\" \"PATH runner copy failed; dispatching DisasmStudio.exe directly\"\r\n";
     out += "    if defined DS_SYNC (\r\n";
-    out += "        DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "        DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "        exit /b %ERRORLEVEL%\r\n";
     out += "    )\r\n";
-    out += "    start \"\" DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + " --log \"%DS_LOG%\" -- %*\r\n";
+    out += "    start \"\" DisasmStudio.exe --run-patch-manifest \"%DS_MANIFEST%\"" + unpackedArg + "%DS_MODE_ARGS% --log \"%DS_LOG%\" -- %*\r\n";
     out += "    exit /b 0\r\n";
     out += ")\r\n";
     out += "call :ds_log \"ERROR\" \"HOST_MISSING\" \"DisasmStudio.exe not found at %DS_HOST% or in PATH\"\r\n";
@@ -3027,11 +3058,13 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "echo   --copy [out.exe]     Write an offline patched copy with repaired PE CheckSum (non-packed targets)\r\n";
     out += "echo   --in-place           Create .bak backup and apply patches directly on disk (non-packed targets)\r\n";
     out += "echo   --rollback           Restore untouched executable from .bak backup\r\n";
-    out += "echo   --settle-ms N        Override post-unpack settle delay in milliseconds (default 0)\r\n";
-    out += "echo   --timeout-ms N       Override unpack readiness timeout in milliseconds (default 20000)\r\n";
+    out += "echo   --settle-ms N        Override post-unpack settle delay in milliseconds (default " +
+           std::to_string(manifest.settleDelayMs) + ")\r\n";
+    out += "echo   --timeout-ms N       Override unpack readiness timeout in milliseconds (default " +
+           std::to_string(manifest.timeoutMs) + ")\r\n";
     out += "echo   --target PATH        Override target executable path\r\n";
     out += "echo   --wait               Run patch host synchronously and propagate exit code\r\n";
-    out += "echo   --dr                 Force hardware DR0-DR3 virtual-patch session mode\r\n";
+    out += "echo   --dr                 Force hardware DR0-DR3 zero-byte virtual-patch session mode\r\n";
     out += "echo   --force-ram          Force non-debug runtime RAM patching mode\r\n";
     out += "echo   --post-init          Wait for startup self-CRC / unpack verification before RAM patch\r\n";
     out += "echo   --pre-entry          Force pre-entry CREATE_SUSPENDED RAM patch before instruction #1\r\n";
@@ -3043,6 +3076,15 @@ std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExe
     out += "(>>\"%DS_LOG%\" echo [%DATE% %TIME%] [%~1] [host=cmd] [%~2] %~3) 2>nul\r\n";
     out += "exit /b 0\r\n";
     return out;
+}
+
+std::string BuildPatchLauncherBatchScript(const std::string& hostDisasmStudioExePath,
+                                          const std::string& manifestFileName,
+                                          bool preferUnpackedTarget) {
+    PatchLauncherManifest defaults;
+    defaults.preferUnpackedTarget = preferUnpackedTarget;
+    defaults.useMemoryWriteFallback = true;
+    return BuildPatchLauncherBatchScript(hostDisasmStudioExePath, manifestFileName, defaults);
 }
 
 } // namespace ds
