@@ -4583,7 +4583,7 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
     const CrackmeLoginHashHelperRequest& request) {
     CrackmeLoginHashHelperReport report;
     if (!binary.loaded()) {
-        report.summary = "Load a binary to run the Crackme Login & Username-Hash Gate Helper.";
+        report.summary = "Load a binary to run the Multi-Stage Gate & Prerequisite Patch Planner.";
         return report;
     }
 
@@ -5018,7 +5018,7 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
         return nullptr;
     };
 
-    // 1. Discover Login Gate
+    // 1. Discover Stage 1: Upstream Entry / Prerequisite Gate (e.g. login, init, license, setup)
     if (request.loginHintVA != 0) {
         if (isVaInData(request.loginHintVA)) {
             const auto routes = FindGatesRoutingToString(binary, decoder, request.loginHintVA, functions);
@@ -5033,7 +5033,7 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
                 report.loginGate.compareInsn = rt.compareInsn;
                 report.loginGate.gateJumpsToPass = stringLooksLikeFail(rt.stringText, request.failStringHint)
                     ? !rt.gateJumpsToString : rt.gateJumpsToString;
-                report.loginGate.matchedEvidence = "User login string hint \"" + rt.stringText + "\"";
+                report.loginGate.matchedEvidence = "User Stage 1 string hint \"" + rt.stringText + "\"";
                 if (const FnProfile* pr = findProfileByVA(rt.gateFunctionVA)) {
                     report.loginGate.hasStatefulSideEffects = !pr->stateVarsWritten.empty();
                     report.loginGate.stateVarsWritten = pr->stateVarsWritten;
@@ -5047,17 +5047,24 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
             }
             if (!chosen && !pr->branches.empty()) chosen = &pr->branches.front();
             if (chosen) {
-                populateDiscoveryFromBranch(report.loginGate, *pr, *chosen, "User-specified login hint " + hexVa(request.loginHintVA));
+                populateDiscoveryFromBranch(report.loginGate, *pr, *chosen, "User-specified Stage 1 hint " + hexVa(request.loginHintVA));
             } else {
                 report.loginGate.found = true;
                 report.loginGate.functionVA = pr->span.address;
                 report.loginGate.functionName = pr->span.name;
                 report.loginGate.hasStatefulSideEffects = !pr->stateVarsWritten.empty();
                 report.loginGate.stateVarsWritten = pr->stateVarsWritten;
-                report.loginGate.matchedEvidence = "User-specified login function " + pr->span.name;
+                report.loginGate.matchedEvidence = "User-specified Stage 1 function " + pr->span.name;
             }
         }
     } else {
+        // Track global state variables that are read by at least one other function so we can
+        // score state-producing upstream gates even when symbols are stripped or non-login.
+        std::unordered_set<uint64_t> allReadGlobals;
+        for (const auto& pr : profiles) {
+            for (uint64_t rv : pr.stateVarsRead) allReadGlobals.insert(rv);
+        }
+
         int bestScore = 0;
         const FnProfile* bestProf = nullptr;
         const LocalBranch* bestBranch = nullptr;
@@ -5066,21 +5073,33 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
             int score = 0;
             std::string ev;
             const std::string ln = toLower(pr.span.name);
-            if (containsAny(ln, { "login", "signin", "sign_in", "auth", "session", "stage1", "enter_user" })) {
-                score += 120;
+            if (containsAny(ln, { "login", "signin", "sign_in", "auth", "session", "stage1", "page1", "step1",
+                                  "enter_user", "init_", "_init", "setup", "bootstrap", "unlock", "activate", "license" })) {
+                score += 115;
                 ev = "Function name `" + pr.span.name + "`";
             }
-            if (containsAny(ln, { "hash", "digest", "crc", "sha", "md5" }) && !containsAny(ln, { "login", "init" })) {
+            if (containsAny(ln, { "hash", "digest", "crc", "sha", "md5", "worker", "stage2", "page2", "step2", "decrypt" }) &&
+                !containsAny(ln, { "login", "init", "setup", "start" })) {
                 score -= 50;
             }
             for (const auto& [cva, txt] : pr.strRefs) {
                 const std::string lt = toLower(txt);
-                if (containsAny(lt, { "login", "sign in", "password", "welcome", "logged in", "invalid user" })) {
+                if (containsAny(lt, { "login", "sign in", "password", "welcome", "logged in", "invalid user",
+                                      "license", "activate", "step 1", "stage 1", "initialize" })) {
                     score += 70;
                     if (ev.empty()) ev = "References string \"" + txt + "\"";
                 }
             }
-            if (!pr.stateVarsWritten.empty()) score += 45;
+            bool writesSharedState = false;
+            for (uint64_t wv : pr.stateVarsWritten) {
+                if (allReadGlobals.count(wv)) { writesSharedState = true; break; }
+            }
+            if (writesSharedState) {
+                score += 80;
+                if (ev.empty()) ev = "Initializes shared state read by downstream stage";
+            } else if (!pr.stateVarsWritten.empty()) {
+                score += 40;
+            }
             if (!pr.branches.empty()) score += 30;
             if (score > bestScore) {
                 bestScore = score;
@@ -5109,7 +5128,9 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
         }
     }
 
-    // 2. Discover Username Hashing Stage
+    // 2. Discover Stage 2: Dependent Stage / Required Function That Must Start
+    // (e.g., username hashing, payload decryption, worker engine, key derivation, or any
+    // function guarded by an upstream state flag or unstarted-stage check).
     std::unordered_set<uint64_t> loginWrittenVars(
         report.loginGate.stateVarsWritten.begin(), report.loginGate.stateVarsWritten.end());
 
@@ -5129,7 +5150,7 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
             report.hashStage.stateVarsWritten = pr->stateVarsWritten;
             report.hashStage.hasStatefulSideEffects = !pr->stateVarsWritten.empty();
         }
-        report.hashStage.matchedEvidence = "User-specified username hashing target " + hexVa(request.hashStageHintVA);
+        report.hashStage.matchedEvidence = "User-specified Stage 2 target " + hexVa(request.hashStageHintVA);
     } else {
         int bestScore = 0;
         const FnProfile* bestProf = nullptr;
@@ -5138,36 +5159,39 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
             int score = 0;
             std::string ev;
             const std::string ln = toLower(pr.span.name);
-            if (containsAny(ln, { "hash", "username", "digest", "checksum", "fnv", "djb2", "crc", "sha", "md5", "murmur", "keygen", "stage2" })) {
-                score += 130;
+            if (containsAny(ln, { "hash", "username", "digest", "checksum", "fnv", "djb2", "crc", "sha", "md5", "murmur",
+                                  "keygen", "stage2", "page2", "step2", "worker", "engine", "decrypt", "decode", "derive",
+                                  "compute", "process", "pipeline", "verify", "validate", "handler" })) {
+                score += 115;
                 ev = "Function name `" + pr.span.name + "`";
             }
             if (pr.hasHashConstant) {
-                score += 110;
-                if (ev.empty()) ev = "Contains recognized hash constant";
+                score += 105;
+                if (ev.empty()) ev = "Contains recognized algorithm/hash constant";
             }
             if (pr.hasHashApi) {
-                score += 110;
+                score += 105;
                 if (ev.empty()) ev = "Calls OS crypto/hash API";
             }
             for (const auto& [cva, txt] : pr.strRefs) {
                 const std::string lt = toLower(txt);
                 if (stringLooksLikeNotStarted(txt)) {
-                    score += 95;
+                    score += 110;
                     if (ev.empty()) ev = "References unstarted-stage string \"" + txt + "\"";
-                } else if (containsAny(lt, { "hash", "username", "digest", "serial", "token" })) {
+                } else if (containsAny(lt, { "hash", "username", "digest", "serial", "token",
+                                             "decrypt", "worker", "stage 2", "step 2", "payload" })) {
                     score += 65;
                     if (ev.empty()) ev = "References string \"" + txt + "\"";
                 }
             }
             for (uint64_t rv : pr.stateVarsRead) {
                 if (loginWrittenVars.count(rv)) {
-                    score += 100;
-                    if (ev.empty()) ev = "Reads login-initialized state " + hexVa(rv);
+                    score += 110;
+                    if (ev.empty()) ev = "Reads upstream-initialized state " + hexVa(rv);
                     break;
                 }
             }
-            if (report.loginGate.found && pr.span.address == report.loginGate.functionVA) score -= 40;
+            if (report.loginGate.found && pr.span.address == report.loginGate.functionVA) score -= 55;
             if (score > bestScore) {
                 bestScore = score;
                 bestProf = &pr;
@@ -5185,13 +5209,13 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
         }
     }
 
-    // Diagnose upstream prerequisites and active-patch conflicts for the username hashing stage.
+    // Diagnose upstream prerequisites and active-patch conflicts for Stage 2.
     if (report.hashStage.found) {
         report.hashStageDiagnosis = DiagnoseUnstartedFunctionPrerequisites(
             binary, decoder, report.hashStage.functionVA, pristineBytes, functions, strings);
 
-        // If loginGate wasn't discovered by name/string yet, promote the primary upstream
-        // state-writer function (e.g., stripped sub_140001100 that writes g_hash_ready!).
+        // If Stage 1 wasn't discovered by name/string yet, promote the primary upstream
+        // state-writer or caller-start-gate function that initializes/starts Stage 2.
         if (!report.loginGate.found) {
             for (const auto& dep : report.hashStageDiagnosis.stateDependencies) {
                 for (const auto& w : dep.writers) {
@@ -5213,6 +5237,24 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
                     }
                 }
                 if (report.loginGate.found) break;
+            }
+        }
+        if (!report.loginGate.found) {
+            for (const auto& cg : report.hashStageDiagnosis.callerStartGates) {
+                if (cg.functionVA && cg.functionVA != report.hashStage.functionVA) {
+                    report.loginGate.found = true;
+                    report.loginGate.functionVA = cg.functionVA;
+                    report.loginGate.functionName = cg.functionName;
+                    if (cg.hasEnablerGate) {
+                        report.loginGate.gateVA = cg.enablerGateVA;
+                        report.loginGate.gateSize = cg.enablerGateSize;
+                        report.loginGate.gateInsn = cg.enablerGateInsn;
+                        report.loginGate.gateJumpsToPass = cg.enablerGateJumpsToAccept;
+                    }
+                    report.loginGate.matchedEvidence =
+                        "Upstream caller/starter gate for " + report.hashStage.functionName;
+                    break;
+                }
             }
         }
     }
@@ -5366,7 +5408,7 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
         report.patchSteps.push_back(std::move(step));
     };
 
-    // 4b. Preserve Login setup writes and bypass only the final login decision gate
+    // 4b. Preserve upstream setup writes and bypass only the Stage 1 decision gate
     if (report.loginGate.found && report.loginGate.gateVA != 0 &&
         report.loginGate.gateVA != report.compareGate.gateVA) {
         std::vector<std::string> preserved;
@@ -5374,10 +5416,11 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
             preserved.push_back("Preserves state write to " + hexVa(sv) + " inside " + report.loginGate.functionName);
         }
         std::string rat = "Branch-only bypass at " + hexVa(report.loginGate.gateVA) +
-                          " (" + report.loginGate.gateInsn + ") so login proceeds without skipping upstream initialization.";
+                          " (" + report.loginGate.gateInsn + ") so Stage 1 proceeds without skipping upstream initialization.";
         if (!preserved.empty()) {
             rat += " Unlike `mov eax, 1; ret`, this preserves " + std::to_string(preserved.size()) +
-                   " global state write(s) needed by the username hashing stage.";
+                   " global state write(s) required before `" +
+                   (report.hashStage.found ? report.hashStage.functionName : std::string("the next stage")) + "` can run.";
         }
         tryEmitBranchStep(
             CrackmePatchStepRole::PreserveLoginAndBypassGate,
@@ -5385,12 +5428,12 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
             report.loginGate.functionVA,
             report.loginGate.functionName,
             report.loginGate.gateJumpsToPass,
-            "Bypass login gate in " + report.loginGate.functionName + " (preserving setup)",
+            "Bypass upstream gate in " + report.loginGate.functionName + " (preserving setup)",
             rat,
             preserved);
     }
 
-    // 4c. Enable upstream state writers and caller/callback starters for the username hashing stage
+    // 4c. Enable upstream state writers and caller/callback starters for the required Stage 2 function
     if (report.hashStageDiagnosis.valid) {
         for (const auto& dep : report.hashStageDiagnosis.stateDependencies) {
             for (const auto& w : dep.writers) {
@@ -5403,7 +5446,7 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
                     w.enablerGateJumpsToAccept,
                     "Enable state initializer for " + hexVa(dep.stateVarVA) + " (" + w.functionName + ")",
                     "Ensures `" + w.instructionText + "` @ " + hexVa(w.writeVA) +
-                        " executes before " + report.hashStage.functionName + " checks " + hexVa(dep.stateVarVA) + ".",
+                        " executes before `" + report.hashStage.functionName + "` checks " + hexVa(dep.stateVarVA) + ".",
                     { "Initializes " + hexVa(dep.stateVarVA) + " via " + w.instructionText });
                 break;
             }
@@ -5418,14 +5461,14 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
                 cg.enablerGateJumpsToAccept,
                 "Enable starter gate for " + report.hashStage.functionName + " (" + cg.functionName + ")",
                 "Forces control flow through `" + cg.instructionText + "` @ " + hexVa(cg.writeVA) +
-                    " so the username hashing stage actually starts.",
+                    " so `" + report.hashStage.functionName + "` actually starts.",
                 { "Reaches starter " + cg.instructionText });
         }
     }
 
-    // 4d. Bypass the final username-hash / login comparison gate to take the pass path
+    // 4d. Bypass the Stage 3 final comparison / pass gate
     if (report.compareGate.found && report.compareGate.gateVA != 0) {
-        std::string rat = "Redirects final comparison branch `" + report.compareGate.gateInsn + "` @ " +
+        std::string rat = "Redirects final decision branch `" + report.compareGate.gateInsn + "` @ " +
                           hexVa(report.compareGate.gateVA) + " to pass target " + hexVa(report.compareGate.passTargetVA) + ".";
         if (!report.compareGate.compareInsn.empty()) {
             rat += " Comparison site: `" + report.compareGate.compareInsn + "`.";
@@ -5439,7 +5482,7 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
             report.compareGate.functionVA,
             report.compareGate.functionName,
             report.compareGate.gateJumpsToPass,
-            "Pass username-hash comparison gate in " + report.compareGate.functionName,
+            "Pass final decision gate in " + report.compareGate.functionName,
             rat,
             {});
     }
@@ -5447,23 +5490,23 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
     report.valid = report.loginGate.found || report.hashStage.found || report.compareGate.found || !report.patchSteps.empty();
 
     if (!report.valid) {
-        report.summary = "No automatic login/username-hash comparison gates matched — set a Login, Hash Stage, or Compare Gate VA/string hint above and click Re-Analyze.";
+        report.summary = "No multi-stage prerequisite chain auto-matched — set a Stage 1 (Upstream Gate), Stage 2 (Required Function), or Stage 3 (Final Gate) VA/string hint above and click Auto-Detect.";
         return report;
     }
 
     {
         std::ostringstream os;
-        os << "Crackme Login & Username-Hash Plan: ";
-        os << (report.loginGate.found ? ("Login=" + report.loginGate.functionName) : "Login=not set") << " -> ";
-        os << (report.hashStage.found ? ("HashStage=" + report.hashStage.functionName) : "HashStage=not set") << " -> ";
-        os << (report.compareGate.found ? ("CompareGate=" + hexVa(report.compareGate.gateVA)) : "CompareGate=not set");
+        os << "Multi-Stage Gate Plan: ";
+        os << (report.loginGate.found ? ("Upstream=" + report.loginGate.functionName) : "Upstream=not set") << " -> ";
+        os << (report.hashStage.found ? ("RequiredStage=" + report.hashStage.functionName) : "RequiredStage=not set") << " -> ";
+        os << (report.compareGate.found ? ("FinalGate=" + hexVa(report.compareGate.gateVA)) : "FinalGate=not set");
         os << " | " << report.patchSteps.size() << " ordered patch step(s) generated.";
         report.summary = os.str();
     }
 
-    report.verificationSteps.push_back("1. Apply the selected ordered patch bundle (reverts any setup-breaking early-return first, enables the hash stage, then flips the comparison gate).");
-    report.verificationSteps.push_back("2. Launch via Export Patch Launcher (.cmd) if the binary has self-integrity / 'file corrupt' checks.");
-    report.verificationSteps.push_back("3. Enter the login page, verify the username hashing stage initializes and runs, and confirm the comparison gate takes the pass branch.");
+    report.verificationSteps.push_back("1. Apply the selected ordered patch bundle (reverts any setup-breaking early-return first, preserves upstream initialization, enables the required stage, then flips the final gate).");
+    report.verificationSteps.push_back("2. Launch via Export Patch Launcher (.cmd) to run debugger-free against the untouched original .exe on disk.");
+    report.verificationSteps.push_back("3. Trigger Stage 1, confirm `" + (report.hashStage.found ? report.hashStage.functionName : std::string("the required stage function")) + "` starts and initializes its state, and verify the final gate takes the pass branch.");
 
     return report;
 }

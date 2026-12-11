@@ -1229,7 +1229,6 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                     ? "Selected mode=non_debug_ram_patch (0 debuggers attached, DebugPort=0)"
                     : "Selected mode=hardware_dr_virtual_patch (zero-byte .text DR0-DR3)");
 
-    bool escalateToDrMode = false;
     if (useNonDebugRamMode) {
         if (manifest.memoryWriteSpans.empty()) {
             audit.write("ERROR", "RAM_NO_SPANS", "Non-debug RAM mode selected with 0 memoryWriteSpans");
@@ -1407,7 +1406,7 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
             if (hChildWait) {
                 // For GUI apps with self-integrity checks, wait briefly for startup init/idle
                 // (WaitForInputIdle returns immediately with WAIT_FAILED on console apps).
-                const DWORD idleWait = (std::min)(effectiveSettleMs, DWORD{2500});
+                const DWORD idleWait = (std::min)(static_cast<DWORD>(effectiveSettleMs), DWORD{2500});
                 if (idleWait > 0) (void)::WaitForInputIdle(hChildWait, idleWait);
                 ::CloseHandle(hChildWait);
                 hChildWait = nullptr;
@@ -1617,14 +1616,17 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                     }
                     freezeGuard.resumeAll();
                     writeSession.close();
-                    // If continuous in-memory .text CRC triggers a tamper dialog or immediate
-                    // non-zero exit right after RAM patching, escalate cleanly to zero-byte DR0-DR3.
-                    if (!cliOpts.forceRamMode && !manifest.virtualRules.empty() && appliedCount > 0) {
+                    // Stay strictly debugger-free in RAM mode (never auto-attach a Win32 debugger
+                    // behind the user's back, which triggers "Debugger detected" on protected apps).
+                    // If a tamper dialog or non-zero exit occurs right after patching on attempt 0,
+                    // retry once with a longer zero-debugger post-init settle window so startup
+                    // integrity checks complete on 100% pristine bytes first.
+                    if (attempt == 0 && !cliOpts.forcePreEntry && appliedCount > 0 && effectiveSettleMs < 2500) {
                         HANDLE hWatch = ::OpenProcess(
                             SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
                             FALSE, childPid);
                         if (hWatch) {
-                            bool continuousTamper = false;
+                            bool postPatchTamper = false;
                             std::string tamperMsg;
                             DWORD exitCode = 0;
                             const uint64_t postStart = ::GetTickCount64();
@@ -1633,25 +1635,28 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                                 if (wr == WAIT_OBJECT_0) {
                                     if (::GetExitCodeProcess(hWatch, &exitCode) &&
                                         exitCode != 0 && exitCode != STILL_ACTIVE) {
-                                        continuousTamper = true;
+                                        postPatchTamper = true;
                                     }
                                     break;
                                 }
                                 if (detectChildTamperDialog(childPid, tamperMsg)) {
-                                    continuousTamper = true;
+                                    postPatchTamper = true;
                                     (void)::TerminateProcess(hWatch, 1);
                                     break;
                                 }
                             }
                             ::CloseHandle(hWatch);
-                            if (continuousTamper) {
-                                audit.write("WARN", "RAM_CONTINUOUS_CRC_ESCALATE_DR",
+                            if (postPatchTamper) {
+                                audit.write("WARN", "RAM_POST_PATCH_RETRY_LONGER_SETTLE",
                                             "Child pid=" + std::to_string(childPid) +
                                             (!tamperMsg.empty()
                                                 ? (" displayed tamper dialog \"" + tamperMsg + "\"")
                                                 : (" exited with code=" + std::to_string(exitCode))) +
-                                            " after post-init RAM patch; escalating to zero-byte DR0-DR3 virtual patching");
-                                escalateToDrMode = true;
+                                            " after RAM patch; retrying debugger-free with settleDelayMs=2500 "
+                                            "(pass --dr explicitly only if the target permits a debugger)");
+                                allowPreEntryPatch = false;
+                                effectiveSettleMs = 2500;
+                                retryImmediate = true;
                                 break;
                             }
                         }
@@ -1675,10 +1680,9 @@ static int RunPatchLauncherManifestSession(const std::wstring& manifestPathW,
                 }
                 ::Sleep(2);
             }
-            if (escalateToDrMode) break;
             if (!retryImmediate) break;
         }
-        if (!escalateToDrMode) return 1;
+        return 1;
     }
 
     if (manifest.virtualRules.empty()) {

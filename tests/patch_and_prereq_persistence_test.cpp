@@ -233,12 +233,15 @@ static void testAntiTamperManifestAndChecksumRepair() {
     })";
     PatchLauncherManifest mSelf;
     CHECK(ParseJsonPatchLauncherManifest(jsonSelfIntegrity, mSelf, &err));
+    CHECK(mSelf.useMemoryWriteFallback);
+    CHECK(!mSelf.virtualRules.empty());
     CHECK(mSelf.hasSelfIntegrityCheck);
     CHECK(mSelf.settleDelayMs == 600u);
     const std::string batch = BuildPatchLauncherBatchScript("signed_app.exe", "signed_app.dspatch", mSelf);
     CHECK(batch.find("--post-init") != std::string::npos);
     CHECK(batch.find("--pre-entry") != std::string::npos);
     CHECK(batch.find("DS_DEFAULT_MODE=--post-init") != std::string::npos);
+    CHECK(batch.find("DS_DEFAULT_MODE=--dr") == std::string::npos);
 
     // 2d. Omitted settleDelayMs with hasSelfIntegrityCheck defaults to 1200ms;
     // zero-byte DR manifest emits DS_DEFAULT_MODE=--dr by default.
@@ -908,6 +911,33 @@ static void testCrackmeLoginHashHelperAndPatchGenerator() {
     for (const auto& st : finalPlan.patchSteps) {
         CHECK(st.alreadySatisfied);
     }
+
+    // 3. Generalized multi-stage pipeline with NO login/username/hash keywords at all:
+    //    Stage 1: init_license_session (writes shared state flag @ 0x140002340 behind gate 0x140001106)
+    //    Stage 2 + 3: decrypt_payload_worker (checks state flag, then compares key at 0x140001192)
+    std::vector<StartupFunctionSpan> genericFuncs = {
+        {0x140001100ULL, 0x20u, "init_license_session"},
+        {0x140001180ULL, 0x50u, "decrypt_payload_worker"},
+    };
+    std::vector<StartupStringRef> genericStrs = {
+        {0x140002100ULL, "Payload worker not ready - run initialization first"},
+        {0x140002160ULL, "License verified - module unlocked"},
+        {0x1400021A0ULL, "Invalid unlock token"},
+    };
+    const auto genericPlan = AnalyzeAndBuildCrackmeLoginHashPlan(
+        pristineBin, nullptr, pristinePe, genericFuncs, genericStrs);
+    CHECK(genericPlan.valid);
+    CHECK(genericPlan.loginGate.found);
+    CHECK(genericPlan.loginGate.functionName == "init_license_session");
+    CHECK(genericPlan.loginGate.gateVA == 0x140001106ULL);
+    CHECK(genericPlan.hashStage.found);
+    CHECK(genericPlan.hashStage.functionName == "decrypt_payload_worker");
+    CHECK(genericPlan.compareGate.found);
+    CHECK(genericPlan.compareGate.gateVA == 0x140001192ULL);
+    CHECK(genericPlan.patchSteps.size() >= 2u);
+    CHECK(std::string(CrackmePatchStepRoleName(CrackmePatchStepRole::PreserveLoginAndBypassGate)) == "UPSTREAM GATE");
+    CHECK(std::string(CrackmePatchStepRoleName(CrackmePatchStepRole::EnableHashStageStart)) == "START STAGE");
+    CHECK(std::string(CrackmePatchStepRoleName(CrackmePatchStepRole::ForceHashComparePass)) == "FINAL GATE");
 }
 
 int main() {

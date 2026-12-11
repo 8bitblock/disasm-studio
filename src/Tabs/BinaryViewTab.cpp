@@ -22467,7 +22467,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                                 if (ImGui::MenuItem("Diagnose why function may not start...")) {
                                     traceStringOrFunctionInPrerequisites(ctx, item.address, nm);
                                 }
-                                if (ImGui::MenuItem("Open in Login & Hash Gate Helper...")) {
+                                if (ImGui::MenuItem("Open in Multi-Stage Gate Helper...")) {
                                     openCrackmeLoginHashHelperWithHint(ctx, item.address, nm);
                                 }
                                 if (ImGui::MenuItem("Rename...")) {
@@ -22843,11 +22843,11 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                                 traceStringOrFunctionInPrerequisites(ctx, selectedStringVA_, selectedStringText_);
                             }
                             ui::ItemTooltip("Inspect all controlling gates and upstream state prerequisites for this string in Triage Prerequisites.");
-                            ui::SameLineIfFits(ImGui::CalcTextSize("Crackme Helper").x + 18.0f * sideScale);
-                            if (ImGui::SmallButton("Crackme Helper")) {
+                            ui::SameLineIfFits(ImGui::CalcTextSize("Stage Helper").x + 18.0f * sideScale);
+                            if (ImGui::SmallButton("Stage Helper")) {
                                 openCrackmeLoginHashHelperWithHint(ctx, selectedStringVA_, selectedStringText_);
                             }
-                            ui::ItemTooltip("Open the dedicated Login & Username-Hash Gate Helper & Patch Generator seeded with this string.");
+                            ui::ItemTooltip("Open the Multi-Stage Gate & Prerequisite Patch Planner seeded with this string.");
                         }
                     }
                     ImGui::EndChild();
@@ -22941,7 +22941,7 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                         if (!stringsLive_ && ImGui::MenuItem("Trace gate & prerequisites...")) {
                             traceStringOrFunctionInPrerequisites(ctx, s.address, s.text);
                         }
-                        if (!stringsLive_ && ImGui::MenuItem("Open in Login & Hash Gate Helper...")) {
+                        if (!stringsLive_ && ImGui::MenuItem("Open in Multi-Stage Gate Helper...")) {
                             openCrackmeLoginHashHelperWithHint(ctx, s.address, s.text);
                         }
                         if (ImGui::MenuItem("Trace behavior from this string"))

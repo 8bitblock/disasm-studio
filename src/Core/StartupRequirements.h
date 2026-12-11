@@ -459,9 +459,9 @@ enum class CrackmePatchStepRole : uint8_t {
 inline const char* CrackmePatchStepRoleName(CrackmePatchStepRole role) noexcept {
     switch (role) {
     case CrackmePatchStepRole::RevertConflictingPatch:     return "REVERT CONFLICT";
-    case CrackmePatchStepRole::PreserveLoginAndBypassGate: return "LOGIN GATE";
-    case CrackmePatchStepRole::EnableHashStageStart:       return "START HASH STAGE";
-    case CrackmePatchStepRole::ForceHashComparePass:       return "COMPARE PASS";
+    case CrackmePatchStepRole::PreserveLoginAndBypassGate: return "UPSTREAM GATE";
+    case CrackmePatchStepRole::EnableHashStageStart:       return "START STAGE";
+    case CrackmePatchStepRole::ForceHashComparePass:       return "FINAL GATE";
     }
     return "PATCH";
 }

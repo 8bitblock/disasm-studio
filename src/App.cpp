@@ -3360,19 +3360,16 @@ bool App::savePatchLauncher(bool immediateMode) {
         allCodeSpansCompiledToDr = compileActiveVirtualPatchRules(manifest.virtualRules, drCompileErr);
     }
 
-    if (hasContinuousSelfCrc && allCodeSpansCompiledToDr && !manifest.virtualRules.empty()) {
-        // Targets with virtualized/continuous in-memory `.text` self-CRC (VMProtect,
-        // Themida, Enigma, Protector CRC APIs) trigger "File corrupted / manipulated" if
-        // any `.text` byte is modified in RAM. Default to zero-byte hardware DR0-DR3
-        // execution rules (keeping `.text` 100% pristine in RAM and on disk), while
-        // retaining `memoryWriteSpans` for hybrid `.rdata`/`.data` spans and `--force-ram`.
-        manifest.useMemoryWriteFallback = false;
-    } else if (!manifest.memoryWriteSpans.empty()) {
-        // Default to zero-debugger runtime RAM patching (0 Win32 debuggers attached,
-        // EPROCESS->DebugPort == 0, 0 kernel DebugObjects, post-init settle for
-        // self-integrity/packed PEs, pre-entry suspended write for clean non-packed PEs).
-        // Compiled virtualRules stay stored in the manifest for `--dr` or automatic fallback.
+    if (!manifest.memoryWriteSpans.empty()) {
+        // ALWAYS default to zero-debugger runtime RAM patching (0 Win32 debuggers attached,
+        // EPROCESS->DebugPort == 0, 0 kernel DebugObjects, 0 hardware DRx debug registers).
+        // Auto-selecting hardware DR0-DR3 (--dr) attaches a Win32 debugger, which triggers
+        // "Debugger detected" on anti-debug binaries whenever a code/jump patch is exported.
+        // Compiled virtualRules remain embedded in the manifest strictly for explicit `--dr` opt-in.
         manifest.useMemoryWriteFallback = true;
+        if (hasContinuousSelfCrc && manifest.settleDelayMs < 1500) {
+            manifest.settleDelayMs = 1500;
+        }
     } else if (allCodeSpansCompiledToDr && !manifest.virtualRules.empty()) {
         manifest.useMemoryWriteFallback = false;
     } else {
