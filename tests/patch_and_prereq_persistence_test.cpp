@@ -2388,6 +2388,590 @@ static void testCfgVerifiedMultiGateAndCrtFiltering() {
     }
 }
 
+static void testNullPointerSingletonCrashAndCaseSensitivity() {
+    auto pe = buildCrackmeLoginAndUsernameHashPe64();
+    // Layout from buildCrackmeLoginAndUsernameHashPe64():
+    //   .text  raw=0x400, size=0x400, VA=0x140001000
+    //   .rdata raw=0x800, size=0x400, VA=0x140002000
+    std::memset(&pe[0x400], 0xCC, 0x400);
+    std::memset(&pe[0x800], 0x00, 0x400);
+
+    constexpr uint64_t kTextVA  = 0x140001000ULL;
+    constexpr uint64_t kRdataVA = 0x140002000ULL;
+    constexpr size_t   kTextRaw = 0x400u;
+    constexpr size_t   kRdataRaw = 0x800u;
+
+    auto writeBytes = [&](size_t rawOff, const std::vector<uint8_t>& b) {
+        std::memcpy(&pe[rawOff], b.data(), b.size());
+    };
+    auto writeStr = [&](size_t rdataOff, const char* s) -> uint64_t {
+        std::memcpy(&pe[kRdataRaw + rdataOff], s, std::strlen(s) + 1);
+        return kRdataVA + rdataOff;
+    };
+    auto rel32 = [](uint64_t nextRip, uint64_t targetVA) -> std::array<uint8_t, 4> {
+        const int32_t d = static_cast<int32_t>(static_cast<int64_t>(targetVA) - static_cast<int64_t>(nextRip));
+        std::array<uint8_t, 4> out{};
+        std::memcpy(out.data(), &d, 4);
+        return out;
+    };
+    auto appendRel32 = [&](std::vector<uint8_t>& buf, uint64_t fnVA, uint64_t targetVA, size_t trailingImmBytes = 0) {
+        const uint64_t nextRip = fnVA + buf.size() + 4 + trailingImmBytes;
+        const auto d = rel32(nextRip, targetVA);
+        buf.insert(buf.end(), d.begin(), d.end());
+    };
+
+    // Globals in .rdata (treated as static data slots)
+    constexpr uint64_t gPmVA  = kRdataVA + 0x340u;
+    constexpr uint64_t gPm2VA = kRdataVA + 0x350u;
+
+    // Strings in .rdata
+    const uint64_t lowerStrVA     = writeStr(0x040u, "platform manager not initialized");
+    const uint64_t capStrVA       = writeStr(0x080u, "Platform Manager not initialized");
+    const uint64_t ungatedStrVA   = writeStr(0x0C0u, "Audio Manager not initialized");
+    const uint64_t orphanLowStrVA = writeStr(0x100u, "audio manager not initialized");
+
+    // 1. fnInitPm @ 0x140001040: `lock cmpxchg [rip+gPmVA], rcx; ret`
+    constexpr uint64_t fnInitPmVA = kTextVA + 0x040u;
+    {
+        std::vector<uint8_t> b = { 0xF0, 0x48, 0x0F, 0xB1, 0x0D };
+        appendRel32(b, fnInitPmVA, gPmVA);
+        b.push_back(0xC3);
+        writeBytes(kTextRaw + 0x040u, b);
+    }
+
+    // 2. fnStartSubsystem @ 0x140001080: `call fnInitPm; ret` (hop 1 wrapper)
+    constexpr uint64_t fnStartSubVA = kTextVA + 0x080u;
+    {
+        std::vector<uint8_t> b = { 0xE8 };
+        appendRel32(b, fnStartSubVA, fnInitPmVA);
+        b.push_back(0xC3);
+        writeBytes(kTextRaw + 0x080u, b);
+    }
+
+    // 3. fnBootApp @ 0x1400010C0: `test ecx, ecx; jz +5; call fnStartSubsystem; ret` (hop 2 controlling gate @ +0xC2!)
+    constexpr uint64_t fnBootAppVA = kTextVA + 0x0C0u;
+    constexpr uint64_t bootGateVA  = fnBootAppVA + 2u;
+    {
+        std::vector<uint8_t> b = { 0x85, 0xC9, 0x74, 0x05, 0xE8 };
+        appendRel32(b, fnBootAppVA, fnStartSubVA);
+        b.push_back(0xC3);
+        writeBytes(kTextRaw + 0x0C0u, b);
+    }
+
+    // 4. fnUsePmCmpQword @ 0x140001100:
+    //    cmp qword ptr [rip+gPmVA], 0  (48 83 3D disp32 00) -> 8 bytes
+    //    je errBlock                   (74 0B)              -> 2 bytes (skips 11 bytes)
+    //    mov rcx, [rip+gPmVA]          (48 8B 0D disp32)    -> 7 bytes (reload global!)
+    //    mov rax, [rcx]                (48 8B 01)           -> 3 bytes (null deref!)
+    //    ret                           (C3)                 -> 1 byte
+    //    errBlock:
+    //    lea rax, [rip+capStrVA]       (48 8D 05 disp32)    -> 7 bytes
+    //    xor eax, eax; ret             (31 C0 C3)
+    constexpr uint64_t fnUsePmCmpVA = kTextVA + 0x100u;
+    constexpr uint64_t cmpGateVA    = fnUsePmCmpVA + 8u;
+    {
+        std::vector<uint8_t> b = { 0x48, 0x83, 0x3D };
+        appendRel32(b, fnUsePmCmpVA, gPmVA, 1u); // trailing imm8=0
+        b.push_back(0x00);
+        b.push_back(0x74); b.push_back(0x0B); // je +11
+        b.push_back(0x48); b.push_back(0x8B); b.push_back(0x0D);
+        appendRel32(b, fnUsePmCmpVA, gPmVA);
+        b.push_back(0x48); b.push_back(0x8B); b.push_back(0x01); // mov rax, [rcx]
+        b.push_back(0xC3);
+        b.push_back(0x48); b.push_back(0x8D); b.push_back(0x05);
+        appendRel32(b, fnUsePmCmpVA, capStrVA);
+        b.push_back(0x31); b.push_back(0xC0); b.push_back(0xC3);
+        writeBytes(kTextRaw + 0x100u, b);
+    }
+
+    // 5. fnGetPm @ 0x140001180: singleton getter `mov rax, [rip+gPmVA]; ret`
+    constexpr uint64_t fnGetPmVA = kTextVA + 0x180u;
+    {
+        std::vector<uint8_t> b = { 0x48, 0x8B, 0x05 };
+        appendRel32(b, fnGetPmVA, gPmVA);
+        b.push_back(0xC3);
+        writeBytes(kTextRaw + 0x180u, b);
+    }
+
+    // 6. fnUsePmGetter @ 0x1400011C0:
+    //    call fnGetPm                  (E8 rel32)         -> 5 bytes
+    //    test rax, rax                 (48 85 C0)         -> 3 bytes
+    //    je errBlock                   (74 07)            -> 2 bytes (skips 7 bytes)
+    //    mov rcx, rax                  (48 89 C1)         -> 3 bytes (alias!)
+    //    call qword ptr [rcx+0x10]     (FF 51 10)         -> 3 bytes (null vtable deref!)
+    //    ret                           (C3)               -> 1 byte
+    //    errBlock:
+    //    lea rax, [rip+lowerStrVA]     (48 8D 05 disp32)  -> 7 bytes
+    //    xor eax, eax; ret             (31 C0 C3)
+    constexpr uint64_t fnUsePmGetterVA = kTextVA + 0x1C0u;
+    constexpr uint64_t getterGateVA    = fnUsePmGetterVA + 8u;
+    {
+        std::vector<uint8_t> b = { 0xE8 };
+        appendRel32(b, fnUsePmGetterVA, fnGetPmVA);
+        b.push_back(0x48); b.push_back(0x85); b.push_back(0xC0);
+        b.push_back(0x74); b.push_back(0x07);
+        b.push_back(0x48); b.push_back(0x89); b.push_back(0xC1); // mov rcx, rax
+        b.push_back(0xFF); b.push_back(0x51); b.push_back(0x10); // call [rcx+0x10]
+        b.push_back(0xC3);
+        b.push_back(0x48); b.push_back(0x8D); b.push_back(0x05);
+        appendRel32(b, fnUsePmGetterVA, lowerStrVA);
+        b.push_back(0x31); b.push_back(0xC0); b.push_back(0xC3);
+        writeBytes(kTextRaw + 0x1C0u, b);
+    }
+
+    // 7. fnUnGatedInit @ 0x140001240: writes gPm2VA unconditionally, NO callers with a gate
+    constexpr uint64_t fnUnGatedInitVA = kTextVA + 0x240u;
+    {
+        std::vector<uint8_t> b = { 0x48, 0x89, 0x0D };
+        appendRel32(b, fnUnGatedInitVA, gPm2VA);
+        b.push_back(0xC3);
+        writeBytes(kTextRaw + 0x240u, b);
+    }
+
+    // 8. fnUsePm2 @ 0x140001280: `cmp qword [rip+gPm2VA], 0; je err; mov rcx, [rip+gPm2VA]; mov rax, [rcx]; ret; err: lea rax, [rip+ungatedStrVA]`
+    constexpr uint64_t fnUsePm2VA = kTextVA + 0x280u;
+    {
+        std::vector<uint8_t> b = { 0x48, 0x83, 0x3D };
+        appendRel32(b, fnUsePm2VA, gPm2VA, 1u);
+        b.push_back(0x00);
+        b.push_back(0x74); b.push_back(0x0B);
+        b.push_back(0x48); b.push_back(0x8B); b.push_back(0x0D);
+        appendRel32(b, fnUsePm2VA, gPm2VA);
+        b.push_back(0x48); b.push_back(0x8B); b.push_back(0x01);
+        b.push_back(0xC3);
+        b.push_back(0x48); b.push_back(0x8D); b.push_back(0x05);
+        appendRel32(b, fnUsePm2VA, ungatedStrVA);
+        b.push_back(0x31); b.push_back(0xC0); b.push_back(0xC3);
+        writeBytes(kTextRaw + 0x280u, b);
+    }
+
+    auto loadTempPe = [](const std::vector<uint8_t>& bytes, const char* name, BinaryFile& out) -> bool {
+        const auto p = std::filesystem::temp_directory_path() / name;
+        {
+            std::ofstream f(p, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        const bool ok = out.load(p.string());
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+        return ok;
+    };
+
+    const std::vector<StartupFunctionSpan> funcs = {
+        { fnInitPmVA,      0x30u, "PlatformManager_Init" },
+        { fnStartSubVA,    0x20u, "StartSubsystems" },
+        { fnBootAppVA,     0x20u, "BootApplication" },
+        { fnUsePmCmpVA,    0x50u, "UsePlatformManager_CmpQword" },
+        { fnGetPmVA,       0x20u, "PlatformManager_GetInstance" },
+        { fnUsePmGetterVA, 0x50u, "UsePlatformManager_Getter" },
+        { fnUnGatedInitVA, 0x20u, "AudioManager_Init" },
+        { fnUsePm2VA,      0x50u, "UseAudioManager" },
+    };
+    const std::vector<StartupStringRef> strs = {
+        { lowerStrVA,     "platform manager not initialized" },
+        { capStrVA,       "Platform Manager not initialized" },
+        { ungatedStrVA,   "Audio Manager not initialized" },
+        { orphanLowStrVA, "audio manager not initialized" },
+    };
+
+    const std::vector<uint8_t> pristine = pe;
+    BinaryFile bin;
+    CHECK(loadTempPe(pe, "ds_null_singleton_pristine.exe", bin));
+
+    // Scenario 1 + 2 + 5a: Grouped analysis (exactCaseOnly == false) seeded with lowercase string
+    {
+        const auto rep = AnalyzeMultiBranchStringPaths(
+            bin, nullptr, pristine, funcs, strs, lowerStrVA, "platform manager not initialized",
+            {}, BranchSteeringGoal::AvoidTarget, false);
+        CHECK(rep.valid);
+        CHECK(!rep.exactCaseOnly);
+        CHECK(rep.matchedStrings.size() == 2u);
+        CHECK(rep.matchedStrings[0].address == lowerStrVA);
+        CHECK(rep.paths.size() == 2u);
+
+        bool sawCmpQword = false;
+        bool sawGetter = false;
+        for (const auto& p : rep.paths) {
+            if (p.gateVA == cmpGateVA) {
+                sawCmpQword = true;
+                CHECK(p.testedStateVarVA == gPmVA);
+                CHECK(p.testsNullPointer);
+                CHECK(p.successPathDerefsTestedReg);
+                CHECK(p.hasUpstreamInit);
+                CHECK(p.upstreamInitFnVA == fnInitPmVA);
+                CHECK(p.upstreamGateVA == bootGateVA); // 2 hops up!
+                CHECK(p.verdict == BranchPathVerdict::RecommendedUpstreamInit);
+                CHECK(p.recommendedPatchVA == bootGateVA);
+                CHECK(!p.matchesExactSeedString);
+            }
+            if (p.gateVA == getterGateVA) {
+                sawGetter = true;
+                CHECK(p.getterFnVA == fnGetPmVA);
+                CHECK(p.testedStateVarVA == gPmVA);
+                CHECK(p.testsNullPointer);
+                CHECK(p.successPathDerefsTestedReg);
+                CHECK(p.hasUpstreamInit);
+                CHECK(p.upstreamInitFnVA == fnInitPmVA);
+                CHECK(p.upstreamGateVA == bootGateVA);
+                CHECK(p.verdict == BranchPathVerdict::RecommendedUpstreamInit);
+                CHECK(p.matchesExactSeedString);
+            }
+        }
+        CHECK(sawCmpQword);
+        CHECK(sawGetter);
+    }
+
+    // Scenario 5b: exactCaseOnly == true seeded with lowercase string MUST NOT pull in capitalized variant!
+    {
+        const auto repExact = AnalyzeMultiBranchStringPaths(
+            bin, nullptr, pristine, funcs, strs, lowerStrVA, "platform manager not initialized",
+            {}, BranchSteeringGoal::AvoidTarget, true);
+        CHECK(repExact.valid);
+        CHECK(repExact.exactCaseOnly);
+        CHECK(repExact.matchedStrings.size() == 1u);
+        CHECK(repExact.matchedStrings[0].address == lowerStrVA);
+        CHECK(repExact.paths.size() == 1u);
+        if (repExact.paths.size() == 1u) {
+            CHECK(repExact.paths[0].stringVA == lowerStrVA);
+            CHECK(repExact.paths[0].gateVA == getterGateVA);
+            CHECK(repExact.paths[0].matchesExactSeedString);
+        }
+    }
+
+    // Scenario 3: Un-gated null-pointer guard -> AvoidNullDerefOrCrash (no direct bypass!), exposes upstreamInitFnVA
+    {
+        const auto repCrash = AnalyzeMultiBranchStringPaths(
+            bin, nullptr, pristine, funcs, strs, ungatedStrVA, "Audio Manager not initialized",
+            {}, BranchSteeringGoal::AvoidTarget, true);
+        CHECK(repCrash.valid);
+        CHECK(repCrash.paths.size() == 1u);
+        if (repCrash.paths.size() == 1u) {
+            const auto& p = repCrash.paths[0];
+            CHECK(p.testedStateVarVA == gPm2VA);
+            CHECK(p.testsNullPointer);
+            CHECK(p.successPathDerefsTestedReg);
+            CHECK(p.verdict == BranchPathVerdict::AvoidNullDerefOrCrash);
+            CHECK(p.recommendedPatchVA == 0);
+            CHECK(p.recommendedPatchedBytes.empty());
+            CHECK(p.hasUpstreamInit);
+            CHECK(p.upstreamInitFnVA == fnUnGatedInitVA);
+        }
+    }
+
+    // Scenario 5c: Exact-case seed has 0 static refs while capitalized sibling has refs -> diagnostic flagged!
+    {
+        const auto repOrphan = AnalyzeMultiBranchStringPaths(
+            bin, nullptr, pristine, funcs, strs, orphanLowStrVA, "audio manager not initialized",
+            {}, BranchSteeringGoal::AvoidTarget, false);
+        CHECK(repOrphan.valid);
+        CHECK(repOrphan.exactSeedHadZeroStaticRefs);
+        CHECK(!repOrphan.exactSeedDiagnostic.empty());
+        CHECK(repOrphan.paths.size() == 1u);
+        if (repOrphan.paths.size() == 1u) {
+            CHECK(repOrphan.paths[0].stringVA == ungatedStrVA);
+            CHECK(!repOrphan.paths[0].matchesExactSeedString);
+        }
+    }
+
+    // Scenario 4: Active patch conflict inside upstream caller chain (fnBootApp patched to skip StartSubsystems!)
+    {
+        auto conflictPe = pe;
+        // Replace `je +5` (74 05) at bootGateVA (0x1400010C2 -> raw 0x4C2) with `jmp +5` (EB 05)
+        conflictPe[kTextRaw + 0x0C2u] = 0xEB;
+        conflictPe[kTextRaw + 0x0C3u] = 0x05;
+        BinaryFile conflictBin;
+        CHECK(loadTempPe(conflictPe, "ds_null_singleton_conflict.exe", conflictBin));
+
+        const auto repConf = AnalyzeMultiBranchStringPaths(
+            conflictBin, nullptr, pristine, funcs, strs, capStrVA, "Platform Manager not initialized",
+            {}, BranchSteeringGoal::AvoidTarget, true);
+        CHECK(repConf.valid);
+        CHECK(repConf.paths.size() == 1u);
+        if (repConf.paths.size() == 1u) {
+            CHECK(repConf.paths[0].hasActivePatchConflict);
+            CHECK(repConf.paths[0].conflictPatchVA == bootGateVA);
+        }
+    }
+}
+
+void testPatchVerificationConsoleAndMassNullptrFix() {
+    // Build a minimal PE64 with:
+    //  - BootApplication (0x1400010C0): `test eax, eax; je +5; call PlatformManager_Init; ret`
+    //    -> upstream gate @ 0x1400010C2 (file offset 0x4C2, 2 bytes: 74 05)
+    //  - PlatformManager_Init (0x140001040): `mov qword [rip+g_pm], rcx; ret`
+    //  - UsePlatformManager (0x140001100):
+    //      0x140001100: 48 83 3D <disp> 00   (8 bytes: cmp qword [rip+g_pm], 0)
+    //      0x140001108: 74 10                (2 bytes: je +16 -> 0x14000111A err)
+    //      0x14000110A: 48 8B 05 <disp>      (7 bytes: mov rax, [rip+g_pm])
+    //      0x140001111: 48 8B 48 18          (4 bytes: mov rcx, [rax+0x18] -> null deref!)
+    //      0x140001115: 90 90 90 90 C3       (5 bytes padding + ret)
+    //      0x14000111A: 48 8D 0D <disp>      (7 bytes: lea rcx, [rip+errStr])
+    //      0x140001121: C3                   (ret)
+    //  - BranchTestFn (0x140001200): 90 90 90 90 90 C3 (6 bytes, used for broken-E9 test)
+    constexpr uint64_t kImgBase = 0x140000000ULL;
+    constexpr uint32_t kTextRva = 0x1000u;
+    constexpr uint32_t kTextRaw = 0x400u;
+    constexpr uint32_t kTextSz  = 0x600u;
+    constexpr uint32_t kRdataRva = 0x2000u;
+    constexpr uint32_t kRdataRaw = 0xA00u;
+    constexpr uint32_t kRdataSz  = 0x400u;
+    constexpr uint32_t kDataRva  = 0x3000u;
+    constexpr uint32_t kDataRaw  = 0xE00u;
+    constexpr uint32_t kDataSz   = 0x200u;
+
+    std::vector<uint8_t> pe(0x1000u, 0x00u);
+    pe[0] = 'M'; pe[1] = 'Z';
+    const uint32_t peOff = 0x80u;
+    std::memcpy(&pe[0x3C], &peOff, 4);
+    pe[peOff + 0] = 'P'; pe[peOff + 1] = 'E';
+    const uint16_t machine = 0x8664u;
+    const uint16_t numSec = 3u;
+    const uint16_t optSize = 0xF0u;
+    std::memcpy(&pe[peOff + 4], &machine, 2);
+    std::memcpy(&pe[peOff + 6], &numSec, 2);
+    std::memcpy(&pe[peOff + 20], &optSize, 2);
+    const uint16_t optMagic = 0x020Bu;
+    std::memcpy(&pe[peOff + 24], &optMagic, 2);
+    const uint32_t entryRva = kTextRva + 0x0C0u;
+    const uint32_t sizeOfImage = 0x4000u;
+    const uint32_t sizeOfHeaders = 0x400u;
+    std::memcpy(&pe[peOff + 24 + 16], &entryRva, 4);
+    std::memcpy(&pe[peOff + 24 + 24], &kImgBase, 8);
+    std::memcpy(&pe[peOff + 24 + 56], &sizeOfImage, 4);
+    std::memcpy(&pe[peOff + 24 + 60], &sizeOfHeaders, 4);
+
+    auto writeSec = [&](size_t idx, const char* name, uint32_t vsize, uint32_t vaddr,
+                        uint32_t rsize, uint32_t roff, uint32_t chars) {
+        const size_t sh = peOff + 24 + optSize + idx * 40;
+        std::memcpy(&pe[sh], name, std::strlen(name));
+        std::memcpy(&pe[sh + 8], &vsize, 4);
+        std::memcpy(&pe[sh + 12], &vaddr, 4);
+        std::memcpy(&pe[sh + 16], &rsize, 4);
+        std::memcpy(&pe[sh + 20], &roff, 4);
+        std::memcpy(&pe[sh + 36], &chars, 4);
+    };
+    writeSec(0, ".text",  kTextSz,  kTextRva,  kTextSz,  kTextRaw,  0x60000020u);
+    writeSec(1, ".rdata", kRdataSz, kRdataRva, kRdataSz, kRdataRaw, 0x40000040u);
+    writeSec(2, ".data",  kDataSz,  kDataRva,  kDataSz,  kDataRaw,  0xC0000040u);
+
+    const uint64_t gPmVA        = kImgBase + kDataRva + 0x20u;
+    const uint64_t errStrVA     = kImgBase + kRdataRva + 0x40u;
+    const uint64_t fnInitPmVA   = kImgBase + kTextRva + 0x040u;
+    const uint64_t fnBootAppVA  = kImgBase + kTextRva + 0x0C0u;
+    const uint64_t bootGateVA   = fnBootAppVA + 2u;
+    const uint64_t fnUsePmVA    = kImgBase + kTextRva + 0x100u;
+    const uint64_t cmpGateVA    = fnUsePmVA + 8u;
+    const uint64_t fnBranchVA   = kImgBase + kTextRva + 0x200u;
+
+    const char* errText = "Platform Manager not initialized";
+    std::memcpy(&pe[kRdataRaw + 0x40u], errText, std::strlen(errText) + 1u);
+
+    auto emitRel32 = [&](uint32_t textOff, uint64_t nextInsnVA, uint64_t targetVA) {
+        const int32_t d = static_cast<int32_t>(static_cast<int64_t>(targetVA) - static_cast<int64_t>(nextInsnVA));
+        std::memcpy(&pe[kTextRaw + textOff], &d, 4);
+    };
+
+    // PlatformManager_Init @ 0x140001040: mov qword [rip+g_pm], rcx; ret
+    pe[kTextRaw + 0x040u] = 0x48; pe[kTextRaw + 0x041u] = 0x89; pe[kTextRaw + 0x042u] = 0x0D;
+    emitRel32(0x043u, fnInitPmVA + 7u, gPmVA);
+    pe[kTextRaw + 0x047u] = 0xC3;
+
+    // BootApplication @ 0x1400010C0: test eax, eax; je +5; call PlatformManager_Init; ret
+    pe[kTextRaw + 0x0C0u] = 0x85; pe[kTextRaw + 0x0C1u] = 0xC0;
+    pe[kTextRaw + 0x0C2u] = 0x74; pe[kTextRaw + 0x0C3u] = 0x05;
+    pe[kTextRaw + 0x0C4u] = 0xE8;
+    emitRel32(0x0C5u, fnBootAppVA + 9u, fnInitPmVA);
+    pe[kTextRaw + 0x0C9u] = 0xC3;
+
+    // UsePlatformManager @ 0x140001100
+    pe[kTextRaw + 0x100u] = 0x48; pe[kTextRaw + 0x101u] = 0x83; pe[kTextRaw + 0x102u] = 0x3D;
+    emitRel32(0x103u, fnUsePmVA + 8u, gPmVA);
+    pe[kTextRaw + 0x107u] = 0x00;
+    pe[kTextRaw + 0x108u] = 0x74; pe[kTextRaw + 0x109u] = 0x10; // je 0x14000111A
+    pe[kTextRaw + 0x10Au] = 0x48; pe[kTextRaw + 0x10Bu] = 0x8B; pe[kTextRaw + 0x10Cu] = 0x05;
+    emitRel32(0x10Du, fnUsePmVA + 0x11u, gPmVA);
+    pe[kTextRaw + 0x111u] = 0x48; pe[kTextRaw + 0x112u] = 0x8B; pe[kTextRaw + 0x113u] = 0x48; pe[kTextRaw + 0x114u] = 0x18;
+    pe[kTextRaw + 0x115u] = 0x90; pe[kTextRaw + 0x116u] = 0x90; pe[kTextRaw + 0x117u] = 0x90;
+    pe[kTextRaw + 0x118u] = 0x90; pe[kTextRaw + 0x119u] = 0xC3;
+    pe[kTextRaw + 0x11Au] = 0x48; pe[kTextRaw + 0x11Bu] = 0x8D; pe[kTextRaw + 0x11Cu] = 0x0D;
+    emitRel32(0x11Du, fnUsePmVA + 0x21u, errStrVA);
+    pe[kTextRaw + 0x121u] = 0xC3;
+
+    // BranchTestFn @ 0x140001200
+    for (uint32_t i = 0; i < 5u; ++i) pe[kTextRaw + 0x200u + i] = 0x90;
+    pe[kTextRaw + 0x205u] = 0xC3;
+
+    const std::vector<StartupFunctionSpan> funcs = {
+        { fnInitPmVA,  0x20u, "PlatformManager_Init" },
+        { fnBootAppVA, 0x20u, "BootApplication" },
+        { fnUsePmVA,   0x30u, "UsePlatformManager" },
+        { fnBranchVA,  0x10u, "BranchTestFn" },
+    };
+    const std::vector<StartupStringRef> strs = {
+        { errStrVA, errText },
+    };
+    const std::vector<uint8_t> pristine = pe;
+
+    auto loadTmp = [](const std::vector<uint8_t>& bytes, const char* name, BinaryFile& out) -> bool {
+        const auto p = std::filesystem::temp_directory_path() / name;
+        {
+            std::ofstream f(p, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        const bool ok = out.load(p.string());
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+        return ok;
+    };
+
+    auto hasIssue = [](const PatchVerificationEntry& e, PatchIssueCode code) -> bool {
+        return std::find(e.issueCodes.begin(), e.issueCodes.end(), code) != e.issueCodes.end();
+    };
+
+    // Case 1: Clean, aligned upstream gate patch -> OK, exact VA/RVA/file offset, safeToRun == true
+    {
+        auto cleanPe = pe;
+        cleanPe[kTextRaw + 0x0C2u] = 0x90;
+        cleanPe[kTextRaw + 0x0C3u] = 0x90;
+        BinaryFile cleanBin;
+        CHECK(loadTmp(cleanPe, "ds_pv_clean.exe", cleanBin));
+
+        std::vector<PatchVerificationInputRecord> recs = {
+            { 0, bootGateVA, 0, "Ungrouped", true, {0x74, 0x05}, {0x90, 0x90} },
+        };
+        const auto rep = VerifyAppliedPatchesAndCrashRisks(cleanBin, nullptr, pristine, recs, funcs, strs);
+        CHECK(rep.valid);
+        CHECK(rep.safeToRun);
+        CHECK(rep.totalPatches == 1u);
+        CHECK(rep.activePatches == 1u);
+        CHECK(rep.okCount == 1u);
+        CHECK(rep.errorCount == 0u);
+        CHECK(rep.crashRiskCount == 0u);
+        CHECK(rep.entries.size() == 1u);
+        if (rep.entries.size() == 1u) {
+            const auto& e = rep.entries[0];
+            CHECK(e.severity == PatchVerifySeverity::Ok);
+            CHECK(e.rva == 0x10C2u);
+            CHECK(e.hasFileOffset && e.fileOffset == 0x4C2u);
+            CHECK(e.sectionName == ".text");
+            CHECK(e.sectionExecutable);
+            CHECK(e.functionName == "BootApplication");
+            CHECK(e.functionOffset == 2u);
+        }
+        CHECK(!rep.consoleLines.empty());
+    }
+
+    // Case 2: Unmapped VA + LengthMismatch + CurrentImageByteMismatch + OverlapConflict -> Errors flagged
+    {
+        auto mismatchPe = pe;
+        // Write 90 90 at bootGateVA for patch 0 (set 1) & 90 90 vs EB 05 conflict (set 2)
+        mismatchPe[kTextRaw + 0x0C2u] = 0x90;
+        mismatchPe[kTextRaw + 0x0C3u] = 0x90;
+        BinaryFile misBin;
+        CHECK(loadTmp(mismatchPe, "ds_pv_mismatch.exe", misBin));
+
+        std::vector<PatchVerificationInputRecord> recs = {
+            { 0, 0x149999000ULL, 0, "Ungrouped", true, {0x90}, {0xCC} },                        // UnmappedAddress
+            { 1, fnBranchVA,     0, "Ungrouped", true, {0x90, 0x90}, {0x90} },                  // LengthMismatch
+            { 2, fnBranchVA + 2, 0, "Ungrouped", true, {0x90, 0x90}, {0xCC, 0xCC} },            // CurrentImageByteMismatch (image still 90 90)
+            { 3, bootGateVA,     1, "SetA",      true, {0x74, 0x05}, {0x90, 0x90} },            // Enabled SetA
+            { 4, bootGateVA,     2, "SetB",      true, {0x74, 0x05}, {0xEB, 0x05} },            // Conflicting enabled SetB!
+        };
+        const auto rep = VerifyAppliedPatchesAndCrashRisks(misBin, nullptr, pristine, recs, funcs, strs);
+        CHECK(rep.valid);
+        CHECK(!rep.safeToRun);
+        CHECK(rep.errorCount >= 4u);
+        CHECK(rep.entries.size() == 5u);
+        if (rep.entries.size() == 5u) {
+            CHECK(hasIssue(rep.entries[0], PatchIssueCode::UnmappedAddress));
+            CHECK(hasIssue(rep.entries[1], PatchIssueCode::LengthMismatch));
+            CHECK(hasIssue(rep.entries[2], PatchIssueCode::CurrentImageByteMismatch));
+            CHECK(hasIssue(rep.entries[4], PatchIssueCode::ActiveOverlapConflict));
+        }
+    }
+
+    // Case 3: Mid-instruction boundary split + Broken relative E9 branch target -> CrashRisk flagged
+    {
+        auto alignPe = pe;
+        // Truncate 8-byte `cmp qword [rip+g_pm], 0` at fnUsePmVA with a 2-byte patch!
+        alignPe[kTextRaw + 0x100u] = 0x90;
+        alignPe[kTextRaw + 0x101u] = 0x90;
+        // Write `E9 00 00 50 00` (jumps +0x500000 outside executable image) at fnBranchVA
+        alignPe[kTextRaw + 0x200u] = 0xE9;
+        alignPe[kTextRaw + 0x201u] = 0x00;
+        alignPe[kTextRaw + 0x202u] = 0x00;
+        alignPe[kTextRaw + 0x203u] = 0x50;
+        alignPe[kTextRaw + 0x204u] = 0x00;
+        BinaryFile alignBin;
+        CHECK(loadTmp(alignPe, "ds_pv_align_branch.exe", alignBin));
+
+        std::vector<PatchVerificationInputRecord> recs = {
+            { 0, fnUsePmVA,  0, "Ungrouped", true, {0x48, 0x83}, {0x90, 0x90} },
+            { 1, fnBranchVA, 0, "Ungrouped", true, {0x90, 0x90, 0x90, 0x90, 0x90}, {0xE9, 0x00, 0x00, 0x50, 0x00} },
+        };
+        const auto rep = VerifyAppliedPatchesAndCrashRisks(alignBin, nullptr, pristine, recs, funcs, strs);
+        CHECK(rep.valid);
+        CHECK(!rep.safeToRun);
+        CHECK(rep.crashRiskCount == 2u);
+        CHECK(rep.entries.size() == 2u);
+        if (rep.entries.size() == 2u) {
+            CHECK(hasIssue(rep.entries[0], PatchIssueCode::InstructionBoundarySplit));
+            CHECK(hasIssue(rep.entries[1], PatchIssueCode::BrokenRelativeBranchTarget));
+        }
+    }
+
+    // Case 4: Active patch bypassing nullptr guard -> Verify Console catches NullDerefCrashBypass
+    //         WITH 1-click upstream auto-fix, AND Stage Gate Helper (mass patching) automatically
+    //         queues BOTH RevertConflictingPatch AND FixNullDerefUpstreamInit (NULLPTR FIX)!
+    {
+        auto crashPe = pe;
+        // User mistakenly NOP'd the `je err` nullptr guard at cmpGateVA (0x140001108)!
+        crashPe[kTextRaw + 0x108u] = 0x90;
+        crashPe[kTextRaw + 0x109u] = 0x90;
+        BinaryFile crashBin;
+        CHECK(loadTmp(crashPe, "ds_pv_nullbypass.exe", crashBin));
+
+        std::vector<PatchVerificationInputRecord> recs = {
+            { 0, cmpGateVA, 0, "Ungrouped", true, {0x74, 0x10}, {0x90, 0x90} },
+        };
+        const auto rep = VerifyAppliedPatchesAndCrashRisks(crashBin, nullptr, pristine, recs, funcs, strs);
+        CHECK(rep.valid);
+        CHECK(!rep.safeToRun);
+        CHECK(rep.crashRiskCount == 1u);
+        CHECK(!rep.nullptrFindings.empty());
+        if (rep.entries.size() == 1u) {
+            const auto& e = rep.entries[0];
+            CHECK(e.severity == PatchVerifySeverity::CrashRisk);
+            CHECK(hasIssue(e, PatchIssueCode::NullDerefCrashBypass));
+            CHECK(e.hasAutoFix);
+            CHECK(e.autoFixRevertsThisPatch);
+            CHECK(e.autoFixTargetVA == bootGateVA);
+            CHECK(!e.autoFixPatchedBytes.empty());
+        }
+
+        // Now verify the mass-patching planner (AnalyzeAndBuildCrackmeLoginHashPlan) identifies
+        // the nullptr crash risk AND includes BOTH the revert and the upstream NULLPTR FIX step!
+        const auto massPlan = AnalyzeAndBuildCrackmeLoginHashPlan(
+            crashBin, nullptr, pristine, funcs, strs, {});
+        CHECK(massPlan.valid);
+        CHECK(!massPlan.nullptrFindings.empty());
+        bool sawRevertBypass = false;
+        bool sawNullptrFix = false;
+        for (const auto& st : massPlan.patchSteps) {
+            if (st.role == CrackmePatchStepRole::RevertConflictingPatch && st.targetVA == cmpGateVA) {
+                sawRevertBypass = true;
+                CHECK(st.patchedBytes == std::vector<uint8_t>({0x74, 0x10}));
+            }
+            if (st.role == CrackmePatchStepRole::FixNullDerefUpstreamInit && st.targetVA == bootGateVA) {
+                sawNullptrFix = true;
+                CHECK(st.patchedBytes == std::vector<uint8_t>({0x90, 0x90}));
+            }
+        }
+        CHECK(sawRevertBypass);
+        CHECK(sawNullptrFix);
+    }
+}
+
 int main() {
     testAntiTamperManifestAndChecksumRepair();
     testBackwardStateGateTracer();
@@ -2400,6 +2984,8 @@ int main() {
     testDisasmBranchPathOverlayAndPairedRva();
     testGoalDirectedAvoidAndReachSteeringAndSpeed();
     testCfgVerifiedMultiGateAndCrtFiltering();
+    testNullPointerSingletonCrashAndCaseSensitivity();
+    testPatchVerificationConsoleAndMassNullptrFix();
     testPersistentAnalysisCacheRoundTrip();
     testArtifactWriteResultAlignment();
     if (g_fail == 0) std::printf("patch_and_prereq_persistence_test: ALL PASS\n");

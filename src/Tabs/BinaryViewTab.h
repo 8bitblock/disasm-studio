@@ -1276,6 +1276,7 @@ private:
     uint64_t branchDecisionImageRev_ = ~0ull;
     int branchDecisionSelected_ = -1;
     BranchSteeringGoal branchSteeringGoal_ = BranchSteeringGoal::AvoidTarget;
+    bool branchSteeringExactCase_ = false;
 
     // Non-blocking background worker for Stage & String Tracer, Prerequisites, and Multi-Stage Planner
     struct PrereqAsyncService;
@@ -1293,6 +1294,7 @@ private:
     uint64_t prereqGraphReqRev_ = ~0ull;
     uint64_t prereqGraphReqSeedVA_ = 0;
     BranchSteeringGoal prereqGraphReqGoal_ = BranchSteeringGoal::AvoidTarget;
+    bool prereqGraphReqExactCase_ = false;
 
     // Interactive Disassembly Precursor Branch Path Visualization & Live Path Mapping
     DisasmBranchOverlay disasmBranchOverlay_;
@@ -1317,6 +1319,19 @@ private:
     char crackmeFailStrHint_[64]{};
     std::vector<uint8_t> crackmeStepSelected_;
 
+    // Detailed Patch Verification & Diagnostic Console state (background-evaluated)
+    PatchVerificationReport patchVerifyReport_;
+    DocumentResultIdentity patchVerifyOwner_;
+    uint64_t patchVerifyImageRev_ = ~0ull;
+    size_t patchVerifyPatchCount_ = ~size_t{0};
+    DocumentResultIdentity prereqVerifyReqOwner_;
+    uint64_t prereqVerifyReqRev_ = ~0ull;
+    size_t prereqVerifyReqCount_ = ~size_t{0};
+    bool patchVerifyDirty_ = true;
+    int patchVerifySelected_ = -1;
+    int patchVerifyFilterMode_ = 0;   // 0=All, 1=Blockers (Errors+Crash), 2=Warnings+, 3=Verified Only
+    int patchConsoleFilterSev_ = 0;   // 0=All, 1=Errors+Crash, 2=Warnings+
+
     // Strings panel quick-navigation to controlling conditional jump / caller gate (FILE & LIVE)
     uint64_t selectedStringVA_ = 0;
     bool selectedStringLive_ = false;
@@ -1339,6 +1354,8 @@ private:
     void rebuildBranchDecision(AppContext& ctx, uint64_t seedVA = 0, const std::string& seedLabel = {});
     void renderBranchDecisionAdvisor(AppContext& ctx);
     void renderStartupStateGraphCanvas(AppContext& ctx);
+    void renderPatchVerificationConsole(AppContext& ctx);
+    void openPatchVerificationConsole(AppContext& ctx);
     void renderDisasmBranchOverlayBar(AppContext& ctx);
     void drawDisasmBranchPathRails(float x0, float y0, float x1, float y1, ImDrawList* listingDrawList);
     bool liveToStaticObservationVA(AppContext& ctx, uint64_t liveVA, uint64_t& fileVA) const;

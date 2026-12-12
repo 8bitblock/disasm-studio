@@ -631,14 +631,16 @@ struct BranchPathAssessment {
 
     // Static evidence
     uint64_t testedStateVarVA = 0;          // Global state variable VA tested right before gateVA (if any)
-    bool testsNullPointer = false;          // true if `test reg, reg` / `cmp reg, 0` precedes gate
-    bool successPathDerefsTestedReg = false;// true if non-error path immediately derefs that register -> crash risk
+    uint64_t getterFnVA = 0;                // Singleton getter function called right before null test (if any)
+    bool testsNullPointer = false;          // true if `test reg, reg` / `cmp reg, 0` / `cmp qword [rip+...], 0` precedes gate
+    bool successPathDerefsTestedReg = false;// true if non-error path immediately derefs that pointer -> crash risk
     bool hasStatefulSideEffects = false;
     bool alreadyPatched = false;
     bool cfgVerified = false;               // true when bounded function CFG proved exactly one edge enters target
     bool patchEffectVerified = false;       // true when post-patch CFG simulation proved the patch changes target reachability
     bool isPartOfMultiGateChain = false;    // true when sibling active gates also guard/route to this target
     uint32_t siblingActiveGatesInFn = 0;    // count of other active controlling gates for the same target/function
+    bool matchesExactSeedString = false;    // true when this path belongs to the user's exact VA / exact-case string
 
     // Upstream initializer link
     bool hasUpstreamInit = false;
@@ -665,6 +667,9 @@ struct BranchPathAssessment {
 struct MultiBranchPathReport {
     bool valid = false;
     BranchSteeringGoal goal = BranchSteeringGoal::AvoidTarget;
+    bool exactCaseOnly = false;             // true when restricted strictly to exact VA / exact-case text
+    bool exactSeedHadZeroStaticRefs = false;// true when exact-case seed had 0 static refs while a case-variant sibling had refs
+    std::string exactSeedDiagnostic;        // Explicit diagnostic when exact-case string had 0 static refs
     std::string queryLabel;
     std::string decisionSummary;
     std::vector<StartupStringRef> matchedStrings; // All case-variant / matching strings grouped together
@@ -680,7 +685,7 @@ struct MultiBranchPathReport {
     std::string completePatchSummary;       // Plain-English explanation of the complete multi-gate plan
 };
 
-// Inspect a string or code area (automatically grouping case-insensitive variants such as
+// Inspect a string or code area (optionally grouping case-insensitive variants such as
 // "platform manager not initialized" and "Platform Manager not initialized") and
 // analyze every separate branch/path that leads to it: when each branch triggers,
 // whether bypassing it risks a null-pointer crash, whether an upstream initializer
@@ -695,13 +700,15 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
     uint64_t seedTargetVA = 0,
     std::string_view seedTextHint = {},
     std::span<const uint64_t> knownRefCodeVAs = {},
-    BranchSteeringGoal goal = BranchSteeringGoal::AvoidTarget);
+    BranchSteeringGoal goal = BranchSteeringGoal::AvoidTarget,
+    bool exactCaseOnly = false);
 
 enum class CrackmePatchStepRole : uint8_t {
     RevertConflictingPatch = 0,
     PreserveLoginAndBypassGate,
     EnableHashStageStart,
     ForceHashComparePass,
+    FixNullDerefUpstreamInit,
 };
 
 inline const char* CrackmePatchStepRoleName(CrackmePatchStepRole role) noexcept {
@@ -710,9 +717,35 @@ inline const char* CrackmePatchStepRoleName(CrackmePatchStepRole role) noexcept 
     case CrackmePatchStepRole::PreserveLoginAndBypassGate: return "UPSTREAM GATE";
     case CrackmePatchStepRole::EnableHashStageStart:       return "START STAGE";
     case CrackmePatchStepRole::ForceHashComparePass:       return "FINAL GATE";
+    case CrackmePatchStepRole::FixNullDerefUpstreamInit:   return "NULLPTR FIX";
     }
     return "PATCH";
 }
+
+struct NullptrCrashFinding {
+    uint64_t checkGateVA = 0;
+    uint32_t checkGateSize = 0;
+    uint64_t functionVA = 0;
+    std::string functionName;
+    uint64_t stringVA = 0;
+    std::string stringText;
+    uint64_t testedPointerVA = 0;
+    uint64_t getterFnVA = 0;
+    std::string conditionSummary;
+    bool bypassAlreadyPatched = false; // Active patch bypassed this null-pointer guard -> crash risk!
+    bool hasUpstreamInit = false;
+    uint64_t upstreamInitFnVA = 0;
+    std::string upstreamInitFnName;
+    uint64_t upstreamGateVA = 0;
+    uint32_t upstreamGateSize = 0;
+    std::string upstreamFixSummary;
+    std::vector<uint8_t> upstreamOrigBytes;
+    std::vector<uint8_t> upstreamPatchedBytes;
+    bool hasActivePatchConflict = false;
+    uint64_t conflictPatchVA = 0;
+    std::string diagnosis;
+    std::string remediation;
+};
 
 struct CrackmeGateDiscovery {
     bool found = false;
@@ -766,6 +799,7 @@ struct CrackmeLoginHashHelperReport {
     StagePrerequisiteDiagnosis hashStageDiagnosis;
     std::vector<std::string> warnings;
     std::vector<CrackmePatchStep> patchSteps;
+    std::vector<NullptrCrashFinding> nullptrFindings;
     std::vector<std::string> verificationSteps;
 };
 
@@ -953,5 +987,162 @@ bool LookupDisasmBranchOverlayAtVA(
     int& primaryTrackOut,
     DisasmBranchRowRole& roleOut,
     uint32_t& trackMaskOut) noexcept;
+
+// =============================================================================
+// Patch Verification & Diagnostic Console
+// =============================================================================
+struct PatchVerificationInputRecord {
+    size_t patchIndex = 0;
+    uint64_t address = 0;
+    uint64_t patchSetId = 0;
+    std::string patchSetName;
+    bool setEnabled = true;
+    std::vector<uint8_t> orig;
+    std::vector<uint8_t> bytes;
+};
+
+enum class PatchVerifySeverity : uint8_t {
+    Ok = 0,
+    Info,
+    Warning,
+    CrashRisk,
+    Error,
+};
+
+inline const char* PatchVerifySeverityName(PatchVerifySeverity sev) noexcept {
+    switch (sev) {
+    case PatchVerifySeverity::Ok:        return "OK";
+    case PatchVerifySeverity::Info:      return "INFO";
+    case PatchVerifySeverity::Warning:   return "WARN";
+    case PatchVerifySeverity::CrashRisk: return "CRASH RISK";
+    case PatchVerifySeverity::Error:     return "ERROR";
+    }
+    return "INFO";
+}
+
+enum class PatchIssueCode : uint8_t {
+    None = 0,
+    EmptyPatch,
+    LengthMismatch,
+    UnmappedAddress,
+    SectionBoundsOverflow,
+    CurrentImageByteMismatch,
+    PristineOverlapMismatch,
+    ActiveOverlapConflict,
+    InstructionBoundarySplit,
+    BrokenRelativeBranchTarget,
+    NonExecutableSectionCodeWrite,
+    NullDerefCrashBypass,
+    SkippedUpstreamInitializer,
+    DisabledPatchSet,
+};
+
+inline const char* PatchIssueCodeName(PatchIssueCode code) noexcept {
+    switch (code) {
+    case PatchIssueCode::None:                          return "OK";
+    case PatchIssueCode::EmptyPatch:                    return "EMPTY PATCH";
+    case PatchIssueCode::LengthMismatch:                return "LENGTH MISMATCH";
+    case PatchIssueCode::UnmappedAddress:               return "UNMAPPED VA";
+    case PatchIssueCode::SectionBoundsOverflow:         return "SECTION OVERFLOW";
+    case PatchIssueCode::CurrentImageByteMismatch:      return "BYTE MISMATCH";
+    case PatchIssueCode::PristineOverlapMismatch:       return "ORIG OVERLAP MISMATCH";
+    case PatchIssueCode::ActiveOverlapConflict:         return "OVERLAP CONFLICT";
+    case PatchIssueCode::InstructionBoundarySplit:      return "INSN ALIGN SPLIT";
+    case PatchIssueCode::BrokenRelativeBranchTarget:    return "BROKEN BRANCH TARGET";
+    case PatchIssueCode::NonExecutableSectionCodeWrite: return "NON-EXEC CODE WRITE";
+    case PatchIssueCode::NullDerefCrashBypass:          return "NULLPTR CRASH BYPASS";
+    case PatchIssueCode::SkippedUpstreamInitializer:    return "SKIPS INITIALIZER";
+    case PatchIssueCode::DisabledPatchSet:              return "SET DISABLED";
+    }
+    return "ISSUE";
+}
+
+struct PatchVerificationEntry {
+    size_t patchIndex = 0;
+    uint64_t va = 0;
+    uint64_t rva = 0;
+    uint64_t fileOffset = 0;
+    bool hasFileOffset = false;
+    uint64_t patchSetId = 0;
+    std::string patchSetName;
+    bool setEnabled = true;
+    std::string sectionName;
+    bool sectionExecutable = false;
+    bool sectionWritable = false;
+    uint64_t functionVA = 0;
+    uint64_t functionOffset = 0;
+    std::string functionName;
+    std::vector<uint8_t> origBytes;
+    std::vector<uint8_t> patchedBytes;
+    std::vector<uint8_t> currentImageBytes;
+    std::string origDisasm;
+    std::string patchedDisasm;
+    PatchVerifySeverity severity = PatchVerifySeverity::Ok;
+    std::vector<PatchIssueCode> issueCodes;
+    std::string statusLabel;
+    std::string diagnosticSummary;
+    std::string remediationHint;
+    bool hasAutoFix = false;
+    bool autoFixRevertsThisPatch = false;
+    uint64_t autoFixTargetVA = 0;
+    std::vector<uint8_t> autoFixOrigBytes;
+    std::vector<uint8_t> autoFixPatchedBytes;
+    std::string autoFixLabel;
+    uint64_t relatedInitFnVA = 0;
+    std::string relatedInitFnName;
+    uint64_t relatedStateVarVA = 0;
+    uint64_t relatedGetterFnVA = 0;
+    size_t overlappingPatchIndex = ~size_t{0};
+};
+
+struct PatchDiagnosticLogLine {
+    PatchVerifySeverity severity = PatchVerifySeverity::Info;
+    PatchIssueCode code = PatchIssueCode::None;
+    size_t patchIndex = ~size_t{0};
+    uint64_t va = 0;
+    uint64_t fileOffset = 0;
+    std::string tag;
+    std::string message;
+};
+
+struct PatchVerificationReport {
+    bool valid = false;
+    uint64_t imageBase = 0;
+    size_t totalPatches = 0;
+    size_t activePatches = 0;
+    size_t disabledPatches = 0;
+    size_t okCount = 0;
+    size_t warningCount = 0;
+    size_t crashRiskCount = 0;
+    size_t errorCount = 0;
+    bool safeToRun = true;
+    std::string headline;
+    std::vector<PatchVerificationEntry> entries;
+    std::vector<NullptrCrashFinding> nullptrFindings;
+    std::vector<PatchDiagnosticLogLine> consoleLines;
+};
+
+// Bounded scan of uninitialized-singleton null-pointer checks across the binary,
+// identifying guards whose direct bypass crashes (null deref), active patches that
+// already bypassed such guards or broke their upstream initializer, and safe upstream
+// initializer gate patches suitable for mass-patch bundles.
+std::vector<NullptrCrashFinding> ScanNullPointerCrashRisks(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes = {},
+    std::span<const StartupFunctionSpan> functions = {},
+    std::span<const StartupStringRef> strings = {});
+
+// Comprehensive pre-flight patch verification and diagnostic audit: validates VA/RVA/file
+// offset mapping, section permissions, byte length & current-image sync, overlap/conflict
+// semantics, instruction boundary alignment, patched relative branch targets, null-pointer
+// guard bypasses, and skipped upstream initializers before execution.
+PatchVerificationReport VerifyAppliedPatchesAndCrashRisks(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes,
+    std::span<const PatchVerificationInputRecord> patches,
+    std::span<const StartupFunctionSpan> functions = {},
+    std::span<const StartupStringRef> strings = {});
 
 } // namespace ds

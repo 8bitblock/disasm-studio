@@ -21,6 +21,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 
 namespace ds {
 
@@ -30,6 +31,7 @@ constexpr uint32_t kPrereqJobOverview            = 1u << 0;
 constexpr uint32_t kPrereqJobCrackmeHelper       = 1u << 1;
 constexpr uint32_t kPrereqJobStateGraphAndBranch = 1u << 2;
 constexpr uint32_t kPrereqJobTargetTrace         = 1u << 3;
+constexpr uint32_t kPrereqJobPatchVerify         = 1u << 4;
 
 std::vector<uint8_t> reconstructPristineBytesFromPatches(
     const BinaryFile& bin,
@@ -55,6 +57,12 @@ bool isPrereqPatchSetEnabled(const ProjectState& project, uint64_t setId) {
     if (setId == kUngroupedPatchSetId) return true;
     const PjPatchSet* set = FindPatchSet(project.patchSets, setId);
     return set && set->enabled;
+}
+
+std::string prereqPatchSetName(const ProjectState& project, uint64_t setId) {
+    if (setId == kUngroupedPatchSetId) return "Ungrouped";
+    const PjPatchSet* set = FindPatchSet(project.patchSets, setId);
+    return set && !set->name.empty() ? set->name : ("Set #" + std::to_string(setId));
 }
 
 std::string formatPrereqPatchDeliveryNotice(
@@ -124,7 +132,9 @@ struct BinaryViewTab::PrereqAsyncService {
         std::string seedLabel;
         std::string keywordQuery;
         BranchSteeringGoal goal = BranchSteeringGoal::AvoidTarget;
+        bool exactCaseOnly = false;
         CrackmeLoginHashHelperRequest crackmeReq;
+        std::vector<PatchVerificationInputRecord> verifyPatchRecords;
         bool autoEnableOverlay = false;
         uint64_t autoSelectGateVA = 0;
     };
@@ -150,6 +160,9 @@ struct BinaryViewTab::PrereqAsyncService {
         StartupDependencyTrace customTrace;
         StagePrerequisiteDiagnosis stageDiag;
         std::vector<StringGateRoute> stringGates;
+        bool hasPatchVerify = false;
+        size_t patchVerifyPatchCount = 0;
+        PatchVerificationReport patchVerifyReport;
         bool autoEnableOverlay = false;
         uint64_t autoSelectGateVA = 0;
         double elapsedMs = 0.0;
@@ -228,7 +241,7 @@ struct BinaryViewTab::PrereqAsyncService {
 
             // If Strings sidebar was in LIVE mode, harvest bounded static strings inside the worker
             // thread so auto-discovery still works without ever scanning on the UI thread.
-            if (job.strRefs.empty() && ((job.jobMask & (kPrereqJobStateGraphAndBranch | kPrereqJobTargetTrace)) != 0)) {
+            if (job.strRefs.empty() && ((job.jobMask & (kPrereqJobStateGraphAndBranch | kPrereqJobTargetTrace | kPrereqJobPatchVerify)) != 0)) {
                 for (const auto& sec : bin.sections()) {
                     if (sec.executable) continue;
                     uint64_t secVA = 0;
@@ -302,11 +315,18 @@ struct BinaryViewTab::PrereqAsyncService {
                     if (!isSuperseded()) {
                         res.branchDecision = AnalyzeMultiBranchStringPaths(
                             bin, disasm.get(), pristine, job.funcSpans, job.strRefs,
-                            job.seedVA, job.seedLabel, job.seedKnownRefs, job.goal);
+                            job.seedVA, job.seedLabel, job.seedKnownRefs, job.goal, job.exactCaseOnly);
                         res.disasmBranchOverlay = BuildDisasmBranchOverlay(bin, res.branchDecision);
                         res.keywordCandidates = FindKeywordRelatedFunctions(job.keywordQuery, job.funcSpans, 12);
                         res.hasStateGraphAndBranch = true;
                     }
+                }
+
+                if ((job.jobMask & kPrereqJobPatchVerify) != 0 && !isSuperseded()) {
+                    res.patchVerifyReport = VerifyAppliedPatchesAndCrashRisks(
+                        bin, disasm.get(), pristine, job.verifyPatchRecords, job.funcSpans, job.strRefs);
+                    res.patchVerifyPatchCount = job.verifyPatchRecords.size();
+                    res.hasPatchVerify = true;
                 }
             } catch (...) {
                 // Publish an empty completion for this token so UI clears busy state without terminating the process.
@@ -339,6 +359,9 @@ void BinaryViewTab::retirePrereqAsyncWork() {
     prereqCrackmeReqRev_ = ~0ull;
     prereqGraphReqOwner_ = {};
     prereqGraphReqRev_ = ~0ull;
+    prereqVerifyReqOwner_ = {};
+    prereqVerifyReqRev_ = ~0ull;
+    prereqVerifyReqCount_ = ~size_t{0};
 }
 
 void BinaryViewTab::closePrereqAsyncWork() {
@@ -435,6 +458,28 @@ void BinaryViewTab::pollPrereqAsyncResults(AppContext& ctx) {
         }
         prereqKeywordCandidates_ = std::move(res.keywordCandidates);
     }
+
+    if (res.hasPatchVerify) {
+        patchVerifyReport_ = std::move(res.patchVerifyReport);
+        patchVerifyOwner_ = res.owner;
+        patchVerifyImageRev_ = res.imageRevision;
+        patchVerifyPatchCount_ = res.patchVerifyPatchCount;
+        patchVerifyDirty_ = false;
+        if (patchVerifySelected_ < 0 ||
+            patchVerifySelected_ >= static_cast<int>(patchVerifyReport_.entries.size())) {
+            patchVerifySelected_ = -1;
+            for (int i = 0; i < static_cast<int>(patchVerifyReport_.entries.size()); ++i) {
+                const auto sev = patchVerifyReport_.entries[static_cast<size_t>(i)].severity;
+                if (sev == PatchVerifySeverity::Error || sev == PatchVerifySeverity::CrashRisk) {
+                    patchVerifySelected_ = i;
+                    break;
+                }
+            }
+            if (patchVerifySelected_ < 0 && !patchVerifyReport_.entries.empty()) {
+                patchVerifySelected_ = 0;
+            }
+        }
+    }
 }
 
 void BinaryViewTab::schedulePrereqWork(
@@ -521,11 +566,41 @@ void BinaryViewTab::schedulePrereqWork(
         prereqOverviewReqFnGen_ = req.functionsGen;
     }
 
-    // Capture strings (cap to 16384 for tracer, 2048 for overview/helper)
-    const size_t strCap = (std::min)(strings_.size(), size_t{16384});
-    req.strRefs.reserve(strCap);
-    for (size_t i = 0; i < strCap; ++i) {
-        if (!stringsLive_) req.strRefs.push_back({ strings_[i].address, strings_[i].text });
+    // Capture strings (cap to 16384 for tracer, 2048 for overview/helper), but ALWAYS include
+    // seedVA and any strings matching seedLabel / prereqTraceTarget_ across the entire table first
+    // so large binaries (>16k strings) never silently drop case variants or the requested target string.
+    req.exactCaseOnly = branchSteeringExactCase_;
+    if (!stringsLive_ && !strings_.empty()) {
+        constexpr size_t kMaxTracerStrings = 16384;
+        req.strRefs.reserve((std::min)(strings_.size(), kMaxTracerStrings));
+        std::unordered_set<uint64_t> addedStrVAs;
+        auto toLowerStr = [](std::string s) {
+            for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            return s;
+        };
+        const std::string lowSeedLbl = toLowerStr(seedLabel);
+        const std::string lowQueryTxt = toLowerStr(prereqTraceTarget_);
+        if (seedVA != 0 || !lowSeedLbl.empty() || !lowQueryTxt.empty()) {
+            for (const auto& s : strings_) {
+                if (req.strRefs.size() >= kMaxTracerStrings) break;
+                const bool hitVA = (seedVA != 0 && s.address == seedVA);
+                bool hitTxt = false;
+                if (!hitVA && (!lowSeedLbl.empty() || !lowQueryTxt.empty())) {
+                    const std::string ls = toLowerStr(s.text);
+                    if (!lowSeedLbl.empty() && ls.find(lowSeedLbl) != std::string::npos) hitTxt = true;
+                    else if (!lowQueryTxt.empty() && ls.find(lowQueryTxt) != std::string::npos) hitTxt = true;
+                }
+                if ((hitVA || hitTxt) && addedStrVAs.insert(s.address).second) {
+                    req.strRefs.push_back({ s.address, s.text });
+                }
+            }
+        }
+        for (const auto& s : strings_) {
+            if (req.strRefs.size() >= kMaxTracerStrings) break;
+            if (addedStrVAs.insert(s.address).second) {
+                req.strRefs.push_back({ s.address, s.text });
+            }
+        }
     }
     if ((jobMask & (kPrereqJobOverview | kPrereqJobCrackmeHelper)) != 0) {
         const size_t ovCap = (std::min)(req.strRefs.size(), size_t{2048});
@@ -572,12 +647,34 @@ void BinaryViewTab::schedulePrereqWork(
         prereqGraphReqRev_ = req.imageRevision;
         prereqGraphReqSeedVA_ = seedVA;
         prereqGraphReqGoal_ = branchSteeringGoal_;
+        prereqGraphReqExactCase_ = branchSteeringExactCase_;
         stateGraphSeedVA_ = seedVA;
         stateGraphSeedLabel_ = seedLabel;
     }
 
+    if ((jobMask & kPrereqJobPatchVerify) != 0) {
+        const auto& proj = ctx.staticProject();
+        req.verifyPatchRecords.reserve(proj.patches.size());
+        for (size_t pi = 0; pi < proj.patches.size(); ++pi) {
+            const auto& p = proj.patches[pi];
+            PatchVerificationInputRecord rec;
+            rec.patchIndex = pi;
+            rec.address = p.address;
+            rec.patchSetId = p.patchSetId;
+            rec.patchSetName = prereqPatchSetName(proj, p.patchSetId);
+            rec.setEnabled = isPrereqPatchSetEnabled(proj, p.patchSetId);
+            rec.orig = p.orig;
+            rec.bytes = p.bytes;
+            req.verifyPatchRecords.push_back(std::move(rec));
+        }
+        prereqVerifyReqOwner_ = req.owner;
+        prereqVerifyReqRev_ = req.imageRevision;
+        prereqVerifyReqCount_ = proj.patches.size();
+    }
+
     prereqAsyncStage_ =
-        (jobMask & kPrereqJobTargetTrace) ? "Tracing target & steering paths..."
+        (jobMask & kPrereqJobPatchVerify) ? "Verifying applied patches & crash risks..."
+      : (jobMask & kPrereqJobTargetTrace) ? "Tracing target & steering paths..."
       : (jobMask & kPrereqJobStateGraphAndBranch) ? "Updating branch paths & state graph..."
       : (jobMask & kPrereqJobCrackmeHelper) ? "Building multi-stage patch plan..."
       : "Scanning startup prerequisites...";
@@ -645,20 +742,27 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
     const float scale = theme::UiScale();
 
     const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
+    const bool imageChanged = (branchDecisionImageRev_ != bin.imageRevision());
     const bool needsBuild =
         !stateGraphAutoBuilt_ ||
         !SameDocumentResultImage(branchDecisionOwner_, curOwner) ||
-        branchDecisionImageRev_ != bin.imageRevision() ||
-        branchDecision_.goal != branchSteeringGoal_;
+        imageChanged ||
+        branchDecision_.goal != branchSteeringGoal_ ||
+        branchDecision_.exactCaseOnly != branchSteeringExactCase_;
     if (needsBuild) {
         const bool alreadyQueued =
             prereqAsyncBusy_ &&
             SameDocumentResultImage(prereqGraphReqOwner_, curOwner) &&
             prereqGraphReqRev_ == bin.imageRevision() &&
             prereqGraphReqSeedVA_ == stateGraphSeedVA_ &&
-            prereqGraphReqGoal_ == branchSteeringGoal_;
+            prereqGraphReqGoal_ == branchSteeringGoal_ &&
+            prereqGraphReqExactCase_ == branchSteeringExactCase_;
         if (!alreadyQueued) {
-            schedulePrereqWork(ctx, kPrereqJobStateGraphAndBranch, stateGraphSeedVA_, stateGraphSeedLabel_);
+            // When the image revision changed (e.g. undo/revert in Patches tab), also refresh
+            // target trace & stage diagnosis so they never stay stuck on pre-undo bytes.
+            const uint32_t mask = kPrereqJobStateGraphAndBranch |
+                ((imageChanged && stateGraphSeedVA_ != 0) ? kPrereqJobTargetTrace : 0u);
+            schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
         }
     }
 
@@ -696,6 +800,7 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
             prereqOwner_ = {};
             prereqValidationDirty_ = true;
             crackmeHelperDirty_ = true;
+            patchVerifyDirty_ = true;
             stateGraphAutoBuilt_ = false;
             if (!outcome.pending) {
                 // Refresh ONLY Stage & String Tracer in the background (0 ms UI freeze!)
@@ -745,6 +850,7 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
         prereqValidationDirty_ = true;
         prereqSmoke_ = {};
         crackmeHelperDirty_ = true;
+        patchVerifyDirty_ = true;
         stateGraphAutoBuilt_ = false;
         if (!anyPending && appliedCount > 0) {
             const uint32_t mask = kPrereqJobStateGraphAndBranch |
@@ -810,6 +916,15 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
                 branchSteeringGoal_ = BranchSteeringGoal::ReachTarget;
                 schedulePrereqWork(ctx, kPrereqJobStateGraphAndBranch, stateGraphSeedVA_, stateGraphSeedLabel_);
             }
+        }
+        ImGui::SameLine(0, 8.0f * scale);
+        if (ui::AccentButton(branchSteeringExactCase_ ? "Exact Case Only: ON##goal_exact_case"
+                                                      : "Exact Case Only: OFF##goal_exact_case",
+                             branchSteeringExactCase_ ? theme::col::accent() : theme::col::muted(),
+                             "When ON, analyze ONLY the exact capitalization you selected (e.g. \"platform manager not initialized\" without merging \"Platform Manager not initialized\").",
+                             branchSteeringExactCase_)) {
+            branchSteeringExactCase_ = !branchSteeringExactCase_;
+            schedulePrereqWork(ctx, kPrereqJobStateGraphAndBranch, stateGraphSeedVA_, stateGraphSeedLabel_);
         }
 
         // Complete multi-gate apply or single top recommended patch button right in the advisor header bar
@@ -881,6 +996,13 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
             !branchDecision_.completePatchSummary.empty()) {
             ImGui::TextColored(theme::col::warn(), "Multi-gate chain: %s",
                                branchDecision_.completePatchSummary.c_str());
+        }
+
+        if (branchDecision_.exactSeedHadZeroStaticRefs && !branchDecision_.exactSeedDiagnostic.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(theme::col::warn(), "Exact-case notice:");
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s", branchDecision_.exactSeedDiagnostic.c_str());
         }
 
         // Case-variant sibling string strip (e.g. "platform manager not initialized" + "Platform Manager not initialized")
@@ -1082,12 +1204,40 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
                 ImGui::TextColored(theme::col::good(), "Upstream Initializer: %s @ 0x%llX%s",
                                    sel.upstreamInitFnName.c_str(),
                                    static_cast<unsigned long long>(sel.upstreamInitFnVA),
-                                   sel.upstreamGateVA ? " (controlling gate found)" : " (no caller gate in 1 hop)");
+                                   sel.upstreamGateVA ? " (controlling gate found)" : " (no caller gate in 3 hops)");
+            }
+
+            if (sel.hasActivePatchConflict && sel.conflictPatchVA != 0) {
+                ImGui::Spacing();
+                ImGui::TextColored(theme::col::bad(),
+                    "Active Patch Conflict @ 0x%llX: An active patch inside the upstream initializer chain may be preventing this singleton/state from initializing!",
+                    static_cast<unsigned long long>(sel.conflictPatchVA));
+                if (ImGui::SmallButton("Jump to Conflicting Patch##bd_jcp")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{sel.conflictPatchVA});
+                }
+                ImGui::SameLine();
+                if (ui::AccentButton("Revert Conflicting Patch##bd_rcp", theme::col::bad(),
+                                     "Restore pristine original bytes at this conflicting upstream patch and re-analyze.",
+                                     true)) {
+                    revertPatchAt(ctx, sel.conflictPatchVA);
+                    prereqOwner_ = {};
+                    prereqValidationDirty_ = true;
+                    crackmeHelperDirty_ = true;
+                    stateGraphAutoBuilt_ = false;
+                    const uint32_t mask = kPrereqJobStateGraphAndBranch |
+                        (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u);
+                    schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
+                }
             }
 
             if (sel.verdict == BranchPathVerdict::AvoidNullDerefOrCrash) {
+                ImGui::Spacing();
                 ImGui::TextColored(theme::col::bad(),
-                    "Crash Warning: The path skipping this target immediately dereferences the tested pointer. Patch the upstream initializer or verify live with a breakpoint instead of NOPing this branch.");
+                    "Crash Warning: Bypassing this branch leaves the checked pointer NULL, so the next dereference crashes immediately.");
+                ImGui::TextDisabled(
+                    "Recovery: Fix why the initializer never ran (check upstream init below, inspect earlier patches, or check if an earlier patched run saved config/cache files that skipped initialization).");
             }
 
             ImGui::Spacing();
@@ -1114,6 +1264,38 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
                     applyPathPatch(sel);
                 }
                 ImGui::SameLine();
+            }
+
+            if (sel.verdict == BranchPathVerdict::AvoidNullDerefOrCrash) {
+                if (sel.upstreamInitFnVA != 0) {
+                    if (ui::AccentButton("Trace Upstream Initializer##bd_trace_init", theme::col::good(),
+                                         "Switch Path Steering to FORCE REACH the function that initializes this pointer so it stops being NULL.",
+                                         true)) {
+                        traceStringOrFunctionInPrerequisites(
+                            ctx, sel.upstreamInitFnVA, sel.upstreamInitFnName, BranchSteeringGoal::ReachTarget);
+                    }
+                    ImGui::SameLine();
+                }
+                if (sel.getterFnVA != 0) {
+                    if (ImGui::SmallButton("Inspect Singleton Getter##bd_getter")) {
+                        prerequisitesOpen_ = false;
+                        mainView_ = 0;
+                        navigateTo(ImageVA{sel.getterFnVA});
+                    }
+                    ImGui::SameLine();
+                }
+                if (sel.testedStateVarVA != 0 && sel.upstreamInitFnVA == 0) {
+                    char traceVarLbl[72];
+                    std::snprintf(traceVarLbl, sizeof(traceVarLbl), "Trace Writers of 0x%llX##bd_trace_var",
+                                  static_cast<unsigned long long>(sel.testedStateVarVA));
+                    if (ui::AccentButton(traceVarLbl, theme::col::warn(),
+                                         "Trace all code locations referencing this global singleton pointer.",
+                                         true)) {
+                        traceStringOrFunctionInPrerequisites(
+                            ctx, sel.testedStateVarVA, "", BranchSteeringGoal::AvoidTarget);
+                    }
+                    ImGui::SameLine();
+                }
             }
 
             if (sel.gateVA != 0) {
@@ -1719,6 +1901,7 @@ void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
                                 prereqOwner_ = {};
                                 prereqValidationDirty_ = true;
                                 crackmeHelperDirty_ = true;
+                                patchVerifyDirty_ = true;
                                 stateGraphAutoBuilt_ = false;
                                 if (!outcome.pending) {
                                     const uint32_t mask = kPrereqJobStateGraphAndBranch |
@@ -1951,6 +2134,761 @@ void BinaryViewTab::refreshCrackmeLoginHashHelper(AppContext& ctx) {
     schedulePrereqWork(ctx, kPrereqJobCrackmeHelper, stateGraphSeedVA_, stateGraphSeedLabel_);
 }
 
+void BinaryViewTab::openPatchVerificationConsole(AppContext& ctx) {
+    prerequisitesOpen_ = true;
+    behaviorGuideOpen_ = false;
+    prereqSubTab_ = 4;
+    patchVerifyDirty_ = true;
+    if (ctx.staticBinary().loaded()) {
+        schedulePrereqWork(ctx, kPrereqJobPatchVerify, stateGraphSeedVA_, stateGraphSeedLabel_);
+    }
+}
+
+void BinaryViewTab::renderPatchVerificationConsole(AppContext& ctx) {
+    const BinaryFile& bin = ctx.staticBinary();
+    const float scale = theme::UiScale();
+    const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
+    const size_t curPatchCount = ctx.staticProject().patches.size();
+    const bool validPe = !bin.isMappedImage() &&
+        (bin.format() == BinFormat::PE32 || bin.format() == BinFormat::PE32Plus);
+
+    const bool stale =
+        patchVerifyDirty_ ||
+        !SameDocumentResultImage(patchVerifyOwner_, curOwner) ||
+        patchVerifyImageRev_ != bin.imageRevision() ||
+        patchVerifyPatchCount_ != curPatchCount;
+    if (stale) {
+        const bool alreadyReq =
+            prereqAsyncBusy_ &&
+            SameDocumentResultImage(prereqVerifyReqOwner_, curOwner) &&
+            prereqVerifyReqRev_ == bin.imageRevision() &&
+            prereqVerifyReqCount_ == curPatchCount;
+        if (!alreadyReq) {
+            schedulePrereqWork(ctx, kPrereqJobPatchVerify, stateGraphSeedVA_, stateGraphSeedLabel_);
+        }
+    }
+
+    auto sevColor = [](PatchVerifySeverity sev) -> ImVec4 {
+        switch (sev) {
+        case PatchVerifySeverity::Ok:        return theme::col::good();
+        case PatchVerifySeverity::Info:      return theme::col::muted();
+        case PatchVerifySeverity::Warning:   return theme::col::warn();
+        case PatchVerifySeverity::CrashRisk: return theme::col::bad();
+        case PatchVerifySeverity::Error:     return theme::col::bad();
+        }
+        return theme::col::muted();
+    };
+
+    auto formatHexPreview = [](const std::vector<uint8_t>& bs, size_t maxBytes = 12) -> std::string {
+        if (bs.empty()) return "(empty)";
+        std::string out;
+        char tmp[8];
+        for (size_t i = 0; i < bs.size() && i < maxBytes; ++i) {
+            if (i) out.push_back(' ');
+            std::snprintf(tmp, sizeof(tmp), "%02X", static_cast<unsigned>(bs[i]));
+            out += tmp;
+        }
+        if (bs.size() > maxBytes) out += " ...";
+        return out;
+    };
+
+    const PatchVerificationReport& vr = patchVerifyReport_;
+
+    const ImVec4 headerCol =
+        !vr.valid ? theme::col::accent()
+      : (vr.errorCount > 0 || vr.crashRiskCount > 0) ? theme::col::bad()
+      : (vr.warningCount > 0) ? theme::col::warn()
+      : theme::col::good();
+
+    ui::PaneHeading("Patch Verification & Diagnostic Console",
+                    "Inspects every applied patch, VA/RVA/file offset, section bounds, byte sync, instruction alignment, branch targets, and nullptr crash risks before execution",
+                    static_cast<int>(vr.totalPatches), &headerCol);
+
+    // Pre-flight readiness summary card + action toolbar
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
+    ImGui::PushStyleColor(ImGuiCol_Border, headerCol);
+    if (ImGui::BeginChild("##pv_readiness_card", ImVec2(0, 0),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+        const char* statusBadge =
+            !vr.valid ? "VERIFYING..."
+          : (vr.errorCount > 0 || vr.crashRiskCount > 0) ? "BLOCKERS DETECTED"
+          : (vr.warningCount > 0) ? "WARNINGS"
+          : "SAFE TO RUN";
+        ui::Badge(statusBadge, headerCol);
+        ImGui::SameLine();
+        ImGui::TextColored(headerCol, "%s",
+                           !vr.headline.empty()
+                               ? vr.headline.c_str()
+                               : "Running patch integrity & nullptr crash verification in the background...");
+
+        ImGui::Spacing();
+        char kpiBuf[48];
+        std::snprintf(kpiBuf, sizeof(kpiBuf), "%zu total (%zu active)", vr.totalPatches, vr.activePatches);
+        ui::StatePill("Patches", vr.totalPatches > 0 ? theme::col::accent() : theme::col::muted(), kpiBuf);
+        ui::SameLineIfFits(155.0f * scale);
+        std::snprintf(kpiBuf, sizeof(kpiBuf), "%zu", vr.okCount);
+        ui::StatePill("Verified OK", vr.okCount > 0 ? theme::col::good() : theme::col::muted(), kpiBuf);
+        ui::SameLineIfFits(145.0f * scale);
+        std::snprintf(kpiBuf, sizeof(kpiBuf), "%zu", vr.warningCount);
+        ui::StatePill("Warnings", vr.warningCount > 0 ? theme::col::warn() : theme::col::muted(), kpiBuf);
+        ui::SameLineIfFits(155.0f * scale);
+        std::snprintf(kpiBuf, sizeof(kpiBuf), "%zu", vr.crashRiskCount);
+        ui::StatePill("Crash Risks", vr.crashRiskCount > 0 ? theme::col::bad() : theme::col::muted(), kpiBuf);
+        ui::SameLineIfFits(130.0f * scale);
+        std::snprintf(kpiBuf, sizeof(kpiBuf), "%zu", vr.errorCount);
+        ui::StatePill("Errors", vr.errorCount > 0 ? theme::col::bad() : theme::col::muted(), kpiBuf);
+
+        ImGui::Spacing();
+        if (ui::AccentButton("Re-Verify Now##pv_rerun", theme::col::accent(),
+                             "Re-run full patch offset, byte sync, instruction boundary, branch target, and nullptr crash audit.", true)) {
+            patchVerifyDirty_ = true;
+            schedulePrereqWork(ctx, kPrereqJobPatchVerify, stateGraphSeedVA_, stateGraphSeedLabel_);
+        }
+        bool triggerRevertAllCrash = false;
+        if (!bin.isMappedImage() && vr.crashRiskCount > 0) {
+            ui::SameLineIfFits(210.0f * scale);
+            char revAllLbl[64];
+            std::snprintf(revAllLbl, sizeof(revAllLbl), "Revert All %zu Crash Risk%s##pv_rev_crash",
+                          vr.crashRiskCount, vr.crashRiskCount == 1 ? "" : "s");
+            if (ui::AccentButton(revAllLbl, theme::col::bad(),
+                                 "Revert every active patch flagged with Crash Risk (e.g. mid-instruction splits, broken jump targets, or nullptr guard bypasses) in reverse order.",
+                                 true)) {
+                triggerRevertAllCrash = true;
+            }
+        }
+        ui::SameLineIfFits(175.0f * scale);
+        if (ImGui::SmallButton("Copy Console Log##pv_copy")) {
+            std::string clip;
+            clip += "=== DisasmStudio Patch Verification & Diagnostic Console ===\n";
+            if (!vr.headline.empty()) clip += vr.headline + "\n";
+            for (const auto& ln : vr.consoleLines) {
+                char prefix[96];
+                if (ln.va != 0) {
+                    std::snprintf(prefix, sizeof(prefix), "[%s] [%s] 0x%llX (off 0x%llX): ",
+                                  PatchVerifySeverityName(ln.severity), ln.tag.c_str(),
+                                  static_cast<unsigned long long>(ln.va),
+                                  static_cast<unsigned long long>(ln.fileOffset));
+                } else {
+                    std::snprintf(prefix, sizeof(prefix), "[%s] [%s] ",
+                                  PatchVerifySeverityName(ln.severity), ln.tag.c_str());
+                }
+                clip += prefix;
+                clip += ln.message;
+                clip.push_back('\n');
+            }
+            ImGui::SetClipboardText(clip.c_str());
+            ui::Toast(ui::ToastKind::Success, "Copied patch diagnostic console log to clipboard.");
+        }
+        if (!bin.isMappedImage() && !ctx.staticProject().patches.empty()) {
+            ui::SameLineIfFits(200.0f * scale);
+            if (ui::AccentButton("Save Patched Binary As...##pv_save",
+                                 vr.safeToRun ? theme::col::good() : theme::col::warn(),
+                                 vr.safeToRun
+                                     ? "All verified patches are clean — save a runnable patched copy of this executable to disk."
+                                     : "Warning: blockers/crash risks were flagged below. Review or revert them before running the saved binary.",
+                                 vr.safeToRun)) {
+                ctx.requestedSaveBinaryAs = true;
+            }
+        }
+        if (validPe && !ctx.staticProject().patches.empty()) {
+            ui::SameLineIfFits(225.0f * scale);
+            if (ImGui::SmallButton("Export Patch Launcher (.cmd)...##pv_cmd")) {
+                ctx.requestedSavePatchLauncher = true;
+            }
+        }
+
+        if (triggerRevertAllCrash) {
+            std::vector<std::pair<size_t, uint64_t>> toRevert;
+            for (const auto& e : vr.entries) {
+                if (e.setEnabled && e.severity == PatchVerifySeverity::CrashRisk) {
+                    toRevert.emplace_back(e.patchIndex, e.va);
+                }
+            }
+            std::sort(toRevert.begin(), toRevert.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            size_t reverted = 0;
+            for (const auto& [idx, va] : toRevert) {
+                if (idx < ctx.staticProject().patches.size()) {
+                    revertPatchAt(ctx, va, idx);
+                    ++reverted;
+                }
+            }
+            if (reverted > 0) {
+                prereqOwner_ = {};
+                prereqValidationDirty_ = true;
+                crackmeHelperDirty_ = true;
+                patchVerifyDirty_ = true;
+                stateGraphAutoBuilt_ = false;
+                prereqPatchStatusOk_ = true;
+                prereqPatchStatus_ = "Reverted " + std::to_string(reverted) +
+                                     " crash-risk patch(es). Re-verifying image...";
+                schedulePrereqWork(ctx, kPrereqJobPatchVerify, stateGraphSeedVA_, stateGraphSeedLabel_);
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor(2);
+
+    // Filter strip for Applied Patch Audit Table
+    ImGui::Spacing();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Filter patches:");
+    static const char* const kFilterLabels[4] = {
+        "All", "Blockers (Errors & Crash)", "Warnings+", "Verified OK"
+    };
+    for (int f = 0; f < 4; ++f) {
+        ImGui::SameLine();
+        const bool active = (patchVerifyFilterMode_ == f);
+        ImVec4 fCol = (f == 1) ? theme::col::bad()
+                    : (f == 2) ? theme::col::warn()
+                    : (f == 3) ? theme::col::good()
+                    : theme::col::accent();
+        char btnId[64];
+        std::snprintf(btnId, sizeof(btnId), "%s##pv_flt_%d", kFilterLabels[f], f);
+        if (ui::AccentButton(btnId, active ? fCol : theme::col::muted(), nullptr, active)) {
+            patchVerifyFilterMode_ = f;
+        }
+    }
+
+    // Build filtered index list for clipper-rendered audit table
+    std::vector<int> filteredIdx;
+    filteredIdx.reserve(vr.entries.size());
+    for (int i = 0; i < static_cast<int>(vr.entries.size()); ++i) {
+        const auto sev = vr.entries[static_cast<size_t>(i)].severity;
+        bool keep = true;
+        if (patchVerifyFilterMode_ == 1) {
+            keep = (sev == PatchVerifySeverity::Error || sev == PatchVerifySeverity::CrashRisk);
+        } else if (patchVerifyFilterMode_ == 2) {
+            keep = (sev == PatchVerifySeverity::Error || sev == PatchVerifySeverity::CrashRisk ||
+                    sev == PatchVerifySeverity::Warning);
+        } else if (patchVerifyFilterMode_ == 3) {
+            keep = (sev == PatchVerifySeverity::Ok);
+        }
+        if (keep) filteredIdx.push_back(i);
+    }
+
+    // Deferred actions from table/inspector buttons (avoids mutating patches mid-iteration)
+    size_t pendingRevertIdx = ~size_t{0};
+    uint64_t pendingRevertVA = 0;
+    int pendingAutoFixEntryIdx = -1;
+    int pendingNullFindingApplyIdx = -1;
+    uint64_t pendingNullFindingRevertVA = 0;
+
+    ImGui::Spacing();
+    if (vr.entries.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
+        if (ImGui::BeginChild("##pv_no_patches", ImVec2(0, 0),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            ImGui::TextDisabled("No patches recorded yet. Apply patches from Disassembly, Hex View, Stage Gate Helper, or Stage & String Tracer to audit offsets, bytes, and crash risks here.");
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    } else if (filteredIdx.empty()) {
+        ImGui::TextDisabled("No patches match the active filter (%s).", kFilterLabels[patchVerifyFilterMode_]);
+    } else {
+        const float tblH = std::clamp(
+            static_cast<float>(filteredIdx.size() + 1) * 34.0f * scale + 18.0f * scale,
+            120.0f * scale, 290.0f * scale);
+        if (ui::BeginDataTable("##pv_patch_tbl", 6,
+                ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY |
+                ImGuiTableFlags_SizingStretchProp,
+                ImVec2(0, tblH))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 42.0f * scale);
+            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 138.0f * scale);
+            ImGui::TableSetupColumn("VA / RVA / File Offset", ImGuiTableColumnFlags_WidthFixed, 200.0f * scale);
+            ImGui::TableSetupColumn("Section & Function", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+            ImGui::TableSetupColumn("Orig -> Patched", ImGuiTableColumnFlags_WidthStretch, 1.55f);
+            ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 185.0f * scale);
+            ImGui::TableHeadersRow();
+
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(filteredIdx.size()));
+            while (clipper.Step()) {
+                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                    const int ei = filteredIdx[static_cast<size_t>(row)];
+                    const auto& e = vr.entries[static_cast<size_t>(ei)];
+                    const bool isSel = (ei == patchVerifySelected_);
+                    ImGui::TableNextRow();
+                    ImGui::PushID(ei);
+
+                    ImGui::TableSetColumnIndex(0);
+                    char rowLbl[24];
+                    std::snprintf(rowLbl, sizeof(rowLbl), "#%zu", e.patchIndex + 1u);
+                    if (ImGui::Selectable(rowLbl, isSel, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
+                        patchVerifySelected_ = ei;
+                    }
+
+                    ImGui::TableSetColumnIndex(1);
+                    ui::Badge(e.statusLabel.empty() ? PatchVerifySeverityName(e.severity) : e.statusLabel.c_str(),
+                              sevColor(e.severity));
+                    if (!e.patchSetName.empty() && e.patchSetId != kUngroupedPatchSetId) {
+                        ImGui::TextDisabled("%s%s", e.patchSetName.c_str(), e.setEnabled ? "" : " (off)");
+                    }
+
+                    ImGui::TableSetColumnIndex(2);
+                    ui::PushMono();
+                    ImGui::Text("0x%llX", static_cast<unsigned long long>(e.va));
+                    if (e.hasFileOffset) {
+                        ImGui::TextDisabled("RVA +0x%llX | Off 0x%llX",
+                                            static_cast<unsigned long long>(e.rva),
+                                            static_cast<unsigned long long>(e.fileOffset));
+                    } else {
+                        ImGui::TextColored(theme::col::bad(), "UNMAPPED FILE OFFSET");
+                    }
+                    ui::PopMono();
+
+                    ImGui::TableSetColumnIndex(3);
+                    if (!e.sectionName.empty()) {
+                        ImGui::Text("%s (%s%s)", e.sectionName.c_str(),
+                                    e.sectionExecutable ? "RX" : "R",
+                                    e.sectionWritable ? "W" : "");
+                    } else {
+                        ImGui::TextColored(theme::col::bad(), "(no section)");
+                    }
+                    if (!e.functionName.empty()) {
+                        ui::PushMono();
+                        ImGui::TextDisabled("%s+0x%llX", e.functionName.c_str(),
+                                            static_cast<unsigned long long>(e.functionOffset));
+                        ui::PopMono();
+                    }
+
+                    ImGui::TableSetColumnIndex(4);
+                    ui::PushMono();
+                    if (!e.origDisasm.empty() || !e.patchedDisasm.empty()) {
+                        ImGui::TextDisabled("%s", e.origDisasm.c_str());
+                        ImGui::TextColored(e.severity == PatchVerifySeverity::Ok ? theme::col::good() : sevColor(e.severity),
+                                           "-> %s", e.patchedDisasm.c_str());
+                    } else {
+                        ImGui::TextDisabled("[%s] -> [%s]",
+                                            formatHexPreview(e.origBytes, 8).c_str(),
+                                            formatHexPreview(e.patchedBytes, 8).c_str());
+                    }
+                    ui::PopMono();
+
+                    ImGui::TableSetColumnIndex(5);
+                    if (ImGui::SmallButton("Jump")) {
+                        prerequisitesOpen_ = false;
+                        mainView_ = 0;
+                        navigateTo(ImageVA{e.va});
+                    }
+                    if (!bin.isMappedImage()) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Revert")) {
+                            pendingRevertIdx = e.patchIndex;
+                            pendingRevertVA = e.va;
+                        }
+                        if (e.hasAutoFix) {
+                            ImGui::SameLine();
+                            if (ui::AccentButton("Fix##pv_fix", theme::col::good(),
+                                                 e.autoFixLabel.empty() ? "Apply verified auto-fix." : e.autoFixLabel.c_str(),
+                                                 true)) {
+                                pendingAutoFixEntryIdx = ei;
+                            }
+                        }
+                    }
+
+                    ImGui::PopID();
+                }
+            }
+            ui::EndDataTable();
+        }
+    }
+
+    // Selected Patch Deep Inspector Card
+    if (patchVerifySelected_ >= 0 &&
+        patchVerifySelected_ < static_cast<int>(vr.entries.size())) {
+        const auto& sel = vr.entries[static_cast<size_t>(patchVerifySelected_)];
+        ImGui::Spacing();
+        const ImVec4 selCol = sevColor(sel.severity);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
+        ImGui::PushStyleColor(ImGuiCol_Border, selCol);
+        if (ImGui::BeginChild("##pv_selected_card", ImVec2(0, 0),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            ui::Badge(PatchVerifySeverityName(sel.severity), selCol);
+            ImGui::SameLine();
+            ui::PushMono();
+            ImGui::Text("Patch #%zu @ VA 0x%llX  |  RVA +0x%llX  |  File Offset %s",
+                        sel.patchIndex + 1u,
+                        static_cast<unsigned long long>(sel.va),
+                        static_cast<unsigned long long>(sel.rva),
+                        sel.hasFileOffset
+                            ? ([](uint64_t o) { char b[32]; std::snprintf(b, sizeof(b), "0x%llX", static_cast<unsigned long long>(o)); return std::string(b); })(sel.fileOffset).c_str()
+                            : "UNMAPPED");
+            ui::PopMono();
+
+            if (!sel.issueCodes.empty()) {
+                for (size_t ic = 0; ic < sel.issueCodes.size(); ++ic) {
+                    if (ic > 0) ui::SameLineIfFits(150.0f * scale);
+                    ui::Badge(PatchIssueCodeName(sel.issueCodes[ic]), selCol);
+                }
+            }
+
+            ImGui::Separator();
+            ui::PushMono();
+            ImGui::Text("Section: %s (%s%s)   |   Function: %s%s   |   Patch Set: %s (%s)",
+                        sel.sectionName.empty() ? "<unmapped>" : sel.sectionName.c_str(),
+                        sel.sectionExecutable ? "RX" : "R",
+                        sel.sectionWritable ? "W" : "",
+                        sel.functionName.empty() ? "<outside known func>" : sel.functionName.c_str(),
+                        sel.functionName.empty() ? ""
+                            : ([](uint64_t o) { char b[32]; std::snprintf(b, sizeof(b), "+0x%llX", static_cast<unsigned long long>(o)); return std::string(b); })(sel.functionOffset).c_str(),
+                        sel.patchSetName.empty() ? "Ungrouped" : sel.patchSetName.c_str(),
+                        sel.setEnabled ? "enabled" : "DISABLED");
+            ImGui::TextDisabled("Original (%zu B): %s", sel.origBytes.size(), formatHexPreview(sel.origBytes, 20).c_str());
+            ImGui::TextColored(theme::col::accent(), "Patched  (%zu B): %s", sel.patchedBytes.size(), formatHexPreview(sel.patchedBytes, 20).c_str());
+            if (!sel.currentImageBytes.empty()) {
+                const bool syncOk = (sel.setEnabled ? (sel.currentImageBytes == sel.patchedBytes)
+                                                    : (sel.currentImageBytes == sel.origBytes));
+                ImGui::TextColored(syncOk ? theme::col::good() : theme::col::bad(),
+                                   "Image    (%zu B): %s%s",
+                                   sel.currentImageBytes.size(),
+                                   formatHexPreview(sel.currentImageBytes, 20).c_str(),
+                                   syncOk ? "  [IN SYNC]" : "  [MISMATCH]");
+            }
+            if (!sel.origDisasm.empty() || !sel.patchedDisasm.empty()) {
+                ImGui::Text("Disasm:  %s   ->   %s", sel.origDisasm.c_str(), sel.patchedDisasm.c_str());
+            }
+            ui::PopMono();
+
+            if (!sel.diagnosticSummary.empty()) {
+                ImGui::Spacing();
+                ImGui::TextColored(selCol, "Diagnosis:");
+                ImGui::SameLine();
+                ImGui::TextWrapped("%s", sel.diagnosticSummary.c_str());
+            }
+            if (!sel.remediationHint.empty()) {
+                ImGui::TextColored(theme::col::accent(), "Remediation:");
+                ImGui::SameLine();
+                ImGui::TextWrapped("%s", sel.remediationHint.c_str());
+            }
+
+            ImGui::Spacing();
+            if (ImGui::SmallButton("Jump to Patch VA##pv_sel_jmp")) {
+                prerequisitesOpen_ = false;
+                mainView_ = 0;
+                navigateTo(ImageVA{sel.va});
+            }
+            if (!bin.isMappedImage()) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Revert This Patch##pv_sel_rev")) {
+                    pendingRevertIdx = sel.patchIndex;
+                    pendingRevertVA = sel.va;
+                }
+                if (sel.hasAutoFix) {
+                    ImGui::SameLine();
+                    const char* fixLbl = sel.autoFixLabel.empty()
+                        ? "Apply Verified Fix##pv_sel_fix"
+                        : sel.autoFixLabel.c_str();
+                    if (ui::AccentButton(fixLbl, theme::col::good(),
+                                         "Reverts the problematic patch and/or commits the verified upstream initializer gate fix.",
+                                         true)) {
+                        pendingAutoFixEntryIdx = patchVerifySelected_;
+                    }
+                }
+            }
+            if (sel.relatedInitFnVA != 0) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Trace Upstream Initializer##pv_sel_init")) {
+                    traceStringOrFunctionInPrerequisites(ctx, sel.relatedInitFnVA, sel.relatedInitFnName,
+                                                         BranchSteeringGoal::ReachTarget);
+                }
+            }
+            if (sel.relatedGetterFnVA != 0) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Inspect Singleton Getter##pv_sel_get")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{sel.relatedGetterFnVA});
+                }
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+    }
+
+    // Binary-wide Null-Pointer Crash Risks & Upstream Fixes card
+    if (!vr.nullptrFindings.empty()) {
+        ImGui::Spacing();
+        size_t activeHazardCount = 0;
+        for (const auto& nf : vr.nullptrFindings) {
+            if (nf.bypassAlreadyPatched || nf.hasActivePatchConflict) ++activeHazardCount;
+        }
+        const ImVec4 nfCol = activeHazardCount > 0 ? theme::col::bad() : theme::col::warn();
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
+        ImGui::PushStyleColor(ImGuiCol_Border, nfCol);
+        if (ImGui::BeginChild("##pv_nullptr_card", ImVec2(0, 0),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            ui::Badge(activeHazardCount > 0 ? "NULLPTR CRASH HAZARD" : "NULLPTR GUARDS", nfCol);
+            ImGui::SameLine();
+            ImGui::TextColored(nfCol, "Detected %zu Null-Pointer Guard%s (%zu active crash hazard%s)",
+                               vr.nullptrFindings.size(), vr.nullptrFindings.size() == 1 ? "" : "s",
+                               activeHazardCount, activeHazardCount == 1 ? "" : "s");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Open Stage Gate Helper (Mass Patch)##pv_to_mass")) {
+                prereqSubTab_ = 0;
+                crackmeHelperDirty_ = true;
+                schedulePrereqWork(ctx, kPrereqJobCrackmeHelper, stateGraphSeedVA_, stateGraphSeedLabel_);
+            }
+            ui::ItemTooltip("Switch to Stage Gate Helper where safe upstream initializer fixes (NULLPTR FIX) are bundled directly into the mass-patching plan.");
+
+            for (size_t ni = 0; ni < vr.nullptrFindings.size() && ni < 12; ++ni) {
+                const auto& nf = vr.nullptrFindings[ni];
+                ImGui::Separator();
+                ImGui::PushID(static_cast<int>(ni) + 8400);
+                ui::Badge(nf.bypassAlreadyPatched ? "BYPASSED (CRASHES!)"
+                          : nf.hasActivePatchConflict ? "INIT SKIPPED"
+                          : nf.hasUpstreamInit ? "UPSTREAM FIX READY" : "GUARD DETECTED",
+                          (nf.bypassAlreadyPatched || nf.hasActivePatchConflict) ? theme::col::bad()
+                          : nf.hasUpstreamInit ? theme::col::good() : theme::col::warn());
+                ImGui::SameLine();
+                ui::PushMono();
+                ImGui::Text("0x%llX (%s)", static_cast<unsigned long long>(nf.checkGateVA),
+                            nf.functionName.empty() ? "unknown" : nf.functionName.c_str());
+                if (nf.testedPointerVA != 0) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("ptr 0x%llX", static_cast<unsigned long long>(nf.testedPointerVA));
+                }
+                ui::PopMono();
+                if (!nf.stringText.empty()) {
+                    ImGui::TextDisabled("Error string: \"%s\"", nf.stringText.c_str());
+                }
+                if (!nf.diagnosis.empty()) {
+                    ImGui::TextWrapped("%s", nf.diagnosis.c_str());
+                }
+                if (!nf.remediation.empty()) {
+                    ImGui::TextColored(theme::col::accent(), "Fix: %s", nf.remediation.c_str());
+                }
+                if (ImGui::SmallButton("Jump Guard")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{nf.checkGateVA});
+                }
+                if (!bin.isMappedImage() && nf.bypassAlreadyPatched) {
+                    ImGui::SameLine();
+                    if (ui::AccentButton("Revert Crashing Bypass", theme::col::bad(),
+                                         "Restore original null-pointer guard bytes before execution crashes.", true)) {
+                        pendingNullFindingRevertVA = nf.checkGateVA;
+                    }
+                }
+                if (!bin.isMappedImage() && nf.hasUpstreamInit && nf.upstreamGateVA != 0 &&
+                    !nf.upstreamPatchedBytes.empty() &&
+                    nf.upstreamOrigBytes.size() == nf.upstreamPatchedBytes.size()) {
+                    ImGui::SameLine();
+                    if (ui::AccentButton("Apply Upstream Init Fix", theme::col::good(),
+                                         nf.upstreamFixSummary.empty()
+                                             ? "Patch the upstream initializer gate so the pointer is legitimately initialized."
+                                             : nf.upstreamFixSummary.c_str(),
+                                         true)) {
+                        pendingNullFindingApplyIdx = static_cast<int>(ni);
+                    }
+                }
+                if (nf.upstreamInitFnVA != 0) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Trace Initializer")) {
+                        traceStringOrFunctionInPrerequisites(ctx, nf.upstreamInitFnVA, nf.upstreamInitFnName,
+                                                             BranchSteeringGoal::ReachTarget);
+                    }
+                }
+                if (nf.getterFnVA != 0) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Inspect Getter")) {
+                        prerequisitesOpen_ = false;
+                        mainView_ = 0;
+                        navigateTo(ImageVA{nf.getterFnVA});
+                    }
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+    }
+
+    // Execute deferred revert / auto-fix / upstream-init mutations cleanly outside loops
+    if (pendingRevertIdx != ~size_t{0} && pendingRevertIdx < ctx.staticProject().patches.size()) {
+        revertPatchAt(ctx, pendingRevertVA, pendingRevertIdx);
+        prereqOwner_ = {};
+        prereqValidationDirty_ = true;
+        crackmeHelperDirty_ = true;
+        patchVerifyDirty_ = true;
+        stateGraphAutoBuilt_ = false;
+        prereqPatchStatusOk_ = true;
+        prereqPatchStatus_ = "Reverted patch #" + std::to_string(pendingRevertIdx + 1u) +
+                             ". Re-verifying image...";
+        schedulePrereqWork(ctx, kPrereqJobPatchVerify, stateGraphSeedVA_, stateGraphSeedLabel_);
+    } else if (pendingAutoFixEntryIdx >= 0 &&
+               pendingAutoFixEntryIdx < static_cast<int>(vr.entries.size())) {
+        const auto fixEntry = vr.entries[static_cast<size_t>(pendingAutoFixEntryIdx)];
+        bool reverted = false;
+        if (fixEntry.autoFixRevertsThisPatch && fixEntry.patchIndex < ctx.staticProject().patches.size()) {
+            revertPatchAt(ctx, fixEntry.va, fixEntry.patchIndex);
+            reverted = true;
+        }
+        bool appliedUpstream = false;
+        bool liveReq = false;
+        bool livePend = false;
+        if (fixEntry.autoFixTargetVA != 0 && !fixEntry.autoFixPatchedBytes.empty() &&
+            fixEntry.autoFixOrigBytes.size() == fixEntry.autoFixPatchedBytes.size()) {
+            PatchApplyOutcome outcome{};
+            appliedUpstream = applyPatchBytes(
+                ctx, PatchTarget{ImageVA{fixEntry.autoFixTargetVA}},
+                fixEntry.autoFixPatchedBytes,
+                static_cast<uint32_t>(fixEntry.autoFixOrigBytes.size()),
+                false, &outcome);
+            liveReq = outcome.liveRequested;
+            livePend = outcome.pending;
+        }
+        prereqOwner_ = {};
+        prereqValidationDirty_ = true;
+        crackmeHelperDirty_ = true;
+        patchVerifyDirty_ = true;
+        stateGraphAutoBuilt_ = false;
+        bool ok = true;
+        if (reverted && appliedUpstream) {
+            prereqPatchStatus_ = "Reverted crashing bypass and applied safe upstream initializer fix." +
+                formatPrereqPatchDeliveryNotice(ctx, frameSnap_, patchDestinationSetId_, liveReq, livePend, ok);
+        } else if (reverted) {
+            prereqPatchStatus_ = "Reverted problematic patch #" + std::to_string(fixEntry.patchIndex + 1u) + ".";
+        } else if (appliedUpstream) {
+            prereqPatchStatus_ = "Applied safe upstream initializer fix." +
+                formatPrereqPatchDeliveryNotice(ctx, frameSnap_, patchDestinationSetId_, liveReq, livePend, ok);
+        } else {
+            ok = false;
+            prereqPatchStatus_ = patchStatus_.empty() ? "Auto-fix could not be applied." : patchStatus_;
+        }
+        prereqPatchStatusOk_ = ok;
+        if (!livePend) {
+            schedulePrereqWork(ctx, kPrereqJobPatchVerify, stateGraphSeedVA_, stateGraphSeedLabel_);
+        }
+    } else if (pendingNullFindingRevertVA != 0) {
+        for (size_t pi = ctx.staticProject().patches.size(); pi-- > 0;) {
+            if (ctx.staticProject().patches[pi].address == pendingNullFindingRevertVA) {
+                revertPatchAt(ctx, pendingNullFindingRevertVA, pi);
+                break;
+            }
+        }
+        prereqOwner_ = {};
+        prereqValidationDirty_ = true;
+        crackmeHelperDirty_ = true;
+        patchVerifyDirty_ = true;
+        stateGraphAutoBuilt_ = false;
+        prereqPatchStatusOk_ = true;
+        prereqPatchStatus_ = "Reverted crashing null-pointer guard bypass. Re-verifying image...";
+        schedulePrereqWork(ctx, kPrereqJobPatchVerify, stateGraphSeedVA_, stateGraphSeedLabel_);
+    } else if (pendingNullFindingApplyIdx >= 0 &&
+               pendingNullFindingApplyIdx < static_cast<int>(vr.nullptrFindings.size())) {
+        const auto nf = vr.nullptrFindings[static_cast<size_t>(pendingNullFindingApplyIdx)];
+        if (nf.bypassAlreadyPatched) {
+            for (size_t pi = ctx.staticProject().patches.size(); pi-- > 0;) {
+                if (ctx.staticProject().patches[pi].address == nf.checkGateVA) {
+                    revertPatchAt(ctx, nf.checkGateVA, pi);
+                    break;
+                }
+            }
+        }
+        PatchApplyOutcome outcome{};
+        if (applyPatchBytes(ctx, PatchTarget{ImageVA{nf.upstreamGateVA}},
+                            nf.upstreamPatchedBytes,
+                            static_cast<uint32_t>(nf.upstreamOrigBytes.size()),
+                            false, &outcome)) {
+            bool ok = true;
+            prereqPatchStatus_ = (nf.upstreamFixSummary.empty()
+                ? "Applied upstream initializer gate fix for null-pointer guard."
+                : nf.upstreamFixSummary) +
+                formatPrereqPatchDeliveryNotice(ctx, frameSnap_, patchDestinationSetId_,
+                                                outcome.liveRequested, outcome.pending, ok);
+            prereqPatchStatusOk_ = ok;
+            prereqOwner_ = {};
+            prereqValidationDirty_ = true;
+            crackmeHelperDirty_ = true;
+            patchVerifyDirty_ = true;
+            stateGraphAutoBuilt_ = false;
+            if (!outcome.pending) {
+                schedulePrereqWork(ctx, kPrereqJobPatchVerify, stateGraphSeedVA_, stateGraphSeedLabel_);
+            }
+        } else {
+            prereqPatchStatusOk_ = false;
+            prereqPatchStatus_ = patchStatus_.empty() ? "Failed to apply upstream initializer gate fix." : patchStatus_;
+        }
+    }
+
+    // Diagnostic Console Log panel
+    ImGui::Spacing();
+    ui::PaneHeading("Diagnostic Console Log",
+                    "Timestamped verification trace of every address check, byte comparison, alignment check, and crash risk",
+                    static_cast<int>(vr.consoleLines.size()));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Console level:");
+    static const char* const kConsoleSevLabels[3] = { "All", "Errors & Crash", "Warnings+" };
+    for (int s = 0; s < 3; ++s) {
+        ImGui::SameLine();
+        const bool active = (patchConsoleFilterSev_ == s);
+        ImVec4 cCol = (s == 1) ? theme::col::bad()
+                    : (s == 2) ? theme::col::warn()
+                    : theme::col::accent();
+        char sId[48];
+        std::snprintf(sId, sizeof(sId), "%s##pv_csev_%d", kConsoleSevLabels[s], s);
+        if (ui::AccentButton(sId, active ? cCol : theme::col::muted(), nullptr, active)) {
+            patchConsoleFilterSev_ = s;
+        }
+    }
+
+    std::vector<int> filteredLog;
+    filteredLog.reserve(vr.consoleLines.size());
+    for (int i = 0; i < static_cast<int>(vr.consoleLines.size()); ++i) {
+        const auto sev = vr.consoleLines[static_cast<size_t>(i)].severity;
+        bool keep = true;
+        if (patchConsoleFilterSev_ == 1) {
+            keep = (sev == PatchVerifySeverity::Error || sev == PatchVerifySeverity::CrashRisk);
+        } else if (patchConsoleFilterSev_ == 2) {
+            keep = (sev == PatchVerifySeverity::Error || sev == PatchVerifySeverity::CrashRisk ||
+                    sev == PatchVerifySeverity::Warning);
+        }
+        if (keep) filteredLog.push_back(i);
+    }
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
+    ImGui::PushStyleColor(ImGuiCol_Border, theme::col::paneLine());
+    if (ImGui::BeginChild("##pv_console_log", ImVec2(0, 210.0f * scale),
+                          ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar)) {
+        if (filteredLog.empty()) {
+            ImGui::TextDisabled("No diagnostic console entries match the selected severity filter.");
+        } else {
+            ui::PushMono();
+            ImGuiListClipper logClipper;
+            logClipper.Begin(static_cast<int>(filteredLog.size()));
+            while (logClipper.Step()) {
+                for (int row = logClipper.DisplayStart; row < logClipper.DisplayEnd; ++row) {
+                    const auto& ln = vr.consoleLines[static_cast<size_t>(filteredLog[static_cast<size_t>(row)])];
+                    ImGui::PushID(row + 9200);
+                    ImGui::TextColored(sevColor(ln.severity), "[%-10s]", PatchVerifySeverityName(ln.severity));
+                    ImGui::SameLine(0, 4.0f * scale);
+                    ImGui::TextDisabled("[%-14s]", ln.tag.c_str());
+                    if (ln.va != 0) {
+                        ImGui::SameLine(0, 6.0f * scale);
+                        char vaBtn[32];
+                        std::snprintf(vaBtn, sizeof(vaBtn), "0x%llX", static_cast<unsigned long long>(ln.va));
+                        if (ImGui::SmallButton(vaBtn)) {
+                            prerequisitesOpen_ = false;
+                            mainView_ = 0;
+                            navigateTo(ImageVA{ln.va});
+                        }
+                    }
+                    ImGui::SameLine(0, 6.0f * scale);
+                    ImGui::TextUnformatted(ln.message.c_str());
+                    ImGui::PopID();
+                }
+            }
+            ui::PopMono();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor(2);
+}
+
 void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
     pollPrereqAsyncResults(ctx);
     const BinaryFile& bin = ctx.staticBinary();
@@ -1961,7 +2899,7 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
     }
 
     const float scale = theme::UiScale();
-    prereqSubTab_ = std::clamp(prereqSubTab_, 0, 3);
+    prereqSubTab_ = std::clamp(prereqSubTab_, 0, 4);
     const auto& meta = ctx.staticRuntimeMetadata();
     const auto& packer = meta.packer;
     const bool validPe = !bin.isMappedImage() &&
@@ -1969,13 +2907,13 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
     const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
 
     // Lazy, non-blocking background scheduling per active sub-tab:
-    // Patching in Tab 2 (Stage & String Tracer) NEVER triggers synchronous or redundant
-    // Overview / CrackmeHelper scans until the user visits those tabs!
+    // Patching in Tab 2 (Stage & String Tracer) or Tab 4 (Patch Verify & Console)
+    // NEVER triggers redundant Overview / CrackmeHelper scans until the user visits those tabs!
     const bool overviewStale =
         !SameDocumentResultImage(prereqOwner_, curOwner) ||
         prereqFunctionsGen_ != functionsGen_ ||
         prereqImageRevision_ != bin.imageRevision();
-    if (overviewStale && prereqSubTab_ != 2) {
+    if (overviewStale && prereqSubTab_ != 2 && prereqSubTab_ != 4) {
         const bool alreadyReq =
             SameDocumentResultImage(prereqOverviewReqOwner_, curOwner) &&
             prereqOverviewReqRev_ == bin.imageRevision() &&
@@ -2037,10 +2975,13 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
         prereqValidationDirty_ = true;
         prereqSmoke_ = {};
         crackmeHelperDirty_ = true;
+        patchVerifyDirty_ = true;
         stateGraphAutoBuilt_ = false;
-        uint32_t mask = (prereqSubTab_ == 2)
-            ? (kPrereqJobStateGraphAndBranch | (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u))
-            : (prereqSubTab_ == 0 ? (kPrereqJobOverview | kPrereqJobCrackmeHelper) : kPrereqJobOverview);
+        uint32_t mask = (prereqSubTab_ == 4)
+            ? kPrereqJobPatchVerify
+            : (prereqSubTab_ == 2)
+                ? (kPrereqJobStateGraphAndBranch | (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u))
+                : (prereqSubTab_ == 0 ? (kPrereqJobOverview | kPrereqJobCrackmeHelper) : kPrereqJobOverview);
         schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
     }
     ui::ItemTooltip("Re-scan the active workbench view in the background without freezing the UI.");
@@ -2228,13 +3169,14 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
     }
 
     ImGui::Spacing();
-    static const char* const kSubTabLabels[4] = {
+    static const char* const kSubTabLabels[5] = {
         "Stage Gate Helper",
         "Prerequisites & Gates",
         "Stage & String Tracer",
-        "Validator & Emulator"
+        "Validator & Emulator",
+        "Patch Verify & Console"
     };
-    prereqSubTab_ = ui::TabStrip("##prereq_subtabs", kSubTabLabels, 4, prereqSubTab_);
+    prereqSubTab_ = ui::TabStrip("##prereq_subtabs", kSubTabLabels, 5, prereqSubTab_);
     ImGui::Spacing();
 
     auto isUserEditableKind = [](StartupReqKind k) noexcept {
@@ -2299,11 +3241,14 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             prereqValidationDirty_ = true;
             prereqSmoke_ = {};
             crackmeHelperDirty_ = true;
+            patchVerifyDirty_ = true;
             stateGraphAutoBuilt_ = false;
             if (!outcome.pending) {
-                const uint32_t mask = (prereqSubTab_ == 2)
-                    ? (kPrereqJobStateGraphAndBranch | (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u))
-                    : (prereqSubTab_ == 0 ? (kPrereqJobOverview | kPrereqJobCrackmeHelper) : kPrereqJobOverview);
+                const uint32_t mask = (prereqSubTab_ == 4)
+                    ? kPrereqJobPatchVerify
+                    : (prereqSubTab_ == 2)
+                        ? (kPrereqJobStateGraphAndBranch | (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u))
+                        : (prereqSubTab_ == 0 ? (kPrereqJobOverview | kPrereqJobCrackmeHelper) : kPrereqJobOverview);
                 schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
             }
         } else {
@@ -2599,11 +3544,96 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     ImGui::EndTable();
                 }
 
+                // Null-Pointer Crash Risks & Upstream Fixes (integrated right above the Mass-Patching Plan)
+                if (!cm.nullptrFindings.empty()) {
+                    ImGui::Spacing();
+                    size_t activeHazards = 0;
+                    size_t fixableCount = 0;
+                    for (const auto& nf : cm.nullptrFindings) {
+                        if (nf.bypassAlreadyPatched || nf.hasActivePatchConflict) ++activeHazards;
+                        if (nf.hasUpstreamInit && nf.upstreamGateVA != 0 && !nf.upstreamPatchedBytes.empty()) ++fixableCount;
+                    }
+                    const ImVec4 nfBorder = activeHazards > 0 ? theme::col::bad()
+                                          : fixableCount > 0 ? theme::col::good()
+                                          : theme::col::warn();
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
+                    ImGui::PushStyleColor(ImGuiCol_Border, nfBorder);
+                    if (ImGui::BeginChild("##cm_nullptr_fixes", ImVec2(0, 0),
+                                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                        ui::Badge(activeHazards > 0 ? "NULLPTR CRASH RISK" : "NULLPTR GUARDS", nfBorder);
+                        ImGui::SameLine();
+                        ImGui::TextColored(nfBorder,
+                                           "Null-Pointer Crash Risks & Upstream Fixes (%zu guard%s, %zu active hazard%s, %zu mass-patch fix%s queued)",
+                                           cm.nullptrFindings.size(), cm.nullptrFindings.size() == 1 ? "" : "s",
+                                           activeHazards, activeHazards == 1 ? "" : "s",
+                                           fixableCount, fixableCount == 1 ? "" : "es");
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Open Patch Verify & Console##cm_to_pv")) {
+                            openPatchVerificationConsole(ctx);
+                        }
+                        ImGui::TextDisabled("Safe upstream initializer fixes (NULLPTR FIX) and reverts for crashing bypasses (REVERT CONFLICT) are automatically included in the Ordered Patch Plan mass-patching bundle below.");
+
+                        for (size_t ni = 0; ni < cm.nullptrFindings.size() && ni < 8; ++ni) {
+                            const auto& nf = cm.nullptrFindings[ni];
+                            ImGui::Separator();
+                            ImGui::PushID(static_cast<int>(ni) + 6400);
+                            ui::Badge(nf.bypassAlreadyPatched ? "CRASH HAZARD"
+                                      : nf.hasActivePatchConflict ? "INIT SKIPPED"
+                                      : nf.hasUpstreamInit ? "AUTO-FIX IN BUNDLE"
+                                      : "TRACE INITIALIZER",
+                                      (nf.bypassAlreadyPatched || nf.hasActivePatchConflict) ? theme::col::bad()
+                                      : nf.hasUpstreamInit ? theme::col::good() : theme::col::warn());
+                            ImGui::SameLine();
+                            ui::PushMono();
+                            ImGui::Text("0x%llX (%s)", static_cast<unsigned long long>(nf.checkGateVA),
+                                        nf.functionName.empty() ? "unknown" : nf.functionName.c_str());
+                            if (nf.testedPointerVA != 0) {
+                                ImGui::SameLine();
+                                ImGui::TextDisabled("ptr 0x%llX", static_cast<unsigned long long>(nf.testedPointerVA));
+                            }
+                            ui::PopMono();
+                            if (!nf.stringText.empty()) {
+                                ImGui::SameLine();
+                                ImGui::TextDisabled("\"%s\"", nf.stringText.c_str());
+                            }
+                            if (!nf.diagnosis.empty()) {
+                                ImGui::TextWrapped("%s", nf.diagnosis.c_str());
+                            }
+                            if (!nf.remediation.empty()) {
+                                ImGui::TextColored(theme::col::accent(), "Fix: %s", nf.remediation.c_str());
+                            }
+                            if (ImGui::SmallButton("Jump Guard")) {
+                                prerequisitesOpen_ = false;
+                                mainView_ = 0;
+                                navigateTo(ImageVA{nf.checkGateVA});
+                            }
+                            if (nf.upstreamInitFnVA != 0) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Trace Initializer")) {
+                                    traceStringOrFunctionInPrerequisites(ctx, nf.upstreamInitFnVA, nf.upstreamInitFnName,
+                                                                         BranchSteeringGoal::ReachTarget);
+                                }
+                            }
+                            if (nf.getterFnVA != 0) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Inspect Getter")) {
+                                    prerequisitesOpen_ = false;
+                                    mainView_ = 0;
+                                    navigateTo(ImageVA{nf.getterFnVA});
+                                }
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleColor(2);
+                }
+
                 // Ordered Patch Plan Generator Table
                 if (!cm.patchSteps.empty()) {
                     ImGui::Spacing();
                     ui::PaneHeading("Ordered Patch Plan",
-                                    "Applied in dependency order: revert conflicting bypasses -> preserve upstream setup -> enable required stage -> pass final gate",
+                                    "Applied in dependency order: revert crashing bypasses -> preserve upstream setup -> fix nullptr initializers -> enable required stage -> pass final gate",
                                     static_cast<int>(cm.patchSteps.size()), &planCountCol);
 
                     if (crackmeStepSelected_.size() != cm.patchSteps.size()) {
@@ -2649,6 +3679,7 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                             ImGui::SameLine();
                             const ImVec4 roleCol =
                                 st.role == CrackmePatchStepRole::RevertConflictingPatch ? theme::col::bad()
+                              : st.role == CrackmePatchStepRole::FixNullDerefUpstreamInit ? theme::col::good()
                               : st.role == CrackmePatchStepRole::PreserveLoginAndBypassGate ? theme::col::accent()
                               : st.role == CrackmePatchStepRole::EnableHashStageStart ? theme::col::warn()
                               : theme::col::good();
@@ -2703,6 +3734,7 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                                         prereqOwner_ = {};
                                         prereqValidationDirty_ = true;
                                         crackmeHelperDirty_ = true;
+                                        patchVerifyDirty_ = true;
                                         if (!outcome.pending) {
                                             schedulePrereqWork(ctx, kPrereqJobOverview | kPrereqJobCrackmeHelper,
                                                                stateGraphSeedVA_, stateGraphSeedLabel_);
@@ -2767,6 +3799,7 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                             prereqValidationDirty_ = true;
                             prereqSmoke_ = {};
                             crackmeHelperDirty_ = true;
+                            patchVerifyDirty_ = true;
                             if (!anyPending && appliedCount > 0) {
                                 schedulePrereqWork(ctx, kPrereqJobOverview | kPrereqJobCrackmeHelper,
                                                    stateGraphSeedVA_, stateGraphSeedLabel_);
@@ -2774,7 +3807,7 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                             if (failedCount == 0 && appliedCount > 0 && deferredLiveCount == 0) {
                                 bool ok = true;
                                 prereqPatchStatus_ = "Applied " + std::to_string(appliedCount) +
-                                                     " ordered stage patch step(s) cleanly (upstream setup preserved, required stage enabled, final gate patched)." +
+                                                     " ordered stage patch step(s) cleanly (upstream setup preserved, nullptr initializers fixed, required stage enabled, final gate patched)." +
                                                      formatPrereqPatchDeliveryNotice(
                                                          ctx, frameSnap_, patchDestinationSetId_,
                                                          anyLiveRequested, anyPending, ok);
@@ -2795,6 +3828,12 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                         }
                         if (pendingSelected == 0) ImGui::EndDisabled();
                         if (!ctx.staticProject().patches.empty()) {
+                            ui::SameLineIfFits(210.0f * scale);
+                            if (ui::AccentButton("Verify Patches & Console##cm_pv", theme::col::accent(),
+                                                 "Inspect every applied patch, VA/RVA/file offset, byte sync, and nullptr crash risk before running.",
+                                                 true)) {
+                                openPatchVerificationConsole(ctx);
+                            }
                             ui::SameLineIfFits(210.0f * scale);
                             if (ui::AccentButton("Save Patched Binary As...##cm_save", theme::col::good(),
                                                  "Write a standalone patched executable to disk so you can test it immediately.",
@@ -3285,18 +4324,6 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             ImGui::PopStyleColor(2);
 
             if (runTrace && prereqTraceTarget_[0] != '\0') {
-                std::vector<StartupFunctionSpan> funcSpans;
-                funcSpans.reserve(functions_.size());
-                for (const auto& f : functions_) {
-                    const std::string custom = annName(ctx, f.address);
-                    funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
-                }
-                std::vector<StartupStringRef> strRefs;
-                const size_t strCap = (std::min)(strings_.size(), size_t{16384});
-                strRefs.reserve(strCap);
-                for (size_t i = 0; i < strCap; ++i)
-                    if (!stringsLive_) strRefs.push_back({ strings_[i].address, strings_[i].text });
-
                 uint64_t resolvedVA = 0;
                 std::string matchedHint;
                 const std::string query(prereqTraceTarget_);
@@ -3307,27 +4334,45 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                 } else {
                     std::string lq = query;
                     for (char& ch : lq) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                    // Prefer a matching string that already has known XrefIndex code references
-                    for (const auto& s : strRefs) {
-                        std::string ls = s.text;
-                        for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                        if (ls.find(lq) != std::string::npos) {
+                    // Search ALL static strings (no 16,384 cap!) with strict 4-tier priority so an exact-case
+                    // string (e.g. "platform manager not initialized") is NEVER silently overwritten by a
+                    // differently-capitalized sibling ("Platform Manager not initialized") that appeared earlier.
+                    int bestTier = 99;
+                    bool bestHasXr = false;
+                    if (!stringsLive_) {
+                        for (const auto& s : strings_) {
+                            int tier = 99;
+                            if (s.text == query) {
+                                tier = 0; // Exact-case full match
+                            } else if (s.text.find(query) != std::string::npos) {
+                                tier = 1; // Exact-case substring match
+                            } else {
+                                std::string ls = s.text;
+                                for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                                if (ls == lq) tier = 2; // Case-insensitive full match
+                                else if (ls.find(lq) != std::string::npos) tier = 3; // Case-insensitive substring
+                            }
+                            if (tier == 99) continue;
                             const auto* xr = xrefIndex_.sources(s.address);
                             const bool hasXr = (xr && !xr->empty());
-                            if (resolvedVA == 0 || hasXr) {
+                            if (tier < bestTier || (tier == bestTier && hasXr && !bestHasXr)) {
+                                bestTier = tier;
+                                bestHasXr = hasXr;
                                 resolvedVA = s.address;
                                 matchedHint = s.text;
-                                if (hasXr) break;
+                                if (bestTier == 0 && bestHasXr) break;
                             }
                         }
                     }
                     if (resolvedVA == 0) {
-                        for (const auto& f : funcSpans) {
-                            std::string lf = f.name;
+                        for (const auto& f : functions_) {
+                            const std::string custom = annName(ctx, f.address);
+                            const std::string& fname = custom.empty() ? f.name : custom;
+                            std::string lf = fname;
                             for (char& ch : lf) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
                             if (lf.find(lq) != std::string::npos) {
                                 resolvedVA = f.address;
-                                matchedHint = f.name;
+                                matchedHint = fname;
                                 break;
                             }
                         }
@@ -4063,6 +5108,12 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             ImGui::EndChild();
             ImGui::PopStyleColor(2);
         }
+    }
+    // =========================================================================
+    // TAB 4: Patch Verification & Diagnostic Console
+    // =========================================================================
+    else if (prereqSubTab_ == 4) {
+        renderPatchVerificationConsole(ctx);
     }
 
     ImGui::PopTextWrapPos();

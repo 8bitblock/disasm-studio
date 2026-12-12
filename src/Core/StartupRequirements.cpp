@@ -190,12 +190,44 @@ std::shared_ptr<const StartupBinaryScanIndex> getStartupBinaryScanIndex(const Bi
                             if (dst >= minMappedVA && dst < maxMappedVA && idx->codeRefs.size() < kMaxIndexedEdges) {
                                 idx->codeRefs.emplace_back(dst, va);
                             }
+                            // Detect `lea rcx/rdi, [rip+g_singleton]` followed shortly by a direct `call`
+                            // (in-place C++ singleton constructor / PlatformManager::Init(&g_pm)).
+                            if ((b0 == 0x48u || b0 == 0x4Cu) && b1 == 0x8Du &&
+                                (b2 == 0x0Du || b2 == 0x3Du) &&
+                                dst >= minDataVA && dst < maxDataVA && idx->stateWrites.size() < kMaxIndexedEdges) {
+                                const size_t callScanEnd = (std::min)(limit, i + 7u + 24u);
+                                for (size_t ck = i + 7u; ck + 5u <= callScanEnd; ++ck) {
+                                    if (p[ck] == 0xC3u || p[ck] == 0xCCu) break;
+                                    if (p[ck] == 0xE8u) {
+                                        idx->stateWrites.push_back({ dst, va, 14u, 1u });
+                                        break;
+                                    }
+                                }
+                            }
                             continue;
                         }
-                        if ((b0 == 0x48u || b0 == 0x4Cu) && b1 == 0x89u && (b2 & 0xC7u) == 0x05u) {
+                        if ((b1 == 0x88u || b1 == 0x89u) && (b2 & 0xC7u) == 0x05u) {
                             const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 3));
                             if (dst >= minDataVA && dst < maxDataVA && idx->stateWrites.size() < kMaxIndexedEdges) {
-                                idx->stateWrites.push_back({ dst, va, 6u, 0u });
+                                const uint8_t kind = (b1 == 0x88u) ? 4u : ((b0 & 0x08u) ? 6u : 5u);
+                                idx->stateWrites.push_back({ dst, va, kind, 0u });
+                            }
+                            continue;
+                        }
+                        // Atomic exchange: xchg [rip+disp32], reg (48/4C 87 ModRM)
+                        if ((b0 == 0x48u || b0 == 0x4Cu) && b1 == 0x87u && (b2 & 0xC7u) == 0x05u) {
+                            const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(p + i + 3));
+                            if (dst >= minDataVA && dst < maxDataVA && idx->stateWrites.size() < kMaxIndexedEdges) {
+                                idx->stateWrites.push_back({ dst, va, 12u, 0u });
+                            }
+                            continue;
+                        }
+                        // Compare-exchange: [lock] cmpxchg [rip+disp32], reg (48/4C 0F B1 ModRM)
+                        if ((b0 == 0x48u || b0 == 0x4Cu) && b1 == 0x0Fu && b2 == 0xB1u &&
+                            i + 8 <= limit && (p[i + 3] & 0xC7u) == 0x05u) {
+                            const uint64_t dst = static_cast<uint64_t>(static_cast<int64_t>(va + 8) + readI32(p + i + 4));
+                            if (dst >= minDataVA && dst < maxDataVA && idx->stateWrites.size() < kMaxIndexedEdges) {
+                                idx->stateWrites.push_back({ dst, va, 13u, 0u });
                             }
                             continue;
                         }
@@ -3628,6 +3660,15 @@ StartupDependencyTrace TracePrerequisiteStateDependency(
             case 11u:
                 recordWriter(sw.writeVA, "mov [" + hexVa(checkedVarVA) + "], eax/al", "eax/al", true);
                 break;
+            case 12u:
+                recordWriter(sw.writeVA, "xchg qword ptr [" + hexVa(checkedVarVA) + "], reg64", "atomic ptr", true);
+                break;
+            case 13u:
+                recordWriter(sw.writeVA, "cmpxchg qword ptr [" + hexVa(checkedVarVA) + "], reg64", "atomic singleton", true);
+                break;
+            case 14u:
+                recordWriter(sw.writeVA, "lea this, [" + hexVa(checkedVarVA) + "]; call init", "ctor/init", true);
+                break;
             default:
                 break;
             }
@@ -5075,9 +5116,31 @@ StagePrerequisiteDiagnosis DiagnoseUnstartedFunctionPrerequisites(
                     i += 6;
                     continue;
                 }
-                // [optional REX] mov/cmp/test reg, [rip+disp32]
+                // [optional REX] cmp qword/dword [rip+disp32], imm8/imm32, movzx, or mov/cmp/test reg, [rip+disp32]
                 size_t k = i;
-                if (p[k] >= 0x40u && p[k] <= 0x4Fu) ++k;
+                uint8_t rex = 0;
+                if (p[k] >= 0x40u && p[k] <= 0x4Fu) { rex = p[k]; ++k; }
+                if (rex != 0 && k + 7 <= limit && (p[k] == 0x80u || p[k] == 0x83u) && p[k + 1] == 0x3Du) {
+                    const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(fn.address + k + 7) + readI32(p + k + 2));
+                    recordRead(memVA, i, (k - i) + 7,
+                               ((rex & 0x08u) ? "cmp qword ptr [" : "cmp [") + hexVa(memVA) + "], " + std::to_string(p[k + 6]));
+                    i = k + 6;
+                    continue;
+                }
+                if (rex != 0 && k + 10 <= limit && p[k] == 0x81u && p[k + 1] == 0x3Du) {
+                    const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(fn.address + k + 10) + readI32(p + k + 2));
+                    recordRead(memVA, i, (k - i) + 10,
+                               ((rex & 0x08u) ? "cmp qword ptr [" : "cmp dword ptr [") + hexVa(memVA) + "], " + hexVa(readU32(p + k + 6)));
+                    i = k + 9;
+                    continue;
+                }
+                if (rex != 0 && k + 7 <= limit && p[k] == 0x0Fu && (p[k + 1] == 0xB6u || p[k + 1] == 0xB7u) &&
+                    (p[k + 2] & 0xC7u) == 0x05u) {
+                    const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(fn.address + k + 7) + readI32(p + k + 3));
+                    recordRead(memVA, i, (k - i) + 7, "movzx reg, [" + hexVa(memVA) + "]");
+                    i = k + 6;
+                    continue;
+                }
                 if (k + 6 <= limit &&
                     (p[k] == 0x8Au || p[k] == 0x8Bu || p[k] == 0x3Au || p[k] == 0x3Bu || p[k] == 0x84u || p[k] == 0x85u) &&
                     (p[k + 1] & 0xC7u) == 0x05u) {
@@ -6412,6 +6475,110 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
         report.patchSteps.push_back(std::move(step));
     };
 
+    // 4a-bis. Scan null-pointer singleton crash risks FIRST so proven crash-bypass reverts
+    //         and verified upstream-init fixes (NULLPTR FIX) take priority over generic stage
+    //         heuristics and cannot be hidden or inverted by duplicate target VAs.
+    report.nullptrFindings = ScanNullPointerCrashRisks(binary, decoder, pristineBytes, functions, strings);
+    for (const auto& nf : report.nullptrFindings) {
+        if (nf.bypassAlreadyPatched && !pristineBytes.empty() && nf.checkGateVA != 0 &&
+            nf.checkGateSize > 0 && emittedTargetVAs.insert(nf.checkGateVA).second) {
+            uint64_t off = 0;
+            if (binary.vaToOffset(nf.checkGateVA, off) &&
+                off + nf.checkGateSize <= binary.bytes().size() &&
+                off + nf.checkGateSize <= pristineBytes.size()) {
+                CrackmePatchStep step;
+                step.order = nextOrder++;
+                step.role = CrackmePatchStepRole::RevertConflictingPatch;
+                step.safeDefault = true;
+                step.alreadySatisfied = false;
+                step.targetVA = nf.checkGateVA;
+                step.functionVA = nf.functionVA;
+                step.functionName = nf.functionName;
+                step.title = "Revert crash-inducing nullptr bypass in " + nf.functionName;
+                step.rationale = nf.diagnosis + " " + nf.remediation;
+                step.origBytes.assign(binary.bytes().begin() + static_cast<ptrdiff_t>(off),
+                                      binary.bytes().begin() + static_cast<ptrdiff_t>(off + nf.checkGateSize));
+                step.patchedBytes.assign(pristineBytes.begin() + static_cast<ptrdiff_t>(off),
+                                         pristineBytes.begin() + static_cast<ptrdiff_t>(off + nf.checkGateSize));
+                step.originalInsn = "patched null-guard (" + hexVa(nf.checkGateVA) + ")";
+                step.patchedInsn = "restore pristine null-guard";
+                step.preservedSideEffects.push_back("Prevents immediate NULL dereference crash on " +
+                    (nf.testedPointerVA ? hexVa(nf.testedPointerVA) : std::string("checked pointer")));
+                report.patchSteps.push_back(std::move(step));
+            }
+        }
+        if (nf.hasActivePatchConflict && nf.conflictPatchVA != 0 && !pristineBytes.empty() &&
+            emittedTargetVAs.insert(nf.conflictPatchVA).second) {
+            uint64_t off = 0;
+            if (binary.vaToOffset(nf.conflictPatchVA, off) &&
+                off < binary.bytes().size() && off < pristineBytes.size()) {
+                size_t diffLen = 0;
+                while (off + diffLen < binary.bytes().size() &&
+                       off + diffLen < pristineBytes.size() &&
+                       diffLen < 16u &&
+                       binary.bytes()[static_cast<size_t>(off + diffLen)] !=
+                       pristineBytes[static_cast<size_t>(off + diffLen)]) {
+                    ++diffLen;
+                }
+                if (diffLen > 0) {
+                    CrackmePatchStep step;
+                    step.order = nextOrder++;
+                    step.role = CrackmePatchStepRole::RevertConflictingPatch;
+                    step.safeDefault = true;
+                    step.alreadySatisfied = false;
+                    step.targetVA = nf.conflictPatchVA;
+                    step.functionVA = nf.upstreamInitFnVA;
+                    step.functionName = nf.upstreamInitFnName;
+                    step.title = "Revert upstream patch blocking " + nf.upstreamInitFnName;
+                    step.rationale = "Active patch at " + hexVa(nf.conflictPatchVA) +
+                        " prevents singleton pointer " + hexVa(nf.testedPointerVA) +
+                        " from initializing, triggering \"" + nf.stringText + "\" / nullptr crash.";
+                    step.origBytes.assign(binary.bytes().begin() + static_cast<ptrdiff_t>(off),
+                                          binary.bytes().begin() + static_cast<ptrdiff_t>(off + diffLen));
+                    step.patchedBytes.assign(pristineBytes.begin() + static_cast<ptrdiff_t>(off),
+                                             pristineBytes.begin() + static_cast<ptrdiff_t>(off + diffLen));
+                    step.originalInsn = "conflicting patch @ " + hexVa(nf.conflictPatchVA);
+                    step.patchedInsn = "restore pristine upstream bytes";
+                    step.preservedSideEffects.push_back("Restores initialization path for " + nf.upstreamInitFnName);
+                    report.patchSteps.push_back(std::move(step));
+                }
+            }
+        }
+        if (nf.upstreamGateVA != 0 && !nf.upstreamPatchedBytes.empty() &&
+            nf.upstreamOrigBytes.size() == nf.upstreamPatchedBytes.size() &&
+            emittedTargetVAs.insert(nf.upstreamGateVA).second) {
+            uint64_t off = 0;
+            bool alreadyPatched = false;
+            if (binary.vaToOffset(nf.upstreamGateVA, off) &&
+                off + nf.upstreamPatchedBytes.size() <= binary.bytes().size()) {
+                alreadyPatched = std::equal(
+                    nf.upstreamPatchedBytes.begin(), nf.upstreamPatchedBytes.end(),
+                    binary.bytes().begin() + static_cast<ptrdiff_t>(off));
+            }
+            CrackmePatchStep step;
+            step.order = nextOrder++;
+            step.role = CrackmePatchStepRole::FixNullDerefUpstreamInit;
+            step.safeDefault = !alreadyPatched;
+            step.alreadySatisfied = alreadyPatched;
+            step.targetVA = nf.upstreamGateVA;
+            step.functionVA = nf.upstreamInitFnVA;
+            step.functionName = nf.upstreamInitFnName;
+            step.title = "Fix nullptr crash via upstream init (" + nf.upstreamInitFnName + ")";
+            step.rationale = nf.diagnosis + " " + nf.remediation;
+            step.originalInsn = "upstream gate @ " + hexVa(nf.upstreamGateVA);
+            step.patchedInsn = nf.upstreamFixSummary.empty()
+                ? "force upstream initializer to run"
+                : nf.upstreamFixSummary;
+            step.origBytes = nf.upstreamOrigBytes;
+            step.patchedBytes = nf.upstreamPatchedBytes;
+            if (nf.testedPointerVA != 0) {
+                step.preservedSideEffects.push_back("Initializes pointer " + hexVa(nf.testedPointerVA) +
+                    " so " + nf.functionName + " never dereferences NULL");
+            }
+            report.patchSteps.push_back(std::move(step));
+        }
+    }
+
     // 4b. Preserve upstream setup writes and bypass only the Stage 1 decision gate
     if (report.loginGate.found && report.loginGate.gateVA != 0 &&
         report.loginGate.gateVA != report.compareGate.gateVA) {
@@ -6544,7 +6711,8 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
         }
     }
 
-    report.valid = report.loginGate.found || report.hashStage.found || report.compareGate.found || !report.patchSteps.empty();
+    report.valid = report.loginGate.found || report.hashStage.found || report.compareGate.found ||
+                   !report.patchSteps.empty() || !report.nullptrFindings.empty();
 
     if (!report.valid) {
         report.summary = "No multi-stage prerequisite chain auto-matched — set a Stage 1 (Upstream Gate), Stage 2 (Required Function), or Stage 3 (Final Gate) VA/string hint above and click Auto-Detect.";
@@ -6557,13 +6725,17 @@ CrackmeLoginHashHelperReport AnalyzeAndBuildCrackmeLoginHashPlan(
         os << (report.loginGate.found ? ("Upstream=" + report.loginGate.functionName) : "Upstream=not set") << " -> ";
         os << (report.hashStage.found ? ("RequiredStage=" + report.hashStage.functionName) : "RequiredStage=not set") << " -> ";
         os << (report.compareGate.found ? ("FinalGate=" + hexVa(report.compareGate.gateVA)) : "FinalGate=not set");
-        os << " | " << report.patchSteps.size() << " ordered patch step(s) generated.";
+        os << " | " << report.patchSteps.size() << " ordered patch step(s)";
+        if (!report.nullptrFindings.empty()) {
+            os << " | " << report.nullptrFindings.size() << " nullptr crash guard(s) analyzed";
+        }
+        os << ".";
         report.summary = os.str();
     }
 
-    report.verificationSteps.push_back("1. Apply the selected ordered patch bundle (reverts any setup-breaking early-return first, preserves upstream initialization, enables the required stage, then flips the final gate).");
-    report.verificationSteps.push_back("2. Launch via Export Patch Launcher (.cmd) to run debugger-free against the untouched original .exe on disk.");
-    report.verificationSteps.push_back("3. Trigger Stage 1, confirm `" + (report.hashStage.found ? report.hashStage.functionName : std::string("the required stage function")) + "` starts and initializes its state, and verify the final gate takes the pass branch.");
+    report.verificationSteps.push_back("1. Apply the selected ordered patch bundle (reverts any setup-breaking or nullptr-crashing patch first, initializes required singletons, enables the required stage, then flips the final gate).");
+    report.verificationSteps.push_back("2. Review the 'Patch Verify & Console' tab to confirm every patch has valid VA/RVA/file offsets, aligned instruction boundaries, and 0 nullptr crash risks.");
+    report.verificationSteps.push_back("3. Save Patched Binary As or Export Patch Launcher (.cmd) to test on disk against the untouched original .exe.");
 
     return report;
 }
@@ -8185,6 +8357,7 @@ bool buildVerifiedGateBypassBytes(const BinaryFile& binary,
 
 struct GateLocalAnalysis {
     uint64_t testedStateVarVA = 0;
+    uint64_t getterFnVA = 0;
     bool testsNullPointer = false;
     int testedReg = -1; // 0=rax..15=r15
     bool successPathDerefsTestedReg = false;
@@ -8199,6 +8372,69 @@ const char* gpr64Name(int reg) noexcept {
     return (reg >= 0 && reg < 16) ? kNames[reg] : "reg";
 }
 
+// Peek inside a small singleton getter (e.g. PlatformManager::GetInstance():
+// `mov rax, [rip+g_pm]; ret` or `jmp thunk -> mov rax, [rip+g_pm]; ret`)
+// and return the global pointer VA it loads into RAX/EAX.
+uint64_t probeSingletonGetterGlobalVA(const BinaryFile& binary, uint64_t fnVA, int depth = 0) {
+    if (!binary.loaded() || fnVA == 0 || depth > 1) return 0;
+    size_t avail = 0;
+    const uint8_t* p = binary.ptrFromVA(fnVA, avail);
+    if (!p || avail < 2) return 0;
+    auto readI32 = [](const uint8_t* q) -> int32_t { int32_t v = 0; std::memcpy(&v, q, 4); return v; };
+    auto readU32 = [](const uint8_t* q) -> uint32_t { uint32_t v = 0; std::memcpy(&v, q, 4); return v; };
+
+    // Follow a single jump thunk (E9 rel32)
+    if (avail >= 5 && p[0] == 0xE9u) {
+        const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(fnVA + 5) + readI32(p + 1));
+        return probeSingletonGetterGlobalVA(binary, target, depth + 1);
+    }
+
+    const bool is64 = binary.is64Bit();
+    const size_t scanLen = std::min<size_t>(avail, 48u);
+    uint64_t loadedGlobalVA = 0;
+    for (size_t i = 0; i < scanLen; ) {
+        const uint64_t va = fnVA + i;
+        if (p[i] == 0xC3u || p[i] == 0xC2u) {
+            return loadedGlobalVA;
+        }
+        if (p[i] == 0xCCu) break;
+        if (is64) {
+            size_t k = i;
+            uint8_t rex = 0;
+            if (p[k] >= 0x40u && p[k] <= 0x4Fu) { rex = p[k]; ++k; }
+            if (k >= scanLen) break;
+            // mov rax, [rip+disp32] (48 8B 05 disp32) or lea rax, [rip+disp32] (48 8D 05 disp32)
+            if (k + 6 <= scanLen && (p[k] == 0x8Bu || p[k] == 0x8Du) && (p[k + 1] & 0xC7u) == 0x05u) {
+                const int dstReg = static_cast<int>((p[k + 1] >> 3) & 7u) + ((rex & 0x04u) ? 8 : 0);
+                if (dstReg == 0 && (rex & 0x08u)) {
+                    loadedGlobalVA = static_cast<uint64_t>(static_cast<int64_t>(fnVA + k + 6) + readI32(p + k + 2));
+                }
+                i = k + 6;
+                continue;
+            }
+            // Tail-call jmp rel32 inside tiny wrapper
+            if (p[k] == 0xE9u && k + 5 <= scanLen && loadedGlobalVA == 0) {
+                const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(va + (k - i) + 5) + readI32(p + k + 1));
+                return probeSingletonGetterGlobalVA(binary, target, depth + 1);
+            }
+        } else {
+            // x86 32-bit: mov eax, [abs32] (A1 abs32) or mov eax, [disp32] (8B 05 abs32)
+            if (p[i] == 0xA1u && i + 5 <= scanLen) {
+                loadedGlobalVA = readU32(p + i + 1);
+                i += 5;
+                continue;
+            }
+            if (p[i] == 0x8Bu && i + 6 <= scanLen && p[i + 1] == 0x05u) {
+                loadedGlobalVA = readU32(p + i + 2);
+                i += 6;
+                continue;
+            }
+        }
+        ++i;
+    }
+    return 0;
+}
+
 GateLocalAnalysis inspectGateConditionAndFallthrough(
     const BinaryFile& binary,
     uint64_t gateVA,
@@ -8210,8 +8446,8 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
     auto readI32 = [](const uint8_t* q) -> int32_t { int32_t v = 0; std::memcpy(&v, q, 4); return v; };
     auto readU32 = [](const uint8_t* q) -> uint32_t { uint32_t v = 0; std::memcpy(&v, q, 4); return v; };
 
-    // 1. Inspect up to 24 bytes immediately preceding gateVA
-    const uint64_t preStart = gateVA > 24 ? (gateVA - 24) : gateVA;
+    // 1. Inspect up to 64 bytes immediately preceding gateVA
+    const uint64_t preStart = gateVA > 64 ? (gateVA - 64) : gateVA;
     size_t preAvail = 0;
     const uint8_t* pre = binary.ptrFromVA(preStart, preAvail);
     if (pre && preAvail > 0) {
@@ -8234,21 +8470,52 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
                 i += 5;
                 continue;
             }
+            // call rel32 (E8) -> check if it's a singleton getter returning [rip+g_singleton] in RAX/EAX
+            if (i + 5 <= preLen && pre[i] == 0xE8u) {
+                const uint64_t calleeVA = static_cast<uint64_t>(static_cast<int64_t>(va + 5) + readI32(pre + i + 1));
+                const uint64_t gVA = probeSingletonGetterGlobalVA(binary, calleeVA);
+                if (gVA != 0) {
+                    info.testedStateVarVA = gVA;
+                    info.getterFnVA = calleeVA;
+                    info.testedReg = 0; // RAX/EAX
+                    info.testsNullPointer = false;
+                    info.conditionSummary = "call " + hexVa(calleeVA) + " -> [" + hexVa(gVA) + "]";
+                } else {
+                    // Any opaque call clobbers RAX/EAX
+                    if (info.testedReg == 0) info.testedReg = -1;
+                }
+                i += 4;
+                continue;
+            }
             if (is64) {
                 // cmp byte/dword [rip+disp32], imm8 (80 3D / 83 3D)
                 if (i + 7 <= preLen && (pre[i] == 0x80u || pre[i] == 0x83u) && pre[i + 1] == 0x3Du) {
                     const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(pre + i + 2));
                     info.testedStateVarVA = memVA;
+                    info.getterFnVA = 0;
                     info.testsNullPointer = false;
                     info.testedReg = -1;
                     info.conditionSummary = "cmp [" + hexVa(memVA) + "], " + std::to_string(pre[i + 6]);
                     i += 6;
                     continue;
                 }
+                // cmp dword [rip+disp32], imm32 (81 3D disp32 imm32)
+                if (i + 10 <= preLen && pre[i] == 0x81u && pre[i + 1] == 0x3Du) {
+                    const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(va + 10) + readI32(pre + i + 2));
+                    const uint32_t imm = readU32(pre + i + 6);
+                    info.testedStateVarVA = memVA;
+                    info.getterFnVA = 0;
+                    info.testsNullPointer = false;
+                    info.testedReg = -1;
+                    info.conditionSummary = "cmp dword [" + hexVa(memVA) + "], " + std::to_string(imm);
+                    i += 9;
+                    continue;
+                }
                 // test byte [rip+disp32], imm8 (F6 05)
                 if (i + 7 <= preLen && pre[i] == 0xF6u && pre[i + 1] == 0x05u) {
                     const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(va + 7) + readI32(pre + i + 2));
                     info.testedStateVarVA = memVA;
+                    info.getterFnVA = 0;
                     info.testsNullPointer = false;
                     info.testedReg = -1;
                     info.conditionSummary = "test byte [" + hexVa(memVA) + "], " + hexVa(pre[i + 6]);
@@ -8259,6 +8526,32 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
                 size_t k = i;
                 uint8_t rex = 0;
                 if (pre[k] >= 0x40u && pre[k] <= 0x4Fu) { rex = pre[k]; ++k; }
+                if (k >= preLen) continue;
+
+                // REX.W cmp qword [rip+disp32], imm8 (48 83 3D disp32 imm8) — MSVC x64's #1 null-pointer guard!
+                if (k + 7 <= preLen && (rex & 0x08u) && pre[k] == 0x83u && pre[k + 1] == 0x3Du) {
+                    const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(preStart + k + 7) + readI32(pre + k + 2));
+                    const uint8_t imm8 = pre[k + 6];
+                    info.testedStateVarVA = memVA;
+                    info.getterFnVA = 0;
+                    info.testedReg = -1;
+                    info.testsNullPointer = (imm8 == 0u);
+                    info.conditionSummary = "cmp qword [" + hexVa(memVA) + "], " + std::to_string(imm8);
+                    i = k + 6;
+                    continue;
+                }
+                // REX.W cmp qword [rip+disp32], imm32 (48 81 3D disp32 imm32)
+                if (k + 10 <= preLen && (rex & 0x08u) && pre[k] == 0x81u && pre[k + 1] == 0x3Du) {
+                    const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(preStart + k + 10) + readI32(pre + k + 2));
+                    const uint32_t imm32 = readU32(pre + k + 6);
+                    info.testedStateVarVA = memVA;
+                    info.getterFnVA = 0;
+                    info.testedReg = -1;
+                    info.testsNullPointer = (imm32 == 0u);
+                    info.conditionSummary = "cmp qword [" + hexVa(memVA) + "], " + std::to_string(imm32);
+                    i = k + 9;
+                    continue;
+                }
                 // mov/cmp/test reg, [rip+disp32]
                 if (k + 6 <= preLen &&
                     (pre[k] == 0x8Au || pre[k] == 0x8Bu || pre[k] == 0x3Au || pre[k] == 0x3Bu ||
@@ -8267,6 +8560,7 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
                     const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(preStart + k + 6) + readI32(pre + k + 2));
                     const int dstReg = ((pre[k + 1] >> 3) & 7) + ((rex & 0x04u) ? 8 : 0);
                     info.testedStateVarVA = memVA;
+                    info.getterFnVA = 0;
                     if (pre[k] == 0x8Bu && (rex & 0x08u)) {
                         info.testedReg = dstReg;
                         info.conditionSummary = std::string("mov ") + gpr64Name(dstReg) + ", [" + hexVa(memVA) + "]";
@@ -8275,6 +8569,18 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
                                                 "[" + hexVa(memVA) + "]";
                     }
                     i = k + 5;
+                    continue;
+                }
+                // mov dst, src (89 /r or 8B /r, mod=3) -> preserve testedReg alias across register moves
+                if (k + 2 <= preLen && (pre[k] == 0x89u || pre[k] == 0x8Bu) && (pre[k + 1] & 0xC0u) == 0xC0u) {
+                    const int regFld = ((pre[k + 1] >> 3) & 7) + ((rex & 0x04u) ? 8 : 0);
+                    const int rmFld  = (pre[k + 1] & 7) + ((rex & 0x01u) ? 8 : 0);
+                    const int srcReg = (pre[k] == 0x89u) ? regFld : rmFld;
+                    const int dstReg = (pre[k] == 0x89u) ? rmFld  : regFld;
+                    if (info.testedReg >= 0 && srcReg == info.testedReg && (rex & 0x08u)) {
+                        info.testedReg = dstReg;
+                    }
+                    i = k + 1;
                     continue;
                 }
                 // test reg, reg (85 C0..FF or 84 C0..FF)
@@ -8298,20 +8604,42 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
                     const int r = (pre[k + 1] & 7) + ((rex & 0x01u) ? 8 : 0);
                     info.testsNullPointer = ((rex & 0x08u) != 0 || info.testedReg == r);
                     info.testedReg = r;
-                    info.conditionSummary = "cmp " + std::string(gpr64Name(r)) + ", 0";
+                    if (info.testedStateVarVA != 0 && !info.conditionSummary.empty()) {
+                        info.conditionSummary += "; cmp " + std::string(gpr64Name(r)) + ", 0";
+                    } else {
+                        info.conditionSummary = "cmp " + std::string(gpr64Name(r)) + ", 0";
+                    }
                     i = k + 2;
                     continue;
                 }
-                // cmp byte/dword [reg+disp8], 0 (80/83 78..7F disp8 00)
+                // cmp byte/dword/qword [reg+disp8], 0 (80/83 78..7F disp8 00)
                 if (k + 4 <= preLen && (pre[k] == 0x80u || pre[k] == 0x83u) &&
                     (pre[k + 1] & 0xF8u) == 0x78u && pre[k + 3] == 0x00u) {
                     const int baseReg = (pre[k + 1] & 7) + ((rex & 0x01u) ? 8 : 0);
                     const int8_t disp = static_cast<int8_t>(pre[k + 2]);
-                    char buf[64];
-                    std::snprintf(buf, sizeof(buf), "cmp [%s+0x%X], 0", gpr64Name(baseReg), static_cast<unsigned>(disp & 0xFF));
+                    char buf[72];
+                    std::snprintf(buf, sizeof(buf), "cmp %s[%s+0x%X], 0",
+                                  (pre[k] == 0x83u && (rex & 0x08u)) ? "qword " : "",
+                                  gpr64Name(baseReg), static_cast<unsigned>(disp & 0xFF));
                     info.conditionSummary = buf;
-                    info.testsNullPointer = false;
+                    info.testsNullPointer = (pre[k] == 0x83u && (rex & 0x08u));
+                    info.testedReg = -1;
                     i = k + 3;
+                    continue;
+                }
+                // cmp byte/dword/qword [reg+disp32], 0 (80/83 B8..BF disp32 00)
+                if (k + 7 <= preLen && (pre[k] == 0x80u || pre[k] == 0x83u) &&
+                    (pre[k + 1] & 0xF8u) == 0xB8u && pre[k + 6] == 0x00u) {
+                    const int baseReg = (pre[k + 1] & 7) + ((rex & 0x01u) ? 8 : 0);
+                    const int32_t disp = readI32(pre + k + 2);
+                    char buf[72];
+                    std::snprintf(buf, sizeof(buf), "cmp %s[%s+0x%X], 0",
+                                  (pre[k] == 0x83u && (rex & 0x08u)) ? "qword " : "",
+                                  gpr64Name(baseReg), static_cast<unsigned>(disp));
+                    info.conditionSummary = buf;
+                    info.testsNullPointer = (pre[k] == 0x83u && (rex & 0x08u));
+                    info.testedReg = -1;
+                    i = k + 6;
                     continue;
                 }
             } else {
@@ -8319,12 +8647,15 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
                 if (i + 7 <= preLen && (pre[i] == 0x80u || pre[i] == 0x83u) && pre[i + 1] == 0x3Du) {
                     const uint64_t memVA = readU32(pre + i + 2);
                     info.testedStateVarVA = memVA;
+                    info.getterFnVA = 0;
+                    info.testsNullPointer = (pre[i] == 0x83u && pre[i + 6] == 0u);
                     info.conditionSummary = "cmp [" + hexVa(memVA) + "], " + std::to_string(pre[i + 6]);
                     i += 6;
                     continue;
                 }
                 if (i + 5 <= preLen && pre[i] == 0xA1u) {
                     info.testedStateVarVA = readU32(pre + i + 1);
+                    info.getterFnVA = 0;
                     info.testedReg = 0;
                     info.conditionSummary = "mov eax, [" + hexVa(info.testedStateVarVA) + "]";
                     i += 4;
@@ -8345,9 +8676,10 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
         }
     }
 
-    // 2. Inspect the success path right after the branch to detect immediate dereference
-    //    of a null-tested pointer register (avoid suggesting a direct bypass that would crash!).
-    if (info.testsNullPointer && info.testedReg >= 0) {
+    // 2. Inspect up to 64 bytes on the success path right after the branch to detect
+    //    immediate dereference of a null-tested pointer register, a register copy/alias of it,
+    //    or a reload of the same null-tested global singleton pointer (`mov rcx, [rip+g_pm]; mov rax, [rcx]`).
+    if (info.testsNullPointer && (info.testedReg >= 0 || info.testedStateVarVA != 0)) {
         size_t gAvail = 0;
         const uint8_t* gp = binary.ptrFromVA(gateVA, gAvail);
         uint64_t successVA = 0;
@@ -8363,19 +8695,75 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
         size_t sAvail = 0;
         const uint8_t* sp = successVA ? binary.ptrFromVA(successVA, sAvail) : nullptr;
         if (sp && sAvail >= 2) {
-            const size_t sLen = std::min<size_t>(sAvail, 24u);
+            const size_t sLen = std::min<size_t>(sAvail, 64u);
+            uint16_t nullRegMask = (info.testedReg >= 0 && info.testedReg < 16)
+                                 ? static_cast<uint16_t>(1u << info.testedReg) : 0u;
             for (size_t i = 0; i < sLen; ) {
+                const uint64_t curVA = successVA + i;
                 size_t k = i;
                 uint8_t rex = 0;
                 if (is64 && sp[k] >= 0x40u && sp[k] <= 0x4Fu) { rex = sp[k]; ++k; }
                 if (k >= sLen) break;
                 const uint8_t op = sp[k];
                 if (op == 0xC3u || op == 0xCCu || op == 0xEBu || op == 0xE9u) break;
-                // Memory deref opcodes: mov/cmp/add/sub/call-indirect/movzx: 8A, 8B, 88, 89, 39, 3B, FF, 0F B6/B7
+                // Stop at another conditional branch
+                if ((op >= 0x70u && op <= 0x7Fu) ||
+                    (op == 0x0Fu && k + 1 < sLen && sp[k + 1] >= 0x80u && sp[k + 1] <= 0x8Fu)) {
+                    break;
+                }
+                // call rel32 (E8) -> if it calls the same singleton getter, RAX holds the null pointer again
+                if (op == 0xE8u && k + 5 <= sLen) {
+                    const uint64_t calleeVA = static_cast<uint64_t>(static_cast<int64_t>(curVA + (k - i) + 5) + readI32(sp + k + 1));
+                    if (info.getterFnVA != 0 && calleeVA == info.getterFnVA) {
+                        nullRegMask |= 1u; // RAX
+                    } else if (info.testedStateVarVA != 0 &&
+                               probeSingletonGetterGlobalVA(binary, calleeVA) == info.testedStateVarVA) {
+                        nullRegMask |= 1u;
+                    } else {
+                        // Volatile call clobbers RAX/RCX/RDX/R8-R11 (keep callee-saved bits)
+                        nullRegMask &= static_cast<uint16_t>(~((1u << 0) | (1u << 1) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11)));
+                    }
+                    i = k + 5;
+                    continue;
+                }
+                // Register-to-register mov (89 /r or 8B /r with mod==3): propagate or clear nullRegMask!
+                if ((op == 0x89u || op == 0x8Bu) && k + 1 < sLen && (sp[k + 1] & 0xC0u) == 0xC0u) {
+                    const int regFld = static_cast<int>((sp[k + 1] >> 3) & 7u) + ((rex & 0x04u) ? 8 : 0);
+                    const int rmFld  = static_cast<int>(sp[k + 1] & 7u) + ((rex & 0x01u) ? 8 : 0);
+                    const int srcReg = (op == 0x89u) ? regFld : rmFld;
+                    const int dstReg = (op == 0x89u) ? rmFld  : regFld;
+                    if (nullRegMask & static_cast<uint16_t>(1u << srcReg)) {
+                        nullRegMask |= static_cast<uint16_t>(1u << dstReg);
+                    } else {
+                        nullRegMask &= static_cast<uint16_t>(~(1u << dstReg));
+                    }
+                    i = k + 2;
+                    continue;
+                }
+                // xor reg, reg (31 /r or 33 /r with mod==3) -> zeroes dstReg (clears tracked null ptr)
+                if ((op == 0x31u || op == 0x33u) && k + 1 < sLen && (sp[k + 1] & 0xC0u) == 0xC0u) {
+                    const int rmFld = static_cast<int>(sp[k + 1] & 7u) + ((rex & 0x01u) ? 8 : 0);
+                    nullRegMask &= static_cast<uint16_t>(~(1u << rmFld));
+                    i = k + 2;
+                    continue;
+                }
+                // x86-32 mov eax, [abs32] (A1 abs32) reloading testedStateVarVA
+                if (!is64 && op == 0xA1u && k + 5 <= sLen) {
+                    if (info.testedStateVarVA != 0 && readU32(sp + k + 1) == info.testedStateVarVA) {
+                        nullRegMask |= 1u;
+                    } else {
+                        nullRegMask &= static_cast<uint16_t>(~1u);
+                    }
+                    i = k + 5;
+                    continue;
+                }
+                // Memory opcodes: mov/cmp/add/sub/call-indirect/movzx/movsx/lea/test-mem
                 bool isMemOp = (op == 0x8Au || op == 0x8Bu || op == 0x88u || op == 0x89u ||
-                                op == 0x39u || op == 0x3Bu || op == 0xFFu);
+                                op == 0x8Du || op == 0x39u || op == 0x3Bu || op == 0xFFu ||
+                                op == 0x80u || op == 0x81u || op == 0x83u || op == 0xF6u || op == 0xF7u);
                 size_t modIdx = k + 1;
-                if (op == 0x0Fu && k + 2 < sLen && (sp[k + 1] == 0xB6u || sp[k + 1] == 0xB7u)) {
+                if (op == 0x0Fu && k + 2 < sLen &&
+                    (sp[k + 1] == 0xB6u || sp[k + 1] == 0xB7u || sp[k + 1] == 0xBEu || sp[k + 1] == 0xBFu)) {
                     isMemOp = true;
                     modIdx = k + 2;
                 }
@@ -8383,26 +8771,53 @@ GateLocalAnalysis inspectGateConditionAndFallthrough(
                     const uint8_t modrm = sp[modIdx];
                     const uint8_t mod = (modrm >> 6) & 3u;
                     const uint8_t rm = modrm & 7u;
+                    const int regFld = static_cast<int>((modrm >> 3) & 7u) + ((rex & 0x04u) ? 8 : 0);
                     const int baseReg = static_cast<int>(rm) + ((rex & 0x01u) ? 8 : 0);
-                    // Exclude [rip+disp32] (mod==0 && rm==5) and SIB-only without base check
-                    if (mod != 3u && !(mod == 0u && rm == 5u) && rm != 4u && baseReg == info.testedReg) {
-                        info.successPathDerefsTestedReg = true;
-                        break;
+
+                    // Reload of the same null-tested global pointer: `mov dst, [rip+testedStateVarVA]`
+                    if (is64 && op == 0x8Bu && (rex & 0x08u) && mod == 0u && rm == 5u && modIdx + 5 <= sLen) {
+                        const uint64_t memVA = static_cast<uint64_t>(static_cast<int64_t>(curVA + (modIdx - i) + 5) + readI32(sp + modIdx + 1));
+                        if (info.testedStateVarVA != 0 && memVA == info.testedStateVarVA) {
+                            nullRegMask |= static_cast<uint16_t>(1u << regFld);
+                        } else {
+                            nullRegMask &= static_cast<uint16_t>(~(1u << regFld));
+                        }
+                        i = modIdx + 5;
+                        continue;
                     }
-                    // If this instruction overwrites testedReg from non-testedReg source, stop checking
-                    const int dstReg = static_cast<int>((modrm >> 3) & 7u) + ((rex & 0x04u) ? 8 : 0);
-                    if ((op == 0x8Bu || op == 0x8Au) && dstReg == info.testedReg) break;
+                    // Dereference through any register in nullRegMask! (Exclude LEA 0x8D which only computes address)
+                    if (op != 0x8Du && mod != 3u && !(mod == 0u && rm == 5u)) {
+                        int derefBase = baseReg;
+                        if (rm == 4u && modIdx + 1 < sLen) {
+                            const uint8_t sib = sp[modIdx + 1];
+                            const uint8_t sibBase = sib & 7u;
+                            derefBase = (sibBase == 5u && mod == 0u) ? -1 : (static_cast<int>(sibBase) + ((rex & 0x01u) ? 8 : 0));
+                        }
+                        if (derefBase >= 0 && derefBase < 16 && (nullRegMask & static_cast<uint16_t>(1u << derefBase))) {
+                            info.successPathDerefsTestedReg = true;
+                            break;
+                        }
+                    }
+                    // If a load/lea overwrites a tracked register from another source, clear its bit
+                    if ((op == 0x8Bu || op == 0x8Au || op == 0x8Du || op == 0x0Fu) && regFld >= 0 && regFld < 16) {
+                        nullRegMask &= static_cast<uint16_t>(~(1u << regFld));
+                    }
+                    // Advance past full instruction (ModRM + optional SIB + disp + imm)
                     size_t step = (modIdx - i) + 1;
                     if (rm == 4u && mod != 3u) step += 1; // SIB
                     if (mod == 1u) step += 1;
                     else if (mod == 2u || (mod == 0u && rm == 5u)) step += 4;
+                    if (op == 0x80u || op == 0x83u) step += 1;
+                    else if (op == 0x81u) step += 4;
+                    else if (op == 0xF6u && ((modrm >> 3) & 7u) <= 1u) step += 1;
+                    else if (op == 0xF7u && ((modrm >> 3) & 7u) <= 1u) step += 4;
                     i += std::max<size_t>(step, 1u);
                     continue;
                 }
-                // mov reg, imm32/64 overwrites testedReg -> stop
+                // mov reg, imm32/64 overwrites dstReg
                 if (op >= 0xB8u && op <= 0xBFu) {
                     const int dstReg = static_cast<int>(op - 0xB8u) + ((rex & 0x01u) ? 8 : 0);
-                    if (dstReg == info.testedReg) break;
+                    nullRegMask &= static_cast<uint16_t>(~(1u << dstReg));
                     i = k + ((rex & 0x08u) ? 9u : 5u);
                     continue;
                 }
@@ -8425,9 +8840,11 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
     uint64_t seedTargetVA,
     std::string_view seedTextHint,
     std::span<const uint64_t> knownRefCodeVAs,
-    BranchSteeringGoal goal) {
+    BranchSteeringGoal goal,
+    bool exactCaseOnly) {
     MultiBranchPathReport report;
     report.goal = goal;
+    report.exactCaseOnly = exactCaseOnly;
     if (!binary.loaded()) {
         report.decisionSummary = "Load a binary to compare branches and decide which path to patch.";
         return report;
@@ -8461,8 +8878,9 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
         return false;
     };
 
-    // 1. Resolve target string(s), automatically grouping case-insensitive variants
-    //    (e.g. "platform manager not initialized" + "Platform Manager not initialized")
+    // 1. Resolve target string(s). Exact-case match is ALWAYS placed first; case-insensitive
+    //    siblings (e.g. "platform manager not initialized" + "Platform Manager not initialized")
+    //    are only grouped when exactCaseOnly == false.
     std::unordered_set<uint64_t> seenStrVAs;
     std::string seedText(seedTextHint);
     const bool seedIsCodeVA = (seedTargetVA != 0 && isExecutableVA(seedTargetVA));
@@ -8480,7 +8898,7 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
                 report.matchedStrings.push_back({ seedTargetVA, seedText });
             }
         }
-        if (!seedText.empty()) {
+        if (!exactCaseOnly && !seedText.empty()) {
             const std::string lowSeed = toLower(seedText);
             for (const auto& s : strings) {
                 if (s.address == 0 || s.text.empty()) continue;
@@ -8492,15 +8910,36 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
         }
     } else if (!seedIsCodeVA && !seedText.empty()) {
         const std::string lowQuery = toLower(seedText);
-        // Prefer exact case-insensitive matches first
+        // Priority 1: Exact-case full matches first
         for (const auto& s : strings) {
             if (s.address == 0 || s.text.empty()) continue;
-            if (toLower(s.text) == lowQuery && seenStrVAs.insert(s.address).second) {
+            if (s.text == seedText && seenStrVAs.insert(s.address).second) {
                 report.matchedStrings.push_back(s);
                 if (report.matchedStrings.size() >= 8) break;
             }
         }
+        // Priority 2: Case-insensitive full matches (when exactCaseOnly == false)
+        if (!exactCaseOnly && report.matchedStrings.size() < 8) {
+            for (const auto& s : strings) {
+                if (s.address == 0 || s.text.empty()) continue;
+                if (toLower(s.text) == lowQuery && seenStrVAs.insert(s.address).second) {
+                    report.matchedStrings.push_back(s);
+                    if (report.matchedStrings.size() >= 8) break;
+                }
+            }
+        }
+        // Priority 3: Exact-case substring matches (if no full match existed)
         if (report.matchedStrings.empty()) {
+            for (const auto& s : strings) {
+                if (s.address == 0 || s.text.empty()) continue;
+                if (s.text.find(seedText) != std::string::npos && seenStrVAs.insert(s.address).second) {
+                    report.matchedStrings.push_back(s);
+                    if (report.matchedStrings.size() >= 8) break;
+                }
+            }
+        }
+        // Priority 4: Case-insensitive substring matches (if still empty and !exactCaseOnly)
+        if (!exactCaseOnly && report.matchedStrings.empty()) {
             for (const auto& s : strings) {
                 if (s.address == 0 || s.text.empty()) continue;
                 if (toLower(s.text).find(lowQuery) != std::string::npos && seenStrVAs.insert(s.address).second) {
@@ -8529,7 +8968,9 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
                       : (!report.matchedStrings.empty() ? report.matchedStrings.front().text : "Uninitialized strings");
 
     if (report.matchedStrings.empty() && !seedIsCodeVA) {
-        report.decisionSummary = "No matching target strings or code areas found. Select a string (e.g. \"wrong crack me input\") or enter a VA/name to steer paths.";
+        report.decisionSummary = exactCaseOnly
+            ? ("No exact-case string matches found for \"" + report.queryLabel + "\". Turn off \"Exact Case Only\" to also check differently-capitalized variants.")
+            : "No matching target strings or code areas found. Select a string (e.g. \"wrong crack me input\") or enter a VA/name to steer paths.";
         return report;
     }
 
@@ -8676,12 +9117,18 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
             a.functionName = !r.gateFunctionName.empty() ? r.gateFunctionName : r.refFunctionName;
             a.callerHops = r.callerHops;
 
-            // Inspect local condition + fallthrough crash risk
+            // Inspect local condition + fallthrough crash risk (including `cmp qword [rip+g], 0` and singleton getters)
             const auto local = inspectGateConditionAndFallthrough(binary, a.gateVA, a.gateSize, a.gateJumpsToError);
             a.testedStateVarVA = local.testedStateVarVA;
+            a.getterFnVA = local.getterFnVA;
             a.testsNullPointer = local.testsNullPointer;
             a.successPathDerefsTestedReg = local.successPathDerefsTestedReg;
-            a.conditionInsn = !r.compareInsn.empty() ? r.compareInsn : local.conditionSummary;
+            a.conditionInsn = !r.compareInsn.empty() && local.conditionSummary.empty()
+                ? r.compareInsn
+                : (!local.conditionSummary.empty() ? local.conditionSummary : r.compareInsn);
+            a.matchesExactSeedString =
+                (seedTargetVA != 0 && str.address == seedTargetVA) ||
+                (!seedText.empty() && str.text == seedText);
 
             // Discover who calls this branch's enclosing function ("When does this branch run?")
             if (a.functionVA != 0) {
@@ -8713,7 +9160,71 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
                 }
             }
 
-            // Upstream initializer & prerequisite gate correlation (relevant primarily when avoiding uninitialized errors)
+            // Helper: scan a function range for an active patch vs pristineBytes that actually SKIPS
+            // or blocks `beforeVA` (ignoring helpful enabling patches such as NOPing a skip-branch
+            // that previously jumped past `beforeVA`).
+            auto findActivePatchInFunctionRange = [&](uint64_t fnStartVA, uint32_t fnSz, uint64_t beforeVA) -> uint64_t {
+                if (pristineBytes.empty() || fnStartVA == 0) return 0;
+                uint64_t off = 0;
+                if (!binary.vaToOffset(fnStartVA, off)) return 0;
+                const auto& cur = binary.bytes();
+                const uint32_t cap = fnSz ? std::min<uint32_t>(fnSz, 4096u) : 512u;
+                const uint64_t scanEndVA = (beforeVA > fnStartVA && beforeVA < fnStartVA + cap) ? beforeVA : (fnStartVA + cap);
+                const size_t scanLen = static_cast<size_t>(scanEndVA - fnStartVA);
+                if (off + scanLen > cur.size() || off + scanLen > pristineBytes.size()) return 0;
+                auto readI32At = [](const uint8_t* p) -> int32_t { int32_t v = 0; std::memcpy(&v, p, 4); return v; };
+                for (size_t di = 0; di < scanLen; ++di) {
+                    const size_t pos = static_cast<size_t>(off) + di;
+                    if (cur[pos] == pristineBytes[pos]) continue;
+
+                    const uint64_t patchVA = fnStartVA + di;
+                    // Check if pristine bytes here were a conditional branch skipping past `beforeVA`
+                    // that the analyst safely NOP'd out (`90 90` or `90 x6`) to ENABLE `beforeVA`.
+                    if (cur[pos] == 0x90u) {
+                        const uint8_t pb0 = pristineBytes[pos];
+                        if (pb0 >= 0x70u && pb0 <= 0x7Fu && di + 2 <= scanLen && cur[pos + 1] == 0x90u) {
+                            const uint64_t origTarget = static_cast<uint64_t>(
+                                static_cast<int64_t>(patchVA + 2) + static_cast<int8_t>(pristineBytes[pos + 1]));
+                            if (origTarget > beforeVA) {
+                                di += 1; // Enabling NOP of skip-Jcc — NOT a conflict!
+                                continue;
+                            }
+                        } else if (pb0 == 0x0Fu && di + 6 <= scanLen &&
+                                   pristineBytes[pos + 1] >= 0x80u && pristineBytes[pos + 1] <= 0x8Fu) {
+                            bool allNop6 = true;
+                            for (size_t k = 0; k < 6; ++k) if (cur[pos + k] != 0x90u) { allNop6 = false; break; }
+                            if (allNop6) {
+                                const uint64_t origTarget = static_cast<uint64_t>(
+                                    static_cast<int64_t>(patchVA + 6) + readI32At(&pristineBytes[pos + 2]));
+                                if (origTarget > beforeVA) {
+                                    di += 5; // Enabling NOP of skip-near-Jcc — NOT a conflict!
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // Also allow an unconditional jump whose target lands AT or BEFORE `beforeVA` (forwarding into init).
+                    if (cur[pos] == 0xEBu && di + 2 <= scanLen) {
+                        const uint64_t tgt = static_cast<uint64_t>(
+                            static_cast<int64_t>(patchVA + 2) + static_cast<int8_t>(cur[pos + 1]));
+                        if (tgt >= patchVA + 2 && tgt <= beforeVA) {
+                            di += 1;
+                            continue;
+                        }
+                    } else if (cur[pos] == 0xE9u && di + 5 <= scanLen) {
+                        const uint64_t tgt = static_cast<uint64_t>(
+                            static_cast<int64_t>(patchVA + 5) + readI32At(&cur[pos + 1]));
+                        if (tgt >= patchVA + 5 && tgt <= beforeVA) {
+                            di += 4;
+                            continue;
+                        }
+                    }
+                    return patchVA;
+                }
+                return 0;
+            };
+
+            // Upstream initializer & prerequisite gate correlation (up to 3 caller hops + active-patch conflict detection!)
             if (goal == BranchSteeringGoal::AvoidTarget) {
                 const auto& diag = getDiag(r.refFunctionVA ? r.refFunctionVA : a.functionVA);
                 const UnstartedStageDependency* matchedDep = nullptr;
@@ -8731,40 +9242,108 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
                     a.testedStateVarVA = matchedDep->stateVarVA;
                 }
 
+                // Collect candidate enabling writers either from matchedDep or directly via StartupBinaryScanIndex
+                // (critical when `testedStateVarVA` came from a singleton getter call or `cmp qword [rip+g], 0`).
+                std::vector<StartupStateWriter> candidateWriters;
                 if (matchedDep) {
                     if (matchedDep->bypassedByActivePatch) {
                         a.hasActivePatchConflict = true;
                         a.conflictPatchVA = matchedDep->conflictingPatchVA;
                     }
-                    for (const auto& w : matchedDep->writers) {
-                        if (!w.isEnablingWrite) continue;
-                        a.hasUpstreamInit = true;
-                        a.upstreamInitFnVA = w.functionVA;
-                        a.upstreamInitFnName = !w.functionName.empty() ? w.functionName : hexVa(w.functionVA);
-                        if (w.hasEnablerGate && w.enablerGateVA != 0) {
-                            a.upstreamGateVA = w.enablerGateVA;
-                            a.upstreamGateSize = w.enablerGateSize ? w.enablerGateSize : 2u;
-                            a.upstreamGateJumpsToAccept = w.enablerGateJumpsToAccept;
-                            a.upstreamGateInsn = w.enablerGateInsn;
-                            break;
-                        }
-                        // Unconditional writer (e.g. init_platform_manager): check 1-hop caller gate!
-                        if (w.functionVA != 0) {
-                            const auto initCallers = findDirectCallersOfVA(binary, w.functionVA, 6);
-                            for (uint64_t callVA : initCallers) {
-                                const auto cSpan = findSpanForVA(callVA);
-                                const uint64_t cEnd = cSpan.address + (cSpan.size ? cSpan.size : 1024u);
-                                const auto cg = findControllingGateBeforeSite(binary, decoder, cSpan.address, cEnd, callVA, pristineBytes);
-                                if (cg.found && cg.gateVA != 0) {
-                                    a.upstreamGateVA = cg.gateVA;
-                                    a.upstreamGateSize = cg.gateSize ? cg.gateSize : 2u;
-                                    a.upstreamGateJumpsToAccept = cg.jumpsToTarget;
-                                    a.upstreamGateInsn = cg.gateInsn;
-                                    break;
-                                }
+                    candidateWriters = matchedDep->writers;
+                } else if (a.testedStateVarVA != 0) {
+                    const auto scanIdx = getStartupBinaryScanIndex(binary);
+                    if (scanIdx && !scanIdx->stateWrites.empty()) {
+                        auto it = std::lower_bound(scanIdx->stateWrites.begin(), scanIdx->stateWrites.end(), a.testedStateVarVA,
+                                                   [](const StartupBinaryScanIndex::StateWriteSite& e, uint64_t k) {
+                                                       return e.targetVA < k;
+                                                   });
+                        while (it != scanIdx->stateWrites.end() && it->targetVA == a.testedStateVarVA &&
+                               candidateWriters.size() < 12u) {
+                            const auto& sw = *it++;
+                            const bool isReset = (sw.kind == 1u || sw.kind == 2u || sw.kind == 3u) && sw.imm == 0u;
+                            if (isReset) continue;
+                            const auto wSpan = findSpanForVA(sw.writeVA);
+                            if (wSpan.address == a.functionVA) continue;
+                            StartupStateWriter w;
+                            w.writeVA = sw.writeVA;
+                            w.functionVA = wSpan.address;
+                            w.functionName = wSpan.name;
+                            w.isEnablingWrite = true;
+                            const uint64_t wEnd = wSpan.address + (wSpan.size ? wSpan.size : 1024u);
+                            const auto localGate = findControllingGateBeforeSite(
+                                binary, decoder, wSpan.address, wEnd, sw.writeVA, pristineBytes);
+                            if (localGate.found && localGate.gateVA != 0) {
+                                w.hasEnablerGate = true;
+                                w.enablerGateVA = localGate.gateVA;
+                                w.enablerGateSize = localGate.gateSize ? localGate.gateSize : 2u;
+                                w.enablerGateJumpsToAccept = localGate.jumpsToTarget;
+                                w.enablerGateInsn = localGate.gateInsn;
                             }
-                            if (a.upstreamGateVA != 0) break;
+                            candidateWriters.push_back(std::move(w));
                         }
+                    }
+                }
+
+                for (const auto& w : candidateWriters) {
+                    if (!w.isEnablingWrite) continue;
+                    a.hasUpstreamInit = true;
+                    a.upstreamInitFnVA = w.functionVA;
+                    a.upstreamInitFnName = !w.functionName.empty() ? w.functionName : hexVa(w.functionVA);
+
+                    // Check if an active patch inside the initializer itself skips this write!
+                    if (!a.hasActivePatchConflict && w.functionVA != 0) {
+                        const auto wSpan = findSpanForVA(w.functionVA);
+                        const uint64_t patchVA = findActivePatchInFunctionRange(wSpan.address, wSpan.size, w.writeVA);
+                        if (patchVA != 0) {
+                            a.hasActivePatchConflict = true;
+                            a.conflictPatchVA = patchVA;
+                        }
+                    }
+
+                    if (w.hasEnablerGate && w.enablerGateVA != 0) {
+                        a.upstreamGateVA = w.enablerGateVA;
+                        a.upstreamGateSize = w.enablerGateSize ? w.enablerGateSize : 2u;
+                        a.upstreamGateJumpsToAccept = w.enablerGateJumpsToAccept;
+                        a.upstreamGateInsn = w.enablerGateInsn;
+                        break;
+                    }
+                    // Walk up to 3 caller hops from the initializer to find a controlling startup gate
+                    // (or an active patch in a caller that accidentally skipped calling the initializer!).
+                    if (w.functionVA != 0) {
+                        std::vector<uint64_t> frontier = { w.functionVA };
+                        std::unordered_set<uint64_t> visitedFns = { w.functionVA, a.functionVA };
+                        for (int hop = 1; hop <= 3 && !frontier.empty() && a.upstreamGateVA == 0; ++hop) {
+                            std::vector<uint64_t> nextFrontier;
+                            for (uint64_t curFn : frontier) {
+                                const auto initCallers = findDirectCallersOfVA(binary, curFn, 6);
+                                for (uint64_t callVA : initCallers) {
+                                    const auto cSpan = findSpanForVA(callVA);
+                                    if (!a.hasActivePatchConflict) {
+                                        const uint64_t patchVA = findActivePatchInFunctionRange(cSpan.address, cSpan.size, callVA);
+                                        if (patchVA != 0) {
+                                            a.hasActivePatchConflict = true;
+                                            a.conflictPatchVA = patchVA;
+                                        }
+                                    }
+                                    const uint64_t cEnd = cSpan.address + (cSpan.size ? cSpan.size : 1024u);
+                                    const auto cg = findControllingGateBeforeSite(binary, decoder, cSpan.address, cEnd, callVA, pristineBytes);
+                                    if (cg.found && cg.gateVA != 0) {
+                                        a.upstreamGateVA = cg.gateVA;
+                                        a.upstreamGateSize = cg.gateSize ? cg.gateSize : 2u;
+                                        a.upstreamGateJumpsToAccept = cg.jumpsToTarget;
+                                        a.upstreamGateInsn = cg.gateInsn;
+                                        break;
+                                    }
+                                    if (cSpan.address != 0 && visitedFns.insert(cSpan.address).second && nextFrontier.size() < 8u) {
+                                        nextFrontier.push_back(cSpan.address);
+                                    }
+                                }
+                                if (a.upstreamGateVA != 0) break;
+                            }
+                            frontier = std::move(nextFrontier);
+                        }
+                        if (a.upstreamGateVA != 0) break;
                     }
                 }
             }
@@ -8925,13 +9504,33 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
         return report;
     }
 
+    // Diagnose explicitly if the user's exact string VA / exact-case text had 0 static refs
+    // while a case-variant sibling (e.g. Title Case vs lowercase) produced all the paths.
+    if (!seedIsCodeVA && !report.matchedStrings.empty() && !report.paths.empty()) {
+        bool anyExactMatch = false;
+        for (const auto& p : report.paths) {
+            if (p.matchesExactSeedString) { anyExactMatch = true; break; }
+        }
+        if (!anyExactMatch && (seedTargetVA != 0 || !seedText.empty())) {
+            report.exactSeedHadZeroStaticRefs = true;
+            report.exactSeedDiagnostic =
+                "Exact string \"" + formatShortLabel(seedText.empty() ? report.matchedStrings.front().text : seedText) + "\"" +
+                (seedTargetVA ? (" @ " + hexVa(seedTargetVA)) : std::string()) +
+                " had 0 direct static code refs; showing case-variant sibling \"" +
+                formatShortLabel(report.paths.front().stringText) + "\" @ " + hexVa(report.paths.front().stringVA) +
+                ". Toggle 'Exact Case Only' or arm a Hardware Read Watchpoint to catch the exact runtime reader.";
+        }
+    }
+
     // Sort highest-priority (safest/most actionable) patch path first, keeping active paths above already-patched paths
+    // and prioritizing exact-case / exact-VA seed matches on ties so siblings never bury the chosen string.
     std::stable_sort(report.paths.begin(), report.paths.end(),
                      [](const BranchPathAssessment& a, const BranchPathAssessment& b) {
                          const bool aActive = !a.alreadyPatched && a.verdict != BranchPathVerdict::AvoidNullDerefOrCrash;
                          const bool bActive = !b.alreadyPatched && b.verdict != BranchPathVerdict::AvoidNullDerefOrCrash;
                          if (aActive != bActive) return aActive;
                          if (a.priorityScore != b.priorityScore) return a.priorityScore > b.priorityScore;
+                         if (a.matchesExactSeedString != b.matchesExactSeedString) return a.matchesExactSeedString;
                          if (a.callerHops != b.callerHops) return a.callerHops < b.callerHops;
                          return a.gateVA < b.gateVA;
                      });
@@ -9254,6 +9853,780 @@ bool LookupDisasmBranchOverlayAtVA(
         }
     }
     return primaryTrackOut >= 0;
+}
+
+std::vector<NullptrCrashFinding> ScanNullPointerCrashRisks(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes,
+    std::span<const StartupFunctionSpan> functions,
+    std::span<const StartupStringRef> strings) {
+    std::vector<NullptrCrashFinding> out;
+    if (!binary.loaded()) return out;
+
+    const MultiBranchPathReport mb = AnalyzeMultiBranchStringPaths(
+        binary, decoder, pristineBytes, functions, strings,
+        0, {}, {}, BranchSteeringGoal::AvoidTarget, false);
+    if (mb.paths.empty()) return out;
+
+    std::unordered_set<uint64_t> seenGates;
+    for (const auto& p : mb.paths) {
+        if (p.gateVA == 0 || !p.testsNullPointer) continue;
+        if (!p.successPathDerefsTestedReg &&
+            p.verdict != BranchPathVerdict::AvoidNullDerefOrCrash &&
+            p.verdict != BranchPathVerdict::RecommendedUpstreamInit) {
+            continue;
+        }
+        if (!seenGates.insert(p.gateVA).second) continue;
+
+        NullptrCrashFinding nf;
+        nf.checkGateVA = p.gateVA;
+        nf.checkGateSize = p.gateSize ? p.gateSize : 2u;
+        nf.functionVA = p.functionVA;
+        nf.functionName = p.functionName;
+        nf.stringVA = p.stringVA;
+        nf.stringText = p.stringText;
+        nf.testedPointerVA = p.testedStateVarVA;
+        nf.getterFnVA = p.getterFnVA;
+        nf.conditionSummary = p.whenItTriggers;
+
+        // Check if current binary bytes already modified this null-pointer guard!
+        if (!pristineBytes.empty()) {
+            uint64_t off = 0;
+            if (binary.vaToOffset(nf.checkGateVA, off) &&
+                off + nf.checkGateSize <= binary.bytes().size() &&
+                off + nf.checkGateSize <= pristineBytes.size()) {
+                for (uint32_t i = 0; i < nf.checkGateSize; ++i) {
+                    if (binary.bytes()[static_cast<size_t>(off) + i] !=
+                        pristineBytes[static_cast<size_t>(off) + i]) {
+                        nf.bypassAlreadyPatched = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        nf.hasUpstreamInit = p.hasUpstreamInit;
+        nf.upstreamInitFnVA = p.upstreamInitFnVA;
+        nf.upstreamInitFnName = p.upstreamInitFnName;
+        nf.upstreamGateVA = p.upstreamGateVA;
+        nf.upstreamGateSize = p.upstreamGateSize;
+        if (p.verdict == BranchPathVerdict::RecommendedUpstreamInit &&
+            p.recommendedPatchVA == p.upstreamGateVA &&
+            !p.recommendedPatchedBytes.empty()) {
+            nf.upstreamOrigBytes = p.recommendedOrigBytes;
+            nf.upstreamPatchedBytes = p.recommendedPatchedBytes;
+            nf.upstreamFixSummary = p.recommendedPatchSummary;
+        } else if (p.upstreamGateVA != 0 && p.upstreamGateSize >= 2) {
+            // Compute upstream gate patch bytes directly if the check gate was already patched
+            // (so p.verdict became AlreadyPatched instead of RecommendedUpstreamInit).
+            std::vector<uint8_t> uOrig, uPatch;
+            if (buildVerifiedGateBypassBytes(binary, p.upstreamGateVA, p.upstreamGateSize,
+                                             p.upstreamGateJumpsToAccept, uOrig, uPatch)) {
+                nf.upstreamOrigBytes = std::move(uOrig);
+                nf.upstreamPatchedBytes = std::move(uPatch);
+                nf.upstreamFixSummary = "Patch upstream gate @ " + hexVa(p.upstreamGateVA) +
+                                        " to run " + p.upstreamInitFnName;
+            }
+        }
+        nf.hasActivePatchConflict = p.hasActivePatchConflict;
+        nf.conflictPatchVA = p.conflictPatchVA;
+
+        if (nf.bypassAlreadyPatched) {
+            nf.diagnosis = "CRASH HAZARD: Active patch at " + hexVa(nf.checkGateVA) +
+                           " (" + nf.functionName + ") bypassed a null-pointer guard for \"" +
+                           nf.stringText + "\" — continuing while pointer " +
+                           (nf.testedPointerVA ? hexVa(nf.testedPointerVA) : std::string("reg")) +
+                           " is NULL crashes immediately.";
+        } else {
+            nf.diagnosis = "Null-pointer guard at " + hexVa(nf.checkGateVA) + " (" + nf.functionName +
+                           ") for \"" + nf.stringText + "\": success path dereferences " +
+                           (nf.testedPointerVA ? ("singleton [" + hexVa(nf.testedPointerVA) + "]")
+                                               : std::string("checked pointer")) + ".";
+        }
+
+        if (nf.hasActivePatchConflict && nf.conflictPatchVA != 0) {
+            nf.remediation = "Revert conflicting upstream patch at " + hexVa(nf.conflictPatchVA) +
+                             " so " + nf.upstreamInitFnName + " runs and initializes the pointer.";
+        } else if (nf.upstreamGateVA != 0 && !nf.upstreamPatchedBytes.empty()) {
+            nf.remediation = (nf.bypassAlreadyPatched ? "Revert the bypass at " + hexVa(nf.checkGateVA) + " and patch " : "Patch ") +
+                             "upstream initializer gate at " + hexVa(nf.upstreamGateVA) +
+                             " (" + nf.upstreamInitFnName + ") so the pointer is initialized cleanly.";
+        } else if (nf.upstreamInitFnVA != 0) {
+            nf.remediation = "Do NOT NOP " + hexVa(nf.checkGateVA) +
+                             "; trace why upstream initializer " + nf.upstreamInitFnName +
+                             " (" + hexVa(nf.upstreamInitFnVA) + ") did not run.";
+        } else {
+            nf.remediation = "Do NOT NOP " + hexVa(nf.checkGateVA) +
+                             "; set a breakpoint to inspect why the checked pointer is NULL at runtime.";
+        }
+
+        out.push_back(std::move(nf));
+    }
+    return out;
+}
+
+namespace {
+
+int verifySeverityRank(PatchVerifySeverity s) noexcept {
+    switch (s) {
+    case PatchVerifySeverity::Ok:        return 0;
+    case PatchVerifySeverity::Info:      return 1;
+    case PatchVerifySeverity::Warning:   return 2;
+    case PatchVerifySeverity::CrashRisk: return 3;
+    case PatchVerifySeverity::Error:     return 4;
+    }
+    return 0;
+}
+
+std::string formatBytesHexCompact(std::span<const uint8_t> b, size_t maxCount = 16) {
+    std::string out;
+    const size_t n = std::min(b.size(), maxCount);
+    char buf[8];
+    for (size_t i = 0; i < n; ++i) {
+        if (i) out.push_back(' ');
+        std::snprintf(buf, sizeof(buf), "%02X", static_cast<unsigned>(b[i]));
+        out += buf;
+    }
+    if (b.size() > maxCount) out += " ...";
+    return out;
+}
+
+std::string formatShortDisasmBytes(
+    IDisassembler* decoder,
+    std::span<const uint8_t> bytes,
+    uint64_t va,
+    bool is64) {
+    if (bytes.empty()) return {};
+    if (decoder) {
+        std::string out;
+        size_t off = 0;
+        int count = 0;
+        while (off < bytes.size() && count < 3) {
+            Instruction one;
+            if (!decoder->decodeOne(bytes.data() + off, bytes.size() - off, va + off, one) || one.length == 0) {
+                break;
+            }
+            if (!out.empty()) out += "; ";
+            out += one.mnemonic;
+            if (!one.operands.empty()) {
+                out += " ";
+                out += one.operands;
+            }
+            off += one.length;
+            ++count;
+        }
+        if (off < bytes.size() && !out.empty()) out += "; ...";
+        if (!out.empty()) return out;
+    }
+
+    // Crisp fallback x86/x64 formatter when no decoder instance is supplied
+    auto readI32 = [](const uint8_t* q) -> int32_t { int32_t v = 0; std::memcpy(&v, q, 4); return v; };
+    bool allNop = true;
+    for (uint8_t x : bytes) {
+        if (x != 0x90u) { allNop = false; break; }
+    }
+    if (allNop) {
+        return bytes.size() == 1 ? "nop" : ("nop x" + std::to_string(bytes.size()));
+    }
+    const uint8_t* p = bytes.data();
+    const size_t n = bytes.size();
+    if (n >= 2 && p[0] == 0xEBu) {
+        const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(va + 2) + static_cast<int8_t>(p[1]));
+        return "jmp " + hexVa(tgt) + (n > 2 ? " + pad" : "");
+    }
+    if (n >= 5 && p[0] == 0xE9u) {
+        const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(va + 5) + readI32(p + 1));
+        return "jmp " + hexVa(tgt) + (n > 5 ? " + pad" : "");
+    }
+    if (n >= 5 && p[0] == 0xE8u) {
+        const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(va + 5) + readI32(p + 1));
+        return "call " + hexVa(tgt);
+    }
+    static const char* const kJccNames[16] = {
+        "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja",
+        "js", "jns", "jp", "jnp", "jl", "jge", "jle", "jg"
+    };
+    if (n >= 2 && p[0] >= 0x70u && p[0] <= 0x7Fu) {
+        const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(va + 2) + static_cast<int8_t>(p[1]));
+        return std::string(kJccNames[p[0] & 0x0Fu]) + " " + hexVa(tgt);
+    }
+    if (n >= 6 && p[0] == 0x0Fu && p[1] >= 0x80u && p[1] <= 0x8Fu) {
+        const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + 2));
+        return std::string(kJccNames[p[1] & 0x0Fu]) + " " + hexVa(tgt);
+    }
+    if (n == 6 && p[0] == 0xB8u && p[5] == 0xC3u) {
+        uint32_t imm = 0;
+        std::memcpy(&imm, p + 1, 4);
+        return "mov eax, " + std::to_string(imm) + "; ret";
+    }
+    if (n == 1 && p[0] == 0xC3u) return "ret";
+    if (n == 3 && p[0] == 0x31u && p[1] == 0xC0u && p[2] == 0xC3u) return "xor eax, eax; ret";
+    (void)is64;
+    return formatBytesHexCompact(bytes, 8);
+}
+
+bool decodePatchedRelativeTarget(
+    std::span<const uint8_t> bytes,
+    uint64_t va,
+    uint64_t& targetVAOut,
+    const char*& kindOut) noexcept {
+    targetVAOut = 0;
+    kindOut = nullptr;
+    if (bytes.size() < 2) return false;
+    auto readI32 = [](const uint8_t* q) -> int32_t { int32_t v = 0; std::memcpy(&v, q, 4); return v; };
+    const uint8_t* p = bytes.data();
+    const size_t n = bytes.size();
+    if (p[0] == 0xEBu && n >= 2) {
+        targetVAOut = static_cast<uint64_t>(static_cast<int64_t>(va + 2) + static_cast<int8_t>(p[1]));
+        kindOut = "jmp short";
+        return true;
+    }
+    if (p[0] == 0xE9u && n >= 5) {
+        targetVAOut = static_cast<uint64_t>(static_cast<int64_t>(va + 5) + readI32(p + 1));
+        kindOut = "jmp near";
+        return true;
+    }
+    if (p[0] == 0xE8u && n >= 5) {
+        targetVAOut = static_cast<uint64_t>(static_cast<int64_t>(va + 5) + readI32(p + 1));
+        kindOut = "call";
+        return true;
+    }
+    if (p[0] >= 0x70u && p[0] <= 0x7Fu && n >= 2) {
+        targetVAOut = static_cast<uint64_t>(static_cast<int64_t>(va + 2) + static_cast<int8_t>(p[1]));
+        kindOut = "jcc short";
+        return true;
+    }
+    if (p[0] == 0x0Fu && n >= 6 && p[1] >= 0x80u && p[1] <= 0x8Fu) {
+        targetVAOut = static_cast<uint64_t>(static_cast<int64_t>(va + 6) + readI32(p + 2));
+        kindOut = "jcc near";
+        return true;
+    }
+    return false;
+}
+
+bool looksLikeX86CodePatch(std::span<const uint8_t> bytes) noexcept {
+    if (bytes.empty()) return false;
+    bool allNop = true;
+    for (uint8_t b : bytes) {
+        if (b != 0x90u) { allNop = false; break; }
+    }
+    if (allNop && bytes.size() >= 2) return true;
+    if (bytes[0] == 0xEBu || bytes[0] == 0xE9u || bytes[0] == 0xE8u || bytes[0] == 0xC3u) return true;
+    if (bytes.size() == 6 && bytes[0] == 0xB8u && bytes[5] == 0xC3u) return true;
+    return false;
+}
+
+} // namespace
+
+PatchVerificationReport VerifyAppliedPatchesAndCrashRisks(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes,
+    std::span<const PatchVerificationInputRecord> patches,
+    std::span<const StartupFunctionSpan> functions,
+    std::span<const StartupStringRef> strings) {
+    PatchVerificationReport rep;
+    if (!binary.loaded()) {
+        rep.headline = "Load a binary to verify applied patches and inspect diagnostics.";
+        return rep;
+    }
+
+    rep.valid = true;
+    rep.imageBase = binary.imageBase();
+    rep.totalPatches = patches.size();
+
+    auto emitLog = [&](PatchVerifySeverity sev, PatchIssueCode code, size_t pIdx,
+                       uint64_t va, uint64_t off, std::string tag, std::string msg) {
+        PatchDiagnosticLogLine line;
+        line.severity = sev;
+        line.code = code;
+        line.patchIndex = pIdx;
+        line.va = va;
+        line.fileOffset = off;
+        line.tag = std::move(tag);
+        line.message = std::move(msg);
+        rep.consoleLines.push_back(std::move(line));
+    };
+
+    // Build sorted function index for O(log N) lookup
+    std::vector<StartupFunctionSpan> sortedFuncs(functions.begin(), functions.end());
+    std::sort(sortedFuncs.begin(), sortedFuncs.end(),
+              [](const StartupFunctionSpan& a, const StartupFunctionSpan& b) { return a.address < b.address; });
+    auto findFuncForVA = [&](uint64_t va) -> const StartupFunctionSpan* {
+        if (sortedFuncs.empty() || va == 0) return nullptr;
+        auto it = std::upper_bound(sortedFuncs.begin(), sortedFuncs.end(), va,
+                                   [](uint64_t k, const StartupFunctionSpan& f) { return k < f.address; });
+        if (it == sortedFuncs.begin()) return nullptr;
+        --it;
+        const uint64_t endVA = it->address + (it->size ? it->size : 1024u);
+        if (va >= it->address && va < endVA) return &(*it);
+        return nullptr;
+    };
+
+    struct SecInfo {
+        bool found = false;
+        std::string name;
+        bool executable = false;
+        bool writable = false;
+        uint64_t startVA = 0;
+        uint64_t endVA = 0;
+    };
+    auto findSectionForVA = [&](uint64_t va) -> SecInfo {
+        SecInfo out;
+        if (va == 0) return out;
+        const uint64_t base = binary.imageBase();
+        for (const auto& s : binary.sections()) {
+            const uint64_t sv = base + s.virtualAddress;
+            const uint64_t span = std::max<uint64_t>(s.virtualSize, s.rawSize);
+            if (va >= sv && va < sv + span) {
+                out.found = true;
+                out.name = s.name;
+                out.executable = s.executable;
+                out.writable = (s.characteristics & 0x80000000u) != 0;
+                out.startVA = sv;
+                out.endVA = sv + span;
+                return out;
+            }
+        }
+        return out;
+    };
+
+    // 1. Scan binary-wide null-pointer singleton crash risks & upstream initializers
+    rep.nullptrFindings = ScanNullPointerCrashRisks(binary, decoder, pristineBytes, functions, strings);
+    std::unordered_map<uint64_t, const NullptrCrashFinding*> nullptrByCheckGate;
+    std::unordered_map<uint64_t, const NullptrCrashFinding*> nullptrByConflictVA;
+    for (const auto& nf : rep.nullptrFindings) {
+        if (nf.checkGateVA != 0) nullptrByCheckGate[nf.checkGateVA] = &nf;
+        if (nf.hasActivePatchConflict && nf.conflictPatchVA != 0) nullptrByConflictVA[nf.conflictPatchVA] = &nf;
+    }
+
+    // 2. Build effective expected byte map (later-wins among enabled patches)
+    std::unordered_map<uint64_t, uint8_t> effectiveActiveByte;
+    std::unordered_map<uint64_t, size_t> lastWriterIdx;
+    for (size_t i = 0; i < patches.size(); ++i) {
+        const auto& p = patches[i];
+        if (p.setEnabled) ++rep.activePatches;
+        else ++rep.disabledPatches;
+        if (!p.setEnabled || p.bytes.empty()) continue;
+        for (size_t b = 0; b < p.bytes.size(); ++b) {
+            if (p.address > UINT64_MAX - b) break;
+            effectiveActiveByte[p.address + b] = p.bytes[b];
+            lastWriterIdx[p.address + b] = i;
+        }
+    }
+
+    // Cache decoded pristine CFG windows per function to check instruction boundaries fast
+    std::unordered_map<uint64_t, FunctionCfgSnapshot> pristineCfgCache;
+    const auto scanIdx = getStartupBinaryScanIndex(binary);
+
+    rep.entries.reserve(patches.size());
+    for (size_t i = 0; i < patches.size(); ++i) {
+        const auto& rec = patches[i];
+        PatchVerificationEntry e;
+        e.patchIndex = rec.patchIndex ? rec.patchIndex : i;
+        e.va = rec.address;
+        e.rva = (rec.address >= rep.imageBase) ? (rec.address - rep.imageBase) : 0;
+        e.patchSetId = rec.patchSetId;
+        e.patchSetName = rec.patchSetName.empty() ? "Ungrouped" : rec.patchSetName;
+        e.setEnabled = rec.setEnabled;
+        e.origBytes = rec.orig;
+        e.patchedBytes = rec.bytes;
+
+        auto addIssue = [&](PatchVerifySeverity sev, PatchIssueCode code, const std::string& tag,
+                            const std::string& msg, const std::string& hint = {}) {
+            if (std::find(e.issueCodes.begin(), e.issueCodes.end(), code) == e.issueCodes.end()) {
+                e.issueCodes.push_back(code);
+            }
+            if (verifySeverityRank(sev) > verifySeverityRank(e.severity)) {
+                e.severity = sev;
+                e.statusLabel = PatchIssueCodeName(code);
+            }
+            if (!e.diagnosticSummary.empty()) e.diagnosticSummary += " | ";
+            e.diagnosticSummary += msg;
+            if (!hint.empty() && e.remediationHint.empty()) e.remediationHint = hint;
+            emitLog(sev, code, i, e.va, e.fileOffset, tag, msg);
+        };
+
+        // 2a. Section & Function metadata
+        const SecInfo sec = findSectionForVA(e.va);
+        if (sec.found) {
+            e.sectionName = sec.name;
+            e.sectionExecutable = sec.executable;
+            e.sectionWritable = sec.writable;
+        }
+        if (const StartupFunctionSpan* fn = findFuncForVA(e.va)) {
+            e.functionVA = fn->address;
+            e.functionOffset = e.va - fn->address;
+            e.functionName = fn->name;
+        }
+
+        // 2b. Empty / length checks
+        if (rec.bytes.empty()) {
+            addIssue(PatchVerifySeverity::Error, PatchIssueCode::EmptyPatch, "LENGTH",
+                     "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) + " has 0 replacement bytes.",
+                     "Remove or revert this empty patch record.");
+        }
+        if (rec.orig.size() != rec.bytes.size()) {
+            addIssue(PatchVerifySeverity::Error, PatchIssueCode::LengthMismatch, "LENGTH",
+                     "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                     ": orig length (" + std::to_string(rec.orig.size()) +
+                     ") != patched length (" + std::to_string(rec.bytes.size()) + ").",
+                     "Revert this corrupted record and re-apply an equal-length patch.");
+        }
+
+        // 2c. VA -> File Offset & section bounds validation
+        uint64_t fOff = 0;
+        const size_t checkLen = std::max(rec.bytes.size(), rec.orig.size());
+        if (!binary.vaToOffset(e.va, fOff)) {
+            addIssue(PatchVerifySeverity::Error, PatchIssueCode::UnmappedAddress, "OFFSET",
+                     "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                     " (RVA +" + hexVa(e.rva) + ") does NOT map to any file offset in this binary.",
+                     "Check if this patch was imported for a different image base or build; revert it before saving.");
+        } else {
+            e.hasFileOffset = true;
+            e.fileOffset = fOff;
+            if (checkLen > 0 && fOff + checkLen > binary.bytes().size()) {
+                addIssue(PatchVerifySeverity::Error, PatchIssueCode::SectionBoundsOverflow, "OFFSET",
+                         "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                         " (file offset " + hexVa(fOff) + " + " + std::to_string(checkLen) +
+                         " bytes) exceeds file size (" + std::to_string(binary.bytes().size()) + ").",
+                         "Revert this out-of-bounds patch.");
+            } else if (sec.found && checkLen > 0 && e.va + checkLen > sec.endVA) {
+                addIssue(PatchVerifySeverity::Error, PatchIssueCode::SectionBoundsOverflow, "OFFSET",
+                         "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                         " crosses the end of section " + sec.name + " (" + hexVa(sec.endVA) + ").",
+                         "Shorten or revert this patch so it stays inside " + sec.name + ".");
+            } else if (checkLen > 0) {
+                e.currentImageBytes.assign(
+                    binary.bytes().begin() + static_cast<ptrdiff_t>(fOff),
+                    binary.bytes().begin() + static_cast<ptrdiff_t>(fOff + checkLen));
+            }
+        }
+
+        // 2d. Overlap & conflict detection against earlier patches
+        if (rec.bytes.size() > 0 && rec.address <= UINT64_MAX - rec.bytes.size()) {
+            const uint64_t aBegin = rec.address;
+            const uint64_t aEnd = rec.address + rec.bytes.size();
+            for (size_t j = 0; j < i; ++j) {
+                const auto& prev = patches[j];
+                if (prev.bytes.empty() || prev.address > UINT64_MAX - prev.bytes.size()) continue;
+                const uint64_t bBegin = prev.address;
+                const uint64_t bEnd = prev.address + prev.bytes.size();
+                if (aEnd <= bBegin || bEnd <= aBegin) continue;
+                const uint64_t ovBegin = std::max(aBegin, bBegin);
+                const uint64_t ovEnd = std::min(aEnd, bEnd);
+                e.overlappingPatchIndex = j;
+
+                // Named patch-set overlap conflict when both sets are enabled and write different bytes
+                if (rec.setEnabled && prev.setEnabled &&
+                    (rec.patchSetId != 0 || prev.patchSetId != 0) &&
+                    rec.patchSetId != prev.patchSetId) {
+                    bool diff = false;
+                    for (uint64_t a = ovBegin; a < ovEnd; ++a) {
+                        if (rec.bytes[static_cast<size_t>(a - aBegin)] !=
+                            prev.bytes[static_cast<size_t>(a - bBegin)]) {
+                            diff = true;
+                            break;
+                        }
+                    }
+                    if (diff) {
+                        addIssue(PatchVerifySeverity::Error, PatchIssueCode::ActiveOverlapConflict, "OVERLAP",
+                                 "Patch #" + std::to_string(i + 1) + " (" + e.patchSetName + ") conflicts with Patch #" +
+                                 std::to_string(j + 1) + " @ " + hexVa(ovBegin) + " (different bytes across enabled patch sets).",
+                                 "Disable one of the overlapping patch sets or revert one of the conflicting records.");
+                    }
+                }
+                // Pristine original-byte mismatch across overlapping records in distinct sets
+                if (rec.orig.size() == rec.bytes.size() && prev.orig.size() == prev.bytes.size() &&
+                    (rec.patchSetId != 0 || prev.patchSetId != 0)) {
+                    bool origDiff = false;
+                    for (uint64_t a = ovBegin; a < ovEnd; ++a) {
+                        if (rec.orig[static_cast<size_t>(a - aBegin)] !=
+                            prev.orig[static_cast<size_t>(a - bBegin)]) {
+                            origDiff = true;
+                            break;
+                        }
+                    }
+                    if (origDiff) {
+                        addIssue(PatchVerifySeverity::Error, PatchIssueCode::PristineOverlapMismatch, "OVERLAP",
+                                 "Patch #" + std::to_string(i + 1) + " disagrees with Patch #" +
+                                 std::to_string(j + 1) + " on pristine original bytes at " + hexVa(ovBegin) + ".",
+                                 "Revert stale overlapping patch records and re-apply cleanly from pristine bytes.");
+                    }
+                }
+            }
+        }
+
+        // 2e. Current loaded-image byte synchronization check
+        if (e.hasFileOffset && !e.currentImageBytes.empty() && rec.orig.size() == rec.bytes.size() && !rec.bytes.empty()) {
+            size_t firstMismatchOff = ~size_t{0};
+            uint8_t expByte = 0, gotByte = 0;
+            for (size_t b = 0; b < rec.bytes.size(); ++b) {
+                const uint64_t addr = e.va + b;
+                uint8_t expected = rec.orig[b];
+                auto effIt = effectiveActiveByte.find(addr);
+                if (effIt != effectiveActiveByte.end()) {
+                    expected = effIt->second;
+                } else if (!pristineBytes.empty() && e.fileOffset + b < pristineBytes.size()) {
+                    expected = pristineBytes[static_cast<size_t>(e.fileOffset + b)];
+                }
+                if (e.currentImageBytes[b] != expected) {
+                    firstMismatchOff = b;
+                    expByte = expected;
+                    gotByte = e.currentImageBytes[b];
+                    break;
+                }
+            }
+            if (firstMismatchOff != ~size_t{0}) {
+                char msgBuf[256];
+                std::snprintf(msgBuf, sizeof(msgBuf),
+                    "Patch #%zu @ 0x%llX (+0x%zX): current image byte 0x%02X mismatches expected 0x%02X (expected [%s], image [%s]).",
+                    i + 1, static_cast<unsigned long long>(e.va), firstMismatchOff,
+                    static_cast<unsigned>(gotByte), static_cast<unsigned>(expByte),
+                    formatBytesHexCompact(rec.setEnabled ? std::span<const uint8_t>(rec.bytes)
+                                                         : std::span<const uint8_t>(rec.orig), 8).c_str(),
+                    formatBytesHexCompact(e.currentImageBytes, 8).c_str());
+                addIssue(PatchVerifySeverity::Error, PatchIssueCode::CurrentImageByteMismatch, "BYTES",
+                         msgBuf,
+                         "The loaded image is out of sync with this patch record (wrong binary revision or failed apply). Revert and re-apply.");
+            }
+        }
+
+        // 2f. Disassembly preview (orig vs patched)
+        if (e.sectionExecutable || (!sec.found && !rec.bytes.empty())) {
+            e.origDisasm = formatShortDisasmBytes(decoder, rec.orig, e.va, binary.is64Bit());
+            e.patchedDisasm = formatShortDisasmBytes(decoder, rec.bytes, e.va, binary.is64Bit());
+        } else {
+            e.origDisasm = formatBytesHexCompact(rec.orig, 8);
+            e.patchedDisasm = formatBytesHexCompact(rec.bytes, 8);
+        }
+
+        // 2g. Non-executable section code write check
+        if (sec.found && !sec.executable && rec.setEnabled && looksLikeX86CodePatch(rec.bytes)) {
+            addIssue(PatchVerifySeverity::Warning, PatchIssueCode::NonExecutableSectionCodeWrite, "SECTION",
+                     "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                     " writes x86 code bytes (" + e.patchedDisasm + ") into non-executable section " + sec.name + ".",
+                     "Verify you patched the right address — code patches belong in an executable (.text) section.");
+        }
+
+        // 2h. Executable code checks: instruction boundary alignment + relative branch target sanity
+        if (e.hasFileOffset && sec.found && sec.executable && !rec.bytes.empty() && rec.orig.size() == rec.bytes.size()) {
+            // Check instruction boundary alignment against pristine bytes inside enclosing function
+            if (e.functionVA != 0 && e.va >= e.functionVA && e.va - e.functionVA < 12288u) {
+                const StartupFunctionSpan* fn = findFuncForVA(e.va);
+                const uint64_t fEnd = fn ? (fn->address + (fn->size ? fn->size : 1024u)) : (e.va + 256u);
+                auto cfgIt = pristineCfgCache.find(e.functionVA);
+                if (cfgIt == pristineCfgCache.end()) {
+                    // Use pristineBytes if available; otherwise reconstruct local pristine slice by temporarily checking rec.orig
+                    cfgIt = pristineCfgCache.emplace(
+                        e.functionVA,
+                        FunctionCfgSnapshot::build(binary, decoder, pristineBytes, e.functionVA,
+                                                   std::max(fEnd, e.va + rec.bytes.size() + 64u))).first;
+                }
+                const auto& cfg = cfgIt->second;
+                if (!cfg.insns.empty()) {
+                    const bool startAligned = (cfg.addrToIdx.count(e.va) != 0);
+                    const uint64_t patchEndVA = e.va + rec.bytes.size();
+                    const bool endAligned = (cfg.addrToIdx.count(patchEndVA) != 0) ||
+                                            (patchEndVA == cfg.insns.back().nextVA);
+                    if (!startAligned || !endAligned) {
+                        std::string detail = "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                            " (" + e.functionName + "+0x" + hexVa(e.functionOffset).substr(2) + ") ";
+                        if (!startAligned && !endAligned) detail += "starts AND ends mid-instruction!";
+                        else if (!startAligned) detail += "starts mid-instruction (misaligned entry byte)!";
+                        else detail += "truncates the tail of a multi-byte instruction (orphaned trailing bytes will crash with #UD/illegal instruction)!";
+                        e.hasAutoFix = true;
+                        e.autoFixRevertsThisPatch = true;
+                        e.autoFixLabel = "Revert Misaligned Patch";
+                        addIssue(PatchVerifySeverity::CrashRisk, PatchIssueCode::InstructionBoundarySplit, "ALIGN",
+                                 detail,
+                                 "Revert this patch and re-apply on full instruction boundaries (pad trailing bytes with 0x90 NOPs).");
+                    }
+                }
+            }
+
+            // Check patched relative branch / call target validity
+            uint64_t brTarget = 0;
+            const char* brKind = nullptr;
+            if (rec.setEnabled && decodePatchedRelativeTarget(rec.bytes, e.va, brTarget, brKind)) {
+                const SecInfo tgtSec = findSectionForVA(brTarget);
+                if (!tgtSec.found || !tgtSec.executable) {
+                    e.hasAutoFix = true;
+                    e.autoFixRevertsThisPatch = true;
+                    e.autoFixLabel = "Revert Broken Branch Patch";
+                    addIssue(PatchVerifySeverity::CrashRisk, PatchIssueCode::BrokenRelativeBranchTarget, "BRANCH",
+                             "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                             " writes `" + std::string(brKind) + " " + hexVa(brTarget) +
+                             "` which lands outside executable code (" +
+                             (tgtSec.found ? ("section " + tgtSec.name + " is non-executable") : "unmapped address") + ")!",
+                             "Fix the relative jump displacement or revert this patch before running.");
+                } else if (e.functionVA != 0 && brTarget >= e.functionVA) {
+                    auto cfgIt = pristineCfgCache.find(e.functionVA);
+                    if (cfgIt != pristineCfgCache.end() && !cfgIt->second.insns.empty() &&
+                        brTarget < cfgIt->second.insns.back().nextVA &&
+                        cfgIt->second.addrToIdx.count(brTarget) == 0) {
+                        e.hasAutoFix = true;
+                        e.autoFixRevertsThisPatch = true;
+                        e.autoFixLabel = "Revert Mid-Insn Branch Patch";
+                        addIssue(PatchVerifySeverity::CrashRisk, PatchIssueCode::BrokenRelativeBranchTarget, "BRANCH",
+                                 "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                                 " writes `" + std::string(brKind) + " " + hexVa(brTarget) +
+                                 "` jumping into the MIDDLE of an instruction!",
+                                 "Recompute the branch displacement (remember E9 is 5 bytes vs 6-byte near Jcc) or revert.");
+                    }
+                }
+            }
+
+            // 2i. Null-pointer guard bypass & skipped upstream initializer conflict checks
+            if (rec.setEnabled) {
+                const NullptrCrashFinding* hitNull = nullptr;
+                for (const auto& kv : nullptrByCheckGate) {
+                    const uint64_t gVA = kv.first;
+                    const uint32_t gSz = kv.second->checkGateSize ? kv.second->checkGateSize : 2u;
+                    if (e.va < gVA + gSz && e.va + rec.bytes.size() > gVA) {
+                        hitNull = kv.second;
+                        break;
+                    }
+                }
+                if (hitNull) {
+                    e.relatedInitFnVA = hitNull->upstreamInitFnVA;
+                    e.relatedInitFnName = hitNull->upstreamInitFnName;
+                    e.relatedStateVarVA = hitNull->testedPointerVA;
+                    e.relatedGetterFnVA = hitNull->getterFnVA;
+                    e.hasAutoFix = true;
+                    e.autoFixRevertsThisPatch = true;
+                    if (hitNull->upstreamGateVA != 0 && !hitNull->upstreamPatchedBytes.empty()) {
+                        e.autoFixTargetVA = hitNull->upstreamGateVA;
+                        e.autoFixOrigBytes = hitNull->upstreamOrigBytes;
+                        e.autoFixPatchedBytes = hitNull->upstreamPatchedBytes;
+                        e.autoFixLabel = "Revert & Fix Upstream Init";
+                    } else {
+                        e.autoFixLabel = "Revert Crash Patch";
+                    }
+                    addIssue(PatchVerifySeverity::CrashRisk, PatchIssueCode::NullDerefCrashBypass, "NULLPTR",
+                             hitNull->diagnosis, hitNull->remediation);
+                } else if (rec.orig.size() >= 2 &&
+                           ((rec.orig[0] >= 0x70u && rec.orig[0] <= 0x7Fu) ||
+                            (rec.orig[0] == 0x0Fu && rec.orig.size() >= 6 && rec.orig[1] >= 0x80u && rec.orig[1] <= 0x8Fu))) {
+                    // Fallback raw null-pointer guard check even without an error string!
+                    const bool isJeOrJz = (rec.orig[0] == 0x74u) || (rec.orig[0] == 0x0Fu && rec.orig[1] == 0x84u);
+                    const bool isJneOrJnz = (rec.orig[0] == 0x75u) || (rec.orig[0] == 0x0Fu && rec.orig[1] == 0x85u);
+                    if (isJeOrJz || isJneOrJnz) {
+                        const uint32_t gSz = (rec.orig[0] == 0x0Fu) ? 6u : 2u;
+                        const GateLocalAnalysis local = inspectGateConditionAndFallthrough(
+                            binary, e.va, gSz, isJeOrJz);
+                        if (local.testsNullPointer && local.successPathDerefsTestedReg) {
+                            e.relatedStateVarVA = local.testedStateVarVA;
+                            e.relatedGetterFnVA = local.getterFnVA;
+                            if (local.testedStateVarVA != 0 && scanIdx) {
+                                auto itW = std::lower_bound(
+                                    scanIdx->stateWrites.begin(), scanIdx->stateWrites.end(), local.testedStateVarVA,
+                                    [](const StartupBinaryScanIndex::StateWriteSite& r, uint64_t k) { return r.targetVA < k; });
+                                if (itW != scanIdx->stateWrites.end() && itW->targetVA == local.testedStateVarVA) {
+                                    if (const StartupFunctionSpan* wFn = findFuncForVA(itW->writeVA)) {
+                                        e.relatedInitFnVA = wFn->address;
+                                        e.relatedInitFnName = wFn->name;
+                                    }
+                                }
+                            }
+                            e.hasAutoFix = true;
+                            e.autoFixRevertsThisPatch = true;
+                            e.autoFixLabel = "Revert Crash Patch";
+                            addIssue(PatchVerifySeverity::CrashRisk, PatchIssueCode::NullDerefCrashBypass, "NULLPTR",
+                                     "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                                     " bypasses a null-pointer guard (" + local.conditionSummary +
+                                     ") whose success path immediately dereferences the pointer — will crash with ACCESS VIOLATION!",
+                                     e.relatedInitFnVA
+                                         ? ("Revert this patch and trace initializer " + e.relatedInitFnName + " (" + hexVa(e.relatedInitFnVA) + ").")
+                                         : "Revert this patch and trace why the checked pointer is NULL instead of NOPing the null check.");
+                        }
+                    }
+                }
+
+                // Check if this patch sits on a conflicting upstream initializer skip!
+                const NullptrCrashFinding* hitConf = nullptr;
+                for (const auto& kv : nullptrByConflictVA) {
+                    if (kv.first >= e.va && kv.first < e.va + rec.bytes.size()) {
+                        hitConf = kv.second;
+                        break;
+                    }
+                }
+                if (hitConf) {
+                    e.relatedInitFnVA = hitConf->upstreamInitFnVA;
+                    e.relatedInitFnName = hitConf->upstreamInitFnName;
+                    e.relatedStateVarVA = hitConf->testedPointerVA;
+                    e.hasAutoFix = true;
+                    e.autoFixRevertsThisPatch = true;
+                    e.autoFixLabel = "Revert Conflicting Patch";
+                    addIssue(PatchVerifySeverity::CrashRisk, PatchIssueCode::SkippedUpstreamInitializer, "CONFLICT",
+                             "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                             " blocks upstream initializer " + hitConf->upstreamInitFnName +
+                             " from initializing " + hexVa(hitConf->testedPointerVA) +
+                             " (causes \"" + hitConf->stringText + "\" / nullptr crash downstream).",
+                             "Revert this patch so " + hitConf->upstreamInitFnName + " executes normally.");
+                }
+            }
+        }
+
+        // 2j. Disabled patch set notice
+        if (!rec.setEnabled) {
+            addIssue(PatchVerifySeverity::Info, PatchIssueCode::DisabledPatchSet, "SET",
+                     "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                     " belongs to disabled patch set \"" + e.patchSetName + "\" (not active in saved output).",
+                     "Enable patch set \"" + e.patchSetName + "\" if you want this patch applied.");
+        }
+
+        if (e.issueCodes.empty()) {
+            e.severity = PatchVerifySeverity::Ok;
+            e.statusLabel = "VERIFIED";
+            e.diagnosticSummary = "Offset " + hexVa(e.fileOffset) + " (RVA +" + hexVa(e.rva) +
+                                  "), bytes synced, instruction boundaries aligned.";
+            emitLog(PatchVerifySeverity::Ok, PatchIssueCode::None, i, e.va, e.fileOffset, "OK",
+                    "Patch #" + std::to_string(i + 1) + " @ " + hexVa(e.va) +
+                    " (off " + hexVa(e.fileOffset) + ", " + e.sectionName + "): " +
+                    e.origDisasm + " -> " + e.patchedDisasm + " [VERIFIED]");
+        }
+
+        switch (e.severity) {
+        case PatchVerifySeverity::Ok:
+        case PatchVerifySeverity::Info:      ++rep.okCount; break;
+        case PatchVerifySeverity::Warning:   ++rep.warningCount; break;
+        case PatchVerifySeverity::CrashRisk: ++rep.crashRiskCount; break;
+        case PatchVerifySeverity::Error:     ++rep.errorCount; break;
+        }
+        rep.entries.push_back(std::move(e));
+    }
+
+    // 3. Emit diagnostic console lines for any binary-wide unpatched nullptr crash guards
+    for (const auto& nf : rep.nullptrFindings) {
+        if (nf.bypassAlreadyPatched) continue; // Already emitted on the patch entry above
+        emitLog(nf.upstreamGateVA ? PatchVerifySeverity::Info : PatchVerifySeverity::Warning,
+                PatchIssueCode::None, ~size_t{0}, nf.checkGateVA, 0, "NULLPTR-SCAN",
+                nf.diagnosis + " " + nf.remediation);
+    }
+
+    rep.safeToRun = (rep.errorCount == 0 && rep.crashRiskCount == 0);
+    if (rep.totalPatches == 0) {
+        rep.headline = rep.nullptrFindings.empty()
+            ? "No patches recorded yet. Binary is pristine."
+            : ("No patches recorded yet — detected " + std::to_string(rep.nullptrFindings.size()) +
+               " null-pointer guard(s) that can be fixed safely via upstream initializers.");
+    } else if (!rep.safeToRun) {
+        rep.headline = "BLOCKERS DETECTED: " + std::to_string(rep.errorCount) + " mismatch/offset error(s) and " +
+                       std::to_string(rep.crashRiskCount) + " crash risk(s) across " +
+                       std::to_string(rep.totalPatches) + " patch(es) — review and fix before running!";
+    } else if (rep.warningCount > 0) {
+        rep.headline = "Verified " + std::to_string(rep.totalPatches) + " patch(es) with " +
+                       std::to_string(rep.warningCount) + " warning(s) and 0 crash/mismatch errors.";
+    } else {
+        rep.headline = "ALL " + std::to_string(rep.totalPatches) +
+                       " patch(es) verified clean — offsets, bytes, instruction alignment, and nullptr guards OK.";
+    }
+
+    emitLog(rep.safeToRun ? PatchVerifySeverity::Ok : PatchVerifySeverity::Error,
+            PatchIssueCode::None, ~size_t{0}, 0, 0, "SUMMARY", rep.headline);
+    return rep;
 }
 
 } // namespace ds

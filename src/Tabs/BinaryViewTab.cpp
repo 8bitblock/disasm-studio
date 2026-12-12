@@ -26932,6 +26932,11 @@ void BinaryViewTab::renderLowerTabs(AppContext& ctx, bool headerOnly) {
             // manager or many sets can never consume the records viewport.
             if (ImGui::Button("Sets & compare...")) ImGui::OpenPopup("Patch sets & comparison");
             ImGui::SameLine();
+            if (ui::AccentButton("Verify & Console...##lower_verify_console", theme::col::accent(),
+                                 "Open the Patch Verification & Diagnostic Console to inspect VA/RVA/file offsets, byte sync, instruction alignment, and nullptr crash risks before running.")) {
+                openPatchVerificationConsole(ctx);
+            }
+            ImGui::SameLine();
             ImGui::TextDisabled("%zu patch record(s)", V.size());
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("File > Save Binary As... writes the currently enabled selection. Revert restores the selected record's prior bytes; later overlapping patches remain in effect.");
