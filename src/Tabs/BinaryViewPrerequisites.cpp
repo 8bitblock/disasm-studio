@@ -142,6 +142,9 @@ void BinaryViewTab::rebuildStartupStateGraph(
         stateGraph_ = {};
         stateGraphOwner_ = {};
         stateGraphSelectedNode_ = -1;
+        branchDecision_ = {};
+        branchDecisionOwner_ = {};
+        branchDecisionSelected_ = -1;
         return;
     }
 
@@ -195,6 +198,330 @@ void BinaryViewTab::rebuildStartupStateGraph(
     stateGraphSelectedNode_ = stateGraph_.nodes.empty() ? -1 : 0;
     stateGraphNeedFit_ = true;
     stateGraphAutoBuilt_ = true;
+
+    branchDecision_ = AnalyzeMultiBranchStringPaths(
+        bin, ctx.staticDisassembler(), pristine, funcSpans, strRefs, seedVA, seedLabel);
+    branchDecisionOwner_ = stateGraphOwner_;
+    branchDecisionImageRev_ = stateGraphImageRev_;
+    branchDecisionSelected_ = branchDecision_.bestPathIndex >= 0
+        ? branchDecision_.bestPathIndex
+        : (branchDecision_.paths.empty() ? -1 : 0);
+}
+
+void BinaryViewTab::rebuildBranchDecision(
+    AppContext& ctx,
+    uint64_t seedVA,
+    const std::string& seedLabel) {
+    rebuildStartupStateGraph(ctx, seedVA, seedLabel);
+}
+
+void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
+    const BinaryFile& bin = ctx.staticBinary();
+    const float scale = theme::UiScale();
+
+    const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
+    if (!stateGraphAutoBuilt_ ||
+        !SameDocumentResultImage(branchDecisionOwner_, curOwner) ||
+        branchDecisionImageRev_ != bin.imageRevision()) {
+        rebuildStartupStateGraph(ctx, stateGraphSeedVA_, stateGraphSeedLabel_);
+    }
+
+    if (!branchDecision_.valid && branchDecision_.paths.empty()) {
+        return;
+    }
+
+    auto verdictColor = [](BranchPathVerdict v) -> ImVec4 {
+        switch (v) {
+        case BranchPathVerdict::RecommendedUpstreamInit: return theme::col::good();
+        case BranchPathVerdict::SafeDirectBypass:        return theme::col::accent();
+        case BranchPathVerdict::ObserveAtRuntime:        return theme::col::warn();
+        case BranchPathVerdict::CautionSideEffects:      return theme::col::warn();
+        case BranchPathVerdict::AvoidNullDerefOrCrash:   return theme::col::bad();
+        case BranchPathVerdict::AlreadyPatched:          return theme::col::muted();
+        }
+        return theme::col::muted();
+    };
+
+    ImGui::Spacing();
+    const ImVec4 hdrCol = branchDecision_.upstreamInitCount > 0 ? theme::col::good()
+                        : branchDecision_.avoidCrashCount > 0 ? theme::col::warn()
+                        : theme::col::accent();
+    ui::PaneHeading("Multi-Branch Path Decision Advisor",
+                    "Compares every branch & case-variant string to show when each triggers and which path is safest to patch",
+                    static_cast<int>(branchDecision_.paths.size()), &hdrCol);
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
+    ImGui::PushStyleColor(ImGuiCol_Border, hdrCol);
+    if (ImGui::BeginChild("##branch_decision_card", ImVec2(0, 0),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+        ImGui::TextColored(hdrCol, "%s", branchDecision_.decisionSummary.c_str());
+
+        // Case-variant sibling string strip (e.g. "platform manager not initialized" + "Platform Manager not initialized")
+        if (branchDecision_.matchedStrings.size() > 1) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Grouped case-variant strings (%zu):", branchDecision_.matchedStrings.size());
+            for (size_t si = 0; si < branchDecision_.matchedStrings.size(); ++si) {
+                const auto& ms = branchDecision_.matchedStrings[si];
+                if (si > 0) ui::SameLineIfFits(220.0f * scale);
+                ImGui::PushID(static_cast<int>(si) + 7000);
+                std::string shortText = ms.text;
+                if (shortText.size() > 38) { shortText.resize(35); shortText += "..."; }
+                char btnLbl[128];
+                std::snprintf(btnLbl, sizeof(btnLbl), "\"%s\" @ 0x%llX",
+                              shortText.c_str(), static_cast<unsigned long long>(ms.address));
+                if (ImGui::SmallButton(btnLbl)) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{ms.address});
+                }
+                ui::ItemTooltip("Jump to this case-variant string in the binary listing. All case variants are compared together below.");
+                ImGui::PopID();
+            }
+        }
+
+        ImGui::Spacing();
+        if (ui::BeginDataTable("##branch_decision_tbl", 5,
+                ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Branch", ImGuiTableColumnFlags_WidthFixed, 68.0f * scale);
+            ImGui::TableSetupColumn("Verdict", ImGuiTableColumnFlags_WidthFixed, 165.0f * scale);
+            ImGui::TableSetupColumn("Live Proof", ImGuiTableColumnFlags_WidthFixed, 125.0f * scale);
+            ImGui::TableSetupColumn("When It Triggers", ImGuiTableColumnFlags_WidthStretch, 1.55f);
+            ImGui::TableSetupColumn("Recommended Target", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+            ImGui::TableHeadersRow();
+
+            for (int pi = 0; pi < static_cast<int>(branchDecision_.paths.size()); ++pi) {
+                const auto& p = branchDecision_.paths[static_cast<size_t>(pi)];
+                const bool isSel = (pi == branchDecisionSelected_);
+                ImGui::TableNextRow();
+                ImGui::PushID(pi);
+
+                // Col 0: Branch # selectable
+                ImGui::TableSetColumnIndex(0);
+                char rankLbl[32];
+                std::snprintf(rankLbl, sizeof(rankLbl), "#%u%s",
+                              p.pathIndex, (pi == branchDecision_.bestPathIndex) ? " *" : "");
+                if (ImGui::Selectable(rankLbl, isSel,
+                                      ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
+                    branchDecisionSelected_ = pi;
+                }
+
+                // Col 1: Verdict badge
+                ImGui::TableSetColumnIndex(1);
+                ui::Badge(BranchPathVerdictName(p.verdict), verdictColor(p.verdict));
+
+                // Col 2: Live debugger observation status (strictly distinct from static heuristic!)
+                ImGui::TableSetColumnIndex(2);
+                std::string liveText = "Static only";
+                ImVec4 liveCol = theme::col::muted();
+                const uint64_t bpStaticVA = p.gateVA;
+                if (frameSnap_ && frameSnap_->attached()) {
+                    uint64_t rtGateVA = 0;
+                    const bool mapped = bpStaticVA != 0 && staticBreakpointRuntimeVA(ctx, bpStaticVA, rtGateVA);
+                    if (mapped && frameSnap_->state == DbgState::Paused &&
+                        frameSnap_->registersValid && frameSnap_->regs.rip == rtGateVA) {
+                        liveText = "PAUSED HERE (RIP)";
+                        liveCol = theme::col::good();
+                    } else if (const SwBreakpointInfo* bp = mapped ? findLiveBreakpoint(*frameSnap_, rtGateVA) : nullptr) {
+                        if (bp->hits > 0) {
+                            liveText = "HIT x" + std::to_string(bp->hits);
+                            liveCol = theme::col::good();
+                        } else if (bp->enabled && bp->armed) {
+                            liveText = "BP ARMED";
+                            liveCol = theme::col::accent();
+                        } else {
+                            liveText = "BP PAUSED";
+                            liveCol = theme::col::muted();
+                        }
+                    } else if (breakpoints_.count(bpStaticVA) != 0) {
+                        liveText = "BP SAVED";
+                        liveCol = theme::col::muted();
+                    } else {
+                        liveText = "Unobserved";
+                        liveCol = theme::col::muted();
+                    }
+                } else if (breakpoints_.count(bpStaticVA) != 0) {
+                    liveText = "BP SET";
+                    liveCol = theme::col::accent();
+                }
+                ImGui::TextColored(liveCol, "%s", liveText.c_str());
+
+                // Col 3: When it triggers
+                ImGui::TableSetColumnIndex(3);
+                ui::PushMono();
+                ImGui::Text("%s @ 0x%llX", p.functionName.c_str(),
+                            static_cast<unsigned long long>(p.gateVA));
+                ui::PopMono();
+                if (!p.conditionInsn.empty()) {
+                    ImGui::TextDisabled("%s | %s", p.conditionInsn.c_str(), p.gateInsn.c_str());
+                } else {
+                    ImGui::TextDisabled("%s", p.gateInsn.c_str());
+                }
+                if (!p.callerNames.empty()) {
+                    std::string callers;
+                    for (size_t ci = 0; ci < p.callerNames.size() && ci < 2; ++ci) {
+                        if (ci > 0) callers += ", ";
+                        callers += p.callerNames[ci];
+                    }
+                    ImGui::TextDisabled("Called by: %s", callers.c_str());
+                }
+
+                // Col 4: Recommended target
+                ImGui::TableSetColumnIndex(4);
+                if (p.verdict == BranchPathVerdict::RecommendedUpstreamInit && p.upstreamGateVA != 0) {
+                    ui::PushMono();
+                    ImGui::TextColored(theme::col::good(), "Upstream 0x%llX",
+                                       static_cast<unsigned long long>(p.upstreamGateVA));
+                    ui::PopMono();
+                    ImGui::TextDisabled("Lets %s run", p.upstreamInitFnName.c_str());
+                } else if (p.verdict == BranchPathVerdict::AvoidNullDerefOrCrash) {
+                    ImGui::TextColored(theme::col::bad(), "Do NOT bypass directly");
+                    ImGui::TextDisabled("Dereferences null pointer");
+                } else if (p.alreadyPatched) {
+                    ImGui::TextDisabled("Already patched");
+                } else if (p.recommendedPatchVA != 0) {
+                    ui::PushMono();
+                    ImGui::TextColored(theme::col::accent(), "Gate 0x%llX",
+                                       static_cast<unsigned long long>(p.recommendedPatchVA));
+                    ui::PopMono();
+                    ImGui::TextDisabled("%s", p.gateJumpsToError ? "Skip error jump" : "Jump over error");
+                } else {
+                    ImGui::TextDisabled("Set BP to verify live");
+                }
+
+                ImGui::PopID();
+            }
+            ui::EndDataTable();
+        }
+
+        // Selected Branch Detail & Explicit Action Bar
+        if (branchDecisionSelected_ >= 0 &&
+            branchDecisionSelected_ < static_cast<int>(branchDecision_.paths.size())) {
+            const auto& sel = branchDecision_.paths[static_cast<size_t>(branchDecisionSelected_)];
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            ui::Badge(BranchPathVerdictName(sel.verdict), verdictColor(sel.verdict));
+            ImGui::SameLine();
+            ui::PushMono();
+            ImGui::Text("Branch #%u: %s @ 0x%llX", sel.pathIndex, sel.functionName.c_str(),
+                        static_cast<unsigned long long>(sel.gateVA));
+            ui::PopMono();
+            if (!sel.stringText.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("-> \"%s\" (0x%llX)", sel.stringText.c_str(),
+                                    static_cast<unsigned long long>(sel.stringVA));
+            }
+
+            ImGui::TextColored(theme::col::accent(), "When it triggers:");
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s", sel.whenItTriggers.c_str());
+
+            ImGui::TextColored(verdictColor(sel.verdict), "Recommendation:");
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s", sel.whyVerdict.c_str());
+
+            if (sel.hasUpstreamInit && sel.upstreamInitFnVA != 0) {
+                ImGui::TextColored(theme::col::good(), "Upstream Initializer: %s @ 0x%llX%s",
+                                   sel.upstreamInitFnName.c_str(),
+                                   static_cast<unsigned long long>(sel.upstreamInitFnVA),
+                                   sel.upstreamGateVA ? " (controlling gate found)" : " (no caller gate in 1 hop)");
+            }
+
+            if (sel.verdict == BranchPathVerdict::AvoidNullDerefOrCrash) {
+                ImGui::TextColored(theme::col::bad(),
+                    "Crash Warning: The success path immediately dereferences the tested pointer. Patch the upstream initializer or verify live with a breakpoint instead of NOPing this branch.");
+            }
+
+            ImGui::Spacing();
+            const bool canApplyRecommended =
+                !bin.isMappedImage() &&
+                !sel.alreadyPatched &&
+                sel.verdict != BranchPathVerdict::AvoidNullDerefOrCrash &&
+                sel.recommendedPatchVA != 0 &&
+                !sel.recommendedPatchedBytes.empty() &&
+                sel.recommendedOrigBytes.size() == sel.recommendedPatchedBytes.size();
+
+            if (canApplyRecommended) {
+                const char* patchBtnLbl = sel.verdict == BranchPathVerdict::RecommendedUpstreamInit
+                    ? "Apply Upstream Init Patch##bd_apply"
+                    : "Apply Safe Branch Patch##bd_apply";
+                if (ui::AccentButton(patchBtnLbl, verdictColor(sel.verdict),
+                                     sel.recommendedPatchSummary.empty()
+                                         ? "Stage the verified byte patch for this branch."
+                                         : sel.recommendedPatchSummary.c_str(),
+                                     true)) {
+                    if (applyPatchBytes(ctx, PatchTarget{ImageVA{sel.recommendedPatchVA}},
+                                        sel.recommendedPatchedBytes,
+                                        static_cast<uint32_t>(sel.recommendedOrigBytes.size()),
+                                        false)) {
+                        prereqPatchStatusOk_ = true;
+                        prereqPatchStatus_ = sel.recommendedPatchSummary.empty()
+                            ? "Committed recommended branch patch."
+                            : sel.recommendedPatchSummary;
+                        prereqOwner_ = {};
+                        prereqValidationDirty_ = true;
+                        crackmeHelperDirty_ = true;
+                        stateGraphAutoBuilt_ = false;
+                    } else {
+                        prereqPatchStatusOk_ = false;
+                        prereqPatchStatus_ = "Failed to commit branch patch (bytes may have changed).";
+                    }
+                }
+                ImGui::SameLine();
+            }
+
+            if (sel.gateVA != 0) {
+                if (ImGui::SmallButton("Jump to Gate##bd_jg")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{sel.gateVA});
+                }
+                ImGui::SameLine();
+                const bool hasBp = (breakpoints_.count(sel.gateVA) != 0);
+                if (ImGui::SmallButton(hasBp ? "Remove Breakpoint##bd_bp" : "Set Breakpoint (Prove Live)##bd_bp")) {
+                    const int prevView = mainView_;
+                    mainView_ = 0;
+                    toggleBreakpoint(ctx, sel.gateVA);
+                    mainView_ = prevView;
+                }
+                ui::ItemTooltip("Explicitly toggle a breakpoint on this selected branch gate so you can run the app and prove live whether this branch fires.");
+            }
+
+            if (sel.upstreamGateVA != 0 || sel.upstreamInitFnVA != 0) {
+                ImGui::SameLine();
+                const uint64_t upVA = sel.upstreamGateVA ? sel.upstreamGateVA : sel.upstreamInitFnVA;
+                if (ImGui::SmallButton("Jump to Upstream Init##bd_ju")) {
+                    prerequisitesOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{upVA});
+                }
+            }
+
+            if (!stateGraph_.nodes.empty()) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Highlight in Graph##bd_hg")) {
+                    stateGraphExpanded_ = true;
+                    const uint64_t targets[4] = { sel.upstreamGateVA, sel.gateVA, sel.upstreamInitFnVA, sel.stringVA };
+                    for (uint64_t t : targets) {
+                        if (t == 0) continue;
+                        bool found = false;
+                        for (int ni = 0; ni < static_cast<int>(stateGraph_.nodes.size()); ++ni) {
+                            const auto& n = stateGraph_.nodes[static_cast<size_t>(ni)];
+                            if (n.address == t || n.gateVA == t) {
+                                stateGraphSelectedNode_ = ni;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (found) break;
+                    }
+                }
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor(2);
 }
 
 bool BinaryViewTab::resolveLiveStringToStaticVA(
@@ -517,6 +844,12 @@ void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
         }
 
         // Draw nodes
+        const BranchPathAssessment* activeBranch =
+            (branchDecisionSelected_ >= 0 &&
+             branchDecisionSelected_ < static_cast<int>(branchDecision_.paths.size()))
+            ? &branchDecision_.paths[static_cast<size_t>(branchDecisionSelected_)]
+            : nullptr;
+
         for (int i = 0; i < static_cast<int>(stateGraph_.nodes.size()); ++i) {
             const auto& n = stateGraph_.nodes[static_cast<size_t>(i)];
             const ImVec2 p0 = toScreen(n.x, n.y);
@@ -524,22 +857,38 @@ void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
             const ImVec4 acc = nodeAccentColor(n.kind);
             const bool selected = (i == stateGraphSelectedNode_);
             const bool hovered = (i == hoveredNode);
+            const bool onActiveBranch = activeBranch != nullptr && (
+                (activeBranch->gateVA != 0 && (n.address == activeBranch->gateVA || n.gateVA == activeBranch->gateVA)) ||
+                (activeBranch->refCodeVA != 0 && n.address == activeBranch->refCodeVA) ||
+                (activeBranch->stringVA != 0 && n.address == activeBranch->stringVA) ||
+                (activeBranch->testedStateVarVA != 0 && n.address == activeBranch->testedStateVarVA) ||
+                (activeBranch->upstreamInitFnVA != 0 && (n.address == activeBranch->upstreamInitFnVA || n.functionVA == activeBranch->upstreamInitFnVA)) ||
+                (activeBranch->upstreamGateVA != 0 && (n.address == activeBranch->upstreamGateVA || n.gateVA == activeBranch->upstreamGateVA)));
 
             ImVec4 bg = theme::col::chrome();
-            if (selected) {
-                bg.x = (std::min)(1.0f, bg.x + 0.06f);
-                bg.y = (std::min)(1.0f, bg.y + 0.06f);
-                bg.z = (std::min)(1.0f, bg.z + 0.08f);
+            if (selected || onActiveBranch) {
+                bg.x = (std::min)(1.0f, bg.x + (selected ? 0.06f : 0.03f));
+                bg.y = (std::min)(1.0f, bg.y + (selected ? 0.06f : 0.03f));
+                bg.z = (std::min)(1.0f, bg.z + (selected ? 0.08f : 0.04f));
             }
             const float rad = 5.0f * stateGraphZoom_;
             dl->AddRectFilled(p0, p1, ImGui::GetColorU32(bg), rad);
             // Top accent header bar
             const float hdrH = 20.0f * stateGraphZoom_;
             ImVec4 hdrCol = acc;
-            hdrCol.w = selected ? 0.34f : 0.22f;
+            hdrCol.w = selected ? 0.34f : (onActiveBranch ? 0.28f : 0.22f);
             dl->AddRectFilled(p0, ImVec2(p1.x, p0.y + hdrH), ImGui::GetColorU32(hdrCol), rad, ImDrawFlags_RoundCornersTop);
-            dl->AddRect(p0, p1, ImGui::GetColorU32(selected || hovered ? acc : theme::col::paneLine()),
-                        rad, 0, selected ? 2.2f : (hovered ? 1.7f : 1.1f));
+            ImVec4 borderCol = selected || hovered ? acc : theme::col::paneLine();
+            float borderThick = selected ? 2.2f : (hovered ? 1.7f : 1.1f);
+            if (onActiveBranch && !selected) {
+                borderCol = (activeBranch->verdict == BranchPathVerdict::AvoidNullDerefOrCrash)
+                    ? theme::col::bad()
+                    : (activeBranch->verdict == BranchPathVerdict::RecommendedUpstreamInit
+                        ? theme::col::good()
+                        : theme::col::accent());
+                borderThick = 2.0f;
+            }
+            dl->AddRect(p0, p1, ImGui::GetColorU32(borderCol), rad, 0, borderThick);
 
             const float pad = 7.0f * stateGraphZoom_;
             if (stateGraphZoom_ >= 0.52f) {
@@ -551,6 +900,12 @@ void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
                     const float tw = ImGui::CalcTextSize(tag).x;
                     dl->AddText(ImVec2(p1.x - tw - pad, p0.y + 3.0f * stateGraphZoom_),
                                 ImGui::GetColorU32(theme::col::good()), tag);
+                } else if (onActiveBranch) {
+                    char bTag[20];
+                    std::snprintf(bTag, sizeof(bTag), "PATH #%u", activeBranch->pathIndex);
+                    const float tw = ImGui::CalcTextSize(bTag).x;
+                    dl->AddText(ImVec2(p1.x - tw - pad, p0.y + 3.0f * stateGraphZoom_),
+                                ImGui::GetColorU32(borderCol), bTag);
                 }
                 dl->AddText(ImVec2(p0.x + pad, p0.y + hdrH + 5.0f * stateGraphZoom_),
                             ImGui::GetColorU32(ImGuiCol_Text), n.label.c_str());
@@ -2204,7 +2559,8 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                 }
             }
 
-            // Interactive Startup State Dependency Graph (auto-discovers uninitialized strings)
+            // Multi-Branch Path Decision Advisor + Interactive Startup State Dependency Graph
+            renderBranchDecisionAdvisor(ctx);
             renderStartupStateGraphCanvas(ctx);
 
             auto renderTraceCard = [&](const StartupDependencyTrace& tr, const char* cardId) {

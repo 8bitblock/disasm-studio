@@ -1268,6 +1268,12 @@ private:
     bool stateGraphAutoBuilt_ = false;
     bool stateGraphExpanded_ = true;
 
+    // Multi-Branch Path Decision Advisor (case-variant grouping + when/which branch to patch)
+    MultiBranchPathReport branchDecision_;
+    DocumentResultIdentity branchDecisionOwner_;
+    uint64_t branchDecisionImageRev_ = ~0ull;
+    int branchDecisionSelected_ = -1;
+
     // Dedicated Multi-Stage Gate & Prerequisite Patch Planner state
     int prereqSubTab_ = 0;
     bool crackmeHintsExpanded_ = false;
@@ -1295,6 +1301,8 @@ private:
 
     const StartupRequirementsReport& ensureStartupRequirements(AppContext& ctx);
     void rebuildStartupStateGraph(AppContext& ctx, uint64_t seedVA = 0, const std::string& seedLabel = {});
+    void rebuildBranchDecision(AppContext& ctx, uint64_t seedVA = 0, const std::string& seedLabel = {});
+    void renderBranchDecisionAdvisor(AppContext& ctx);
     void renderStartupStateGraphCanvas(AppContext& ctx);
     bool resolveLiveStringToStaticVA(AppContext& ctx, uint64_t liveVA, const std::string& text,
                                      uint64_t& staticVAOut, std::string& matchDetailOut) const;

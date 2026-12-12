@@ -535,6 +535,98 @@ StartupStateDependencyGraph BuildStartupStateDependencyGraph(
     std::string_view seedLabelHint = {},
     size_t maxAutoStrings = 12);
 
+enum class BranchPathVerdict : uint8_t {
+    RecommendedUpstreamInit = 0, // Best: upstream initializer gate exists — patching it initializes state so all branches pass cleanly
+    SafeDirectBypass,            // Direct branch bypass is clean (no null-deref or critical lock side effects detected)
+    ObserveAtRuntime,            // Multiple plausible paths / no static initializer proof — verify which branch hits live
+    CautionSideEffects,          // Branch shares function with stateful writes or sync/lock side effects
+    AvoidNullDerefOrCrash,       // Success fallthrough dereferences the tested pointer/register — direct bypass risks crash
+    AlreadyPatched,              // Gate bytes already modified vs pristine bytes
+};
+
+inline const char* BranchPathVerdictName(BranchPathVerdict verdict) noexcept {
+    switch (verdict) {
+    case BranchPathVerdict::RecommendedUpstreamInit: return "PATCH UPSTREAM INIT";
+    case BranchPathVerdict::SafeDirectBypass:        return "SAFE DIRECT PATCH";
+    case BranchPathVerdict::ObserveAtRuntime:        return "VERIFY LIVE";
+    case BranchPathVerdict::CautionSideEffects:      return "CAUTION: SIDE EFFECTS";
+    case BranchPathVerdict::AvoidNullDerefOrCrash:   return "AVOID: CRASH RISK";
+    case BranchPathVerdict::AlreadyPatched:          return "ALREADY PATCHED";
+    }
+    return "INSPECT";
+}
+
+struct BranchPathAssessment {
+    uint32_t pathIndex = 0;                 // 1-based rank after decision sorting
+    uint64_t stringVA = 0;
+    std::string stringText;                 // Exact case-preserved string text
+    uint64_t refCodeVA = 0;                 // Code VA referencing the string
+    uint64_t gateVA = 0;                    // Controlling conditional branch (Jcc) VA
+    uint32_t gateSize = 0;
+    bool gateJumpsToError = false;          // true = taken branch goes to error string; false = fallthrough goes to error
+    std::string gateInsn;                   // e.g. "je 0x14000118F"
+    std::string conditionInsn;              // e.g. "cmp byte [0x140002340], 0" or "test rax, rax"
+    uint64_t functionVA = 0;
+    std::string functionName;
+    int callerHops = 0;
+    std::vector<std::string> callerNames;   // Callers that enter this function
+    std::vector<uint64_t> callerVAs;
+
+    // Static evidence
+    uint64_t testedStateVarVA = 0;          // Global state variable VA tested right before gateVA (if any)
+    bool testsNullPointer = false;          // true if `test reg, reg` / `cmp reg, 0` precedes gate
+    bool successPathDerefsTestedReg = false;// true if non-error path immediately derefs that register -> crash risk
+    bool hasStatefulSideEffects = false;
+    bool alreadyPatched = false;
+
+    // Upstream initializer link
+    bool hasUpstreamInit = false;
+    uint64_t upstreamInitFnVA = 0;
+    std::string upstreamInitFnName;
+    uint64_t upstreamGateVA = 0;
+    uint32_t upstreamGateSize = 0;
+    bool upstreamGateJumpsToAccept = false;
+    std::string upstreamGateInsn;
+    bool hasActivePatchConflict = false;
+    uint64_t conflictPatchVA = 0;
+
+    // Decision & verified patch proposal
+    BranchPathVerdict verdict = BranchPathVerdict::ObserveAtRuntime;
+    int priorityScore = 0;
+    std::string whenItTriggers;             // Plain-English explanation of when this branch fires
+    std::string whyVerdict;                 // Plain-English rationale for patching / avoiding / observing
+    uint64_t recommendedPatchVA = 0;        // Upstream gate VA if available, else direct gateVA (0 if avoid)
+    std::string recommendedPatchSummary;
+    std::vector<uint8_t> recommendedOrigBytes;
+    std::vector<uint8_t> recommendedPatchedBytes;
+};
+
+struct MultiBranchPathReport {
+    bool valid = false;
+    std::string queryLabel;
+    std::string decisionSummary;
+    std::vector<StartupStringRef> matchedStrings; // All case-variant / matching strings grouped together
+    std::vector<BranchPathAssessment> paths;
+    int bestPathIndex = -1;
+    size_t upstreamInitCount = 0;
+    size_t safeDirectCount = 0;
+    size_t avoidCrashCount = 0;
+};
+
+// Inspect a string (automatically grouping case-insensitive variants such as
+// "platform manager not initialized" and "Platform Manager not initialized") and
+// analyze every separate branch/path that leads to it: when each branch triggers,
+// whether bypassing it risks a null-pointer crash, whether an upstream initializer
+// gate fixes all downstream branches cleanly, and which exact path should be patched.
+MultiBranchPathReport AnalyzeMultiBranchStringPaths(
+    const BinaryFile& binary,
+    IDisassembler* decoder,
+    std::span<const uint8_t> pristineBytes = {},
+    std::span<const StartupFunctionSpan> functions = {},
+    std::span<const StartupStringRef> strings = {},
+    uint64_t seedTargetVA = 0,
+    std::string_view seedTextHint = {});
+
 enum class CrackmePatchStepRole : uint8_t {
     RevertConflictingPatch = 0,
     PreserveLoginAndBypassGate,

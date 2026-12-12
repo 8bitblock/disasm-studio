@@ -1198,6 +1198,163 @@ static void testUnpackedRealProcessAttachPairing() {
         "C:\\Work\\CrackMe.static-unpacked.exe", "", ""));
 }
 
+static void testMultiBranchStringPathDecisionAdvisor() {
+    auto basePe = buildCrackmeLoginAndUsernameHashPe64();
+    std::memset(&basePe[0x400], 0xCC, 0x400);
+    std::memset(&basePe[0x800], 0x00, 0x400);
+
+    // bootstrap_app @ 0x140001040 (raw 0x440)
+    const uint8_t fnBootstrap[] = {
+        0x85, 0xC9,                         // test ecx, ecx
+        0x74, 0x05,                         // je +5 (skips call init_platform_manager)
+        0xE8, 0xB7, 0x00, 0x00, 0x00,       // call 0x140001100
+        0xC3                                // ret
+    };
+    std::memcpy(&basePe[0x440], fnBootstrap, sizeof(fnBootstrap));
+
+    // init_platform_manager @ 0x140001100 (raw 0x500)
+    const uint8_t fnInitMgr[] = {
+        0xC6, 0x05, 0x39, 0x12, 0x00, 0x00, 0x01, // mov byte ptr [0x140002340], 1
+        0xC3                                      // ret
+    };
+    std::memcpy(&basePe[0x500], fnInitMgr, sizeof(fnInitMgr));
+
+    // handle_platform_dual_branch @ 0x140001180 (raw 0x580):
+    //   Branch A (0x140001187): checks g_mgr_ready [0x140002340] -> upstream init exists!
+    //   Branch B (0x140001193): checks g_mgr_ptr [0x140002350] (test rax,rax; je err) and
+    //                           immediately derefs [rax+0x10] on fallthrough -> crash risk!
+    const uint8_t fnDualBranch[] = {
+        0x80, 0x3D, 0xB9, 0x11, 0x00, 0x00, 0x00, // 0x140001180: cmp byte ptr [0x140002340], 0
+        0x74, 0x17,                               // 0x140001187: je 0x1400011A0
+        0x48, 0x8B, 0x05, 0xC0, 0x11, 0x00, 0x00, // 0x140001189: mov rax, [0x140002350]
+        0x48, 0x85, 0xC0,                         // 0x140001190: test rax, rax
+        0x74, 0x0B,                               // 0x140001193: je 0x1400011A0
+        0x8B, 0x40, 0x10,                         // 0x140001195: mov eax, [rax+0x10] (null deref if bypassed!)
+        0xC3,                                     // 0x140001198: ret
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // padding to 0x1400011A0
+        0x48, 0x8D, 0x05, 0x99, 0x0F, 0x00, 0x00, // 0x1400011A0: lea rax, [0x140002140]
+        0x31, 0xC0,                               // 0x1400011A7: xor eax, eax
+        0xC3                                      // 0x1400011A9: ret
+    };
+    std::memcpy(&basePe[0x580], fnDualBranch, sizeof(fnDualBranch));
+
+    // legacy_platform_check @ 0x140001200 (raw 0x600): references lowercase sibling string @ 0x140002100
+    const uint8_t fnLegacy[] = {
+        0x85, 0xC9,                               // 0x140001200: test ecx, ecx
+        0x74, 0x06,                               // 0x140001202: je 0x14000120A
+        0xB8, 0x01, 0x00, 0x00, 0x00,             // 0x140001204: mov eax, 1
+        0xC3,                                     // 0x140001209: ret
+        0x48, 0x8D, 0x05, 0xEF, 0x0E, 0x00, 0x00, // 0x14000120A: lea rax, [0x140002100]
+        0x31, 0xC0,                               // 0x140001211: xor eax, eax
+        0xC3                                      // 0x140001213: ret
+    };
+    std::memcpy(&basePe[0x600], fnLegacy, sizeof(fnLegacy));
+
+    // ui_login_click @ 0x140001260 (raw 0x660): calls handle_platform_dual_branch
+    const uint8_t fnUiClick[] = {
+        0xE8, 0x1B, 0xFF, 0xFF, 0xFF,             // 0x140001260: call 0x140001180
+        0xC3                                      // 0x140001265: ret
+    };
+    std::memcpy(&basePe[0x660], fnUiClick, sizeof(fnUiClick));
+
+    const char* lowerMsg = "platform manager not initialized";
+    const char* titleMsg = "Platform Manager not initialized";
+    std::memcpy(&basePe[0x900], lowerMsg, std::strlen(lowerMsg) + 1);
+    std::memcpy(&basePe[0x940], titleMsg, std::strlen(titleMsg) + 1);
+
+    const auto tmpPath = std::filesystem::temp_directory_path() / "ds_multibranch_test.exe";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(basePe.data()), static_cast<std::streamsize>(basePe.size()));
+    }
+    BinaryFile bin;
+    CHECK(bin.load(tmpPath.string()));
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+
+    std::vector<StartupFunctionSpan> funcs = {
+        {0x140001040ULL, 0x10u, "bootstrap_app"},
+        {0x140001100ULL, 0x10u, "init_platform_manager"},
+        {0x140001180ULL, 0x30u, "handle_platform_dual_branch"},
+        {0x140001200ULL, 0x20u, "legacy_platform_check"},
+        {0x140001260ULL, 0x10u, "ui_login_click"},
+    };
+    std::vector<StartupStringRef> strs = {
+        {0x140002100ULL, "platform manager not initialized"},
+        {0x140002140ULL, "Platform Manager not initialized"},
+    };
+
+    // 1. FindGatesRoutingToString must discover BOTH branches inside handle_platform_dual_branch
+    //    while keeping routes[0] as the closest gate (0x140001193).
+    const auto dualRoutes = FindGatesRoutingToString(
+        bin, nullptr, 0x140002140ULL, funcs, {}, "Platform Manager not initialized");
+    CHECK(dualRoutes.size() >= 2u);
+    if (!dualRoutes.empty()) CHECK(dualRoutes[0].gateVA == 0x140001193ULL);
+    bool sawFlagBranch = false;
+    bool sawPtrBranch = false;
+    for (const auto& r : dualRoutes) {
+        if (r.gateVA == 0x140001187ULL) sawFlagBranch = true;
+        if (r.gateVA == 0x140001193ULL) sawPtrBranch = true;
+    }
+    CHECK(sawFlagBranch);
+    CHECK(sawPtrBranch);
+
+    // 2. BuildStartupStateDependencyGraph seeded with the Title-Case string must
+    //    automatically include its lowercase case-variant sibling string too.
+    const auto graph = BuildStartupStateDependencyGraph(
+        bin, nullptr, basePe, funcs, strs, 0x140002140ULL, "Platform Manager not initialized");
+    CHECK(graph.valid);
+    CHECK(graph.uninitStringCount == 2u);
+
+    // 3. AnalyzeMultiBranchStringPaths must group BOTH case-variant strings, find all 3 branches
+    //    (flag-checked branch, null-deref crash-risk branch, clean direct branch), rank the
+    //    upstream-initializer path #1, flag the null-deref branch AvoidNullDerefOrCrash, and
+    //    identify caller context ("ui_login_click").
+    const auto report = AnalyzeMultiBranchStringPaths(
+        bin, nullptr, basePe, funcs, strs, 0x140002140ULL, "Platform Manager not initialized");
+    CHECK(report.valid);
+    CHECK(report.matchedStrings.size() == 2u);
+    CHECK(report.paths.size() >= 3u);
+    CHECK(report.bestPathIndex == 0);
+    CHECK(report.upstreamInitCount >= 1u);
+    CHECK(report.avoidCrashCount >= 1u);
+
+    if (!report.paths.empty()) {
+        // Ranked #1 MUST be the upstream initializer recommendation (NOT the crash-risk branch!)
+        const auto& best = report.paths[0];
+        CHECK(best.verdict == BranchPathVerdict::RecommendedUpstreamInit);
+        CHECK(best.gateVA == 0x140001187ULL);
+        CHECK(best.testedStateVarVA == 0x140002340ULL);
+        CHECK(best.hasUpstreamInit);
+        CHECK(best.upstreamInitFnVA == 0x140001100ULL);
+        CHECK(best.upstreamGateVA == 0x140001042ULL);
+        CHECK(best.recommendedPatchVA == 0x140001042ULL);
+        CHECK(best.recommendedPatchedBytes == std::vector<uint8_t>({0x90, 0x90}));
+        CHECK(!best.callerNames.empty() && best.callerNames[0] == "ui_login_click");
+    }
+
+    bool verifiedCrashRisk = false;
+    bool verifiedCleanDirect = false;
+    for (const auto& p : report.paths) {
+        if (p.gateVA == 0x140001193ULL) {
+            CHECK(p.testsNullPointer);
+            CHECK(p.successPathDerefsTestedReg);
+            CHECK(p.verdict == BranchPathVerdict::AvoidNullDerefOrCrash);
+            CHECK(p.recommendedPatchVA == 0ULL);
+            verifiedCrashRisk = true;
+        }
+        if (p.gateVA == 0x140001202ULL) {
+            CHECK(p.stringVA == 0x140002100ULL);
+            CHECK(p.verdict == BranchPathVerdict::SafeDirectBypass);
+            CHECK(p.recommendedPatchVA == 0x140001202ULL);
+            CHECK(p.recommendedPatchedBytes == std::vector<uint8_t>({0x90, 0x90}));
+            verifiedCleanDirect = true;
+        }
+    }
+    CHECK(verifiedCrashRisk);
+    CHECK(verifiedCleanDirect);
+}
+
 int main() {
     testAntiTamperManifestAndChecksumRepair();
     testBackwardStateGateTracer();
@@ -1205,6 +1362,7 @@ int main() {
     testStartupStateDependencyGraph();
     testDspatchCheckpointImportPlan();
     testUnpackedRealProcessAttachPairing();
+    testMultiBranchStringPathDecisionAdvisor();
     testPersistentAnalysisCacheRoundTrip();
     testArtifactWriteResultAlignment();
     if (g_fail == 0) std::printf("patch_and_prereq_persistence_test: ALL PASS\n");
