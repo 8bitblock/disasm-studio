@@ -23499,6 +23499,16 @@ void BinaryViewTab::renderSidePanel(AppContext& ctx) {
                             traceStringOrFunctionInPrerequisites(
                                 ctx, hasStaticMapping ? mappedStaticVA : 0, s.text);
                         }
+                        if (ImGui::MenuItem("Steer Path: Avoid This String (Don't Hit)...")) {
+                            traceStringOrFunctionInPrerequisites(
+                                ctx, hasStaticMapping ? mappedStaticVA : 0, s.text,
+                                BranchSteeringGoal::AvoidTarget);
+                        }
+                        if (ImGui::MenuItem("Steer Path: Force Reach This String (Must Hit)...")) {
+                            traceStringOrFunctionInPrerequisites(
+                                ctx, hasStaticMapping ? mappedStaticVA : 0, s.text,
+                                BranchSteeringGoal::ReachTarget);
+                        }
                         if (ImGui::MenuItem("Open in Multi-Stage Gate Helper...")) {
                             openCrackmeLoginHashHelperWithHint(
                                 ctx, hasStaticMapping ? mappedStaticVA : 0, s.text);
@@ -27969,6 +27979,7 @@ void BinaryViewTab::render(AppContext& ctx) {
     } resetBorrowedSnapshot{ frameSnap_ };
     const DbgSnapshot& snap = *frameSnap_;
     pumpFilePatchRefresh(ctx);
+    pollPrereqAsyncResults(ctx);
     registerInspection_.observe(registerObservation(snap));
     if (registerInspection_.row() < 0) regEditFocus_ = false;
     const uint64_t navigationModuleSignature = snap.attached() ? debugModuleSignature(snap) : 0;

@@ -556,6 +556,15 @@ StartupStateDependencyGraph BuildStartupStateDependencyGraph(
     size_t maxAutoStrings = 12,
     std::span<const uint64_t> knownRefCodeVAs = {});
 
+enum class BranchSteeringGoal : uint8_t {
+    AvoidTarget = 0, // Steer execution AWAY from this string/area (e.g. avoid "wrong crack me input")
+    ReachTarget,     // Steer execution INTO this string/area (e.g. reach "Access Granted" or a stage)
+};
+
+inline const char* BranchSteeringGoalName(BranchSteeringGoal goal) noexcept {
+    return goal == BranchSteeringGoal::ReachTarget ? "Reach Area (Must Hit)" : "Avoid Area (Don't Hit)";
+}
+
 enum class BranchPathVerdict : uint8_t {
     RecommendedUpstreamInit = 0, // Best: upstream initializer gate exists — patching it initializes state so all branches pass cleanly
     SafeDirectBypass,            // Direct branch bypass is clean (no null-deref or critical lock side effects detected)
@@ -577,6 +586,29 @@ inline const char* BranchPathVerdictName(BranchPathVerdict verdict) noexcept {
     return "INSPECT";
 }
 
+inline const char* BranchPathGoalVerdictName(BranchSteeringGoal goal, BranchPathVerdict verdict) noexcept {
+    if (goal == BranchSteeringGoal::ReachTarget) {
+        switch (verdict) {
+        case BranchPathVerdict::RecommendedUpstreamInit: return "PATCH UPSTREAM INIT";
+        case BranchPathVerdict::SafeDirectBypass:        return "FORCE REACH PATH";
+        case BranchPathVerdict::ObserveAtRuntime:        return "VERIFY LIVE -> REACH";
+        case BranchPathVerdict::CautionSideEffects:      return "CAUTION: FORCE REACH";
+        case BranchPathVerdict::AvoidNullDerefOrCrash:   return "AVOID: CRASH RISK";
+        case BranchPathVerdict::AlreadyPatched:          return "ALREADY PATCHED";
+        }
+    } else {
+        switch (verdict) {
+        case BranchPathVerdict::RecommendedUpstreamInit: return "PATCH UPSTREAM INIT";
+        case BranchPathVerdict::SafeDirectBypass:        return "AVOID THIS PATH";
+        case BranchPathVerdict::ObserveAtRuntime:        return "VERIFY LIVE -> AVOID";
+        case BranchPathVerdict::CautionSideEffects:      return "CAUTION: SIDE EFFECTS";
+        case BranchPathVerdict::AvoidNullDerefOrCrash:   return "AVOID: CRASH RISK";
+        case BranchPathVerdict::AlreadyPatched:          return "ALREADY PATCHED";
+        }
+    }
+    return BranchPathVerdictName(verdict);
+}
+
 struct BranchPathAssessment {
     uint32_t pathIndex = 0;                 // 1-based rank after decision sorting
     uint64_t stringVA = 0;
@@ -584,7 +616,7 @@ struct BranchPathAssessment {
     uint64_t refCodeVA = 0;                 // Code VA referencing the string
     uint64_t gateVA = 0;                    // Controlling conditional branch (Jcc) VA
     uint32_t gateSize = 0;
-    bool gateJumpsToError = false;          // true = taken branch goes to error string; false = fallthrough goes to error
+    bool gateJumpsToError = false;          // true = taken branch goes to target string/area; false = fallthrough goes to target
     std::string gateInsn;                   // e.g. "je 0x14000118F"
     std::string conditionInsn;              // e.g. "cmp byte [0x140002340], 0" or "test rax, rax"
     uint64_t functionVA = 0;
@@ -624,6 +656,7 @@ struct BranchPathAssessment {
 
 struct MultiBranchPathReport {
     bool valid = false;
+    BranchSteeringGoal goal = BranchSteeringGoal::AvoidTarget;
     std::string queryLabel;
     std::string decisionSummary;
     std::vector<StartupStringRef> matchedStrings; // All case-variant / matching strings grouped together
@@ -634,11 +667,12 @@ struct MultiBranchPathReport {
     size_t avoidCrashCount = 0;
 };
 
-// Inspect a string (automatically grouping case-insensitive variants such as
+// Inspect a string or code area (automatically grouping case-insensitive variants such as
 // "platform manager not initialized" and "Platform Manager not initialized") and
 // analyze every separate branch/path that leads to it: when each branch triggers,
 // whether bypassing it risks a null-pointer crash, whether an upstream initializer
-// gate fixes all downstream branches cleanly, and which exact path should be patched.
+// gate fixes all downstream branches cleanly, and what exact patch either steers
+// execution AWAY from (`AvoidTarget`) or INTO (`ReachTarget`) that area.
 MultiBranchPathReport AnalyzeMultiBranchStringPaths(
     const BinaryFile& binary,
     IDisassembler* decoder,
@@ -647,7 +681,8 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
     std::span<const StartupStringRef> strings = {},
     uint64_t seedTargetVA = 0,
     std::string_view seedTextHint = {},
-    std::span<const uint64_t> knownRefCodeVAs = {});
+    std::span<const uint64_t> knownRefCodeVAs = {},
+    BranchSteeringGoal goal = BranchSteeringGoal::AvoidTarget);
 
 enum class CrackmePatchStepRole : uint8_t {
     RevertConflictingPatch = 0,

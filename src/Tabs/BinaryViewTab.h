@@ -107,6 +107,7 @@ public:
     // The default-invalid form is retained only as a fail-closed compatibility
     // seam while the App shell migrates to BinaryViewHostTab.
     explicit BinaryViewTab(DocumentId documentId = {}) : documentId_(documentId) {}
+    ~BinaryViewTab() override;
 
     const char* name() const override { return "Binary View"; }
     void render(AppContext& ctx) override;
@@ -1269,11 +1270,29 @@ private:
     bool stateGraphAutoBuilt_ = false;
     bool stateGraphExpanded_ = true;
 
-    // Multi-Branch Path Decision Advisor (case-variant grouping + when/which branch to patch)
+    // Multi-Branch Path Decision Advisor (case-variant grouping + Avoid/Reach steering)
     MultiBranchPathReport branchDecision_;
     DocumentResultIdentity branchDecisionOwner_;
     uint64_t branchDecisionImageRev_ = ~0ull;
     int branchDecisionSelected_ = -1;
+    BranchSteeringGoal branchSteeringGoal_ = BranchSteeringGoal::AvoidTarget;
+
+    // Non-blocking background worker for Stage & String Tracer, Prerequisites, and Multi-Stage Planner
+    struct PrereqAsyncService;
+    std::unique_ptr<PrereqAsyncService> prereqAsync_;
+    uint64_t prereqAsyncToken_ = 0;
+    bool prereqAsyncBusy_ = false;
+    std::string prereqAsyncStage_;
+    double prereqLastElapsedMs_ = 0.0;
+    DocumentResultIdentity prereqOverviewReqOwner_;
+    uint64_t prereqOverviewReqRev_ = ~0ull;
+    uint64_t prereqOverviewReqFnGen_ = ~0ull;
+    DocumentResultIdentity prereqCrackmeReqOwner_;
+    uint64_t prereqCrackmeReqRev_ = ~0ull;
+    DocumentResultIdentity prereqGraphReqOwner_;
+    uint64_t prereqGraphReqRev_ = ~0ull;
+    uint64_t prereqGraphReqSeedVA_ = 0;
+    BranchSteeringGoal prereqGraphReqGoal_ = BranchSteeringGoal::AvoidTarget;
 
     // Interactive Disassembly Precursor Branch Path Visualization & Live Path Mapping
     DisasmBranchOverlay disasmBranchOverlay_;
@@ -1310,6 +1329,11 @@ private:
     std::vector<std::string> decompPythonSplitLines_;
 
     const StartupRequirementsReport& ensureStartupRequirements(AppContext& ctx);
+    void pollPrereqAsyncResults(AppContext& ctx);
+    void schedulePrereqWork(AppContext& ctx, uint32_t jobMask, uint64_t seedVA = 0,
+                            const std::string& seedLabel = {},
+                            bool autoEnableOverlay = false, uint64_t autoSelectGateVA = 0);
+    void retirePrereqAsyncWork();
     void rebuildStartupStateGraph(AppContext& ctx, uint64_t seedVA = 0, const std::string& seedLabel = {});
     void rebuildBranchDecision(AppContext& ctx, uint64_t seedVA = 0, const std::string& seedLabel = {});
     void renderBranchDecisionAdvisor(AppContext& ctx);
@@ -1320,7 +1344,8 @@ private:
     void recordLiveObservedExecution(AppContext& ctx, const DbgSnapshot& snap);
     bool resolveLiveStringToStaticVA(AppContext& ctx, uint64_t liveVA, const std::string& text,
                                      uint64_t& staticVAOut, std::string& matchDetailOut) const;
-    void traceStringOrFunctionInPrerequisites(AppContext& ctx, uint64_t targetVA, const std::string& label);
+    void traceStringOrFunctionInPrerequisites(AppContext& ctx, uint64_t targetVA, const std::string& label,
+                                              BranchSteeringGoal goal = BranchSteeringGoal::AvoidTarget);
     void jumpToStringControllingGate(AppContext& ctx, uint64_t stringVA, const std::string& stringText, bool cycleNext = false);
     void openCrackmeLoginHashHelperWithHint(AppContext& ctx, uint64_t targetVA, const std::string& label);
     void refreshCrackmeLoginHashHelper(AppContext& ctx);

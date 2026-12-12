@@ -1,5 +1,6 @@
 #include "BinaryViewTab.h"
 #include "../Core/AddressSpan.h"
+#include "../Core/Disassembler.h"
 #include "../Core/StartupRequirements.h"
 #include "../Ui/Theme.h"
 #include "../Ui/Fonts.h"
@@ -8,22 +9,34 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 namespace ds {
 
 namespace {
 
-std::vector<uint8_t> reconstructPristineBytes(const BinaryFile& bin, const ProjectState& proj) {
-    // Avoid copying 80+ MB binary buffers on the UI thread when no patches exist:
-    // AnalyzeStartupRequirements treats an empty pristineBytes span as pristine.
-    if (bin.isMappedImage() || proj.patches.empty()) return {};
+constexpr uint32_t kPrereqJobOverview            = 1u << 0;
+constexpr uint32_t kPrereqJobCrackmeHelper       = 1u << 1;
+constexpr uint32_t kPrereqJobStateGraphAndBranch = 1u << 2;
+constexpr uint32_t kPrereqJobTargetTrace         = 1u << 3;
+
+std::vector<uint8_t> reconstructPristineBytesFromPatches(
+    const BinaryFile& bin,
+    const std::vector<PjPatch>& patches) {
+    // Avoid copying 80+ MB binary buffers when no patches exist:
+    // analyzers treat an empty pristineBytes span as pristine.
+    if (bin.isMappedImage() || patches.empty()) return {};
     std::vector<uint8_t> pristine = bin.bytes();
-    for (const auto& p : proj.patches) {
+    for (const auto& p : patches) {
         if (p.orig.empty()) continue;
         uint64_t off = 0;
         if (bin.vaToOffset(p.address, off) && off <= pristine.size() &&
@@ -34,6 +47,18 @@ std::vector<uint8_t> reconstructPristineBytes(const BinaryFile& bin, const Proje
     return pristine;
 }
 
+std::string formatBytesHexShort(std::span<const uint8_t> bytes) {
+    std::string out;
+    out.reserve(bytes.size() * 3);
+    char b[8];
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        if (i > 0) out.push_back(' ');
+        std::snprintf(b, sizeof(b), "%02X", static_cast<unsigned>(bytes[i]));
+        out += b;
+    }
+    return out;
+}
+
 const SwBreakpointInfo* findLiveBreakpoint(const DbgSnapshot& snap, uint64_t va) {
     const auto it = std::find_if(snap.breakpoints.begin(), snap.breakpoints.end(),
                                  [va](const SwBreakpointInfo& bp) { return bp.address == va; });
@@ -42,11 +67,485 @@ const SwBreakpointInfo* findLiveBreakpoint(const DbgSnapshot& snap, uint64_t va)
 
 } // namespace
 
+struct BinaryViewTab::PrereqAsyncService {
+    struct Request {
+        uint64_t token = 0;
+        uint32_t jobMask = 0;
+        DocumentResultIdentity owner;
+        uint64_t imageRevision = 0;
+        uint64_t functionsGen = 0;
+        std::shared_ptr<const BinaryFile> binarySnap;
+        DecoderConfig decoderConfig;
+        PackerReport packer;
+        std::vector<PjPatch> patches;
+        std::vector<StartupFunctionSpan> funcSpans;
+        std::vector<StartupFunctionSpan> overviewFuncSpans;
+        std::vector<StartupStringRef> strRefs;
+        std::vector<StartupStringRef> overviewStrRefs;
+        std::vector<uint64_t> seedKnownRefs;
+        uint64_t seedVA = 0;
+        std::string seedLabel;
+        std::string keywordQuery;
+        BranchSteeringGoal goal = BranchSteeringGoal::AvoidTarget;
+        CrackmeLoginHashHelperRequest crackmeReq;
+        bool autoEnableOverlay = false;
+        uint64_t autoSelectGateVA = 0;
+    };
+
+    struct Result {
+        uint64_t token = 0;
+        DocumentResultIdentity owner;
+        uint64_t imageRevision = 0;
+        uint64_t functionsGen = 0;
+        uint64_t seedVA = 0;
+        std::string seedLabel;
+        BranchSteeringGoal goal = BranchSteeringGoal::AvoidTarget;
+        bool hasOverview = false;
+        StartupRequirementsReport prereqReport;
+        bool hasCrackmeHelper = false;
+        CrackmeLoginHashHelperReport crackmeReport;
+        bool hasStateGraphAndBranch = false;
+        StartupStateDependencyGraph stateGraph;
+        MultiBranchPathReport branchDecision;
+        DisasmBranchOverlay disasmBranchOverlay;
+        std::vector<KeywordFunctionCandidate> keywordCandidates;
+        bool hasTargetTrace = false;
+        StartupDependencyTrace customTrace;
+        StagePrerequisiteDiagnosis stageDiag;
+        std::vector<StringGateRoute> stringGates;
+        bool autoEnableOverlay = false;
+        uint64_t autoSelectGateVA = 0;
+        double elapsedMs = 0.0;
+    };
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<uint64_t> latestToken{0};
+    bool stop = false;
+    bool hasPending = false;
+    Request pending;
+    bool hasCompleted = false;
+    Result completed;
+    std::thread worker;
+
+    PrereqAsyncService() {
+        worker = std::thread([this]() { runLoop(); });
+    }
+
+    ~PrereqAsyncService() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+            hasPending = false;
+            latestToken.fetch_add(1, std::memory_order_release);
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    uint64_t submit(Request req) {
+        const uint64_t tok = latestToken.fetch_add(1, std::memory_order_acq_rel) + 1;
+        req.token = tok;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pending = std::move(req);
+            hasPending = true;
+            hasCompleted = false;
+        }
+        cv.notify_one();
+        return tok;
+    }
+
+    void retire() {
+        latestToken.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lock(mutex);
+        hasPending = false;
+        hasCompleted = false;
+    }
+
+    bool takeCompleted(Result& out) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!hasCompleted) return false;
+        out = std::move(completed);
+        hasCompleted = false;
+        return true;
+    }
+
+    void runLoop() {
+        for (;;) {
+            Request job;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [this]() { return stop || hasPending; });
+                if (stop) return;
+                job = std::move(pending);
+                hasPending = false;
+            }
+            if (!job.binarySnap || !job.binarySnap->loaded()) continue;
+            if (latestToken.load(std::memory_order_acquire) != job.token) continue;
+
+            const auto t0 = std::chrono::steady_clock::now();
+            const BinaryFile& bin = *job.binarySnap;
+            std::unique_ptr<IDisassembler> disasm = MakeDisassembler(job.decoderConfig);
+            const std::vector<uint8_t> pristine = reconstructPristineBytesFromPatches(bin, job.patches);
+
+            // If Strings sidebar was in LIVE mode, harvest bounded static strings inside the worker
+            // thread so auto-discovery still works without ever scanning on the UI thread.
+            if (job.strRefs.empty() && ((job.jobMask & (kPrereqJobStateGraphAndBranch | kPrereqJobTargetTrace)) != 0)) {
+                for (const auto& sec : bin.sections()) {
+                    if (sec.executable) continue;
+                    uint64_t secVA = 0;
+                    if (!CheckedAddressAdd(bin.imageBase(), sec.virtualAddress, secVA)) continue;
+                    size_t avail = 0;
+                    const uint8_t* ptr = bin.ptrFromVA(secVA, avail);
+                    if (!ptr || avail < 8) continue;
+                    const size_t scanLen = (std::min)(avail, size_t{2u * 1024u * 1024u});
+                    size_t i = 0;
+                    while (i < scanLen && job.strRefs.size() < 4096) {
+                        if (ptr[i] >= 0x20u && ptr[i] <= 0x7Eu) {
+                            const size_t start = i;
+                            while (i < scanLen && ptr[i] >= 0x20u && ptr[i] <= 0x7Eu && (i - start) < 200)
+                                ++i;
+                            if (i - start >= 8 && (i >= scanLen || ptr[i] == 0)) {
+                                job.strRefs.push_back({ secVA + start, std::string(reinterpret_cast<const char*>(ptr + start), i - start) });
+                            }
+                        } else {
+                            ++i;
+                        }
+                    }
+                }
+            }
+
+            Result res;
+            res.token = job.token;
+            res.owner = job.owner;
+            res.imageRevision = job.imageRevision;
+            res.functionsGen = job.functionsGen;
+            res.seedVA = job.seedVA;
+            res.seedLabel = job.seedLabel;
+            res.goal = job.goal;
+            res.autoEnableOverlay = job.autoEnableOverlay;
+            res.autoSelectGateVA = job.autoSelectGateVA;
+
+            auto isSuperseded = [&]() -> bool {
+                return latestToken.load(std::memory_order_acquire) != job.token;
+            };
+
+            if ((job.jobMask & kPrereqJobOverview) != 0 && !isSuperseded()) {
+                res.prereqReport = AnalyzeStartupRequirements(
+                    bin, disasm.get(), job.packer, pristine, job.overviewFuncSpans, job.overviewStrRefs);
+                res.hasOverview = true;
+            }
+
+            if ((job.jobMask & kPrereqJobCrackmeHelper) != 0 && !isSuperseded()) {
+                res.crackmeReport = AnalyzeAndBuildCrackmeLoginHashPlan(
+                    bin, disasm.get(), pristine, job.funcSpans, job.overviewStrRefs, job.crackmeReq);
+                res.hasCrackmeHelper = true;
+            }
+
+            if ((job.jobMask & kPrereqJobTargetTrace) != 0 && job.seedVA != 0 && !isSuperseded()) {
+                res.customTrace = TracePrerequisiteStateDependency(
+                    bin, disasm.get(), job.seedVA, job.funcSpans, job.strRefs, job.seedLabel);
+                if (!isSuperseded()) {
+                    res.stageDiag = DiagnoseUnstartedFunctionPrerequisites(
+                        bin, disasm.get(), job.seedVA, pristine, job.funcSpans, job.strRefs, job.seedKnownRefs);
+                }
+                if (!isSuperseded()) {
+                    res.stringGates = FindGatesRoutingToString(
+                        bin, disasm.get(), job.seedVA, job.funcSpans, job.seedKnownRefs, job.seedLabel);
+                    res.hasTargetTrace = true;
+                }
+            }
+
+            if ((job.jobMask & kPrereqJobStateGraphAndBranch) != 0 && !isSuperseded()) {
+                res.stateGraph = BuildStartupStateDependencyGraph(
+                    bin, disasm.get(), pristine, job.funcSpans, job.strRefs,
+                    job.seedVA, job.seedLabel, 12, job.seedKnownRefs);
+                if (!isSuperseded()) {
+                    res.branchDecision = AnalyzeMultiBranchStringPaths(
+                        bin, disasm.get(), pristine, job.funcSpans, job.strRefs,
+                        job.seedVA, job.seedLabel, job.seedKnownRefs, job.goal);
+                    res.disasmBranchOverlay = BuildDisasmBranchOverlay(bin, res.branchDecision);
+                    res.keywordCandidates = FindKeywordRelatedFunctions(job.keywordQuery, job.funcSpans, 12);
+                    res.hasStateGraphAndBranch = true;
+                }
+            }
+
+            const auto t1 = std::chrono::steady_clock::now();
+            res.elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            if (!isSuperseded()) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (latestToken.load(std::memory_order_acquire) == job.token) {
+                    completed = std::move(res);
+                    hasCompleted = true;
+                }
+            }
+        }
+    }
+};
+
+BinaryViewTab::~BinaryViewTab() = default;
+
+void BinaryViewTab::retirePrereqAsyncWork() {
+    if (prereqAsync_) prereqAsync_->retire();
+    prereqAsyncBusy_ = false;
+    prereqAsyncStage_.clear();
+    prereqOverviewReqOwner_ = {};
+    prereqOverviewReqRev_ = ~0ull;
+    prereqCrackmeReqOwner_ = {};
+    prereqCrackmeReqRev_ = ~0ull;
+    prereqGraphReqOwner_ = {};
+    prereqGraphReqRev_ = ~0ull;
+}
+
+void BinaryViewTab::pollPrereqAsyncResults(AppContext& ctx) {
+    if (!prereqAsync_) return;
+    if (prereqAsyncBusy_) {
+        ctx.wantContinuousRedraw = true;
+    }
+    PrereqAsyncService::Result res;
+    if (!prereqAsync_->takeCompleted(res)) return;
+
+    if (res.token != prereqAsyncToken_) return;
+    prereqAsyncBusy_ = false;
+    prereqAsyncStage_.clear();
+    prereqLastElapsedMs_ = res.elapsedMs;
+
+    const BinaryFile& bin = ctx.staticBinary();
+    const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
+    if (!bin.loaded() ||
+        !SameDocumentResultImage(res.owner, curOwner) ||
+        res.imageRevision != bin.imageRevision()) {
+        return;
+    }
+
+    if (res.hasOverview) {
+        prereqReport_ = std::move(res.prereqReport);
+        prereqOwner_ = res.owner;
+        prereqFunctionsGen_ = res.functionsGen;
+        prereqImageRevision_ = res.imageRevision;
+        prereqValidationDirty_ = true;
+        prereqSmoke_ = {};
+    }
+
+    if (res.hasCrackmeHelper) {
+        crackmeHelperReport_ = std::move(res.crackmeReport);
+        crackmeHelperOwner_ = res.owner;
+        crackmeHelperImageRev_ = res.imageRevision;
+        crackmeHelperDirty_ = false;
+        crackmeStepSelected_.resize(crackmeHelperReport_.patchSteps.size(), 1);
+        for (size_t i = 0; i < crackmeHelperReport_.patchSteps.size(); ++i) {
+            crackmeStepSelected_[i] = crackmeHelperReport_.patchSteps[i].safeDefault ? 1 : 0;
+        }
+    }
+
+    if (res.hasTargetTrace) {
+        prereqCustomTrace_ = std::move(res.customTrace);
+        prereqStageDiag_ = std::move(res.stageDiag);
+        prereqStringGates_ = std::move(res.stringGates);
+        if (!prereqCustomTrace_.valid && !prereqStageDiag_.valid && prereqStringGates_.empty() &&
+            (!res.hasStateGraphAndBranch || !res.stateGraph.valid)) {
+            prereqPatchStatusOk_ = false;
+            prereqPatchStatus_ = "No global state flag check, stage starter, or controlling gate found for the supplied target.";
+        }
+    }
+
+    if (res.hasStateGraphAndBranch) {
+        stateGraph_ = std::move(res.stateGraph);
+        stateGraphOwner_ = res.owner;
+        stateGraphImageRev_ = res.imageRevision;
+        stateGraphSeedVA_ = res.seedVA;
+        stateGraphSeedLabel_ = res.seedLabel;
+        stateGraphSelectedNode_ = stateGraph_.nodes.empty() ? -1 : 0;
+        stateGraphNeedFit_ = true;
+        stateGraphAutoBuilt_ = true;
+
+        branchDecision_ = std::move(res.branchDecision);
+        branchDecisionOwner_ = res.owner;
+        branchDecisionImageRev_ = res.imageRevision;
+        branchDecisionSelected_ = branchDecision_.bestPathIndex >= 0
+            ? branchDecision_.bestPathIndex
+            : (branchDecision_.paths.empty() ? -1 : 0);
+
+        disasmBranchOverlay_ = std::move(res.disasmBranchOverlay);
+        disasmBranchOverlaySelected_ = disasmBranchOverlay_.valid
+            ? (branchDecisionSelected_ >= 0 && branchDecisionSelected_ < static_cast<int>(disasmBranchOverlay_.tracks.size())
+                ? branchDecisionSelected_ : 0)
+            : -1;
+        disasmBranchWaypointCursor_ = 0;
+        if (res.autoEnableOverlay && disasmBranchOverlay_.valid) {
+            disasmBranchOverlayEnabled_ = true;
+            if (res.autoSelectGateVA != 0) {
+                for (int ti = 0; ti < static_cast<int>(disasmBranchOverlay_.tracks.size()); ++ti) {
+                    if (disasmBranchOverlay_.tracks[static_cast<size_t>(ti)].gateVA == res.autoSelectGateVA) {
+                        disasmBranchOverlaySelected_ = ti;
+                        branchDecisionSelected_ = ti;
+                        break;
+                    }
+                }
+            }
+        }
+        prereqKeywordCandidates_ = std::move(res.keywordCandidates);
+    }
+}
+
+void BinaryViewTab::schedulePrereqWork(
+    AppContext& ctx,
+    uint32_t jobMask,
+    uint64_t seedVA,
+    const std::string& seedLabel,
+    bool autoEnableOverlay,
+    uint64_t autoSelectGateVA) {
+    const BinaryFile& bin = ctx.staticBinary();
+    if (!bin.loaded() || jobMask == 0) return;
+    if (!prereqAsync_) prereqAsync_ = std::make_unique<PrereqAsyncService>();
+
+    PrereqAsyncService::Request req;
+    req.jobMask = jobMask;
+    req.owner = ctx.staticResultIdentity();
+    req.imageRevision = bin.imageRevision();
+    req.functionsGen = functionsGen_;
+    req.binarySnap = bin.snapshot(); // O(1) copy-on-write snapshot; zero buffer copy on UI thread!
+    req.decoderConfig = ctx.staticDecoderConfig();
+    req.packer = ctx.staticRuntimeMetadata().packer;
+    req.patches = ctx.staticProject().patches;
+    req.seedVA = seedVA;
+    req.seedLabel = seedLabel;
+    req.goal = branchSteeringGoal_;
+    req.autoEnableOverlay = autoEnableOverlay;
+    req.autoSelectGateVA = autoSelectGateVA;
+    req.keywordQuery = !seedLabel.empty() ? seedLabel : std::string(prereqTraceTarget_);
+
+    // Capture lightweight function metadata on UI thread
+    req.funcSpans.reserve(functions_.size());
+    for (const auto& f : functions_) {
+        const std::string custom = annName(ctx, f.address);
+        req.funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
+    }
+
+    // Prioritize up to 256 high-signal functions when Overview is requested
+    if ((jobMask & kPrereqJobOverview) != 0) {
+        constexpr size_t kMaxPrerequisiteFunctions = 256;
+        const uint64_t entryVa = bin.hasEntryPoint() ? bin.entryPointVA() : 0;
+        auto scoreFunctionForPrereq = [&](const StartupFunctionSpan& f) -> int {
+            int score = 0;
+            if (entryVa && f.address == entryVa) score += 1000;
+            std::string ln = f.name;
+            for (char& ch : ln) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            const bool isCrt =
+                ln.rfind("__scrt", 0) == 0 || ln.rfind("__security", 0) == 0 ||
+                ln.rfind("_crt", 0) == 0 || ln.rfind("crt_", 0) == 0 ||
+                ln.rfind("___", 0) == 0 || ln.find("unwind") != std::string::npos;
+            if (!isCrt) score += 40;
+            if (ln.rfind("sub_", 0) != 0 && !ln.empty()) score += 80;
+            static const char* const kHighValueKeywords[] = {
+                "login", "auth", "hash", "user", "pass", "key", "licen", "serial",
+                "check", "verify", "valid", "init", "start", "stage", "page", "dialog",
+                "wndproc", "worker", "thread", "timer", "crypto", "crc", "unlock", "gate"
+            };
+            for (const char* kw : kHighValueKeywords) {
+                if (ln.find(kw) != std::string::npos) {
+                    score += 220;
+                    break;
+                }
+            }
+            if (f.size >= 24 && f.size <= 8192) score += 20;
+            return score;
+        };
+        std::vector<std::pair<int, size_t>> scored;
+        scored.reserve(req.funcSpans.size());
+        for (size_t i = 0; i < req.funcSpans.size(); ++i) {
+            scored.emplace_back(scoreFunctionForPrereq(req.funcSpans[i]), i);
+        }
+        if (scored.size() > kMaxPrerequisiteFunctions) {
+            std::partial_sort(scored.begin(), scored.begin() + kMaxPrerequisiteFunctions, scored.end(),
+                              [&](const auto& a, const auto& b) {
+                                  if (a.first != b.first) return a.first > b.first;
+                                  return req.funcSpans[a.second].address < req.funcSpans[b.second].address;
+                              });
+            scored.resize(kMaxPrerequisiteFunctions);
+        }
+        req.overviewFuncSpans.reserve(scored.size());
+        for (const auto& s : scored) req.overviewFuncSpans.push_back(req.funcSpans[s.second]);
+
+        prereqOverviewReqOwner_ = req.owner;
+        prereqOverviewReqRev_ = req.imageRevision;
+        prereqOverviewReqFnGen_ = req.functionsGen;
+    }
+
+    // Capture strings (cap to 16384 for tracer, 2048 for overview/helper)
+    const size_t strCap = (std::min)(strings_.size(), size_t{16384});
+    req.strRefs.reserve(strCap);
+    for (size_t i = 0; i < strCap; ++i) {
+        if (!stringsLive_) req.strRefs.push_back({ strings_[i].address, strings_[i].text });
+    }
+    if ((jobMask & (kPrereqJobOverview | kPrereqJobCrackmeHelper)) != 0) {
+        const size_t ovCap = (std::min)(req.strRefs.size(), size_t{2048});
+        req.overviewStrRefs.assign(req.strRefs.begin(), req.strRefs.begin() + static_cast<ptrdiff_t>(ovCap));
+    }
+
+    if ((jobMask & kPrereqJobCrackmeHelper) != 0) {
+        auto resolveHintTextToVA = [&](const char* text) -> uint64_t {
+            if (!text || text[0] == '\0') return 0;
+            const std::string q(text);
+            char* endPtr = nullptr;
+            const uint64_t parsed = std::strtoull(q.c_str(), &endPtr, 16);
+            if (endPtr && endPtr != q.c_str() && *endPtr == '\0' && parsed != 0) return parsed;
+            std::string lq = q;
+            for (char& ch : lq) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            for (const auto& f : req.funcSpans) {
+                std::string lf = f.name;
+                for (char& ch : lf) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (lf.find(lq) != std::string::npos) return f.address;
+            }
+            for (const auto& s : req.overviewStrRefs) {
+                std::string ls = s.text;
+                for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (ls.find(lq) != std::string::npos) return s.address;
+            }
+            return 0;
+        };
+        req.crackmeReq.loginHintVA = resolveHintTextToVA(crackmeLoginHint_);
+        req.crackmeReq.hashStageHintVA = resolveHintTextToVA(crackmeHashHint_);
+        req.crackmeReq.compareGateHintVA = resolveHintTextToVA(crackmeCompareHint_);
+        req.crackmeReq.passStringHint = crackmePassStrHint_;
+        req.crackmeReq.failStringHint = crackmeFailStrHint_;
+        prereqCrackmeReqOwner_ = req.owner;
+        prereqCrackmeReqRev_ = req.imageRevision;
+    }
+
+    if (seedVA != 0) {
+        if (const std::vector<uint64_t>* refs = xrefIndex_.sources(seedVA); refs && !refs->empty()) {
+            req.seedKnownRefs = *refs;
+        }
+    }
+    if ((jobMask & kPrereqJobStateGraphAndBranch) != 0) {
+        prereqGraphReqOwner_ = req.owner;
+        prereqGraphReqRev_ = req.imageRevision;
+        prereqGraphReqSeedVA_ = seedVA;
+        prereqGraphReqGoal_ = branchSteeringGoal_;
+        stateGraphSeedVA_ = seedVA;
+        stateGraphSeedLabel_ = seedLabel;
+    }
+
+    prereqAsyncStage_ =
+        (jobMask & kPrereqJobTargetTrace) ? "Tracing target & steering paths..."
+      : (jobMask & kPrereqJobStateGraphAndBranch) ? "Updating branch paths & state graph..."
+      : (jobMask & kPrereqJobCrackmeHelper) ? "Building multi-stage patch plan..."
+      : "Scanning startup prerequisites...";
+    prereqAsyncToken_ = prereqAsync_->submit(std::move(req));
+    prereqAsyncBusy_ = true;
+    ctx.wantContinuousRedraw = true;
+}
+
 const StartupRequirementsReport& BinaryViewTab::ensureStartupRequirements(AppContext& ctx) {
+    pollPrereqAsyncResults(ctx);
     const BinaryFile& bin = ctx.staticBinary();
     if (!bin.loaded()) {
         prereqReport_ = {};
         prereqOwner_ = {};
+        retirePrereqAsyncWork();
         return prereqReport_;
     }
     const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
@@ -55,81 +554,14 @@ const StartupRequirementsReport& BinaryViewTab::ensureStartupRequirements(AppCon
         prereqImageRevision_ == bin.imageRevision()) {
         return prereqReport_;
     }
-
-    // Prioritize up to 256 high-signal functions (entry point, login/hash/auth/init/UI-stage
-    // candidates, named functions, and non-CRT bodies) rather than truncating by raw address.
-    constexpr size_t kMaxPrerequisiteFunctions = 256;
-    const uint64_t entryVa = bin.hasEntryPoint() ? bin.entryPointVA() : 0;
-
-    auto scoreFunctionForPrereq = [&](const Func& f, const std::string& resolvedName) -> int {
-        int score = 0;
-        if (entryVa && f.address == entryVa) score += 1000;
-        std::string ln = resolvedName;
-        for (char& ch : ln) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        const bool isCrt =
-            ln.rfind("__scrt", 0) == 0 || ln.rfind("__security", 0) == 0 ||
-            ln.rfind("_crt", 0) == 0 || ln.rfind("crt_", 0) == 0 ||
-            ln.rfind("___", 0) == 0 || ln.find("unwind") != std::string::npos;
-        if (!isCrt) score += 40;
-        if (ln.rfind("sub_", 0) != 0 && !ln.empty()) score += 80;
-        static const char* const kHighValueKeywords[] = {
-            "login", "auth", "hash", "user", "pass", "key", "licen", "serial",
-            "check", "verify", "valid", "init", "start", "stage", "page", "dialog",
-            "wndproc", "worker", "thread", "timer", "crypto", "crc", "unlock", "gate"
-        };
-        for (const char* kw : kHighValueKeywords) {
-            if (ln.find(kw) != std::string::npos) {
-                score += 220;
-                break;
-            }
-        }
-        if (f.size >= 24 && f.size <= 8192) score += 20;
-        return score;
-    };
-
-    struct ScoredFunc {
-        size_t idx = 0;
-        int score = 0;
-        std::string name;
-    };
-    std::vector<ScoredFunc> scored;
-    scored.reserve(functions_.size());
-    for (size_t i = 0; i < functions_.size(); ++i) {
-        const auto& f = functions_[i];
-        const std::string custom = annName(ctx, f.address);
-        const std::string resolved = custom.empty() ? f.name : custom;
-        scored.push_back({ i, scoreFunctionForPrereq(f, resolved), resolved });
+    // Non-blocking: schedule overview analysis on background worker instead of stalling UI thread.
+    const bool alreadyRequested =
+        SameDocumentResultImage(prereqOverviewReqOwner_, curOwner) &&
+        prereqOverviewReqRev_ == bin.imageRevision() &&
+        prereqOverviewReqFnGen_ == functionsGen_;
+    if (!alreadyRequested) {
+        schedulePrereqWork(ctx, kPrereqJobOverview, stateGraphSeedVA_, stateGraphSeedLabel_);
     }
-    if (scored.size() > kMaxPrerequisiteFunctions) {
-        std::partial_sort(scored.begin(), scored.begin() + kMaxPrerequisiteFunctions, scored.end(),
-                          [&](const ScoredFunc& a, const ScoredFunc& b) {
-                              if (a.score != b.score) return a.score > b.score;
-                              return functions_[a.idx].address < functions_[b.idx].address;
-                          });
-        scored.resize(kMaxPrerequisiteFunctions);
-    }
-
-    std::vector<StartupFunctionSpan> funcSpans;
-    funcSpans.reserve(scored.size());
-    for (const auto& sf : scored) {
-        const auto& f = functions_[sf.idx];
-        funcSpans.push_back({ f.address, f.size, sf.name });
-    }
-    std::vector<StartupStringRef> strRefs;
-    strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
-    for (size_t i = 0; i < strings_.size() && i < 2048; ++i) {
-        strRefs.push_back({ strings_[i].address, strings_[i].text });
-    }
-
-    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
-    prereqReport_ = AnalyzeStartupRequirements(
-        bin, ctx.staticDisassembler(), ctx.staticRuntimeMetadata().packer,
-        pristine, funcSpans, strRefs);
-    prereqOwner_ = curOwner;
-    prereqFunctionsGen_ = functionsGen_;
-    prereqImageRevision_ = bin.imageRevision();
-    prereqValidationDirty_ = true;
-    prereqSmoke_ = {};
     return prereqReport_;
 }
 
@@ -148,84 +580,10 @@ void BinaryViewTab::rebuildStartupStateGraph(
         disasmBranchOverlay_ = {};
         disasmBranchOverlaySelected_ = -1;
         disasmBranchOverlayEnabled_ = false;
+        retirePrereqAsyncWork();
         return;
     }
-
-    std::vector<StartupFunctionSpan> funcSpans;
-    funcSpans.reserve(functions_.size());
-    for (const auto& f : functions_) {
-        const std::string custom = annName(ctx, f.address);
-        funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
-    }
-    std::vector<StartupStringRef> strRefs;
-    const size_t strCap = (std::min)(strings_.size(), size_t{16384});
-    strRefs.reserve(strCap);
-    for (size_t i = 0; i < strCap; ++i) {
-        if (!stringsLive_)
-            strRefs.push_back({ strings_[i].address, strings_[i].text });
-    }
-    // If Strings sidebar is currently showing LIVE strings, also harvest static strings
-    // from the loaded binary's data sections via bounded ASCII scan so auto-discovery still works.
-    if (strRefs.empty()) {
-        for (const auto& sec : bin.sections()) {
-            if (sec.executable) continue;
-            uint64_t secVA = 0;
-            if (!CheckedAddressAdd(bin.imageBase(), sec.virtualAddress, secVA)) continue;
-            size_t avail = 0;
-            const uint8_t* ptr = bin.ptrFromVA(secVA, avail);
-            if (!ptr || avail < 8) continue;
-            const size_t scanLen = (std::min)(avail, size_t{2u * 1024u * 1024u});
-            size_t i = 0;
-            while (i < scanLen && strRefs.size() < 4096) {
-                if (ptr[i] >= 0x20u && ptr[i] <= 0x7Eu) {
-                    const size_t start = i;
-                    while (i < scanLen && ptr[i] >= 0x20u && ptr[i] <= 0x7Eu && (i - start) < 200)
-                        ++i;
-                    if (i - start >= 8 && (i >= scanLen || ptr[i] == 0)) {
-                        strRefs.push_back({ secVA + start, std::string(reinterpret_cast<const char*>(ptr + start), i - start) });
-                    }
-                } else {
-                    ++i;
-                }
-            }
-        }
-    }
-
-    std::span<const uint64_t> seedKnownRefs;
-    if (seedVA != 0) {
-        if (const std::vector<uint64_t>* refs = xrefIndex_.sources(seedVA); refs && !refs->empty()) {
-            seedKnownRefs = *refs;
-        }
-    }
-
-    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
-    stateGraph_ = BuildStartupStateDependencyGraph(
-        bin, ctx.staticDisassembler(), pristine, funcSpans, strRefs, seedVA, seedLabel, 12, seedKnownRefs);
-    stateGraphOwner_ = ctx.staticResultIdentity();
-    stateGraphImageRev_ = bin.imageRevision();
-    stateGraphSeedVA_ = seedVA;
-    stateGraphSeedLabel_ = seedLabel;
-    stateGraphSelectedNode_ = stateGraph_.nodes.empty() ? -1 : 0;
-    stateGraphNeedFit_ = true;
-    stateGraphAutoBuilt_ = true;
-
-    branchDecision_ = AnalyzeMultiBranchStringPaths(
-        bin, ctx.staticDisassembler(), pristine, funcSpans, strRefs, seedVA, seedLabel, seedKnownRefs);
-    branchDecisionOwner_ = stateGraphOwner_;
-    branchDecisionImageRev_ = stateGraphImageRev_;
-    branchDecisionSelected_ = branchDecision_.bestPathIndex >= 0
-        ? branchDecision_.bestPathIndex
-        : (branchDecision_.paths.empty() ? -1 : 0);
-    disasmBranchOverlay_ = BuildDisasmBranchOverlay(bin, branchDecision_);
-    disasmBranchOverlaySelected_ = disasmBranchOverlay_.valid
-        ? (branchDecisionSelected_ >= 0 && branchDecisionSelected_ < static_cast<int>(disasmBranchOverlay_.tracks.size())
-            ? branchDecisionSelected_ : 0)
-        : -1;
-    disasmBranchWaypointCursor_ = 0;
-
-    std::string kwQuery = seedLabel;
-    if (kwQuery.empty() && prereqTraceTarget_[0] != '\0') kwQuery = prereqTraceTarget_;
-    prereqKeywordCandidates_ = FindKeywordRelatedFunctions(kwQuery, funcSpans, 12);
+    schedulePrereqWork(ctx, kPrereqJobStateGraphAndBranch, seedVA, seedLabel);
 }
 
 void BinaryViewTab::rebuildBranchDecision(
@@ -240,20 +598,28 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
     const float scale = theme::UiScale();
 
     const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
-    if (!stateGraphAutoBuilt_ ||
+    const bool needsBuild =
+        !stateGraphAutoBuilt_ ||
         !SameDocumentResultImage(branchDecisionOwner_, curOwner) ||
-        branchDecisionImageRev_ != bin.imageRevision()) {
-        rebuildStartupStateGraph(ctx, stateGraphSeedVA_, stateGraphSeedLabel_);
+        branchDecisionImageRev_ != bin.imageRevision() ||
+        branchDecision_.goal != branchSteeringGoal_;
+    if (needsBuild) {
+        const bool alreadyQueued =
+            prereqAsyncBusy_ &&
+            SameDocumentResultImage(prereqGraphReqOwner_, curOwner) &&
+            prereqGraphReqRev_ == bin.imageRevision() &&
+            prereqGraphReqSeedVA_ == stateGraphSeedVA_ &&
+            prereqGraphReqGoal_ == branchSteeringGoal_;
+        if (!alreadyQueued) {
+            schedulePrereqWork(ctx, kPrereqJobStateGraphAndBranch, stateGraphSeedVA_, stateGraphSeedLabel_);
+        }
     }
 
-    if (!branchDecision_.valid && branchDecision_.paths.empty()) {
-        return;
-    }
-
-    auto verdictColor = [](BranchPathVerdict v) -> ImVec4 {
+    auto verdictColor = [this](BranchPathVerdict v) -> ImVec4 {
         switch (v) {
         case BranchPathVerdict::RecommendedUpstreamInit: return theme::col::good();
-        case BranchPathVerdict::SafeDirectBypass:        return theme::col::accent();
+        case BranchPathVerdict::SafeDirectBypass:
+            return branchSteeringGoal_ == BranchSteeringGoal::ReachTarget ? theme::col::good() : theme::col::accent();
         case BranchPathVerdict::ObserveAtRuntime:        return theme::col::warn();
         case BranchPathVerdict::CautionSideEffects:      return theme::col::warn();
         case BranchPathVerdict::AvoidNullDerefOrCrash:   return theme::col::bad();
@@ -262,18 +628,114 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
         return theme::col::muted();
     };
 
+    auto applyPathPatch = [&](const BranchPathAssessment& targetPath) {
+        if (applyPatchBytes(ctx, PatchTarget{ImageVA{targetPath.recommendedPatchVA}},
+                            targetPath.recommendedPatchedBytes,
+                            static_cast<uint32_t>(targetPath.recommendedOrigBytes.size()),
+                            false)) {
+            prereqPatchStatusOk_ = true;
+            prereqPatchStatus_ = targetPath.recommendedPatchSummary.empty()
+                ? "Committed recommended steering patch."
+                : targetPath.recommendedPatchSummary;
+            prereqOwner_ = {};
+            prereqValidationDirty_ = true;
+            crackmeHelperDirty_ = true;
+            stateGraphAutoBuilt_ = false;
+            // Refresh ONLY Stage & String Tracer in the background (0 ms UI freeze!)
+            const uint32_t mask = kPrereqJobStateGraphAndBranch |
+                (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u);
+            schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
+        } else {
+            prereqPatchStatusOk_ = false;
+            prereqPatchStatus_ = "Failed to commit steering patch (bytes may have changed).";
+        }
+    };
+
     ImGui::Spacing();
-    const ImVec4 hdrCol = branchDecision_.upstreamInitCount > 0 ? theme::col::good()
+    const ImVec4 hdrCol = branchDecision_.goal == BranchSteeringGoal::ReachTarget ? theme::col::good()
+                        : branchDecision_.upstreamInitCount > 0 ? theme::col::good()
                         : branchDecision_.avoidCrashCount > 0 ? theme::col::warn()
                         : theme::col::accent();
-    ui::PaneHeading("Multi-Branch Path Decision Advisor",
-                    "Compares every branch & case-variant string to show when each triggers and which path is safest to patch",
+    ui::PaneHeading("Path Steering & Multi-Branch Decision Advisor",
+                    "Choose whether to AVOID an area (e.g. \"wrong crack me input\") or FORCE REACH an area, then apply the verified patch",
                     static_cast<int>(branchDecision_.paths.size()), &hdrCol);
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::chrome());
     ImGui::PushStyleColor(ImGuiCol_Border, hdrCol);
     if (ImGui::BeginChild("##branch_decision_card", ImVec2(0, 0),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+        // Steering Goal Selector Bar (Avoid Area vs Force Reach Area)
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Steering Goal:");
+        ImGui::SameLine();
+        const bool isAvoid = (branchSteeringGoal_ == BranchSteeringGoal::AvoidTarget);
+        if (ui::AccentButton("Avoid Area (Don't Hit)##goal_avoid",
+                             isAvoid ? theme::col::warn() : theme::col::muted(),
+                             "Recommend patches that steer execution AWAY from this string or function (e.g. never hit \"wrong crack me input\").",
+                             isAvoid)) {
+            if (!isAvoid) {
+                branchSteeringGoal_ = BranchSteeringGoal::AvoidTarget;
+                schedulePrereqWork(ctx, kPrereqJobStateGraphAndBranch, stateGraphSeedVA_, stateGraphSeedLabel_);
+            }
+        }
+        ImGui::SameLine(0, 6.0f * scale);
+        if (ui::AccentButton("Force Reach Area (Must Hit)##goal_reach",
+                             !isAvoid ? theme::col::good() : theme::col::muted(),
+                             "Recommend patches that steer execution INTO this string or function (e.g. always reach \"Access Granted\" or a target stage).",
+                             !isAvoid)) {
+            if (isAvoid) {
+                branchSteeringGoal_ = BranchSteeringGoal::ReachTarget;
+                schedulePrereqWork(ctx, kPrereqJobStateGraphAndBranch, stateGraphSeedVA_, stateGraphSeedLabel_);
+            }
+        }
+
+        // One-click top recommended patch button right in the advisor header bar
+        if (branchDecision_.bestPathIndex >= 0 &&
+            branchDecision_.bestPathIndex < static_cast<int>(branchDecision_.paths.size())) {
+            const auto& best = branchDecision_.paths[static_cast<size_t>(branchDecision_.bestPathIndex)];
+            const bool canApplyBest =
+                !bin.isMappedImage() &&
+                !best.alreadyPatched &&
+                best.verdict != BranchPathVerdict::AvoidNullDerefOrCrash &&
+                best.recommendedPatchVA != 0 &&
+                !best.recommendedPatchedBytes.empty() &&
+                best.recommendedOrigBytes.size() == best.recommendedPatchedBytes.size();
+            if (canApplyBest) {
+                ui::SameLineIfFits(250.0f * scale);
+                const char* quickLbl =
+                    branchDecision_.goal == BranchSteeringGoal::ReachTarget
+                        ? "Apply Recommended Reach Patch##bd_quick"
+                        : (best.verdict == BranchPathVerdict::RecommendedUpstreamInit
+                            ? "Apply Recommended Init Patch##bd_quick"
+                            : "Apply Recommended Avoid Patch##bd_quick");
+                if (ui::AccentButton(quickLbl, theme::col::good(),
+                                     best.recommendedPatchSummary.c_str(), true)) {
+                    applyPathPatch(best);
+                }
+            }
+        }
+
+        if (prereqAsyncBusy_) {
+            ui::SameLineIfFits(210.0f * scale);
+            ui::Badge(prereqAsyncStage_.empty() ? "ANALYZING..." : prereqAsyncStage_.c_str(), theme::col::accent());
+        } else if (prereqLastElapsedMs_ > 0.0) {
+            ui::SameLineIfFits(110.0f * scale);
+            ImGui::TextDisabled("(%.0f ms)", prereqLastElapsedMs_);
+        }
+
+        if (!branchDecision_.valid && branchDecision_.paths.empty()) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("%s", prereqAsyncBusy_
+                ? "Analyzing controlling branches in the background..."
+                : (branchDecision_.decisionSummary.empty()
+                    ? "Enter a string (e.g. \"wrong crack me input\") or function above and click Trace & Diagnose to steer paths."
+                    : branchDecision_.decisionSummary.c_str()));
+            ImGui::EndChild();
+            ImGui::PopStyleColor(2);
+            return;
+        }
+
+        ImGui::Spacing();
         ImGui::TextColored(hdrCol, "%s", branchDecision_.decisionSummary.c_str());
 
         // Case-variant sibling string strip (e.g. "platform manager not initialized" + "Platform Manager not initialized")
@@ -303,10 +765,10 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
         if (ui::BeginDataTable("##branch_decision_tbl", 5,
                 ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn("Branch", ImGuiTableColumnFlags_WidthFixed, 68.0f * scale);
-            ImGui::TableSetupColumn("Verdict", ImGuiTableColumnFlags_WidthFixed, 165.0f * scale);
+            ImGui::TableSetupColumn("Verdict", ImGuiTableColumnFlags_WidthFixed, 175.0f * scale);
             ImGui::TableSetupColumn("Live Proof", ImGuiTableColumnFlags_WidthFixed, 125.0f * scale);
             ImGui::TableSetupColumn("When It Triggers", ImGuiTableColumnFlags_WidthStretch, 1.55f);
-            ImGui::TableSetupColumn("Recommended Target", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+            ImGui::TableSetupColumn("Recommended Patch", ImGuiTableColumnFlags_WidthStretch, 1.15f);
             ImGui::TableHeadersRow();
 
             for (int pi = 0; pi < static_cast<int>(branchDecision_.paths.size()); ++pi) {
@@ -325,9 +787,9 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
                     branchDecisionSelected_ = pi;
                 }
 
-                // Col 1: Verdict badge
+                // Col 1: Goal-aware Verdict badge
                 ImGui::TableSetColumnIndex(1);
-                ui::Badge(BranchPathVerdictName(p.verdict), verdictColor(p.verdict));
+                ui::Badge(BranchPathGoalVerdictName(branchDecision_.goal, p.verdict), verdictColor(p.verdict));
 
                 // Col 2: Live debugger observation status (strictly distinct from static heuristic!)
                 ImGui::TableSetColumnIndex(2);
@@ -385,7 +847,7 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
                     ImGui::TextDisabled("Called by: %s", callers.c_str());
                 }
 
-                // Col 4: Recommended target
+                // Col 4: Recommended target & patch action
                 ImGui::TableSetColumnIndex(4);
                 if (p.verdict == BranchPathVerdict::RecommendedUpstreamInit && p.upstreamGateVA != 0) {
                     ui::PushMono();
@@ -399,11 +861,18 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
                 } else if (p.alreadyPatched) {
                     ImGui::TextDisabled("Already patched");
                 } else if (p.recommendedPatchVA != 0) {
+                    const bool wantJump = (branchDecision_.goal == BranchSteeringGoal::ReachTarget)
+                        ? p.gateJumpsToError
+                        : !p.gateJumpsToError;
                     ui::PushMono();
-                    ImGui::TextColored(theme::col::accent(), "Gate 0x%llX",
+                    ImGui::TextColored(verdictColor(p.verdict), "Gate 0x%llX",
                                        static_cast<unsigned long long>(p.recommendedPatchVA));
                     ui::PopMono();
-                    ImGui::TextDisabled("%s", p.gateJumpsToError ? "Skip error jump" : "Jump over error");
+                    if (branchDecision_.goal == BranchSteeringGoal::ReachTarget) {
+                        ImGui::TextDisabled("%s", wantJump ? "Force JMP into target" : "NOP skip -> fall into target");
+                    } else {
+                        ImGui::TextDisabled("%s", wantJump ? "Force JMP past target" : "NOP jump to target");
+                    }
                 } else {
                     ImGui::TextDisabled("Set BP to verify live");
                 }
@@ -421,7 +890,7 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
             ImGui::Separator();
             ImGui::Spacing();
 
-            ui::Badge(BranchPathVerdictName(sel.verdict), verdictColor(sel.verdict));
+            ui::Badge(BranchPathGoalVerdictName(branchDecision_.goal, sel.verdict), verdictColor(sel.verdict));
             ImGui::SameLine();
             ui::PushMono();
             ImGui::Text("Branch #%u: %s @ 0x%llX", sel.pathIndex, sel.functionName.c_str(),
@@ -441,6 +910,17 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
             ImGui::SameLine();
             ImGui::TextWrapped("%s", sel.whyVerdict.c_str());
 
+            if (!sel.recommendedOrigBytes.empty() && !sel.recommendedPatchedBytes.empty() &&
+                sel.recommendedPatchVA != 0 && sel.verdict != BranchPathVerdict::AvoidNullDerefOrCrash) {
+                const std::string origHex = formatBytesHexShort(sel.recommendedOrigBytes);
+                const std::string patchHex = formatBytesHexShort(sel.recommendedPatchedBytes);
+                ui::PushMono();
+                ImGui::TextColored(theme::col::good(), "Patch @ 0x%llX:  %s  ->  %s",
+                                   static_cast<unsigned long long>(sel.recommendedPatchVA),
+                                   origHex.c_str(), patchHex.c_str());
+                ui::PopMono();
+            }
+
             if (sel.hasUpstreamInit && sel.upstreamInitFnVA != 0) {
                 ImGui::TextColored(theme::col::good(), "Upstream Initializer: %s @ 0x%llX%s",
                                    sel.upstreamInitFnName.c_str(),
@@ -450,7 +930,7 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
 
             if (sel.verdict == BranchPathVerdict::AvoidNullDerefOrCrash) {
                 ImGui::TextColored(theme::col::bad(),
-                    "Crash Warning: The success path immediately dereferences the tested pointer. Patch the upstream initializer or verify live with a breakpoint instead of NOPing this branch.");
+                    "Crash Warning: The path skipping this target immediately dereferences the tested pointer. Patch the upstream initializer or verify live with a breakpoint instead of NOPing this branch.");
             }
 
             ImGui::Spacing();
@@ -463,30 +943,18 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
                 sel.recommendedOrigBytes.size() == sel.recommendedPatchedBytes.size();
 
             if (canApplyRecommended) {
-                const char* patchBtnLbl = sel.verdict == BranchPathVerdict::RecommendedUpstreamInit
-                    ? "Apply Upstream Init Patch##bd_apply"
-                    : "Apply Safe Branch Patch##bd_apply";
+                const char* patchBtnLbl =
+                    branchDecision_.goal == BranchSteeringGoal::ReachTarget
+                        ? "Apply Force-Reach Patch##bd_apply"
+                        : (sel.verdict == BranchPathVerdict::RecommendedUpstreamInit
+                            ? "Apply Upstream Init Patch##bd_apply"
+                            : "Apply Avoid Patch (Don't Hit)##bd_apply");
                 if (ui::AccentButton(patchBtnLbl, verdictColor(sel.verdict),
                                      sel.recommendedPatchSummary.empty()
                                          ? "Stage the verified byte patch for this branch."
                                          : sel.recommendedPatchSummary.c_str(),
                                      true)) {
-                    if (applyPatchBytes(ctx, PatchTarget{ImageVA{sel.recommendedPatchVA}},
-                                        sel.recommendedPatchedBytes,
-                                        static_cast<uint32_t>(sel.recommendedOrigBytes.size()),
-                                        false)) {
-                        prereqPatchStatusOk_ = true;
-                        prereqPatchStatus_ = sel.recommendedPatchSummary.empty()
-                            ? "Committed recommended branch patch."
-                            : sel.recommendedPatchSummary;
-                        prereqOwner_ = {};
-                        prereqValidationDirty_ = true;
-                        crackmeHelperDirty_ = true;
-                        stateGraphAutoBuilt_ = false;
-                    } else {
-                        prereqPatchStatusOk_ = false;
-                        prereqPatchStatus_ = "Failed to commit branch patch (bytes may have changed).";
-                    }
+                    applyPathPatch(sel);
                 }
                 ImGui::SameLine();
             }
@@ -661,12 +1129,20 @@ void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
     const BinaryFile& bin = ctx.staticBinary();
     const float scale = theme::UiScale();
 
-    // Auto-build once per image revision when entering Stage & String Tracer
+    // Auto-build once per image revision in background (deduplicated; never blocks UI thread)
     const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
     if (!stateGraphAutoBuilt_ ||
         !SameDocumentResultImage(stateGraphOwner_, curOwner) ||
         stateGraphImageRev_ != bin.imageRevision()) {
-        rebuildStartupStateGraph(ctx, stateGraphSeedVA_, stateGraphSeedLabel_);
+        const bool alreadyQueued =
+            prereqAsyncBusy_ &&
+            SameDocumentResultImage(prereqGraphReqOwner_, curOwner) &&
+            prereqGraphReqRev_ == bin.imageRevision() &&
+            prereqGraphReqSeedVA_ == stateGraphSeedVA_ &&
+            prereqGraphReqGoal_ == branchSteeringGoal_;
+        if (!alreadyQueued) {
+            schedulePrereqWork(ctx, kPrereqJobStateGraphAndBranch, stateGraphSeedVA_, stateGraphSeedLabel_);
+        }
     }
 
     ImGui::Spacing();
@@ -1082,6 +1558,9 @@ void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
                             prereqValidationDirty_ = true;
                             crackmeHelperDirty_ = true;
                             stateGraphAutoBuilt_ = false;
+                            const uint32_t mask = kPrereqJobStateGraphAndBranch |
+                                (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u);
+                            schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
                         } else {
                             prereqPatchStatusOk_ = false;
                             prereqPatchStatus_ = "Failed to commit prerequisite gate patch.";
@@ -1098,10 +1577,12 @@ void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
 void BinaryViewTab::traceStringOrFunctionInPrerequisites(
     AppContext& ctx,
     uint64_t targetVA,
-    const std::string& label) {
+    const std::string& label,
+    BranchSteeringGoal goal) {
     const BinaryFile& bin = ctx.staticBinary();
-    if (!bin.loaded() || targetVA == 0) return;
+    if (!bin.loaded() || (targetVA == 0 && label.empty())) return;
 
+    branchSteeringGoal_ = goal;
     if (!label.empty()) {
         std::snprintf(prereqTraceTarget_, sizeof(prereqTraceTarget_), "%s", label.c_str());
     } else {
@@ -1109,34 +1590,8 @@ void BinaryViewTab::traceStringOrFunctionInPrerequisites(
                       static_cast<unsigned long long>(targetVA));
     }
 
-    std::vector<StartupFunctionSpan> funcSpans;
-    funcSpans.reserve(functions_.size());
-    for (const auto& f : functions_) {
-        const std::string custom = annName(ctx, f.address);
-        funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
-    }
-    std::vector<StartupStringRef> strRefs;
-    const size_t strCap = (std::min)(strings_.size(), size_t{16384});
-    strRefs.reserve(strCap);
-    for (size_t i = 0; i < strCap; ++i) {
-        if (!stringsLive_)
-            strRefs.push_back({ strings_[i].address, strings_[i].text });
-    }
-
-    std::span<const uint64_t> knownRefs;
-    if (const std::vector<uint64_t>* refs = xrefIndex_.sources(targetVA); refs && !refs->empty()) {
-        knownRefs = *refs;
-    }
-
-    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
-    prereqCustomTrace_ = TracePrerequisiteStateDependency(
-        bin, ctx.staticDisassembler(), targetVA, funcSpans, strRefs, label);
-    prereqStageDiag_ = DiagnoseUnstartedFunctionPrerequisites(
-        bin, ctx.staticDisassembler(), targetVA, pristine, funcSpans, strRefs, knownRefs);
-    prereqStringGates_ = FindGatesRoutingToString(
-        bin, ctx.staticDisassembler(), targetVA, funcSpans, knownRefs, label);
-
-    rebuildStartupStateGraph(ctx, targetVA, label);
+    const uint32_t mask = kPrereqJobStateGraphAndBranch | (targetVA != 0 ? kPrereqJobTargetTrace : 0u);
+    schedulePrereqWork(ctx, mask, targetVA, label);
 
     prereqSubTab_ = 2;
     prerequisitesOpen_ = true;
@@ -1175,23 +1630,20 @@ void BinaryViewTab::jumpToStringControllingGate(
     }
 
     if (!stringGateNavRoutes_.empty()) {
-        // Also populate the multi-branch precursor overlay for this string so
-        // separate precursor paths leading into it light up immediately in disassembly.
+        const auto& rt = stringGateNavRoutes_[stringGateNavIndex_ % stringGateNavRoutes_.size()];
+        // Build the multi-branch precursor overlay asynchronously so Go-to-Gate jumps instantaneously!
         if (!sameTarget || !disasmBranchOverlay_.valid) {
-            rebuildStartupStateGraph(ctx, stringVA, stringText);
-        }
-        if (disasmBranchOverlay_.valid) {
+            schedulePrereqWork(ctx, kPrereqJobStateGraphAndBranch, stringVA, stringText, true, rt.gateVA);
+        } else if (disasmBranchOverlay_.valid) {
             disasmBranchOverlayEnabled_ = true;
-            const auto& rtTmp = stringGateNavRoutes_[stringGateNavIndex_ % stringGateNavRoutes_.size()];
             for (int ti = 0; ti < static_cast<int>(disasmBranchOverlay_.tracks.size()); ++ti) {
-                if (disasmBranchOverlay_.tracks[static_cast<size_t>(ti)].gateVA == rtTmp.gateVA) {
+                if (disasmBranchOverlay_.tracks[static_cast<size_t>(ti)].gateVA == rt.gateVA) {
                     disasmBranchOverlaySelected_ = ti;
                     branchDecisionSelected_ = ti;
                     break;
                 }
             }
         }
-        const auto& rt = stringGateNavRoutes_[stringGateNavIndex_ % stringGateNavRoutes_.size()];
         prerequisitesOpen_ = false;
         behaviorGuideOpen_ = false;
         mainView_ = 0;
@@ -1327,60 +1779,11 @@ void BinaryViewTab::refreshCrackmeLoginHashHelper(AppContext& ctx) {
         crackmeHelperDirty_ = false;
         return;
     }
-
-    std::vector<StartupFunctionSpan> funcSpans;
-    funcSpans.reserve(functions_.size());
-    for (const auto& f : functions_) {
-        const std::string custom = annName(ctx, f.address);
-        funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
-    }
-    std::vector<StartupStringRef> strRefs;
-    strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
-    for (size_t i = 0; i < strings_.size() && i < 2048; ++i) {
-        strRefs.push_back({ strings_[i].address, strings_[i].text });
-    }
-
-    auto resolveHintTextToVA = [&](const char* text) -> uint64_t {
-        if (!text || text[0] == '\0') return 0;
-        const std::string q(text);
-        char* endPtr = nullptr;
-        const uint64_t parsed = std::strtoull(q.c_str(), &endPtr, 16);
-        if (endPtr && endPtr != q.c_str() && *endPtr == '\0' && parsed != 0) return parsed;
-        std::string lq = q;
-        for (char& ch : lq) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        for (const auto& f : funcSpans) {
-            std::string lf = f.name;
-            for (char& ch : lf) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            if (lf.find(lq) != std::string::npos) return f.address;
-        }
-        for (const auto& s : strRefs) {
-            std::string ls = s.text;
-            for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            if (ls.find(lq) != std::string::npos) return s.address;
-        }
-        return 0;
-    };
-
-    CrackmeLoginHashHelperRequest req;
-    req.loginHintVA = resolveHintTextToVA(crackmeLoginHint_);
-    req.hashStageHintVA = resolveHintTextToVA(crackmeHashHint_);
-    req.compareGateHintVA = resolveHintTextToVA(crackmeCompareHint_);
-    req.passStringHint = crackmePassStrHint_;
-    req.failStringHint = crackmeFailStrHint_;
-
-    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
-    crackmeHelperReport_ = AnalyzeAndBuildCrackmeLoginHashPlan(
-        bin, ctx.staticDisassembler(), pristine, funcSpans, strRefs, req);
-    crackmeHelperOwner_ = ctx.staticResultIdentity();
-    crackmeHelperImageRev_ = bin.imageRevision();
-    crackmeHelperDirty_ = false;
-    crackmeStepSelected_.resize(crackmeHelperReport_.patchSteps.size(), 1);
-    for (size_t i = 0; i < crackmeHelperReport_.patchSteps.size(); ++i) {
-        crackmeStepSelected_[i] = crackmeHelperReport_.patchSteps[i].safeDefault ? 1 : 0;
-    }
+    schedulePrereqWork(ctx, kPrereqJobCrackmeHelper, stateGraphSeedVA_, stateGraphSeedLabel_);
 }
 
 void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
+    pollPrereqAsyncResults(ctx);
     const BinaryFile& bin = ctx.staticBinary();
     if (!bin.loaded()) {
         ui::EmptyState(DS_ICON_SEARCH, "No binary loaded",
@@ -1389,23 +1792,47 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
     }
 
     const float scale = theme::UiScale();
-    const StartupRequirementsReport& report = ensureStartupRequirements(ctx);
+    prereqSubTab_ = std::clamp(prereqSubTab_, 0, 3);
     const auto& meta = ctx.staticRuntimeMetadata();
     const auto& packer = meta.packer;
     const bool validPe = !bin.isMappedImage() &&
         (bin.format() == BinFormat::PE32 || bin.format() == BinFormat::PE32Plus);
+    const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
 
-    // Keep Crackme Login & Hash Helper synced with the current image revision
-    if (!report.packedHidden) {
-        const DocumentResultIdentity curOwner = ctx.staticResultIdentity();
-        if (crackmeHelperDirty_ ||
-            !SameDocumentResultImage(crackmeHelperOwner_, curOwner) ||
-            crackmeHelperImageRev_ != bin.imageRevision()) {
-            refreshCrackmeLoginHashHelper(ctx);
+    // Lazy, non-blocking background scheduling per active sub-tab:
+    // Patching in Tab 2 (Stage & String Tracer) NEVER triggers synchronous or redundant
+    // Overview / CrackmeHelper scans until the user visits those tabs!
+    const bool overviewStale =
+        !SameDocumentResultImage(prereqOwner_, curOwner) ||
+        prereqFunctionsGen_ != functionsGen_ ||
+        prereqImageRevision_ != bin.imageRevision();
+    if (overviewStale && prereqSubTab_ != 2) {
+        const bool alreadyReq =
+            SameDocumentResultImage(prereqOverviewReqOwner_, curOwner) &&
+            prereqOverviewReqRev_ == bin.imageRevision() &&
+            prereqOverviewReqFnGen_ == functionsGen_;
+        if (!alreadyReq) {
+            uint32_t mask = kPrereqJobOverview;
+            if (prereqSubTab_ == 0 && packer.verdict != PackerVerdict::Packed) {
+                mask |= kPrereqJobCrackmeHelper;
+            }
+            schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
+        }
+    } else if (prereqSubTab_ == 0 && packer.verdict != PackerVerdict::Packed &&
+               (crackmeHelperDirty_ ||
+                !SameDocumentResultImage(crackmeHelperOwner_, curOwner) ||
+                crackmeHelperImageRev_ != bin.imageRevision())) {
+        const bool alreadyReq =
+            prereqAsyncBusy_ &&
+            SameDocumentResultImage(prereqCrackmeReqOwner_, curOwner) &&
+            prereqCrackmeReqRev_ == bin.imageRevision();
+        if (!alreadyReq) {
+            schedulePrereqWork(ctx, kPrereqJobCrackmeHelper, stateGraphSeedVA_, stateGraphSeedLabel_);
         }
     }
+
+    const StartupRequirementsReport& report = prereqReport_;
     const auto& cm = crackmeHelperReport_;
-    prereqSubTab_ = std::clamp(prereqSubTab_, 0, 3);
 
     // Aggregate KPI metrics for the header status strip
     size_t enforcedGates = 0;
@@ -1427,19 +1854,27 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
     ImGui::PushTextWrapPos(0.0f);
 
     // Header + compact action toolbar
-    ui::PanelHeader("Triage Prerequisites & Gate Workbench", report.summary.c_str());
+    const char* headerSub = !report.summary.empty() ? report.summary.c_str()
+                          : (prereqAsyncBusy_ ? "Analyzing in background (UI stays responsive)..."
+                                              : "Startup prerequisites, path steering, and multi-stage gate workbench");
+    ui::PanelHeader("Triage Prerequisites & Gate Workbench", headerSub);
     if (prerequisitesOpen_) {
         if (ImGui::SmallButton("Back to Code View")) prerequisitesOpen_ = false;
         ui::ToolbarDivider();
     }
     if (ImGui::SmallButton("Refresh Analysis")) {
+        retirePrereqAsyncWork();
         prereqOwner_ = {};
         prereqValidationDirty_ = true;
         prereqSmoke_ = {};
         crackmeHelperDirty_ = true;
         stateGraphAutoBuilt_ = false;
+        uint32_t mask = (prereqSubTab_ == 2)
+            ? (kPrereqJobStateGraphAndBranch | (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u))
+            : (prereqSubTab_ == 0 ? (kPrereqJobOverview | kPrereqJobCrackmeHelper) : kPrereqJobOverview);
+        schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
     }
-    ui::ItemTooltip("Re-scan startup prerequisites, gates, lock risks, and multi-stage dependency pipelines.");
+    ui::ItemTooltip("Re-scan the active workbench view in the background without freezing the UI.");
     if (validPe) {
         ui::SameLineIfFits(165.0f * scale);
         if (ImGui::SmallButton("Import .dspatch...")) ctx.requestedImportPatchCheckpoint = true;
@@ -1669,6 +2104,11 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             prereqValidationDirty_ = true;
             prereqSmoke_ = {};
             crackmeHelperDirty_ = true;
+            stateGraphAutoBuilt_ = false;
+            const uint32_t mask = (prereqSubTab_ == 2)
+                ? (kPrereqJobStateGraphAndBranch | (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u))
+                : (prereqSubTab_ == 0 ? (kPrereqJobOverview | kPrereqJobCrackmeHelper) : kPrereqJobOverview);
+            schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
         } else {
             prereqPatchStatusOk_ = false;
             prereqPatchStatus_ = "Failed to commit FILE patch at 0x" +
@@ -2652,22 +3092,8 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     }
                 }
                 if (resolvedVA != 0) {
-                    std::span<const uint64_t> knownRefs;
-                    if (const std::vector<uint64_t>* refs = xrefIndex_.sources(resolvedVA); refs && !refs->empty()) {
-                        knownRefs = *refs;
-                    }
-                    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
-                    prereqCustomTrace_ = TracePrerequisiteStateDependency(
-                        bin, ctx.staticDisassembler(), resolvedVA, funcSpans, strRefs, matchedHint);
-                    prereqStageDiag_ = DiagnoseUnstartedFunctionPrerequisites(
-                        bin, ctx.staticDisassembler(), resolvedVA, pristine, funcSpans, strRefs, knownRefs);
-                    prereqStringGates_ = FindGatesRoutingToString(
-                        bin, ctx.staticDisassembler(), resolvedVA, funcSpans, knownRefs, matchedHint);
-                    rebuildStartupStateGraph(ctx, resolvedVA, matchedHint);
-                    if (!prereqCustomTrace_.valid && !prereqStageDiag_.valid && prereqStringGates_.empty() && !stateGraph_.valid) {
-                        prereqPatchStatusOk_ = false;
-                        prereqPatchStatus_ = "No global state flag check, stage starter, or controlling gate found for the supplied target.";
-                    }
+                    schedulePrereqWork(ctx, kPrereqJobTargetTrace | kPrereqJobStateGraphAndBranch,
+                                       resolvedVA, matchedHint);
                 } else {
                     prereqCustomTrace_ = {};
                     prereqStageDiag_ = {};
@@ -3272,7 +3698,7 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                 strRefs.reserve(std::min<size_t>(strings_.size(), 2048));
                 for (size_t i = 0; i < strings_.size() && i < 2048; ++i)
                     strRefs.push_back({ strings_[i].address, strings_[i].text });
-                const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
+                const std::vector<uint8_t> pristine = reconstructPristineBytesFromPatches(bin, ctx.staticProject().patches);
                 prereqSmoke_ = SimulateStartupGateSmokeTest(
                     bin, ctx.staticDisassembler(), packer, pristine, cand, funcSpans, strRefs);
             }

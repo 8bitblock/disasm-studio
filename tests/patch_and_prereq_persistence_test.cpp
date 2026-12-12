@@ -15,6 +15,7 @@
 #include "Core/PersistentAnalysisCache.h"
 #include "Core/StartupRequirements.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1690,6 +1691,242 @@ void testDisasmBranchPathOverlayAndPairedRva() {
     CHECK(bin.ptrFromVA(backFileVA, avail) != nullptr && avail >= 2u);
 }
 
+void testGoalDirectedAvoidAndReachSteeringAndSpeed() {
+    // 1. Build a PE64 crackme with BOTH jump polarities for "wrong crack me input" AND "Access Granted",
+    //    plus a target function called behind a conditional branch, AND pad .text/.rdata to 8 MiB total
+    //    so we benchmark the single-pass StartupBinaryScanIndex at real-world binary scale!
+    const uint32_t textRawSize = 0x400000;  // 4 MiB executable .text
+    const uint32_t rdataRawSize = 0x400000; // 4 MiB .rdata
+    const uint32_t headerSize = 0x400;
+    std::vector<uint8_t> pe(headerSize + textRawSize + rdataRawSize, 0x90);
+    // Zero header & .rdata
+    std::memset(pe.data(), 0, headerSize);
+    std::memset(pe.data() + headerSize + textRawSize, 0, rdataRawSize);
+
+    pe[0] = 'M'; pe[1] = 'Z';
+    const uint32_t peOff = 0x80;
+    std::memcpy(&pe[0x3C], &peOff, 4);
+    pe[peOff + 0] = 'P'; pe[peOff + 1] = 'E';
+    const uint16_t machine = 0x8664;
+    const uint16_t numSec = 2;
+    const uint16_t optSize = 0xF0;
+    std::memcpy(&pe[peOff + 4], &machine, 2);
+    std::memcpy(&pe[peOff + 6], &numSec, 2);
+    std::memcpy(&pe[peOff + 20], &optSize, 2);
+    const uint16_t optMagic = 0x020B;
+    std::memcpy(&pe[peOff + 24], &optMagic, 2);
+    const uint64_t imageBase = 0x140000000ULL;
+    const uint32_t textRva = 0x1000;
+    const uint32_t rdataRva = textRva + textRawSize;
+    const uint32_t sizeOfImage = rdataRva + rdataRawSize;
+    std::memcpy(&pe[peOff + 24 + 24], &imageBase, 8);
+    std::memcpy(&pe[peOff + 24 + 56], &sizeOfImage, 4);
+    std::memcpy(&pe[peOff + 24 + 60], &headerSize, 4);
+
+    auto writeSec = [&](size_t idx, const char* name, uint32_t vsize, uint32_t vaddr,
+                        uint32_t rsize, uint32_t roff, uint32_t chars) {
+        const size_t sh = peOff + 24 + optSize + idx * 40;
+        std::memcpy(&pe[sh], name, std::strlen(name));
+        std::memcpy(&pe[sh + 8], &vsize, 4);
+        std::memcpy(&pe[sh + 12], &vaddr, 4);
+        std::memcpy(&pe[sh + 16], &rsize, 4);
+        std::memcpy(&pe[sh + 20], &roff, 4);
+        std::memcpy(&pe[sh + 36], &chars, 4);
+    };
+    writeSec(0, ".text",  textRawSize,  textRva,  textRawSize,  headerSize,               0x60000020u);
+    writeSec(1, ".rdata", rdataRawSize, rdataRva, rdataRawSize, headerSize + textRawSize, 0xC0000040u);
+
+    const uint64_t textBaseVA = imageBase + textRva;
+    const uint64_t rdataBaseVA = imageBase + rdataRva;
+    auto codeAt = [&](uint64_t va) -> uint8_t* {
+        return &pe[headerSize + static_cast<size_t>(va - textBaseVA)];
+    };
+    auto dataAt = [&](uint64_t va) -> uint8_t* {
+        return &pe[headerSize + textRawSize + static_cast<size_t>(va - rdataBaseVA)];
+    };
+
+    // Place strings in .rdata
+    const uint64_t wrongStrVA = rdataBaseVA + 0x100;
+    const uint64_t okStrVA    = rdataBaseVA + 0x200;
+    const char* wrongStr = "wrong crack me input";
+    const char* okStr    = "Access Granted";
+    std::memcpy(dataAt(wrongStrVA), wrongStr, std::strlen(wrongStr) + 1);
+    std::memcpy(dataAt(okStrVA), okStr, std::strlen(okStr) + 1);
+
+    // Function 1 @ textBaseVA + 0x100: TAKEN branch jumps to "wrong crack me input"
+    //   +0x100: 83 F8 01       cmp eax, 1
+    //   +0x103: 75 09          jne +9 -> +0x10E (hits wrongStrVA!)
+    //   +0x105: 48 8D 0D ...   lea rcx, [rip -> okStrVA]
+    //   +0x10C: C3             ret
+    //   +0x10D: 90             nop
+    //   +0x10E: 48 8D 0D ...   lea rcx, [rip -> wrongStrVA]
+    //   +0x115: C3             ret
+    {
+        const uint64_t fn = textBaseVA + 0x100;
+        uint8_t* c = codeAt(fn);
+        c[0] = 0x83; c[1] = 0xF8; c[2] = 0x01;
+        c[3] = 0x75; c[4] = 0x09; // jne +9 -> fn+0x0E
+        c[5] = 0x48; c[6] = 0x8D; c[7] = 0x0D;
+        const int32_t dOk = static_cast<int32_t>(static_cast<int64_t>(okStrVA) - static_cast<int64_t>(fn + 12));
+        std::memcpy(c + 8, &dOk, 4);
+        c[12] = 0xC3;
+        c[13] = 0x90;
+        c[14] = 0x48; c[15] = 0x8D; c[16] = 0x0D;
+        const int32_t dWrong = static_cast<int32_t>(static_cast<int64_t>(wrongStrVA) - static_cast<int64_t>(fn + 21));
+        std::memcpy(c + 17, &dWrong, 4);
+        c[21] = 0xC3;
+    }
+
+    // Function 2 @ textBaseVA + 0x200: FALLTHROUGH hits "wrong crack me input", TAKEN skips to "Access Granted"
+    //   +0x200: 83 F8 01       cmp eax, 1
+    //   +0x203: 74 09          je +9 -> +0x20E (hits okStrVA!)
+    //   +0x205: 48 8D 0D ...   lea rcx, [rip -> wrongStrVA]
+    //   +0x20C: C3             ret
+    //   +0x20D: 90             nop
+    //   +0x20E: 48 8D 0D ...   lea rcx, [rip -> okStrVA]
+    //   +0x215: C3             ret
+    {
+        const uint64_t fn = textBaseVA + 0x200;
+        uint8_t* c = codeAt(fn);
+        c[0] = 0x83; c[1] = 0xF8; c[2] = 0x01;
+        c[3] = 0x74; c[4] = 0x09; // je +9 -> fn+0x0E
+        c[5] = 0x48; c[6] = 0x8D; c[7] = 0x0D;
+        const int32_t dWrong = static_cast<int32_t>(static_cast<int64_t>(wrongStrVA) - static_cast<int64_t>(fn + 12));
+        std::memcpy(c + 8, &dWrong, 4);
+        c[12] = 0xC3;
+        c[13] = 0x90;
+        c[14] = 0x48; c[15] = 0x8D; c[16] = 0x0D;
+        const int32_t dOk = static_cast<int32_t>(static_cast<int64_t>(okStrVA) - static_cast<int64_t>(fn + 21));
+        std::memcpy(c + 17, &dOk, 4);
+        c[21] = 0xC3;
+    }
+
+    // Function 3 @ textBaseVA + 0x300: calls secret_stage @ textBaseVA + 0x340 behind `je +5` (skip call)
+    {
+        const uint64_t callerFn = textBaseVA + 0x300;
+        const uint64_t stageFn = textBaseVA + 0x340;
+        uint8_t* c = codeAt(callerFn);
+        c[0] = 0x83; c[1] = 0xF8; c[2] = 0x00; // cmp eax, 0
+        c[3] = 0x74; c[4] = 0x05;              // je +5 -> skip call to stageFn
+        c[5] = 0xE8;
+        const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(stageFn) - static_cast<int64_t>(callerFn + 10));
+        std::memcpy(c + 6, &rel, 4);
+        c[10] = 0xC3;
+        codeAt(stageFn)[0] = 0xC3;
+    }
+
+    const auto tmpPath = std::filesystem::temp_directory_path() / "ds_steer_and_speed_8mb.exe";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(pe.data()), static_cast<std::streamsize>(pe.size()));
+    }
+    BinaryFile bin;
+    CHECK(bin.load(tmpPath.string()));
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+
+    std::vector<StartupFunctionSpan> funcs = {
+        {textBaseVA + 0x100, 0x20u, "check_key_jump_fail"},
+        {textBaseVA + 0x200, 0x20u, "check_key_fall_fail"},
+        {textBaseVA + 0x300, 0x20u, "dispatch_secret_stage"},
+        {textBaseVA + 0x340, 0x10u, "secret_stage"},
+    };
+    std::vector<StartupStringRef> strs = {
+        {wrongStrVA, wrongStr},
+        {okStrVA, okStr},
+    };
+
+    // Cold pass on 8 MiB PE: builds StartupBinaryScanIndex once + analyzes AvoidTarget on "wrong crack me input"
+    const auto tCold0 = std::chrono::steady_clock::now();
+    const auto avoidWrong = AnalyzeMultiBranchStringPaths(
+        bin, nullptr, {}, funcs, strs, wrongStrVA, wrongStr, {}, BranchSteeringGoal::AvoidTarget);
+    const auto tCold1 = std::chrono::steady_clock::now();
+    const double coldMs = std::chrono::duration<double, std::milli>(tCold1 - tCold0).count();
+
+    CHECK(avoidWrong.valid);
+    CHECK(avoidWrong.goal == BranchSteeringGoal::AvoidTarget);
+    CHECK(avoidWrong.paths.size() == 2u);
+    bool checkedNopAvoid = false;
+    bool checkedJmpAvoid = false;
+    for (const auto& p : avoidWrong.paths) {
+        CHECK(p.verdict == BranchPathVerdict::SafeDirectBypass);
+        CHECK(p.recommendedOrigBytes.size() == 2u);
+        CHECK(p.recommendedPatchedBytes.size() == 2u);
+        if (p.gateVA == textBaseVA + 0x103) {
+            // jne +9 jumps TO "wrong crack me input" -> Avoid emits NOP (90 90)
+            CHECK(p.gateJumpsToError);
+            CHECK(p.recommendedPatchedBytes[0] == 0x90u && p.recommendedPatchedBytes[1] == 0x90u);
+            checkedNopAvoid = true;
+        } else if (p.gateVA == textBaseVA + 0x203) {
+            // je +9 skips OVER "wrong crack me input" -> Avoid emits unconditional JMP (EB 09)
+            CHECK(!p.gateJumpsToError);
+            CHECK(p.recommendedPatchedBytes[0] == 0xEBu && p.recommendedPatchedBytes[1] == 0x09u);
+            checkedJmpAvoid = true;
+        }
+    }
+    CHECK(checkedNopAvoid);
+    CHECK(checkedJmpAvoid);
+
+    // Warm cached pass: ReachTarget on "Access Granted" (both polarities!)
+    const auto tWarm0 = std::chrono::steady_clock::now();
+    const auto reachOk = AnalyzeMultiBranchStringPaths(
+        bin, nullptr, {}, funcs, strs, okStrVA, okStr, {}, BranchSteeringGoal::ReachTarget);
+    const auto tWarm1 = std::chrono::steady_clock::now();
+    const double warmMs = std::chrono::duration<double, std::milli>(tWarm1 - tWarm0).count();
+
+    CHECK(reachOk.valid);
+    CHECK(reachOk.goal == BranchSteeringGoal::ReachTarget);
+    CHECK(reachOk.paths.size() == 2u);
+    bool checkedNopReach = false;
+    bool checkedJmpReach = false;
+    for (const auto& p : reachOk.paths) {
+        CHECK(p.verdict == BranchPathVerdict::SafeDirectBypass);
+        CHECK(p.recommendedPatchedBytes.size() == 2u);
+        if (p.gateVA == textBaseVA + 0x103) {
+            // jne +9 skips OVER "Access Granted" (fallthrough enters it) -> Reach emits NOP (90 90)
+            CHECK(!p.gateJumpsToError);
+            CHECK(p.recommendedPatchedBytes[0] == 0x90u && p.recommendedPatchedBytes[1] == 0x90u);
+            checkedNopReach = true;
+        } else if (p.gateVA == textBaseVA + 0x203) {
+            // je +9 jumps INTO "Access Granted" -> Reach emits unconditional JMP (EB 09)
+            CHECK(p.gateJumpsToError);
+            CHECK(p.recommendedPatchedBytes[0] == 0xEBu && p.recommendedPatchedBytes[1] == 0x09u);
+            checkedJmpReach = true;
+        }
+    }
+    CHECK(checkedNopReach);
+    CHECK(checkedJmpReach);
+
+    // Function VA steering: Force Reach secret_stage (textBaseVA + 0x340) -> NOPs `je +5` at +0x303
+    const auto reachStage = AnalyzeMultiBranchStringPaths(
+        bin, nullptr, {}, funcs, strs, textBaseVA + 0x340, "secret_stage", {}, BranchSteeringGoal::ReachTarget);
+    CHECK(reachStage.valid);
+    CHECK(!reachStage.paths.empty());
+    if (!reachStage.paths.empty()) {
+        CHECK(reachStage.paths[0].gateVA == textBaseVA + 0x303);
+        CHECK(reachStage.paths[0].recommendedPatchedBytes.size() == 2u);
+        CHECK(reachStage.paths[0].recommendedPatchedBytes[0] == 0x90u &&
+              reachStage.paths[0].recommendedPatchedBytes[1] == 0x90u);
+    }
+
+    // Function VA steering: Avoid secret_stage -> turns `je +5` into unconditional `jmp +5` (EB 05)
+    const auto avoidStage = AnalyzeMultiBranchStringPaths(
+        bin, nullptr, {}, funcs, strs, textBaseVA + 0x340, "secret_stage", {}, BranchSteeringGoal::AvoidTarget);
+    CHECK(avoidStage.valid);
+    CHECK(!avoidStage.paths.empty());
+    if (!avoidStage.paths.empty()) {
+        CHECK(avoidStage.paths[0].gateVA == textBaseVA + 0x303);
+        CHECK(avoidStage.paths[0].recommendedPatchedBytes.size() == 2u);
+        CHECK(avoidStage.paths[0].recommendedPatchedBytes[0] == 0xEBu &&
+              avoidStage.paths[0].recommendedPatchedBytes[1] == 0x05u);
+    }
+
+    std::printf("  [bench 8 MiB PE64] cold single-pass index + trace: %.2f ms | warm cached re-query: %.2f ms\n",
+                coldMs, warmMs);
+    CHECK(coldMs < 2000.0);
+    CHECK(warmMs < 100.0);
+}
+
 int main() {
     testAntiTamperManifestAndChecksumRepair();
     testBackwardStateGateTracer();
@@ -1700,6 +1937,7 @@ int main() {
     testMultiBranchStringPathDecisionAdvisor();
     testIndirectAndDynamicStringRecovery();
     testDisasmBranchPathOverlayAndPairedRva();
+    testGoalDirectedAvoidAndReachSteeringAndSpeed();
     testPersistentAnalysisCacheRoundTrip();
     testArtifactWriteResultAlignment();
     if (g_fail == 0) std::printf("patch_and_prereq_persistence_test: ALL PASS\n");
