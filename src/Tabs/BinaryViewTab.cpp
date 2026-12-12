@@ -17402,13 +17402,13 @@ void BinaryViewTab::recordLiveObservedExecution(AppContext& ctx, const DbgSnapsh
     }
     // Also mirror non-zero live software breakpoint hit counts onto static VAs.
     for (const auto& bp : snap.breakpoints) {
-        if (bp.hitCount == 0 || bp.mappingRetired) continue;
+        if (bp.hits == 0 || bp.mappingRetired) continue;
         uint64_t staticVA = 0;
         if (liveToStaticObservationVA(ctx, bp.address, staticVA)) {
             if (liveObservedPathHits_.size() < kMaxObservedHits ||
                 liveObservedPathHits_.count(staticVA) != 0) {
                 auto& count = liveObservedPathHits_[staticVA];
-                if (bp.hitCount > count) count = bp.hitCount;
+                if (bp.hits > count) count = bp.hits;
             }
         }
     }
