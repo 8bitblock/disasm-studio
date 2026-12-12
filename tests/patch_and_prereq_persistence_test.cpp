@@ -1927,6 +1927,467 @@ void testGoalDirectedAvoidAndReachSteeringAndSpeed() {
     CHECK(warmMs < 100.0);
 }
 
+static void testCfgVerifiedMultiGateAndCrtFiltering() {
+    // Build a valid PE64 with a 0x4000-byte .text (VA 0x140001000, raw 0x400)
+    // and a 0x1000-byte .rdata (VA 0x140005000, raw 0x4400).
+    constexpr uint64_t kImageBase = 0x140000000ULL;
+    constexpr uint32_t kTextRva   = 0x1000u;
+    constexpr uint32_t kTextRaw   = 0x0400u;
+    constexpr uint32_t kTextSize  = 0x4000u;
+    constexpr uint32_t kDataRva   = 0x5000u;
+    constexpr uint32_t kDataRaw   = 0x4400u;
+    constexpr uint32_t kDataSize  = 0x1000u;
+
+    std::vector<uint8_t> pe(kDataRaw + kDataSize, 0u);
+    pe[0] = 'M'; pe[1] = 'Z';
+    writeLe32(pe, 0x3C, 0x80u);
+    pe[0x80] = 'P'; pe[0x81] = 'E';
+    writeLe16(pe, 0x84, 0x8664u);
+    writeLe16(pe, 0x86, 2u);
+    writeLe16(pe, 0x94, 0xF0u);
+    writeLe16(pe, 0x96, 0x0022u);
+    writeLe16(pe, 0x98, 0x020Bu);
+    writeLe32(pe, 0x98 + 16, kTextRva);
+    writeLe64(pe, 0x98 + 24, kImageBase);
+    writeLe32(pe, 0x98 + 32, 0x1000u);
+    writeLe32(pe, 0x98 + 36, 0x200u);
+    writeLe32(pe, 0x98 + 56, 0x6000u);
+    writeLe32(pe, 0x98 + 60, 0x400u);
+    writeLe32(pe, 0x98 + 108, 16u);
+
+    const size_t sec0 = 0x188u;
+    std::memcpy(&pe[sec0], ".text", 5);
+    writeLe32(pe, sec0 + 8,  kTextSize);
+    writeLe32(pe, sec0 + 12, kTextRva);
+    writeLe32(pe, sec0 + 16, kTextSize);
+    writeLe32(pe, sec0 + 20, kTextRaw);
+    writeLe32(pe, sec0 + 36, 0x60000020u);
+
+    const size_t sec1 = sec0 + 40;
+    std::memcpy(&pe[sec1], ".rdata", 6);
+    writeLe32(pe, sec1 + 8,  kDataSize);
+    writeLe32(pe, sec1 + 12, kDataRva);
+    writeLe32(pe, sec1 + 16, kDataSize);
+    writeLe32(pe, sec1 + 20, kDataRaw);
+    writeLe32(pe, sec1 + 36, 0xC0000040u);
+
+    auto placeString = [&](uint32_t dataOff, const char* s) -> uint64_t {
+        std::memcpy(&pe[kDataRaw + dataOff], s, std::strlen(s) + 1);
+        return kImageBase + kDataRva + dataOff;
+    };
+    auto emitLeaRdxRip = [&](uint32_t textOff, uint64_t targetVA) -> uint32_t {
+        // 48 8D 15 disp32 (7 bytes)
+        const uint64_t nextRip = kImageBase + kTextRva + textOff + 7u;
+        const int32_t disp = static_cast<int32_t>(targetVA - nextRip);
+        pe[kTextRaw + textOff + 0] = 0x48;
+        pe[kTextRaw + textOff + 1] = 0x8D;
+        pe[kTextRaw + textOff + 2] = 0x15;
+        writeLe32(pe, kTextRaw + textOff + 3, static_cast<uint32_t>(disp));
+        return textOff + 7u;
+    };
+
+    const uint64_t ssoErrVA     = placeString(0x040, "wrong serial diamond");
+    const uint64_t loopErrVA    = placeString(0x080, "invalid key after loop");
+    const uint64_t orErrVA      = placeString(0x0C0, "wrong license multi");
+    const uint64_t andOkVA      = placeString(0x100, "Unlocked Pro Mode");
+    const uint64_t coldErrVA    = placeString(0x140, "cold block failure");
+    const uint64_t helperErrVA  = placeString(0x180, "helper diamond fail");
+    const uint64_t crtPassVA    = placeString(0x1C0, "Access Granted Final");
+    const uint64_t crtFailVA    = placeString(0x200, "Wrong Password Final");
+    const uint64_t sharedFlagVA = kImageBase + kDataRva + 0x300u;
+
+    std::vector<StartupFunctionSpan> funcs;
+    std::vector<StartupStringRef> strs = {
+        {ssoErrVA, "wrong serial diamond"},
+        {loopErrVA, "invalid key after loop"},
+        {orErrVA, "wrong license multi"},
+        {andOkVA, "Unlocked Pro Mode"},
+        {coldErrVA, "cold block failure"},
+        {helperErrVA, "helper diamond fail"},
+        {crtPassVA, "Access Granted Final"},
+        {crtFailVA, "Wrong Password Final"},
+    };
+
+    // -------------------------------------------------------------------------
+    // Case 1: Diamond SSO branch right before error string must be REJECTED
+    // -------------------------------------------------------------------------
+    {
+        const uint32_t fnOff = 0x0100u;
+        uint32_t p = fnOff;
+        // +0x00: test eax, eax (85 C0)
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xC0;
+        // +0x02: jnz ok (75 <rel8>) -> patched below
+        const uint32_t realGateOff = p;
+        pe[kTextRaw + p++] = 0x75; pe[kTextRaw + p++] = 0x00;
+        // +0x04: SSO diamond: cmp rcx, 0x0F (48 83 F9 0F); jb short_str (+5)
+        pe[kTextRaw + p++] = 0x48; pe[kTextRaw + p++] = 0x83; pe[kTextRaw + p++] = 0xF9; pe[kTextRaw + p++] = 0x0F;
+        pe[kTextRaw + p++] = 0x72; pe[kTextRaw + p++] = 0x05; // jb +5 -> merges right onto lea rdx
+        // 5-byte slow-path body (nops)
+        for (int i = 0; i < 5; ++i) pe[kTextRaw + p++] = 0x90;
+        // short_str merge point: lea rdx, [rip -> ssoErrVA]; xor eax, eax; ret
+        p = emitLeaRdxRip(p, ssoErrVA);
+        pe[kTextRaw + p++] = 0x31; pe[kTextRaw + p++] = 0xC0;
+        pe[kTextRaw + p++] = 0xC3;
+        // ok: mov eax, 1; ret
+        const uint32_t okOff = p;
+        pe[kTextRaw + realGateOff + 1] = static_cast<uint8_t>(okOff - (realGateOff + 2u));
+        pe[kTextRaw + p++] = 0xB8; writeLe32(pe, kTextRaw + p, 1u); p += 4;
+        pe[kTextRaw + p++] = 0xC3;
+        funcs.push_back({kImageBase + kTextRva + fnOff, p - fnOff, "check_with_sso_diamond"});
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: Loop back-edge right before error string must be REJECTED
+    // -------------------------------------------------------------------------
+    {
+        const uint32_t fnOff = 0x0180u;
+        uint32_t p = fnOff;
+        // +0x00: test edi, edi (85 FF)
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xFF;
+        // +0x02: je fail_block (0F 84 rel32)
+        const uint32_t realGateOff = p;
+        pe[kTextRaw + p++] = 0x0F; pe[kTextRaw + p++] = 0x84;
+        writeLe32(pe, kTextRaw + p, 0u); p += 4;
+        // success path: mov eax, 1; ret
+        pe[kTextRaw + p++] = 0xB8; writeLe32(pe, kTextRaw + p, 1u); p += 4;
+        pe[kTextRaw + p++] = 0xC3;
+        // fail_block: loop dec ecx (FF C9); jnz -4 (75 FC); lea rdx, loopErrVA; xor eax, eax; ret
+        const uint32_t failOff = p;
+        writeLe32(pe, kTextRaw + realGateOff + 2, failOff - (realGateOff + 6u));
+        pe[kTextRaw + p++] = 0xFF; pe[kTextRaw + p++] = 0xC9;
+        pe[kTextRaw + p++] = 0x75; pe[kTextRaw + p++] = 0xFC; // back-edge!
+        p = emitLeaRdxRip(p, loopErrVA);
+        pe[kTextRaw + p++] = 0x31; pe[kTextRaw + p++] = 0xC0;
+        pe[kTextRaw + p++] = 0xC3;
+        funcs.push_back({kImageBase + kTextRva + fnOff, p - fnOff, "check_with_loop_before_fail"});
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 3: 3-gate OR-chain jumping to shared error string
+    // -------------------------------------------------------------------------
+    const uint64_t orGate1VA = kImageBase + kTextRva + 0x0202u;
+    const uint64_t orGate2VA = kImageBase + kTextRva + 0x0206u;
+    const uint64_t orGate3VA = kImageBase + kTextRva + 0x020Au;
+    {
+        const uint32_t fnOff = 0x0200u;
+        uint32_t p = fnOff;
+        // +0x00: test eax, eax; jz fail
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xC0;
+        const uint32_t g1 = p; pe[kTextRaw + p++] = 0x74; pe[kTextRaw + p++] = 0x00;
+        // +0x04: test ebx, ebx; jz fail
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xDB;
+        const uint32_t g2 = p; pe[kTextRaw + p++] = 0x74; pe[kTextRaw + p++] = 0x00;
+        // +0x08: test ecx, ecx; jz fail
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xC9;
+        const uint32_t g3 = p; pe[kTextRaw + p++] = 0x74; pe[kTextRaw + p++] = 0x00;
+        // success: mov eax, 1; ret
+        pe[kTextRaw + p++] = 0xB8; writeLe32(pe, kTextRaw + p, 1u); p += 4;
+        pe[kTextRaw + p++] = 0xC3;
+        // fail: lea rdx, orErrVA; xor eax, eax; ret
+        const uint32_t failOff = p;
+        pe[kTextRaw + g1 + 1] = static_cast<uint8_t>(failOff - (g1 + 2u));
+        pe[kTextRaw + g2 + 1] = static_cast<uint8_t>(failOff - (g2 + 2u));
+        pe[kTextRaw + g3 + 1] = static_cast<uint8_t>(failOff - (g3 + 2u));
+        p = emitLeaRdxRip(p, orErrVA);
+        pe[kTextRaw + p++] = 0x31; pe[kTextRaw + p++] = 0xC0;
+        pe[kTextRaw + p++] = 0xC3;
+        funcs.push_back({kImageBase + kTextRva + fnOff, p - fnOff, "validate_three_or_checks"});
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 4: 2-gate AND-chain guarding a ReachTarget success string
+    // -------------------------------------------------------------------------
+    {
+        const uint32_t fnOff = 0x0280u;
+        uint32_t p = fnOff;
+        // test eax, eax; jz bail
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xC0;
+        const uint32_t g1 = p; pe[kTextRaw + p++] = 0x74; pe[kTextRaw + p++] = 0x00;
+        // test ebx, ebx; jz bail
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xDB;
+        const uint32_t g2 = p; pe[kTextRaw + p++] = 0x74; pe[kTextRaw + p++] = 0x00;
+        // target: lea rdx, andOkVA; mov eax, 1; ret
+        p = emitLeaRdxRip(p, andOkVA);
+        pe[kTextRaw + p++] = 0xB8; writeLe32(pe, kTextRaw + p, 1u); p += 4;
+        pe[kTextRaw + p++] = 0xC3;
+        // bail: xor eax, eax; ret
+        const uint32_t bailOff = p;
+        pe[kTextRaw + g1 + 1] = static_cast<uint8_t>(bailOff - (g1 + 2u));
+        pe[kTextRaw + g2 + 1] = static_cast<uint8_t>(bailOff - (g2 + 2u));
+        pe[kTextRaw + p++] = 0x31; pe[kTextRaw + p++] = 0xC0;
+        pe[kTextRaw + p++] = 0xC3;
+        funcs.push_back({kImageBase + kTextRva + fnOff, p - fnOff, "reach_two_and_guards"});
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 5: Wide function (> 1 KiB cold block) + unconditional jmp trampoline
+    // -------------------------------------------------------------------------
+    const uint64_t wideGateVA = kImageBase + kTextRva + 0x0402u;
+    {
+        const uint32_t fnOff = 0x0400u;
+        uint32_t p = fnOff;
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xC0; // test eax, eax
+        const uint32_t gOff = p;
+        pe[kTextRaw + p++] = 0x0F; pe[kTextRaw + p++] = 0x84; // je tramp (> 1 KiB away)
+        writeLe32(pe, kTextRaw + p, 0u); p += 4;
+        // 0x420 bytes of normal hot-path code (nops) + ret
+        for (uint32_t i = 0; i < 0x420u; ++i) pe[kTextRaw + p++] = 0x90;
+        pe[kTextRaw + p++] = 0xB8; writeLe32(pe, kTextRaw + p, 1u); p += 4;
+        pe[kTextRaw + p++] = 0xC3;
+        // tramp: jmp cold_err (+0x08)
+        const uint32_t trampOff = p;
+        writeLe32(pe, kTextRaw + gOff + 2, trampOff - (gOff + 6u));
+        pe[kTextRaw + p++] = 0xEB; pe[kTextRaw + p++] = 0x08;
+        for (int i = 0; i < 8; ++i) pe[kTextRaw + p++] = 0x90;
+        // cold_err: lea rdx, coldErrVA; xor eax, eax; ret
+        p = emitLeaRdxRip(p, coldErrVA);
+        pe[kTextRaw + p++] = 0x31; pe[kTextRaw + p++] = 0xC0;
+        pe[kTextRaw + p++] = 0xC3;
+        funcs.push_back({kImageBase + kTextRva + fnOff, p - fnOff, "wide_cold_error_fn"});
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 6: Small helper with internal diamond called conditionally by caller
+    // -------------------------------------------------------------------------
+    const uint32_t helperFnOff = 0x0900u;
+    const uint64_t helperFnVA  = kImageBase + kTextRva + helperFnOff;
+    const uint64_t callerGateVA = kImageBase + kTextRva + 0x0942u;
+    {
+        uint32_t p = helperFnOff;
+        // Internal SSO diamond -> lea rdx, helperErrVA; ret
+        pe[kTextRaw + p++] = 0x48; pe[kTextRaw + p++] = 0x83; pe[kTextRaw + p++] = 0xF9; pe[kTextRaw + p++] = 0x0F;
+        pe[kTextRaw + p++] = 0x72; pe[kTextRaw + p++] = 0x02;
+        pe[kTextRaw + p++] = 0x90; pe[kTextRaw + p++] = 0x90;
+        p = emitLeaRdxRip(p, helperErrVA);
+        pe[kTextRaw + p++] = 0xC3;
+        funcs.push_back({helperFnVA, p - helperFnOff, "show_error_helper"});
+
+        const uint32_t callerOff = 0x0940u;
+        p = callerOff;
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xC0; // test eax, eax
+        pe[kTextRaw + p++] = 0x75; pe[kTextRaw + p++] = 0x05; // jnz +5 (skips call show_error_helper)
+        pe[kTextRaw + p++] = 0xE8;
+        const int32_t callDisp = static_cast<int32_t>(helperFnVA - (kImageBase + kTextRva + p + 4u));
+        writeLe32(pe, kTextRaw + p, static_cast<uint32_t>(callDisp)); p += 4;
+        pe[kTextRaw + p++] = 0xC3;
+        funcs.push_back({kImageBase + kTextRva + callerOff, p - callerOff, "caller_auth_check"});
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 7: 220 low-VA CRT stubs before real verify_user_hash function
+    // -------------------------------------------------------------------------
+    std::vector<StartupFunctionSpan> crtFloodFuncs;
+    for (uint32_t ci = 0; ci < 220u; ++ci) {
+        const uint32_t stubOff = 0x0A00u + ci * 0x18u;
+        uint32_t p = stubOff;
+        // Stub with a global write + branch (would previously trick Stage 1/3!)
+        pe[kTextRaw + p++] = 0x85; pe[kTextRaw + p++] = 0xC0;
+        pe[kTextRaw + p++] = 0x74; pe[kTextRaw + p++] = 0x07;
+        pe[kTextRaw + p++] = 0xC6; pe[kTextRaw + p++] = 0x05;
+        const int32_t wd = static_cast<int32_t>(sharedFlagVA - (kImageBase + kTextRva + p + 5u));
+        writeLe32(pe, kTextRaw + p, static_cast<uint32_t>(wd)); p += 4;
+        pe[kTextRaw + p++] = 0x01;
+        pe[kTextRaw + p++] = 0xC3;
+        crtFloodFuncs.push_back({
+            kImageBase + kTextRva + stubOff,
+            p - stubOff,
+            "__scrt_stub_" + std::to_string(ci)
+        });
+    }
+    const uint32_t realVerifyOff = 0x3C00u;
+    const uint64_t realVerifyVA  = kImageBase + kTextRva + realVerifyOff;
+    const uint64_t realVerifyGateVA = realVerifyVA + 2u;
+    {
+        uint32_t p = realVerifyOff;
+        pe[kTextRaw + p++] = 0x39; pe[kTextRaw + p++] = 0xD0; // cmp eax, edx
+        const uint32_t gOff = p;
+        pe[kTextRaw + p++] = 0x75; pe[kTextRaw + p++] = 0x00; // jne fail
+        p = emitLeaRdxRip(p, crtPassVA);
+        pe[kTextRaw + p++] = 0xB8; writeLe32(pe, kTextRaw + p, 1u); p += 4;
+        pe[kTextRaw + p++] = 0xC3;
+        const uint32_t failOff = p;
+        pe[kTextRaw + gOff + 1] = static_cast<uint8_t>(failOff - (gOff + 2u));
+        p = emitLeaRdxRip(p, crtFailVA);
+        pe[kTextRaw + p++] = 0x31; pe[kTextRaw + p++] = 0xC0;
+        pe[kTextRaw + p++] = 0xC3;
+        crtFloodFuncs.push_back({realVerifyVA, p - realVerifyOff, "verify_user_hash"});
+    }
+
+    auto loadPeBytes = [](const std::vector<uint8_t>& bytes, const char* fileName, BinaryFile& out) -> bool {
+        const auto p = std::filesystem::temp_directory_path() / fileName;
+        {
+            std::ofstream os(p, std::ios::binary | std::ios::trunc);
+            os.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        const bool ok = out.load(p.string());
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+        return ok;
+    };
+
+    BinaryFile bin;
+    CHECK(loadPeBytes(pe, "ds_cfg_multigate_test.exe", bin));
+    const std::vector<uint8_t> pristine = bin.bytes();
+
+    // Verify Case 1: SSO diamond rejected, real upstream gate selected
+    {
+        const auto rep = AnalyzeMultiBranchStringPaths(
+            bin, nullptr, pristine, funcs, strs, ssoErrVA, "wrong serial diamond", {}, BranchSteeringGoal::AvoidTarget);
+        CHECK(rep.valid);
+        CHECK(rep.paths.size() == 1u);
+        if (rep.paths.size() == 1u) {
+            CHECK(rep.paths[0].gateVA == kImageBase + kTextRva + 0x0102u);
+            CHECK(rep.paths[0].cfgVerified);
+            CHECK(rep.paths[0].patchEffectVerified);
+            CHECK(rep.paths[0].recommendedPatchedBytes.size() == 2u);
+            CHECK(rep.paths[0].recommendedPatchedBytes[0] == 0xEBu);
+        }
+    }
+
+    // Verify Case 2: Loop back-edge rejected, real upstream je selected
+    {
+        const auto rep = AnalyzeMultiBranchStringPaths(
+            bin, nullptr, pristine, funcs, strs, loopErrVA, "invalid key after loop", {}, BranchSteeringGoal::AvoidTarget);
+        CHECK(rep.valid);
+        CHECK(rep.paths.size() == 1u);
+        if (rep.paths.size() == 1u) {
+            CHECK(rep.paths[0].gateVA == kImageBase + kTextRva + 0x0182u);
+            CHECK(rep.paths[0].cfgVerified);
+            CHECK(rep.paths[0].patchEffectVerified);
+            CHECK(rep.paths[0].recommendedPatchedBytes.size() == 6u);
+            CHECK(rep.paths[0].recommendedPatchedBytes[0] == 0x90u);
+        }
+    }
+
+    // Verify Case 3: 3-gate OR-chain + progressive patching keeps patched gates visible!
+    {
+        const auto rep0 = AnalyzeMultiBranchStringPaths(
+            bin, nullptr, pristine, funcs, strs, orErrVA, "wrong license multi", {}, BranchSteeringGoal::AvoidTarget);
+        CHECK(rep0.valid);
+        CHECK(rep0.paths.size() == 3u);
+        CHECK(rep0.activeActionableCount == 3u);
+        CHECK(rep0.alreadyPatchedCount == 0u);
+        CHECK(!rep0.allStaticPathsSatisfied);
+        CHECK(rep0.completePatchPathIndices.size() == 3u);
+        for (const auto& p : rep0.paths) {
+            CHECK(p.cfgVerified);
+            CHECK(p.patchEffectVerified);
+            CHECK(p.isPartOfMultiGateChain);
+            CHECK(p.siblingActiveGatesInFn == 2u);
+            CHECK(p.recommendedPatchedBytes.size() == 2u);
+            CHECK(p.recommendedPatchedBytes[0] == 0x90u && p.recommendedPatchedBytes[1] == 0x90u);
+        }
+
+        // Apply gate 1 only -> must remain visible as AlreadyPatched, 2 active left
+        std::vector<uint8_t> pePatch1 = pe;
+        pePatch1[kTextRaw + 0x0202u] = 0x90; pePatch1[kTextRaw + 0x0203u] = 0x90;
+        BinaryFile bin1;
+        CHECK(loadPeBytes(pePatch1, "ds_cfg_multigate_patch1.exe", bin1));
+        const auto rep1 = AnalyzeMultiBranchStringPaths(
+            bin1, nullptr, pristine, funcs, strs, orErrVA, "wrong license multi", {}, BranchSteeringGoal::AvoidTarget);
+        CHECK(rep1.valid);
+        CHECK(rep1.paths.size() == 3u);
+        CHECK(rep1.alreadyPatchedCount == 1u);
+        CHECK(rep1.activeActionableCount == 2u);
+        CHECK(rep1.completePatchPathIndices.size() == 2u);
+        CHECK(!rep1.allStaticPathsSatisfied);
+        bool sawPatchedGate1 = false;
+        for (const auto& p : rep1.paths) {
+            if (p.gateVA == orGate1VA) sawPatchedGate1 = p.alreadyPatched && (p.verdict == BranchPathVerdict::AlreadyPatched);
+        }
+        CHECK(sawPatchedGate1);
+
+        // Apply all 3 gates -> allStaticPathsSatisfied == true!
+        std::vector<uint8_t> pePatchAll = pePatch1;
+        pePatchAll[kTextRaw + 0x0206u] = 0x90; pePatchAll[kTextRaw + 0x0207u] = 0x90;
+        pePatchAll[kTextRaw + 0x020Au] = 0x90; pePatchAll[kTextRaw + 0x020Bu] = 0x90;
+        BinaryFile binAll;
+        CHECK(loadPeBytes(pePatchAll, "ds_cfg_multigate_patch_all.exe", binAll));
+        const auto repAll = AnalyzeMultiBranchStringPaths(
+            binAll, nullptr, pristine, funcs, strs, orErrVA, "wrong license multi", {}, BranchSteeringGoal::AvoidTarget);
+        CHECK(repAll.valid);
+        CHECK(repAll.paths.size() == 3u);
+        CHECK(repAll.alreadyPatchedCount == 3u);
+        CHECK(repAll.activeActionableCount == 0u);
+        CHECK(repAll.completePatchPathIndices.empty());
+        CHECK(repAll.allStaticPathsSatisfied);
+        (void)orGate2VA; (void)orGate3VA;
+    }
+
+    // Verify Case 4: 2-gate AND-chain for ReachTarget discovers both dominating guards
+    {
+        const auto rep = AnalyzeMultiBranchStringPaths(
+            bin, nullptr, pristine, funcs, strs, andOkVA, "Unlocked Pro Mode", {}, BranchSteeringGoal::ReachTarget);
+        CHECK(rep.valid);
+        CHECK(rep.paths.size() == 2u);
+        CHECK(rep.completePatchPathIndices.size() == 2u);
+        CHECK(!rep.allStaticPathsSatisfied);
+        for (const auto& p : rep.paths) {
+            CHECK(p.cfgVerified);
+            CHECK(p.patchEffectVerified);
+            CHECK(p.recommendedPatchedBytes.size() == 2u);
+            CHECK(p.recommendedPatchedBytes[0] == 0x90u && p.recommendedPatchedBytes[1] == 0x90u);
+        }
+        std::vector<uint8_t> peReachAll = pe;
+        peReachAll[kTextRaw + 0x0282u] = 0x90; peReachAll[kTextRaw + 0x0283u] = 0x90;
+        peReachAll[kTextRaw + 0x0286u] = 0x90; peReachAll[kTextRaw + 0x0287u] = 0x90;
+        BinaryFile binReachAll;
+        CHECK(loadPeBytes(peReachAll, "ds_cfg_and_reach_all.exe", binReachAll));
+        const auto repDone = AnalyzeMultiBranchStringPaths(
+            binReachAll, nullptr, pristine, funcs, strs, andOkVA, "Unlocked Pro Mode", {}, BranchSteeringGoal::ReachTarget);
+        CHECK(repDone.allStaticPathsSatisfied);
+        CHECK(repDone.alreadyPatchedCount == 2u);
+        CHECK(repDone.activeActionableCount == 0u);
+    }
+
+    // Verify Case 5: Wide > 1 KiB cold block + jmp trampoline
+    {
+        const auto rep = AnalyzeMultiBranchStringPaths(
+            bin, nullptr, pristine, funcs, strs, coldErrVA, "cold block failure", {}, BranchSteeringGoal::AvoidTarget);
+        CHECK(rep.valid);
+        CHECK(rep.paths.size() == 1u);
+        if (rep.paths.size() == 1u) {
+            CHECK(rep.paths[0].gateVA == wideGateVA);
+            CHECK(rep.paths[0].cfgVerified);
+            CHECK(rep.paths[0].patchEffectVerified);
+            CHECK(rep.paths[0].recommendedPatchedBytes.size() == 6u);
+            CHECK(rep.paths[0].recommendedPatchedBytes[0] == 0x90u);
+        }
+    }
+
+    // Verify Case 6: Small helper with internal diamond -> walks 1 caller hop up to caller_auth_check
+    {
+        const auto routes = FindGatesRoutingToString(
+            bin, nullptr, helperErrVA, funcs, {}, "helper diamond fail", pristine);
+        CHECK(!routes.empty());
+        bool foundCallerGate = false;
+        for (const auto& rt : routes) {
+            if (rt.gateVA == callerGateVA && rt.cfgVerified) foundCallerGate = true;
+        }
+        CHECK(foundCallerGate);
+    }
+
+    // Verify Case 7: 220 CRT stubs at low VAs do NOT crowd out real verify_user_hash
+    {
+        CrackmeLoginHashHelperRequest req{};
+        const auto cm = AnalyzeAndBuildCrackmeLoginHashPlan(
+            bin, nullptr, pristine, crtFloodFuncs, strs, req);
+        CHECK(cm.valid);
+        CHECK(cm.compareGate.found);
+        CHECK(cm.compareGate.functionVA == realVerifyVA);
+        CHECK(cm.compareGate.gateVA == realVerifyGateVA);
+        CHECK(!cm.patchSteps.empty());
+        bool hasRealCompareStep = false;
+        for (const auto& st : cm.patchSteps) {
+            if (st.targetVA == realVerifyGateVA && st.patchedBytes.size() == 2u &&
+                st.patchedBytes[0] == 0x90u && st.patchedBytes[1] == 0x90u) {
+                hasRealCompareStep = true;
+            }
+        }
+        CHECK(hasRealCompareStep);
+    }
+}
+
 int main() {
     testAntiTamperManifestAndChecksumRepair();
     testBackwardStateGateTracer();
@@ -1938,6 +2399,7 @@ int main() {
     testIndirectAndDynamicStringRecovery();
     testDisasmBranchPathOverlayAndPairedRva();
     testGoalDirectedAvoidAndReachSteeringAndSpeed();
+    testCfgVerifiedMultiGateAndCrtFiltering();
     testPersistentAnalysisCacheRoundTrip();
     testArtifactWriteResultAlignment();
     if (g_fail == 0) std::printf("patch_and_prereq_persistence_test: ALL PASS\n");

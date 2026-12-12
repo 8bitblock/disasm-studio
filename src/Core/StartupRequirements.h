@@ -454,20 +454,24 @@ struct StringGateRoute {
     uint64_t gateFunctionVA = 0;
     std::string gateFunctionName;
     bool gateJumpsToString = false;
+    bool cfgVerified = false;
     int callerHops = 0;
     std::string summary;
 };
 
 // Locate the controlling conditional branch(es) that route execution to a given
-// string VA (either within the referencing function itself, or up to 2 caller hops
+// string VA (either within the referencing function itself, or up to 3 caller hops
 // when the string is referenced unconditionally inside a helper/UI-page function).
+// When pristineBytes is supplied, already-patched gates remain discoverable so
+// post-patch re-analysis can verify remaining paths accurately.
 std::vector<StringGateRoute> FindGatesRoutingToString(
     const BinaryFile& binary,
     IDisassembler* decoder,
     uint64_t stringVA,
     std::span<const StartupFunctionSpan> functions = {},
     std::span<const uint64_t> knownRefCodeVAs = {},
-    std::string_view stringHint = {});
+    std::string_view stringHint = {},
+    std::span<const uint8_t> pristineBytes = {});
 
 enum class StartupStateGraphNodeKind : uint8_t {
     PrerequisiteGate = 0,   // Upstream conditional branch controlling whether an initializer/caller runs
@@ -631,6 +635,10 @@ struct BranchPathAssessment {
     bool successPathDerefsTestedReg = false;// true if non-error path immediately derefs that register -> crash risk
     bool hasStatefulSideEffects = false;
     bool alreadyPatched = false;
+    bool cfgVerified = false;               // true when bounded function CFG proved exactly one edge enters target
+    bool patchEffectVerified = false;       // true when post-patch CFG simulation proved the patch changes target reachability
+    bool isPartOfMultiGateChain = false;    // true when sibling active gates also guard/route to this target
+    uint32_t siblingActiveGatesInFn = 0;    // count of other active controlling gates for the same target/function
 
     // Upstream initializer link
     bool hasUpstreamInit = false;
@@ -665,6 +673,11 @@ struct MultiBranchPathReport {
     size_t upstreamInitCount = 0;
     size_t safeDirectCount = 0;
     size_t avoidCrashCount = 0;
+    size_t activeActionableCount = 0;       // Unpatched actionable non-crash gates still active
+    size_t alreadyPatchedCount = 0;         // Controlling gates already modified by active patches
+    bool allStaticPathsSatisfied = false;   // Static CFG confirms 0 remaining active gates contradict goal
+    std::vector<int> completePatchPathIndices; // Ordered path indices for complete multi-gate bypass / reach chain
+    std::string completePatchSummary;       // Plain-English explanation of the complete multi-gate plan
 };
 
 // Inspect a string or code area (automatically grouping case-insensitive variants such as

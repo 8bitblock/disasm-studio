@@ -262,6 +262,7 @@ struct AppContext {
     bool                           requestedAutoUnpack    = false;
     bool                           requestedAdaptiveUnpack = false;
     bool                           requestedRepackPopup   = false;
+    bool                           requestedSaveBinaryAs  = false;
     bool                           requestedSavePatchLauncher = false;
     bool                           requestedImportPatchCheckpoint = false;
     bool                           requestedAttachRealProcessForUnpacked = false;

@@ -1,5 +1,6 @@
 #include "BinaryViewTab.h"
 #include "../Core/AddressSpan.h"
+#include "../Core/PatchSet.h"
 #include "../Disasm/DisassemblerFactory.h"
 #include "../Core/StartupRequirements.h"
 #include "../Ui/Theme.h"
@@ -37,7 +38,8 @@ std::vector<uint8_t> reconstructPristineBytesFromPatches(
     // analyzers treat an empty pristineBytes span as pristine.
     if (bin.isMappedImage() || patches.empty()) return {};
     std::vector<uint8_t> pristine = bin.bytes();
-    for (const auto& p : patches) {
+    for (auto it = patches.rbegin(); it != patches.rend(); ++it) {
+        const auto& p = *it;
         if (p.orig.empty()) continue;
         uint64_t off = 0;
         if (bin.vaToOffset(p.address, off) && off <= pristine.size() &&
@@ -46,6 +48,40 @@ std::vector<uint8_t> reconstructPristineBytesFromPatches(
         }
     }
     return pristine;
+}
+
+bool isPrereqPatchSetEnabled(const ProjectState& project, uint64_t setId) {
+    if (project.patchRecoveryPending) return false;
+    if (setId == kUngroupedPatchSetId) return true;
+    const PjPatchSet* set = FindPatchSet(project.patchSets, setId);
+    return set && set->enabled;
+}
+
+std::string formatPrereqPatchDeliveryNotice(
+    const AppContext& ctx,
+    const DbgSnapshot* frameSnap,
+    uint64_t patchSetId,
+    bool liveRequested,
+    bool livePending,
+    bool& outOk) {
+    if (!isPrereqPatchSetEnabled(ctx.staticProject(), patchSetId)) {
+        outOk = false;
+        return " [WARNING: Recorded into a DISABLED patch set — enable that patch set in the Patches tab or this patch will NOT modify bytes!]";
+    }
+    if (liveRequested && livePending) {
+        return " [Queued for FILE + LIVE paused process memory — awaiting live write verification.]";
+    }
+    if (frameSnap && frameSnap->attached()) {
+        uint64_t rtBase = 0, rtSize = 0;
+        const bool exactMatch = ctx.debuggerRuntimeImage(*frameSnap, rtBase, rtSize);
+        if (!exactMatch) {
+            return " [Staged in static/unpacked FILE memory only (attached live process untouched) — use Save Patched Binary As, Repack & Continue Testing, or Export Patch Launcher (.cmd) to test.]";
+        }
+        if (frameSnap->state != DbgState::Paused) {
+            return " [Staged in static FILE memory only — attached process is RUNNING (pause debugger to patch live memory, or Save Patched Binary As / Export Launcher to run the patched executable).]";
+        }
+    }
+    return " [Staged in memory only (original .exe on disk is untouched) — click 'Save Patched Binary As...' or 'Export Patch Launcher (.cmd)...' to run the patched executable.]";
 }
 
 std::string formatBytesHexShort(std::span<const uint8_t> bytes) {
@@ -254,7 +290,7 @@ struct BinaryViewTab::PrereqAsyncService {
                     }
                     if (!isSuperseded()) {
                         res.stringGates = FindGatesRoutingToString(
-                            bin, disasm.get(), job.seedVA, job.funcSpans, job.seedKnownRefs, job.seedLabel);
+                            bin, disasm.get(), job.seedVA, job.funcSpans, job.seedKnownRefs, job.seedLabel, pristine);
                         res.hasTargetTrace = true;
                     }
                 }
@@ -640,30 +676,106 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
     };
 
     auto applyPathPatch = [&](const BranchPathAssessment& targetPath) {
+        PatchApplyOutcome outcome{};
         if (applyPatchBytes(ctx, PatchTarget{ImageVA{targetPath.recommendedPatchVA}},
                             targetPath.recommendedPatchedBytes,
                             static_cast<uint32_t>(targetPath.recommendedOrigBytes.size()),
-                            false)) {
-            prereqPatchStatusOk_ = true;
-            prereqPatchStatus_ = targetPath.recommendedPatchSummary.empty()
+                            false, &outcome)) {
+            bool ok = true;
+            std::string msg = targetPath.recommendedPatchSummary.empty()
                 ? "Committed recommended steering patch."
                 : targetPath.recommendedPatchSummary;
+            if (branchDecision_.completePatchPathIndices.size() > 1) {
+                msg += " Note: " + std::to_string(branchDecision_.completePatchPathIndices.size() - 1) +
+                       " other active gate(s) still remain in this chain — use 'Apply All Gates (Complete Plan)' to cover all paths.";
+            }
+            msg += formatPrereqPatchDeliveryNotice(
+                ctx, frameSnap_, patchDestinationSetId_, outcome.liveRequested, outcome.pending, ok);
+            prereqPatchStatusOk_ = ok;
+            prereqPatchStatus_ = std::move(msg);
             prereqOwner_ = {};
             prereqValidationDirty_ = true;
             crackmeHelperDirty_ = true;
             stateGraphAutoBuilt_ = false;
-            // Refresh ONLY Stage & String Tracer in the background (0 ms UI freeze!)
+            if (!outcome.pending) {
+                // Refresh ONLY Stage & String Tracer in the background (0 ms UI freeze!)
+                const uint32_t mask = kPrereqJobStateGraphAndBranch |
+                    (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u);
+                schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
+            }
+        } else {
+            prereqPatchStatusOk_ = false;
+            prereqPatchStatus_ = patchStatus_.empty()
+                ? "Failed to commit steering patch (bytes may have changed)."
+                : patchStatus_;
+        }
+    };
+
+    auto applyCompletePathPlan = [&]() {
+        size_t appliedCount = 0;
+        size_t failedCount = 0;
+        size_t deferredLiveCount = 0;
+        bool anyLiveRequested = false;
+        bool anyPending = false;
+        for (size_t idx = 0; idx < branchDecision_.completePatchPathIndices.size(); ++idx) {
+            const int pi = branchDecision_.completePatchPathIndices[idx];
+            if (pi < 0 || pi >= static_cast<int>(branchDecision_.paths.size())) continue;
+            const auto& p = branchDecision_.paths[static_cast<size_t>(pi)];
+            if (p.alreadyPatched || p.recommendedPatchVA == 0 || p.recommendedPatchedBytes.empty() ||
+                p.recommendedOrigBytes.size() != p.recommendedPatchedBytes.size()) {
+                continue;
+            }
+            if (anyPending) {
+                ++deferredLiveCount;
+                continue;
+            }
+            PatchApplyOutcome outcome{};
+            if (applyPatchBytes(ctx, PatchTarget{ImageVA{p.recommendedPatchVA}},
+                                p.recommendedPatchedBytes,
+                                static_cast<uint32_t>(p.recommendedOrigBytes.size()),
+                                false, &outcome)) {
+                ++appliedCount;
+                anyLiveRequested = anyLiveRequested || outcome.liveRequested;
+                anyPending = anyPending || outcome.pending;
+            } else {
+                ++failedCount;
+            }
+        }
+        prereqOwner_ = {};
+        prereqValidationDirty_ = true;
+        prereqSmoke_ = {};
+        crackmeHelperDirty_ = true;
+        stateGraphAutoBuilt_ = false;
+        if (!anyPending && appliedCount > 0) {
             const uint32_t mask = kPrereqJobStateGraphAndBranch |
                 (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u);
             schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
+        }
+        if (appliedCount > 0 && failedCount == 0 && deferredLiveCount == 0) {
+            bool ok = true;
+            prereqPatchStatus_ = "Applied complete steering plan (" + std::to_string(appliedCount) +
+                                 " controlling gate" + (appliedCount == 1 ? "" : "s") + " patched)." +
+                                 formatPrereqPatchDeliveryNotice(
+                                     ctx, frameSnap_, patchDestinationSetId_, anyLiveRequested, anyPending, ok);
+            prereqPatchStatusOk_ = ok;
+            ui::Toast(ok ? ui::ToastKind::Success : ui::ToastKind::Warn, prereqPatchStatus_);
+        } else if (appliedCount > 0 && deferredLiveCount > 0) {
+            prereqPatchStatusOk_ = true;
+            prereqPatchStatus_ = "Queued gate #1 for LIVE + FILE memory verification. Wait a moment for the live write to settle, then click 'Apply All Gates' again for the remaining " +
+                                 std::to_string(deferredLiveCount) + " gate(s) (or apply while detached to stage all at once).";
+            ui::Toast(ui::ToastKind::Info, prereqPatchStatus_);
         } else {
             prereqPatchStatusOk_ = false;
-            prereqPatchStatus_ = "Failed to commit steering patch (bytes may have changed).";
+            prereqPatchStatus_ = "Applied " + std::to_string(appliedCount) + " gate(s), " +
+                                 std::to_string(failedCount) + " failed" +
+                                 (patchStatus_.empty() ? "." : (": " + patchStatus_));
+            ui::Toast(ui::ToastKind::Warn, prereqPatchStatus_);
         }
     };
 
     ImGui::Spacing();
-    const ImVec4 hdrCol = branchDecision_.goal == BranchSteeringGoal::ReachTarget ? theme::col::good()
+    const ImVec4 hdrCol = branchDecision_.allStaticPathsSatisfied ? theme::col::good()
+                        : branchDecision_.goal == BranchSteeringGoal::ReachTarget ? theme::col::good()
                         : branchDecision_.upstreamInitCount > 0 ? theme::col::good()
                         : branchDecision_.avoidCrashCount > 0 ? theme::col::warn()
                         : theme::col::accent();
@@ -700,9 +812,25 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
             }
         }
 
-        // One-click top recommended patch button right in the advisor header bar
-        if (branchDecision_.bestPathIndex >= 0 &&
-            branchDecision_.bestPathIndex < static_cast<int>(branchDecision_.paths.size())) {
+        // Complete multi-gate apply or single top recommended patch button right in the advisor header bar
+        if (branchDecision_.allStaticPathsSatisfied) {
+            ui::SameLineIfFits(220.0f * scale);
+            ui::Badge("ALL STATIC PATHS SATISFIED", theme::col::good());
+        } else if (!bin.isMappedImage() && branchDecision_.completePatchPathIndices.size() > 1) {
+            ui::SameLineIfFits(280.0f * scale);
+            char allBtnLbl[96];
+            std::snprintf(allBtnLbl, sizeof(allBtnLbl),
+                          "Apply All %zu Gates (Complete Plan)##bd_apply_all",
+                          branchDecision_.completePatchPathIndices.size());
+            if (ui::AccentButton(allBtnLbl, theme::col::good(),
+                                 branchDecision_.completePatchSummary.empty()
+                                     ? "Apply every CFG-verified controlling gate required to satisfy this steering goal."
+                                     : branchDecision_.completePatchSummary.c_str(),
+                                 true)) {
+                applyCompletePathPlan();
+            }
+        } else if (branchDecision_.bestPathIndex >= 0 &&
+                   branchDecision_.bestPathIndex < static_cast<int>(branchDecision_.paths.size())) {
             const auto& best = branchDecision_.paths[static_cast<size_t>(branchDecision_.bestPathIndex)];
             const bool canApplyBest =
                 !bin.isMappedImage() &&
@@ -748,6 +876,12 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
 
         ImGui::Spacing();
         ImGui::TextColored(hdrCol, "%s", branchDecision_.decisionSummary.c_str());
+
+        if (branchDecision_.completePatchPathIndices.size() > 1 &&
+            !branchDecision_.completePatchSummary.empty()) {
+            ImGui::TextColored(theme::col::warn(), "Multi-gate chain: %s",
+                               branchDecision_.completePatchSummary.c_str());
+        }
 
         // Case-variant sibling string strip (e.g. "platform manager not initialized" + "Platform Manager not initialized")
         if (branchDecision_.matchedStrings.size() > 1) {
@@ -902,6 +1036,13 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
             ImGui::Spacing();
 
             ui::Badge(BranchPathGoalVerdictName(branchDecision_.goal, sel.verdict), verdictColor(sel.verdict));
+            if (sel.cfgVerified && sel.patchEffectVerified) {
+                ImGui::SameLine();
+                ui::Badge("CFG PROVEN", theme::col::good());
+            } else if (sel.cfgVerified) {
+                ImGui::SameLine();
+                ui::Badge("CFG VERIFIED", theme::col::accent());
+            }
             ImGui::SameLine();
             ui::PushMono();
             ImGui::Text("Branch #%u: %s @ 0x%llX", sel.pathIndex, sel.functionName.c_str(),
@@ -911,6 +1052,11 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("-> \"%s\" (0x%llX)", sel.stringText.c_str(),
                                     static_cast<unsigned long long>(sel.stringVA));
+            }
+            if (sel.isPartOfMultiGateChain && sel.siblingActiveGatesInFn > 0) {
+                ImGui::TextColored(theme::col::warn(),
+                    "Multi-gate chain: %u other active controlling gate(s) in this function also affect this target.",
+                    sel.siblingActiveGatesInFn);
             }
 
             ImGui::TextColored(theme::col::accent(), "When it triggers:");
@@ -1559,22 +1705,32 @@ void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
                         if (!plan.ok) {
                             prereqPatchStatusOk_ = false;
                             prereqPatchStatus_ = plan.error;
-                        } else if (applyPatchBytes(ctx, PatchTarget{ImageVA{plan.targetVA}},
-                                                   plan.patchedBytes,
-                                                   static_cast<uint32_t>(plan.origBytes.size()),
-                                                   false)) {
-                            prereqPatchStatusOk_ = true;
-                            prereqPatchStatus_ = plan.summary;
-                            prereqOwner_ = {};
-                            prereqValidationDirty_ = true;
-                            crackmeHelperDirty_ = true;
-                            stateGraphAutoBuilt_ = false;
-                            const uint32_t mask = kPrereqJobStateGraphAndBranch |
-                                (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u);
-                            schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
                         } else {
-                            prereqPatchStatusOk_ = false;
-                            prereqPatchStatus_ = "Failed to commit prerequisite gate patch.";
+                            PatchApplyOutcome outcome{};
+                            if (applyPatchBytes(ctx, PatchTarget{ImageVA{plan.targetVA}},
+                                                plan.patchedBytes,
+                                                static_cast<uint32_t>(plan.origBytes.size()),
+                                                false, &outcome)) {
+                                bool ok = true;
+                                prereqPatchStatus_ = plan.summary +
+                                    formatPrereqPatchDeliveryNotice(
+                                        ctx, frameSnap_, patchDestinationSetId_, outcome.liveRequested, outcome.pending, ok);
+                                prereqPatchStatusOk_ = ok;
+                                prereqOwner_ = {};
+                                prereqValidationDirty_ = true;
+                                crackmeHelperDirty_ = true;
+                                stateGraphAutoBuilt_ = false;
+                                if (!outcome.pending) {
+                                    const uint32_t mask = kPrereqJobStateGraphAndBranch |
+                                        (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u);
+                                    schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
+                                }
+                            } else {
+                                prereqPatchStatusOk_ = false;
+                                prereqPatchStatus_ = patchStatus_.empty()
+                                    ? "Failed to commit prerequisite gate patch."
+                                    : patchStatus_;
+                            }
                         }
                     }
                 }
@@ -1631,8 +1787,10 @@ void BinaryViewTab::jumpToStringControllingGate(
         if (const std::vector<uint64_t>* refs = xrefIndex_.sources(stringVA); refs && !refs->empty()) {
             knownRefs = *refs;
         }
+        const std::vector<uint8_t> pristine =
+            reconstructPristineBytesFromPatches(bin, ctx.staticProject().patches);
         stringGateNavRoutes_ = FindGatesRoutingToString(
-            bin, ctx.staticDisassembler(), stringVA, funcSpans, knownRefs, stringText);
+            bin, ctx.staticDisassembler(), stringVA, funcSpans, knownRefs, stringText, pristine);
         stringGateNavVA_ = stringVA;
         stringGateNavImageRev_ = curRev;
         stringGateNavIndex_ = 0;
@@ -1898,6 +2056,14 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
         ui::SameLineIfFits(165.0f * scale);
         if (ImGui::SmallButton("Repack & Continue Testing...")) ctx.requestedRepackPopup = true;
         if (!ctx.staticProject().patches.empty()) {
+            if (!bin.isMappedImage()) {
+                ui::SameLineIfFits(185.0f * scale);
+                if (ui::AccentButton("Save Patched Binary As...", theme::col::good(),
+                                     "Write a standalone patched copy of this executable to disk so you can run and test your patches immediately.",
+                                     true)) {
+                    ctx.requestedSaveBinaryAs = true;
+                }
+            }
             ui::SameLineIfFits(195.0f * scale);
             if (ui::AccentButton("Export Patch Launcher (.cmd)...", theme::col::accent(),
                                  "Export a safe .cmd + .dspatch launcher that keeps the original executable untouched on disk.",
@@ -1971,7 +2137,21 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                       prereqPatchStatusOk_ ? theme::col::good() : theme::col::warn());
             ImGui::SameLine();
             ImGui::TextWrapped("%s", prereqPatchStatus_.c_str());
-            ImGui::SameLine();
+            if (prereqPatchStatusOk_ && !ctx.staticProject().patches.empty() && !bin.isMappedImage()) {
+                if (ui::AccentButton("Save Patched Binary As...##prereq_st_save", theme::col::good(),
+                                     "Save a runnable patched copy of the executable to disk.", true)) {
+                    ctx.requestedSaveBinaryAs = true;
+                }
+                if (validPe) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Export Patch Launcher (.cmd)...##prereq_st_cmd")) {
+                        ctx.requestedSavePatchLauncher = true;
+                    }
+                }
+                ImGui::SameLine();
+            } else {
+                ImGui::SameLine();
+            }
             if (ImGui::SmallButton("Dismiss##prereq_st")) prereqPatchStatus_.clear();
         }
         ImGui::EndChild();
@@ -2107,23 +2287,31 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
             prereqPatchStatus_ = plan.error;
             return;
         }
+        PatchApplyOutcome outcome{};
         if (applyPatchBytes(ctx, PatchTarget{ImageVA{plan.targetVA}}, plan.patchedBytes,
-                            static_cast<uint32_t>(plan.origBytes.size()), false)) {
-            prereqPatchStatusOk_ = true;
-            prereqPatchStatus_ = plan.summary;
+                            static_cast<uint32_t>(plan.origBytes.size()), false, &outcome)) {
+            bool ok = true;
+            prereqPatchStatus_ = plan.summary +
+                formatPrereqPatchDeliveryNotice(
+                    ctx, frameSnap_, patchDestinationSetId_, outcome.liveRequested, outcome.pending, ok);
+            prereqPatchStatusOk_ = ok;
             prereqOwner_ = {};
             prereqValidationDirty_ = true;
             prereqSmoke_ = {};
             crackmeHelperDirty_ = true;
             stateGraphAutoBuilt_ = false;
-            const uint32_t mask = (prereqSubTab_ == 2)
-                ? (kPrereqJobStateGraphAndBranch | (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u))
-                : (prereqSubTab_ == 0 ? (kPrereqJobOverview | kPrereqJobCrackmeHelper) : kPrereqJobOverview);
-            schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
+            if (!outcome.pending) {
+                const uint32_t mask = (prereqSubTab_ == 2)
+                    ? (kPrereqJobStateGraphAndBranch | (stateGraphSeedVA_ != 0 ? kPrereqJobTargetTrace : 0u))
+                    : (prereqSubTab_ == 0 ? (kPrereqJobOverview | kPrereqJobCrackmeHelper) : kPrereqJobOverview);
+                schedulePrereqWork(ctx, mask, stateGraphSeedVA_, stateGraphSeedLabel_);
+            }
         } else {
             prereqPatchStatusOk_ = false;
-            prereqPatchStatus_ = "Failed to commit FILE patch at 0x" +
-                ([](uint64_t v) { char b[32]; std::snprintf(b, sizeof(b), "%llX", static_cast<unsigned long long>(v)); return std::string(b); })(plan.targetVA) + ".";
+            prereqPatchStatus_ = patchStatus_.empty()
+                ? ("Failed to commit FILE patch at 0x" +
+                    ([](uint64_t v) { char b[32]; std::snprintf(b, sizeof(b), "%llX", static_cast<unsigned long long>(v)); return std::string(b); })(plan.targetVA) + ".")
+                : patchStatus_;
         }
     };
 
@@ -2500,20 +2688,31 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                             if (!bin.isMappedImage() && !st.alreadySatisfied && !st.patchedBytes.empty()) {
                                 ImGui::SameLine();
                                 if (ImGui::SmallButton("Apply Step")) {
+                                    PatchApplyOutcome outcome{};
                                     if (applyPatchBytes(ctx, PatchTarget{ImageVA{st.targetVA}},
                                                         st.patchedBytes,
                                                         static_cast<uint32_t>(st.origBytes.size()),
-                                                        false)) {
-                                        prereqPatchStatusOk_ = true;
+                                                        false, &outcome)) {
+                                        bool ok = true;
                                         prereqPatchStatus_ = "Applied stage patch step #" + std::to_string(st.order) +
-                                                             ": " + st.title;
+                                                             ": " + st.title +
+                                                             formatPrereqPatchDeliveryNotice(
+                                                                 ctx, frameSnap_, patchDestinationSetId_,
+                                                                 outcome.liveRequested, outcome.pending, ok);
+                                        prereqPatchStatusOk_ = ok;
                                         prereqOwner_ = {};
                                         prereqValidationDirty_ = true;
                                         crackmeHelperDirty_ = true;
+                                        if (!outcome.pending) {
+                                            schedulePrereqWork(ctx, kPrereqJobOverview | kPrereqJobCrackmeHelper,
+                                                               stateGraphSeedVA_, stateGraphSeedLabel_);
+                                        }
                                     } else {
                                         prereqPatchStatusOk_ = false;
-                                        prereqPatchStatus_ = "Failed to apply stage patch step at 0x" +
-                                            ([](uint64_t v) { char b[32]; std::snprintf(b, sizeof(b), "%llX", static_cast<unsigned long long>(v)); return std::string(b); })(st.targetVA);
+                                        prereqPatchStatus_ = patchStatus_.empty()
+                                            ? ("Failed to apply stage patch step at 0x" +
+                                                ([](uint64_t v) { char b[32]; std::snprintf(b, sizeof(b), "%llX", static_cast<unsigned long long>(v)); return std::string(b); })(st.targetVA))
+                                            : patchStatus_;
                                     }
                                 }
                             }
@@ -2541,15 +2740,25 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                                              "Commit every selected pending step in dependency order.")) {
                             size_t appliedCount = 0;
                             size_t failedCount = 0;
+                            size_t deferredLiveCount = 0;
+                            bool anyLiveRequested = false;
+                            bool anyPending = false;
                             for (size_t si = 0; si < cm.patchSteps.size(); ++si) {
                                 const auto& st = cm.patchSteps[si];
                                 if (!crackmeStepSelected_[si] || st.alreadySatisfied || st.patchedBytes.empty())
                                     continue;
+                                if (anyPending) {
+                                    ++deferredLiveCount;
+                                    continue;
+                                }
+                                PatchApplyOutcome outcome{};
                                 if (applyPatchBytes(ctx, PatchTarget{ImageVA{st.targetVA}},
                                                     st.patchedBytes,
                                                     static_cast<uint32_t>(st.origBytes.size()),
-                                                    false)) {
+                                                    false, &outcome)) {
                                     ++appliedCount;
+                                    anyLiveRequested = anyLiveRequested || outcome.liveRequested;
+                                    anyPending = anyPending || outcome.pending;
                                 } else {
                                     ++failedCount;
                                 }
@@ -2558,19 +2767,41 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                             prereqValidationDirty_ = true;
                             prereqSmoke_ = {};
                             crackmeHelperDirty_ = true;
-                            if (failedCount == 0 && appliedCount > 0) {
-                                prereqPatchStatusOk_ = true;
+                            if (!anyPending && appliedCount > 0) {
+                                schedulePrereqWork(ctx, kPrereqJobOverview | kPrereqJobCrackmeHelper,
+                                                   stateGraphSeedVA_, stateGraphSeedLabel_);
+                            }
+                            if (failedCount == 0 && appliedCount > 0 && deferredLiveCount == 0) {
+                                bool ok = true;
                                 prereqPatchStatus_ = "Applied " + std::to_string(appliedCount) +
-                                                     " ordered stage patch step(s) cleanly (upstream setup preserved, required stage enabled, final gate patched).";
-                                ui::Toast(ui::ToastKind::Success, prereqPatchStatus_);
+                                                     " ordered stage patch step(s) cleanly (upstream setup preserved, required stage enabled, final gate patched)." +
+                                                     formatPrereqPatchDeliveryNotice(
+                                                         ctx, frameSnap_, patchDestinationSetId_,
+                                                         anyLiveRequested, anyPending, ok);
+                                prereqPatchStatusOk_ = ok;
+                                ui::Toast(ok ? ui::ToastKind::Success : ui::ToastKind::Warn, prereqPatchStatus_);
+                            } else if (appliedCount > 0 && deferredLiveCount > 0) {
+                                prereqPatchStatusOk_ = true;
+                                prereqPatchStatus_ = "Queued step #1 for LIVE + FILE verification. Click 'Apply Selected Patch Bundle' again once the live write completes for the remaining " +
+                                                     std::to_string(deferredLiveCount) + " step(s) (or detach to stage all at once).";
+                                ui::Toast(ui::ToastKind::Info, prereqPatchStatus_);
                             } else {
                                 prereqPatchStatusOk_ = false;
                                 prereqPatchStatus_ = "Applied " + std::to_string(appliedCount) +
-                                                     " step(s), " + std::to_string(failedCount) + " failed.";
+                                                     " step(s), " + std::to_string(failedCount) + " failed" +
+                                                     (patchStatus_.empty() ? "." : (": " + patchStatus_));
                                 ui::Toast(ui::ToastKind::Warn, prereqPatchStatus_);
                             }
                         }
                         if (pendingSelected == 0) ImGui::EndDisabled();
+                        if (!ctx.staticProject().patches.empty()) {
+                            ui::SameLineIfFits(210.0f * scale);
+                            if (ui::AccentButton("Save Patched Binary As...##cm_save", theme::col::good(),
+                                                 "Write a standalone patched executable to disk so you can test it immediately.",
+                                                 true)) {
+                                ctx.requestedSaveBinaryAs = true;
+                            }
+                        }
                         if (validPe && !ctx.staticProject().patches.empty()) {
                             ui::SameLineIfFits(245.0f * scale);
                             if (ui::AccentButton("Export Safe Patch Launcher (.cmd)...", theme::col::accent(),

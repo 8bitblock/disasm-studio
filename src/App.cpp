@@ -12253,6 +12253,10 @@ void App::render() {
         ctx_.requestedRepackPopup = false;
         repackPopup_.open = true;
     }
+    if (ctx_.requestedSaveBinaryAs) {
+        ctx_.requestedSaveBinaryAs = false;
+        saveBinaryAs();
+    }
     if (ctx_.requestedSavePatchLauncher) {
         ctx_.requestedSavePatchLauncher = false;
         (void)savePatchLauncher(false);
