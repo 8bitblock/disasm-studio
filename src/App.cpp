@@ -1730,6 +1730,42 @@ bool AppContext::debuggerPairedUnpackedImage(const DbgSnapshot& snap, uint64_t& 
     return true;
 }
 
+bool AppContext::debuggerPairedUnpackedRuntimeVA(const DbgSnapshot& snap, uint64_t fileVA,
+                                                 uint64_t& runtimeVA) const {
+    runtimeVA = 0;
+    const BinaryFile& binary = staticBinary();
+    uint64_t pairedBase = 0, pairedSize = 0;
+    if (!debuggerPairedUnpackedImage(snap, pairedBase, pairedSize) ||
+        fileVA < binary.imageBase())
+        return false;
+    const AddressInspection inspected = InspectAddress(binary, fileVA);
+    if (!inspected.staticMapped || !inspected.rva.valid) return false;
+    const uint64_t rva = inspected.rva.value;
+    return rva < pairedSize && CheckedAddressAdd(pairedBase, rva, runtimeVA);
+}
+
+bool AppContext::debuggerPairedUnpackedLiveToStaticVA(const DbgSnapshot& snap, uint64_t liveVA,
+                                                      uint64_t& fileVA) const {
+    fileVA = 0;
+    const BinaryFile& binary = staticBinary();
+    uint64_t pairedBase = 0, pairedSize = 0;
+    if (!debuggerPairedUnpackedImage(snap, pairedBase, pairedSize) ||
+        liveVA < pairedBase)
+        return false;
+    const uint64_t rva = liveVA - pairedBase;
+    if (rva >= pairedSize ||
+        !CheckedAddressAdd(binary.imageBase(), rva, fileVA)) {
+        fileVA = 0;
+        return false;
+    }
+    size_t available = 0;
+    if (!binary.ptrFromVA(fileVA, available) || !available) {
+        fileVA = 0;
+        return false;
+    }
+    return true;
+}
+
 ProjectState AppContext::projectForBinary(const BinaryFile& binary, Engine& engine,
                                           Arch& arch, bool applySavedArchEngine,
                                           bool loadSavedState,

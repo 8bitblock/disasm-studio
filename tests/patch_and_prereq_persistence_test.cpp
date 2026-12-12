@@ -7,6 +7,7 @@
 //      and automatic `StartupReqKind::StateGate` discovery in `AnalyzeStartupRequirements`).
 //   3. Disk-backed `PersistentAnalysisCache` round-trip, key invalidation, and checksum guard.
 //
+#include "Core/AddressInspector.h"
 #include "Core/ArtifactWrite.h"
 #include "Core/AttachImagePolicy.h"
 #include "Core/BinaryFile.h"
@@ -1355,6 +1356,340 @@ static void testMultiBranchStringPathDecisionAdvisor() {
     CHECK(verifiedCleanDirect);
 }
 
+static void testIndirectAndDynamicStringRecovery() {
+    auto basePe = buildCrackmeLoginAndUsernameHashPe64();
+    std::memset(&basePe[0x400], 0xCC, 0x400);
+    std::memset(&basePe[0x800], 0x00, 0x400);
+
+    // bootstrap_app @ 0x140001040 (raw 0x440) -> gates call init_platform_manager (0x140001100)
+    const uint8_t fnBootstrap[] = {
+        0x85, 0xC9,                         // test ecx, ecx
+        0x74, 0x05,                         // je +5 (skips call)
+        0xE8, 0xB7, 0x00, 0x00, 0x00,       // call 0x140001100
+        0xC3                                // ret
+    };
+    std::memcpy(&basePe[0x440], fnBootstrap, sizeof(fnBootstrap));
+
+    // init_platform_manager @ 0x140001100 (raw 0x500): writes [0x140002340] = 1
+    const uint8_t fnInitMgr[] = {
+        0xC6, 0x05, 0x39, 0x12, 0x00, 0x00, 0x01, // mov byte ptr [0x140002340], 1
+        0xC3                                      // ret
+    };
+    std::memcpy(&basePe[0x500], fnInitMgr, sizeof(fnInitMgr));
+
+    // use_table_error @ 0x140001180 (raw 0x580):
+    //   NO direct reference to string 0x140002100! Instead loads const char* pointer from
+    //   table slot 0x140002200 (which holds uint64_t 0x140002100).
+    //   0x140001180: cmp byte ptr [0x140002340], 0   (80 3D B9 11 00 00 00)
+    //   0x140001187: je 0x14000118F                  (74 06)
+    //   0x140001189: mov eax, 1                      (B8 01 00 00 00)
+    //   0x14000118E: ret                             (C3)
+    //   0x14000118F: mov rax, [rip+0x106A]           (48 8B 05 6A 10 00 00) -> 0x140001196 + 0x106A = 0x140002200
+    //   0x140001196: xor eax, eax                    (31 C0)
+    //   0x140001198: ret                             (C3)
+    const uint8_t fnTableErr[] = {
+        0x80, 0x3D, 0xB9, 0x11, 0x00, 0x00, 0x00,
+        0x74, 0x06,
+        0xB8, 0x01, 0x00, 0x00, 0x00,
+        0xC3,
+        0x48, 0x8B, 0x05, 0x6A, 0x10, 0x00, 0x00,
+        0x31, 0xC0,
+        0xC3
+    };
+    std::memcpy(&basePe[0x580], fnTableErr, sizeof(fnTableErr));
+
+    // use_movabs_error @ 0x140001200 (raw 0x600):
+    //   References string 0x140002160 via x64 `movabs rax, 0x140002160`
+    //   0x140001200: test ecx, ecx                   (85 C9)
+    //   0x140001202: je 0x14000120A                  (74 06)
+    //   0x140001204: mov eax, 1                      (B8 01 00 00 00)
+    //   0x140001209: ret                             (C3)
+    //   0x14000120A: movabs rax, 0x140002160         (48 B8 60 21 00 40 01 00 00 00)
+    //   0x140001214: xor eax, eax                    (31 C0)
+    //   0x140001216: ret                             (C3)
+    const uint8_t fnMovabsErr[] = {
+        0x85, 0xC9,
+        0x74, 0x06,
+        0xB8, 0x01, 0x00, 0x00, 0x00,
+        0xC3,
+        0x48, 0xB8, 0x60, 0x21, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,
+        0x31, 0xC0,
+        0xC3
+    };
+    std::memcpy(&basePe[0x600], fnMovabsErr, sizeof(fnMovabsErr));
+
+    // Strings in .rdata (raw 0x800 -> VA 0x140002000):
+    const char* sTable = "Platform Manager not initialized";   // @ 0x140002100 (raw 0x900) via pointer table 0x140002200
+    const char* sMovabs = "session not started";               // @ 0x140002160 (raw 0x960) via movabs
+    const char* sUnrefSib = "platform manager not initialized";// @ 0x1400021C0 (raw 0x9C0) unreferenced lowercase sibling!
+    const char* sTrulyDyn = "runtime dynamic feature not initialized"; // @ 0x140002280 (raw 0xA80) truly 0 refs!
+    std::memcpy(&basePe[0x900], sTable, std::strlen(sTable) + 1);
+    std::memcpy(&basePe[0x960], sMovabs, std::strlen(sMovabs) + 1);
+    std::memcpy(&basePe[0x9C0], sUnrefSib, std::strlen(sUnrefSib) + 1);
+    std::memcpy(&basePe[0xA80], sTrulyDyn, std::strlen(sTrulyDyn) + 1);
+
+    // Pointer-table slot @ VA 0x140002200 (raw 0xA00) -> points to 0x140002100
+    const uint64_t ptrVal = 0x140002100ULL;
+    std::memcpy(&basePe[0xA00], &ptrVal, sizeof(ptrVal));
+
+    const auto tmpPath = std::filesystem::temp_directory_path() / "ds_indirect_str_test.exe";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(basePe.data()), static_cast<std::streamsize>(basePe.size()));
+    }
+    BinaryFile bin;
+    CHECK(bin.load(tmpPath.string()));
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+
+    std::vector<StartupFunctionSpan> funcs = {
+        {0x140001040ULL, 0x10u, "bootstrap_app"},
+        {0x140001100ULL, 0x10u, "init_platform_manager"},
+        {0x140001180ULL, 0x20u, "use_table_error"},
+        {0x140001200ULL, 0x20u, "use_movabs_error"},
+        {0x140001300ULL, 0x20u, "PlatformManager_CheckReady"},
+        {0x140001340ULL, 0x20u, "unrelated_draw_ui"},
+        {0x140001380ULL, 0x20u, "sub_140001380"},
+    };
+    std::vector<StartupStringRef> strs = {
+        {0x140002100ULL, "Platform Manager not initialized"},
+        {0x140002160ULL, "session not started"},
+        {0x1400021C0ULL, "platform manager not initialized"},
+        {0x140002280ULL, "runtime dynamic feature not initialized"},
+    };
+
+    // 1. 1-hop pointer-table indirection resolves 0x140002100 -> gate 0x140001187 -> upstream init!
+    const auto tableRoutes = FindGatesRoutingToString(bin, nullptr, 0x140002100ULL, funcs, {}, sTable);
+    CHECK(!tableRoutes.empty());
+    if (!tableRoutes.empty()) CHECK(tableRoutes[0].gateVA == 0x140001187ULL);
+
+    const auto tableDiag = DiagnoseUnstartedFunctionPrerequisites(
+        bin, nullptr, 0x140002100ULL, basePe, funcs, strs);
+    CHECK(tableDiag.valid);
+    CHECK(tableDiag.resolvedStaticCodeRef);
+    CHECK(tableDiag.targetFunctionVA == 0x140001180ULL);
+    CHECK(tableDiag.refResolutionNote.find("pointer table") != std::string::npos);
+
+    // 2. x64 `movabs reg, imm64` resolves 0x140002160 -> gate 0x140001202!
+    const auto movabsRoutes = FindGatesRoutingToString(bin, nullptr, 0x140002160ULL, funcs, {}, sMovabs);
+    CHECK(!movabsRoutes.empty());
+    if (!movabsRoutes.empty()) CHECK(movabsRoutes[0].gateVA == 0x140001202ULL);
+
+    // 3. Unreferenced lowercase sibling (0x1400021C0) automatically pivots to Title-Case sibling (0x140002100)
+    const auto sibDiag = DiagnoseUnstartedFunctionPrerequisites(
+        bin, nullptr, 0x1400021C0ULL, basePe, funcs, strs);
+    CHECK(sibDiag.valid);
+    CHECK(sibDiag.resolvedStaticCodeRef);
+    CHECK(sibDiag.targetFunctionVA == 0x140001180ULL);
+    CHECK(sibDiag.refResolutionNote.find("case-variant sibling") != std::string::npos);
+
+    // 4. Truly unreferenced/dynamic string (0x140002280) reports honestly without a bogus check node
+    const auto dynDiag = DiagnoseUnstartedFunctionPrerequisites(
+        bin, nullptr, 0x140002280ULL, basePe, funcs, strs);
+    CHECK(dynDiag.valid);
+    CHECK(!dynDiag.resolvedStaticCodeRef);
+
+    const auto dynGraph = BuildStartupStateDependencyGraph(
+        bin, nullptr, basePe, funcs, strs, 0x140002280ULL, sTrulyDyn);
+    CHECK(dynGraph.valid);
+    bool sawBogusDataCheckNode = false;
+    bool sawHonestUnrefLabel = false;
+    for (const auto& n : dynGraph.nodes) {
+        if (n.kind == StartupStateGraphNodeKind::StringCheckSite && n.address == 0x140002280ULL)
+            sawBogusDataCheckNode = true;
+        if (n.kind == StartupStateGraphNodeKind::UninitializedString && n.address == 0x140002280ULL &&
+            n.subtitle.find("no static xref") != std::string::npos)
+            sawHonestUnrefLabel = true;
+    }
+    CHECK(!sawBogusDataCheckNode);
+    CHECK(sawHonestUnrefLabel);
+
+    // 5. FindKeywordRelatedFunctions ranks matching platform/manager functions cleanly
+    const auto kwCands = FindKeywordRelatedFunctions("platform manager not initialized", funcs, 8);
+    CHECK(kwCands.size() == 2u);
+    if (kwCands.size() >= 2u) {
+        CHECK(kwCands[0].functionName == "init_platform_manager" ||
+              kwCands[0].functionName == "PlatformManager_CheckReady");
+        CHECK(kwCands[1].functionName == "init_platform_manager" ||
+              kwCands[1].functionName == "PlatformManager_CheckReady");
+    }
+}
+
+void testDisasmBranchPathOverlayAndPairedRva() {
+    // Build a minimal PE64 with TWO separate precursor branches converging on
+    // "Platform Manager not initialized" / "platform manager not initialized":
+    //   Branch A (0x140001180): checks state flag -> upstream init gate at 0x140001040
+    //   Branch B (0x1400011C0): checks pointer -> crash-risk null deref
+    std::vector<uint8_t> basePe(0x1000, 0x00);
+    basePe[0] = 'M'; basePe[1] = 'Z';
+    const uint32_t peOff = 0x80;
+    std::memcpy(&basePe[0x3C], &peOff, 4);
+    basePe[peOff + 0] = 'P'; basePe[peOff + 1] = 'E';
+    const uint16_t machine = 0x8664;
+    const uint16_t numSec = 2;
+    const uint16_t optSize = 0xF0;
+    std::memcpy(&basePe[peOff + 4], &machine, 2);
+    std::memcpy(&basePe[peOff + 6], &numSec, 2);
+    std::memcpy(&basePe[peOff + 20], &optSize, 2);
+    const uint16_t optMagic = 0x020B;
+    std::memcpy(&basePe[peOff + 24], &optMagic, 2);
+    const uint64_t imageBase = 0x140000000ULL;
+    const uint32_t sizeOfImage = 0x3000;
+    const uint32_t sizeOfHeaders = 0x400;
+    std::memcpy(&basePe[peOff + 24 + 24], &imageBase, 8);
+    std::memcpy(&basePe[peOff + 24 + 56], &sizeOfImage, 4);
+    std::memcpy(&basePe[peOff + 24 + 60], &sizeOfHeaders, 4);
+
+    auto writeSec = [&](size_t idx, const char* name, uint32_t vsize, uint32_t vaddr,
+                        uint32_t rsize, uint32_t roff, uint32_t chars) {
+        const size_t sh = peOff + 24 + optSize + idx * 40;
+        std::memcpy(&basePe[sh], name, std::strlen(name));
+        std::memcpy(&basePe[sh + 8], &vsize, 4);
+        std::memcpy(&basePe[sh + 12], &vaddr, 4);
+        std::memcpy(&basePe[sh + 16], &rsize, 4);
+        std::memcpy(&basePe[sh + 20], &roff, 4);
+        std::memcpy(&basePe[sh + 36], &chars, 4);
+    };
+    writeSec(0, ".text",  0x400, 0x1000, 0x400, 0x400, 0x60000020u);
+    writeSec(1, ".rdata", 0x800, 0x2000, 0x800, 0x800, 0xC0000040u);
+
+    auto codeAt = [&](uint64_t va) -> uint8_t* {
+        return &basePe[0x400 + static_cast<size_t>(va - 0x140001000ULL)];
+    };
+
+    // Upstream bootstrap @ 0x140001040: test eax, eax; jz +5 (skip init); call init_mgr (0x140001100); ret
+    {
+        uint8_t* c = codeAt(0x140001040ULL);
+        c[0] = 0x85; c[1] = 0xC0;           // test eax, eax
+        c[2] = 0x74; c[3] = 0x05;           // jz +5 -> 0x140001049
+        c[4] = 0xE8;
+        const int32_t rel = static_cast<int32_t>(0x140001100LL - 0x140001049LL);
+        std::memcpy(c + 5, &rel, 4);
+        c[9] = 0xC3;
+    }
+    // init_mgr @ 0x140001100: mov byte [rip + disp -> 0x140002340], 1; ret
+    {
+        uint8_t* c = codeAt(0x140001100ULL);
+        c[0] = 0xC6; c[1] = 0x05;
+        const int32_t disp = static_cast<int32_t>(0x140002340LL - 0x140001107LL);
+        std::memcpy(c + 2, &disp, 4);
+        c[6] = 0x01;
+        c[7] = 0xC3;
+    }
+    // Single function with TWO separate precursor paths converging on error ref @ 0x1400011A0:
+    //   0x140001180: cmp byte [0x140002340], 0 (7 bytes)
+    //   0x140001187: jz 0x1400011A0            (2 bytes -> rel8 = +0x17)  [Path A: state flag]
+    //   0x140001189: test rbx, rbx             (3 bytes: 48 85 DB)
+    //   0x14000118C: jz 0x1400011A0            (2 bytes -> rel8 = +0x12)  [Path B: null ptr]
+    //   0x14000118E: mov rax, [rbx+0x10]       (4 bytes: 48 8B 43 10)     [null deref crash risk!]
+    //   0x140001192: ret                       (1 byte)
+    //   0x1400011A0: lea rcx, [rip -> 0x140002100] (7 bytes: 48 8D 0D ...)
+    //   0x1400011A7: ret
+    {
+        uint8_t* c = codeAt(0x140001180ULL);
+        c[0] = 0x80; c[1] = 0x3D;
+        const int32_t flagDisp = static_cast<int32_t>(0x140002340LL - 0x140001187LL);
+        std::memcpy(c + 2, &flagDisp, 4);
+        c[6] = 0x00;                        // 0x140001180: cmp byte [0x140002340], 0
+        c[7] = 0x74; c[8] = 0x17;           // 0x140001187: jz 0x1400011A0
+        c[9] = 0x48; c[10] = 0x85; c[11] = 0xDB; // 0x140001189: test rbx, rbx
+        c[12] = 0x74; c[13] = 0x12;         // 0x14000118C: jz 0x1400011A0
+        c[14] = 0x48; c[15] = 0x8B; c[16] = 0x43; c[17] = 0x10; // mov rax, [rbx+0x10]
+        c[18] = 0xC3;
+
+        uint8_t* errBlock = codeAt(0x1400011A0ULL);
+        errBlock[0] = 0x48; errBlock[1] = 0x8D; errBlock[2] = 0x0D;
+        const int32_t strDisp = static_cast<int32_t>(0x140002100LL - 0x1400011A7LL);
+        std::memcpy(errBlock + 3, &strDisp, 4);
+        errBlock[7] = 0xC3;
+    }
+
+    const char* sErr = "Platform Manager not initialized";
+    std::memcpy(&basePe[0x900], sErr, std::strlen(sErr) + 1); // VA 0x140002100
+
+    const auto tmpPath = std::filesystem::temp_directory_path() / "ds_disasm_branch_overlay_test.exe";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(basePe.data()), static_cast<std::streamsize>(basePe.size()));
+    }
+    BinaryFile bin;
+    CHECK(bin.load(tmpPath.string()));
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+
+    std::vector<StartupFunctionSpan> funcs = {
+        {0x140001040ULL, 0x10u, "bootstrap_app"},
+        {0x140001100ULL, 0x10u, "init_mgr"},
+        {0x140001180ULL, 0x30u, "check_platform_mgr"},
+    };
+    std::vector<StartupStringRef> strs = {
+        {0x140002100ULL, sErr},
+    };
+
+    const auto rep = AnalyzeMultiBranchStringPaths(bin, nullptr, basePe, funcs, strs, 0x140002100ULL, sErr);
+    CHECK(rep.valid);
+    CHECK(rep.paths.size() == 2u);
+
+    const DisasmBranchOverlay ov = BuildDisasmBranchOverlay(bin, rep);
+    CHECK(ov.valid);
+    CHECK(ov.tracks.size() == 2u);
+    if (ov.tracks.size() == 2u) {
+        CHECK(ov.tracks[0].lane == 0u);
+        CHECK(ov.tracks[1].lane == 1u);
+        CHECK(ov.tracks[0].gateTargetVA == 0x1400011A0ULL);
+        CHECK(ov.tracks[1].gateTargetVA == 0x1400011A0ULL);
+        CHECK(ov.tracks[0].refCodeVA == 0x1400011A0ULL);
+        CHECK(ov.tracks[1].refCodeVA == 0x1400011A0ULL);
+        CHECK(ov.tracks[0].verdict == BranchPathVerdict::RecommendedUpstreamInit);
+        CHECK(ov.tracks[1].verdict == BranchPathVerdict::AvoidNullDerefOrCrash);
+        CHECK(ov.tracks[0].upstreamGateVA == 0x140001042ULL);
+        CHECK(ov.tracks[0].conditionStartVA == 0x140001180ULL);
+        CHECK(ov.tracks[1].conditionStartVA == 0x140001189ULL);
+        CHECK(ov.tracks[0].waypoints.size() >= 3u);
+
+        // Both tracks converge on the shared error string ref 0x1400011A0
+        int primary = -1;
+        DisasmBranchRowRole role = DisasmBranchRowRole::None;
+        uint32_t mask = 0;
+        CHECK(LookupDisasmBranchOverlayAtVA(ov, 0x1400011A0ULL, 0, primary, role, mask));
+        CHECK(role == DisasmBranchRowRole::ErrorStringRef);
+        CHECK(primary == 0);
+        CHECK(mask == 0x3u); // both track 0 and track 1 touch the error ref!
+
+        // Selecting track 1 prefers track 1 on the shared row
+        CHECK(LookupDisasmBranchOverlayAtVA(ov, 0x1400011A0ULL, 1, primary, role, mask));
+        CHECK(primary == 1);
+        CHECK(mask == 0x3u);
+
+        // Track 1 precursor condition row (0x140001189) maps solely to track 1
+        CHECK(LookupDisasmBranchOverlayAtVA(ov, 0x140001189ULL, 0, primary, role, mask));
+        CHECK(primary == 1);
+        CHECK(role == DisasmBranchRowRole::PrecursorCond);
+        CHECK(mask == 0x2u);
+
+        // Upstream gate row (0x140001042) maps to track 0 UpstreamGate
+        CHECK(LookupDisasmBranchOverlayAtVA(ov, 0x140001042ULL, 1, primary, role, mask));
+        CHECK(primary == 0);
+        CHECK(role == DisasmBranchRowRole::UpstreamGate);
+        CHECK(mask == 0x1u);
+    }
+
+    // Paired unpacked PE -> ASLR-relocated real process RVA round-trip validation
+    const uint64_t liveBase = 0x7FF612340000ULL;
+    const uint64_t liveSize = 0x3000ULL;
+    const AddressInspection gateInsp = InspectAddress(bin, 0x140001187ULL);
+    CHECK(gateInsp.staticMapped && gateInsp.rva.valid);
+    CHECK(gateInsp.rva.value == 0x1187ULL);
+    uint64_t liveGateVA = 0;
+    CHECK(gateInsp.rva.value < liveSize && CheckedAddressAdd(liveBase, gateInsp.rva.value, liveGateVA));
+    CHECK(liveGateVA == 0x7FF612341187ULL);
+    uint64_t backFileVA = 0;
+    CHECK(CheckedAddressAdd(bin.imageBase(), liveGateVA - liveBase, backFileVA));
+    CHECK(backFileVA == 0x140001187ULL);
+    size_t avail = 0;
+    CHECK(bin.ptrFromVA(backFileVA, avail) != nullptr && avail >= 2u);
+}
+
 int main() {
     testAntiTamperManifestAndChecksumRepair();
     testBackwardStateGateTracer();
@@ -1363,6 +1698,8 @@ int main() {
     testDspatchCheckpointImportPlan();
     testUnpackedRealProcessAttachPairing();
     testMultiBranchStringPathDecisionAdvisor();
+    testIndirectAndDynamicStringRecovery();
+    testDisasmBranchPathOverlayAndPairedRva();
     testPersistentAnalysisCacheRoundTrip();
     testArtifactWriteResultAlignment();
     if (g_fail == 0) std::printf("patch_and_prereq_persistence_test: ALL PASS\n");

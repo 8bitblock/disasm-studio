@@ -145,6 +145,9 @@ void BinaryViewTab::rebuildStartupStateGraph(
         branchDecision_ = {};
         branchDecisionOwner_ = {};
         branchDecisionSelected_ = -1;
+        disasmBranchOverlay_ = {};
+        disasmBranchOverlaySelected_ = -1;
+        disasmBranchOverlayEnabled_ = false;
         return;
     }
 
@@ -155,7 +158,7 @@ void BinaryViewTab::rebuildStartupStateGraph(
         funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
     }
     std::vector<StartupStringRef> strRefs;
-    const size_t strCap = (std::min)(strings_.size(), size_t{4096});
+    const size_t strCap = (std::min)(strings_.size(), size_t{16384});
     strRefs.reserve(strCap);
     for (size_t i = 0; i < strCap; ++i) {
         if (!stringsLive_)
@@ -173,7 +176,7 @@ void BinaryViewTab::rebuildStartupStateGraph(
             if (!ptr || avail < 8) continue;
             const size_t scanLen = (std::min)(avail, size_t{2u * 1024u * 1024u});
             size_t i = 0;
-            while (i < scanLen && strRefs.size() < 2048) {
+            while (i < scanLen && strRefs.size() < 4096) {
                 if (ptr[i] >= 0x20u && ptr[i] <= 0x7Eu) {
                     const size_t start = i;
                     while (i < scanLen && ptr[i] >= 0x20u && ptr[i] <= 0x7Eu && (i - start) < 200)
@@ -188,9 +191,16 @@ void BinaryViewTab::rebuildStartupStateGraph(
         }
     }
 
+    std::span<const uint64_t> seedKnownRefs;
+    if (seedVA != 0) {
+        if (const std::vector<uint64_t>* refs = xrefIndex_.sources(seedVA); refs && !refs->empty()) {
+            seedKnownRefs = *refs;
+        }
+    }
+
     const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
     stateGraph_ = BuildStartupStateDependencyGraph(
-        bin, ctx.staticDisassembler(), pristine, funcSpans, strRefs, seedVA, seedLabel, 12);
+        bin, ctx.staticDisassembler(), pristine, funcSpans, strRefs, seedVA, seedLabel, 12, seedKnownRefs);
     stateGraphOwner_ = ctx.staticResultIdentity();
     stateGraphImageRev_ = bin.imageRevision();
     stateGraphSeedVA_ = seedVA;
@@ -200,12 +210,22 @@ void BinaryViewTab::rebuildStartupStateGraph(
     stateGraphAutoBuilt_ = true;
 
     branchDecision_ = AnalyzeMultiBranchStringPaths(
-        bin, ctx.staticDisassembler(), pristine, funcSpans, strRefs, seedVA, seedLabel);
+        bin, ctx.staticDisassembler(), pristine, funcSpans, strRefs, seedVA, seedLabel, seedKnownRefs);
     branchDecisionOwner_ = stateGraphOwner_;
     branchDecisionImageRev_ = stateGraphImageRev_;
     branchDecisionSelected_ = branchDecision_.bestPathIndex >= 0
         ? branchDecision_.bestPathIndex
         : (branchDecision_.paths.empty() ? -1 : 0);
+    disasmBranchOverlay_ = BuildDisasmBranchOverlay(bin, branchDecision_);
+    disasmBranchOverlaySelected_ = disasmBranchOverlay_.valid
+        ? (branchDecisionSelected_ >= 0 && branchDecisionSelected_ < static_cast<int>(disasmBranchOverlay_.tracks.size())
+            ? branchDecisionSelected_ : 0)
+        : -1;
+    disasmBranchWaypointCursor_ = 0;
+
+    std::string kwQuery = seedLabel;
+    if (kwQuery.empty() && prereqTraceTarget_[0] != '\0') kwQuery = prereqTraceTarget_;
+    prereqKeywordCandidates_ = FindKeywordRelatedFunctions(kwQuery, funcSpans, 12);
 }
 
 void BinaryViewTab::rebuildBranchDecision(
@@ -472,7 +492,20 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
             }
 
             if (sel.gateVA != 0) {
+                if (ui::AccentButton("Highlight Paths in Disasm##bd_viz", theme::col::accent(),
+                                     "Open the disassembly view with all precursor branch paths highlighted side-by-side and jump to this gate.",
+                                     true)) {
+                    disasmBranchOverlayEnabled_ = disasmBranchOverlay_.valid;
+                    disasmBranchOverlaySelected_ = branchDecisionSelected_;
+                    prerequisitesOpen_ = false;
+                    behaviorGuideOpen_ = false;
+                    mainView_ = 0;
+                    navigateTo(ImageVA{sel.gateVA});
+                }
+                ImGui::SameLine();
                 if (ImGui::SmallButton("Jump to Gate##bd_jg")) {
+                    disasmBranchOverlayEnabled_ = disasmBranchOverlay_.valid;
+                    disasmBranchOverlaySelected_ = branchDecisionSelected_;
                     prerequisitesOpen_ = false;
                     mainView_ = 0;
                     navigateTo(ImageVA{sel.gateVA});
@@ -485,13 +518,15 @@ void BinaryViewTab::renderBranchDecisionAdvisor(AppContext& ctx) {
                     toggleBreakpoint(ctx, sel.gateVA);
                     mainView_ = prevView;
                 }
-                ui::ItemTooltip("Explicitly toggle a breakpoint on this selected branch gate so you can run the app and prove live whether this branch fires.");
+                ui::ItemTooltip("Explicitly toggle a breakpoint on this selected branch gate so you can run the app (including paired live attach from an unpacked PE) and prove which branch fires.");
             }
 
             if (sel.upstreamGateVA != 0 || sel.upstreamInitFnVA != 0) {
                 ImGui::SameLine();
                 const uint64_t upVA = sel.upstreamGateVA ? sel.upstreamGateVA : sel.upstreamInitFnVA;
                 if (ImGui::SmallButton("Jump to Upstream Init##bd_ju")) {
+                    disasmBranchOverlayEnabled_ = disasmBranchOverlay_.valid;
+                    disasmBranchOverlaySelected_ = branchDecisionSelected_;
                     prerequisitesOpen_ = false;
                     mainView_ = 0;
                     navigateTo(ImageVA{upVA});
@@ -983,6 +1018,44 @@ void BinaryViewTab::renderStartupStateGraphCanvas(AppContext& ctx) {
                     }
                     ui::ItemTooltip("Re-root the dependency graph at this function to trace one level higher up the call chain.");
                 }
+                if (n.kind == StartupStateGraphNodeKind::UninitializedString) {
+                    if (frameSnap_ && frameSnap_->attached()) {
+                        uint64_t runtimeStrVA = 0;
+                        bool canWatch = staticBreakpointRuntimeVA(ctx, n.address, runtimeStrVA);
+                        if (!canWatch) {
+                            uint64_t rtBase = 0, rtSize = 0;
+                            if (ctx.debuggerPairedUnpackedImage(*frameSnap_, rtBase, rtSize) &&
+                                n.address >= bin.imageBase()) {
+                                const uint64_t rva = n.address - bin.imageBase();
+                                if (rva < rtSize) {
+                                    runtimeStrVA = rtBase + rva;
+                                    canWatch = true;
+                                }
+                            }
+                        }
+                        const HwBreakpointInfo* existingHw = nullptr;
+                        if (canWatch) {
+                            for (const auto& h : frameSnap_->hwBreakpoints) {
+                                if (h.address == runtimeStrVA) { existingHw = &h; break; }
+                            }
+                        }
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(!canWatch);
+                        if (ImGui::SmallButton(existingHw ? "Remove HW Watchpoint##sg_hw" : "HW Read Watchpoint##sg_hw")) {
+                            submitHardwareBreakpointEdit(ctx, *frameSnap_, existingHw,
+                                                         RuntimeVA{runtimeStrVA}, HwKind::ReadWrite, 1,
+                                                         existingHw != nullptr);
+                        }
+                        ImGui::EndDisabled();
+                        ui::ItemTooltip("Arm a Hardware Read/Write watchpoint (DR0-DR3) on this string to pause the exact runtime instruction that reads it.");
+                    } else {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Attach Real Process...##sg_att")) {
+                            ctx.requestedAttachRealProcessForUnpacked = true;
+                        }
+                        ui::ItemTooltip("Attach to the running process (keeping this unpacked PE open) so you can watch runtime reads of this string.");
+                    }
+                }
                 if (!bin.isMappedImage() && n.hasBypassGate && n.gateVA != 0) {
                     ImGui::SameLine();
                     if (ui::AccentButton("Auto-Bypass Prerequisite Gate##sg_bp", theme::col::good(),
@@ -1043,22 +1116,23 @@ void BinaryViewTab::traceStringOrFunctionInPrerequisites(
         funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
     }
     std::vector<StartupStringRef> strRefs;
-    strRefs.reserve((std::min)(strings_.size(), size_t{2048}));
-    for (size_t i = 0; i < strings_.size() && i < 2048; ++i) {
+    const size_t strCap = (std::min)(strings_.size(), size_t{16384});
+    strRefs.reserve(strCap);
+    for (size_t i = 0; i < strCap; ++i) {
         if (!stringsLive_)
             strRefs.push_back({ strings_[i].address, strings_[i].text });
+    }
+
+    std::span<const uint64_t> knownRefs;
+    if (const std::vector<uint64_t>* refs = xrefIndex_.sources(targetVA); refs && !refs->empty()) {
+        knownRefs = *refs;
     }
 
     const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
     prereqCustomTrace_ = TracePrerequisiteStateDependency(
         bin, ctx.staticDisassembler(), targetVA, funcSpans, strRefs, label);
     prereqStageDiag_ = DiagnoseUnstartedFunctionPrerequisites(
-        bin, ctx.staticDisassembler(), targetVA, pristine, funcSpans, strRefs);
-
-    std::span<const uint64_t> knownRefs;
-    if (const std::vector<uint64_t>* refs = xrefIndex_.sources(targetVA); refs && !refs->empty()) {
-        knownRefs = *refs;
-    }
+        bin, ctx.staticDisassembler(), targetVA, pristine, funcSpans, strRefs, knownRefs);
     prereqStringGates_ = FindGatesRoutingToString(
         bin, ctx.staticDisassembler(), targetVA, funcSpans, knownRefs, label);
 
@@ -1101,6 +1175,22 @@ void BinaryViewTab::jumpToStringControllingGate(
     }
 
     if (!stringGateNavRoutes_.empty()) {
+        // Also populate the multi-branch precursor overlay for this string so
+        // separate precursor paths leading into it light up immediately in disassembly.
+        if (!sameTarget || !disasmBranchOverlay_.valid) {
+            rebuildStartupStateGraph(ctx, stringVA, stringText);
+        }
+        if (disasmBranchOverlay_.valid) {
+            disasmBranchOverlayEnabled_ = true;
+            const auto& rtTmp = stringGateNavRoutes_[stringGateNavIndex_ % stringGateNavRoutes_.size()];
+            for (int ti = 0; ti < static_cast<int>(disasmBranchOverlay_.tracks.size()); ++ti) {
+                if (disasmBranchOverlay_.tracks[static_cast<size_t>(ti)].gateVA == rtTmp.gateVA) {
+                    disasmBranchOverlaySelected_ = ti;
+                    branchDecisionSelected_ = ti;
+                    break;
+                }
+            }
+        }
         const auto& rt = stringGateNavRoutes_[stringGateNavIndex_ % stringGateNavRoutes_.size()];
         prerequisitesOpen_ = false;
         behaviorGuideOpen_ = false;
@@ -2486,6 +2576,28 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                         traceStringOrFunctionInPrerequisites(ctx, targetVa, lbl);
                     }
                 }
+                if (frameSnap_ && frameSnap_->attached() &&
+                    frameSnap_->state == DbgState::Paused &&
+                    frameSnap_->registersValid && frameSnap_->regs.rip != 0) {
+                    ui::SameLineIfFits(200.0f * scale);
+                    if (ui::AccentButton("Trace Paused Function (RIP)", theme::col::good(),
+                                         "Map the live paused RIP back to the static/unpacked function (e.g. right after a Hardware Read Watchpoint hits) and trace all upstream gates and initializers.",
+                                         true)) {
+                        uint64_t staticRipVA = 0;
+                        std::string detail;
+                        if (resolveLiveStringToStaticVA(ctx, frameSnap_->regs.rip, {}, staticRipVA, detail)) {
+                            const Func* fn = funcContaining(staticRipVA);
+                            const uint64_t targetVa = fn ? fn->address : staticRipVA;
+                            const std::string lbl = fn ? (annName(ctx, fn->address).empty() ? fn->name : annName(ctx, fn->address)) : "";
+                            traceStringOrFunctionInPrerequisites(ctx, targetVa, lbl);
+                            prereqPatchStatusOk_ = true;
+                            prereqPatchStatus_ = "Traced live paused RIP via " + detail;
+                        } else {
+                            prereqPatchStatusOk_ = false;
+                            prereqPatchStatus_ = "Paused RIP is outside the loaded static/unpacked image (step out of system DLLs first).";
+                        }
+                    }
+                }
             }
             ImGui::EndChild();
             ImGui::PopStyleColor(2);
@@ -2498,8 +2610,9 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     funcSpans.push_back({ f.address, f.size, custom.empty() ? f.name : custom });
                 }
                 std::vector<StartupStringRef> strRefs;
-                strRefs.reserve((std::min)(strings_.size(), size_t{2048}));
-                for (size_t i = 0; i < strings_.size() && i < 2048; ++i)
+                const size_t strCap = (std::min)(strings_.size(), size_t{16384});
+                strRefs.reserve(strCap);
+                for (size_t i = 0; i < strCap; ++i)
                     if (!stringsLive_) strRefs.push_back({ strings_[i].address, strings_[i].text });
 
                 uint64_t resolvedVA = 0;
@@ -2512,13 +2625,18 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                 } else {
                     std::string lq = query;
                     for (char& ch : lq) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    // Prefer a matching string that already has known XrefIndex code references
                     for (const auto& s : strRefs) {
                         std::string ls = s.text;
                         for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
                         if (ls.find(lq) != std::string::npos) {
-                            resolvedVA = s.address;
-                            matchedHint = s.text;
-                            break;
+                            const auto* xr = xrefIndex_.sources(s.address);
+                            const bool hasXr = (xr && !xr->empty());
+                            if (resolvedVA == 0 || hasXr) {
+                                resolvedVA = s.address;
+                                matchedHint = s.text;
+                                if (hasXr) break;
+                            }
                         }
                     }
                     if (resolvedVA == 0) {
@@ -2534,15 +2652,15 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                     }
                 }
                 if (resolvedVA != 0) {
-                    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
-                    prereqCustomTrace_ = TracePrerequisiteStateDependency(
-                        bin, ctx.staticDisassembler(), resolvedVA, funcSpans, strRefs, matchedHint);
-                    prereqStageDiag_ = DiagnoseUnstartedFunctionPrerequisites(
-                        bin, ctx.staticDisassembler(), resolvedVA, pristine, funcSpans, strRefs);
                     std::span<const uint64_t> knownRefs;
                     if (const std::vector<uint64_t>* refs = xrefIndex_.sources(resolvedVA); refs && !refs->empty()) {
                         knownRefs = *refs;
                     }
+                    const std::vector<uint8_t> pristine = reconstructPristineBytes(bin, ctx.staticProject());
+                    prereqCustomTrace_ = TracePrerequisiteStateDependency(
+                        bin, ctx.staticDisassembler(), resolvedVA, funcSpans, strRefs, matchedHint);
+                    prereqStageDiag_ = DiagnoseUnstartedFunctionPrerequisites(
+                        bin, ctx.staticDisassembler(), resolvedVA, pristine, funcSpans, strRefs, knownRefs);
                     prereqStringGates_ = FindGatesRoutingToString(
                         bin, ctx.staticDisassembler(), resolvedVA, funcSpans, knownRefs, matchedHint);
                     rebuildStartupStateGraph(ctx, resolvedVA, matchedHint);
@@ -2700,6 +2818,135 @@ void BinaryViewTab::renderPrerequisites(AppContext& ctx) {
                                        prereqStageDiag_.targetFunctionName.c_str(),
                                        static_cast<unsigned long long>(prereqStageDiag_.targetFunctionVA));
                     ImGui::TextWrapped("%s", prereqStageDiag_.summary.c_str());
+
+                    if (!prereqStageDiag_.refResolutionNote.empty()) {
+                        ImGui::TextColored(theme::col::good(), "Reference Resolution: %s",
+                                           prereqStageDiag_.refResolutionNote.c_str());
+                    }
+
+                    if (!prereqStageDiag_.resolvedStaticCodeRef) {
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+                        ui::Badge("DYNAMIC / UNREFERENCED STRING RECOVERY", theme::col::warn());
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("Find who reads this string at runtime or pivot by related function names — all inside Stage & String Tracer:");
+
+                        const uint64_t targetStrVA = prereqStageDiag_.targetFunctionVA;
+                        if (frameSnap_ && frameSnap_->attached()) {
+                            uint64_t runtimeStrVA = 0;
+                            bool canWatch = targetStrVA != 0 && staticBreakpointRuntimeVA(ctx, targetStrVA, runtimeStrVA);
+                            if (!canWatch && targetStrVA != 0) {
+                                uint64_t rtBase = 0, rtSize = 0;
+                                if (ctx.debuggerPairedUnpackedImage(*frameSnap_, rtBase, rtSize) &&
+                                    targetStrVA >= bin.imageBase()) {
+                                    const uint64_t rva = targetStrVA - bin.imageBase();
+                                    if (rva < rtSize) {
+                                        runtimeStrVA = rtBase + rva;
+                                        canWatch = true;
+                                    }
+                                }
+                            }
+                            const HwBreakpointInfo* existingHw = nullptr;
+                            if (canWatch) {
+                                for (const auto& h : frameSnap_->hwBreakpoints) {
+                                    if (h.address == runtimeStrVA) { existingHw = &h; break; }
+                                }
+                            }
+                            ImGui::BeginDisabled(!canWatch);
+                            if (ui::AccentButton(
+                                    existingHw ? "Remove HW Read Watchpoint##sd_hw"
+                                               : "1. Arm HW Read Watchpoint (Find Runtime Reader)##sd_hw",
+                                    existingHw ? theme::col::warn() : theme::col::accent(),
+                                    "Sets a byte-clean Hardware Read/Write watchpoint (DR0-DR3) on this string's runtime address. Trigger the error in the app to pause directly on the reading instruction.",
+                                    true)) {
+                                submitHardwareBreakpointEdit(ctx, *frameSnap_, existingHw,
+                                                             RuntimeVA{runtimeStrVA}, HwKind::ReadWrite, 1,
+                                                             existingHw != nullptr);
+                            }
+                            ImGui::EndDisabled();
+                            if (canWatch) {
+                                ImGui::SameLine();
+                                ImGui::TextDisabled("Live VA: 0x%llX", static_cast<unsigned long long>(runtimeStrVA));
+                            }
+
+                            const bool isPaused = (frameSnap_->state == DbgState::Paused &&
+                                                   frameSnap_->registersValid && frameSnap_->regs.rip != 0);
+                            ImGui::SameLine();
+                            ImGui::BeginDisabled(!isPaused);
+                            if (ui::AccentButton("2. Trace Paused Function (RIP)##sd_rip", theme::col::good(),
+                                                 "Once the watchpoint pauses the process, click here to map RIP back into this binary and automatically trace all upstream gates and initializers.",
+                                                 true)) {
+                                uint64_t staticRipVA = 0;
+                                std::string detail;
+                                if (resolveLiveStringToStaticVA(ctx, frameSnap_->regs.rip, {}, staticRipVA, detail)) {
+                                    const Func* fn = funcContaining(staticRipVA);
+                                    const uint64_t fnVA = fn ? fn->address : staticRipVA;
+                                    const std::string lbl = fn ? (annName(ctx, fn->address).empty() ? fn->name : annName(ctx, fn->address)) : "";
+                                    traceStringOrFunctionInPrerequisites(ctx, fnVA, lbl);
+                                    prereqPatchStatusOk_ = true;
+                                    prereqPatchStatus_ = "Traced live watchpoint reader via " + detail;
+                                } else {
+                                    prereqPatchStatusOk_ = false;
+                                    prereqPatchStatus_ = "Current RIP is outside this image (step out of runtime/system DLL into app code, then click Trace Paused Function).";
+                                }
+                            }
+                            ImGui::EndDisabled();
+                        } else {
+                            if (ui::AccentButton("Attach Real Process (Keep Unpacked) to Watch Runtime Reads...##sd_att",
+                                                 theme::col::accent(),
+                                                 "Attach to the running process while keeping this unpacked PE loaded, then arm a Hardware Read Watchpoint on this string.",
+                                                 true)) {
+                                ctx.requestedAttachRealProcessForUnpacked = true;
+                            }
+                        }
+
+                        if (!prereqKeywordCandidates_.empty()) {
+                            ImGui::Spacing();
+                            ImGui::TextColored(theme::col::accent(),
+                                               "Related Functions Matching String Keywords (%zu) — click Trace & Diagnose to inspect upstream gates directly:",
+                                               prereqKeywordCandidates_.size());
+                            if (ui::BeginDataTable("##kw_func_pivots", 3,
+                                    ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+                                ImGui::TableSetupColumn("Candidate Function", ImGuiTableColumnFlags_WidthStretch, 1.55f);
+                                ImGui::TableSetupColumn("Matched Keywords", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                                ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 190.0f * scale);
+                                ImGui::TableHeadersRow();
+                                for (size_t ki = 0; ki < prereqKeywordCandidates_.size(); ++ki) {
+                                    const auto& cand = prereqKeywordCandidates_[ki];
+                                    ImGui::TableNextRow();
+                                    ImGui::PushID(static_cast<int>(ki) + 9100);
+
+                                    ImGui::TableSetColumnIndex(0);
+                                    ui::PushMono();
+                                    ImGui::Text("%s @ 0x%llX", cand.functionName.c_str(),
+                                                static_cast<unsigned long long>(cand.functionVA));
+                                    ui::PopMono();
+
+                                    ImGui::TableSetColumnIndex(1);
+                                    std::string toks;
+                                    for (size_t ti = 0; ti < cand.matchedTokens.size(); ++ti) {
+                                        if (ti > 0) toks += ", ";
+                                        toks += cand.matchedTokens[ti];
+                                    }
+                                    ImGui::TextDisabled("%s", toks.c_str());
+
+                                    ImGui::TableSetColumnIndex(2);
+                                    if (ImGui::SmallButton("Trace & Diagnose")) {
+                                        traceStringOrFunctionInPrerequisites(ctx, cand.functionVA, cand.functionName);
+                                    }
+                                    ImGui::SameLine();
+                                    if (ImGui::SmallButton("Jump")) {
+                                        prerequisitesOpen_ = false;
+                                        mainView_ = 0;
+                                        navigateTo(ImageVA{cand.functionVA});
+                                    }
+                                    ImGui::PopID();
+                                }
+                                ui::EndDataTable();
+                            }
+                        }
+                    }
 
                     if (prereqStageDiag_.hasActivePatchConflict) {
                         ImGui::Spacing();

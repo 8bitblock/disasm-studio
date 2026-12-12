@@ -400,12 +400,31 @@ struct StagePrerequisiteDiagnosis {
     uint64_t targetFunctionVA = 0;
     std::string targetFunctionName;
     std::string summary;
+    bool resolvedStaticCodeRef = true;
+    std::string refResolutionNote;
     bool hasActivePatchConflict = false;
     std::vector<std::string> activePatchConflicts;
     std::vector<StartupStateWriter> callerStartGates;
     std::vector<UnstartedStageDependency> stateDependencies;
     std::vector<std::string> orderedFixPlan;
 };
+
+struct KeywordFunctionCandidate {
+    uint64_t functionVA = 0;
+    uint32_t functionSize = 0;
+    std::string functionName;
+    int matchScore = 0;
+    std::vector<std::string> matchedTokens;
+};
+
+// Rank functions whose names match domain keywords extracted from an error string
+// (e.g. "platform manager not initialized" -> "platform", "manager", "init") so
+// Stage & String Tracer can pivot directly to candidate initializers/checkers even
+// when a string has no direct static code xref (packed/dynamic/indirect table).
+std::vector<KeywordFunctionCandidate> FindKeywordRelatedFunctions(
+    std::string_view queryText,
+    std::span<const StartupFunctionSpan> functions,
+    size_t maxResults = 12);
 
 // Diagnose why a stage or feature function (e.g., a username-hashing routine on a
 // second UI page) has not started or fails because its upstream prerequisites were
@@ -419,7 +438,8 @@ StagePrerequisiteDiagnosis DiagnoseUnstartedFunctionPrerequisites(
     uint64_t targetFunctionOrStringVA,
     std::span<const uint8_t> pristineBytes = {},
     std::span<const StartupFunctionSpan> functions = {},
-    std::span<const StartupStringRef> strings = {});
+    std::span<const StartupStringRef> strings = {},
+    std::span<const uint64_t> knownRefCodeVAs = {});
 
 struct StringGateRoute {
     uint64_t stringVA = 0;
@@ -533,7 +553,8 @@ StartupStateDependencyGraph BuildStartupStateDependencyGraph(
     std::span<const StartupStringRef> strings = {},
     uint64_t seedTargetVA = 0,
     std::string_view seedLabelHint = {},
-    size_t maxAutoStrings = 12);
+    size_t maxAutoStrings = 12,
+    std::span<const uint64_t> knownRefCodeVAs = {});
 
 enum class BranchPathVerdict : uint8_t {
     RecommendedUpstreamInit = 0, // Best: upstream initializer gate exists — patching it initializes state so all branches pass cleanly
@@ -625,7 +646,8 @@ MultiBranchPathReport AnalyzeMultiBranchStringPaths(
     std::span<const StartupFunctionSpan> functions = {},
     std::span<const StartupStringRef> strings = {},
     uint64_t seedTargetVA = 0,
-    std::string_view seedTextHint = {});
+    std::string_view seedTextHint = {},
+    std::span<const uint64_t> knownRefCodeVAs = {});
 
 enum class CrackmePatchStepRole : uint8_t {
     RevertConflictingPatch = 0,
@@ -807,5 +829,81 @@ StartupRequirementPatchPlan BuildStartupRequirementPatchPlan(
     const StartupRequirement& req,
     std::string_view candidateExample,
     bool preferLiteralPatch);
+
+enum class DisasmBranchRowRole : uint8_t {
+    None = 0,
+    UpstreamGate,     // Upstream prerequisite branch controlling an initializer
+    UpstreamInit,     // Upstream initializer function entry
+    PrecursorCond,    // Precursor condition/test window immediately feeding a gate
+    BranchGate,       // Controlling conditional branch (Jcc) for a precursor path
+    ErrorStringRef,   // Instruction referencing the initialization error string
+};
+
+inline const char* DisasmBranchRowRoleLabel(DisasmBranchRowRole role) noexcept {
+    switch (role) {
+    case DisasmBranchRowRole::UpstreamGate:   return "UPSTREAM GATE";
+    case DisasmBranchRowRole::UpstreamInit:   return "INIT FN";
+    case DisasmBranchRowRole::PrecursorCond:  return "COND";
+    case DisasmBranchRowRole::BranchGate:     return "BRANCH GATE";
+    case DisasmBranchRowRole::ErrorStringRef: return "ERROR REF";
+    default:                                  return "";
+    }
+}
+
+struct DisasmBranchPathTrack {
+    uint32_t pathIndex = 0;         // 1-based index matching BranchPathAssessment::pathIndex
+    uint32_t lane = 0;              // 0-based side-by-side gutter rail lane
+    BranchPathVerdict verdict = BranchPathVerdict::ObserveAtRuntime;
+    uint64_t functionVA = 0;
+    std::string functionName;
+    uint64_t stringVA = 0;
+    std::string stringText;
+    uint64_t conditionStartVA = 0;  // Start of precursor test/cmp window before gateVA
+    uint64_t gateVA = 0;            // Controlling conditional branch (Jcc) VA
+    uint32_t gateSize = 0;
+    uint64_t gateTargetVA = 0;      // Decoded taken target of gateVA (0 if unresolved)
+    bool gateJumpsToError = false;
+    uint64_t refCodeVA = 0;         // Code VA referencing the initialization check string
+    uint64_t upstreamGateVA = 0;    // Upstream prerequisite gate VA (0 if none)
+    uint64_t upstreamInitFnVA = 0;  // Upstream initializer entry VA (0 if none)
+    std::string gateInsn;
+    std::string conditionInsn;
+    std::string whenItTriggers;
+    std::string whyVerdict;
+    uint64_t recommendedPatchVA = 0;
+    std::vector<uint64_t> waypoints; // Ordered key VAs for stepping along this path
+};
+
+struct DisasmBranchOverlay {
+    bool valid = false;
+    std::string queryText;
+    std::string summary;
+    std::vector<DisasmBranchPathTrack> tracks;
+    struct RowMark {
+        uint64_t va = 0;
+        uint32_t trackIndex = 0;
+        DisasmBranchRowRole role = DisasmBranchRowRole::None;
+    };
+    std::vector<RowMark> marks; // Sorted by va for bounded O(log N) clipper lookup
+};
+
+// Build a clipper-friendly disassembly highlight & gutter-rail model from a
+// MultiBranchPathReport so separate precursor paths leading into initialization
+// check strings can be visualized side-by-side directly in the disassembly view.
+DisasmBranchOverlay BuildDisasmBranchOverlay(
+    const BinaryFile& binary,
+    const MultiBranchPathReport& report);
+
+// Bounded lookup for a visible disassembly VA against `overlay`. Returns true if
+// `va` belongs to one or more precursor paths; sets `primaryTrackOut` (preferring
+// `selectedTrack` if it touches `va`), `roleOut`, and `trackMaskOut` (bit i set
+// when track i <= 31 touches `va`).
+bool LookupDisasmBranchOverlayAtVA(
+    const DisasmBranchOverlay& overlay,
+    uint64_t va,
+    int selectedTrack,
+    int& primaryTrackOut,
+    DisasmBranchRowRole& roleOut,
+    uint32_t& trackMaskOut) noexcept;
 
 } // namespace ds

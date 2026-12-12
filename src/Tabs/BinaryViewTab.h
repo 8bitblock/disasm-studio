@@ -1253,6 +1253,7 @@ private:
     char prereqTraceTarget_[96]{};
     StartupDependencyTrace prereqCustomTrace_;
     StagePrerequisiteDiagnosis prereqStageDiag_;
+    std::vector<KeywordFunctionCandidate> prereqKeywordCandidates_;
     std::vector<StringGateRoute> prereqStringGates_;
 
     // Automated Startup State Dependency Graph (uninitialized strings -> state vars -> initializers -> caller gates)
@@ -1273,6 +1274,15 @@ private:
     DocumentResultIdentity branchDecisionOwner_;
     uint64_t branchDecisionImageRev_ = ~0ull;
     int branchDecisionSelected_ = -1;
+
+    // Interactive Disassembly Precursor Branch Path Visualization & Live Path Mapping
+    DisasmBranchOverlay disasmBranchOverlay_;
+    bool disasmBranchOverlayEnabled_ = false;
+    int disasmBranchOverlaySelected_ = -1;
+    size_t disasmBranchWaypointCursor_ = 0;
+    std::unordered_map<uint64_t, uint32_t> liveObservedPathHits_;
+    uint64_t liveObservedLastPauseRip_ = 0;
+    uint64_t liveObservedLastPauseEpoch_ = 0;
 
     // Dedicated Multi-Stage Gate & Prerequisite Patch Planner state
     int prereqSubTab_ = 0;
@@ -1304,6 +1314,10 @@ private:
     void rebuildBranchDecision(AppContext& ctx, uint64_t seedVA = 0, const std::string& seedLabel = {});
     void renderBranchDecisionAdvisor(AppContext& ctx);
     void renderStartupStateGraphCanvas(AppContext& ctx);
+    void renderDisasmBranchOverlayBar(AppContext& ctx);
+    void drawDisasmBranchPathRails(float x0, float y0, float x1, float y1, ImDrawList* listingDrawList);
+    bool liveToStaticObservationVA(AppContext& ctx, uint64_t liveVA, uint64_t& fileVA) const;
+    void recordLiveObservedExecution(AppContext& ctx, const DbgSnapshot& snap);
     bool resolveLiveStringToStaticVA(AppContext& ctx, uint64_t liveVA, const std::string& text,
                                      uint64_t& staticVAOut, std::string& matchDetailOut) const;
     void traceStringOrFunctionInPrerequisites(AppContext& ctx, uint64_t targetVA, const std::string& label);

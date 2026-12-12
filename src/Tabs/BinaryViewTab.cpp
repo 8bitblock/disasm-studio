@@ -1739,7 +1739,17 @@ void BinaryViewTab::renderAssembly(AppContext& ctx) {
         ImGui::TextWrapped("GML uses a temporary value stack: read/load adds a value; write uses it. "
                            "Hover an instruction for details. The .v suffix means a dynamic GameMaker value.");
     }
+    if (disasmBranchOverlay_.valid &&
+        !SameDocumentResultImage(branchDecisionOwner_, ctx.staticResultIdentity())) {
+        disasmBranchOverlay_ = {};
+        disasmBranchOverlayEnabled_ = false;
+        disasmBranchOverlaySelected_ = -1;
+        liveObservedPathHits_.clear();
+        liveObservedLastPauseRip_ = 0;
+        liveObservedLastPauseEpoch_ = 0;
+    }
     renderDisassemblyMinimapBar(ctx);
+    renderDisasmBranchOverlayBar(ctx);
     ImGui::Separator();
 
     if (ctx.staticArch() == Arch::ARM || ctx.staticArch() == Arch::THUMB) {
@@ -8436,6 +8446,23 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
     bool rowJump  = !rowAtRip && !rowSel && hlJumpValid_ && in.address == hlJumpVA_;
     bool rowMulti = selVAs_.size() > 1 && !rowAtRip && !rowSel && selVAs_.count(in.address);
     bool rowTraced = !rowAtRip && !rowSel && !rowJump && !rowMulti && traceFileExecuted(in.address);
+    const auto liveHitIt = liveObservedPathHits_.find(in.address);
+    const uint32_t rowLiveHitCount = (liveHitIt != liveObservedPathHits_.end()) ? liveHitIt->second : 0u;
+    int branchTrackIdx = -1;
+    DisasmBranchRowRole branchRole = DisasmBranchRowRole::None;
+    uint32_t branchTrackMask = 0;
+    const bool rowHasBranchOverlay =
+        disasmBranchOverlayEnabled_ && disasmBranchOverlay_.valid &&
+        LookupDisasmBranchOverlayAtVA(disasmBranchOverlay_, in.address,
+                                      disasmBranchOverlaySelected_,
+                                      branchTrackIdx, branchRole, branchTrackMask);
+    auto branchTrackCol = [](int trackIdx, BranchPathVerdict verdict) -> ImVec4 {
+        if (verdict == BranchPathVerdict::AvoidNullDerefOrCrash) return theme::col::bad();
+        if (trackIdx == 0) return theme::col::good();
+        if (trackIdx == 1) return theme::col::jump();
+        if (trackIdx == 2) return theme::col::accent();
+        return theme::col::warn();
+    };
     float flash   = navFlashAt(in.address);
     // Flat fill (under the text) — the glow halo/outline is painted post-table by
     // drawRowGlows. Theme-routed so all palettes (incl. Light) stay correct:
@@ -8446,10 +8473,21 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
         if (rowAtRip)      { ImVec4 c = theme::col::accent(); fc = ImVec4(c.x, c.y, c.z, 0.26f + 0.14f * p); }
         else if (rowSel)   { ImVec4 c = theme::col::accent();    fc = ImVec4(c.x, c.y, c.z, 0.22f + 0.12f * p); }
         else if (rowJump)  { ImVec4 c = theme::col::jump();      fc = ImVec4(c.x, c.y, c.z, 0.16f + 0.10f * p); }
+        else if (rowHasBranchOverlay && branchTrackIdx >= 0 &&
+                 branchTrackIdx < static_cast<int>(disasmBranchOverlay_.tracks.size())) {
+            const auto& tr = disasmBranchOverlay_.tracks[static_cast<size_t>(branchTrackIdx)];
+            ImVec4 c = branchTrackCol(branchTrackIdx, tr.verdict);
+            const bool isKey = (branchRole == DisasmBranchRowRole::BranchGate ||
+                                branchRole == DisasmBranchRowRole::UpstreamGate ||
+                                branchRole == DisasmBranchRowRole::ErrorStringRef);
+            const bool isSelTrack = (branchTrackIdx == disasmBranchOverlaySelected_);
+            fc = ImVec4(c.x, c.y, c.z, (isKey ? 0.21f : 0.12f) + (isSelTrack ? 0.06f : 0.0f));
+        }
+        else if (rowLiveHitCount > 0) { ImVec4 c = theme::col::good(); fc = ImVec4(c.x, c.y, c.z, 0.17f); }
         else if (rowTraced){ ImVec4 c = theme::col::good();      fc = ImVec4(c.x, c.y, c.z, 0.13f); }
         else if (rowMulti) { ImVec4 c = theme::col::selection(); fc = ImVec4(c.x, c.y, c.z, 0.26f); }
         else if (valueOriginHighlights(ctx, in.address)) { ImVec4 c = theme::col::warn(); fc = ImVec4(c.x, c.y, c.z, 0.20f); }
-        if (flash > 0.0f) fc.w = std::min(1.0f, fc.w + 0.25f * flash);
+        if (flash > 0.0f) fc.w = (std::min)(1.0f, fc.w + 0.25f * flash);
         if (fc.w > 0.0f) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(fc));
     }
 
@@ -8491,9 +8529,14 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
     }
     ImGui::EndDisabled();
     const SwBreakpointInfo* gutterInfo = canArmStaticBp ? breakpointInfo(snap, runtimeBpVA) : nullptr;
-    drawBreakpointGutter(bp, gutterInfo && gutterInfo->armed && gutterInfo->error.empty(),
+    const bool gutterHwArmed = canArmStaticBp && findHardwareBreakpointAt(snap, runtimeBpVA) != nullptr;
+    drawBreakpointGutter(bp, (gutterInfo && gutterInfo->armed && gutterInfo->error.empty()) || gutterHwArmed,
                               !disabledBreakpoints_.count(in.address));
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        uint64_t pairedTmp = 0;
+        const bool isPairedLive = snap.attached() && canArmStaticBp &&
+            !ctx.debuggerStaticRuntimeVA(snap, in.address, pairedTmp) &&
+            ctx.debuggerPairedUnpackedRuntimeVA(snap, in.address, pairedTmp);
         if(gmlInstruction)
             ImGui::SetTooltip(bp?"Saved GML instruction breakpoint. Binding status is in the GML panel.":"Set a symbolic GML instruction breakpoint. The GameMaker connection resolves it after attachment.");
         else if (bp) {
@@ -8508,6 +8551,9 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
             ImGui::SetTooltip(bp
                 ? "Saved as a static project marker. Live debugger arming supports x86/x64 images."
                 : "Click to save a static project marker. Live debugger arming supports x86/x64 images.");
+        else if (isPairedLive)
+            ImGui::SetTooltip("Click to arm a live breakpoint on the paired running process at 0x%llX (RVA-mapped from this unpacked PE).",
+                              (unsigned long long)runtimeBpVA);
         else if (!canArmStaticBp && snap.attached())
             ImGui::SetTooltip("Saved but inactive: the attached process does not contain the verified matching %s module.",
                               ArchName(ctx.staticArch()));
@@ -8893,6 +8939,55 @@ void BinaryViewTab::renderAsmRow(AppContext& ctx, Instruction in, const DbgSnaps
         if (commentStarted) ImGui::SameLine(0, 6.0f * theme::UiScale());
         commentStarted = true;
     };
+    if (rowHasBranchOverlay && branchTrackIdx >= 0 &&
+        branchTrackIdx < static_cast<int>(disasmBranchOverlay_.tracks.size())) {
+        const auto& tr = disasmBranchOverlay_.tracks[static_cast<size_t>(branchTrackIdx)];
+        std::string pathTag = "[PATH #";
+        bool firstBit = true;
+        for (size_t bi = 0; bi < disasmBranchOverlay_.tracks.size() && bi < 32u; ++bi) {
+            if ((branchTrackMask & (1u << bi)) != 0u) {
+                if (!firstBit) pathTag += "+#";
+                pathTag += std::to_string(disasmBranchOverlay_.tracks[bi].pathIndex);
+                firstBit = false;
+            }
+        }
+        const char* roleLbl = DisasmBranchRowRoleLabel(branchRole);
+        if (roleLbl && roleLbl[0]) {
+            pathTag += ": ";
+            pathTag += roleLbl;
+        }
+        pathTag += "]";
+        appendComment();
+        ImGui::TextColored(branchTrackCol(branchTrackIdx, tr.verdict), "%s", pathTag.c_str());
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38.0f);
+            ImGui::TextColored(branchTrackCol(branchTrackIdx, tr.verdict),
+                               "Precursor Path #%u (%s)", tr.pathIndex, BranchPathVerdictName(tr.verdict));
+            if (!tr.whenItTriggers.empty())
+                ImGui::TextWrapped("When: %s", tr.whenItTriggers.c_str());
+            if (!tr.whyVerdict.empty())
+                ImGui::TextWrapped("Verdict: %s", tr.whyVerdict.c_str());
+            if (rowLiveHitCount > 0)
+                ImGui::TextColored(theme::col::good(), "Observed live %u time(s) in current session.", rowLiveHitCount);
+            ImGui::TextDisabled("Click to focus Path #%u in the Branch Path overlay.", tr.pathIndex);
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+        if (ImGui::IsItemClicked()) {
+            disasmBranchOverlaySelected_ = branchTrackIdx;
+            branchDecisionSelected_ = branchTrackIdx;
+        }
+    }
+    if (rowLiveHitCount > 0) {
+        appendComment();
+        ImGui::TextColored(theme::col::good(), "[LIVE HIT x%u]", rowLiveHitCount);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Observed live execution at 0x%llX (%u hit%s in this session).",
+                              (unsigned long long)in.address, rowLiveHitCount,
+                              rowLiveHitCount == 1u ? "" : "s");
+    }
     std::string calleeIntent, calleeIntentEvidence;
     if (staticTargetValid || in.farTarget.valid) {
         appendComment();
@@ -9443,6 +9538,8 @@ void BinaryViewTab::renderAssemblyFull(AppContext& ctx) {
     listingTopology_.beginViewport();
     drawRowGlows(tableMin.x, tableMin.y, tableMin.x + tableAvail.x, tableMin.y + tableAvail.y, listingDrawList);
     if (showJumpArrows_) drawAsmArrows(tableMin.x, tableMin.y, tableMin.x + tableAvail.x, tableMin.y + tableAvail.y, listingDrawList);
+    if (disasmBranchOverlayEnabled_ && disasmBranchOverlay_.valid)
+        drawDisasmBranchPathRails(tableMin.x, tableMin.y, tableMin.x + tableAvail.x, tableMin.y + tableAvail.y, listingDrawList);
 }
 
 void BinaryViewTab::renderAssemblyWindow(AppContext& ctx) {
@@ -9663,6 +9760,8 @@ void BinaryViewTab::renderAssemblyWindow(AppContext& ctx) {
     ui::PopMono();
     drawRowGlows(tableMin.x, tableMin.y, tableMin.x + tableAvail.x, tableMin.y + tableAvail.y, listingDrawList);
     if (showJumpArrows_) drawAsmArrows(tableMin.x, tableMin.y, tableMin.x + tableAvail.x, tableMin.y + tableAvail.y, listingDrawList);
+    if (disasmBranchOverlayEnabled_ && disasmBranchOverlay_.valid)
+        drawDisasmBranchPathRails(tableMin.x, tableMin.y, tableMin.x + tableAvail.x, tableMin.y + tableAvail.y, listingDrawList);
 }
 
 // Branch arrows for the static listings, painted in the flow gutter over the
@@ -9744,6 +9843,302 @@ void BinaryViewTab::drawAsmArrows(float x0, float y0, float x1, float y1, ImDraw
     }
     paintListingArrows(arrs, asmLaneX_, asmAddrX_,
         ImVec2(x0, y0 + ImGui::GetFrameHeight()), ImVec2(x1, y1), listingDrawList);
+}
+
+void BinaryViewTab::renderDisasmBranchOverlayBar(AppContext& ctx) {
+    const DbgSnapshot& snap = *frameSnap_;
+    uint64_t pairedBase = 0, pairedSize = 0;
+    const bool pairedLiveActive = snap.attached() && ctx.debuggerPairedUnpackedImage(snap, pairedBase, pairedSize);
+    const bool showOverlay = disasmBranchOverlayEnabled_ && disasmBranchOverlay_.valid &&
+                             !disasmBranchOverlay_.tracks.empty();
+    if (!showOverlay && !pairedLiveActive) return;
+
+    const float scale = theme::UiScale();
+    auto trackColor = [](int idx, BranchPathVerdict verdict) -> ImVec4 {
+        if (verdict == BranchPathVerdict::AvoidNullDerefOrCrash) return theme::col::bad();
+        if (idx == 0) return theme::col::good();
+        if (idx == 1) return theme::col::jump();
+        if (idx == 2) return theme::col::accent();
+        return theme::col::warn();
+    };
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::col::panel());
+    ImGui::PushStyleColor(ImGuiCol_Border, theme::col::paneLine());
+    const float barH = showOverlay ? (66.0f * scale) : (32.0f * scale);
+    if (ImGui::BeginChild("##disasm_branch_overlay_bar", ImVec2(0, barH),
+                          ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar)) {
+        if (showOverlay) {
+            ui::Badge("BRANCH PATHS", theme::col::accent());
+            ImGui::SameLine();
+            if (!disasmBranchOverlay_.queryText.empty()) {
+                ImGui::TextUnformatted(disasmBranchOverlay_.queryText.c_str());
+                ImGui::SameLine();
+            }
+            ImGui::TextDisabled("(%zu precursor path%s)",
+                                disasmBranchOverlay_.tracks.size(),
+                                disasmBranchOverlay_.tracks.size() == 1 ? "" : "s");
+        } else {
+            ui::Badge("PAIRED LIVE BPs", theme::col::good());
+            ImGui::SameLine();
+            ImGui::TextDisabled("Attached to %s (0x%llX) from unpacked PE: breakpoints & RIP map live by RVA.",
+                                ctx.unpackedLivePairing.moduleName.c_str(),
+                                (unsigned long long)pairedBase);
+        }
+
+        if (showOverlay && pairedLiveActive) {
+            ImGui::SameLine();
+            ui::Badge("PAIRED LIVE BPs", theme::col::good());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Attached to %s (0x%llX): breakpoints set in this unpacked PE arm on the real process (%s) and live RIP/hits map back onto these paths.",
+                                  ctx.unpackedLivePairing.moduleName.c_str(),
+                                  (unsigned long long)pairedBase,
+                                  ctx.debug.antiDebugPolicy().preserveCodeIntegrity
+                                      ? "byte-clean HW Execute DR0-DR3" : "software BP / HW DR");
+            }
+        }
+
+        if (frameStaticRipValid_) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Jump to Live RIP##dbov_rip")) {
+                navigateTo(ImageVA{frameStaticRip_});
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Scroll unpacked disassembly to the live paused RIP (0x%llX).",
+                                  (unsigned long long)frameStaticRip_);
+            }
+        }
+        if (!liveObservedPathHits_.empty()) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Clear Live Hits##dbov_clr")) {
+                liveObservedPathHits_.clear();
+                liveObservedLastPauseRip_ = 0;
+                liveObservedLastPauseEpoch_ = 0;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Clear the %zu recorded live execution breadcrumb(s) in this session.",
+                                  liveObservedPathHits_.size());
+            }
+        }
+        if (showOverlay) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Advisor##dbov_adv")) {
+                prerequisitesOpen_ = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Hide##dbov_hide")) {
+                disasmBranchOverlayEnabled_ = false;
+            }
+        }
+
+        if (showOverlay) {
+            if (disasmBranchOverlaySelected_ < 0 ||
+                disasmBranchOverlaySelected_ >= static_cast<int>(disasmBranchOverlay_.tracks.size())) {
+                disasmBranchOverlaySelected_ = 0;
+            }
+
+            // Interactive side-by-side Path chips
+            for (int ti = 0; ti < static_cast<int>(disasmBranchOverlay_.tracks.size()); ++ti) {
+                const auto& tr = disasmBranchOverlay_.tracks[static_cast<size_t>(ti)];
+                if (ti > 0) ImGui::SameLine();
+                const bool isSel = (ti == disasmBranchOverlaySelected_);
+                const ImVec4 col = trackColor(ti, tr.verdict);
+                uint32_t pathHits = 0;
+                if (auto it = liveObservedPathHits_.find(tr.gateVA); it != liveObservedPathHits_.end()) pathHits += it->second;
+                if (tr.refCodeVA && tr.refCodeVA != tr.gateVA) {
+                    if (auto it = liveObservedPathHits_.find(tr.refCodeVA); it != liveObservedPathHits_.end()) pathHits += it->second;
+                }
+                const bool pausedHere = frameStaticRipValid_ &&
+                    (frameStaticRip_ == tr.gateVA || frameStaticRip_ == tr.refCodeVA ||
+                     (tr.upstreamGateVA && frameStaticRip_ == tr.upstreamGateVA));
+
+                char chipLbl[128];
+                if (pausedHere) {
+                    std::snprintf(chipLbl, sizeof(chipLbl), "Path #%u: %s [PAUSED]##dbov_t%d",
+                                  tr.pathIndex, BranchPathVerdictName(tr.verdict), ti);
+                } else if (pathHits > 0) {
+                    std::snprintf(chipLbl, sizeof(chipLbl), "Path #%u: %s [HIT x%u]##dbov_t%d",
+                                  tr.pathIndex, BranchPathVerdictName(tr.verdict), pathHits, ti);
+                } else {
+                    std::snprintf(chipLbl, sizeof(chipLbl), "Path #%u: %s##dbov_t%d",
+                                  tr.pathIndex, BranchPathVerdictName(tr.verdict), ti);
+                }
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(col.x, col.y, col.z, isSel ? 0.34f : 0.14f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(col.x, col.y, col.z, 0.44f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(col.x, col.y, col.z, 0.55f));
+                ImGui::PushStyleColor(ImGuiCol_Text, col);
+                if (ImGui::SmallButton(chipLbl)) {
+                    disasmBranchOverlaySelected_ = ti;
+                    branchDecisionSelected_ = ti;
+                    disasmBranchWaypointCursor_ = 0;
+                    if (tr.gateVA) navigateTo(ImageVA{tr.gateVA});
+                }
+                ImGui::PopStyleColor(4);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::BeginTooltip();
+                    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38.0f);
+                    ImGui::TextColored(col, "Path #%u — %s (0x%llX)", tr.pathIndex,
+                                       tr.functionName.c_str(), (unsigned long long)tr.gateVA);
+                    if (!tr.gateInsn.empty()) ImGui::TextDisabled("Gate: %s", tr.gateInsn.c_str());
+                    if (!tr.whenItTriggers.empty()) ImGui::TextWrapped("When: %s", tr.whenItTriggers.c_str());
+                    if (!tr.whyVerdict.empty()) ImGui::TextWrapped("Why: %s", tr.whyVerdict.c_str());
+                    ImGui::TextDisabled("Click to focus this path and jump to its controlling branch.");
+                    ImGui::PopTextWrapPos();
+                    ImGui::EndTooltip();
+                }
+            }
+
+            // Explicit per-selected-path navigation & single-gate live breakpoint controls
+            const auto& selTr = disasmBranchOverlay_.tracks[static_cast<size_t>(disasmBranchOverlaySelected_)];
+            if (!selTr.waypoints.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("|");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Step Path##dbov_step")) {
+                    disasmBranchWaypointCursor_ = (disasmBranchWaypointCursor_ + 1u) % selTr.waypoints.size();
+                    navigateTo(ImageVA{selTr.waypoints[disasmBranchWaypointCursor_]});
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Cycle through Path #%u waypoints (Upstream Gate -> Init Fn -> Branch Gate -> Error String Ref).",
+                                      selTr.pathIndex);
+                }
+            }
+            if (selTr.refCodeVA) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Error Ref##dbov_ref")) {
+                    navigateTo(ImageVA{selTr.refCodeVA});
+                }
+            }
+            if (selTr.upstreamGateVA || selTr.upstreamInitFnVA) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Upstream Init##dbov_up")) {
+                    navigateTo(ImageVA{selTr.upstreamGateVA ? selTr.upstreamGateVA : selTr.upstreamInitFnVA});
+                }
+            }
+            if (selTr.gateVA) {
+                ImGui::SameLine();
+                const bool hasBp = (breakpoints_.count(selTr.gateVA) != 0);
+                if (ImGui::SmallButton(hasBp ? "Remove Gate BP##dbov_bp" : "Toggle Live BP##dbov_bp")) {
+                    toggleBreakpoint(ctx, selTr.gateVA);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Explicitly toggle a breakpoint on Path #%u gate 0x%llX (arms directly on attached or paired live process).",
+                                      selTr.pathIndex, (unsigned long long)selTr.gateVA);
+                }
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor(2);
+}
+
+void BinaryViewTab::drawDisasmBranchPathRails(float x0, float y0, float x1, float y1, ImDrawList* listingDrawList) {
+    if (!disasmBranchOverlayEnabled_ || !disasmBranchOverlay_.valid || disasmBranchOverlay_.tracks.empty()) return;
+    if (asmFlow_.empty() || !asmGotLaneX_ || !asmGotAddrX_) return;
+
+    const float scale = theme::UiScale();
+    const float laneBase = asmLaneX_ + 2.0f * scale;
+    const float xTip = asmAddrX_ - 3.0f * scale;
+    if (xTip <= laneBase + 6.0f * scale) return;
+
+    float firstY = 1e30f, lastY = -1e30f;
+    uint64_t minVisVA = UINT64_MAX, maxVisVA = 0;
+    std::unordered_map<uint64_t, float> yOf;
+    yOf.reserve(asmFlow_.size() * 2);
+    for (const auto& r : asmFlow_) {
+        firstY = (std::min)(firstY, r.y);
+        lastY = (std::max)(lastY, r.y);
+        minVisVA = (std::min)(minVisVA, r.addr);
+        maxVisVA = (std::max)(maxVisVA, r.addr);
+        yOf[r.addr] = r.y;
+    }
+
+    ImDrawList* dl = listingDrawList ? listingDrawList : ImGui::GetWindowDrawList();
+    const ImVec2 clipMin((std::max)(x0, asmLaneX_ - 3.0f * scale), y0 + ImGui::GetFrameHeight());
+    const ImVec2 clipMax((std::min)(x1, asmAddrX_ + 1.0f * scale), y1);
+    dl->PushClipRect(clipMin, clipMax, true);
+
+    auto trackColor = [](size_t idx, BranchPathVerdict verdict, float alpha) -> ImU32 {
+        ImVec4 c = (verdict == BranchPathVerdict::AvoidNullDerefOrCrash) ? theme::col::bad()
+                 : (idx == 0) ? theme::col::good()
+                 : (idx == 1) ? theme::col::jump()
+                 : (idx == 2) ? theme::col::accent()
+                              : theme::col::warn();
+        c.w = alpha;
+        return ImGui::GetColorU32(c);
+    };
+
+    auto yForVA = [&](uint64_t va, bool& visible) -> float {
+        visible = false;
+        if (!va) return firstY;
+        if (auto it = yOf.find(va); it != yOf.end()) {
+            visible = true;
+            return it->second;
+        }
+        return (va < minVisVA) ? (firstY - 8.0f * scale) : (lastY + 8.0f * scale);
+    };
+
+    const size_t trackCount = (std::min)(disasmBranchOverlay_.tracks.size(), size_t{6});
+    const float usableW = (std::max)(4.0f * scale, xTip - laneBase - 6.0f * scale);
+    const float laneStep = trackCount > 1 ? (std::min)(5.5f * scale, usableW / static_cast<float>(trackCount)) : 0.0f;
+
+    for (size_t i = 0; i < trackCount; ++i) {
+        const auto& tr = disasmBranchOverlay_.tracks[i];
+        const bool isSel = (static_cast<int>(i) == disasmBranchOverlaySelected_);
+        const ImU32 col = trackColor(i, tr.verdict, isSel ? 0.96f : 0.72f);
+        const float stroke = (isSel ? 2.4f : 1.6f) * scale;
+        const float xb = laneBase + static_cast<float>(i) * laneStep + 2.0f * scale;
+
+        bool condVis = false, gateVis = false, refVis = false, tgtVis = false, upVis = false;
+        const float yCond = yForVA(tr.conditionStartVA ? tr.conditionStartVA : tr.gateVA, condVis);
+        const float yGate = yForVA(tr.gateVA, gateVis);
+        const float yRef  = yForVA(tr.refCodeVA, refVis);
+        const float yTgt  = tr.gateTargetVA ? yForVA(tr.gateTargetVA, tgtVis) : yRef;
+        const float yUp   = tr.upstreamGateVA ? yForVA(tr.upstreamGateVA, upVis) : yGate;
+
+        const bool anyVisible = condVis || gateVis || refVis || tgtVis || upVis;
+        const bool spansViewport =
+            tr.gateVA && tr.refCodeVA &&
+            ((std::min)(tr.gateVA, tr.refCodeVA) <= maxVisVA) &&
+            ((std::max)(tr.gateVA, tr.refCodeVA) >= minVisVA);
+        if (!anyVisible && !spansViewport) continue;
+
+        // Draw primary vertical precursor rail connecting condition -> gate -> error ref
+        const float yStart = tr.conditionStartVA ? yCond : yGate;
+        const float yEnd   = tr.refCodeVA ? yRef : yTgt;
+        dl->AddLine(ImVec2(xb, yStart), ImVec2(xb, yEnd), col, stroke);
+
+        // Condition entry tick
+        if (condVis && tr.conditionStartVA && tr.conditionStartVA != tr.gateVA) {
+            dl->AddLine(ImVec2(xb, yCond), ImVec2(xTip, yCond), col, 1.2f * scale);
+        }
+        // Controlling gate node + horizontal pointer into the Jcc row
+        if (gateVis) {
+            dl->AddLine(ImVec2(xb, yGate), ImVec2(xTip, yGate), col, stroke);
+            dl->AddCircleFilled(ImVec2(xb, yGate), (isSel ? 3.2f : 2.5f) * scale, col);
+        }
+        // Error string reference destination arrowhead
+        if (refVis && tr.refCodeVA) {
+            dl->AddLine(ImVec2(xb, yRef), ImVec2(xTip, yRef), col, stroke);
+            dl->AddTriangleFilled(
+                ImVec2(xTip - 4.5f * scale, yRef - 3.2f * scale),
+                ImVec2(xTip - 4.5f * scale, yRef + 3.2f * scale),
+                ImVec2(xTip, yRef), col);
+        } else if (tr.refCodeVA && !refVis) {
+            const bool refUp = tr.refCodeVA < minVisVA;
+            const float tipY = refUp ? (firstY - 2.0f * scale) : (lastY + 2.0f * scale);
+            const float tailY = tipY + (refUp ? 5.0f : -5.0f) * scale;
+            dl->AddTriangleFilled(ImVec2(xb - 3.0f * scale, tailY),
+                                  ImVec2(xb + 3.0f * scale, tailY),
+                                  ImVec2(xb, tipY), col);
+        }
+        // Upstream prerequisite gate marker when visible in the same listing window
+        if (upVis && tr.upstreamGateVA) {
+            dl->AddLine(ImVec2(xb, yUp), ImVec2(xTip, yUp), col, stroke);
+            dl->AddRectFilled(ImVec2(xb - 2.5f * scale, yUp - 2.5f * scale),
+                              ImVec2(xb + 2.5f * scale, yUp + 2.5f * scale), col);
+        }
+    }
+    dl->PopClipRect();
 }
 
 // 1..0 decaying navigation-arrival flash for `addr` (0 when none / expired).
@@ -11239,6 +11634,9 @@ void BinaryViewTab::retireChangedLiveSession(AppContext& ctx) {
     callStack_.clear(); callStackCacheValid_ = false; callStackReal_ = false;
     callStackStop_ = {}; callStackStatus_.clear(); callStackScanRequested_ = false;
     lastScrolledRip_ = 0; lastScrolledRipValid_ = false;
+    liveObservedPathHits_.clear();
+    liveObservedLastPauseRip_ = 0;
+    liveObservedLastPauseEpoch_ = 0;
     ctx.livescan.cancelPattern(liveFindPatternToken_);
     ctx.livescan.cancelPattern(byteSearchLiveToken_);
     liveFindHits_.clear(); liveFindStatus_.clear(); openFindPopup_ = false;
@@ -13954,6 +14352,9 @@ const char* BinaryViewTab::staticBreakpointStatus(AppContext& ctx, uint64_t file
     if (!ArchSupportsDebugger(ctx.staticArch())) return "saved; live arming unavailable";
     uint64_t runtimeVA = 0;
     if (!staticBreakpointRuntimeVA(ctx, fileVA, runtimeVA)) return "saved: module unmatched";
+    uint64_t exactCheckVA = 0;
+    const bool viaPaired = !ctx.debuggerStaticRuntimeVA(*frameSnap_, fileVA, exactCheckVA) &&
+                           ctx.debuggerPairedUnpackedRuntimeVA(*frameSnap_, fileVA, exactCheckVA);
     if (const auto attempt = staticBreakpointArming_.find(fileVA);
         attempt != staticBreakpointArming_.end() && attempt->second.queued &&
         attempt->second.queuedFrame == ImGui::GetFrameCount() &&
@@ -13975,12 +14376,19 @@ const char* BinaryViewTab::staticBreakpointStatus(AppContext& ctx, uint64_t file
             detail = "The debugger temporarily restored the original instruction while handling this breakpoint; re-arming is pending.";
             return "temporarily disarmed";
         }
+        if (viaPaired) {
+            detail = "RVA-mapped onto paired live process module (" + ctx.unpackedLivePairing.moduleName + ").";
+            return "armed (paired live)";
+        }
         return "armed";
     }
     if (ctx.debug.antiDebugPolicy().preserveCodeIntegrity) {
         if (findHardwareBreakpointAt(*frameSnap_, runtimeVA)) {
-            detail = "Byte-clean Hardware Execute BP (DR0-DR3) armed (Protector-Safe mode avoids 0xCC patches).";
-            return "armed (HW execute)";
+            detail = viaPaired
+                ? ("Byte-clean Hardware Execute BP (DR0-DR3) armed on paired live process (" +
+                   ctx.unpackedLivePairing.moduleName + ").")
+                : "Byte-clean Hardware Execute BP (DR0-DR3) armed (Protector-Safe mode avoids 0xCC patches).";
+            return viaPaired ? "armed (HW paired)" : "armed (HW execute)";
         }
     }
     if (const auto condition = condBuf_.find(fileVA); condition != condBuf_.end()) {
@@ -14041,6 +14449,11 @@ void BinaryViewTab::armPendingStaticBreakpoints(AppContext& ctx) {
             ctx.debuggerRuntimeImage(*frameSnap_, runtimeBase, runtimeSize);
         mix(runtimeImage);
         if (runtimeImage) { mix(runtimeBase); mix(runtimeSize); }
+        uint64_t pairedBase = 0, pairedSize = 0;
+        const bool pairedImage = attached &&
+            ctx.debuggerPairedUnpackedImage(*frameSnap_, pairedBase, pairedSize);
+        mix(pairedImage);
+        if (pairedImage) { mix(pairedBase); mix(pairedSize); }
         // Presence/installation changes acknowledge asynchronous commands. Hit
         // counts and conditions intentionally do not restart validation sweeps.
         const bool preserveIntegrity = ctx.debug.antiDebugPolicy().preserveCodeIntegrity;
@@ -15804,7 +16217,7 @@ bool BinaryViewTab::applySelectionNops(AppContext& ctx, const DbgSnapshot& snap,
 
             uint64_t runtimeVA = address;
             const bool mirror = enabled && snap.state == DbgState::Paused && owner.valid() &&
-                (live || staticBreakpointRuntimeVA(ctx, fileVA, runtimeVA));
+                (live || ctx.debuggerStaticRuntimeVA(snap, fileVA, runtimeVA));
             if (mirror) {
                 LiveWrite write;
                 write.fileVA = fileVA; write.runtimeVA = runtimeVA;
@@ -15926,7 +16339,7 @@ bool BinaryViewTab::applyPatchBytes(AppContext& ctx, PatchTarget target,
     // A live-view action already carries a debugger VA.  A static action may
     // mirror into the process only after exact module/bitness verification.
     const bool liveMappedRequest = liveOwner.valid() && livePaused &&
-        (liveRequest || staticBreakpointRuntimeVA(ctx, fileVA, liveVA));
+        (liveRequest || ctx.debuggerStaticRuntimeVA(patchSnap, fileVA, liveVA));
     if (liveRequest && !livePaused) {
         patchStatus_ = "Live patch refused: pause the target before changing executable memory.";
         ui::Toast(ui::ToastKind::Warn, patchStatus_);
@@ -16157,7 +16570,7 @@ void BinaryViewTab::renderPatchPopup(AppContext& ctx) {
     renderPatchDestinationCombo(ctx.staticProject(), "Record in set");
     uint64_t popupRuntimeVA = 0;
     const bool popupLiveMirror = projectPatchSetEnabled(ctx.staticProject(), patchDestinationSetId_) &&
-        (live || (snap.state == DbgState::Paused && staticBreakpointRuntimeVA(ctx, patchVA_, popupRuntimeVA)));
+        (live || (snap.state == DbgState::Paused && ctx.debuggerStaticRuntimeVA(snap, patchVA_, popupRuntimeVA)));
     ImGui::TextDisabled("Scope: %s", !popupFileKnown ? "LIVE address; exact FILE mapping unavailable"
         : !projectPatchSetEnabled(ctx.staticProject(), patchDestinationSetId_) ? "disabled FILE experiment (record only)"
         : live ? "LIVE address + exact FILE patch record"
@@ -16938,7 +17351,9 @@ IDisassembler* BinaryViewTab::liveDecoder(AppContext& ctx, bool is32) {
 bool BinaryViewTab::staticBreakpointRuntimeVA(AppContext& ctx, uint64_t fileVA,
                                                uint64_t& runtimeVA) const {
     runtimeVA = 0;
-    return frameSnap_ && ctx.debuggerStaticRuntimeVA(*frameSnap_, fileVA, runtimeVA);
+    if (!frameSnap_) return false;
+    return ctx.debuggerStaticRuntimeVA(*frameSnap_, fileVA, runtimeVA) ||
+           ctx.debuggerPairedUnpackedRuntimeVA(*frameSnap_, fileVA, runtimeVA);
 }
 
 bool BinaryViewTab::exactLiveToStaticVA(AppContext& ctx, uint64_t liveVA,
@@ -16961,6 +17376,42 @@ bool BinaryViewTab::exactLiveToStaticVA(AppContext& ctx, uint64_t liveVA,
         return false;
     }
     return true;
+}
+
+bool BinaryViewTab::liveToStaticObservationVA(AppContext& ctx, uint64_t liveVA,
+                                              uint64_t& fileVA) const {
+    fileVA = 0;
+    if (!frameSnap_ || !ctx.staticBinary().loaded()) return false;
+    return exactLiveToStaticVA(ctx, liveVA, fileVA) ||
+           ctx.debuggerPairedUnpackedLiveToStaticVA(*frameSnap_, liveVA, fileVA);
+}
+
+void BinaryViewTab::recordLiveObservedExecution(AppContext& ctx, const DbgSnapshot& snap) {
+    if (!snap.attached() || !ctx.staticBinary().loaded()) return;
+    constexpr size_t kMaxObservedHits = 4096;
+    if (snap.state == DbgState::Paused && frameStaticRipValid_) {
+        if (liveObservedLastPauseRip_ != frameStaticRip_ ||
+            liveObservedLastPauseEpoch_ != snap.controlEpoch) {
+            liveObservedLastPauseRip_ = frameStaticRip_;
+            liveObservedLastPauseEpoch_ = snap.controlEpoch;
+            if (liveObservedPathHits_.size() < kMaxObservedHits ||
+                liveObservedPathHits_.count(frameStaticRip_) != 0) {
+                ++liveObservedPathHits_[frameStaticRip_];
+            }
+        }
+    }
+    // Also mirror non-zero live software breakpoint hit counts onto static VAs.
+    for (const auto& bp : snap.breakpoints) {
+        if (bp.hitCount == 0 || bp.mappingRetired) continue;
+        uint64_t staticVA = 0;
+        if (liveToStaticObservationVA(ctx, bp.address, staticVA)) {
+            if (liveObservedPathHits_.size() < kMaxObservedHits ||
+                liveObservedPathHits_.count(staticVA) != 0) {
+                auto& count = liveObservedPathHits_[staticVA];
+                if (bp.hitCount > count) count = bp.hitCount;
+            }
+        }
+    }
 }
 
 void BinaryViewTab::beginTraceSeedPlan(AppContext& ctx) {
@@ -27538,7 +27989,8 @@ void BinaryViewTab::render(AppContext& ctx) {
     symPid_      = snap.pid;
     frameStaticRip_ = 0;
     frameStaticRipValid_ = snap.registersValid &&
-        exactLiveToStaticVA(ctx, snap.regs.rip, frameStaticRip_);
+        liveToStaticObservationVA(ctx, snap.regs.rip, frameStaticRip_);
+    recordLiveObservedExecution(ctx, snap);
     if(ctx.staticArch()==Arch::GML){
         frameStaticRipValid_=false;
         const auto gml=ctx.debug.gameMakerSnapshot();

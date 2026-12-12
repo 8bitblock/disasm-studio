@@ -803,6 +803,16 @@ public:
     UnpackedLivePairing            unpackedLivePairing;
     bool debuggerPairedUnpackedImage(const DbgSnapshot& snap, uint64_t& baseOut,
                                      uint64_t& sizeOut) const;
+    // Checked file-VA -> runtime-VA translation through debuggerPairedUnpackedImage.
+    // Used strictly for live breakpoint arming, HW watchpoints, and read-only
+    // live-to-unpacked observation/path mapping (never for FILE->LIVE memory writes).
+    bool debuggerPairedUnpackedRuntimeVA(const DbgSnapshot& snap, uint64_t fileVA,
+                                         uint64_t& runtimeVA) const;
+    // Checked live-VA -> unpacked file-VA translation through debuggerPairedUnpackedImage
+    // for highlighting live RIP, breakpoint hits, and observed execution paths in
+    // the open unpacked disassembly view.
+    bool debuggerPairedUnpackedLiveToStaticVA(const DbgSnapshot& snap, uint64_t liveVA,
+                                              uint64_t& fileVA) const;
 
     // True when Launch & Debug can hand the loaded binary to CreateProcess: a PE
     // image opened from disk. Live memory mappings have no launchable file behind
