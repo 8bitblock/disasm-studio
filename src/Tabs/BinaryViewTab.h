@@ -106,7 +106,7 @@ public:
     // A Binary View is permanently bound to one stable static-document owner.
     // The default-invalid form is retained only as a fail-closed compatibility
     // seam while the App shell migrates to BinaryViewHostTab.
-    explicit BinaryViewTab(DocumentId documentId = {}) : documentId_(documentId) {}
+    explicit BinaryViewTab(DocumentId documentId = {});
     ~BinaryViewTab() override;
 
     const char* name() const override { return "Binary View"; }
@@ -1334,6 +1334,7 @@ private:
                             const std::string& seedLabel = {},
                             bool autoEnableOverlay = false, uint64_t autoSelectGateVA = 0);
     void retirePrereqAsyncWork();
+    void closePrereqAsyncWork();
     void rebuildStartupStateGraph(AppContext& ctx, uint64_t seedVA = 0, const std::string& seedLabel = {});
     void rebuildBranchDecision(AppContext& ctx, uint64_t seedVA = 0, const std::string& seedLabel = {});
     void renderBranchDecisionAdvisor(AppContext& ctx);

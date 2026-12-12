@@ -11539,6 +11539,7 @@ void BinaryViewTab::retireUnloadedImage(AppContext& ctx) {
 
     functionsDirty_ = false;
     patchRefresh_.reset();
+    retirePrereqAsyncWork();
     retireUnavailableDecompOwnership();
 
     projectLoaded_ = false;
@@ -11801,7 +11802,8 @@ bool BinaryViewTab::prepareDocumentTransition(AppContext& ctx, bool closing,
     threadCommand_.reset(); registerCommand_.reset(); stackEdit_.reset();
     pendingGoto_ = {}; // a deferred lookup must never jump after a document switch
     liveExports_.retire();
-    if (closing) { symbols_.cancelAndWaitIdle(); liveExports_.close(); }
+    retirePrereqAsyncWork();
+    if (closing) { symbols_.cancelAndWaitIdle(); liveExports_.close(); closePrereqAsyncWork(); }
     return true;
 }
 
@@ -11815,6 +11817,7 @@ void BinaryViewTab::retireDocument(AppContext& ctx) {
     // The service remains restartable if the surrounding close later fails.
     symbols_.cancelAndWaitIdle();
     liveExports_.close();
+    closePrereqAsyncWork();
     ctx.livescan.cancelPattern(liveFindPatternToken_);
     ctx.livescan.cancelPattern(byteSearchLiveToken_);
     liveFindPatternToken_ = 0;
@@ -12709,6 +12712,7 @@ void BinaryViewTab::onBinaryLoaded(AppContext& ctx) {
     // Analyst-selected instruction starts belong to one exact image/ISA. Saved
     // breakpoint intent is validated only after restoring the final patch image.
     patchRefresh_.reset();
+    retirePrereqAsyncWork();
     listingInstructions_.clear();
     listingInstructions_.bindScope(listingInstructionScope(ctx));
     patchInstructionRecords_.clear();

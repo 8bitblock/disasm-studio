@@ -1,6 +1,6 @@
 #include "BinaryViewTab.h"
 #include "../Core/AddressSpan.h"
-#include "../Core/Disassembler.h"
+#include "../Disasm/DisassemblerFactory.h"
 #include "../Core/StartupRequirements.h"
 #include "../Ui/Theme.h"
 #include "../Ui/Fonts.h"
@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -231,44 +232,48 @@ struct BinaryViewTab::PrereqAsyncService {
                 return latestToken.load(std::memory_order_acquire) != job.token;
             };
 
-            if ((job.jobMask & kPrereqJobOverview) != 0 && !isSuperseded()) {
-                res.prereqReport = AnalyzeStartupRequirements(
-                    bin, disasm.get(), job.packer, pristine, job.overviewFuncSpans, job.overviewStrRefs);
-                res.hasOverview = true;
-            }
-
-            if ((job.jobMask & kPrereqJobCrackmeHelper) != 0 && !isSuperseded()) {
-                res.crackmeReport = AnalyzeAndBuildCrackmeLoginHashPlan(
-                    bin, disasm.get(), pristine, job.funcSpans, job.overviewStrRefs, job.crackmeReq);
-                res.hasCrackmeHelper = true;
-            }
-
-            if ((job.jobMask & kPrereqJobTargetTrace) != 0 && job.seedVA != 0 && !isSuperseded()) {
-                res.customTrace = TracePrerequisiteStateDependency(
-                    bin, disasm.get(), job.seedVA, job.funcSpans, job.strRefs, job.seedLabel);
-                if (!isSuperseded()) {
-                    res.stageDiag = DiagnoseUnstartedFunctionPrerequisites(
-                        bin, disasm.get(), job.seedVA, pristine, job.funcSpans, job.strRefs, job.seedKnownRefs);
+            try {
+                if ((job.jobMask & kPrereqJobOverview) != 0 && !isSuperseded()) {
+                    res.prereqReport = AnalyzeStartupRequirements(
+                        bin, disasm.get(), job.packer, pristine, job.overviewFuncSpans, job.overviewStrRefs);
+                    res.hasOverview = true;
                 }
-                if (!isSuperseded()) {
-                    res.stringGates = FindGatesRoutingToString(
-                        bin, disasm.get(), job.seedVA, job.funcSpans, job.seedKnownRefs, job.seedLabel);
-                    res.hasTargetTrace = true;
-                }
-            }
 
-            if ((job.jobMask & kPrereqJobStateGraphAndBranch) != 0 && !isSuperseded()) {
-                res.stateGraph = BuildStartupStateDependencyGraph(
-                    bin, disasm.get(), pristine, job.funcSpans, job.strRefs,
-                    job.seedVA, job.seedLabel, 12, job.seedKnownRefs);
-                if (!isSuperseded()) {
-                    res.branchDecision = AnalyzeMultiBranchStringPaths(
+                if ((job.jobMask & kPrereqJobCrackmeHelper) != 0 && !isSuperseded()) {
+                    res.crackmeReport = AnalyzeAndBuildCrackmeLoginHashPlan(
+                        bin, disasm.get(), pristine, job.funcSpans, job.overviewStrRefs, job.crackmeReq);
+                    res.hasCrackmeHelper = true;
+                }
+
+                if ((job.jobMask & kPrereqJobTargetTrace) != 0 && job.seedVA != 0 && !isSuperseded()) {
+                    res.customTrace = TracePrerequisiteStateDependency(
+                        bin, disasm.get(), job.seedVA, job.funcSpans, job.strRefs, job.seedLabel);
+                    if (!isSuperseded()) {
+                        res.stageDiag = DiagnoseUnstartedFunctionPrerequisites(
+                            bin, disasm.get(), job.seedVA, pristine, job.funcSpans, job.strRefs, job.seedKnownRefs);
+                    }
+                    if (!isSuperseded()) {
+                        res.stringGates = FindGatesRoutingToString(
+                            bin, disasm.get(), job.seedVA, job.funcSpans, job.seedKnownRefs, job.seedLabel);
+                        res.hasTargetTrace = true;
+                    }
+                }
+
+                if ((job.jobMask & kPrereqJobStateGraphAndBranch) != 0 && !isSuperseded()) {
+                    res.stateGraph = BuildStartupStateDependencyGraph(
                         bin, disasm.get(), pristine, job.funcSpans, job.strRefs,
-                        job.seedVA, job.seedLabel, job.seedKnownRefs, job.goal);
-                    res.disasmBranchOverlay = BuildDisasmBranchOverlay(bin, res.branchDecision);
-                    res.keywordCandidates = FindKeywordRelatedFunctions(job.keywordQuery, job.funcSpans, 12);
-                    res.hasStateGraphAndBranch = true;
+                        job.seedVA, job.seedLabel, 12, job.seedKnownRefs);
+                    if (!isSuperseded()) {
+                        res.branchDecision = AnalyzeMultiBranchStringPaths(
+                            bin, disasm.get(), pristine, job.funcSpans, job.strRefs,
+                            job.seedVA, job.seedLabel, job.seedKnownRefs, job.goal);
+                        res.disasmBranchOverlay = BuildDisasmBranchOverlay(bin, res.branchDecision);
+                        res.keywordCandidates = FindKeywordRelatedFunctions(job.keywordQuery, job.funcSpans, 12);
+                        res.hasStateGraphAndBranch = true;
+                    }
                 }
+            } catch (...) {
+                // Publish an empty completion for this token so UI clears busy state without terminating the process.
             }
 
             const auto t1 = std::chrono::steady_clock::now();
@@ -285,6 +290,7 @@ struct BinaryViewTab::PrereqAsyncService {
     }
 };
 
+BinaryViewTab::BinaryViewTab(DocumentId documentId) : documentId_(documentId) {}
 BinaryViewTab::~BinaryViewTab() = default;
 
 void BinaryViewTab::retirePrereqAsyncWork() {
@@ -297,6 +303,11 @@ void BinaryViewTab::retirePrereqAsyncWork() {
     prereqCrackmeReqRev_ = ~0ull;
     prereqGraphReqOwner_ = {};
     prereqGraphReqRev_ = ~0ull;
+}
+
+void BinaryViewTab::closePrereqAsyncWork() {
+    retirePrereqAsyncWork();
+    prereqAsync_.reset();
 }
 
 void BinaryViewTab::pollPrereqAsyncResults(AppContext& ctx) {

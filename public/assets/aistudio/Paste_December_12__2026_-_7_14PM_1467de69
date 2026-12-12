@@ -1,0 +1,721 @@
+Move heavy static binary analysis, string tracing, and discovery logic to a Rust WebAssembly worker module to eliminate UI thread blocking and performance lag.
+
+  GameMakerHelper.vcxproj -> C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\build\Release\GameMakerHelpe
+  r.dll
+  Validated 242 runtime sources (Foundation=126, Ui=34, WindowsServices=82).
+  Binding vcpkg to VS 'C:\Program Files\Microsoft Visual Studio\2022\Professional', v143 14.44.35207.
+  Cortex.cpp
+  StartupRequirements.cpp
+  DisasmStudioFoundation.vcxproj -> C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\build\Release\DisasmS
+  tudioFoundation.lib
+  Binding vcpkg to VS 'C:\Program Files\Microsoft Visual Studio\2022\Professional', v143 14.44.35207.
+  DisasmStudioWindowsServices.vcxproj -> C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\build\Release\Di
+  sasmStudioWindowsServices.lib
+  Binding vcpkg to VS 'C:\Program Files\Microsoft Visual Studio\2022\Professional', v143 14.44.35207.
+  App.cpp
+  BinaryDiffTab.cpp
+  BinaryTechTab.cpp
+  BinaryViewBehavior.cpp
+  BinaryViewBehaviorSearch.cpp
+  BinaryViewCfg.cpp
+  BinaryViewDecompile.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewBehaviorSearch.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewBehaviorSearch.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewBehaviorSearch.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewCfg.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewCfg.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewCfg.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  BinaryViewEmulator.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewBehavior.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewBehavior.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewBehavior.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  BinaryViewExports.cpp
+  BinaryViewGml.cpp
+  BinaryViewHostTab.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/App.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/App.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/App.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  BinaryViewLiveListing.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewEmulator.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewEmulator.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewEmulator.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewDecompile.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewDecompile.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewDecompile.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  BinaryViewOverview.cpp
+  BinaryViewPrerequisites.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewExports.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewExports.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewExports.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  BinaryViewStack.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewGml.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewGml.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewGml.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  BinaryViewStringTrace.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewHostTab.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewHostTab.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewHostTab.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  BinaryViewTypes.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewLiveListing.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewLiveListing.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewLiveListing.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  BinaryViewValueOrigin.cpp
+C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewPrerequisites.cpp(3,10): error C1083:
+Cannot open include file: '../Core/Disassembler.h': No such file or directory [C:\Users\Oliver\source\repos\disasm-stud
+io\disasm-studio-main\DisasmStudioUi.vcxproj]
+  BinaryViewWorkflow.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewOverview.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewOverview.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewOverview.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  CommunicationsManaged.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewStack.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewStack.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewStack.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  CommunicationsTab.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewStringTrace.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewStringTrace.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewStringTrace.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  ConnectionsTab.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewTypes.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewTypes.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewTypes.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  CortexTab.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewValueOrigin.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewValueOrigin.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewValueOrigin.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  MemoryToolsTab.cpp
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27): error C20
+27: use of undefined type 'ds::BinaryViewTab::PrereqAsyncService' [C:\Users\Oliver\source\repos\disasm-studio\disasm-st
+udio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewWorkflow.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+      C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,27):
+      the template instantiation context (the oldest one first) is
+          C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1282,41):
+          see reference to class template instantiation 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::def
+  ault_delete<ds::BinaryViewTab::PrereqAsyncService>>' being compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3352,92):
+          see reference to class template instantiation 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>' be
+  ing compiled
+          C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3307,23):
+          while compiling class template member function 'void std::default_delete<ds::BinaryViewTab::PrereqAsyncServic
+  e>::operator ()(_Ty *) noexcept const'
+          with
+          [
+              _Ty=ds::BinaryViewTab::PrereqAsyncService
+          ]
+              C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3427,
+  33):
+              see the first reference to 'std::default_delete<ds::BinaryViewTab::PrereqAsyncService>::operator ()' in '
+  std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds::BinaryViewTab::PrereqAsyncService>>::~u
+  nique_ptr'
+              C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(109,82):
+              see the first reference to 'std::unique_ptr<ds::BinaryViewTab::PrereqAsyncService,std::default_delete<ds:
+  :BinaryViewTab::PrereqAsyncService>>::~unique_ptr' in 'ds::BinaryViewTab::BinaryViewTab'
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3308,25): error C23
+38: static_assert failed: 'can't delete an incomplete type' [C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-m
+ain\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewWorkflow.cpp')
+
+C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC\14.44.35207\include\memory(3309,9): warning C4
+150: deletion of pointer to incomplete type 'ds::BinaryViewTab::PrereqAsyncService'; no destructor called [C:\Users\Oli
+ver\source\repos\disasm-studio\disasm-studio-main\DisasmStudioUi.vcxproj]
+  (compiling source file 'src/Tabs/BinaryViewWorkflow.cpp')
+      C:\Users\Oliver\source\repos\disasm-studio\disasm-studio-main\src\Tabs\BinaryViewTab.h(1281,12):
+      see declaration of 'ds::BinaryViewTab::PrereqAsyncService'
+
+  PrismTab.cpp
+  ProjectsTab.cpp
+  SigScannerTab.cpp
+  SourcesTab.cpp
+  CommandPalette.cpp
+
+Build FAILED (MSBuild exit code 1).
+Tip: If dependency headers recently changed, run '.\build.cmd rebuild' (or '.\build.ps1 -Rebuild').
